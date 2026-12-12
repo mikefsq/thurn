@@ -7,6 +7,7 @@ edition = "2024"
 version = "0.1.0"
 license = "GPL-3.0-or-later"
 authors = ["Thurn contributors"]
+repository = "https://github.com/mikefsq/thurn"
 
 # Keep source locations in backtraces while reducing debug link time.
 [profile.dev]

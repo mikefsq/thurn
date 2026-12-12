@@ -1,5 +1,5 @@
 {
-  "client_id": "https://raw.githubusercontent.com/GITHUB-OWNER/thurn/main/oauth/fastmail.json",
+  "client_id": "https://raw.githubusercontent.com/mikefsq/thurn/main/oauth/fastmail.json",
   "client_name": "Thurn",
   "redirect_uris": ["http://127.0.0.1/oauth/fastmail"],
   "token_endpoint_auth_method": "none",

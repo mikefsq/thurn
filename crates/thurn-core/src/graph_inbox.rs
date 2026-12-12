@@ -1,5 +1,5 @@
-//! Exchange mailbox sync. Each folder has its own opaque delta link, committed
-//! only after every page and its local changes have been applied.
+//! Exchange mailbox sync. Baseline scans checkpoint each applied page. A folder's
+//! final delta link is committed after reconciliation and pending local changes.
 use crate::{
     Paths,
     config::{Account, Attachments, Window},
@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, Url};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const FIELDS: &str = "id,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,internetMessageId,isRead,isDraft,flag,categories,hasAttachments,internetMessageHeaders";
@@ -129,7 +130,7 @@ fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub(crate) struct GraphRemote {
-    graph: Graph,
+    graph: Arc<Graph>,
     store: Store,
     account: String,
 }
@@ -139,7 +140,7 @@ impl GraphRemote {
         let store = Store::open(paths)?;
         store.check_graph_cache(acct)?;
         Ok(Self {
-            graph: Graph::for_mail(acct, paths).await?,
+            graph: Arc::new(Graph::for_mail(acct, paths).await?),
             store,
             account: acct.name.clone(),
         })
@@ -425,11 +426,16 @@ fn address(v: &Value) -> String {
 
 fn header(v: &Value, uid: u32) -> Result<Header> {
     let received = timestamp(&v["receivedDateTime"]).context("Missing Graph delivery date")?;
+    // Exchange normalizes ids, e.g. `Integer 0x0E08` comes back as `Integer 0xe08`.
+    let tag = |id: &str| {
+        let hex = id.split_once(' ')?.1;
+        u32::from_str_radix(hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?, 16).ok()
+    };
     let property = |id: &str| {
         v["singleValueExtendedProperties"]
             .as_array()?
             .iter()
-            .find(|p| p["id"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(id)))?["value"]
+            .find(|p| p["id"].as_str().is_some_and(|k| tag(k).is_some() && tag(k) == tag(id)))?["value"]
             .as_str()?
             .parse::<u32>()
             .ok()
@@ -506,6 +512,75 @@ fn header(v: &Value, uid: u32) -> Result<Header> {
     })
 }
 
+/// Exchange rejects a filtered `$expand` on messages/delta, so fetch the extended properties
+/// of a delta page's changed messages through `$batch` and attach them to each entry.
+async fn add_extended(graph: &Graph, entries: &mut [Value]) -> Result<()> {
+    let want: Vec<usize> = (0..entries.len())
+        .filter(|&i| {
+            let m = &entries[i];
+            m.get("@removed").is_none() && !m["receivedDateTime"].is_null() && !m["isRead"].is_null()
+        })
+        .collect();
+    let root = base();
+    for chunk in want.chunks(20) {
+        let mut urls = HashMap::new();
+        let mut requests = Vec::new();
+        for &i in chunk {
+            let mut url = endpoint(&["messages", required(&entries[i], "id")?])?;
+            url.query_pairs_mut()
+                .append_pair("$select", "id")
+                .append_pair("$expand", EXTENDED);
+            let relative = url.as_str().strip_prefix(root.trim_end_matches('/')).context("Invalid Graph endpoint")?;
+            requests.push(json!({
+                "id": i.to_string(),
+                "method": "GET",
+                "url": relative,
+                "headers": {"Prefer": "IdType=\"ImmutableId\""},
+            }));
+            urls.insert(i, url);
+        }
+        let batch = format!("{}/$batch", root.trim_end_matches('/'));
+        let (_, reply) = graph
+            .call(Method::POST, &batch, Some(&json!({ "requests": requests })), None)
+            .await?;
+        for r in reply["responses"].as_array().into_iter().flatten() {
+            let Some(i) = r["id"].as_str().and_then(|s| s.parse::<usize>().ok()) else { continue };
+            match r["status"].as_u64() {
+                Some(200) if urls.remove(&i).is_some() => {
+                    entries[i]["singleValueExtendedProperties"] = r["body"]["singleValueExtendedProperties"].clone();
+                }
+                // The message left the folder; a later delta page or sync removes it.
+                Some(404) => {
+                    urls.remove(&i);
+                }
+                _ => {}
+            }
+        }
+        // Retry throttled or missing sub-requests individually, which honors Retry-After.
+        for (i, url) in urls {
+            match graph.call(Method::GET, url.as_str(), None, None).await {
+                Ok((_, v)) => entries[i]["singleValueExtendedProperties"] = v["singleValueExtendedProperties"].clone(),
+                Err(e) if is_not_found(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+// None means the delta cursor expired. An error fetching extended properties must
+// propagate normally, even when that request happens to return the same status.
+async fn fetch_delta_page(graph: &Graph, url: &str, can_reset: bool) -> Result<Option<Value>> {
+    let mut page = match graph.mail_delta_page(url).await {
+        Err(e) if can_reset && e.downcast_ref::<reqwest::StatusCode>() == Some(&reqwest::StatusCode::GONE) => {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    add_extended(graph, page["value"].as_array_mut().context("Graph delta missing message list")?).await?;
+    Ok(Some(page))
+}
+
 async fn sync_folder(
     ctx: &Ctx,
     remote: &mut GraphRemote,
@@ -516,7 +591,8 @@ async fn sync_folder(
     let key = format!("graph.delta.{fid}.{}", folder.id);
     let policy = format!("{:?}", ctx.acct.sync.headers);
     let policy_key = format!("graph.window.{fid}.{}", folder.id);
-    let mut cursor = if store.folder_state(fid)?.uidvalidity != 0
+    let baseline = store.graph_baseline(fid)?;
+    let cursor = if baseline.is_none() && store.folder_state(fid)?.uidvalidity != 0
         && store.state(&ctx.acct.name, &policy_key)?.as_deref() == Some(&policy)
     {
         store.state(&ctx.acct.name, &key)?
@@ -525,39 +601,66 @@ async fn sync_folder(
     };
     let mut fresh = cursor.is_none();
     let mut url = endpoint(&["mailFolders", &folder.id, "messages", "delta"])?;
-    url.query_pairs_mut()
-        .append_pair("$select", FIELDS)
-        .append_pair("$expand", EXTENDED);
+    url.query_pairs_mut().append_pair("$select", FIELDS);
     let first = url.to_string();
-    let mut next = cursor.take().unwrap_or_else(|| first.clone());
-    let mut stale: HashSet<u32> = HashSet::new();
-    if fresh {
-        stale.extend(store.uids(fid)?.into_iter().filter(|&u| u > 0));
-    }
+    let mut next = if let Some(cursor) = cursor {
+        cursor
+    } else if let Some((remote_id, window, url)) = baseline
+        && remote_id == folder.id && window == policy && crate::graph_contacts::on_graph(&url, &base())
+    {
+        if url != first {
+            ctx.status(format!("{}: resuming Graph header sync from saved page", folder.name));
+        }
+        url
+    } else {
+        store.begin_graph_baseline(fid, &folder.id, &policy, &first)?;
+        first.clone()
+    };
+    let mut reset_attempted = false;
     let mut visited = HashSet::new();
+    let mut changes_checked = 0;
+    let mut headers_added = 0;
+    // At most one page ahead. Dropping the set cancels outstanding work on error.
+    let mut prefetched = tokio::task::JoinSet::new();
     let final_cursor = loop {
         ensure!(visited.insert(next.clone()), "Graph delta repeated a page");
-        let page = match remote.graph.call(Method::GET, &next, None, None).await {
-            Ok((_, v)) => v,
-            Err(e)
-                if !fresh
-                    && e.downcast_ref::<reqwest::StatusCode>()
-                        == Some(&reqwest::StatusCode::GONE) =>
-            {
-                fresh = true;
-                stale = store.uids(fid)?.into_iter().filter(|&u| u > 0).collect();
-                next = first.clone();
-                visited.clear();
-                continue;
-            }
-            Err(e) => return Err(e),
+        let page = match prefetched.join_next().await {
+            Some(task) => task??,
+            None => fetch_delta_page(&remote.graph, &next, next != first && !reset_attempted).await?,
         };
-        let entries = page["value"]
-            .as_array()
-            .context("Graph delta missing message list")?;
+        let Some(page) = page else {
+            fresh = true;
+            reset_attempted = true;
+            store.begin_graph_baseline(fid, &folder.id, &policy, &first)?;
+            next = first.clone();
+            visited.clear();
+            changes_checked = 0;
+            headers_added = 0;
+            continue;
+        };
+        let entries = page["value"].as_array().context("Graph delta missing message list")?;
+        let (link, more) = match (page.get("@odata.nextLink"), page.get("@odata.deltaLink")) {
+            (Some(Value::String(n)), None) if !visited.contains(n) => (n, true),
+            (None, Some(Value::String(d))) => (d, false),
+            _ => bail!("Invalid Graph delta continuation"),
+        };
+        ensure!(crate::graph_contacts::on_graph(link, &base()), "Invalid Graph delta continuation");
+        // A normal baseline page only needs local indexing now. Sparse updates
+        // and draft refreshes can still need Graph, so finish those pages first.
+        if fresh && more
+            && entries.iter().all(|m| m.get("@removed").is_some() ||
+                (!m["receivedDateTime"].is_null() && !m["isRead"].is_null() && m["isDraft"] != true))
+        {
+            let graph = Arc::clone(&remote.graph);
+            let url = link.clone();
+            prefetched.spawn(async move { fetch_delta_page(&graph, &url, !reset_attempted).await });
+            // Give the fetch a chance to start before the synchronous SQLite writes.
+            tokio::task::yield_now().await;
+        }
         let mut flags = Vec::new();
         let mut tags = Vec::new();
         let mut added = Vec::new();
+        let mut seen = Vec::new();
         // Apply rows in page order, including a later removal of an earlier upsert.
         for m in entries {
             let id = required(m, "id")?;
@@ -569,7 +672,7 @@ async fn sync_folder(
                     tags.retain(|(u, _)| *u != uid);
                     store.delete_uids(fid, &[uid])?;
                     store.drop_rid(fid, uid)?;
-                    stale.remove(&uid);
+                    seen.push(uid);
                 }
                 continue;
             }
@@ -607,7 +710,7 @@ async fn sync_folder(
             }
             let uid = store.uid_for(fid, id)?;
             h.uid = uid;
-            stale.remove(&uid);
+            seen.push(uid);
             flags.push((uid, h.flags));
             tags.push((uid, h.keywords.clone()));
             if existing.is_some() && h.flags & store::DRAFT != 0 {
@@ -624,33 +727,37 @@ async fn sync_folder(
             added.push(h);
         }
         if !added.is_empty() {
-            store.insert_headers(fid, &added)?;
+            headers_added += store.insert_headers(fid, &added)?;
             store.refresh_graph_headers(fid, &added)?;
         }
         // Apply local edits after the final page, since a later page can remove the message.
         store.merge_flags(fid, &flags)?;
         store.merge_keywords(fid, &tags)?;
+        if fresh {
+            store.checkpoint_graph_baseline(fid, &seen, more.then_some(link.as_str()))?;
+        }
         if !entries.is_empty() {
+            if fresh {
+                changes_checked += entries.len();
+                ctx.status(format!("{}: checked {changes_checked} Graph entries, added {headers_added} headers", folder.name));
+            }
             ctx.send(Event::Changed(fid));
         }
-        match (page.get("@odata.nextLink"), page.get("@odata.deltaLink")) {
-            (Some(Value::String(n)), None) => next = n.clone(),
-            (None, Some(Value::String(d))) if crate::graph_contacts::on_graph(d, &base()) => {
-                break d.clone();
-            }
-            _ => bail!("Invalid Graph delta continuation"),
+        if !more {
+            break link.clone();
         }
+        next = link.clone();
     };
     // A reset removes stale memberships only after a complete baseline was received.
-    if !stale.is_empty() {
-        let deleted: Vec<_> = stale.into_iter().collect();
-        store.delete_uids(fid, &deleted)?;
-        for uid in deleted {
-            store.drop_rid(fid, uid)?;
-        }
-        ctx.send(Event::Changed(fid));
-    }
     if fresh {
+        let deleted = store.graph_unseen_uids(fid)?;
+        if !deleted.is_empty() {
+            store.delete_uids(fid, &deleted)?;
+            for uid in deleted {
+                store.drop_rid(fid, uid)?;
+            }
+            ctx.send(Event::Changed(fid));
+        }
         store.relink(fid)?;
     }
     let flags = store.merge_flags(fid, &[])?;
@@ -662,6 +769,7 @@ async fn sync_folder(
     store.set_folder_state(fid, state)?;
     store.flush()?;
     store.transaction(|s| {
+        if fresh { s.finish_graph_baseline(fid)?; }
         s.set_state(&ctx.acct.name, &policy_key, Some(&policy))?;
         s.set_state(&ctx.acct.name, &key, Some(&final_cursor))
     })?;

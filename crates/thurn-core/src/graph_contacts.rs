@@ -137,12 +137,23 @@ impl Graph {
     }
 
     pub(crate) async fn request(&self, method: reqwest::Method, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>) -> Result<reqwest::Response> {
+        self.request_with_prefer(method, url, body, if_match, None).await
+    }
+
+    pub(crate) async fn mail_delta_page(&self, url: &str) -> Result<Value> {
+        let response = self.request_with_prefer(reqwest::Method::GET, url, None, None, Some("odata.maxpagesize=100")).await?;
+        let bytes = response.bytes().await.with_context(|| format!("GET {url}"))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("GET {url}"))
+    }
+
+    async fn request_with_prefer(&self, method: reqwest::Method, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>, prefer: Option<&str>) -> Result<reqwest::Response> {
         anyhow::ensure!(on_graph(url, &base()), "{url} isn't a Microsoft Graph address; the sign-in isn't sent there");
         let mut renewed = false;
         for attempt in 0..6 {
             let token = self.token.read().unwrap().clone();
             let mut req = self.http.request(method.clone(), url).bearer_auth(&token);
             if self.mail_account.is_some() { req = req.header("Prefer", "IdType=\"ImmutableId\""); }
+            if let Some(value) = prefer { req = req.header("Prefer", value); }
             if let Some((kind, bytes)) = &body {
                 req = req.header("Content-Type", *kind).body(bytes.clone());
             }

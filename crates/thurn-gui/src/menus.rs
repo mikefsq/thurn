@@ -1196,6 +1196,8 @@ fn about(parent: &gtk::ApplicationWindow) {
         .modal(true)
         .program_name("thurn")
         .version(thurn_core::build::VERSION)
+        .website(env!("CARGO_PKG_REPOSITORY"))
+        .website_label("Thurn on GitHub")
         .system_information(format!(
             "Commit\t{}\nTag\t{}\nBranch\t{}\nBuilt\t{}",
             thurn_core::build::HASH,

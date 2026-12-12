@@ -1,8 +1,8 @@
 # Thurn
 
-Thurn is a Linux mail, calendar, and contacts client with a GTK4 desktop app that stores mail in Maildir format, and indexes all email with SQLite to enable fast offline searches. It supports IMAP, CalDav, CardDav, JMAP and Microsoft Graph.
+Thurn is a Linux mail, calendar, and contacts client with a GTK4 desktop app that stores mail in maildir format, and indexes all email with SQLite to enable fast offline searches. It supports IMAP, CalDAV, CardDAV, JMAP and Microsoft Graph.
 
-The Calendar integration works with CalDAV and Microsoft Graph. So retular CalDav, Google calendar and Microsoft calenders are all supported together.  
+The calendar integration works with CalDAV and Microsoft Graph. So regular CalDAV, Google Calendar and Microsoft calendars are all supported together.
 
 Thurn is privacy focused. It renders HTML mail without remote images and scripts in text format. It displays URLs for inspection before allowing copying or opening in a browser. It can use ClamAV to scan attachments, and can filter spam locally with Bogofilter. It also supports OpenPGP or S/MIME. 
 

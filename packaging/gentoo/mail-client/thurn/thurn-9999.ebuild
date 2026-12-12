@@ -9,9 +9,8 @@ RUST_MIN_VER="1.91.0"
 inherit cargo desktop git-r3 xdg
 
 DESCRIPTION="Desktop and terminal clients for mail, calendars, and contacts"
-# The overlay is shipped under packaging/gentoo in the source checkout.
-# Set EGIT_OVERRIDE_REPO_MAIL_CLIENT_THURN to use a hosted repository.
-EGIT_REPO_URI="file://${FILESDIR%/*}/../../../.."
+HOMEPAGE="https://github.com/mikefsq/thurn"
+EGIT_REPO_URI="https://github.com/mikefsq/thurn.git"
 
 LICENSE="GPL-3+"
 # Include dependency licenses for the live checkout.

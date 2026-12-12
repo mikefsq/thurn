@@ -68,6 +68,17 @@ CREATE TABLE IF NOT EXISTS remote_ids (
     UNIQUE (folder_id, rid)
 );
 CREATE INDEX IF NOT EXISTS remote_ids_by_rid ON remote_ids (rid);
+CREATE TABLE IF NOT EXISTS graph_baselines (
+    folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+    remote_id TEXT NOT NULL,
+    policy TEXT NOT NULL,
+    next_url TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS graph_baseline_unseen (
+    folder_id INTEGER NOT NULL REFERENCES graph_baselines(folder_id) ON DELETE CASCADE,
+    uid INTEGER NOT NULL,
+    PRIMARY KEY (folder_id, uid)
+) WITHOUT ROWID;
 -- Per-account sync state (JMAP state strings, Graph delta links).
 CREATE TABLE IF NOT EXISTS account_state (
     account TEXT NOT NULL,
@@ -986,6 +997,7 @@ impl Store {
         }
         self.transaction(|s| {
             s.db.execute("DELETE FROM messages WHERE folder_id = ?1", [folder])?;
+            s.finish_graph_baseline(folder)?;
             s.db.execute(
                 "UPDATE folders SET uidvalidity = 0, highestmodseq = 0, server_exists = 0, scan_mtime = 0 WHERE id = ?1",
                 [folder],
@@ -1916,6 +1928,45 @@ impl Store {
 
     pub fn set_folder_remote(&self, folder: i64, rid: &str) -> Result<()> {
         self.db.execute("UPDATE folders SET remote_id = ?2 WHERE id = ?1", params![folder, rid])?;
+        Ok(())
+    }
+
+    pub(crate) fn graph_baseline(&self, folder: i64) -> Result<Option<(String, String, String)>> {
+        Ok(self.db.query_row("SELECT remote_id, policy, next_url FROM graph_baselines WHERE folder_id=?1",
+            [folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
+    }
+
+    pub(crate) fn begin_graph_baseline(&self, folder: i64, remote_id: &str, policy: &str, first: &str) -> Result<()> {
+        self.transaction(|s| {
+            s.finish_graph_baseline(folder)?;
+            s.db.execute("INSERT INTO graph_baselines(folder_id,remote_id,policy,next_url) VALUES (?1,?2,?3,?4)",
+                params![folder, remote_id, policy, first])?;
+            s.db.execute("INSERT INTO graph_baseline_unseen SELECT folder_id,uid FROM messages WHERE folder_id=?1 AND uid>0", [folder])?;
+            Ok(())
+        })
+    }
+
+    // Save the continuation and reconciliation progress together, after the page's writes.
+    pub(crate) fn checkpoint_graph_baseline(&self, folder: i64, seen: &[u32], next: Option<&str>) -> Result<()> {
+        self.transaction(|s| {
+            let mut del = s.db.prepare_cached("DELETE FROM graph_baseline_unseen WHERE folder_id=?1 AND uid=?2")?;
+            for uid in seen {
+                del.execute(params![folder, uid])?;
+            }
+            if let Some(next) = next {
+                s.db.execute("UPDATE graph_baselines SET next_url=?2 WHERE folder_id=?1", params![folder, next])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn graph_unseen_uids(&self, folder: i64) -> Result<Vec<u32>> {
+        let mut stmt = self.db.prepare("SELECT uid FROM graph_baseline_unseen WHERE folder_id=?1")?;
+        Ok(stmt.query_map([folder], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn finish_graph_baseline(&self, folder: i64) -> Result<()> {
+        self.db.execute("DELETE FROM graph_baselines WHERE folder_id=?1", [folder])?;
         Ok(())
     }
 

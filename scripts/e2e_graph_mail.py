@@ -18,6 +18,8 @@ from test_paths import CLI
 
 DATE = "2026-12-11T12:00:00Z"
 MIME = b"From: Sender <sender@example.test>\r\nTo: me@example.test\r\nSubject: Offline\r\nMessage-ID: <one@example.test>\r\n\r\nUnique offline text.\r\n"
+# Fill the first 100-entry delta page, then move these messages out on the next page.
+BULK_IDS = [f"bulk-{i}" for i in range(97)]
 
 
 def message(rid, subject, read=False):
@@ -32,6 +34,7 @@ class Mailbox(BaseHTTPRequestHandler):
     child = "Project"
     requests = []
     writes = []
+    batches = []
 
     def log_message(self, *args):
         pass
@@ -49,6 +52,17 @@ class Mailbox(BaseHTTPRequestHandler):
         path = unquote(urlsplit(self.path).path.removeprefix("/v1.0/me/"))
         size = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(size)) if size else None
+        if self.command == "POST" and path == "/v1.0/$batch":
+            self.batches.append(body)
+            # Exchange keeps PidTagLastVerbExecuted; 102 means replied.
+            props = lambda rid: [{"id": "Integer 0xe08", "value": "1234"}] + (
+                [{"id": "Integer 0x1081", "value": "102"}] if rid == "two" else [])
+            responses = []
+            for r in body["requests"]:
+                rid = unquote(urlsplit(r["url"]).path).removeprefix("/me/messages/")
+                assert r["headers"]["Prefer"] == 'IdType="ImmutableId"' and "$expand" in parse_qs(urlsplit(r["url"]).query)
+                responses.append({"id": r["id"], "status": 200, "body": {"id": rid, "singleValueExtendedProperties": props(rid)}})
+            return self.reply(200, {"responses": responses})
         self.writes.append((self.command, path, body))
         return self.reply(200, {"id": "fixture-write"})
 
@@ -56,9 +70,13 @@ class Mailbox(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.headers["Authorization"] == "Bearer fixture"
-        assert self.headers["Prefer"] == 'IdType="ImmutableId"'
         split = urlsplit(self.path)
         path = unquote(split.path.removeprefix("/v1.0/me/"))
+        preferences = {p.strip() for h in self.headers.get_all("Prefer", []) for p in h.split(",")}
+        expected = {'IdType="ImmutableId"'}
+        if path.endswith("/messages/delta") or path in {"second-page", "saved-cursor", "child-cursor"}:
+            expected.add("odata.maxpagesize=100")
+        assert preferences == expected, (path, preferences)
         query = parse_qs(split.query)
         self.requests.append((path, query))
         link = f"http://127.0.0.1:{self.server.server_port}/v1.0/me/"
@@ -75,14 +93,35 @@ class Mailbox(BaseHTTPRequestHandler):
             return self.reply(200, {"value": [], "@odata.deltaLink": link+"child-cursor"})
         if path == "mailFolders/F/messages/delta":
             assert "subject" in query["$select"][0]
-            rows = [message("one", "Offline")] if self.mode != "reset" else [message("new", "Replacement")]
+            if "($filter" in query.get("$expand", [""])[0]:
+                # Exchange rejects a filtered expand on delta.
+                return self.reply(400, {"error": {"code": "BadRequest", "message": "Value cannot be null. (Parameter 'initialState')"}})
+            if self.mode == "reset":
+                rows = [message("new", "Replacement")]
+            elif self.mode == "reset-interrupted":
+                rows = [message("abandoned", "Abandoned baseline")]
+            else:
+                rows = [message("one", "Offline")]
             rows.extend([message("transient", "Concurrent move"), {"id": "transient", "@removed": {}}])
+            if self.mode == "interrupted":
+                rows.extend(message(rid, rid) for rid in BULK_IDS)
+                # Hold local indexing until the client asks for the next page.
+                self.server.index_lock.execute("BEGIN IMMEDIATE")
             return self.reply(200, {"value": rows, "@odata.nextLink": link+"second-page"})
         if path == "second-page":
+            if self.mode == "interrupted":
+                self.server.index_lock.rollback()
+            if self.mode in {"interrupted", "reset-interrupted"}:
+                return self.reply(400, {"error": {"message": "fixture interrupted after first page"}})
+            if self.mode == "reset" and self.server.expire_page:
+                self.server.expire_page = False
+                return self.reply(410, {"error": {"code": "SyncStateNotFound"}})
             rows = [message("two", "Second")] if self.mode != "reset" else []
+            if self.mode == "initial":
+                rows.extend({"id": rid, "@removed": {}} for rid in BULK_IDS)
             return self.reply(200, {"value": rows, "@odata.deltaLink": link+"saved-cursor"})
         if path == "saved-cursor":
-            if self.mode == "reset":
+            if self.mode == "reset-interrupted":
                 return self.reply(410, {"error": {"code": "SyncStateNotFound"}})
             if self.mode == "quiet":
                 return self.reply(200, {"value": [], "@odata.deltaLink": link+"saved-cursor"})
@@ -102,7 +141,7 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), Mailbox) as server, tempfile.TemporaryDirectory() as home:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        env = dict(os.environ, THURN_HOME=home, THURN_GRAPH_TOKEN="fixture",
+        env = dict(os.environ, THURN_HOME=home, THURN_GRAPH_TOKEN="fixture", TOKIO_WORKER_THREADS="2",
                    THURN_GRAPH_URL=f"http://127.0.0.1:{server.server_port}/v1.0")
         def cli(*args, ok=True):
             result = subprocess.run([CLI, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=25)
@@ -114,10 +153,23 @@ def main():
         text = config.read_text()
         assert "receive = true" in text and "send = true" in text and "\n[account.imap]" not in text
         config.write_text(text+'\n[account.sync]\nbodies = "all"\n')
-        cli("sync","--once")
+        Mailbox.mode = "interrupted"
+        server.index_lock = sqlite3.connect(Path(home)/"data/thurn.db", check_same_thread=False)
+        try:
+            cli("sync", "--once", ok=False)
+        finally:
+            server.index_lock.close()
+        Mailbox.mode = "initial"
+        Mailbox.requests.clear()
+        progress = cli("sync","--once")
+        assert "INBOX: resuming Graph header sync from saved page" in progress, progress
+        assert ("second-page", {}) in Mailbox.requests
+        assert not any(path == "mailFolders/F/messages/delta" for path, _ in Mailbox.requests)
         db = sqlite3.connect(Path(home)/"data/thurn.db")
         rows = lambda: db.execute("select m.subject,m.flags from messages m order by subject").fetchall()
-        assert rows() == [("Offline",0),("Second",0)], rows()
+        assert rows() == [("Offline",0),("Second",2)], rows()
+        assert [len(b["requests"]) for b in Mailbox.batches] == [20, 20, 20, 20, 19, 1]
+        assert db.execute("select size from messages where subject='Offline'").fetchone() == (1234,)
         assert "INBOX/Project" in dict(db.execute("select name,id from folders"))
         assert any(f.read_bytes()==MIME for f in (Path(home)/"data").rglob("*") if f.is_file() and f.parent.name in ("new","cur"))
         assert "Offline" in cli("search","body:Unique")
@@ -139,10 +191,16 @@ def main():
         Mailbox.mode = "bad-page"
         cli("sync","--once",ok=False)
         assert rows()==[("Renamed",1)]
-        Mailbox.mode = "reset"
+        Mailbox.mode = "reset-interrupted"
         config.write_text(config.read_text()+'attachments = "1K"\n')
+        cli("sync","--once",ok=False)
+        assert rows()==[("Abandoned baseline",0),("Renamed",1)]
+        Mailbox.mode = "reset"
+        server.expire_page = True
         Mailbox.requests.clear()
         cli("sync","--once")
+        paths = [path for path, _ in Mailbox.requests]
+        assert paths.index("second-page") < paths.index("mailFolders/F/messages/delta")
         assert rows()==[("Replacement",0)]
         assert not any(path.endswith("/$value") for path,_ in Mailbox.requests)
         cli("complete", "new@example.test")
