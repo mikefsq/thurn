@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=thurn
+GenericName=Mail
+Comment=Read email and manage calendars and contacts
+Exec=thurn %U
+Icon=dev.thurn.Mail
+Terminal=false
+StartupNotify=true
+StartupWMClass=dev.thurn.Mail
+Categories=Network;Email;Calendar;ContactManagement;GTK;
+MimeType=x-scheme-handler/mailto;message/rfc822;
+Keywords=mail;email;imap;jmap;calendar;contacts;

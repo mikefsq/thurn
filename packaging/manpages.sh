@@ -1,0 +1,91 @@
+#!/bin/sh
+# Generate thurn(1) and thurn-cli(1). Usage: manpages.sh BIN_DIR OUT_DIR
+set -eu
+BIN=$1 OUT=$2
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+DATE=$(date -u +%Y-%m-%d)
+esc() { sed -e 's/\\/\\e/g' -e 's/^\./\\\&./' -e "s/^'/\\\\\\&'/"; }
+files_and_environment() {
+    cat <<'MAN'
+.SH FILES
+.TP
+.I ~/.config/thurn/config.toml
+User configuration file.
+.TP
+.I ~/.local/share/thurn/
+Default directory for mail, contacts, calendars, and the search index.
+.TP
+.I ~/.local/state/thurn/thurn.log
+Default log file. Run \fBthurn-cli paths\fR to see the active paths.
+.SH ENVIRONMENT
+.TP
+.B THURN_HOME
+Use config.toml and data/ under this directory. The log is written to data/thurn.log.
+.TP
+.B THURN_LOG
+Set the log level to error, warn, info, debug, or trace.
+MAN
+}
+help=$("$BIN/thurn-cli" help)
+{
+    cat <<MAN
+.TH THURN-CLI 1 "$DATE" "thurn $VERSION" "User Commands"
+.SH NAME
+thurn-cli \- terminal mail, calendar, and contact management
+.SH SYNOPSIS
+.B thurn-cli
+[\fICOMMAND\fR [\fIARGUMENT\fR]...]
+.SH DESCRIPTION
+Run thurn-cli without arguments to open the terminal mail reader. Its
+commands share settings and the mail store with the desktop app, \fBthurn\fR(1).
+.SH COMMANDS
+.na
+.nh
+MAN
+    printf '%s\n' "$help" | sed '1{/^Usage:/d;}' | esc | awk '
+        /^[[:space:]]*$/ { next }
+        /^  thurn-cli/ { print ".br" }
+        /^[A-Z]/ && !/[.]$/ { print ".SS " $0; next }
+        /^[^ ]/ { print ".PP" }
+        { sub(/^ +/, ""); print }
+    '
+    files_and_environment
+    printf '%s\n' '.SH SEE ALSO' '\fBthurn\fR(1)'
+} > "$OUT/thurn-cli.1"
+cat > "$OUT/thurn.1" <<MAN
+.TH THURN 1 "$DATE" "thurn $VERSION" "User Commands"
+.SH NAME
+thurn \\- mail, calendars, and contacts for the Linux desktop
+.SH SYNOPSIS
+.B thurn
+[\\fIFILE.eml\\fR | \\fImailto:URI\\fR]...
+.br
+.B thurn
+.RB { \-\-register " | " \-\-version }
+.br
+.B thurn \-\-screenshot
+.I FILE.png
+.SH DESCRIPTION
+Read mail through IMAP, JMAP, or Microsoft Graph. Manage calendars and tasks
+with CalDAV and contacts with CardDAV. Microsoft Graph also supports calendars
+and contacts. Browse events by day, week, month, or year. The reader blocks remote message content and displays
+link destinations.
+.PP
+Message files and mailto: links open in the running application.
+.SH OPTIONS
+.TP
+.B \-\-register
+Install the desktop entry and icon in the user data directory so Thurn can
+handle mailto: links and .eml files.
+.TP
+.BR \-V ", " \-\-version
+Print the version and build information, then exit.
+.TP
+.BI "\-\-screenshot " FILE.png
+Save a screenshot of the desktop app to the given path and exit.
+MAN
+{
+    files_and_environment
+    printf '%s\n' '.SH SEE ALSO' '\fBthurn-cli\fR(1)'
+} >> "$OUT/thurn.1"
+[ -n "${NO_GZIP:-}" ] || gzip -9nf "$OUT/thurn.1" "$OUT/thurn-cli.1"

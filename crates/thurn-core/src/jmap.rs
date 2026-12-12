@@ -1,0 +1,1635 @@
+//! Sync mail with JMAP (RFC 8620 and RFC 8621). One connection covers all folders. State
+//! tokens identify changes and EventSource delivers notifications. A message in multiple
+//! mailboxes has one index row and one hard link per mailbox, with folder-local
+//! numbering.
+
+use crate::config::{Account, Auth, Window};
+use crate::store::{self, Header, Store};
+use crate::sync::{Cmd, Ctx, Event, Kick, Remote, backoff, push_flags, push_local};
+use crate::{Paths, oauth};
+use anyhow::{Context, Result, anyhow, bail};
+use futures::StreamExt;
+use jmap_client::client::{Client, Credentials};
+use jmap_client::core::query::{Filter, QueryResponse};
+use jmap_client::core::response::{EmailGetResponse, EmailSetResponse, IdentityGetResponse, MailboxGetResponse, MailboxSetResponse};
+use jmap_client::email::{Email, EmailAddress, Property};
+use jmap_client::event_source::PushNotification;
+use jmap_client::mailbox::Role;
+use jmap_client::{DataType, Get};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::time::{Instant, sleep, sleep_until};
+
+const GET_CHUNK: usize = 400;
+const QUERY_PAGE: usize = 1000;
+const BODY_BATCH: usize = 200;
+/// Upper bound for concurrent blob downloads (JMAP has one request per
+/// message); the server's advertised maxConcurrentRequests wins if lower.
+const PARALLEL_DOWNLOADS: usize = 16;
+const STATE_KEY: &str = "jmap.email";
+const VERIFIED_KEY: &str = "jmap.membership_verified";
+
+const HEADER_PROPS: [Property; 14] = [
+    Property::Id,
+    Property::MailboxIds,
+    Property::Keywords,
+    Property::ReceivedAt,
+    Property::SentAt,
+    Property::Size,
+    Property::From,
+    Property::To,
+    Property::Cc,
+    Property::Subject,
+    Property::MessageId,
+    Property::InReplyTo,
+    Property::References,
+    Property::Attachments,
+];
+
+pub async fn connect(acct: &Account, paths: &Paths) -> Result<Client> {
+    acct.require_mail()?;
+    crate::ensure_crypto();
+    let j = acct.jmap.as_ref().with_context(|| format!("account {} is not a JMAP account", acct.name))?;
+    let creds = match &acct.auth {
+        Auth::Password { .. } => Credentials::basic(&j.user, &crate::imap::password(acct).await?),
+        Auth::Token { .. } => Credentials::bearer(crate::imap::password(acct).await?),
+        Auth::Oauth2 { .. } => Credentials::bearer(oauth::access_token(acct, paths).await?),
+    };
+    let url = j.url.trim_end_matches('/');
+    let host = url.split("://").nth(1).and_then(|r| r.split(['/', ':']).next()).unwrap_or("").to_string();
+    let mut client = Client::new()
+        .credentials(creds)
+        .timeout(Duration::from_secs(120))
+        .follow_redirects([host])
+        .connect(url)
+        .await
+        .with_context(|| format!("connecting to JMAP server {url}"))?;
+    let mail_account = client.session().primary_accounts()
+        .find(|(cap, _)| cap.as_str() == "urn:ietf:params:jmap:mail")
+        .map(|(_, id)| id.clone()).context("JMAP session has no primary mail account")?;
+    client.set_default_account_id(mail_account);
+    require_capability(&client, "urn:ietf:params:jmap:mail")?;
+    Ok(client)
+}
+
+pub(crate) fn require_capability(client: &Client, capability: &str) -> Result<()> {
+    let session = client.session();
+    let supported = session.account(client.default_account_id())
+        .is_some_and(|account| account.capability(capability).is_some());
+    anyhow::ensure!(supported, "JMAP account does not advertise {capability}");
+    Ok(())
+}
+
+/// Declare only advertised JMAP capabilities because servers can reject unknown ones.
+fn req(client: &Client) -> jmap_client::core::request::Request<'_> {
+    let mut r = client.build();
+    let session = client.session();
+    let caps: std::collections::HashSet<&String> = session.capabilities().collect();
+    r.using.retain(|u| serde_json::to_value(u).ok().and_then(|v| v.as_str().map(|s| caps.contains(&s.to_string()))).unwrap_or(false));
+    r
+}
+
+async fn import(client: &Client, raw: Vec<u8>, mailbox: &str, keywords: &[&str], received_at: Option<i64>) -> Result<String> {
+    let blob = client.upload(None, raw, None).await?.take_blob_id();
+    let mut r = req(client);
+    let i = r.import_email().email(blob).mailbox_ids([mailbox]).keywords(keywords.iter().copied());
+    if let Some(t) = received_at {
+        i.received_at(t);
+    }
+    let id = i.create_id();
+    let e = r.send_single::<jmap_client::email::import::EmailImportResponse>().await?.created(&id)?;
+    Ok(e.id().context("server returned no email id")?.to_string())
+}
+
+async fn email_one(client: &Client, id: &str, props: &[Property]) -> Result<Option<Email<Get>>> {
+    Ok(get_emails(client, &[id.to_string()], props).await?.pop())
+}
+
+async fn email_update(client: &Client, id: &str, f: impl FnOnce(&mut Email<jmap_client::Set>)) -> Result<()> {
+    let mut r = req(client);
+    f(r.set_email().update(id));
+    check_set(&mut r.send_single::<EmailSetResponse>().await?, &[id.to_string()])
+}
+
+async fn email_destroy(client: &Client, id: &str) -> Result<()> {
+    let mut r = req(client);
+    r.set_email().destroy([id]);
+    Ok(r.send_single::<EmailSetResponse>().await?.destroyed(id)?)
+}
+
+/// Servers rate-limit (HTTP 429). Wait and retry instead of failing the sync.
+async fn patiently<T, F, Fut>(mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = jmap_client::Result<T>>,
+{
+    let mut wait = Duration::from_secs(1);
+    for _ in 0..8 {
+        match f().await {
+            Err(e) if e.to_string().contains("429") || e.to_string().contains("Too Many Requests") => {
+                sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+            r => return Ok(r?),
+        }
+    }
+    Ok(f().await?)
+}
+
+fn flags_of(keywords: &[&str]) -> u8 {
+    keywords.iter().fold(0, |acc, k| {
+        acc | match k.to_ascii_lowercase().as_str() {
+            "$seen" => store::SEEN,
+            "$forwarded" => store::FORWARDED,
+            "$answered" => store::ANSWERED,
+            "$flagged" => store::FLAGGED,
+            "$draft" => store::DRAFT,
+            _ => 0,
+        }
+    })
+}
+
+/// The keywords that are tags (not flags thurn keeps as bits), sorted.
+fn tags_of(keywords: &[&str]) -> String {
+    let mut v: Vec<&str> = keywords
+        .iter()
+        .copied()
+        .filter(|k| !["$seen", "$answered", "$flagged", "$draft", "$forwarded"].contains(&k.to_ascii_lowercase().as_str()))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.join(" ")
+}
+
+fn keywords_of(flags: u8) -> Vec<&'static str> {
+    [(store::SEEN, "$seen"), (store::ANSWERED, "$answered"), (store::FLAGGED, "$flagged"), (store::DRAFT, "$draft"), (store::FORWARDED, "$forwarded")]
+        .iter()
+        .filter(|(f, _)| flags & f != 0)
+        .map(|(_, k)| *k)
+        .collect()
+}
+
+fn header_of(e: &Email<Get>, uid: u32) -> Header {
+    let fmt = |a: &EmailAddress| match a.name() {
+        Some(n) if !n.is_empty() => format!("{n} <{}>", a.email()),
+        _ => a.email().to_string(),
+    };
+    let sender = e
+        .from()
+        .and_then(|f| f.first())
+        .map(|a| a.name().filter(|n| !n.is_empty()).unwrap_or(a.email()).to_string())
+        .unwrap_or_default();
+    let recipients = e.to().into_iter().flatten().chain(e.cc().into_iter().flatten()).map(fmt).collect::<Vec<_>>().join(", ");
+    Header {
+        uid,
+        date: crate::store::list_date(e.sent_at(), e.received_at()),
+        received: e.received_at().unwrap_or(0),
+        sender_addr: e.from().and_then(|f| f.first()).map(|a| a.email().to_string()).unwrap_or_default(),
+        attachments: e
+            .attachments()
+            .into_iter()
+            .flatten()
+            .map(|p| crate::store::AttInfo {
+                name: crate::attachments::safe_name(p.name().unwrap_or("")),
+                content_type: p.content_type().unwrap_or("application/octet-stream").to_ascii_lowercase(),
+                size: p.size() as u64,
+            })
+            .collect(),
+        sender,
+        recipients,
+        subject: e.subject().unwrap_or("").to_string(),
+        message_id: e.message_id().and_then(|m| m.first()).cloned(),
+        in_reply_to: e.in_reply_to().and_then(|ids| match ids { [id] => Some(id.clone()), _ => None }),
+        refs: {
+            let mut v: Vec<String> = e.references().map(|r| r.to_vec()).unwrap_or_default();
+            if let Some(irt) = e.in_reply_to().and_then(|r| r.last())
+                && !v.contains(irt)
+            {
+                v.push(irt.clone());
+            }
+            v.join(" ")
+        },
+        size: e.size() as u32,
+        flags: flags_of(&e.keywords()),
+        keywords: tags_of(&e.keywords()),
+    }
+}
+
+async fn get_emails(client: &Client, ids: &[String], props: &[Property]) -> Result<Vec<Email<Get>>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(client.page_size()) {
+        out.extend(client.get_page(chunk, props).await?.take_list());
+    }
+    Ok(out)
+}
+
+type EmailChanges = jmap_client::core::changes::ChangesResponse<Email<Get>>;
+
+trait EmailReader {
+    fn page_size(&self) -> usize { GET_CHUNK }
+    async fn changes(&self, state: &str) -> jmap_client::Result<EmailChanges>;
+    async fn get_page(&self, ids: &[String], props: &[Property]) -> Result<EmailGetResponse>;
+    async fn mailbox_ids(&self, mailbox: &str, since: Option<i64>) -> Result<Vec<String>>;
+}
+
+impl EmailReader for Client {
+    fn page_size(&self) -> usize {
+        self.session().core_capabilities().map_or(GET_CHUNK, |c| c.max_objects_in_get().clamp(1, GET_CHUNK))
+    }
+
+    async fn changes(&self, state: &str) -> jmap_client::Result<EmailChanges> {
+        let mut r = req(self);
+        r.changes_email(state).max_changes(GET_CHUNK);
+        r.send_single().await
+    }
+
+    async fn get_page(&self, ids: &[String], props: &[Property]) -> Result<EmailGetResponse> {
+        patiently(|| {
+            let mut r = req(self);
+            r.get_email().ids(ids.iter().cloned()).properties(props.iter().cloned());
+            r.send_single::<EmailGetResponse>()
+        }).await
+    }
+
+    /// All message ids in a mailbox (inside the window), newest first.
+    async fn mailbox_ids(&self, mailbox: &str, since: Option<i64>) -> Result<Vec<String>> {
+        consistent_listing(|position| {
+            let mut r = req(self);
+            let q = r.query_email();
+            match since {
+                Some(t) => q.filter(Filter::and([
+                    jmap_client::email::query::Filter::in_mailbox(mailbox),
+                    jmap_client::email::query::Filter::after(t),
+                ])),
+                None => q.filter(jmap_client::email::query::Filter::in_mailbox(mailbox)),
+            };
+            q.sort([jmap_client::email::query::Comparator::received_at().descending()])
+                .position(position as i32)
+                .limit(QUERY_PAGE);
+            async move { Ok(r.send_single::<QueryResponse>().await?) }
+        }).await
+    }
+
+}
+
+/// Full listings attempted before giving up on a mailbox that keeps changing.
+const LISTING_ATTEMPTS: usize = 3;
+
+/// Restart pagination when queryState changes. If retries run out, leave memberships intact until
+/// a consistent listing is available.
+async fn consistent_listing<F: Future<Output = Result<QueryResponse>>>(mut page: impl FnMut(usize) -> F) -> Result<Vec<String>> {
+    'attempt: for _ in 0..LISTING_ATTEMPTS {
+        let mut ids = Vec::new();
+        let mut query_state: Option<String> = None;
+        loop {
+            let resp = page(ids.len()).await?;
+            if *query_state.get_or_insert_with(|| resp.query_state().to_owned()) != resp.query_state() {
+                continue 'attempt;
+            }
+            let got = resp.ids();
+            ids.extend(got.iter().cloned());
+            if got.is_empty() || resp.limit().is_some_and(|limit| got.len() < limit) { return Ok(ids); }
+        }
+    }
+    anyhow::bail!("Mailbox listing kept changing during pagination ({LISTING_ATTEMPTS} attempts); will retry next sync")
+}
+
+/// Every mailbox on the server for the Subscriptions window: (name, mailbox
+/// id, subscribed).
+pub(crate) async fn all_mailboxes(acct: &Account, paths: &Paths) -> Result<Vec<(String, String, bool)>> {
+    let client = connect(acct, paths).await?;
+    let mut r = req(&client);
+    r.get_mailbox();
+    let boxes = r.send_single::<MailboxGetResponse>().await?.take_list();
+    let by_id: HashMap<&str, &jmap_client::mailbox::Mailbox<Get>> = boxes.iter().filter_map(|m| Some((m.id()?, m))).collect();
+    let mut out = vec![];
+    for m in &boxes {
+        let Some(id) = m.id() else { continue };
+        let mut parts = vec![m.name().unwrap_or("?").to_string()];
+        let mut cur = m.parent_id();
+        while let Some(p) = cur.and_then(|p| by_id.get(p)) {
+            parts.insert(0, p.name().unwrap_or("?").to_string());
+            cur = p.parent_id();
+            if parts.len() > 32 {
+                break;
+            }
+        }
+        let name = if m.role() == Role::Inbox { "INBOX".to_string() } else { parts.join("/") };
+        out.push((name, id.to_string(), m.is_subscribed() || m.role() == Role::Inbox));
+    }
+    Ok(out)
+}
+
+/// Subscribe or unsubscribe mailboxes (by mailbox id).
+pub(crate) async fn set_subscribed(acct: &Account, paths: &Paths, changes: &[(String, bool)]) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let client = connect(acct, paths).await?;
+    let mut r = req(&client);
+    let set = r.set_mailbox();
+    for (id, on) in changes {
+        set.update(id).is_subscribed(*on);
+    }
+    r.send_single::<jmap_client::core::response::MailboxSetResponse>().await?;
+    Ok(())
+}
+
+/// Mirror the mailbox list into folders. Returns (folder id, name, mailbox id), INBOX first.
+async fn sync_mailboxes(ctx: &Ctx, client: &Client, store: &mut Store) -> Result<Vec<(i64, String, String)>> {
+    let mut r = req(client);
+    r.get_mailbox();
+    let boxes = r.send_single::<MailboxGetResponse>().await?.take_list();
+    mirror_mailboxes(ctx, store, boxes)
+}
+
+fn mirror_mailboxes(ctx: &Ctx, store: &Store, boxes: Vec<jmap_client::mailbox::Mailbox<Get>>) -> Result<Vec<(i64, String, String)>> {
+    let locks = ctx.paths.data_dir.join("maildir-sync");
+    std::fs::create_dir_all(&locks)?;
+    let _lock = store::lock_account(&locks, &ctx.acct.name)?.context("Another Maildir update is in progress")?;
+    store.resume_jmap_renames()?;
+    let by_id: HashMap<&str, &jmap_client::mailbox::Mailbox<Get>> = boxes.iter().filter_map(|m| Some((m.id()?, m))).collect();
+    let path = |m: &jmap_client::mailbox::Mailbox<Get>| {
+        let mut parts = vec![m.name().unwrap_or("?").to_string()];
+        let mut cur = m.parent_id();
+        while let Some(p) = cur.and_then(|p| by_id.get(p)) {
+            parts.insert(0, p.name().unwrap_or("?").to_string());
+            cur = p.parent_id();
+            if parts.len() > 32 {
+                break;
+            }
+        }
+        parts.join("/")
+    };
+    let mut out = Vec::new();
+    let mut keep = Vec::new();
+    let named = |m: &jmap_client::mailbox::Mailbox<Get>| if m.role() == Role::Inbox { "INBOX".to_string() } else { path(m) };
+    // An explicit folder mapping overrides the role reported by the server.
+    let roles: Vec<(String, Option<&str>)> = boxes
+        .iter()
+        .map(|m| {
+            let name = named(m);
+            let special = match m.role() {
+                Role::Inbox => Some("inbox"),
+                Role::Sent => Some("sent"),
+                Role::Drafts => Some("drafts"),
+                Role::Trash => Some("trash"),
+                Role::Junk => Some("junk"),
+                Role::Archive => Some("archive"),
+                _ => None,
+            };
+            let role = ctx.acct.folders.role(&name, special);
+            (name, role)
+        })
+        .collect();
+    // Apply the subscription filter consistently to display and sync.
+    let subscribed: std::collections::HashSet<String> = boxes.iter().filter(|m| m.is_subscribed()).map(named).collect();
+    let skip = if crate::actions::subscribed_only(store, &ctx.acct.name) { crate::actions::unsubscribed(&roles, &subscribed) } else { Default::default() };
+    let names: HashMap<_, _> = boxes.iter().zip(&roles).filter_map(|(m, (name, _))| Some((m.id()?, name.as_str()))).collect();
+    anyhow::ensure!(names.len() == boxes.len(), "Mailbox/get returned missing or duplicate mailbox IDs");
+    let paths: HashSet<_> = names.values().map(|name| crate::maildir::folder_dir(&ctx.acct.name, name, Some("/"))).collect();
+    anyhow::ensure!(paths.len() == boxes.len(), "Multiple JMAP mailboxes map to the same Maildir");
+    // A new mailbox may reuse a deleted mailbox's name. Retire its old ID
+    // before resolving renames or looking up any new folder by name.
+    let retired: HashSet<_> = store.remote_folders(&ctx.acct.name)?.into_iter()
+        .filter(|(_, _, rid)| !names.contains_key(rid.as_str())).map(|(fid, _, _)| fid).collect();
+    if !retired.is_empty() {
+        let remaining: Vec<_> = store.folders()?.into_iter()
+            .filter(|f| f.account == ctx.acct.name && !retired.contains(&f.id)).map(|f| f.id).collect();
+        store.retain_folders(&ctx.acct.name, &remaining, &HashSet::new())?;
+    }
+    store.rename_jmap_folders(&ctx.acct.name, &names)?;
+    for (m, (name, special)) in boxes.iter().zip(&roles) {
+        let Some(id) = m.id() else { continue };
+        if ctx.acct.sync.exclude.contains(name) || skip.contains(name.as_str()) {
+            continue;
+        }
+        let fid = store.upsert_folder(&ctx.acct.name, name, Some("/"), *special, true)?;
+        store.set_folder_remote(fid, id)?;
+        keep.push(fid);
+        out.push((fid, name.clone(), id.to_string()));
+    }
+    store.retain_folders(&ctx.acct.name, &keep, &skip)?;  // Unsubscribing preserves locally cached mail.
+    out.sort_by_key(|(_, n, _)| n != "INBOX");
+    Ok(out)
+}
+
+/// Bring the index up to date: full listing the first time, then only what
+/// changed since the saved state.
+async fn sync_emails<R: Remote>(
+    ctx: &Ctx,
+    client: &impl EmailReader,
+    remote: &mut R,
+    store: &mut Store,
+    folders: &[(i64, String, String)],
+) -> Result<()> {
+    let acct = &ctx.acct.name;
+    let state = match store.state(acct, STATE_KEY)? {
+        Some(s) if store.state(acct, VERIFIED_KEY)?.is_some() => s,
+        _ => return full_sync(ctx, client, remote, store, folders).await,
+    };
+    let fid_of: HashMap<&str, i64> = folders.iter().map(|(f, _, m)| (m.as_str(), *f)).collect();
+    let mut state = state;
+    loop {
+        let ch = match client.changes(&state).await {
+            Ok(ch) => ch,
+            Err(jmap_client::Error::Method(e)) if *e.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges => {
+                ctx.status("server can't list changes since last sync; full resync");
+                return full_sync(ctx, client, remote, store, folders).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut updates = EmailUpdates::default();
+        for rid in ch.destroyed() {
+            remove_email(ctx, store, rid)?;
+        }
+        let ids: Vec<String> = ch.created().iter().chain(ch.updated()).cloned().collect();
+        for chunk in ids.chunks(client.page_size()) {
+            let page = client.get_page(chunk, &HEADER_PROPS).await?;
+            updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
+        }
+        updates.merge(ctx, remote, store, folders).await?;
+        state = ch.new_state().to_string();
+        store.set_state(acct, STATE_KEY, Some(&state))?;
+        if !ch.has_more_changes() {
+            break;
+        }
+    }
+    // Local flag changes (UI or another Maildir client) not yet pushed.
+    for (fid, name, mbid) in folders {
+        // List new mailboxes in full because Email/changes omits unchanged messages.
+        if store.folder_state(*fid)?.uidvalidity == 0 {
+            if ctx.acct.sync.headers == Window::None {
+                mark_listed(store, *fid)?;
+            } else {
+                list_mailbox(ctx, client, store, *fid, name, mbid, ctx.acct.sync.headers.since()).await?;
+            }
+        }
+        let pushes = store.merge_flags(*fid, &[])?;
+        if !pushes.is_empty() {
+            push_flags(remote, store, *fid, name, &pushes).await?;
+        }
+        let pushes = store.merge_keywords(*fid, &[])?;
+        if !pushes.is_empty() {
+            crate::sync::push_keywords(remote, store, *fid, name, &pushes).await?;
+        }
+    }
+    store.flush()?;
+    Ok(())
+}
+
+/// Use a nonzero UIDVALIDITY sentinel to mark a completed JMAP listing for the Maildir scanner.
+fn mark_listed(store: &Store, fid: i64) -> Result<()> {
+    let mut st = store.folder_state(fid)?;
+    if st.uidvalidity == 0 {
+        st.uidvalidity = 1;
+        store.set_folder_state(fid, st)?;
+    }
+    Ok(())
+}
+
+/// Reconcile the current window plus any older messages already in the cache.
+async fn full_sync<R: Remote>(ctx: &Ctx, client: &impl EmailReader, remote: &mut R, store: &mut Store,
+                              folders: &[(i64, String, String)]) -> Result<()> {
+    let since = match ctx.acct.sync.headers {
+        Window::None => return Ok(()),
+        w => w.since(),
+    };
+    // Capture the baseline before listing. Publish it only after every request,
+    // local change and flag push succeeds. Later changes replay from this point.
+    let state = client.get_page(&[], &[Property::Id]).await?.state().to_owned();
+    let cached = store.remote_email_ids(&ctx.acct.name)?;
+    let fid_of = folders.iter().map(|(f, _, m)| (m.as_str(), *f)).collect();
+    let mut new_ids = HashSet::new();
+    let mut fresh = Vec::new();
+    let mut updates = EmailUpdates::default();
+    for (fid, name, mbid) in folders {
+        if store.folder_state(*fid)?.uidvalidity == 0 {
+            fresh.push(*fid);
+        }
+        let ids = client.mailbox_ids(mbid, since).await?;
+        let ids: Vec<_> = ids.into_iter().filter(|id| !cached.contains(id) && new_ids.insert(id.clone())).collect();
+        for chunk in ids.chunks(client.page_size()) {
+            let page = client.get_page(chunk, &HEADER_PROPS).await?;
+            updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
+        }
+        ctx.status(format!("{name}: listed"));
+    }
+    // Absence from a date-limited query does not establish deletion. Request
+    // current memberships and keywords, fetching headers only for new rows.
+    let cached: Vec<_> = cached.into_iter().collect();
+    for chunk in cached.chunks(client.page_size()) {
+        let page = client.get_page(chunk, &[Property::Id, Property::MailboxIds, Property::Keywords]).await?;
+        let need_headers = updates.apply_page(ctx, store, &fid_of, chunk, page, false)?;
+        if !need_headers.is_empty() {
+            let page = client.get_page(&need_headers, &HEADER_PROPS).await?;
+            updates.apply_page(ctx, store, &fid_of, &need_headers, page, true)?;
+        }
+    }
+    for fid in fresh {
+        store.relink(fid)?;
+        mark_listed(store, fid)?;
+    }
+    updates.merge(ctx, remote, store, folders).await?;
+    store.flush()?;
+    store.transaction(|s| {
+        s.set_state(&ctx.acct.name, STATE_KEY, Some(&state))?;
+        // One complete pass also repairs folders left partly populated by earlier releases.
+        s.set_state(&ctx.acct.name, VERIFIED_KEY, Some("1"))
+    })
+}
+
+#[derive(Default)]
+struct EmailUpdates {
+    flags: HashMap<i64, Vec<(u32, u8)>>,
+    tags: HashMap<i64, Vec<(u32, String)>>,
+}
+
+fn remove_email(ctx: &Ctx, store: &mut Store, rid: &str) -> Result<()> {
+    for (fid, uid) in store.rows_for_rid(&ctx.acct.name, rid)? {
+        store.delete_uids(fid, &[uid])?;
+        ctx.send(Event::Changed(fid));
+    }
+    store.forget_remote_id(&ctx.acct.name, rid)
+}
+
+fn validate_page(ids: &[String], page: &EmailGetResponse) -> Result<()> {
+    let mut expected: HashSet<_> = ids.iter().map(String::as_str).collect();
+    for rid in page.not_found() {
+        anyhow::ensure!(expected.remove(rid.as_str()), "Unexpected Email/get notFound ID");
+    }
+    for email in page.list() {
+        let rid = email.id().context("Missing Email/get ID")?;
+        anyhow::ensure!(expected.remove(rid), "Unexpected Email/get ID");
+        anyhow::ensure!(!email.mailbox_ids().is_empty(), "Missing mailbox memberships for {rid}");
+    }
+    anyhow::ensure!(expected.is_empty(), "Incomplete Email/get response");
+    Ok(())
+}
+
+impl EmailUpdates {
+    /// A membership-only response can remove rows or refresh their flags.
+    /// Defer an email with a new membership until its headers are available.
+    fn apply_page(&mut self, ctx: &Ctx, store: &mut Store, folders: &HashMap<&str, i64>,
+                  ids: &[String], mut page: EmailGetResponse, headers: bool) -> Result<Vec<String>> {
+        validate_page(ids, &page)?;
+        for rid in page.not_found() { remove_email(ctx, store, rid)?; }
+        let mut removed = Vec::new();
+        let mut need_headers = Vec::new();
+        let mut added: HashMap<i64, Vec<Header>> = HashMap::new();
+        for email in page.take_list() {
+            let rid = email.id().context("Missing Email/get ID")?;
+            let memberships = email.mailbox_ids();
+            let want: Vec<_> = memberships.into_iter().filter_map(|m| folders.get(m).copied()).collect();
+            let have = store.rows_for_rid(&ctx.acct.name, rid)?;
+            if !headers && want.iter().any(|fid| !have.iter().any(|(f, _)| f == fid)) {
+                need_headers.push(rid.to_owned());
+                continue;
+            }
+            for (fid, uid) in &have {
+                if !want.contains(fid) {
+                    removed.push((*fid, *uid));
+                }
+            }
+            for fid in want {
+                if let Some((_, uid)) = have.iter().find(|(f, _)| *f == fid) {
+                    self.flags.entry(fid).or_default().push((*uid, flags_of(&email.keywords())));
+                    self.tags.entry(fid).or_default().push((*uid, tags_of(&email.keywords())));
+                } else {
+                    let uid = store.uid_for(fid, rid)?;
+                    added.entry(fid).or_default().push(header_of(&email, uid));
+                }
+            }
+        }
+        for (fid, headers) in added {
+            store.insert_headers(fid, &headers)?;
+            ctx.send(Event::Changed(fid));
+        }
+        // Index new memberships first. An interrupted retry can still find an
+        // older message by its cached ID even when it moved outside the window.
+        for (fid, uid) in removed {
+            store.delete_uids(fid, &[uid])?;
+            store.drop_rid(fid, uid)?;
+            ctx.send(Event::Changed(fid));
+        }
+        Ok(need_headers)
+    }
+
+    async fn merge<R: Remote>(mut self, ctx: &Ctx, remote: &mut R, store: &mut Store,
+                              folders: &[(i64, String, String)]) -> Result<()> {
+        for (fid, name, _) in folders {
+            if let Some(tags) = self.tags.remove(fid) {
+                let pushes = store.merge_keywords(*fid, &tags)?;
+                crate::sync::push_keywords(remote, store, *fid, name, &pushes).await?;
+            }
+            if let Some(flags) = self.flags.remove(fid) {
+                let pushes = store.merge_flags(*fid, &flags)?;
+                push_flags(remote, store, *fid, name, &pushes).await?;
+                ctx.send(Event::Changed(*fid));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Populate a newly included mailbox and relink its pre-existing Maildir files.
+async fn list_mailbox(ctx: &Ctx, client: &impl EmailReader, store: &mut Store, fid: i64, name: &str,
+                      mbid: &str, since: Option<i64>) -> Result<()> {
+    let ids = client.mailbox_ids(mbid, since).await?;
+    let total = ids.len();
+    for (n, chunk) in ids.chunks(client.page_size()).enumerate() {
+        let mut page = client.get_page(chunk, &HEADER_PROPS).await?;
+        validate_page(chunk, &page)?;
+        let emails = page.take_list();
+        let mut headers = Vec::with_capacity(emails.len());
+        for e in &emails {
+            if e.mailbox_ids().contains(&mbid) && let Some(rid) = e.id() {
+                headers.push(header_of(e, store.uid_for(fid, rid)?));
+            }
+        }
+        store.insert_headers(fid, &headers)?;
+        if total > client.page_size() {
+            ctx.status(format!("{name}: headers {}/{total}", n * client.page_size() + chunk.len()));
+        }
+        ctx.send(Event::Changed(fid));
+    }
+    if total > 0 {
+        store.relink(fid)?;
+    }
+    mark_listed(store, fid)
+}
+
+/// Reuse the HTTP client across blob downloads to avoid a TLS handshake per message.
+pub(crate) struct Downloader {
+    http: reqwest::Client,
+    template: String,
+    account: String,
+    /// The server's maxConcurrentRequests (RFC 8620), capped by ours.
+    pub(crate) parallel: usize,
+}
+
+impl Downloader {
+    pub(crate) fn new(client: &Client) -> Result<Self> {
+        let mut headers = client.headers().clone();
+        headers.remove(reqwest::header::CONTENT_TYPE);
+        Ok(Self {
+            http: reqwest::Client::builder().default_headers(headers).timeout(Duration::from_secs(300)).build()?,
+            template: client.session().download_url().to_string(),
+            account: client.default_account_id().to_string(),
+            parallel: client
+                .session()
+                .core_capabilities()
+                .map(|c| c.max_concurrent_requests())
+                .filter(|n| *n > 0)
+                .unwrap_or(1)
+                .min(PARALLEL_DOWNLOADS),
+        })
+    }
+
+    pub(crate) async fn get(&self, blob: &str) -> Result<Vec<u8>> {
+        let url = self
+            .template
+            .replace("{accountId}", &self.account)
+            .replace("{blobId}", blob)
+            .replace("{name}", "message.eml")
+            .replace("{type}", "message%2Frfc822");
+        let mut wait = Duration::from_secs(1);
+        for attempt in 0..8 {
+            let resp = self.http.get(&url).send().await?;
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 7 {
+                sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+                continue;
+            }
+            if resp.status() == reqwest::StatusCode::BAD_REQUEST && attempt < 7 {
+                // Back off when JMAP reports a concurrency or request limit.
+                let body = resp.text().await.unwrap_or_default();
+                if body.contains("error:limit") {
+                    sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(60));
+                    continue;
+                }
+                anyhow::bail!("download failed (400): {body}");
+            }
+            let resp = resp.error_for_status()?;
+            return Ok(resp.bytes().await?.to_vec());
+        }
+        unreachable!()
+    }
+}
+
+fn base64_lines(raw: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    let enc = base64::engine::general_purpose::STANDARD.encode(raw);
+    let mut out = Vec::with_capacity(enc.len() + enc.len() / 38);
+    for chunk in enc.as_bytes().chunks(76) {
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// Return whole-message downloads separately from assembled partials. Re-encode decoded leaves as
+/// base64. Use raw JSON because multipart sizes can be null.
+async fn without_attachments(
+    client: &Client,
+    dl: &Downloader,
+    rids: &[String],
+    uid_of: &HashMap<String, u32>,
+    limit: u64,
+) -> Result<(Vec<(u32, String)>, Vec<(u32, Vec<u8>)>)> {
+    use crate::partial::{Node, Path};
+    use serde_json::{Value, json};
+    struct Part {
+        blob: Option<String>,
+        headers: Vec<u8>,
+    }
+    fn headers_of(v: &Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        for h in v["headers"].as_array().into_iter().flatten() {
+            out.extend_from_slice(h["name"].as_str().unwrap_or("").as_bytes());
+            out.push(b':');
+            out.extend_from_slice(h["value"].as_str().unwrap_or("").as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+    fn walk(v: &Value, path: &mut Path, parts: &mut HashMap<Path, Part>) -> Node {
+        parts.insert(path.clone(), Part { blob: v["blobId"].as_str().map(str::to_string), headers: headers_of(v) });
+        let ty = v["type"].as_str().unwrap_or("text/plain").to_ascii_lowercase();
+        match v["subParts"].as_array() {
+            Some(subs) if ty.starts_with("multipart/") => {
+                let boundary = v["headers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("content-type")))
+                    .and_then(|h| {
+                        let v = h["value"].as_str()?;
+                        let at = v.to_ascii_lowercase().find("boundary=")? + 9;
+                        let rest = &v[at..];
+                        Some(match rest.strip_prefix('"') {
+                            Some(q) => q.split('"').next().unwrap_or("").to_string(),
+                            None => rest.split(|c: char| c == ';' || c.is_whitespace()).next().unwrap_or("").to_string(),
+                        })
+                    })
+                    .unwrap_or_default();
+                let mut children = vec![];
+                for (i, c) in subs.iter().enumerate() {
+                    path.push(i as u32 + 1);
+                    children.push(walk(c, path, parts));
+                    path.pop();
+                }
+                Node::Multipart { boundary, children }
+            }
+            _ => Node::Leaf {
+                content_type: ty,
+                attachment: v["disposition"].as_str().is_some_and(|d| d.eq_ignore_ascii_case("attachment")),
+                size: v["size"].as_u64().unwrap_or(0),
+            },
+        }
+    }
+
+    let api_url = client.session().api_url().to_string();
+    let using: Vec<String> = req(client).using.iter().filter_map(|u| serde_json::to_value(u).ok()?.as_str().map(str::to_string)).collect();
+    let mut whole = vec![];
+    let mut done = vec![];
+    for chunk in rids.chunks(GET_CHUNK) {
+        let body = json!({
+            "using": using,
+            "methodCalls": [["Email/get", {
+                "accountId": dl.account,
+                "ids": chunk,
+                "properties": ["id", "blobId", "messageId", "bodyStructure"],
+                "bodyProperties": ["partId", "blobId", "size", "headers", "type", "disposition", "subParts"],
+            }, "0"]],
+        });
+        let bytes = dl
+            .http
+            .post(&api_url)
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&body)?)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let resp: Value = serde_json::from_slice(&bytes)?;
+        let call = &resp["methodResponses"][0];
+        if call[0] != "Email/get" {
+            anyhow::bail!("Email/get failed: {}", call[1]);
+        }
+        for e in call[1]["list"].as_array().into_iter().flatten() {
+            let (Some(rid), Some(blob)) = (e["id"].as_str(), e["blobId"].as_str()) else { continue };
+            let Some(&uid) = uid_of.get(rid) else { continue };
+            let mut parts = HashMap::new();
+            if e["bodyStructure"].is_null() {
+                whole.push((uid, blob.to_string()));
+                continue;
+            }
+            let root = walk(&e["bodyStructure"], &mut vec![], &mut parts);
+            let Some(omit) = crate::partial::plan(&root, limit) else {
+                whole.push((uid, blob.to_string()));
+                continue;
+            };
+            let keep: Vec<(Path, String)> = crate::partial::sections(&root, &omit)
+                .into_iter()
+                .filter(|(_, mime)| !*mime)
+                .filter_map(|(p, _)| Some((p.clone(), parts.get(&p)?.blob.clone()?)))
+                .collect();
+            let bodies: HashMap<Path, Vec<u8>> = futures::stream::iter(keep)
+                .map(|(p, b)| async move { dl.get(&b).await.map(|raw| (p, raw)) })
+                .buffer_unordered(dl.parallel)
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<_>>()?;
+            let kept: std::collections::HashSet<Path> = bodies.keys().cloned().collect();
+            let mime = |p: &[u32]| -> Option<Vec<u8>> {
+                let h = &parts.get(p)?.headers;
+                if !kept.contains(p) {
+                    return Some(h.clone());
+                }
+                // JMAP returns decoded bytes. Restore the transfer encoding for the reconstructed
+                // MIME part.
+                let text = String::from_utf8_lossy(h);
+                let mut out: Vec<u8> = text
+                    .split("\r\n")
+                    .filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("content-transfer-encoding:"))
+                    .flat_map(|l| [l.as_bytes(), b"\r\n"].concat())
+                    .collect();
+                out.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n\r\n");
+                Some(out)
+            };
+            let body = |p: &[u32]| bodies.get(p).map(|b| base64_lines(b));
+            let message_id = e["messageId"][0].as_str().unwrap_or(rid).to_string();
+            // RFC 8621 uses the message headers for the root body part.
+            let header = parts.get(&Vec::<u32>::new()).map(|p| p.headers.clone()).unwrap_or_default();
+            match crate::partial::assemble(&header, &root, &omit, &message_id, &mime, &body) {
+                Some(raw) => done.push((uid, raw)),
+                None => whole.push((uid, blob.to_string())),
+            }
+        }
+    }
+    Ok((whole, done))
+}
+
+/// Download one batch of missing bodies for a folder; returns how many.
+async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut Store, fid: i64, name: &str) -> Result<usize> {
+    let policy = &ctx.acct.sync;
+    let missing = store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH)?;
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let mut rids = Vec::new();
+    let mut uid_of = HashMap::new();
+    for (uid, _) in &missing {
+        if let Some(rid) = store.rid_for(fid, *uid)? {
+            uid_of.insert(rid.clone(), *uid);
+            rids.push(rid);
+        }
+    }
+    ctx.status(format!("{name}: downloading {} messages", missing.len()));
+    let (wanted, partial) = match policy.attachments {
+        crate::config::Attachments::All => (
+            get_emails(client, &rids, &[Property::Id, Property::BlobId])
+                .await?
+                .iter()
+                .filter_map(|e| Some((*uid_of.get(e.id()?)?, e.blob_id()?.to_string())))
+                .collect(),
+            vec![],
+        ),
+        crate::config::Attachments::UpTo(limit) => without_attachments(client, dl, &rids, &uid_of, limit).await?,
+    };
+    // One HTTP request per message: run several at once.
+    let bodies: Vec<(u32, Vec<u8>)> = futures::stream::iter(wanted)
+        .map(|(uid, blob)| async move { dl.get(&blob).await.map(|raw| (uid, raw)) })
+        .buffer_unordered(dl.parallel)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<_>>()?;
+    let got = store.transaction(|s| {
+        let mut got = std::collections::HashSet::new();
+        for (uid, raw) in &bodies {
+            s.store_body(fid, *uid, raw)?;
+            got.insert(*uid);
+        }
+        for (uid, raw) in &partial {
+            s.store_partial(fid, *uid, raw)?;
+            got.insert(*uid);
+        }
+        Ok(got)
+    })?;
+    store.flush()?;
+    let skipped: Vec<u32> = missing.iter().map(|(u, _)| *u).filter(|u| !got.contains(u)).collect();
+    store.mark_body_unavailable(fid, &skipped)?;
+    ctx.send(Event::Changed(fid));
+    Ok(missing.len())
+}
+
+/// Server writes for local changes. Keeps its own index connection for
+/// folder → mailbox and uid → email id lookups.
+pub(crate) struct JmapRemote {
+    client: Client,
+    store: Store,
+    account: String,
+}
+
+impl JmapRemote {
+    /// The whole message, exactly as the server has it.
+    pub(crate) async fn fetch_full(&mut self, fid: i64, uid: u32) -> Result<Vec<u8>> {
+        let rid = self.rid(fid, uid)?;
+        let e = email_one(&self.client, &rid, &[Property::Id, Property::BlobId]).await?.context("message is gone on the server")?;
+        Downloader::new(&self.client)?.get(e.blob_id().context("no blob id")?).await
+    }
+
+    pub(crate) async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
+        Ok(Self { client: connect(acct, paths).await?, store: Store::open(paths)?, account: acct.name.clone() })
+    }
+
+    fn mailbox(&self, folder: &str) -> Result<(i64, String)> {
+        self.store
+            .remote_folders(&self.account)?
+            .into_iter()
+            .find(|(_, n, _)| n == folder)
+            .map(|(f, _, m)| (f, m))
+            .with_context(|| format!("unknown mailbox {folder}"))
+    }
+
+    fn rid(&self, fid: i64, uid: u32) -> Result<String> {
+        self.store.rid_for(fid, uid)?.with_context(|| format!("no JMAP id for message {uid}"))
+    }
+}
+
+fn check_set(resp: &mut EmailSetResponse, ids: &[String]) -> Result<()> {
+    for id in ids {
+        resp.updated(id).map_err(|e| anyhow!("server refused change to {id}: {e}"))?;
+    }
+    Ok(())
+}
+
+impl crate::sync::IndexedRemote for JmapRemote {
+    async fn connect(acct: &Account, paths: &Paths) -> Result<Self> { Self::connect(acct, paths).await }
+}
+
+impl Remote for JmapRemote {
+    async fn fetch_message(&mut self, _folder: &str, fid: i64, uid: u32) -> Result<Vec<u8>> {
+        self.fetch_full(fid, uid).await
+    }
+
+    async fn store_flags(&mut self, folder: &str, uids: &[u32], add: u8, rem: u8) -> Result<()> {
+        let (fid, _) = self.mailbox(folder)?;
+        let rids = uids.iter().map(|u| self.rid(fid, *u)).collect::<Result<Vec<_>>>()?;
+        let mut r = req(&self.client);
+        let set = r.set_email();
+        for rid in &rids {
+            let u = set.update(rid);
+            for k in keywords_of(add) {
+                u.keyword(k, true);
+            }
+            for k in keywords_of(rem) {
+                u.keyword(k, false);
+            }
+        }
+        check_set(&mut r.send_single::<EmailSetResponse>().await?, &rids)
+    }
+
+    async fn move_msg(&mut self, from: &str, uid: u32, to: &str) -> Result<()> {
+        let (fid, from_mb) = self.mailbox(from)?;
+        let (_, to_mb) = self.mailbox(to)?;
+        let rid = self.rid(fid, uid)?;
+        let mut r = req(&self.client);
+        r.set_email().update(&rid).mailbox_id(&from_mb, false).mailbox_id(&to_mb, true);
+        check_set(&mut r.send_single::<EmailSetResponse>().await?, &[rid])
+    }
+
+    async fn delete_msg(&mut self, folder: &str, uid: u32) -> Result<()> {
+        let (fid, mb) = self.mailbox(folder)?;
+        let rid = self.rid(fid, uid)?;
+        match email_one(&self.client, &rid, &[Property::Id, Property::MailboxIds]).await? {
+            Some(e) if e.mailbox_ids().len() > 1 => {
+                // Preserve memberships in other mailboxes when removing this one.
+                email_update(&self.client, &rid, |u| {
+                    u.mailbox_id(&mb, false);
+                })
+                .await?;
+            }
+            Some(_) => email_destroy(&self.client, &rid).await?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    async fn store_keywords(&mut self, folder: &str, uids: &[u32], add: &[String], rem: &[String]) -> Result<()> {
+        let (fid, _) = self.mailbox(folder)?;
+        let rids = uids.iter().map(|u| self.rid(fid, *u)).collect::<Result<Vec<_>>>()?;
+        let mut r = req(&self.client);
+        let set = r.set_email();
+        for rid in &rids {
+            let u = set.update(rid);
+            for k in add {
+                u.keyword(k, true);
+            }
+            for k in rem {
+                u.keyword(k, false);
+            }
+        }
+        check_set(&mut r.send_single::<EmailSetResponse>().await?, &rids)
+    }
+
+    async fn delete_msgs(&mut self, folder: &str, uids: &[u32]) -> Result<()> {
+        for u in uids {
+            self.delete_msg(folder, *u).await?;
+        }
+        Ok(())
+    }
+
+    /// Subscribe newly created mailboxes so the default filtered view includes them.
+    async fn create_folder(&mut self, parent: Option<&str>, name: &str, _full: &str) -> Result<()> {
+        let parent = parent.map(|p| self.mailbox(p)).transpose()?.map(|(_, id)| id);
+        let mut r = req(&self.client);
+        let id = jmap_client::core::set::SetObject::create_id(r.set_mailbox().create().name(name).parent_id(parent).is_subscribed(true)).context("mailbox create id")?;
+        r.send_single::<MailboxSetResponse>().await?.created(&id)?;
+        Ok(())
+    }
+
+    async fn rename_folder(&mut self, folder: &str, name: &str, _full: &str) -> Result<()> {
+        let (_, id) = self.mailbox(folder)?;
+        let mut r = req(&self.client);
+        r.set_mailbox().update(&id).name(name);
+        r.send_single::<MailboxSetResponse>().await?.updated(&id)?;
+        Ok(())
+    }
+
+    async fn delete_folder(&mut self, folder: &str) -> Result<()> {
+        let (_, id) = self.mailbox(folder)?;
+        let mut r = req(&self.client);
+        r.set_mailbox().destroy([&id]).arguments().on_destroy_remove_emails(true);  // Deleting the mailbox also removes its messages after UI confirmation.
+        r.send_single::<MailboxSetResponse>().await?.destroyed(&id)?;
+        Ok(())
+    }
+
+    async fn append(&mut self, folder: &str, raw: &[u8], flags: u8, date: i64) -> Result<()> {
+        let (_, mb) = self.mailbox(folder)?;
+        import(&self.client, raw.to_vec(), &mb, &keywords_of(flags), (date > 0).then_some(date)).await?;
+        Ok(())
+    }
+}
+
+
+pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: bool) {
+    let mut attempt = 0;
+    loop {
+        match run_syncer(&ctx, &mut kicks, once, &mut attempt).await {
+            Ok(()) => {
+                ctx.send(Event::Done(ctx.acct.name.clone()));
+                return;
+            }
+            Err(e) => {
+                ctx.error(format!("{e:#}"));
+                if once {
+                    ctx.send(Event::Done(ctx.acct.name.clone()));
+                    return;
+                }
+                sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+        }
+    }
+}
+
+async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, attempt: &mut u32) -> Result<()> {
+    ctx.status("connecting (JMAP)");
+    let client = connect(&ctx.acct, &ctx.paths).await?;
+    let mut remote = JmapRemote { client: connect(&ctx.acct, &ctx.paths).await?, store: Store::open(&ctx.paths)?, account: ctx.acct.name.clone() };
+    let mut store = Store::open(&ctx.paths)?;
+    let downloader = Downloader::new(&client)?;
+    loop {
+        let folders = sync_mailboxes(ctx, &client, &mut store).await?;
+        ctx.send(Event::Folders);
+        push_local(ctx, &mut remote, &mut store).await?;
+        sync_emails(ctx, &client, &mut remote, &mut store, &folders).await?;
+        crate::actions::apply_blocked(&mut remote, &mut store, &ctx.acct.name).await;
+        crate::rules::apply_new(&mut remote, &mut store, &ctx.paths, &ctx.acct.name).await;
+
+        // Bodies, newest first, folder by folder; a push interrupts.
+        let mut interrupted = false;
+        'bodies: for (fid, name, _) in &folders {
+            while fetch_bodies(ctx, &client, &downloader, &mut store, *fid, name).await? > 0 {
+                if !kicks.is_empty() {
+                    interrupted = true;
+                    break 'bodies;
+                }
+            }
+        }
+        if !interrupted {
+            *attempt = 0;
+            ctx.status("up to date");
+            if once {
+                return Ok(());
+            }
+            // Push (EventSource) or the Maildir watcher wakes us; poll as a fallback.
+            let deadline = Instant::now() + ctx.acct.sync.poll_interval;
+            tokio::select! {
+                k = kicks.recv() => if k.is_none() { return Ok(()) },
+                _ = sleep_until(deadline) => {}
+            }
+        }
+        while kicks.try_recv().is_ok() {}
+    }
+}
+
+/// EventSource: one connection, every folder. Each state change wakes the syncer.
+pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
+    let mut attempt = 0;
+    loop {
+        if let Err(e) = run_pusher(&ctx, &kick, &mut attempt).await {
+            ctx.status(format!("push interrupted: {e:#}"));
+        }
+        if kick.is_closed() {
+            return;
+        }
+        sleep(backoff(attempt)).await;
+        attempt += 1;
+    }
+}
+
+async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32) -> Result<()> {
+    let client = connect(&ctx.acct, &ctx.paths).await?;
+    let mut stream = client.event_source(Some([DataType::Email, DataType::Mailbox]), false, Some(60), None).await?;
+    *attempt = 0;
+    while let Some(n) = stream.next().await {
+        if let PushNotification::StateChange(_) = n?
+            && kick.send(Kick::All).is_err() {
+                return Ok(());
+            }
+    }
+    bail!("event stream closed")
+}
+
+pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSender<Kick>) {
+    let mut store = match Store::open(&ctx.paths) {
+        Ok(s) => s,
+        Err(e) => return ctx.error(e),
+    };
+    let mut remote: Option<R> = None;
+    while let Some(cmd) = rx.recv().await {
+        let r = match cmd {
+            Cmd::Transmit(built) => crate::send::transmit(&ctx.acct, &ctx.paths, &built)
+                .await
+                .map(|_| ctx.status(format!("redirected to {}", built.recipients.join(", "))))
+                .map_err(|e| e.context("not sent")),
+            Cmd::Compose { draft, action, reply } => {
+                crate::sync::finish_compose(&ctx, &mut store, *draft, action, reply, &kick).await;
+                Ok(())
+            }
+            Cmd::ServerSearch(words) => {
+                ctx.status("searching the server…");
+                match crate::search::server(&ctx.acct, &ctx.paths, &words).await {
+                    Ok(ids) => {
+                        ctx.status(format!("server: {} matches", ids.len()));
+                        ctx.send(Event::Found(ids));
+                        Ok(())
+                    }
+                    Err(e) => Err(e.context("server search")),
+                }
+            }
+            Cmd::Act { id, target } => {
+                let fid = store.folder_of(id).ok().flatten();
+                let r = async {
+                    if remote.is_none() {
+                        remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
+                    }
+                    crate::actions::apply(remote.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target).await
+                }
+                .await;
+                if let Some(f) = fid {
+                    ctx.send(Event::Changed(f));
+                }
+                r.map(|msg| ctx.status(msg))
+            }
+            Cmd::Folder(op) => {
+                let r = async {
+                    if remote.is_none() {
+                        remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
+                    }
+                    crate::actions::folder_op(remote.as_mut().unwrap(), &mut store, &ctx.acct.name, &op).await
+                }
+                .await;
+                ctx.send(Event::Folders);
+                let _ = kick.send(Kick::All);
+                r.map(|msg| ctx.status(msg))
+            }
+            cmd => handle(&ctx, &mut store, &mut remote, &cmd).await,
+        };
+        if let Err(e) = r {
+            remote = None;
+            ctx.error(format!("{e:#}"));
+        }
+    }
+}
+
+async fn handle<R: crate::sync::IndexedRemote>(ctx: &Ctx, store: &mut Store, remote: &mut Option<R>, cmd: &Cmd) -> Result<()> {
+    let id = match cmd {
+        Cmd::FetchBody(id) | Cmd::Complete(id) | Cmd::SetFlag { id, .. } | Cmd::SetKeyword { id, .. } => *id,
+        _ => return Ok(()),
+    };
+    let Some(loc) = store.location(id)? else { return Ok(()) };
+    let fid = store.folder_of(id)?.unwrap_or_default();
+    if let Cmd::SetFlag { flag, on, .. } = cmd {
+        store.set_flag(id, *flag, *on)?;
+        ctx.send(Event::Changed(fid));
+    }
+    if let Cmd::SetKeyword { keyword, on, .. } = cmd {
+        store.set_keyword(id, keyword, *on)?;
+        ctx.send(Event::Changed(fid));
+    }
+    if let Cmd::FetchBody(_) = cmd
+        && store.load_body(id)?.is_some()
+    {
+        ctx.send(Event::Body(id));
+        return Ok(());
+    }
+    if remote.is_none() {
+        *remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
+    }
+    let r = remote.as_mut().unwrap();
+    match cmd {
+        Cmd::FetchBody(_) | Cmd::Complete(_) => {
+            let raw = r.fetch_message(&loc.folder, fid, loc.uid).await?;
+            store.store_body(fid, loc.uid, &raw)?;
+            store.flush()?;
+            ctx.send(Event::Body(id));
+        }
+        Cmd::SetFlag { flag, on, .. } => {
+            let (add, rem) = if *on { (*flag, 0) } else { (0, *flag) };
+            r.store_flags(&loc.folder, &[loc.uid], add, rem).await?;
+            store.mark_synced(fid, &[loc.uid])?;
+        }
+        Cmd::SetKeyword { keyword, on, .. } => {
+            let k = std::slice::from_ref(keyword);
+            let (add, rem): (&[String], &[String]) = if *on { (k, &[]) } else { (&[], k) };
+            r.store_keywords(&loc.folder, &[loc.uid], add, rem).await?;
+            store.mark_keywords_synced(fid, &[loc.uid])?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Email ids whose text contains all the words (Email/query, server-side).
+pub(crate) async fn search_text(acct: &Account, paths: &Paths, words: &[String]) -> Result<Vec<String>> {
+    use jmap_client::email::query::Filter as F;
+    let client = connect(acct, paths).await?;
+    let mut ids = vec![];
+    loop {
+        let mut r = req(&client);
+        r.query_email()
+            .filter(Filter::and(words.iter().map(|w| F::text(w.clone()))))
+            .position(ids.len() as i32)
+            .limit(QUERY_PAGE);
+        let resp = r.send_single::<QueryResponse>().await?;
+        if resp.ids().is_empty() {
+            break;
+        }
+        ids.extend(resp.ids().iter().cloned());
+        if ids.len() >= 5000 {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
+/// Stage a draft, submit it with an explicit envelope, then remove the draft. The caller files the
+/// Bcc-inclusive Sent copy. Confirmed pre-submission failures and refusals carry
+/// [`crate::send::NotSent`].
+pub async fn submit(acct: &Account, paths: &Paths, built: &crate::compose::Built) -> Result<()> {
+    // Sign-in, connection, identity, mailbox and staging: none of it sends.
+    let (client, identity_id, email_id) =
+        stage_submission(acct, paths, built).await.map_err(|e| e.context(crate::send::NotSent))?;
+    let from = built.envelope_from.to_ascii_lowercase();
+    let mut r = req(&client);
+    r.set_email_submission()
+        .create_with_id("send")
+        .email_id(&email_id)
+        .identity_id(identity_id)
+        .envelope(from.as_str(), built.recipients.iter().map(String::as_str));
+    let cid = "send".to_string();
+    let result = r
+        .send_single::<jmap_client::core::response::EmailSubmissionSetResponse>()
+        .await
+        .and_then(|mut resp| resp.created(&cid).map(drop));
+    let _ = email_destroy(&client, &email_id).await;
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let refused = submission_not_sent(&e);
+            let permanent = submission_refused(&e);
+            let e = anyhow::Error::from(e);
+            let e = if permanent { e.context(crate::send::Refused) } else { e };
+            let e = if refused { e.context(crate::send::NotSent) } else { e };
+            Err(e.context("server refused the submission"))
+        }
+    }
+}
+
+/// Classify repeatable submission refusals for user review. Authentication, permission and
+/// rate-limit failures may clear on retry.
+fn submission_refused(e: &jmap_client::Error) -> bool {
+    use jmap_client::Error as E;
+    let permanent = |s: u32| (400..500).contains(&s) && ![401, 403, 408, 429].contains(&s);
+    match e {
+        E::Server(s) => s.get(..3).and_then(|c| c.parse().ok()).is_some_and(permanent),
+        E::Problem(p) => p.status().is_some_and(permanent),
+        E::Method(m) => {
+            use jmap_client::core::error::MethodErrorType as M;
+            !matches!(m.error(), M::ServerUnavailable | M::ServerFail | M::ServerPartialFail | M::StateMismatch)
+        }
+        E::Set(s) => !matches!(s.error(), jmap_client::core::set::SetErrorType::RateLimit),
+        _ => false,
+    }
+}
+
+fn submission_not_sent(e: &jmap_client::Error) -> bool {
+    use jmap_client::Error as E;
+    let status_refused = |s: u32| (400..600).contains(&s) && s != 502 && s != 504;
+    match e {
+        E::Transport(t) => t.is_connect() || t.is_builder(),
+        // HTTP errors can lack a JMAP problem body.
+        E::Server(s) => s.get(..3).and_then(|c| c.parse().ok()).is_some_and(status_refused),
+        // RFC 8620 section 3.6.1 problem responses reject the entire request.
+        E::Problem(p) => p.status().is_none_or(status_refused),
+        // A method refusal confirms that no submission was created.
+        E::Method(_) | E::Set(_) => true,
+        _ => false,
+    }
+}
+
+/// Establish the session, resolve a sending identity and stage the draft. Mark permanent staging
+/// failures with [`crate::send::Refused`] and a corrective action.
+async fn stage_submission(acct: &Account, paths: &Paths, built: &crate::compose::Built) -> Result<(Client, String, String)> {
+    let client = connect(acct, paths).await?;
+    require_capability(&client, "urn:ietf:params:jmap:submission").map_err(|e| config_refusal(format!("{e}. Configure SMTP to send mail.")))?;
+    let staged = stage_on(&client, built).await.map_err(|e| {
+        if !crate::send::refused(&e) && e.chain().any(|c| c.downcast_ref::<jmap_client::Error>().is_some_and(submission_refused)) {
+            e.context(crate::send::Refused)
+        } else {
+            e
+        }
+    })?;
+    Ok((client, staged.0, staged.1))
+}
+
+/// A permanent configuration problem found while staging, with the action
+/// that fixes it.
+fn config_refusal(action: String) -> anyhow::Error {
+    anyhow::anyhow!(action).context(crate::send::Refused)
+}
+
+/// [`stage_submission`] after connecting: (identity id, staged email id).
+async fn stage_on(client: &Client, built: &crate::compose::Built) -> Result<(String, String)> {
+    let from = built.envelope_from.to_ascii_lowercase();
+    let mut r = req(client);
+    r.get_identity();
+    let identities = r
+        .send_single::<IdentityGetResponse>()
+        .await
+        .context("The server would not list sending identities. Check that the account may send mail")?
+        .take_list();
+    let identity = identities.iter().find(|i| {
+        i.email().is_some_and(|e| {
+            let e = e.to_ascii_lowercase();
+            e == from || e.strip_prefix('*').is_some_and(|dom| from.ends_with(dom))
+        })
+    });
+    let identity_id = match identity.and_then(|i| i.id()) {
+        Some(id) => id.to_string(),
+        None => {
+            let action = || format!("The server has no sending identity for {from}. Add this address as a sending identity at your provider, or send from another address");
+            let mut r = req(client);
+            r.set_identity().create_with_id("me").name(&from).email(&from);
+            let cid = "me".to_string();
+            r.send_single::<jmap_client::core::response::IdentitySetResponse>()
+                .await
+                .and_then(|mut resp| resp.created(&cid))
+                .with_context(action)?
+                .id()
+                .map(str::to_string)
+                .ok_or_else(|| config_refusal(action()))?
+        }
+    };
+    let mut r = req(client);
+    r.get_mailbox();
+    let boxes = r
+        .send_single::<MailboxGetResponse>()
+        .await
+        .context("The server would not list mailboxes. Check that the account may send mail")?
+        .take_list();
+    let drafts = boxes
+        .iter()
+        .find(|m| m.role() == Role::Drafts)
+        .or(boxes.first())
+        .and_then(|m| m.id())
+        .ok_or_else(|| config_refusal("The server has no mailbox to stage the message in. Create a Drafts mailbox at your provider".into()))?
+        .to_string();
+    let email_id = import(client, built.message.clone(), &drafts, &["$draft", "$seen"], None)
+        .await
+        .context("The server would not take the message to send it. Check its size and the account's permissions")?;
+    Ok((identity_id, email_id))
+}
+
+#[cfg(test)]
+mod recovery_tests;
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    use jmap_client::Error as E;
+
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn submission_refusals_are_not_sent_and_lost_answers_are_uncertain() {
+        let http = |t: u64| reqwest::Client::builder().timeout(Duration::from_millis(t)).build().unwrap();
+        let refused = http(5000).get(format!("http://127.0.0.1:{}/", closed_port())).send().await.unwrap_err();
+        assert!(submission_not_sent(&E::Transport(refused)));
+        // Loss of the response leaves submission status uncertain.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let silent = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let lost = http(300).post(url).body("{}").send().await.unwrap_err();
+        assert!(lost.is_timeout() && !lost.is_connect());
+        assert!(!submission_not_sent(&E::Transport(lost)));
+        silent.abort();
+        for (status, unsent) in [
+            ("401 Unauthorized", true),
+            ("403 Forbidden", true),
+            ("429 Too Many Requests", true),
+            ("500 Internal Server Error", true),
+            ("503 Service Unavailable", true),
+            ("502 Bad Gateway", false),
+            ("504 Gateway Timeout", false),
+        ] {
+            assert_eq!(submission_not_sent(&E::Server(status.into())), unsent, "{status}");
+        }
+        let problem: jmap_client::core::error::ProblemDetails =
+            serde_json::from_str(r#"{"type":"urn:ietf:params:jmap:error:limit","status":400}"#).unwrap();
+        assert!(submission_not_sent(&E::Problem(Box::new(problem))));
+        let method: jmap_client::core::error::MethodError = serde_json::from_str(r#"{"type":"forbidden"}"#).unwrap();
+        assert!(submission_not_sent(&E::Method(method)));
+        let set: jmap_client::core::set::SetError<String> = serde_json::from_str(r#"{"type":"forbidden"}"#).unwrap();
+        assert!(submission_not_sent(&E::Set(set)));
+        // Permanent refusals need user review. Transient failures remain eligible for retry.
+        for (status, permanent) in [("400 Bad Request", true), ("413 Payload Too Large", true), ("401 Unauthorized", false), ("429 Too Many Requests", false), ("503 Service Unavailable", false)] {
+            assert_eq!(submission_refused(&E::Server(status.into())), permanent, "{status}");
+        }
+        for (kind, permanent) in [("forbidden", true), ("serverUnavailable", false), ("serverFail", false)] {
+            let m: jmap_client::core::error::MethodError = serde_json::from_str(&format!(r#"{{"type":"{kind}"}}"#)).unwrap();
+            assert_eq!(submission_refused(&E::Method(m)), permanent, "{kind}");
+        }
+        for (kind, permanent) in [("forbiddenToSend", true), ("rateLimit", false)] {
+            let s: jmap_client::core::set::SetError<String> = serde_json::from_str(&format!(r#"{{"type":"{kind}"}}"#)).unwrap();
+            assert_eq!(submission_refused(&E::Set(s)), permanent, "{kind}");
+        }
+        // An incomplete or unreadable response leaves acceptance unknown.
+        assert!(!submission_not_sent(&E::Parse(serde_json::from_str::<u8>("x").unwrap_err())));
+        assert!(!submission_not_sent(&E::Internal("Id send not found.".into())));
+    }
+
+    fn account(port: u16) -> Account {
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            r#"
+            [[account]]
+            name = "a"
+            [[account.identity]]
+            address = "me@example.org"
+            [account.jmap]
+            url = "http://127.0.0.1:{port}"
+            user = "a"
+            [account.auth]
+            method = "password"
+            password = "p"
+            "#
+        ))
+        .unwrap();
+        cfg.accounts[0].clone()
+    }
+
+    #[tokio::test]
+    async fn submit_without_connection_or_sign_in_is_not_sent() {
+        let paths = Paths { config_file: "/nonexistent".into(), data_dir: std::env::temp_dir() };
+        let cfg: crate::config::Config = toml::from_str(
+            "[[account]]\nname=\"a\"\n[[account.identity]]\naddress=\"me@example.org\"\n[account.imap]\nhost=\"x\"\nuser=\"a\"\n[account.auth]\nmethod=\"password\"\npassword=\"p\"\n",
+        )
+        .unwrap();
+        let mut d = crate::compose::Draft::new(&cfg, "a").unwrap();
+        d.to = crate::compose::parse_addrs("you@example.org");
+        let built = d.build().unwrap();
+        let e = submit(&account(closed_port()), &paths, &built).await.unwrap_err();
+        assert!(crate::send::not_sent(&e), "{e:#}");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+        let e = submit(&account(port), &paths, &built).await.unwrap_err();
+        assert!(crate::send::not_sent(&e), "{e:#}");
+    }
+    /// A JMAP server answering each method with `answer(method)`: Ok(the
+    /// method's arguments) or Err(a method error type).
+    async fn fake_jmap(answer: fn(&str) -> std::result::Result<serde_json::Value, &'static str>) -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let mut sock = BufReader::new(sock);
+                let (mut head, mut line) = (String::new(), String::new());
+                while sock.read_line(&mut line).await.unwrap_or(0) > 2 {
+                    head.push_str(&line);
+                    line.clear();
+                }
+                let len = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                    .unwrap_or(0);
+                let mut body = vec![0; len];
+                sock.read_exact(&mut body).await.unwrap();
+                let reply = if head.starts_with("GET") {
+                    let core = serde_json::json!({"maxSizeUpload": 50_000_000, "maxConcurrentUpload": 4, "maxSizeRequest": 10_000_000,
+                        "maxConcurrentRequests": 4, "maxCallsInRequest": 16, "maxObjectsInGet": 500, "maxObjectsInSet": 500, "collationAlgorithms": []});
+                    let url = format!("http://127.0.0.1:{port}");
+                    serde_json::json!({
+                        "capabilities": {"urn:ietf:params:jmap:core": core, "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}},
+                        "accounts": {"a": {"name": "a", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}}}},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a", "urn:ietf:params:jmap:submission": "a"},
+                        "username": "a", "apiUrl": format!("{url}/api"), "downloadUrl": format!("{url}/d"),
+                        "uploadUrl": format!("{url}/u"), "eventSourceUrl": format!("{url}/e"), "state": "s"
+                    })
+                } else {
+                    let call: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let (method, id) = (call["methodCalls"][0][0].as_str().unwrap(), call["methodCalls"][0][2].clone());
+                    let response = match answer(method) {
+                        Ok(args) => serde_json::json!([method, args, id]),
+                        Err(kind) => serde_json::json!(["error", {"type": kind}, id]),
+                    };
+                    serde_json::json!({"methodResponses": [response], "sessionState": "s"})
+                };
+                let reply = reply.to_string();
+                let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+                let _ = sock.get_mut().write_all(http.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    /// Permanent staging refusals require user action. Temporary server errors remain retryable.
+    #[tokio::test]
+    async fn permanent_staging_errors_are_refused_with_an_action() {
+        use serde_json::json;
+        let paths = Paths { config_file: "/nonexistent".into(), data_dir: std::env::temp_dir() };
+        let cfg: crate::config::Config = toml::from_str(
+            "[[account]]\nname=\"a\"\n[[account.identity]]\naddress=\"me@example.org\"\n[account.imap]\nhost=\"x\"\nuser=\"a\"\n[account.auth]\nmethod=\"password\"\npassword=\"p\"\n",
+        )
+        .unwrap();
+        let mut d = crate::compose::Draft::new(&cfg, "a").unwrap();
+        d.to = crate::compose::parse_addrs("you@example.org");
+        let built = d.build().unwrap();
+        fn list(l: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({"accountId": "a", "state": "s", "list": l, "notFound": []})
+        }
+        let cases: [(fn(&str) -> std::result::Result<serde_json::Value, &'static str>, Option<&str>); 4] = [
+            (|m| if m == "Identity/get" { Ok(list(json!([]))) } else { Err("forbidden") }, Some("sending identity")),
+            (|_| Err("accountReadOnly"), Some("may send mail")),
+            (
+                |m| match m {
+                    "Identity/get" => Ok(list(json!([{"id": "i1", "email": "me@example.org", "name": "me"}]))),
+                    _ => Ok(list(json!([]))),
+                },
+                Some("Drafts mailbox"),
+            ),
+            (|_| Err("serverUnavailable"), None),
+        ];
+        for (answer, action) in cases {
+            let e = submit(&account(fake_jmap(answer).await), &paths, &built).await.unwrap_err();
+            assert!(crate::send::not_sent(&e), "{e:#}");
+            assert_eq!(crate::send::refused(&e), action.is_some(), "{e:#}");
+            if let Some(action) = action {
+                assert!(format!("{e:#}").contains(action), "{e:#}");
+            }
+        }
+    }
+}

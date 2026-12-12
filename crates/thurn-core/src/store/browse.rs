@@ -1,0 +1,484 @@
+//! Stable positions for a mailbox view. Only the compact ordering and thread
+//! membership go in SQLite's private temporary database. Headers stay in the index.
+use super::{Row, SEEN, Store};
+use anyhow::Result;
+use rusqlite::{OptionalExtension, functions::FunctionFlags, params};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SortKey {
+    Attach,
+    Subject,
+    Status,
+    From,
+    To,
+    Date,
+    Size,
+    Tags,
+    Account,
+    Mailbox,
+}
+
+pub struct Browse {
+    store: Store,
+    pub roots: usize,
+    pub messages: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct Slot {
+    pub id: i64,
+    pub depth: u16,
+    pub count: usize,
+    pub unread: bool,
+}
+
+fn ids(values: &[i64]) -> String {
+    values
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The first screen of a date-ordered folder, shared by its individual and
+/// combined inbox views. A read transaction keeps revisions and headers paired.
+pub const OPENING_SIZE: usize = 100;
+pub const OPENING_FOLDERS: usize = 128;
+
+type Headers = Arc<[Row]>;
+
+struct Entry {
+    folder: i64,
+    ascending: bool,
+    revision: i64,
+    rows: Arc<Mutex<Option<Headers>>>,
+}
+
+#[derive(Default)]
+pub struct OpeningCache {
+    entries: Mutex<VecDeque<Entry>>,
+}
+
+pub struct Opening {
+    pub rows: Vec<Row>,
+    pub complete: bool,
+    pub seq: i64,
+    pub revision: i64,
+}
+
+impl OpeningCache {
+    fn folder(
+        &self,
+        store: &Store,
+        folder: i64,
+        ascending: bool,
+        revision: i64,
+    ) -> Result<Headers> {
+        let slot = {
+            let mut entries = self.entries.lock().unwrap();
+            let previous = entries
+                .iter()
+                .position(|e| e.folder == folder && e.ascending == ascending)
+                .and_then(|i| entries.remove(i));
+            let entry = previous
+                .filter(|e| e.revision == revision)
+                .unwrap_or_else(|| Entry {
+                    folder,
+                    ascending,
+                    revision,
+                    rows: Default::default(),
+                });
+            let slot = entry.rows.clone();
+            entries.push_front(entry);
+            entries.truncate(OPENING_FOLDERS);
+            slot
+        };
+        // Coalesce concurrent reads of one mailbox without blocking another
+        // mailbox's opening screen on unrelated draft files or disk I/O.
+        let mut saved = slot.lock().unwrap();
+        if let Some(rows) = saved.as_ref() {
+            return Ok(rows.clone());
+        }
+        let dir = if ascending { "ASC" } else { "DESC" };
+        let sql = format!(
+            "{} WHERE m.id IN (
+                SELECT id FROM messages WHERE folder_id=?1 ORDER BY date {dir},id {dir} LIMIT ?2
+            ) ORDER BY m.date {dir},m.id {dir}",
+            Store::ROW_SELECT
+        );
+        let rows: Headers = store
+            .db
+            .prepare_cached(&sql)?
+            .query_map(params![folder, OPENING_SIZE as i64 + 1], |r| {
+                store.read_row(r)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into();
+        *saved = Some(rows.clone());
+        Ok(rows)
+    }
+
+    pub fn warm(&self, store: &Store, folder: i64, ascending: bool) -> Result<()> {
+        let tx = store.db.unchecked_transaction()?;
+        self.folder(store, folder, ascending, store.folder_revision(&[folder])?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn read(&self, store: &Store, folders: &[i64], ascending: bool) -> Result<Opening> {
+        let tx = store.db.unchecked_transaction()?;
+        let seq = store.change_seq()?;
+        let mut result = Opening {
+            rows: Vec::new(),
+            complete: true,
+            seq,
+            revision: 0,
+        };
+        for &id in folders {
+            let revision = store.folder_revision(&[id])?;
+            result.revision += revision;
+            let rows = self.folder(store, id, ascending, revision)?;
+            result.complete &= result.rows.len() + rows.len() <= OPENING_SIZE;
+            result.rows.extend(rows.iter().take(OPENING_SIZE).cloned());
+            result.rows.sort_unstable_by(|a, b| {
+                let order = (a.date, a.id).cmp(&(b.date, b.id));
+                if ascending { order } else { order.reverse() }
+            });
+            result.rows.truncate(OPENING_SIZE);
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+impl Store {
+    /// Fetch exactly one page of headers in a single read transaction.
+    pub fn browse_rows(&self, slots: &[Slot]) -> Result<std::collections::HashMap<i64, Row>> {
+        let marks = std::iter::repeat_n("?", slots.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("{} WHERE m.id IN ({marks})", Store::ROW_SELECT);
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(slots.iter().map(|slot| slot.id)),
+            |r| {
+                let row = self.read_row(r)?;
+                Ok((row.id, row))
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Increased by changes affecting a folder, including moves out of it.
+    /// An unrelated account syncing doesn't invalidate this view.
+    pub fn folder_revision(&self, folders: &[i64]) -> Result<i64> {
+        Ok(self.db.query_row(
+            &format!(
+                "SELECT coalesce(sum(revision),0) FROM folder_revisions WHERE folder IN ({})",
+                ids(folders)
+            ),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn folder_count(&self, folders: &[i64]) -> Result<usize> {
+        Ok(self.db.query_row(
+            &format!(
+                "SELECT count(*) FROM messages WHERE folder_id IN ({})",
+                ids(folders)
+            ),
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
+    }
+}
+
+impl Browse {
+    pub fn new(
+        mut store: Store,
+        folders: &[i64],
+        threaded: bool,
+        sort: Option<(SortKey, bool)>,
+        hide: &[i64],
+    ) -> Result<Self> {
+        let mut scope = format!("m.folder_id IN ({})", ids(folders));
+        if !hide.is_empty() {
+            scope += &format!(" AND m.id NOT IN ({})", ids(hide));
+        }
+        store.db.execute_batch("PRAGMA temp_store=FILE; BEGIN;
+            CREATE TEMP TABLE roots(pos INTEGER PRIMARY KEY, id INTEGER UNIQUE NOT NULL);
+            CREATE TEMP TABLE groups(root INTEGER PRIMARY KEY, n INTEGER NOT NULL, unread INTEGER NOT NULL);
+            CREATE TEMP TABLE members(id INTEGER PRIMARY KEY, root INTEGER NOT NULL, ord INTEGER NOT NULL, depth INTEGER NOT NULL, UNIQUE(root,ord));")?;
+        let folded = if threaded {
+            build_groups(&store, &scope)?
+        } else {
+            0
+        };
+        let (key, asc) = sort.unwrap_or((SortKey::Date, false));
+        let mut join = "";
+        let col = match key {
+            SortKey::Date => "m.date",
+            SortKey::Attach => "EXISTS(SELECT 1 FROM attachments a WHERE a.message=m.id)",
+            SortKey::Subject => "browse_subject(m.subject)",
+            SortKey::From => "browse_lower(m.sender)",
+            SortKey::To => "browse_lower(m.recipients)",
+            SortKey::Status => "(m.flags & 1)",
+            SortKey::Size => "m.size",
+            SortKey::Tags => "m.keywords",
+            SortKey::Account => {
+                join = "JOIN folders f ON f.id=m.folder_id";
+                "f.account"
+            }
+            SortKey::Mailbox => {
+                join = "JOIN folders f ON f.id=m.folder_id";
+                "CASE WHEN f.special='inbox' THEN f.account ELSE f.account||'/'||f.name END"
+            }
+        };
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+        if key == SortKey::Subject {
+            store
+                .db
+                .create_scalar_function("browse_subject", 1, flags, |c| {
+                    Ok(crate::threads::base_subject(c.get_raw(0).as_str()?))
+                })?;
+        }
+        if matches!(key, SortKey::From | SortKey::To) {
+            store
+                .db
+                .create_scalar_function("browse_lower", 1, flags, |c| {
+                    Ok(c.get_raw(0).as_str()?.to_lowercase())
+                })?;
+        }
+        let direction = if asc { "ASC" } else { "DESC" };
+        let order = if key == SortKey::Date {
+            format!("{col} {direction},m.id {direction}")
+        } else {
+            format!(
+                "{col} {direction},m.date {},m.id DESC",
+                if asc { "DESC" } else { "ASC" }
+            )
+        };
+        if folded > 0 {
+            scope += " AND NOT EXISTS(SELECT 1 FROM members c WHERE c.id=m.id AND c.root!=m.id)";
+        }
+        let roots = store.db.execute(&format!("INSERT INTO roots(id) SELECT m.id FROM messages m {join} WHERE {scope} ORDER BY {order}"), [])?;
+        store.db.execute_batch(
+            "COMMIT; PRAGMA cache_size=-384; PRAGMA temp.cache_size=-128; PRAGMA shrink_memory",
+        )?;
+        // The load cancellation flag belongs to the background build, not to subsequent pages.
+        store.db.progress_handler(0, None::<fn() -> bool>)?;
+        Ok(Self {
+            store,
+            roots,
+            messages: roots + folded,
+        })
+    }
+
+    pub fn folder_revision(&self, folders: &[i64]) -> Result<i64> {
+        self.store.folder_revision(folders)
+    }
+
+    /// Opening headers are owned by the GUI once prepared. Don't retain a
+    /// second copy of their SQLite pages in each inactive folder's connection.
+    pub fn release_read_cache(&self) -> Result<()> {
+        Ok(self.store.db.execute_batch("PRAGMA shrink_memory")?)
+    }
+
+    pub fn root_page(&self, pos: usize, limit: usize) -> Result<Vec<Slot>> {
+        let mut stmt = self.store.db.prepare_cached(
+            "SELECT r.id,coalesce(g.n,1),coalesce(g.unread,0) FROM roots r
+            LEFT JOIN groups g ON g.root=r.id WHERE r.pos>?1 ORDER BY r.pos LIMIT ?2",
+        )?;
+        Ok(stmt
+            .query_map(params![pos as i64, limit as i64], |r| {
+                Ok(Slot {
+                    id: r.get(0)?,
+                    depth: 0,
+                    count: r.get::<_, i64>(1)? as usize,
+                    unread: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn replies(&self, root: i64, offset: usize, limit: usize) -> Result<Vec<Slot>> {
+        let mut stmt = self.store.db.prepare_cached(
+            "SELECT id,depth FROM members WHERE root=?1 AND ord>=?2 ORDER BY ord LIMIT ?3",
+        )?;
+        Ok(stmt
+            .query_map(params![root, offset as i64, limit as i64], |r| {
+                Ok(Slot {
+                    id: r.get(0)?,
+                    depth: r.get(1)?,
+                    count: 1,
+                    unread: false,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Root position and, for a folded reply, its position within the thread.
+    pub fn locate(&self, id: i64) -> Result<Option<(usize, i64, Option<usize>)>> {
+        let mut stmt = self.store.db.prepare_cached("SELECT r.pos-1,r.id,CASE WHEN r.id!=?1 THEN c.ord END
+            FROM roots r LEFT JOIN members c ON c.id=?1 WHERE r.id=coalesce((SELECT root FROM members WHERE id=?1),?1)")?;
+        Ok(stmt
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get(1)?,
+                    r.get::<_, Option<i64>>(2)?.map(|i| i as usize),
+                ))
+            })
+            .optional()?)
+    }
+
+    pub fn groups(&self) -> Result<Vec<(usize, i64, usize)>> {
+        let mut stmt = self.store.db.prepare_cached(
+            "SELECT r.pos-1,g.root,g.n FROM groups g JOIN roots r ON r.id=g.root ORDER BY r.pos",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as usize,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn row(&self, id: i64) -> Result<Option<Row>> {
+        self.store.row(id)
+    }
+
+    pub fn rows(&self, slots: &[Slot]) -> Result<std::collections::HashMap<i64, Row>> {
+        self.store.browse_rows(slots)
+    }
+
+    pub fn message_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt=self.store.db.prepare_cached("SELECT coalesce(c.id,r.id) FROM roots r LEFT JOIN members c ON c.root=r.id ORDER BY r.pos,c.ord")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn neighbor(
+        &self,
+        id: Option<i64>,
+        forward: bool,
+        unread: bool,
+        thread: bool,
+    ) -> Result<Option<i64>> {
+        let loc = id.map(|id| self.locate(id)).transpose()?.flatten();
+        let (pos, ord) = match loc {
+            Some((p, root, child)) => {
+                let ord = if thread {
+                    if forward { i64::MAX } else { -1 }
+                } else if let Some(i) = child {
+                    i as i64
+                } else {
+                    self.store.db.query_row(
+                        "SELECT coalesce((SELECT ord FROM members WHERE id=?1),0)",
+                        [root],
+                        |r| r.get(0),
+                    )?
+                };
+                (p as i64 + 1, ord)
+            }
+            None => (if forward { 0 } else { self.roots as i64 + 1 }, 0),
+        };
+        let (cmp, dir) = if forward { (">", "ASC") } else { ("<", "DESC") };
+        let filter = if unread { "AND (m.flags & 1)=0" } else { "" };
+        let sql=format!("SELECT m.id FROM roots r LEFT JOIN members c ON c.root=r.id JOIN messages m ON m.id=coalesce(c.id,r.id)
+            WHERE r.pos {cmp}= ?1 AND (r.pos {cmp} ?1 OR coalesce(c.ord,0) {cmp} ?2) {filter} ORDER BY r.pos {dir},c.ord {dir} LIMIT 1");
+        let found: Option<i64> = self
+            .store
+            .db
+            .prepare_cached(&sql)?
+            .query_row(params![pos, ord], |r| r.get(0))
+            .optional()?;
+        if thread
+            && !forward
+            && let Some((_, root, _)) = found.map(|i| self.locate(i)).transpose()?.flatten()
+        {
+            return Ok(Some(
+                self.replies(root, 0, 1)?.first().map_or(root, |r| r.id),
+            ));
+        }
+        Ok(found)
+    }
+}
+
+fn build_groups(store: &Store, scope: &str) -> Result<usize> {
+    // Skip thread lookups for singletons unless another message references them.
+    let cols = "m.id,m.date,m.message_id,m.refs,m.flags";
+    type Key = (i64, i64, Option<String>, String, u8);
+    let read = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Key> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    };
+    let mut keys: Vec<Key> = store
+        .db
+        .prepare(&format!(
+            "SELECT {cols} FROM messages m WHERE {scope} AND m.refs!=''"
+        ))?
+        .query_map([], read)?
+        .collect::<rusqlite::Result<_>>()?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    store
+        .db
+        .execute_batch("CREATE TEMP TABLE wanted(token TEXT PRIMARY KEY) WITHOUT ROWID")?;
+    {
+        let mut insert = store
+            .db
+            .prepare("INSERT OR IGNORE INTO wanted VALUES(?1)")?;
+        for k in &keys {
+            for token in k.3.split_whitespace() {
+                insert.execute([token])?;
+            }
+        }
+    }
+    keys.extend(store.db.prepare(&format!("SELECT {cols} FROM wanted w CROSS JOIN messages m INDEXED BY messages_by_msgid ON m.message_id=w.token WHERE {scope} AND m.refs=''"))?
+        .query_map([],read)?.collect::<rusqlite::Result<Vec<_>>>()?);
+    store.db.execute_batch("DROP TABLE wanted")?;
+    keys.sort_unstable_by_key(|k| std::cmp::Reverse((k.1, k.0)));
+    let lines = crate::threads::group(
+        keys.len(),
+        |i| (keys[i].2.as_deref(), &keys[i].3),
+        |i| (keys[i].1, keys[i].0),
+    );
+    let mut members = store
+        .db
+        .prepare("INSERT INTO members VALUES(?1,?2,?3,?4)")?;
+    let mut groups = store.db.prepare("INSERT INTO groups VALUES(?1,?2,?3)")?;
+    let mut folded = 0;
+    for group in lines
+        .chunk_by(|a, b| a.thread == b.thread)
+        .filter(|g| g.len() > 1)
+    {
+        let root = group
+            .iter()
+            .map(|l| &keys[l.row])
+            .max_by_key(|k| (k.1, k.0))
+            .unwrap()
+            .0;
+        let unread = group.iter().any(|l| keys[l.row].4 & SEEN == 0);
+        groups.execute(params![root, group.len() as i64, unread])?;
+        for (ord, l) in group.iter().enumerate() {
+            members.execute(params![
+                keys[l.row].0,
+                root,
+                ord as i64,
+                l.depth.saturating_add(1)
+            ])?;
+        }
+        folded += group.len() - 1;
+    }
+    Ok(folded)
+}

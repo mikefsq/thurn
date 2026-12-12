@@ -1,0 +1,189 @@
+pub mod accounts;
+
+/// Build metadata: version, Git revision, nearest tag, branch, and build date.
+/// The revision includes +changes for a modified working tree.
+pub mod build {
+    pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+    pub const HASH: &str = env!("THURN_GIT_HASH");
+    pub const TAG: &str = env!("THURN_GIT_TAG");
+    pub const BRANCH: &str = env!("THURN_GIT_BRANCH");
+    pub const DATE: &str = env!("THURN_BUILD_DATE");
+
+    pub fn describe() -> String {
+        format!("{VERSION} ({HASH}, tag {TAG}, branch {BRANCH}, built {DATE})")
+    }
+}
+pub mod addressbook;
+mod dav_sync;
+pub mod actions;
+pub mod attachments;
+pub mod calendar;
+pub mod calendar_activity;
+pub mod compose;
+pub mod checks;
+pub mod config;
+pub mod contacts;
+pub mod filters;
+pub mod folder_tree;
+pub mod graph_calendar;
+pub mod graph_contacts;
+pub mod graph_mail;
+mod graph_inbox;
+pub mod logging;
+pub mod crypto;
+pub mod imap;
+pub mod invite;
+pub mod jmap;
+pub mod maildir;
+pub mod oauth;
+pub mod partial;
+pub mod rules;
+pub mod search;
+pub mod secrets;
+pub mod send;
+pub mod store;
+pub mod sync;
+pub mod threads;
+
+use std::path::PathBuf;
+
+/// Make text safe for a terminal. Multiline output keeps line breaks and tabs.
+pub fn terminal_text(text: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
+    let replace = |ch: char| ch.is_control() && !(multiline && matches!(ch, '\n' | '\t'));
+    if !text.chars().any(replace) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if multiline && ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        out.push(if replace(ch) { ' ' } else { ch });
+    }
+    out.into()
+}
+
+#[cfg(test)]
+mod terminal_output_tests {
+    use super::terminal_text;
+
+    #[test]
+    fn fields_stay_on_one_line_and_bodies_keep_their_layout() {
+        let input = "Résumé\tA\r\nB\rC\u{0007}D\u{0085}E\u{001b}";
+        assert_eq!(terminal_text(input, false), "Résumé A  B C D E ");
+        assert_eq!(terminal_text(input, true), "Résumé\tA\nB C D E ");
+    }
+}
+
+/// Select the process-wide rustls provider before opening TLS connections.
+/// Explicit selection is required because both ring and aws-lc-rs are linked.
+pub fn ensure_crypto() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// `THURN_<name>` from the environment: HOME, LOG, KEYRING.
+pub fn env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(format!("THURN_{name}"))
+}
+
+/// A path with `~` for the home folder.
+pub fn expand_home(p: &str) -> PathBuf {
+    match p.strip_prefix("~/").or_else(|| (p == "~").then_some("")) {
+        Some(rest) => directories::BaseDirs::new().map(|b| b.home_dir().join(rest)).unwrap_or_else(|| PathBuf::from(p)),
+        None => PathBuf::from(p),
+    }
+}
+
+/// Where thurn keeps its files. `THURN_HOME` overrides the platform default
+/// (useful for tests and for keeping several setups apart).
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub config_file: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn discover() -> anyhow::Result<Self> {
+        if let Some(home) = env("HOME") {
+            let home = PathBuf::from(home);
+            return Ok(Self { config_file: home.join("config.toml"), data_dir: home.join("data") });
+        }
+        let dirs = directories::ProjectDirs::from("", "", "thurn")
+            .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
+        Ok(Self { config_file: dirs.config_dir().join("config.toml"), data_dir: dirs.data_dir().to_path_buf() })
+    }
+
+    pub fn db(&self) -> PathBuf {
+        self.data_dir.join("thurn.db")
+    }
+    /// Default Maildir root for external clients. Accounts with a custom mail_dir use their
+    /// configured root.
+    pub fn mail(&self) -> PathBuf {
+        self.data_dir.join("mail")
+    }
+
+    /// Where each account's mail folder is: its `mail_dir`, else `mail()`.
+    /// Read from the config file as it is now.
+    pub fn mail_roots(&self) -> std::collections::HashMap<String, PathBuf> {
+        self.read_mail_roots().unwrap_or_default()
+    }
+
+    pub(crate) fn read_mail_roots(&self) -> anyhow::Result<std::collections::HashMap<String, PathBuf>> {
+        #[derive(serde::Deserialize)]
+        struct A {
+            name: String,
+            mail_dir: Option<String>,
+        }
+        #[derive(serde::Deserialize, Default)]
+        struct Only {
+            #[serde(default, rename = "account")]
+            accounts: Vec<A>,
+        }
+        let cfg: Only = toml::from_str(&std::fs::read_to_string(&self.config_file)?)?;
+        Ok(cfg.accounts
+            .into_iter()
+            .map(|a| {
+                let root = a.mail_dir.filter(|d| !d.trim().is_empty()).map(|d| expand_home(d.trim())).unwrap_or_else(|| self.mail());
+                (a.name, root)
+            })
+            .collect())
+    }
+    /// Calendar invites land here as plain .ics files for a calendar app to pick up.
+    pub fn invites(&self) -> PathBuf {
+        self.data_dir.join("invites")
+    }
+    /// Whether these are the standard places (not `THURN_HOME` or a test's).
+    fn standard(&self) -> bool {
+        env("HOME").is_none()
+            && directories::ProjectDirs::from("", "", "thurn").is_some_and(|d| d.data_dir() == self.data_dir)
+    }
+
+    /// The log file (see `logging`): with the standard places in the XDG
+    /// state folder (~/.local/state/thurn), else next to the data.
+    pub fn log(&self) -> PathBuf {
+        if self.standard()
+            && let Some(dir) = directories::ProjectDirs::from("", "", "thurn").and_then(|d| d.state_dir().map(|p| p.to_path_buf()))
+        {
+            return dir.join("thurn.log");
+        }
+        self.data_dir.join("thurn.log")
+    }
+
+    /// Store editor drafts, exported attachments, and drag files under XDG_RUNTIME_DIR/thurn when
+    /// available. Otherwise use the data directory.
+    pub fn tmp(&self) -> PathBuf {
+        if self.standard()
+            && let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir())
+        {
+            return run.join("thurn");
+        }
+        self.data_dir.join("tmp")
+    }
+    pub fn tokens(&self) -> PathBuf {
+        self.data_dir.join("tokens")
+    }
+}

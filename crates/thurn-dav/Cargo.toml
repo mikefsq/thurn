@@ -1,0 +1,18 @@
+[package]
+name = "thurn-dav"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "CalDAV and CardDAV client for thurn"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23.1"
+log = "0.4"
+quick-xml = "0.37"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

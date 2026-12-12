@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.thurn.Mail</id>
+  <name>thurn</name>
+  <summary>Mail, calendars, and contacts</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="dev.thurn">
+    <name>Thurn contributors</name>
+  </developer>
+  <description>
+    <p>Read IMAP, JMAP, and Microsoft 365 mail. Manage CalDAV calendars and tasks, CardDAV contacts, and Microsoft Graph calendars and contacts.</p>
+    <ul>
+      <li>View events by day, week, month, or year.</li>
+      <li>The reader blocks remote message content and shows link destinations.</li>
+      <li>OpenPGP and S/MIME signing and encryption.</li>
+      <li>Search downloaded mail or organize it with threads, tags, rules and saved searches.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.thurn.Mail.desktop</launchable>
+  <provides>
+    <binary>thurn</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>Email</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-03"/>
+  </releases>
+</component>

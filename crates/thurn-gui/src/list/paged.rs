@@ -1,0 +1,471 @@
+//! A bounded header cache over the stable SQLite ordering. Expanded threads
+//! insert logical rows without moving or loading the underlying root messages.
+use super::{Item, model::Place};
+use std::collections::VecDeque;
+use std::sync::mpsc;
+use thurn_core::{
+    Paths,
+    store::{
+        Row, Store,
+        browse::{Browse, Slot},
+    },
+};
+
+type Page = Vec<Option<Item>>;
+
+const PAGE: usize = 64;
+const CACHE_PAGES: usize = 4;
+
+struct Open {
+    root: usize,
+    line: usize,
+    id: i64,
+    count: usize,
+}
+
+pub(super) struct Paged {
+    pub index: Browse,
+    opened: Vec<Open>,
+    added: usize,
+    paths: Option<Paths>,
+    ahead: Option<(usize, mpsc::Receiver<anyhow::Result<Page>>)>,
+    last_page: Option<usize>,
+    pages: VecDeque<(usize, Page)>,
+}
+
+impl Paged {
+    pub fn new(index: Browse) -> Self {
+        Self {
+            index,
+            opened: vec![],
+            added: 0,
+            paths: None,
+            ahead: None,
+            last_page: None,
+            pages: VecDeque::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.roots + self.added
+    }
+
+    fn root_line(&self, pos: usize) -> usize {
+        let before = self.opened.partition_point(|o| o.root < pos);
+        pos + self.opened[..before]
+            .last()
+            .map_or(0, |o| o.line - o.root + o.count)
+    }
+
+    pub fn place(&self, id: i64) -> Option<Place> {
+        let (pos, root, child) = self.index.locate(id).ok()??;
+        let line = self.root_line(pos);
+        Some(match child {
+            None => Place::Root(line),
+            Some(idx) => {
+                let visible = self.opened.binary_search_by_key(&pos, |o| o.root).is_ok();
+                Place::Reply(root, idx, visible.then_some(line + 1 + idx))
+            }
+        })
+    }
+
+    fn slots(&self, base: usize) -> anyhow::Result<Vec<thurn_core::store::browse::Slot>> {
+        let mut items = Vec::with_capacity(PAGE);
+        let end = (base + PAGE).min(self.len());
+        while base + items.len() < end {
+            let line = base + items.len();
+            let before = self.opened.partition_point(|o| o.line < line);
+            let previous = self.opened[..before].last();
+            let slots = if let Some(o) = previous.filter(|o| line <= o.line + o.count) {
+                self.index.replies(
+                    o.id,
+                    line - o.line - 1,
+                    (end - line).min(o.line + o.count + 1 - line),
+                )?
+            } else {
+                let offset = previous.map_or(0, |o| o.line - o.root + o.count);
+                let stop = self.opened.get(before).map_or(end, |o| end.min(o.line + 1));
+                self.index.root_page(line - offset, stop - line)?
+            };
+            if slots.is_empty() {
+                break;
+            }
+            items.extend(slots);
+        }
+        Ok(items)
+    }
+
+    fn page_slots(&self, base: usize) -> anyhow::Result<(Vec<Slot>, Vec<bool>)> {
+        let slots = self.slots(base)?;
+        let open = slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                s.count > 1
+                    && self
+                        .opened
+                        .binary_search_by_key(&(base + i), |o| o.line)
+                        .is_ok()
+            })
+            .collect();
+        Ok((slots, open))
+    }
+
+    fn items(slots: Vec<Slot>, open: Vec<bool>, rows: std::collections::HashMap<i64, Row>) -> Page {
+        slots
+            .into_iter()
+            .zip(open)
+            .map(|(slot, open)| {
+                let mut item = Item::new(rows.get(&slot.id)?.clone(), slot.depth);
+                item.count = slot.count;
+                item.thread_unread = slot.unread;
+                item.open = open;
+                Some(item)
+            })
+            .collect()
+    }
+
+    fn page(&self, base: usize) -> anyhow::Result<Page> {
+        let (slots, open) = self.page_slots(base)?;
+        let rows = self.index.rows(&slots)?;
+        Ok(Self::items(slots, open, rows))
+    }
+
+    pub fn prepare(&mut self, paths: Paths, known: &[Row]) -> anyhow::Result<()> {
+        self.paths = Some(paths);
+        for base in (0..self.len()).step_by(PAGE).take(2) {
+            let (slots, open) = self.page_slots(base)?;
+            let missing: Vec<_> = slots
+                .iter()
+                .copied()
+                .filter(|s| !known.iter().any(|r| r.id == s.id))
+                .collect();
+            let mut rows = if missing.is_empty() {
+                Default::default()
+            } else {
+                self.index.rows(&missing)?
+            };
+            rows.extend(known.iter().cloned().map(|r| (r.id, r)));
+            self.pages.push_back((base, Self::items(slots, open, rows)));
+        }
+        self.index.release_read_cache()
+    }
+
+    fn remember(&mut self, base: usize, page: Page) {
+        self.pages.push_front((base, page));
+        if self.pages.len() > CACHE_PAGES {
+            // Keep the opening pages ready when the user returns to this folder.
+            let last = self
+                .pages
+                .iter()
+                .rposition(|(pos, _)| *pos >= 2 * PAGE)
+                .unwrap_or(CACHE_PAGES);
+            self.pages.remove(last);
+        }
+    }
+
+    pub fn park(&mut self) {
+        self.ahead = None;
+        self.last_page = None;
+        if !self.opened.is_empty() {
+            self.set_all_open(false);
+        }
+        self.pages.retain(|(base, _)| *base < PAGE * 2);
+    }
+
+    /// Prefetch the next page in GTK’s scroll direction. A jump can request its target
+    /// immediately.
+    pub fn read_ahead(&mut self, pos: usize) {
+        let base = pos / PAGE * PAGE;
+        if self.last_page == Some(base) || self.ahead.is_some() {
+            return;
+        }
+        let backwards = self.last_page.replace(base).is_some_and(|old| old > base);
+        let next = if backwards {
+            base.checked_sub(PAGE)
+        } else {
+            Some(base + PAGE)
+        };
+        let Some(next) = next.filter(|next| *next < self.len()) else {
+            return;
+        };
+        if self.pages.iter().any(|(start, _)| *start == next) {
+            return;
+        }
+        let Some(paths) = self.paths.clone() else {
+            return;
+        };
+        let Ok((slots, open)) = self.page_slots(next) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.ahead = Some((next, rx));
+        gio::spawn_blocking(move || {
+            let result = Store::open_reader(&paths)
+                .and_then(|store| store.browse_rows(&slots))
+                .map(|rows| Self::items(slots, open, rows));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn collect_ahead(&mut self) {
+        let Some((base, rx)) = &self.ahead else {
+            return;
+        };
+        let base = *base;
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Ok(Ok(page)) if !self.pages.iter().any(|(start, _)| *start == base) => {
+                self.remember(base, page);
+            }
+            _ => {}
+        }
+        self.ahead = None;
+    }
+
+    // Preserve expanded conversations when sync rebuilds this view. The newest
+    // message representing the thread may have changed since the last load.
+    pub fn restore_open(&mut self, previous: &Self) {
+        if previous.opened.is_empty() {
+            return;
+        }
+        let roots: std::collections::HashSet<_> = previous
+            .opened
+            .iter()
+            .filter_map(|o| {
+                self.index
+                    .locate(o.id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, root, _)| root)
+            })
+            .collect();
+        self.opened = self
+            .index
+            .groups()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, id, _)| roots.contains(id))
+            .map(|(root, id, count)| Open {
+                root,
+                id,
+                count,
+                line: 0,
+            })
+            .collect();
+        self.reindex();
+    }
+
+    pub fn line(&mut self, pos: usize) -> Option<Item> {
+        if pos >= self.len() {
+            return None;
+        }
+        self.collect_ahead();
+        let base = pos / PAGE * PAGE;
+        if let Some(i) = self.pages.iter().position(|(start, _)| *start == base) {
+            self.pages.swap(0, i);
+        } else {
+            let page = self
+                .page(base)
+                .inspect_err(|e| log::warn!("Reading message list page: {e:#}"))
+                .ok()?;
+            self.remember(base, page);
+        }
+        self.pages.front()?.1.get(pos - base)?.clone()
+    }
+
+    fn reindex(&mut self) {
+        self.added = 0;
+        for open in &mut self.opened {
+            open.line = open.root + self.added;
+            self.added += open.count;
+        }
+        self.pages.clear();
+        self.ahead = None;
+        self.last_page = None;
+    }
+
+    pub fn set_open(&mut self, item: &Item, open: bool) {
+        let Some((pos, id, _)) = self.index.locate(item.row.id).ok().flatten() else {
+            return;
+        };
+        match self.opened.binary_search_by_key(&pos, |o| o.root) {
+            Ok(i) if !open => {
+                self.opened.remove(i);
+            }
+            Err(i) if open => self.opened.insert(
+                i,
+                Open {
+                    root: pos,
+                    line: 0,
+                    id,
+                    count: item.count,
+                },
+            ),
+            _ => return,
+        }
+        self.reindex();
+    }
+
+    pub fn set_all_open(&mut self, open: bool) {
+        self.opened = if open {
+            self.index
+                .groups()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(root, id, count)| Open {
+                    root,
+                    id,
+                    count,
+                    line: 0,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        self.reindex();
+    }
+
+    pub fn thread(&self, id: i64) -> Vec<Row> {
+        let Some((_, root, _)) = self.index.locate(id).ok().flatten() else {
+            return vec![];
+        };
+        let members = self
+            .index
+            .replies(root, 0, u32::MAX as usize)
+            .unwrap_or_default();
+        if members.is_empty() {
+            return self.index.row(root).ok().flatten().into_iter().collect();
+        }
+        let mut rows: Vec<_> = members
+            .into_iter()
+            .filter_map(|m| self.index.row(m.id).ok().flatten())
+            .collect();
+        rows.sort_by_key(|r| (r.date, r.id));
+        rows
+    }
+
+    pub fn can_replace_singleton(&self, row: &Row) -> bool {
+        self.pages
+            .iter()
+            .flat_map(|(_, page)| page.iter().flatten())
+            .any(|item| {
+                let old = &item.row;
+                old.id == row.id
+                    && item.depth == 0
+                    && item.count == 1
+                    && old.date == row.date
+                    && old.message_id == row.message_id
+                    && old.refs == row.refs
+            })
+    }
+
+    pub fn update(&mut self, id: i64, f: impl Fn(&mut Row)) -> Vec<usize> {
+        self.ahead = None;
+        let mut changed = vec![];
+        for (start, page) in &mut self.pages {
+            for (i, item) in page.iter_mut().enumerate() {
+                if let Some(it) = item
+                    && it.row.id == id
+                {
+                    f(&mut it.row);
+                    changed.push(*start + i);
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thurn_core::{
+        Paths,
+        store::{Store, browse::SortKey, parse_header},
+    };
+
+    #[test]
+    fn distant_pages_and_threads_keep_their_positions_with_a_bounded_cache() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("thurn-page-test-{}", std::process::id()));
+        let paths = Paths {
+            config_file: dir.join("config.toml"),
+            data_dir: dir.clone(),
+        };
+        let mut writer = Store::open(&paths)?;
+        let folder = writer.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
+        let headers: Vec<_> = (1..=1024)
+            .map(|n| {
+                let mut h = parse_header(n, b"Subject: Test\r\n\r\n", Some(n as i64), n, 1);
+                h.message_id = Some(n.to_string());
+                h.subject = format!("{n:04}");
+                if n == 961 {
+                    h.refs = "1".into();
+                }
+                if n == 962 || n == 2 {
+                    h.refs = "missing".into();
+                }
+                h
+            })
+            .collect();
+        writer.insert_headers(folder, &headers)?;
+        let build = |sort| Browse::new(Store::open_reader(&paths)?, &[folder], true, sort, &[]);
+        let mut p = Paged::new(build(None)?);
+        assert_eq!(p.index.messages, 1024);
+        assert_eq!(p.len(), 1022);
+        assert!(p.pages.is_empty());
+        p.prepare(paths.clone(), &[])?;
+        assert_eq!(p.pages.len(), 2);
+        p.read_ahead(PAGE);
+        let (base, rx) = p.ahead.take().expect("next page scheduled");
+        assert_eq!(base, 2 * PAGE);
+        let page = rx.recv_timeout(std::time::Duration::from_secs(5))??;
+        assert_eq!(
+            page[0].as_ref().unwrap().row.id,
+            p.line(2 * PAGE).unwrap().row.id
+        );
+        for i in (0..p.len()).step_by(PAGE) {
+            assert!(p.line(i).is_some());
+        }
+        assert_eq!(p.pages.len(), CACHE_PAGES);
+        assert_eq!(p.line(p.len() - 1).unwrap().row.id, 3);
+        assert!(p.line(p.len()).is_none());
+        p.park();
+        assert_eq!(p.pages.len(), 2);
+        assert!(p.pages.iter().all(|(key, _)| *key < 2 * PAGE));
+        let a = p.line(62).unwrap();
+        let b = p.line(63).unwrap();
+        assert_eq!((a.row.id, a.count, b.row.id, b.count), (962, 2, 961, 2));
+        assert_eq!(p.index.neighbor(Some(962), true, false, true)?, Some(1));
+        assert_eq!(p.index.neighbor(Some(961), false, false, true)?, Some(2));
+        assert!(matches!(p.place(1), Some(Place::Reply(961, 0, None))));
+        p.set_open(&a, true);
+        p.set_open(&b, true);
+        assert_eq!(
+            (62..69)
+                .map(|i| p.line(i).unwrap().row.id)
+                .collect::<Vec<_>>(),
+            [962, 2, 962, 961, 1, 961, 960]
+        );
+        assert!(matches!(p.place(1), Some(Place::Reply(961, 0, Some(66)))));
+        p.set_open(&a, false);
+        assert!(matches!(p.place(1), Some(Place::Reply(961, 0, Some(64)))));
+        let mut sorted = Paged::new(build(Some((SortKey::Subject, true)))?);
+        sorted.restore_open(&p);
+        assert_eq!(sorted.line(0).unwrap().row.id, 3);
+        assert!(matches!(
+            sorted.place(1),
+            Some(Place::Reply(961, 0, Some(_)))
+        ));
+        p.set_all_open(false);
+        assert_eq!(p.len(), 1022);
+        let new = parse_header(1025, b"Subject: New\r\n\r\n", Some(2048), 1, 0);
+        writer.insert_headers(folder, &[new])?;
+        assert_eq!(p.line(0).unwrap().row.id, 1024);
+        let refreshed = Paged::new(build(None)?);
+        assert_eq!(refreshed.index.root_page(0, 1)?[0].id, 1025);
+        drop((p, sorted, refreshed, writer));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

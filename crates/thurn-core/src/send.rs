@@ -1,0 +1,587 @@
+//! Submit outgoing messages through SMTP, JMAP or Microsoft Graph and handle sent copies and reply flags.
+
+use crate::Paths;
+use crate::compose::{Built, Draft, DraftSource};
+use crate::config::{Account, Auth, Security};
+use crate::store::{self, Store};
+use crate::{imap, oauth};
+use anyhow::{Context, Result};
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::{AsyncSmtpTransport, Tokio1Executor, address::Envelope};
+use std::path::PathBuf;
+
+/// The account's SMTP sign-in: credentials and mechanisms (none for the
+/// plain-text test servers).
+async fn smtp_login(acct: &Account, paths: &Paths) -> Result<Option<(Credentials, Vec<Mechanism>)>> {
+    acct.require_mail()?;
+    crate::ensure_crypto();
+    let smtp = acct.smtp.as_ref().with_context(|| format!("account {}: no [account.smtp] configured", acct.name))?;
+    if smtp.security == Security::Plain {
+        return Ok(None); // local test servers only: no encryption, no login
+    }
+    let user = smtp.user.clone().unwrap_or_else(|| acct.user().to_string());
+    Ok(Some(match &acct.auth {
+        Auth::Password { .. } | Auth::Token { .. } => {
+            (Credentials::new(user, imap::password(acct).await?), vec![Mechanism::Plain, Mechanism::Login])
+        }
+        Auth::Oauth2 { .. } => (Credentials::new(user, oauth::access_token(acct, paths).await?), vec![Mechanism::Xoauth2]),
+    }))
+}
+
+/// The account's SMTP connection settings, signed in (password or XOAUTH2).
+pub async fn transport(acct: &Account, paths: &Paths) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
+    let login = smtp_login(acct, paths).await?;
+    let smtp = acct.smtp.as_ref().context("no [account.smtp] configured")?;
+    let mut b = match smtp.security {
+        Security::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)?,
+        Security::Starttls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)?,
+        Security::Plain => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&smtp.host),
+    }
+    .port(smtp.port());
+    if let Some((creds, mechanisms)) = login {
+        b = b.credentials(creds).authentication(mechanisms);
+    }
+    Ok(b.build())
+}
+
+/// Establish the SMTP session before submission so any failure here is safe to retry.
+async fn smtp_connect(
+    smtp: &crate::config::Smtp,
+    login: &Option<(Credentials, Vec<Mechanism>)>,
+) -> Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
+    let hello = ClientId::default();
+    let tls = match smtp.security {
+        Security::Plain => None,
+        _ => Some(TlsParameters::new(smtp.host.clone())?),
+    };
+    let wrapped = if smtp.security == Security::Tls { tls.clone() } else { None };
+    let mut conn = AsyncSmtpConnection::connect_tokio1(
+        (smtp.host.as_str(), smtp.port()),
+        Some(std::time::Duration::from_secs(60)),
+        &hello,
+        wrapped,
+        None,
+    )
+    .await?;
+    if smtp.security == Security::Starttls
+        && let Some(tls) = tls
+    {
+        conn.starttls(tls, &hello).await?;
+    }
+    if let Some((creds, mechanisms)) = login {
+        conn.auth(mechanisms, creds).await?;
+    }
+    Ok(conn)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Smtp,
+    Jmap,
+    /// Microsoft Graph: Exchange filed the Sent copy itself.
+    Graph,
+}
+
+/// Marks an error that rules out server acceptance, permitting a later send attempt.
+#[derive(Debug)]
+pub struct NotSent;
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not sent")
+    }
+}
+
+/// A permanent refusal puts scheduled mail on hold for user review.
+#[derive(Debug)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("refused by the server")
+    }
+}
+
+/// Whether a not-sent error is a permanent refusal rather than no
+/// connection, a failed sign-in, or a temporary refusal.
+pub fn refused(e: &anyhow::Error) -> bool {
+    let permanent_status = |s: &reqwest::StatusCode| s.is_client_error() && ![401, 403, 408, 429].contains(&s.as_u16());
+    e.downcast_ref::<Refused>().is_some() || e.downcast_ref::<reqwest::StatusCode>().is_some_and(permanent_status)
+}
+
+/// Whether a `transmit` error certainly left the message unsent. Anything
+/// else (a connection lost after the message data) may have been accepted.
+pub fn not_sent(e: &anyhow::Error) -> bool {
+    // Connection failure precedes submission. Graph also confirms rejection with a 4xx response.
+    e.downcast_ref::<NotSent>().is_some()
+        || e.downcast_ref::<reqwest::StatusCode>().is_some_and(|s| s.is_client_error())
+        || e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect))
+}
+
+/// After sign-in, an SMTP refusal or local validation failure confirms that delivery failed. A
+/// timeout, disconnect, or malformed reply can occur after acceptance, making a retry unsafe.
+/// Connection and sign-in failures precede submission.
+fn smtp_refused(e: &lettre::transport::smtp::Error) -> bool {
+    e.is_transient() || e.is_permanent() || e.is_client()
+}
+
+/// Submit through the configured transport. A [`NotSent`] error confirms that a retry cannot
+/// duplicate delivery.
+pub async fn transmit(acct: &Account, paths: &Paths, built: &Built) -> Result<Route> {
+    acct.require_mail()?;
+    if acct.is_jmap() && acct.smtp.is_none() {
+        return crate::jmap::submit(acct, paths, built).await.map(|()| Route::Jmap);
+    }
+    // Use SMTP when a message exceeds Graph's submission size limit.
+    if acct.sends_through_graph() && !(acct.smtp.is_some() && crate::graph_mail::too_big(built)) {
+        return crate::graph_mail::send(acct, paths, built).await.map(|()| Route::Graph);
+    }
+    let setup = async {
+        let smtp = acct.smtp.as_ref().with_context(|| format!("account {}: no [account.smtp] configured", acct.name))?;
+        let envelope = Envelope::new(
+            Some(built.envelope_from.parse().context("bad From address")?),
+            built.recipients.iter().map(|r| r.parse().with_context(|| format!("bad address {r}"))).collect::<Result<_>>()?,
+        )?;
+        Ok::<_, anyhow::Error>((smtp, envelope, smtp_login(acct, paths).await?))
+    };
+    let (smtp, envelope, login) = setup.await.map_err(|e| e.context(NotSent))?;
+    let sent = match smtp_connect(smtp, &login).await {
+        Err(e) => Err((e, true)),
+        Ok(mut conn) => {
+            let sent = conn.send(&envelope, &built.message).await;
+            conn.abort().await;
+            sent.map_err(|e| (e, false))
+        }
+    };
+    match sent {
+        Ok(_) => Ok(Route::Smtp),
+        // Microsoft tenants can disable SMTP authentication. A refusal before submission permits
+        // Graph fallback.
+        Err((e, _)) if acct.is_microsoft() && sign_in_refused(&e) && !crate::graph_mail::too_big(built) => {
+            log::warn!("{}: Microsoft refused SMTP sign-in ({e}); sending through Microsoft Graph", acct.name);
+            crate::graph_mail::send(acct, paths, built)
+                .await
+                .map(|()| Route::Graph)
+                .map_err(|g| g.context(format!("Microsoft refused SMTP sign-in ({e}), and Graph couldn't send it either")))
+        }
+        Err((e, connecting)) => {
+            let refused = connecting || smtp_refused(&e);
+            let permanent = !connecting && e.is_permanent();
+            let e = anyhow::Error::new(e);
+            let e = if permanent { e.context(Refused) } else { e };
+            let e = if refused { e.context(NotSent) } else { e };
+            Err(e.context(format!("sending via {}:{}", smtp.host, smtp.port())))
+        }
+    }
+}
+
+/// Identify SMTP authentication refusals before message submission, including tenants that disable
+/// SMTP AUTH.
+fn sign_in_refused(e: &lettre::transport::smtp::Error) -> bool {
+    let code = e.status().map(|c| c.to_string()).unwrap_or_default();
+    ["535", "534", "530"].contains(&code.as_str()) || e.to_string().contains("5.7.139")
+}
+
+/// Whether thurn files the Sent copy itself (the server doesn't).
+pub fn client_files_sent(acct: &Account) -> bool {
+    if acct.sends_through_graph() {
+        return false;  // Exchange creates its own Sent copy.
+    }
+    client_files_sent_smtp(acct)
+}
+
+/// Use the actual transport to decide whether a Sent copy is needed. Exchange files Graph
+/// submissions even after SMTP fallback.
+pub(crate) fn files_copy(acct: &Account, route: Route) -> bool {
+    route != Route::Graph && client_files_sent_smtp(acct)
+}
+
+fn client_files_sent_smtp(acct: &Account) -> bool {
+    match &acct.smtp {
+        Some(s) => s.client_saves_sent(),
+        None => acct.is_jmap(),  // JMAP requires a separate operation to file the Sent copy.
+    }
+}
+
+/// Sends a message built elsewhere and files its Sent copy (when the
+/// server doesn't); the copy reaches the server with the next sync.
+pub async fn transmit_and_file(acct: &Account, paths: &Paths, built: &Built) -> Result<()> {
+    let route = transmit(acct, paths, built).await?;
+    if files_copy(acct, route) {
+        let store = Store::open(paths)?;
+        if store.deliver_local(&acct.name, "sent", &built.sent_copy, store::SEEN)?.is_none() {
+            log::warn!("{}: no Sent folder for the copy of {}", acct.name, built.message_id);
+        }
+    }
+    Ok(())
+}
+
+pub struct Outcome {
+    pub summary: String,
+    /// Answered flag was set locally on this message (push it to the server).
+    pub answered: Option<i64>,
+    pub route: Route,
+}
+
+/// Build and transmit the draft, file the Sent copy and mark the source answered. The caller
+/// handles recovery on failure.
+pub async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Draft) -> Result<Outcome> {
+    acct.require_mail()?;
+    anyhow::ensure!(acct.name == draft.account, "draft belongs to account {}", draft.account);
+    let built = draft.build()?;
+    let route = match transmit(acct, paths, &built).await {
+        Ok(route) => route,
+        Err(e) if e.downcast_ref::<NotSent>().is_some() => return Err(e),
+        Err(e) if not_sent(&e) => return Err(e.context(NotSent)),
+        Err(e) => {
+            return Err(e.context("Delivery unconfirmed. Check Sent or the outgoing server before sending it again"));
+        }
+    };
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(origin) = &draft.origin
+        && let Err(e) = store.record_sent_action(origin, &acct.name, &built.message_id) {
+        notes.push(format!("could not index the sent message: {e:#}"));
+    }
+    if let Some(n) = &built.security_note {
+        notes.push(n.clone());
+    }
+    if route == Route::Graph {
+        notes.push("through Microsoft Graph; Exchange keeps the copy in Sent Items".into());
+    }
+    if files_copy(acct, route) {
+        match store.deliver_local(&acct.name, "sent", &built.sent_copy, store::SEEN) {
+            Ok(Some(_)) => notes.push("copy in Sent".into()),
+            Ok(None) => notes.push("no Sent folder found for the copy".into()),
+            Err(e) => notes.push(format!("could not file Sent copy: {e:#}")),
+        }
+    }
+    if let Some(id) = draft.answers && let Err(e) = store.set_flag(id, store::ANSWERED, true) {
+        notes.push(format!("could not mark original answered: {e:#}"));
+    }
+    let n = built.recipients.len();
+    let mut summary = format!("sent to {n} recipient{} from {}", if n == 1 { "" } else { "s" }, draft.from.email);
+    if !notes.is_empty() {
+        summary.push_str(&format!(" ({})", notes.join(", ")));
+    }
+    Ok(Outcome { summary, answered: draft.answers, route })
+}
+
+/// Missing file paths survive draft saves and must be resolved before sending.
+pub fn missing_attachments(draft: &Draft) -> Vec<std::path::PathBuf> {
+    draft.attachments.iter().filter(|p| !p.is_file()).cloned().collect()
+}
+
+/// Preserve missing attachment references when saving to Drafts so they can be resolved after
+/// reopening.
+pub fn postpone(store: &Store, draft: &Draft) -> Result<Option<std::path::PathBuf>> {
+    if let Some(p) = missing_attachments(draft).first() {
+        anyhow::ensure!(draft.send_at.is_none(), "attachment not found: {}", p.display());
+    }
+    let built = draft.build_unchecked()?;
+    if draft.send_at.is_some() {
+        store.save_scheduled(&draft, &built)
+    } else {
+        store.deliver_local(&draft.account, "drafts", &built.sent_copy, store::DRAFT | store::SEEN)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ComposeAction { Send, Save, Schedule }
+
+/// Acknowledge submission or persistence before the editor releases its draft.
+pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft: Draft, action: ComposeAction) -> Result<String> {
+    acct.require_mail()?;
+    anyhow::ensure!(acct.name == draft.account, "Draft account has changed");
+    let key = recovery_key(&draft);
+    let mut message = match action {
+        ComposeAction::Send => match send_draft(acct, paths, store, &draft).await {
+            Ok(outcome) => outcome.summary,
+            Err(e) if draft.check().is_err() => return Err(e),
+            Err(e) => {
+                // Preserve a failed send if the editor closed while waiting. A retry replaces that
+                // composition's recovery draft.
+                let mut recovery = draft.clone();
+                recovery.send_at = None;
+                recovery.replaces = None;
+                let kept = match postpone(store, &recovery) {
+                    Ok(Some(path)) => {
+                        if let Ok(raw) = std::fs::read(&path) {
+                            let source = crate::store::outbox::saved_source(&recovery.account, &raw);
+                            let earlier = RECOVERY.lock().unwrap().insert(key.clone(), (source, path));
+                            if let Some(earlier) = earlier {
+                                discard_recovery(acct, paths, store, earlier).await;
+                            }
+                        }
+                        "Text kept in Drafts".to_string()
+                    }
+                    Ok(None) => keep_locally(paths, &recovery, anyhow::anyhow!("No Drafts folder")),
+                    Err(save) => keep_locally(paths, &recovery, save),
+                };
+                return Err(e.context(kept));
+            }
+        },
+        ComposeAction::Save | ComposeAction::Schedule => {
+            let message = if matches!(action, ComposeAction::Schedule) {
+                let at = draft.send_at.context("Choose a send time")?;
+                draft.check()?;
+                format!("Scheduled for {} (in Drafts until then).", crate::compose::fmt_send_at(at))
+            } else {
+                draft.send_at = None;
+                let missing = missing_attachments(&draft);
+                if missing.is_empty() {
+                    "Saved to Drafts.".into()
+                } else {
+                    let names: Vec<String> = missing.iter().map(|p| p.display().to_string()).collect();
+                    format!("Saved to Drafts. These attachments are missing: {}. Attach them again or remove them before sending.", names.join(", "))
+                }
+            };
+            // Save the text locally because the editor may have closed before receiving the error.
+            match postpone(store, &draft) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(anyhow::anyhow!("No Drafts folder found").context(keep_locally(paths, &draft, anyhow::anyhow!("No Drafts folder")))),
+                Err(e) => {
+                    let kept = keep_locally(paths, &draft, anyhow::anyhow!("{e:#}"));
+                    return Err(e.context(kept));
+                }
+            }
+            message
+        }
+    };
+    if let Some(source) = &draft.replaces {
+        let cleanup = async {
+            if source.account == acct.name {
+                crate::store::outbox::remove_draft(store, acct, paths, source).await
+            } else {
+                let cfg = crate::config::Config::load(&paths.config_file)?;
+                crate::store::outbox::remove_draft(store, cfg.account(&source.account)?, paths, source).await
+            }
+        }.await;
+        if let Err(e) = cleanup { message.push_str(&format!(" Previous draft cleanup failed: {e:#}")); }
+    }
+    let earlier = RECOVERY.lock().unwrap().remove(&key);
+    if let Some(earlier) = earlier {
+        discard_recovery(acct, paths, store, earlier).await;
+    }
+    Ok(message)
+}
+
+/// If Drafts is unavailable, preserve editor text in a private unsaved/COMPOSE-ID.txt file. Later
+/// recovery attempts update the same file.
+fn keep_locally(paths: &Paths, draft: &Draft, why: anyhow::Error) -> String {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = paths.data_dir.join("unsaved");
+    let name: String = draft.compose_id.chars().filter(char::is_ascii_alphanumeric).collect();
+    let path = dir.join(format!("{}.txt", if name.is_empty() { "draft" } else { &name }));
+    let written = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).and_then(|()| {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
+        f.write_all(draft.to_text().as_bytes())?;
+        f.sync_all()
+    });
+    match written {
+        Ok(()) => format!("Could not save to Drafts ({why:#}). Text kept in {}", path.display()),
+        Err(e) => format!("Could not save to Drafts ({why:#}), nor in {} ({e})", path.display()),
+    }
+}
+
+/// Copies kept after a failed send, by [`recovery_key`]: (Drafts source, file).
+static RECOVERY: std::sync::Mutex<std::collections::BTreeMap<String, (DraftSource, PathBuf)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The same composition ([`Draft::compose_id`]) in the same account. Edits
+/// keep the key; another editor with identical headers has its own.
+fn recovery_key(d: &Draft) -> String {
+    format!("{:?}", (&d.account, &d.compose_id))
+}
+
+/// Remove a superseded recovery copy: from the server and index once synced,
+/// or the local file if the sync hasn't picked it up yet.
+async fn discard_recovery(acct: &Account, paths: &Paths, store: &mut Store, (source, path): (DraftSource, PathBuf)) {
+    let result = async {
+        if !crate::store::outbox::remove_draft(store, acct, paths, &source).await? && path.is_file() {
+            std::fs::remove_file(&path)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(e) = result {
+        log::warn!("{}: could not remove the earlier copy of a failed send from Drafts: {e:#}", acct.name);
+    }
+}
+
+/// Save in the account's Templates folder for sync. Return None if the folder is missing.
+pub fn save_template(store: &Store, draft: &Draft) -> Result<Option<std::path::PathBuf>> {
+    let mut d = draft.clone();
+    d.attachments.retain(|p| p.is_file());
+    d.send_at = None;
+    d.replaces = None;
+    let built = d.build_unchecked()?;
+    store.deliver_local(&d.account, "templates", &built.sent_copy, store::SEEN)
+}
+
+/// Run sending from synchronous code (the CLI).
+pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime").block_on(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exercise TLS setup with the crypto providers linked into the production binary.
+    #[tokio::test]
+    async fn tls_transports_build() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+            [[account]]
+            name = "a"
+            [[account.identity]]
+            address = "a@example.com"
+            [account.imap]
+            host = "imap.example.com"
+            user = "a"
+            [account.smtp]
+            host = "smtp.example.com"
+            [account.auth]
+            method = "password"
+            password = "p"
+            "#,
+        )
+        .unwrap();
+        let paths = Paths { config_file: "/nonexistent".into(), data_dir: std::env::temp_dir() };
+        let mut acct = cfg.accounts[0].clone();
+        transport(&acct, &paths).await.unwrap();
+        acct.smtp.as_mut().unwrap().security = Security::Starttls;
+        transport(&acct, &paths).await.unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum Script {
+        /// Hang up after the client's EHLO.
+        DropAfterEhlo,
+        /// Refuse the recipient.
+        RefuseRcpt,
+        /// Take the whole message, then hang up without answering.
+        DropAfterData,
+        /// Take the whole message, then refuse it.
+        RefuseData,
+        /// Take the whole message.
+        Accept,
+    }
+
+    /// Loopback SMTP fixture with plaintext transport.
+    fn local(port: u16) -> (Account, Built) {
+        let cfg: crate::config::Config = toml::from_str(&format!(
+            r#"
+            [[account]]
+            name = "a"
+            [[account.identity]]
+            address = "me@example.org"
+            [account.imap]
+            host = "127.0.0.1"
+            user = "a"
+            [account.smtp]
+            host = "127.0.0.1"
+            port = {port}
+            security = "plain"
+            [account.auth]
+            method = "password"
+            password = "p"
+            "#
+        ))
+        .unwrap();
+        let mut d = Draft::new(&cfg, "a").unwrap();
+        d.to = crate::compose::parse_addrs("you@example.org");
+        d.body = "hello".into();
+        (cfg.accounts[0].clone(), d.build().unwrap())
+    }
+
+    /// Serve one SMTP session following `script`; returns the port.
+    async fn fake_smtp(script: Script) -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (r, mut w) = sock.into_split();
+            let mut r = BufReader::new(r);
+            w.write_all(b"220 fake\r\n").await.unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if r.read_line(&mut line).await.unwrap() == 0 {
+                    return;
+                }
+                let verb = line.get(..4).unwrap_or("").to_ascii_uppercase();
+                let reply: &[u8] = match (verb.as_str(), script) {
+                    ("EHLO", Script::DropAfterEhlo) => return,
+                    ("EHLO", _) => b"250-fake\r\n250 8BITMIME\r\n",
+                    ("RCPT", Script::RefuseRcpt) => b"550 no such user\r\n",
+                    ("DATA", _) => {
+                        w.write_all(b"354 go on\r\n").await.unwrap();
+                        loop {
+                            line.clear();
+                            if r.read_line(&mut line).await.unwrap() == 0 || line == ".\r\n" {
+                                break;
+                            }
+                        }
+                        match script {
+                            Script::DropAfterData => return,
+                            Script::RefuseData => b"554 rejected\r\n",
+                            _ => b"250 queued\r\n",
+                        }
+                    }
+                    ("QUIT", _) => b"221 bye\r\n",
+                    _ => b"250 ok\r\n",
+                };
+                w.write_all(reply).await.unwrap();
+            }
+        });
+        port
+    }
+
+    fn paths() -> Paths {
+        Paths { config_file: "/nonexistent".into(), data_dir: std::env::temp_dir() }
+    }
+
+    /// Nothing listening, or the session ended before MAIL FROM: certainly
+    /// not sent. Only a hang-up after the message data is uncertain.
+    #[tokio::test]
+    async fn smtp_failures_before_the_data_are_not_sent() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (acct, built) = local(closed);
+        let e = transmit(&acct, &paths(), &built).await.unwrap_err();
+        assert!(not_sent(&e) && !refused(&e), "connection refused is retried: {e:#}");
+        for (script, permanent) in [(Script::DropAfterEhlo, false), (Script::RefuseRcpt, true), (Script::RefuseData, true)] {
+            let (acct, built) = local(fake_smtp(script).await);
+            let e = transmit(&acct, &paths(), &built).await.unwrap_err();
+            assert!(not_sent(&e), "{e:#}");
+            assert_eq!(refused(&e), permanent, "5xx is a permanent refusal, a dropped greeting is not: {e:#}");
+        }
+        let (acct, built) = local(fake_smtp(Script::DropAfterData).await);
+        let e = transmit(&acct, &paths(), &built).await.unwrap_err();
+        assert!(!not_sent(&e), "lost acknowledgement must stay uncertain: {e:#}");
+        let (acct, built) = local(fake_smtp(Script::Accept).await);
+        assert_eq!(transmit(&acct, &paths(), &built).await.unwrap(), Route::Smtp);
+    }
+
+    #[test]
+    fn graph_statuses_that_can_clear_up_are_not_permanent() {
+        let e = |s: u16| anyhow::anyhow!("graph").context(reqwest::StatusCode::from_u16(s).unwrap());
+        assert!(refused(&e(400)) && refused(&e(413)));
+        for s in [401, 403, 408, 429, 500, 503] {
+            assert!(!refused(&e(s)), "{s}");
+        }
+    }
+
+    /// An unresolvable host is a connection failure, not an uncertain send.
+    #[tokio::test]
+    async fn smtp_unknown_host_is_not_sent() {
+        let (mut acct, built) = local(25);
+        acct.smtp.as_mut().unwrap().host = "unused.invalid".into();
+        let e = transmit(&acct, &paths(), &built).await.unwrap_err();
+        assert!(not_sent(&e), "{e:#}");
+    }
+}

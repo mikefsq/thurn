@@ -1,0 +1,16 @@
+[package]
+name = "thurn-render"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Message rendering for thurn"
+
+[dependencies]
+ammonia = "4.2.5"
+base64 = "0.23.1"
+html2text = "0.17.4"
+idna = "1.1.0"
+lol_html = "3.0.3"
+mail-parser = "0.11.9"
+url = "2.5.9"

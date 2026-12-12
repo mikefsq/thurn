@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<!-- maintainer-needed -->
+	<use>
+		<flag name="webkit">Render HTML mail with <pkg>net-libs/webkit-gtk</pkg> and block remote content. When disabled, display HTML messages as sanitized text.</flag>
+	</use>
+</pkgmetadata>

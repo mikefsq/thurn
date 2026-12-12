@@ -1,0 +1,332 @@
+//! Display sanitized HTML offline in WebKit. Link activation reports the destination for inspection.
+
+use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use webkit6::prelude::*;
+
+thread_local! {
+    /// Read when creating a WebKit view.
+    static SMOOTH: Cell<bool> = const { Cell::new(true) };
+    /// Zero delegates wheel scrolling to WebKit.
+    static WHEEL_LINES: Cell<f64> = const { Cell::new(0.0) };
+}
+
+/// Set lines per wheel step. Zero restores WebKit scrolling.
+pub fn set_wheel_lines(n: f64) {
+    WHEEL_LINES.with(|w| w.set(n));
+}
+
+/// Apply this preference to newly created views.
+pub fn set_smooth_scrolling(on: bool) {
+    SMOOTH.with(|s| s.set(on));
+}
+
+/// Message pane that reuses a WebKit view across page loads.
+pub struct HtmlView {
+    /// Stable GTK container for the embedded view.
+    pub widget: gtk::Box,
+    current: RefCell<Option<webkit6::WebView>>,
+    settings: webkit6::Settings,
+    session: webkit6::NetworkSession,
+    on_link: OnLink,
+    on_hover: OnHover,
+    on_count: CountFn,
+    zoom: Cell<f64>,
+    /// Background sampled from the GTK message pane.
+    bg: Rc<Cell<gtk::gdk::RGBA>>,
+    /// Cached HTML and Clean-mode flag for redisplay.
+    page: Rc<RefCell<Option<(String, bool)>>>,
+}
+
+/// Receives the destination, visible label, and click coordinates.
+pub type OnLink = Rc<dyn Fn(&str, &str, f64, f64)>;
+/// Callback for the asynchronous search result count.
+type CountFn = Rc<RefCell<Option<Box<dyn Fn(u32)>>>>;
+/// Receives the hovered destination and its visible label.
+pub type OnHover = Rc<dyn Fn(Option<&str>, &str)>;
+
+impl HtmlView {
+    pub fn new(on_link: OnLink, on_hover: OnHover) -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        widget.set_vexpand(true);
+        widget.set_hexpand(true);
+        let (settings, session) = locked_parts();
+        let h = Self {
+            widget,
+            current: RefCell::new(None),
+            settings,
+            session,
+            on_link,
+            on_hover,
+            on_count: Default::default(),
+            zoom: Cell::new(1.0),
+            bg: Rc::new(Cell::new(gtk::gdk::RGBA::new(0.22, 0.24, 0.29, 1.0))),
+            page: Default::default(),
+        };
+        h.fresh_view();  // Provide a widget for GTK measurement before the first message loads.
+        h
+    }
+
+    pub fn view(&self) -> webkit6::WebView {
+        self.current.borrow().clone().expect("a view")
+    }
+
+    fn fresh_view(&self) -> webkit6::WebView {
+        self.settings.set_enable_smooth_scrolling(SMOOTH.with(Cell::get));
+        let view = webkit6::WebView::builder().settings(&self.settings).network_session(&self.session).build();
+        view.set_vexpand(true);
+        view.set_hexpand(true);
+        // Place the link panel at the click position.
+        let pointer = Rc::new(Cell::new((0.0, 0.0)));
+        let motion = gtk::EventControllerMotion::new();
+        let p = pointer.clone();
+        motion.connect_motion(move |_, x, y| p.set((x, y)));
+        view.add_controller(motion);
+
+        // Intercept navigation so activating a link only reveals its destination.
+        let hovered = Rc::new(RefCell::new(None::<(String, String)>));
+        let (p, on_link, target) = (pointer.clone(), self.on_link.clone(), hovered.clone());
+        view.connect_decide_policy(move |view, decision, kind| {
+            match kind {
+                webkit6::PolicyDecisionType::NavigationAction | webkit6::PolicyDecisionType::NewWindowAction => {
+                    let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() else {
+                        decision.ignore();
+                        return true;
+                    };
+                    let mut action = nav.navigation_action();
+                    let mouse = action.as_mut().is_some_and(|a| a.mouse_button() != 0);
+                    let uri = action.and_then(|mut a| a.request()).and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+                    if uri.starts_with("about:") || uri.starts_with("data:") {
+                        decision.use_();
+                    } else {
+                        decision.ignore();
+                        let (x, y) = p.get();
+                        let label = target.borrow().as_ref().filter(|(href, _)| mouse && href == &uri).map(|(_, label)| label.clone());
+                        if let Some(label) = label {
+                            on_link(&uri, &label, x, y);
+                        } else {
+                            // Keyboard activation uses the focused anchor, independent of the pointer.
+                            let on_link = on_link.clone();
+                            let focused = "(() => { const a = document.activeElement?.closest('a[href]'); return a ? a.href + '\\n' + a.innerText : ''; })()";
+                            view.evaluate_javascript(focused, None, None, None::<&gtk::gio::Cancellable>, move |result| {
+                                let text = result.ok().filter(|v| v.is_string()).map(|v| v.to_str().to_string()).unwrap_or_default();
+                                let label = text.split_once('\n').filter(|(href, _)| *href == uri).map(|(_, label)| label).unwrap_or("");
+                                on_link(&uri, label, x, y);
+                            });
+                        }
+                    }
+                }
+                _ => decision.ignore(),
+            }
+            true
+        });
+        let on_hover = self.on_hover.clone();
+        view.connect_mouse_target_changed(move |_, hit, _| {
+            let link = hit.context_is_link().then(|| hit.link_uri()).flatten();
+            let label = hit.link_label();
+            let label = label.as_deref().unwrap_or("");
+            *hovered.borrow_mut() = link.as_ref().map(|uri| (uri.to_string(), label.to_string()));
+            on_hover(link.as_deref(), label);
+        });
+        view.connect_context_menu(|_, _, _| true);  // Suppress WebKit's default link-opening action.
+        if let Some(fc) = view.find_controller() {
+            let c = self.on_count.clone();
+            fc.connect_counted_matches(move |_, n| {
+                if let Some(f) = c.borrow().as_ref() {
+                    f(n);
+                }
+            });
+            let c = self.on_count.clone();
+            fc.connect_failed_to_find_text(move |_| {
+                if let Some(f) = c.borrow().as_ref() {
+                    f(0);
+                }
+            });
+        }
+        let (pg, bg) = (self.page.clone(), self.bg.clone());
+        view.connect_web_process_terminated(move |v, reason| {
+            log::warn!("WebKit's page process ended ({reason:?}); showing the message again");
+            if let Some((html, clean)) = pg.borrow().clone() {
+                v.set_background_color(&if clean { bg.get() } else { gtk::gdk::RGBA::WHITE });
+                v.load_html(&html, Some("about:blank"));
+            }
+        });
+        // Override discrete wheel steps while preserving continuous touchpad scrolling.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let v2 = view.clone();
+        wheel.connect_scroll(move |c, _, dy| {
+            let lines = WHEEL_LINES.with(Cell::get);
+            if lines <= 0.0 || c.unit() != gtk::gdk::ScrollUnit::Wheel {
+                return gtk::glib::Propagation::Proceed;
+            }
+            scroll_by_lines(&v2, dy * lines);
+            gtk::glib::Propagation::Stop
+        });
+        view.add_controller(wheel);
+        view.connect_load_changed(|_, ev| log::debug!("webkit: load {ev:?}"));
+        view.set_zoom_level(self.zoom.get());
+        if let Some(old) = self.current.replace(Some(view.clone())) {
+            self.widget.remove(&old);
+            old.try_close();
+        }
+        self.widget.append(&view);
+        view
+    }
+
+    /// Measure the scroll distance in body-text lines. Negative values scroll up.
+    pub fn scroll_lines(&self, n: f64) {
+        scroll_by_lines(&self.view(), n);
+    }
+
+    pub fn set_zoom(&self, z: f64) {
+        self.zoom.set(z);
+        if let Some(v) = self.current.borrow().as_ref() {
+            v.set_zoom_level(z);
+        }
+    }
+
+    /// Report the match count asynchronously through `done`.
+    pub fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
+        let Some(fc) = self.view().find_controller() else { return };
+        if text.is_empty() {
+            fc.search_finish();
+            done(0);
+            return;
+        }
+        let opts = (webkit6::FindOptions::CASE_INSENSITIVE | webkit6::FindOptions::WRAP_AROUND).bits();
+        *self.on_count.borrow_mut() = Some(Box::new(done));
+        fc.count_matches(text, opts, 1000);
+        fc.search(text, opts, 1000);
+    }
+
+    pub fn find_again(&self, forward: bool) {
+        if let Some(fc) = self.view().find_controller() {
+            if forward { fc.search_next() } else { fc.search_previous() }
+        }
+    }
+
+    /// Open the print dialog, or write directly to PDF when `to_file` is set.
+    pub fn print(page: &str, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
+        let (settings, session) = locked_parts();
+        let view = webkit6::WebView::builder().settings(&settings).network_session(&session).build();
+        // WebKit needs a window to lay out the print page.
+        let holder = gtk::Window::new();
+        holder.set_child(Some(&view));
+        holder.set_default_size(800, 1000);
+        let parent = parent.clone();
+        let keep = std::cell::RefCell::new(Some(holder));
+        view.connect_load_changed(move |v, ev| {
+            if ev != webkit6::LoadEvent::Finished {
+                return;
+            }
+            let op = webkit6::PrintOperation::new(v);
+            let holder = keep.borrow_mut().take();
+            op.connect_finished(move |_| {
+                if let Some(h) = &holder {
+                    h.destroy();
+                }
+            });
+            match &to_file {
+                Some(path) => {
+                    let ps = gtk::PrintSettings::new();
+                    ps.set_printer("Print to File");
+                    ps.set(gtk::PRINT_SETTINGS_OUTPUT_FILE_FORMAT, Some("pdf"));
+                    ps.set(gtk::PRINT_SETTINGS_OUTPUT_URI, Some(&gtk::gio::File::for_path(path).uri()));
+                    op.set_print_settings(&ps);
+                    op.print();
+                }
+                None => {
+                    op.run_dialog(Some(&parent));
+                }
+            }
+        });
+        view.load_html(page, Some("about:blank"));
+    }
+
+    /// Return the selection for quoting in a reply. A blank selection yields None.
+    pub fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
+        self.view().evaluate_javascript("window.getSelection().toString()", None, None, None::<&gtk::gio::Cancellable>, move |r| {
+            let text = r.ok().filter(|v| v.is_string()).map(|v| v.to_str().to_string()).filter(|s| !s.trim().is_empty());
+            done(text);
+        });
+    }
+
+    /// Use a white background for the sender’s layout.
+    pub fn load_original(&self, page: &str) {
+        self.show(page, false);
+    }
+
+    /// Use an opaque theme background to prevent blank pages on affected displays.
+    pub fn load_clean(&self, page: &str, bg: gtk::gdk::RGBA) {
+        self.bg.set(bg);
+        self.show(page, true);
+    }
+
+    fn show(&self, page: &str, clean: bool) {
+        *self.page.borrow_mut() = Some((page.to_string(), clean));
+        log::debug!("webkit: {} page ({} bytes)", if clean { "clean" } else { "original" }, page.len());
+        // Reusing the view avoids starting a WebKit process for each message.
+        let view = self.view();
+        view.set_background_color(&if clean { self.bg.get() } else { gtk::gdk::RGBA::WHITE });
+        view.load_html(page, Some("about:blank"));
+    }
+
+    /// Translate the GTK theme into CSS for Clean view.
+    pub fn theme_css(&self, bg: gtk::gdk::RGBA) -> String {
+        let fg = self.widget.color();
+        #[allow(deprecated)]
+        let link = self.widget.style_context().lookup_color("theme_selected_bg_color").unwrap_or(gtk::gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+        let font = gtk::Settings::default().and_then(|s| s.gtk_font_name()).map(|f| gtk::pango::FontDescription::from_string(&f));
+        let family = font.as_ref().and_then(|f| f.family()).map(|f| f.replace('"', "")).unwrap_or_else(|| "sans-serif".into());
+        let size = font.as_ref().map(|f| f.size() / gtk::pango::SCALE).filter(|s| *s > 0).unwrap_or(10);
+        format!("html,body{{background:{bg}}}body{{color:{fg};font-family:\"{family}\",sans-serif;font-size:{size}pt}}a{{color:{link}}}blockquote{{border-color:{link}}}")
+    }
+}
+
+/// Create an isolated message view for development checks.
+pub fn bare_view() -> webkit6::WebView {
+    let (settings, session) = locked_parts();
+    webkit6::WebView::builder().settings(&settings).network_session(&session).build()
+}
+
+/// Measure scrolling in line heights so wheel sensitivity follows the message font.
+fn scroll_by_lines(view: &webkit6::WebView, n: f64) {
+    let js = format!(
+        "(function(){{var l=parseFloat(getComputedStyle(document.body).lineHeight);if(!l)l=parseFloat(getComputedStyle(document.body).fontSize)*1.3||20;window.scrollBy(0,{n}*l);}})()"
+    );
+    view.evaluate_javascript(&js, None, None, None::<&gtk::gio::Cancellable>, |r| {
+        if let Err(e) = r {
+            log::debug!("webkit: scrolling: {e}");
+        }
+    });
+}
+
+/// Create an ephemeral session with an unreachable proxy and page scripts disabled.
+fn locked_parts() -> (webkit6::Settings, webkit6::NetworkSession) {
+    let settings = webkit6::Settings::new();
+    // Disable page scripts while allowing application scripts to read selections, inspect links
+    // and scroll.
+    settings.set_enable_javascript(true);
+    settings.set_enable_javascript_markup(false);
+    settings.set_enable_media(false);
+    settings.set_enable_webgl(false);
+    settings.set_enable_page_cache(false);
+    settings.set_auto_load_images(true);  // The sanitizer embeds allowed images as data URLs.
+    settings.set_allow_file_access_from_file_urls(false);
+    settings.set_enable_developer_extras(false);
+    settings.set_enable_smooth_scrolling(SMOOTH.with(Cell::get));
+    // Set THURN_WEBKIT_GPU=1 to compare hardware rendering.
+    settings.set_hardware_acceleration_policy(if std::env::var_os("THURN_WEBKIT_GPU").is_some_and(|v| v == "1") {
+        webkit6::HardwareAccelerationPolicy::Always
+    } else {
+        webkit6::HardwareAccelerationPolicy::Never
+    });
+
+    // An unreachable local proxy blocks requests that survive sanitization.
+    let session = webkit6::NetworkSession::new_ephemeral();
+    let dead = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
+    session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&dead));
+    (settings, session)
+}

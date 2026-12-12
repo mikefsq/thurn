@@ -1,0 +1,46 @@
+[package]
+name = "thurn"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Terminal mail, calendar, and contact management"
+
+[[bin]]
+name = "thurn-cli"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2.191"
+log = "0.4.35"
+anyhow = "1.0.105"
+chrono = "0.4.45"
+mail-parser = "0.11.9"
+ratatui = "0.30.2"
+ratatui-textarea = "0.9.5"
+unicode-width = "0.2.3"
+thurn-core = { version = "0.1.0", path = "../thurn-core" }
+thurn-dav = { version = "0.1.0", path = "../thurn-dav" }
+thurn-render = { version = "0.1.0", path = "../thurn-render" }
+rpassword = "7.5.5"
+base64 = "0.23.1"
+toml = "1.2.3"
+
+[package.metadata.deb]
+name = "thurn-cli"
+maintainer = "Thurn contributors <thurn@users.invalid>"
+copyright = "2026 Thurn contributors"
+license-file = ["../../packaging/debian/copyright", "0"]
+changelog = "../../packaging/debian/changelog"
+section = "mail"
+priority = "optional"
+extended-description = """\
+Read, search, and send mail in the terminal. Manage calendars, contacts,
+inbox rules, and accounts using the same settings and mail store as the desktop app."""
+depends = "$auto"
+recommends = "gnupg, gpgsm"
+suggests = "thurn"
+assets = [
+    ["target/release/thurn-cli", "usr/bin/", "755"],
+    ["../../target/man/thurn-cli.1.gz", "usr/share/man/man1/", "644"],
+]

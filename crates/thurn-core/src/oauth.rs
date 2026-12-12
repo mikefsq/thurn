@@ -1,0 +1,657 @@
+//! Sign in to mail providers with PKCE. Store refresh tokens in the keyring or a private file.
+
+use crate::Paths;
+use crate::config::{Account, Auth, Provider};
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize)]
+struct Token {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
+    access_token: String,
+    refresh_token: String,
+    expires_at: i64,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+struct Endpoints {
+    auth: String,
+    token: String,
+    scope: &'static str,
+}
+
+fn endpoints(provider: Provider, tenant: &str) -> Endpoints {
+    match provider {
+        Provider::Fastmail => Endpoints {
+            auth: "https://api.fastmail.com/oauth/authorize".into(),
+            token: "https://api.fastmail.com/oauth/refresh".into(),
+            scope: "urn:ietf:params:oauth:scope:mail offline_access",
+        },
+        Provider::Microsoft => Endpoints {
+            auth: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"),
+            token: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
+            scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+        },
+        Provider::Google => Endpoints {
+            auth: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token: "https://oauth2.googleapis.com/token".into(),
+            scope: "https://mail.google.com/",
+        },
+    }
+}
+
+/// Default to Thunderbird’s public registration so tenants that already allow it can sign in.
+/// Microsoft displays “Mozilla Thunderbird” unless the account supplies its own client ID.
+pub const THUNDERBIRD_MICROSOFT_CLIENT_ID: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+/// Google’s default client identifies itself as Thunderbird and redirects to a local port.
+pub const THUNDERBIRD_GOOGLE_CLIENT_ID: &str = "406964657835-aq8lmia8j95dhl1a2bvharmfk3t1hgqj.apps.googleusercontent.com";
+const THUNDERBIRD_GOOGLE_CLIENT_SECRET: &str = "kSmqreRr0qwBWJgbf5Y-PjSU";
+/// Redirect URI registered for Thunderbird’s Microsoft client.
+const THUNDERBIRD_REDIRECT: &str = "https://localhost";
+
+/// Publisher-supplied Fastmail client identity. A metadata document's HTTPS URL
+/// is itself the OAuth client ID. Inline metadata uses dynamic registration.
+const FASTMAIL_METADATA_URL: Option<&str> = option_env!("THURN_FASTMAIL_CLIENT_METADATA_URL");
+const FASTMAIL_METADATA: Option<&str> = option_env!("THURN_FASTMAIL_CLIENT_METADATA");
+
+pub fn fastmail_identity_bundled() -> bool {
+    FASTMAIL_METADATA_URL.is_some() || FASTMAIL_METADATA.is_some()
+}
+
+struct OAuthCfg<'a> {
+    ep: Endpoints,
+    client_id: &'a str,
+    client_secret: Option<&'a str>,
+    /// The provider displays Thunderbird as the application name.
+    borrowed: bool,
+    /// Microsoft’s Thunderbird registration redirects to HTTPS localhost, requiring redirect capture.
+    paste: bool,
+}
+
+fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
+    match &acct.auth {
+        Auth::Oauth2 { provider, client_id, client_secret, tenant } => {
+            let mut ep = endpoints(*provider, tenant);
+            if acct.receives_graph() { ep.scope = "https://graph.microsoft.com/Mail.ReadWrite offline_access"; }
+            Ok(match (client_id.as_deref(), provider) {
+                (Some(id), _) => OAuthCfg { ep, client_id: id, client_secret: client_secret.as_deref(), borrowed: false, paste: false },
+                (None, Provider::Fastmail) => OAuthCfg { ep, client_id: FASTMAIL_METADATA_URL.unwrap_or(""), client_secret: None, borrowed: false, paste: false },
+                (None, Provider::Microsoft) => OAuthCfg { ep, client_id: THUNDERBIRD_MICROSOFT_CLIENT_ID, client_secret: None, borrowed: true, paste: true },
+                (None, Provider::Google) => {
+                    OAuthCfg { ep, client_id: THUNDERBIRD_GOOGLE_CLIENT_ID, client_secret: Some(THUNDERBIRD_GOOGLE_CLIENT_SECRET), borrowed: true, paste: false }
+                }
+            })
+        }
+        _ => bail!("account {} does not use oauth2", acct.name),
+    }
+}
+
+/// Validate the OAuth state and extract the code from a redirect URL or query string.
+fn code_from_redirect(redirect: &str, state: &str) -> Result<String> {
+    let query = redirect.trim().split_once('?').map_or(redirect.trim(), |(_, q)| q);
+    let query = query.split('#').next().unwrap_or("");
+    let params: Vec<(String, String)> =
+        query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (unpct(k), unpct(v))).collect();
+    let get = |k: &str| params.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+    if let Some(err) = get("error") {
+        bail!("{err}: {}", get("error_description").unwrap_or_default());
+    }
+    if get("state").as_deref() != Some(state) {
+        bail!("this doesn't match the sign-in thurn started (state differs); try again");
+    }
+    get("code").context("no code in the redirect address")
+}
+
+fn token_path(acct: &Account, paths: &Paths) -> PathBuf {
+    paths.tokens().join(format!("{}.json", acct.name))
+}
+
+/// Use the token filename as its keyring identifier.
+fn key(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
+    let path = token_path(acct, paths);
+    path.exists() || crate::secrets::get("oauth", &key(&path)).is_some()
+}
+
+/// Store the token in the keyring and remove its file after success. Fall back to a private file.
+fn save(path: &PathBuf, tok: &Token) -> Result<()> {
+    match crate::secrets::set("oauth", &key(path), &serde_json::to_string(tok)?) {
+        Ok(()) => {
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e).with_context(|| format!("Could not remove the previous token at {}", path.display()));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            log::warn!("sign-in for {} kept in {} (unencrypted): no keyring: {e:#}", key(path), path.display());
+            save_file(path, tok)
+        }
+    }
+}
+
+pub fn kept_where(acct: &Account, paths: &Paths) -> String {
+    let path = token_path(acct, paths);
+    if path.exists() {
+        format!("{} (private, unencrypted file)", path.display())
+    } else if crate::secrets::get("oauth", &key(&path)).is_some() {
+        "the keyring".into()
+    } else {
+        "nowhere".into()
+    }
+}
+
+/// Read the stored token, migrating a file-backed token to the keyring when available.
+fn load(path: &PathBuf) -> Result<Token> {
+    // A restored file or a refresh while the keyring was unavailable supersedes its old entry.
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(text) = crate::secrets::get("oauth", &key(path)) else { return Err(e.into()) };
+            return Ok(serde_json::from_str(&text)?);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let tok: Token = serde_json::from_slice(&data)?;
+    if crate::secrets::set("oauth", &key(path), &serde_json::to_string(&tok)?).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(tok)
+}
+
+fn save_file(path: &PathBuf, tok: &Token) -> Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        opts.open(&tmp)?.write_all(&serde_json::to_vec_pretty(tok)?)?;
+    }
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn random_b64(n: usize) -> Result<String> {
+    let mut buf = vec![0u8; n];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn unpct(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn post_token(cfg: &OAuthCfg, mut form: Vec<(&str, String)>) -> Result<Token> {
+    form.push(("client_id", cfg.client_id.to_string()));
+    if let Some(s) = cfg.client_secret {
+        form.push(("client_secret", s.to_string()));
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let mut resp = agent
+        .post(&cfg.ep.token)
+        .send_form(form.iter().map(|(k, v)| (*k, v.as_str())))
+        .context("token request failed")?;
+    let r: TokenResponse = resp.body_mut().read_json()?;
+    if let Some(err) = r.error {
+        bail!("{err}: {}", r.error_description.unwrap_or_default());
+    }
+    Ok(Token {
+        client_id: None,
+        access_token: r.access_token.context("no access_token in response")?,
+        refresh_token: r.refresh_token.unwrap_or_default(),
+        expires_at: chrono::Utc::now().timestamp() + r.expires_in.unwrap_or(3600),
+    })
+}
+
+/// Pending sign-in. Open `url` in a browser, then call `finish`.
+pub struct SignIn {
+    pub url: String,
+    /// True when the caller must supply the redirect URL. Otherwise a loopback listener receives it.
+    pub paste: bool,
+    /// The provider’s consent screen identifies this client as Thunderbird.
+    pub borrowed: bool,
+    client_id: String,
+    listener: Option<std::net::TcpListener>,
+    redirect: String,
+    verifier: String,
+    state: String,
+}
+
+/// A published native build can supply its public registration metadata. A
+/// deployment with an existing client registration can set auth.client_id.
+fn register_fastmail(scope: &str) -> Result<String> {
+    let metadata = FASTMAIL_METADATA.context("This build has no Thurn OAuth metadata for Fastmail. Set Thurn’s published client metadata URL in Account Settings, or use a JMAP API token or an IMAP app password.")?;
+    let mut request: serde_json::Value = serde_json::from_str(metadata)?;
+    anyhow::ensure!(request.is_object(), "invalid Fastmail client metadata");
+    request["client_name"] = "Thurn".into();
+    request["software_id"] = "7dc0a9aa-a318-4e10-a2b0-c87940d28adc".into();
+    request["software_version"] = env!("CARGO_PKG_VERSION").into();
+    request["redirect_uris"] = serde_json::json!(["http://127.0.0.1/oauth/fastmail"]);
+    request["token_endpoint_auth_method"] = "none".into();
+    request["grant_types"] = serde_json::json!(["authorization_code", "refresh_token"]);
+    request["response_types"] = serde_json::json!(["code"]);
+    request["scope"] = scope.into();
+    let result: serde_json::Value = ureq::post("https://api.fastmail.com/oauth/register")
+        .send_json(request)?.body_mut().read_json()?;
+    let allowed = result["scope"].as_str().context("missing registered scopes")?;
+    anyhow::ensure!(scope.split_whitespace().all(|s| allowed.split_whitespace().any(|a| a == s)), "Fastmail declined required scopes");
+    anyhow::ensure!(result["redirect_uris"].as_array().is_some_and(|a| a.iter().any(|v| v == "http://127.0.0.1/oauth/fastmail")), "Fastmail declined loopback redirect");
+    Ok(result["client_id"].as_str().context("missing registered client ID")?.to_owned())
+}
+
+/// Begin a PKCE sign-in. The client registration determines whether a loopback listener
+/// can receive the redirect or the caller must capture it.
+pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Result<SignIn> {
+    let cfg = oauth_cfg(acct)?;
+    let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
+    anyhow::ensure!(!fastmail || !paste, "Fastmail uses a loopback callback; omit --paste");
+    let paste = paste || cfg.paste;
+    let listener = if paste { None } else { Some(std::net::TcpListener::bind("127.0.0.1:0")?) };
+    let redirect = match &listener {
+        Some(l) if fastmail => format!("http://127.0.0.1:{}/oauth/fastmail", l.local_addr()?.port()),
+        Some(l) => format!("http://localhost:{}/", l.local_addr()?.port()),
+        None => THUNDERBIRD_REDIRECT.to_string(),
+    };
+    let verifier = random_b64(48)?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let state = random_b64(16)?;
+    // Request Graph consent during mail sign-in. Microsoft issues tokens for one resource at a time.
+    let scope = consent_scope(acct, &cfg, config);
+    anyhow::ensure!(!scope.is_empty(), "Enable a service for this account before signing in.");
+    let client_id = if fastmail && cfg.client_id.is_empty() { register_fastmail(&scope)? } else { cfg.client_id.to_owned() };
+    let mut url = format!(
+        "{}?client_id={}&response_type=code&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={}&login_hint={}",
+        cfg.ep.auth,
+        pct(&client_id),
+        pct(&redirect),
+        pct(&scope),
+        challenge,
+        state,
+        pct(acct.user()),
+    );
+    if fastmail {
+        url += "&prompt=consent";
+        let mut resources = Vec::new();
+        if acct.is_jmap() { resources.push("https://api.fastmail.com/jmap/session"); }
+        if acct.imap.is_some() { resources.push("imap.fastmail.com"); }
+        if acct.smtp.is_some() { resources.push("smtp.fastmail.com"); }
+        if contacts_on(acct) { resources.push("https://carddav.fastmail.com"); }
+        if calendars_on(acct) { resources.push("https://caldav.fastmail.com"); }
+        for resource in resources { url += &format!("&resource={}", pct(resource)); }
+    } else {
+        url += "&prompt=select_account&access_type=offline";
+    }
+    Ok(SignIn { client_id, url, paste, borrowed: cfg.borrowed, listener, redirect, verifier, state })
+}
+
+impl SignIn {
+    /// An embedded browser intercepts this redirect and passes it to `finish`.
+    pub fn redirect(&self) -> &str {
+        &self.redirect
+    }
+}
+
+pub fn open_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Exchange the captured redirect or loopback response for tokens and save them.
+pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) -> Result<()> {
+    let mut cfg = oauth_cfg(acct)?;
+    cfg.client_id = &s.client_id;
+    let code = match (pasted, s.listener) {
+        (Some(p), _) => code_from_redirect(p, &s.state)?,
+        (None, None) => bail!("paste the address the browser ended on"),
+        (None, Some(listener)) => loop {
+            let (mut sock, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(&sock).read_line(&mut line)?;
+            let Some(target) = line.split_whitespace().nth(1).filter(|p| p.contains('?')) else {
+                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                continue;
+            };
+            let result = code_from_redirect(target, &s.state);
+            let body = if result.is_ok() { "Signed in. You can close this tab." } else { "Sign-in failed. See thurn." };
+            let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            break result?;
+        },
+    };
+    let mut form = vec![
+        ("grant_type", "authorization_code".into()), ("code", code),
+        ("redirect_uri", s.redirect), ("code_verifier", s.verifier),
+    ];
+    let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
+    if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) { form.push(("scope", cfg.ep.scope.into())); }
+    let mut tok = post_token(&cfg, form)?;
+    if fastmail { tok.client_id = Some(s.client_id); }
+    if tok.refresh_token.is_empty() {
+        bail!("provider returned no refresh token");
+    }
+    save(&token_path(acct, paths), &tok)
+}
+
+pub fn authorize(acct: &Account, paths: &Paths, paste: bool) -> Result<()> {
+    let config = crate::config::Config::load(&paths.config_file)?;
+    let s = begin(acct, paste, &config)?;
+    if s.borrowed {
+        println!("The sign-in page identifies the application as \"Mozilla Thunderbird\".");
+    }
+    println!("Open this URL to sign in as {}:\n\n{}\n", crate::terminal_text(acct.user(), false), crate::terminal_text(&s.url, false));
+    open_browser(&s.url);
+    let pasted = if s.paste {
+        println!("After signing in, the browser redirects to https://localhost/….");
+        println!("Paste the full redirect URL here, even if the browser shows an error:");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Some(line)
+    } else {
+        None
+    };
+    finish(acct, paths, s, pasted.as_deref())?;
+    println!("Saved token for {}.", crate::terminal_text(&acct.name, false));
+    Ok(())
+}
+
+const GRAPH_CONTACTS: &str = "https://graph.microsoft.com/Contacts.ReadWrite";
+const GRAPH_CALENDARS: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
+static REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const SMTP_SEND: &str = "https://outlook.office.com/SMTP.Send";
+const GRAPH_MAIL_RW: &str = "https://graph.microsoft.com/Mail.ReadWrite";
+
+pub async fn graph_mail_token(acct: &Account, paths: &Paths) -> Result<String> {
+    graph_token_for(acct, paths, vec![GRAPH_MAIL_RW], "mail sync").await
+}
+const GRAPH_MAIL_SEND: &str = "https://graph.microsoft.com/Mail.Send";
+
+fn calendars_on(acct: &Account) -> bool {
+    acct.cal.as_ref().is_some_and(|d| d.enabled != Some(false))
+}
+
+/// Graph scopes for the account’s enabled contacts and calendars.
+fn graph_scopes(acct: &Account) -> Vec<&'static str> {
+    let mut v = vec![];
+    if contacts_on(acct) {
+        v.push(GRAPH_CONTACTS);
+    }
+    if calendars_on(acct) {
+        v.push(GRAPH_CALENDARS);
+    }
+    v
+}
+
+/// Request consent for enabled services together so Graph can obtain its own token later.
+fn consent_scope(acct: &Account, cfg: &OAuthCfg, config: &crate::config::Config) -> String {
+    let mut s = cfg.ep.scope.to_string();
+    match &acct.auth {
+        Auth::Oauth2 { provider: Provider::Microsoft, .. } => {
+            // Request Mail.Send only for Graph submission. Tenant policy may block unnecessary scopes.
+            if acct.receives_graph() && !acct.sends_through_graph() { s += &format!(" {SMTP_SEND}"); }
+            let send = acct.sends_through_graph().then_some(GRAPH_MAIL_SEND);
+            for g in graph_scopes(acct).into_iter().chain(send) {
+                s += &format!(" {g}");
+            }
+        }
+        Auth::Oauth2 { provider: Provider::Fastmail, .. } => {
+            if contacts_on(acct) { s += " urn:ietf:params:oauth:scope:contacts"; }
+            if calendars_on(acct) { s += " urn:ietf:params:oauth:scope:calendars"; }
+        }
+        Auth::Oauth2 { provider: Provider::Google, .. } => {
+            // A DAV account can also use this registration for its own sign-in.
+            let linked = |kind| config.dav.iter().any(|d| d.kind == kind && d.enabled != Some(false)
+                && d.oauth_account.as_deref() == Some(acct.name.as_str()));
+            let uses = |dav: &crate::config::Dav| dav.enabled != Some(false)
+                && dav.oauth_account.as_deref() == Some(acct.name.as_str());
+            let mut scopes = vec![];
+            if acct.mail_enabled { scopes.push(cfg.ep.scope); }
+            if contacts_on(acct) || linked(crate::config::DavKind::Carddav) || config.accounts.iter().any(|a| a.dav.as_ref().is_some_and(uses)) {
+                scopes.push("https://www.googleapis.com/auth/carddav");
+            }
+            if calendars_on(acct) || linked(crate::config::DavKind::Caldav) || config.accounts.iter().any(|a| a.cal.as_ref().is_some_and(uses)) {
+                scopes.push("https://www.googleapis.com/auth/calendar");
+            }
+            s = scopes.join(" ");
+        }
+        _ => {}
+    }
+    s
+}
+
+fn contacts_on(acct: &Account) -> bool {
+    acct.dav.as_ref().is_some_and(|d| d.enabled != Some(false))
+}
+
+/// Exchange the account refresh token for a Graph token scoped to contacts and calendars.
+pub async fn graph_token(acct: &Account, paths: &Paths) -> Result<String> {
+    graph_token_for(acct, paths, graph_scopes(acct), "contacts/calendar").await
+}
+
+/// Keep the sending token separate so older grants without Mail.Send still work for contacts and calendars.
+pub async fn graph_send_token(acct: &Account, paths: &Paths) -> Result<String> {
+    graph_token_for(acct, paths, vec![GRAPH_MAIL_SEND], "sending").await
+}
+
+async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str>, what: &'static str) -> Result<String> {
+    if let Ok(t) = std::env::var("THURN_GRAPH_TOKEN") {
+        return Ok(t);
+    }
+    let acct = acct.clone();
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let main = token_path(&acct, &paths);
+        let tag: String = scopes
+            .iter()
+            .map(|s| match *s {
+                GRAPH_CONTACTS => 'k',
+                GRAPH_MAIL_SEND => 's',
+                GRAPH_MAIL_RW => 'm',
+                SMTP_SEND => 't',
+                _ => 'c',
+            })
+            .collect();
+        let cache = paths.tokens().join(format!("{}.graph-{tag}.json", acct.name));
+        if let Ok(t) = load(&cache)
+            && t.expires_at > chrono::Utc::now().timestamp() + 120
+        {
+            return Ok(t.access_token);
+        }
+        let mut tok = load(&main).with_context(|| format!("no OAuth token for {}: sign in first", acct.name))?;
+        let cfg = oauth_cfg(&acct)?;
+        let new = post_token(
+            &cfg,
+            vec![
+                ("grant_type", "refresh_token".into()),
+                ("refresh_token", tok.refresh_token.clone()),
+                ("scope", format!("{} offline_access", scopes.join(" "))),
+            ],
+        )
+        .map_err(|e| {
+            let s = format!("{e:#}");
+            if s.contains("AADSTS65001") || s.contains("consent") || s.contains("invalid_grant") || s.contains("AADSTS70000") {
+                let first = if scopes.contains(&GRAPH_MAIL_SEND) && !acct.sends_through_graph() {
+                    "turn on Send through Microsoft Graph for it (Account Settings → Servers), then "
+                } else {
+                    ""
+                };
+                // Preserve the AADSTS code so users can distinguish missing consent from required admin approval.
+                e.context(format!("{} hasn't allowed {what} through Microsoft Graph yet: {first}sign in again (Account Settings → Servers → Sign In Again; if Microsoft says \"Approval required\", an administrator of your organization has to approve it first)", acct.name))
+            } else {
+                e.context(format!("getting a Microsoft 365 token for {}", acct.name))
+            }
+        })?;
+        // A rotated refresh token must also be saved for subsequent mail requests.
+        if !new.refresh_token.is_empty() && new.refresh_token != tok.refresh_token {
+            tok.refresh_token = new.refresh_token.clone();
+            save(&main, &tok)?;
+        }
+        save(&cache, &Token { client_id: None, access_token: new.access_token.clone(), refresh_token: String::new(), expires_at: new.expires_at })?;
+        Ok(new.access_token)
+    })
+    .await?
+}
+
+/// Rotate and persist the refresh token when renewing an expired access token.
+pub async fn access_token(acct: &Account, paths: &Paths) -> Result<String> {
+    if acct.receives_graph() { return graph_token_for(acct, paths, vec![SMTP_SEND], "SMTP submission").await; }
+    let acct = acct.clone();
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        // A provider may rotate a refresh token on use. Concurrent mail and DAV
+        // workers must re-read it after any in-flight refresh completes.
+        let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        let path = token_path(&acct, &paths);
+        let tok = load(&path).with_context(|| format!("no OAuth token for {}: sign in (Account Settings, or `thurn-cli auth {}`)", acct.name, acct.name))?;
+        let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
+        anyhow::ensure!(fastmail == tok.client_id.is_some(), "sign in again with the configured provider");
+        if tok.expires_at > chrono::Utc::now().timestamp() + 120 {
+            return Ok(tok.access_token);
+        }
+        let mut cfg = oauth_cfg(&acct)?;
+        if let Some(id) = &tok.client_id { cfg.client_id = id; }
+        let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", tok.refresh_token.clone())];
+        // Omit scopes on Google refresh to retain prior grants. Microsoft needs a resource-specific scope.
+        if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) {
+            form.push(("scope", cfg.ep.scope.into()));
+        }
+        let mut new = post_token(&cfg, form)
+        .with_context(|| format!("refreshing token for {} (run `thurn-cli auth {}`?)", acct.name, acct.name))?;
+        if new.refresh_token.is_empty() {
+            new.refresh_token = tok.refresh_token;
+        }
+        new.client_id = tok.client_id;
+        save(&path, &new)?;
+        Ok(new.access_token)
+    })
+    .await?
+}
+
+#[test]
+fn fastmail_sign_in_uses_loopback_pkce_and_enabled_resources() {
+    let cfg: crate::config::Config = toml::from_str(r#"[[account]]
+name="fm"
+[[account.identity]]
+address="me@custom.example"
+[account.jmap]
+url="https://api.fastmail.com"
+user="me@custom.example"
+[account.auth]
+method="oauth2"
+provider="fastmail"
+client_id="https://thurn.example/oauth/client.json"
+[account.cal]
+enabled=true
+"#).unwrap();
+    let signin = begin(&cfg.accounts[0], false, &cfg).unwrap();
+    assert!(signin.redirect().starts_with("http://127.0.0.1:"));
+    let url = reqwest::Url::parse(&signin.url).unwrap();
+    assert_eq!(url.host_str(), Some("api.fastmail.com"));
+    let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).unwrap().1.into_owned();
+    assert!(!signin.borrowed);
+    assert_eq!(get("client_id"), "https://thurn.example/oauth/client.json");
+    assert_eq!(get("redirect_uri"), signin.redirect());
+    assert_eq!(get("code_challenge_method"), "S256");
+    assert!(get("scope").contains("scope:calendars"));
+    assert!(!get("scope").contains("scope:contacts"));
+    assert_eq!(url.query_pairs().filter(|(k, _)| k == "resource").count(), 2);
+
+    let mut account = cfg.accounts[0].clone();
+    if let Auth::Oauth2 { client_id, .. } = &mut account.auth { *client_id = None; }
+    let defaults = oauth_cfg(&account).unwrap();
+    assert!(!defaults.borrowed && !defaults.paste && defaults.client_secret.is_none());
+    assert_eq!(defaults.client_id, FASTMAIL_METADATA_URL.unwrap_or(""));
+    if let Some(metadata_url) = FASTMAIL_METADATA_URL {
+        let signin = begin(&account, false, &cfg).unwrap();
+        let url = reqwest::Url::parse(&signin.url).unwrap();
+        assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == metadata_url));
+    }
+}
+
+#[test]
+fn redirect_parsing() {
+    let ok = "https://localhost/?code=M.C5%2Bxyz&state=abc&session_state=1";
+    assert_eq!(code_from_redirect(ok, "abc").unwrap(), "M.C5+xyz");
+    assert_eq!(code_from_redirect("  code=k&state=abc\n", "abc").unwrap(), "k");
+    assert!(code_from_redirect(ok, "other").is_err(), "state must match");
+    let denied = "https://localhost/?error=access_denied&error_description=AADSTS65004%3A+declined&state=abc";
+    assert!(code_from_redirect(denied, "abc").unwrap_err().to_string().contains("AADSTS65004"));
+}
+
+#[test]
+fn percent_roundtrip() {
+    let s = "a b/c?d=é&x";
+    assert_eq!(unpct(&pct(s)), s);
+    assert_eq!(unpct("code=M.R3%2Bx"), "code=M.R3+x");
+}
+
+#[test]
+fn graph_sending_is_asked_for_when_on() {
+    let toml = |send: bool| format!("[[account]]\nname = 'r'\n[[account.identity]]\naddress = 'm@r.example'\n[account.imap]\nhost = 'outlook.office365.com'\nuser = 'm@r.example'\n[account.smtp]\nhost = 'smtp.office365.com'\n[account.auth]\nmethod = 'oauth2'\nprovider = 'microsoft'\n[account.graph]\nsend = {send}\n");
+    for on in [true, false] {
+        let mut cfg: crate::config::Config = toml::from_str(&toml(on)).unwrap();
+        let url = begin(&cfg.accounts[0], true, &cfg).unwrap().url;
+        assert_eq!(url.contains("Mail.Send"), on, "{url}");
+        assert!(!url.contains("Mail.ReadWrite"));
+        cfg.accounts[0].imap = None;
+        cfg.accounts[0].graph.as_mut().unwrap().receive = true;
+        let url = begin(&cfg.accounts[0], true, &cfg).unwrap().url;
+        assert!(url.contains("Mail.ReadWrite"));
+        assert!(!url.contains("IMAP.AccessAsUser.All"));
+        assert_eq!(url.contains("Mail.Send"), on);
+        assert_eq!(url.contains("SMTP.Send"), !on);
+    }
+}

@@ -1,0 +1,786 @@
+//! Evaluate messages offline. Trust SPF, DKIM, and DMARC results only from
+//! Authentication-Results headers added by a trusted server. Check sender history,
+//! display names, lookalike domains, Reply-To mismatches, and attachment types.
+
+use crate::config::Account;
+use crate::crypto::Tone;
+use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
+use std::collections::{HashMap, HashSet};
+
+/// Select the account's trusted source of Authentication-Results.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trust {
+    /// Headers whose authserv-id ends with this (Fastmail: messagingengine.com).
+    Server(String),
+    /// Exchange's own header can omit authserv-id. Incoming headers are renamed
+    /// Authentication-Results-Original.
+    Exchange,
+    /// No configured or recognized authentication source.
+    Unknown,
+}
+
+pub fn trust_for(acct: &Account) -> Trust {
+    if let Some(t) = &acct.trusted_auth {
+        return if t.eq_ignore_ascii_case("exchange") { Trust::Exchange } else { Trust::Server(t.to_ascii_lowercase()) };
+    }
+    let host = acct
+        .imap
+        .as_ref()
+        .map(|i| i.host.to_ascii_lowercase())
+        .or_else(|| acct.jmap.as_ref().map(|j| j.url.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if host.contains("fastmail") || host.contains("messagingengine") {
+        Trust::Server("messagingengine.com".into())
+    } else if host.contains("office365") || host.contains("outlook.") {
+        Trust::Exchange
+    } else if host.contains("gmail") || host.contains("google") {
+        Trust::Server("mx.google.com".into())
+    } else {
+        Trust::Unknown
+    }
+}
+
+/// One finding, for display next to the signature lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    pub tone: Tone,
+    pub bogofilter_spam: bool,
+    pub text: String,
+    /// Severity ranges from 0 (informational or verified) to 3 (failed or dangerous), with 1 for
+    /// notices and 2 for suspicion.
+    pub level: u8,
+}
+
+impl Finding {
+    pub(crate) fn from_cache(tag: &str, text: &str) -> Self {
+        if let Some(level) = tag.strip_suffix(":bogofilter") {
+            return Self { bogofilter_spam: true, ..found(level.parse().unwrap_or(2), text.into()) };
+        }
+        // Older caches stored severity and the displayed sentence only.
+        let level = tag.parse().unwrap_or(1);
+        if level == 2
+            && let Some(score) = text.strip_prefix("The spam filter thinks this is spam (bogofilter").and_then(|s| s.strip_suffix(')'))
+        {
+            return crate::filters::spam_finding(score.strip_prefix(", ").and_then(|s| s.parse().ok()));
+        }
+        let text = if let Some(domain) = text.strip_prefix("Your mail server couldn't confirm this email really came from ") {
+            format!("Your mail server couldn't verify the sender domain {domain}")
+        } else if let Some(attachment) = text.strip_prefix("The attachment ") {
+            let old_name = attachment.strip_suffix(" contains macros (programs inside an Office file)")
+                .or_else(|| attachment.strip_suffix(" is a disk image, often used to sneak in programs"))
+                .or_else(|| attachment.strip_suffix(" is a program or script"))
+                .or_else(|| attachment.strip_suffix(", which can run as a program")?.rsplit_once(" pretends to be a .").map(|(name, _)| name));
+            match old_name.and_then(attachment_finding) {
+                Some(finding) => finding.text,
+                None => text.into(),
+            }
+        } else {
+            text.into()
+        };
+        found(level, text)
+    }
+}
+
+pub fn finding(level: u8, text: String) -> Finding {
+    found(level, text)
+}
+
+fn found(level: u8, text: String) -> Finding {
+    let tone = match level {
+        0 => Tone::Good,
+        1 | 2 => Tone::Warn,
+        _ => Tone::Bad,
+    };
+    Finding { tone, text, level, bogofilter_spam: false }
+}
+
+/// Webmail domains used to flag business messages that redirect replies to a personal mailbox.
+const WEBMAIL: &[&str] = &[
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "aol.com", "icloud.com",
+    "me.com", "proton.me", "protonmail.com", "gmx.com", "gmx.net", "mail.com", "yandex.com", "yandex.ru", "mail.ru", "zoho.com",
+];
+
+/// Highest finding severity for display and search.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    pub findings: Vec<Finding>,
+    pub level: u8,
+    /// First message from this sender, or from anyone at their domain.
+    pub new_sender: bool,
+}
+
+/// Local message history used to evaluate senders.
+#[derive(Default)]
+pub struct History {
+    /// Known recipient addresses grouped by lowercase display name.
+    pub names: HashMap<String, Vec<String>>,
+    /// Sites (example.com) you correspond with.
+    pub sites: HashSet<String>,
+    /// Addresses you've written to.
+    pub written: HashSet<String>,
+}
+
+impl History {
+    pub fn from_contacts(contacts: &[crate::contacts::Contact]) -> Self {
+        let mut h = History::default();
+        for c in contacts {
+            let email = c.email.to_ascii_lowercase();
+            if !c.members.is_empty() {
+                continue;
+            }
+            // Address-book membership counts as an established sender relationship.
+            if c.sent > 0 || c.in_book {
+                h.written.insert(email.clone());
+                if let Some(n) = &c.name {
+                    h.names.entry(n.trim().to_lowercase()).or_default().push(email.clone());
+                }
+            }
+            if (c.sent > 0 || c.in_book || c.received >= 5)
+                && let Some((_, d)) = email.rsplit_once('@') {
+                    h.sites.insert(site(d));
+                }
+        }
+        h
+    }
+}
+
+/// Reference domains used to detect lookalikes of common brands.
+const BRANDS: &[(&str, &[&str])] = &[
+    ("paypal", &["paypal.com"]),
+    ("microsoft", &["microsoft.com", "office.com", "office365.com", "outlook.com", "live.com"]),
+    ("office 365", &["microsoft.com", "office.com", "office365.com"]),
+    ("apple", &["apple.com", "icloud.com"]),
+    ("amazon", &["amazon.com", "amazon.co.uk", "amazon.de", "amazonses.com"]),
+    ("google", &["google.com", "gmail.com", "youtube.com"]),
+    ("docusign", &["docusign.com", "docusign.net"]),
+    ("dropbox", &["dropbox.com", "dropboxmail.com"]),
+    ("fedex", &["fedex.com"]),
+    ("ups", &["ups.com"]),
+    ("dhl", &["dhl.com"]),
+    ("chase", &["chase.com", "jpmorgan.com"]),
+    ("wells fargo", &["wellsfargo.com"]),
+    ("bank of america", &["bankofamerica.com", "bofa.com"]),
+    ("goldman sachs", &["gs.com", "goldmansachs.com", "goldman.com", "gs-enotification.com", "marquee.gs.com"]),
+    ("fastmail", &["fastmail.com", "messagingengine.com"]),
+    ("netflix", &["netflix.com"]),
+    ("irs", &["irs.gov"]),
+];
+
+/// example.com from mail.example.com (and example.co.uk from x.example.co.uk).
+pub fn site(domain: &str) -> String {
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = d.split('.').collect();
+    let n = labels.len();
+    let take = if n >= 3 && labels[n - 2].len() <= 3 && labels[n - 1].len() == 2 { 3 } else { 2 };
+    labels[n.saturating_sub(take)..].join(".")
+}
+
+/// The part that names the site: "paypal" of paypal.co.uk.
+fn label(site: &str) -> &str {
+    site.split('.').next().unwrap_or(site)
+}
+
+/// Letters that look alike, folded together (rn→m, 0→o, Cyrillic а→a…).
+fn skeleton(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        out.push(match c {
+            '0' => 'o',
+            '1' | 'i' | '|' => 'l',
+            '5' => 's',
+            'а' => 'a',
+            'е' => 'e',
+            'о' | 'ο' => 'o',
+            'р' | 'ρ' => 'p',
+            'с' => 'c',
+            'х' => 'x',
+            'у' => 'y',
+            'і' | 'ι' => 'l',
+            'ѕ' => 's',
+            'ԁ' => 'd',
+            'ɡ' => 'g',
+            c => c,
+        });
+    }
+    out.replace("rn", "m").replace("vv", "w").replace("cl", "d").replace('-', "")
+}
+
+/// Accept a single insertion, deletion, substitution or transposition.
+fn one_edit(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a == b || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len().min(b.len()) && a[i] == b[i] {
+        i += 1;
+    }
+    let (ra, rb) = (&a[i..], &b[i..]);
+    ra.get(1..) == rb.get(1..)
+        || ra == rb.get(1..).unwrap_or(&[])
+        || ra.get(1..).unwrap_or(&[]) == rb
+        || (ra.len() >= 2 && rb.len() >= 2 && ra[0] == rb[1] && ra[1] == rb[0] && ra[2..] == rb[2..])
+}
+
+/// Return the known site whose spelling resembles the supplied domain.
+fn lookalike<'a>(s: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let (l, sk) = (label(s), skeleton(label(s)));
+    known.filter(|k| *k != s).find(|k| {
+        let kl = label(k);
+        kl.len() >= 4 && kl != l && (skeleton(kl) == sk || (kl.len() >= 5 && one_edit(kl, l)))
+    })
+}
+
+fn addr_of(v: &HeaderValue) -> Option<(Option<String>, String)> {
+    let a = v.as_address()?.first()?;
+    Some((a.name().map(str::to_string), a.address()?.to_string()))
+}
+
+/// One Authentication-Results entry: method, result, properties.
+type AuthResult = (String, String, HashMap<String, String>);
+
+/// Group authentication results and method properties by the server's authserv-id.
+fn parse_ar(v: &str) -> (Option<String>, Vec<AuthResult>) {
+    let mut clean = String::new();
+    let mut depth = 0;
+    for c in v.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            c if depth == 0 => clean.push(c),
+            _ => {}
+        }
+    }
+    let mut parts = clean.split(';').map(str::trim).filter(|p| !p.is_empty());
+    let mut id = None;
+    let mut out = vec![];
+    let mut first = parts.next();
+    if let Some(f) = first {
+        let head = f.split_whitespace().next().unwrap_or("");
+        if !head.contains('=') {
+            id = Some(head.to_ascii_lowercase());
+            // "id; ..." or "id method=result"
+            let rest = f[head.len()..].trim();
+            first = (!rest.is_empty()).then_some(rest);
+        }
+    }
+    for p in first.into_iter().chain(parts) {
+        let mut words = p.split_whitespace();
+        let Some((method, result)) = words.next().and_then(|w| w.split_once('=')) else { continue };
+        let props = words.filter_map(|w| w.split_once('=')).map(|(k, v)| (k.to_ascii_lowercase(), v.trim_matches('"').to_ascii_lowercase())).collect();
+        out.push((method.to_ascii_lowercase(), result.to_ascii_lowercase(), props));
+    }
+    (id, out)
+}
+
+/// The authentication results your server recorded, if any.
+fn trusted_results(msg: &mail_parser::Message, trust: &Trust) -> Option<Vec<AuthResult>> {
+    let mut all = vec![];
+    let mut found = false;
+    for h in msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case("Authentication-Results")) {
+        let v = match h.value() {
+            HeaderValue::Text(t) => t.to_string(),
+            _ => continue,
+        };
+        let (id, results) = parse_ar(&v);
+        let ours = match (trust, &id) {
+            (Trust::Server(suffix), Some(id)) => id == suffix || id.ends_with(&format!(".{suffix}")),
+            (Trust::Exchange, None) => true,
+            _ => false,
+        };
+        if ours {
+            found = true;
+            all.extend(results);
+        } else if matches!(trust, Trust::Exchange) {
+            break;  // Exchange prepends its own verdict above headers received with the message.
+        }
+    }
+    found.then_some(all)
+}
+
+/// What the account's own server said about a message's From domain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Verdict {
+    /// DMARC passed.
+    Dmarc,
+    /// DMARC, or Microsoft's composite check, failed.
+    Failed,
+    /// No DMARC verdict; a DKIM signature of the From domain passed.
+    Dkim,
+    /// Microsoft's composite check passed (`soft`: only "softpass").
+    Compauth { soft: bool },
+    /// No DMARC verdict; SPF passed for the From domain.
+    Spf,
+    /// The server supplied results without verifying the From domain.
+    Unconfirmed,
+}
+
+/// Which domain a result must name to count for the From domain.
+#[derive(Clone, Copy)]
+enum About<'a> {
+    /// For display: the same site (`site()`), a heuristic that also groups
+    /// unrelated tenants under a shared suffix (a.github.io, b.github.io).
+    Site(&'a str),
+    /// For acting on a message: exactly the From domain, and DMARC must
+    /// name it.
+    Exact(&'a str),
+}
+
+/// Normalize case, trailing dots and international names. Extract domains from mailbox-valued
+/// properties.
+fn exact_domain(d: &str) -> String {
+    let d = d.trim();
+    let d = d.rsplit_once('@').map_or(d, |(_, d)| d).trim_end_matches('.').to_ascii_lowercase();
+    idna::domain_to_unicode(&d).0.to_lowercase()
+}
+
+impl About<'_> {
+    fn names(self, d: &str) -> bool {
+        match self {
+            About::Site(from_site) => site(d.trim_start_matches('@')) == from_site,
+            About::Exact(from) => exact_domain(d) == exact_domain(from),
+        }
+    }
+}
+
+/// None: no results from a server we trust for this account.
+fn verdict(msg: &mail_parser::Message, trust: &Trust, about: About) -> Option<Verdict> {
+    let results = trusted_results(msg, trust)?;
+    let get = |m: &'static str| results.iter().filter(move |(method, ..)| method == m);
+    let dmarc = get("dmarc").map(|(_, r, _)| r.as_str()).next();
+    let compauth = get("compauth").map(|(_, r, _)| r.as_str()).next();
+    let aligned = |props: &HashMap<String, String>, key: &str| props.get(key).is_some_and(|d| about.names(d));
+    let dkim_ok = get("dkim").any(|(_, r, p)| r == "pass" && aligned(p, "header.d"));
+    let spf_ok = get("spf").any(|(_, r, p)| r == "pass" && (aligned(p, "smtp.mailfrom") || aligned(p, "smtp.mail")));
+    // An unnamed DMARC domain is sufficient for display only. A different domain cannot
+    // authenticate this sender.
+    let dmarc_about_from = get("dmarc").next().is_none_or(|(_, _, p)| match p.get("header.from") {
+        Some(d) => about.names(d),
+        None => matches!(about, About::Site(_)),
+    });
+    Some(match (dmarc, compauth) {
+        (Some("pass"), _) if dmarc_about_from => Verdict::Dmarc,
+        (Some("pass"), _) => Verdict::Unconfirmed,
+        (Some("fail"), _) | (_, Some("fail")) => Verdict::Failed,
+        _ if dkim_ok => Verdict::Dkim,
+        (_, Some("pass")) => Verdict::Compauth { soft: false },
+        (_, Some("softpass")) => Verdict::Compauth { soft: true },
+        _ if spf_ok => Verdict::Spf,
+        _ => Verdict::Unconfirmed,
+    })
+}
+
+/// Automatic actions require one From address and an exact domain match from the trusted server.
+/// Accept a DMARC pass or a full Microsoft composite pass. Without a DMARC verdict, accept aligned DKIM
+/// or SPF. Exact matching avoids trusting unrelated tenants on shared domains.
+pub fn verified_sender(msg: &mail_parser::Message, trust: &Trust) -> Option<String> {
+    let address = message_sender(msg)?;
+    match verdict(msg, trust, About::Exact(address.rsplit_once('@')?.1))? {
+        Verdict::Dmarc | Verdict::Dkim | Verdict::Spf | Verdict::Compauth { soft: false } => Some(address),
+        Verdict::Failed | Verdict::Unconfirmed | Verdict::Compauth { soft: true } => None,
+    }
+}
+
+/// The single mailbox named by the message's From header.
+pub(crate) fn message_sender(msg: &mail_parser::Message) -> Option<String> {
+    // Require one unambiguous From address before trusting the server verdict.
+    if msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case("From")).count() != 1 {
+        return None;
+    }
+    let mut from = msg.from()?.iter();
+    let (one, None) = (from.next()?, from.next()) else { return None };
+    let address = one.address()?.trim().to_ascii_lowercase();
+    address.rsplit_once('@')?;
+    Some(address)
+}
+
+fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, out: &mut Vec<Finding>) {
+    let Some(verdict) = verdict(msg, trust, About::Site(from_site)) else { return };
+    out.push(match verdict {
+        Verdict::Dmarc => found(0, format!("Sender verified by your server (DMARC pass for {from_site})")),
+        Verdict::Failed => {
+            found(3, format!("This email failed the sender check (DMARC): it may not really be from {from_site}, or it was changed on the way"))
+        }
+        Verdict::Dkim => found(0, format!("Signed by {from_site} (DKIM, checked by your server)")),
+        Verdict::Compauth { .. } => found(0, "Sender checked by Microsoft (compauth pass)".into()),
+        Verdict::Spf => found(0, format!("Sent from a server {from_site} allows (SPF)")),
+        Verdict::Unconfirmed => found(1, format!("Your mail server couldn't verify the sender domain {from_site}")),
+    });
+    if matches!(trust, Trust::Exchange)
+        && let Some(scl) = msg.header("X-MS-Exchange-Organization-SCL").and_then(|v| v.as_text()).and_then(|t| t.trim().parse::<i32>().ok())
+        && scl >= 5
+    {
+        out.push(found(2, format!("Microsoft rates this email as spam (score {scl} of 9)")));
+    }
+}
+
+const RISKY: &[&str] = &[
+    "exe", "scr", "com", "pif", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp", "jar", "ps1", "psm1",
+    "lnk", "reg", "cpl", "iso", "img", "vhd", "vhdx", "html", "htm", "shtml", "svg", "docm", "xlsm", "pptm", "dotm", "xlam",
+    "one", "chm",
+];
+
+fn attachments(msg: &mail_parser::Message, out: &mut Vec<Finding>) {
+    for a in msg.attachments() {
+        let Some(name) = a.attachment_name() else { continue };
+        if let Some(finding) = attachment_finding(name) {
+            out.push(finding);
+        }
+    }
+}
+
+fn attachment_finding(name: &str) -> Option<Finding> {
+    let lower = name.to_lowercase();
+    let parts: Vec<&str> = lower.rsplit('.').collect();
+    let ext = parts.first().copied().unwrap_or("");
+    if parts.len() >= 3 && RISKY.contains(&ext) && ["pdf", "doc", "docx", "xls", "xlsx", "jpg", "png", "txt", "zip"].contains(&parts[1]) {
+        Some(found(3, format!("The filename {name} ends in .{ext}. The .{} before it is part of the name.", parts[1])))
+    } else if RISKY.contains(&ext) {
+        let what = match ext {
+            "html" | "htm" | "shtml" | "svg" => "can show a fake sign-in page",
+            "docm" | "xlsm" | "pptm" | "dotm" | "xlam" => "has a file type that can contain macros",
+            "iso" | "img" | "vhd" | "vhdx" => "has a disk image extension and may contain programs",
+            _ => "has a potentially unsafe file extension",
+        };
+        Some(found(2, format!("The attachment {name} {what}")))
+    } else {
+        None
+    }
+}
+
+/// Earlier messages from this address and from anyone at its domain
+/// (from the index); None when unknown.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen {
+    pub address: Option<u64>,
+    pub domain: Option<u64>,
+}
+
+/// Run the offline checks on a message.
+pub fn check(raw: &[u8], trust: &Trust, history: &History, seen: Seen) -> Report {
+    let seen_before = seen.address;
+    let Some(msg) = MessageParser::default().parse(raw) else { return Report::default() };
+    let Some((name, from)) = msg.header("From").and_then(addr_of) else { return Report::default() };
+    let from_l = from.to_ascii_lowercase();
+    let from_domain = from_l.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
+    let from_domain = idna::domain_to_unicode(&from_domain).0;
+    let from_site = site(&from_domain);
+    let mut f = vec![];
+
+    authentication(&msg, trust, &from_site, &mut f);
+
+    if let Some(n) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        let nl = n.to_lowercase();
+        // Ignore parenthesized usernames in GitLab display names.
+        let email_like = |w: &&str| {
+            w.split_once('@').is_some_and(|(local, d)| !local.is_empty() && d.contains('.') && !d.ends_with('.') && !d.starts_with('.'))
+        };
+        let new_address = seen_before.is_some_and(|n| n < 3) && !history.written.contains(&from_l);
+        if let Some(shown) = nl.split(|c: char| c.is_whitespace() || "<>()\"',;".contains(c)).find(email_like)
+            && let Some((_, d)) = shown.rsplit_once('@')
+            && site(d) != from_site
+        {
+            f.push(found(3, format!("The sender's name shows the address {shown}, but this email was sent from {from}")));
+        } else if let Some(theirs) = history.names.get(&nl)
+            && new_address
+            && !theirs.contains(&from_l)
+            && !theirs.iter().any(|e| e.rsplit_once('@').is_some_and(|(_, d)| site(d) == from_site))
+        {
+            // A familiar display name on an unfamiliar address can indicate impersonation.
+            f.push(found(2, format!("This email from {n} is coming from {from}, but their mail has come from {} in the past", theirs[0])));
+        } else if let Some((brand, sites)) = BRANDS.iter().find(|(b, _)| {
+            let words: Vec<&str> = nl.split(|c: char| !c.is_alphanumeric()).collect();
+            let bw: Vec<&str> = b.split(' ').collect();
+            words.windows(bw.len()).any(|w| w == bw.as_slice())
+        }) && !sites.contains(&from_site.as_str())
+            && !history.sites.contains(&from_site)
+        {
+            f.push(found(2, format!("The sender's name says {brand}, but this email comes from {from_site}, not a {brand} address")));
+        }
+    }
+
+    if !history.sites.contains(&from_site) && !BRANDS.iter().any(|(_, s)| s.contains(&from_site.as_str())) {
+        let known = history.sites.iter().map(String::as_str).chain(BRANDS.iter().flat_map(|(_, s)| s.iter().copied()));
+        if let Some(k) = lookalike(&from_site, known) {
+            f.push(found(3, format!("This email comes from {from_site}, which looks like {k} but is a different site")));
+        } else if let Some(k) = history.sites.iter().map(String::as_str).chain(BRANDS.iter().flat_map(|(_, s)| s.iter().copied())).find(|k| from_domain.starts_with(&format!("{k}.")))
+        {
+            f.push(found(3, format!("This email's address starts with {k}, but the site it comes from is {from_site}")));
+        }
+    }
+    if from_domain.split('.').any(|l| l.starts_with("xn--")) || !from_domain.is_ascii() {
+        f.push(found(2, format!("This email's sender address uses international letters, which can imitate other sites: {from_domain}")));
+    }
+
+    // Limit this warning to webmail destinations because legitimate systems often redirect
+    // replies.
+    if msg.header("List-Id").is_none()
+        && let Some((_, rt)) = msg.header("Reply-To").and_then(addr_of)
+        && let Some((_, rd)) = rt.to_ascii_lowercase().rsplit_once('@')
+        && site(rd) != from_site
+        && WEBMAIL.contains(&site(rd).as_str())
+        && !WEBMAIL.contains(&from_site.as_str())
+        && !history.written.contains(&rt.to_ascii_lowercase())
+    {
+        f.push(found(1, format!("Replies to this email go to {rt}, a webmail address, not to {from_site}")));
+    }
+
+    attachments(&msg, &mut f);
+
+    // Distinguish a new address from an entirely unfamiliar domain.
+    let mut new_sender = false;
+    if seen_before == Some(0) && !history.written.contains(&from_l) {
+        new_sender = true;
+        let new_domain = seen.domain == Some(0) && !history.sites.contains(&from_site) && !WEBMAIL.contains(&from_site.as_str());
+        if new_domain {
+            // An unfamiliar domain strengthens an existing warning.
+            let other = f.iter().any(|x| x.level >= 1);
+            f.push(found(if other { 2 } else { 1 }, format!("This is the first email from anyone at {from_domain}")));
+        } else {
+            f.push(found(1, format!("This is the first email from {from}")));
+        }
+    }
+
+    let level = f.iter().map(|x| x.level).max().unwrap_or(0);
+    Report { findings: f, level, new_sender }
+}
+
+/// Check previously unexamined messages in the background, newest first.
+pub fn start_background(cfg: &crate::config::Config, paths: &crate::Paths, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let (cfg, paths) = (cfg.clone(), paths.clone());
+    std::thread::spawn(move || {
+        let startup_id = crate::store::Store::open(&paths).and_then(|s| s.latest_message_id()).unwrap_or(i64::MAX);
+        std::thread::sleep(std::time::Duration::from_secs(5));  // Give startup and initial sync priority over background checks.
+        let mut history = None;
+        let mut built = std::time::Instant::now();
+        loop {
+            let pass = (|| -> anyhow::Result<usize> {
+                let store = crate::store::Store::open(&paths)?;
+                if history.is_none() || built.elapsed() > std::time::Duration::from_secs(3600) {
+                    history = Some(crate::checks::History::from_contacts(&crate::contacts::load(&store, &cfg)?));
+                    built = std::time::Instant::now();
+                }
+                // local spam / virus filters first: their verdicts go into the checks
+                let current = crate::config::Config::load(&paths.config_file)?;
+                let filters = crate::filters::Filters::detect(&current, &paths);
+                if filters.autoscan(&current) {
+                    match filters.scan_batch(&store, None, startup_id, current.filters.batch_mib.unwrap_or(500)) {
+                        Ok(n) if n > 0 => dirty.store(true, std::sync::atomic::Ordering::Relaxed),
+                        Err(e) => log::warn!("attachment scan: {e:#}"),
+                        _ => {}
+                    }
+                }
+                while crate::filters::pass(&store, &filters, 200)? == 200 {}
+                let mut done = 0;
+                loop {
+                    let n = crate::checks::backfill(&store, &cfg, history.as_ref().unwrap(), 300)?;
+                    done += n;
+                    if n > 0 {
+                        dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if n < 300 {
+                        return Ok(done);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })();
+            match pass {
+                Ok(n) if n > 0 => log::info!("checked {n} messages"),
+                Ok(_) => {}
+                Err(e) => log::warn!("message checks: {e:#}"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    });
+}
+
+/// Reuse cached findings when available and persist newly computed results.
+pub fn get(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, id: i64, raw: &[u8]) -> anyhow::Result<Report> {
+    match store.load_checks(id)? {
+        Some(r) => Ok(r),
+        None => run(store, cfg, history, id, raw),
+    }
+}
+
+/// Check a stored message and remember the result (for the list and search).
+pub fn run(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, id: i64, raw: &[u8]) -> anyhow::Result<Report> {
+    let report = evaluate(store, cfg, history, id, raw)?;
+    store.save_checks(id, &report)?;
+    Ok(report)
+}
+
+/// Compute the report without waiting for a database writer. The desktop can
+/// display an unchecked message immediately; background backfill caches it.
+pub fn evaluate(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, id: i64, raw: &[u8]) -> anyhow::Result<Report> {
+    let account = store.account_of(id)?.unwrap_or_default();
+    let trust = cfg.account(&account).map(trust_for).unwrap_or(Trust::Unknown);
+    let msg = MessageParser::default().parse_headers(raw);
+    let from = msg.as_ref().and_then(|m| m.header("From")).and_then(addr_of).map(|(_, a)| a);
+    let date = msg.as_ref().and_then(|m| m.date()).map(|d| d.to_timestamp()).unwrap_or(i64::MAX);
+    let seen = match &from {
+        Some(a) => Seen {
+            address: Some(store.count_from(a, date)?),
+            domain: match a.rsplit_once('@') {
+                Some((_, d)) => Some(store.count_from_domain(d, date)?),
+                None => None,
+            },
+        },
+        None => Seen::default(),
+    };
+    let mut report = check(raw, &trust, history, seen);
+    for f in crate::filters::findings(store, id)? {
+        report.level = report.level.max(f.level);
+        report.findings.push(f);
+    }
+    Ok(report)
+}
+
+/// Check up to `limit` messages that have a local copy but no result yet,
+/// newest first. Returns how many were done.
+pub fn backfill(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, limit: usize) -> anyhow::Result<usize> {
+    let todo = store.unchecked(limit)?;
+    for (id, _, _) in &todo {
+        if let Some(raw) = store.load_body(*id)? {
+            run(store, cfg, history, *id, &raw)?;
+        } else {
+            store.save_checks(*id, &Report::default())?;  // Stop retrying if the local message has disappeared.
+        }
+    }
+    Ok(todo.len())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(n: u64) -> Seen {
+        Seen { address: Some(n), domain: Some(n) }
+    }
+
+    fn msg(headers: &str) -> Vec<u8> {
+        format!("{headers}\r\nSubject: s\r\nMessage-ID: <x@y>\r\nContent-Type: text/plain\r\n\r\nhi\r\n").into_bytes()
+    }
+
+    const TRUSTED_HEADER: &str = "Authentication-Results: mx1.mailhost.example; dkim=pass (1024-bit rsa key sha256) header.d=fieldnotes.example header.i=x@fieldnotes.example; dmarc=pass policy.published-domain-policy=quarantine header.from=fieldnotes.example; iprev=pass";
+
+    #[test]
+    fn a_sender_is_verified_only_when_your_server_vouches_for_it() {
+        let trust = Trust::Server("test.example".into());
+        let sender = |headers: &str| {
+            let raw = format!("{headers}To: me@example.org\r\nSubject: s\r\n\r\nx\r\n");
+            verified_sender(&MessageParser::default().parse(raw.as_bytes()).unwrap(), &trust)
+        };
+        let ours = "Authentication-Results: mx.test.example; dkim=pass header.d=bank.example; dmarc=pass header.from=bank.example\r\n";
+        assert_eq!(sender(&format!("{ours}From: Alice <Alice@bank.example>\r\n")).as_deref(), Some("alice@bank.example"));
+        assert_eq!(sender("From: alice@bank.example\r\n"), None);
+        assert_eq!(sender("Authentication-Results: mx.evil.example; dmarc=pass header.from=bank.example\r\nFrom: alice@bank.example\r\n"), None);
+        assert_eq!(sender("Authentication-Results: mx.test.example; dmarc=fail header.from=bank.example\r\nFrom: alice@bank.example\r\n"), None);
+        assert_eq!(sender(&format!("{ours}From: alice@other.example\r\n")), None);
+        // Multiple senders make the authenticated identity ambiguous.
+        assert_eq!(sender(&format!("{ours}From: alice@bank.example\r\nFrom: mallory@bank.example\r\n")), None);
+        assert_eq!(sender(&format!("{ours}From: alice@bank.example, mallory@bank.example\r\n")), None);
+        let raw = format!("{ours}From: alice@bank.example\r\n\r\nx\r\n");
+        assert_eq!(verified_sender(&MessageParser::default().parse(raw.as_bytes()).unwrap(), &Trust::Unknown), None);
+    }
+
+    #[test]
+    fn a_neighbour_under_a_shared_suffix_does_not_vouch_for_the_sender() {
+        let trust = Trust::Server("test.example".into());
+        let sender = |ar: &str, from: &str| {
+            let raw = format!("Authentication-Results: mx.test.example; {ar}\r\nFrom: {from}\r\nTo: me@example.org\r\nSubject: s\r\n\r\nx\r\n");
+            verified_sender(&MessageParser::default().parse(raw.as_bytes()).unwrap(), &trust)
+        };
+        for (evil, victim) in [("attacker.onmicrosoft.com", "victim.onmicrosoft.com"), ("x.github.io", "y.github.io"), ("evil.co.uk", "bank.co.uk")] {
+            let from = format!("boss@{victim}");
+            assert_eq!(sender(&format!("dmarc=pass header.from={evil}"), &from), None, "{evil}");
+            assert_eq!(sender(&format!("dkim=pass header.d={evil}"), &from), None, "{evil}");
+            assert_eq!(sender(&format!("spf=pass smtp.mailfrom=bounce@{evil}"), &from), None, "{evil}");
+            assert_eq!(sender(&format!("spf=pass smtp.mailfrom={evil}; dmarc=none"), &from), None, "{evil}");
+        }
+        // DNS names compare independently of case and a trailing dot.
+        let from = "boss@victim.onmicrosoft.com";
+        assert_eq!(sender("dmarc=pass header.from=Victim.onmicrosoft.com.", from).as_deref(), Some(from));
+        assert_eq!(sender("dkim=pass header.d=victim.onmicrosoft.com", from).as_deref(), Some(from));
+        assert_eq!(sender("spf=pass smtp.mailfrom=bounce@victim.onmicrosoft.com", from).as_deref(), Some(from));
+        assert_eq!(sender("dmarc=pass", from), None);
+        // A parent domain signature cannot authorize an arbitrary subdomain.
+        assert_eq!(sender("dkim=pass header.d=bank.example; dmarc=pass header.from=mail.bank.example", "a@mail.bank.example").as_deref(), Some("a@mail.bank.example"));
+        assert_eq!(sender("dkim=pass header.d=bank.example", "a@mail.bank.example"), None);
+        // Display checks permit a broader domain match.
+        let r = check(&msg("Authentication-Results: mx.test.example; dkim=pass header.d=bank.example\r\nFrom: a@mail.bank.example"), &trust, &History::default(), seen(3));
+        assert!(r.findings[0].text.starts_with("Signed by bank.example"), "{r:?}");
+    }
+
+    #[test]
+    fn trusts_only_your_server() {
+        let trust = Trust::Server("mailhost.example".into());
+        let r = check(&msg(&format!("{TRUSTED_HEADER}\r\nFrom: Field Notes <subscriptions@fieldnotes.example>")), &trust, &History::default(), seen(3));
+        assert_eq!(r.findings[0].text, "Sender verified by your server (DMARC pass for fieldnotes.example)");
+        assert_eq!(r.level, 0);
+        // Only the receiving account's trusted server can vouch for this sender.
+        let forged = "Authentication-Results: mx.evil.example; dmarc=pass header.from=shop.example";
+        let r = check(&msg(&format!("{forged}\r\nFrom: Studio Shop <service@shop.example>")), &trust, &History::default(), seen(3));
+        assert!(r.findings.iter().all(|f| !f.text.contains("verified")), "{r:?}");
+        let fail = "Authentication-Results: mx2.mailhost.example; dkim=fail; dmarc=fail header.from=shop.example";
+        let r = check(&msg(&format!("{fail}\r\nFrom: Studio Shop <service@shop.example>")), &trust, &History::default(), seen(3));
+        assert_eq!((r.findings[0].tone, r.level), (Tone::Bad, 3));
+    }
+
+    #[test]
+    fn microsoft_365() {
+        let ex = "Authentication-Results: spf=pass (sender IP is 192.0.2.71) smtp.mailfrom=mg.ledger.example; dkim=pass (signature was verified) header.d=mg.ledger.example;dmarc=pass action=none header.from=ledger.example;compauth=pass reason=100";
+        let r = check(&msg(&format!("{ex}\r\nX-MS-Exchange-Organization-SCL: 6\r\nFrom: Studio Ledger <hello@ledger.example>")), &Trust::Exchange, &History::default(), seen(1));
+        assert!(r.findings[0].text.contains("DMARC pass for ledger.example"), "{r:?}");
+        assert!(r.findings.iter().any(|f| f.text.contains("score 6 of 9")));
+    }
+
+    #[test]
+    fn names_lookalikes_reply_to_attachments_first_time() {
+        let mut h = History::default();
+        h.names.insert("david rowan".into(), vec!["david@north.example".into()]);
+        h.sites.insert("north.example".into());
+        let check1 = |headers: &str, seen: Seen| check(&msg(headers), &Trust::Unknown, &h, seen);
+        let r = check1("From: \"service@paypal.com\" <x@evil.example>", seen(5));
+        assert!(r.findings.iter().any(|f| f.text == "The sender's name shows the address service@paypal.com, but this email was sent from x@evil.example"));
+        let r = check1("From: David Rowan <ceo.office@personal.example>", seen(0));
+        assert!(r.findings.iter().any(|f| f.text.contains("has come from david@north.example in the past")), "{r:?}");
+        // Recognize alternate addresses already associated with the same correspondent.
+        assert!(check1("From: David Rowan <drowan@personal.example>", seen(40)).findings.is_empty());
+        assert!(check1("From: \"Alex (@alex.dev)\" <gitlab@git.north.example>", seen(9)).findings.is_empty());
+        let r = check1("From: PayPal <support@pay-pal-help.example>", seen(5));
+        assert!(r.findings.iter().any(|f| f.text.contains("The sender's name says paypal")), "{r:?}");
+        let r = check1("From: Billing <billing@norty.example>", seen(5));
+        assert!(r.findings.iter().any(|f| f.text == "This email comes from norty.example, which looks like north.example but is a different site"), "{r:?}");
+        let r = check1("From: Billing <billing@paypa1.com>", seen(5));
+        assert!(r.findings.iter().any(|f| f.text == "This email comes from paypa1.com, which looks like paypal.com but is a different site"), "{r:?}");
+        let r = check1("From: Billing <billing@rnicrosoft.com>", seen(5));
+        assert!(r.findings.iter().any(|f| f.text.contains("looks like microsoft.com")), "{r:?}");
+        let r = check1("From: x <a@paypal.com.secure-login.example>", seen(5));
+        assert!(r.findings.iter().any(|f| f.text.contains("starts with paypal.com")), "{r:?}");
+        let r = check1("From: Billing <billing@vendor.example>\r\nReply-To: <vendor.billing@gmail.com>", seen(5));
+        assert!(r.findings.iter().any(|f| f.text == "Replies to this email go to vendor.billing@gmail.com, a webmail address, not to vendor.example"), "{r:?}");
+        assert!(check1("From: School <news@school.example>\r\nReply-To: <office@school2.example>", seen(5)).findings.is_empty(), "ordinary Reply-To");
+        let r = check1("From: x <a@shop.example>\r\nReply-To: <collect@gmail.com>\r\nList-Id: <l.shop.example>", seen(5));
+        assert!(r.findings.is_empty(), "lists set Reply-To on purpose: {r:?}");
+        // An unfamiliar domain alone warrants an informational notice.
+        let r = check1("From: New Person <new@somewhere.example>", seen(0));
+        assert_eq!((r.findings[0].text.as_str(), r.level, r.new_sender), ("This is the first email from anyone at somewhere.example", 1, true));
+        let r = check1("From: New Colleague <new@north.example>", Seen { address: Some(0), domain: Some(12) });
+        assert_eq!((r.findings[0].text.as_str(), r.level), ("This is the first email from new@north.example", 1));
+        let r = check1("From: PayPal <service@paypal-billing.example>", seen(0));
+        assert!(r.findings.iter().any(|f| f.text == "This is the first email from anyone at paypal-billing.example" && f.level == 2), "{r:?}");
+        // Shared webmail domains provide little sender-history evidence.
+        let r = check1("From: Someone <thurn-fictional-sender@gmail.com>", Seen { address: Some(0), domain: Some(0) });
+        assert_eq!(r.findings[0].text, "This is the first email from thurn-fictional-sender@gmail.com");
+        assert!(check1("From: David Rowan <david@north.example>", seen(40)).findings.is_empty());
+    }
+
+    #[test]
+    fn risky_attachments() {
+        let raw = b"From: a <a@b.example>\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"invoice.pdf.exe\"\r\n\r\nMZ\r\n--B\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=\"login.html\"\r\n\r\n<form>\r\n--B--\r\n";
+        let r = check(raw, &Trust::Unknown, &History::default(), seen(3));
+        assert!(r.findings.iter().any(|f| f.tone == Tone::Bad && f.text.contains("ends in .exe. The .pdf before it")), "{r:?}");
+        assert!(r.findings.iter().any(|f| f.text.contains("login.html can show a fake sign-in page")));
+    }
+}

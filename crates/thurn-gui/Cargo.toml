@@ -1,0 +1,55 @@
+[package]
+name = "thurn-gui"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Mail, calendars, and contacts for the Linux desktop"
+
+[[bin]]
+name = "thurn"
+path = "src/main.rs"
+
+[features]
+# Enable WebKitGTK 6 for HTML display. Builds without WebKit render mail as text.
+default = ["webkit"]
+webkit = ["dep:webkit6"]
+
+[dependencies]
+webkit6 = { version = "0.5", optional = true }
+anyhow = "1.0.105"
+chrono = "0.4.45"
+gtk = { version = "0.10", package = "gtk4", features = ["v4_12"] }
+gio = { version = "0.21", features = ["v2_74"] } # ListStore::find
+thurn-core = { version = "0.1.0", path = "../thurn-core" }
+thurn-dav = { version = "0.1.0", path = "../thurn-dav" }
+thurn-render = { version = "0.1.0", path = "../thurn-render" }
+log = "0.4.35"
+mail-parser = "0.11.9"
+spellbook = "0.4"
+pangocairo = "0.21"
+
+[package.metadata.deb]
+name = "thurn"
+maintainer = "Thurn contributors <thurn@users.invalid>"
+copyright = "2026 Thurn contributors"
+license-file = ["../../packaging/debian/copyright", "0"]
+changelog = "../../packaging/debian/changelog"
+section = "mail"
+priority = "optional"
+extended-description = """\
+Read and send mail with IMAP, JMAP, SMTP, and Microsoft Graph. Manage
+calendars and contacts through CalDAV, CardDAV, or Microsoft Graph.
+View events by day, week, month, or year. The reader blocks
+remote content and shows link destinations. Sign and encrypt messages
+with OpenPGP or S/MIME."""
+depends = "$auto"
+recommends = "gnupg, gpgsm, hunspell-en-us | hunspell-dictionary"
+suggests = "thurn-cli"
+assets = [
+    ["target/release/thurn", "usr/bin/", "755"],
+    ["../../packaging/dev.thurn.Mail.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/dev.thurn.Mail.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../packaging/dev.thurn.Mail.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../target/man/thurn.1.gz", "usr/share/man/man1/", "644"],
+]

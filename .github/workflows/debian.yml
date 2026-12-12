@@ -1,0 +1,28 @@
+name: Debian packages
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and test Debian 13 packages
+        run: scripts/build-deb.sh --package-only
+
+      - name: Upload desktop and CLI packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: thurn-debian-13-amd64
+          path: dist/*.deb
+          if-no-files-found: error
+          compression-level: 0

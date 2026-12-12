@@ -1,0 +1,382 @@
+//! Terminal account commands for listing, adding, testing, removing, importing, and
+//! exporting accounts. The TUI suspends its screen for interactive prompts.
+
+use anyhow::{Context, Result, bail};
+use crate::terminal::{print, println};
+use thurn_core::Paths;
+use thurn_core::accounts::{self, Preset, Spec};
+use thurn_core::config::{Config, Security};
+use std::collections::HashMap;
+use std::io::{BufRead, IsTerminal, Write};
+
+/// Separate positional arguments from switches and valued options.
+pub struct Args {
+    pub flags: HashMap<String, String>,
+    pub switches: Vec<String>,
+    pub positional: Vec<String>,
+}
+
+pub fn parse_args(rest: &[String], values: &[&str], switches: &[&str], max_positional: usize) -> Result<Args> {
+    let mut args = Args { flags: HashMap::new(), switches: Vec::new(), positional: Vec::new() };
+    let mut tokens = rest.iter();
+    while let Some(token) = tokens.next() {
+        if token == "--" {
+            args.positional.extend(tokens.cloned());
+            break;
+        }
+        let Some(option) = token.strip_prefix("--") else {
+            args.positional.push(token.clone());
+            continue;
+        };
+        let (name, inline) = option.split_once('=').map_or((option, None), |(k, v)| (k, Some(v)));
+        if switches.contains(&name) {
+            anyhow::ensure!(inline.is_none(), "--{name} takes no value");
+            anyhow::ensure!(!args.has(name), "duplicate option --{name}");
+            args.switches.push(name.to_owned());
+        } else {
+            anyhow::ensure!(values.contains(&name), "unknown option --{name}");
+            let value = inline.or_else(|| tokens.next().map(String::as_str).filter(|s| !s.starts_with("--")))
+                .with_context(|| format!("--{name} requires a value"))?;
+            anyhow::ensure!(args.flags.insert(name.to_owned(), value.to_owned()).is_none(), "duplicate option --{name}");
+        }
+    }
+    anyhow::ensure!(args.positional.len() <= max_positional, "too many positional arguments");
+    Ok(args)
+}
+
+impl Args {
+    pub fn get(&self, k: &str) -> Option<String> {
+        self.flags.get(k).cloned()
+    }
+    pub fn has(&self, k: &str) -> bool {
+        self.switches.iter().any(|s| s == k)
+    }
+}
+
+fn interactive() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+fn ask(prompt: &str, default: &str) -> String {
+    if default.is_empty() {
+        print!("{prompt}: ");
+    } else {
+        print!("{prompt} [{default}]: ");
+    }
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let line = line.trim();
+    if line.is_empty() { default.to_string() } else { line.to_string() }
+}
+
+fn yes(prompt: &str, default_yes: bool) -> bool {
+    let a = ask(&format!("{prompt} {}", if default_yes { "[Y/n]" } else { "[y/N]" }), "");
+    if a.is_empty() { default_yes } else { a.to_ascii_lowercase().starts_with('y') }
+}
+
+fn security(s: &str) -> Result<Security> {
+    Ok(match s {
+        "tls" => Security::Tls,
+        "starttls" => Security::Starttls,
+        "plain" => Security::Plain,
+        _ => bail!("security must be tls, starttls or plain"),
+    })
+}
+
+pub fn passphrase(confirm: bool) -> Result<String> {
+    if let Ok(p) = std::env::var("THURN_PASSPHRASE") {
+        return Ok(p);
+    }
+    let p = rpassword::prompt_password("Passphrase: ")?;
+    if p.len() < 8 {
+        bail!("use a passphrase of at least 8 characters");
+    }
+    if confirm && rpassword::prompt_password("Again: ")? != p {
+        bail!("passphrases differ");
+    }
+    Ok(p)
+}
+
+/// Configure a standalone DAV service with credentials or a linked OAuth account.
+fn add_dav(paths: &Paths, args: &Args) -> Result<()> {
+    let p = &args.positional;
+    let (Some(name), Some(kind), Some(url), Some(user)) = (p.first(), p.get(1), p.get(2), p.get(3)) else {
+        bail!("thurn-cli account add-dav NAME carddav|caldav URL USER [--password-cmd C | --password P | --oauth-account MAILACCOUNT]")
+    };
+    if kind != "carddav" && kind != "caldav" {
+        bail!("{kind}: carddav (contacts) or caldav (calendars)");
+    }
+    let spec = accounts::DavSpec {
+        mail_accounts: None,
+        name: name.clone(),
+        kind: kind.clone(),
+        url: url.clone(),
+        user: user.clone(),
+        password: args.get("password"),
+        password_cmd: args.get("password-cmd"),
+        oauth_account: args.get("oauth-account"),
+    };
+    accounts::add_dav(&paths.config_file, &spec)?;
+    println!("Added {} account {name:?}.", if kind == "carddav" { "contacts" } else { "calendars" });
+    Ok(())
+}
+
+pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
+    if let Some(c) = cfg {
+        for d in &c.dav {
+            println!("{}  {} — {} ({})", d.name, d.kind.label(), d.url, d.user);
+        }
+    }
+    let Some(cfg) = cfg.filter(|c| !c.accounts.is_empty() || !c.dav.is_empty()) else {
+        println!("No accounts configured. Run thurn-cli account add you@example.com to add one.");
+        return Ok(());
+    };
+    let mut counts: HashMap<String, (i64, i64)> = HashMap::new();
+    for folder in thurn_core::store::Store::open(paths)?.folders()? {
+        let entry = counts.entry(folder.account).or_default();
+        entry.0 += folder.total;
+        entry.1 += folder.unread;
+    }
+    for a in &cfg.accounts {
+        let auth = match &a.auth {
+            thurn_core::config::Auth::Password { password_cmd: Some(_), .. } => "password (command)".to_string(),
+            thurn_core::config::Auth::Password { password: Some(_), .. } => "password (in config)".to_string(),
+            thurn_core::config::Auth::Password { .. } => {
+                if thurn_core::secrets::get("password", &a.name).is_some() { "password (keyring)".to_string() } else { "no password set".to_string() }
+            }
+            thurn_core::config::Auth::Token { token_cmd: Some(_), .. } => "API token (command)".to_string(),
+            thurn_core::config::Auth::Token { .. } => "API token (in config)".to_string(),
+            thurn_core::config::Auth::Oauth2 { provider, .. } => {
+                if thurn_core::oauth::signed_in(a, paths) {
+                    format!("oauth2 {provider:?}, signed in")
+                } else {
+                    format!("oauth2 {provider:?}, NOT signed in (run: thurn-cli auth {})", a.name)
+                }
+            }
+        };
+        let (total, unread) = counts.get(&a.name).copied().unwrap_or_default();
+        println!("{}", a.name);
+        for id in &a.identities {
+            println!("    identity  {}{}", id.address, id.name.as_deref().map(|n| format!("  ({n})")).unwrap_or_default());
+        }
+        println!("    server    {}", a.server());
+        match &a.smtp {
+            _ if a.sends_through_graph() => println!("    sending   Microsoft Graph"),
+            Some(s) => println!("    smtp      {}:{}", s.host, s.port()),
+            None if a.is_jmap() => println!("    sending   JMAP submission"),
+            None => println!("    smtp      (none: receive only)"),
+        }
+        println!("    auth      {auth}");
+        println!("    local     {total} messages, {unread} unread");
+    }
+    Ok(())
+}
+
+/// Interactive terminals prompt for missing account details. Flags also support unattended setup.
+pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
+    let ask_or = |flag: &str, prompt: &str, default: &str| -> Result<String> {
+        match args.get(flag) {
+            Some(v) => Ok(v),
+            None if interactive() => Ok(ask(prompt, default)),
+            None if !default.is_empty() => Ok(default.to_string()),
+            None => bail!("missing --{flag}"),
+        }
+    };
+    let email = match args.positional.first() {
+        Some(e) => e.clone(),
+        None => ask_or("email", "Email address", "")?,
+    };
+    let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).context("not an email address")?;
+    let default_name = domain.split('.').next().unwrap_or("mail").to_string();
+    let mut spec = Spec {
+        name: ask_or("name", "Short account name", &default_name)?,
+        email: email.clone(),
+        display_name: args.get("display-name").or_else(|| interactive().then(|| ask("Your name (optional)", "")).filter(|s| !s.is_empty())),
+        user: args.get("user"),
+        password_cmd: args.get("password-cmd"),
+        password: args.get("password"),
+        imap_host: args.get("imap-host").unwrap_or_default(),
+        smtp_host: args.get("smtp-host").unwrap_or_default(),
+        graph_send: false,
+        graph_receive: false,
+        microsoft_tenant: None,
+        google_services: None,
+        imap_port: args.get("imap-port").map(|p| p.parse()).transpose()?,
+        smtp_port: args.get("smtp-port").map(|p| p.parse()).transpose()?,
+        imap_security: args.get("imap-security").map(|s| security(&s)).transpose()?,
+        smtp_security: args.get("smtp-security").map(|s| security(&s)).transpose()?,
+        jmap_url: args.get("jmap-url"),
+        api_token: false,
+        carddav_url: args.get("carddav-url"),
+        caldav_url: args.get("caldav-url"),
+        calendar_mail_accounts: Vec::new(),
+        oauth: None,
+        client_secret: args.get("client-secret"),
+    };
+    let preset = match args.get("provider") {
+        Some(p) if p == "other" => None,
+        Some(p) => Some(Preset::parse(&p)?),
+        None => None,
+    };
+    let protocol = args.get("incoming");
+    let method = args.get("auth");
+    let fastmail = preset == Some(Preset::Fastmail);
+    spec.graph_receive = preset == Some(Preset::Microsoft) && protocol.as_deref().is_none_or(|p| p == "graph");
+    spec.graph_send = preset == Some(Preset::Microsoft);
+    let jmap = match protocol.as_deref() {
+        Some("imap") => false,
+        Some("graph") if spec.graph_receive => false,
+        Some("jmap") => true,
+        None => spec.jmap_url.is_some() || (fastmail && spec.imap_host.is_empty() && (method.as_deref() == Some("token") || (method.as_deref() != Some("password") && spec.password.is_none() && spec.password_cmd.is_none()))),
+        _ => bail!("--incoming must be imap, jmap, or graph (Microsoft 365)"),
+    };
+    if jmap && spec.jmap_url.is_none() {
+        spec.jmap_url = Some(ask_or("jmap-url", "JMAP server base URL", if fastmail { "https://api.fastmail.com" } else { "" })?);
+    }
+    anyhow::ensure!(jmap || spec.jmap_url.is_none(), "--jmap-url requires JMAP");
+    spec.api_token = method.as_deref() == Some("token");
+    match method.as_deref() {
+        Some("token" | "password") => {
+            if spec.password.is_none() && spec.password_cmd.is_none() && interactive() {
+                spec.password = Some(rpassword::prompt_password("Password or API token: ")?);
+            }
+            anyhow::ensure!(spec.password.is_some() || spec.password_cmd.is_some(), "supply --password-cmd or --password");
+            anyhow::ensure!(!(fastmail && jmap && !spec.api_token), "Fastmail JMAP requires OAuth or an API token");
+        }
+        Some("oauth") => anyhow::ensure!(preset.is_some() && spec.password.is_none() && spec.password_cmd.is_none(), "OAuth requires a known provider and no password"),
+        None => {},
+        _ => bail!("--auth must be password, token, or oauth"),
+    }
+    if let Some(p) = preset {
+        println!("Using {p:?} server settings.");
+        let id = args.get("client-id").filter(|s| !s.is_empty());
+        // Google app passwords cover mail only. OAuth also grants access to enabled DAV services.
+        if method.is_none() && p == Preset::Google && id.is_none() && spec.password_cmd.is_none() && spec.password.is_none() && interactive()
+            && !yes("Sign in on Google's page (mail, calendars and contacts)? No: an app password, for mail only", true)
+        {
+            println!("Create an app password at {} (2-Step Verification must be on).", accounts::GOOGLE_APP_PASSWORDS);
+            spec.password = Some(rpassword::prompt_password("App password: ")?);
+        }
+        spec.apply_preset(p, id)?;
+    }
+    if !jmap && !spec.graph_receive && spec.imap_host.is_empty() {
+        spec.imap_host = ask_or("imap-host", "IMAP server", "")?;
+    }
+    if !jmap && spec.smtp_host.is_empty() {
+        spec.smtp_host = ask_or("smtp-host", "SMTP server (or none)", "none")?;
+    }
+    if spec.smtp_host == "none" {
+        spec.smtp_host.clear();
+    }
+    if spec.oauth.is_none() && spec.password_cmd.is_none() && spec.password.is_none() {
+        if !interactive() {
+            bail!("missing --password-cmd or --password");
+        }
+        let cmd = ask("Password command (for example, pass show mail/x). Leave blank to type the password", "");
+        if cmd.is_empty() {
+            let place = if thurn_core::secrets::available() { "kept in the keyring" } else { "no keyring: stored in plain text in config.toml" };
+            spec.password = Some(rpassword::prompt_password(format!("Password ({place}): "))?);
+        } else {
+            spec.password_cmd = Some(cmd);
+        }
+    }
+    let cfg = accounts::add(&paths.config_file, &spec)?;
+    println!("Added account {:?} to {}", spec.name, paths.config_file.display());
+    let acct = cfg.account(&spec.name)?;
+    if spec.oauth.is_some() {
+        if interactive() && yes("Sign in now?", true) {
+            thurn_core::oauth::authorize(acct, paths, false)?;
+        } else {
+            println!("Sign in later with: thurn-cli auth {}", spec.name);
+            return Ok(cfg);
+        }
+    }
+    if !args.has("no-test") {
+        test(&cfg, paths, Some(&spec.name))?;
+    }
+    Ok(cfg)
+}
+
+pub fn remove(paths: &Paths, args: &Args) -> Result<Config> {
+    let name = args.positional.first().context("which account? thurn-cli account remove NAME [--purge]")?;
+    let purge = args.has("purge") || (interactive() && !args.has("force") && yes("Also delete its local mail, index and sign-in token? (the server is not touched)", false));
+    if interactive() && !args.has("force") && !yes(&format!("Remove account {name:?} from the config?"), false) {
+        bail!("canceled");
+    }
+    let (cfg, dir) = accounts::remove_account(paths, name, purge)?;
+    if purge {
+        println!("Removed {name:?} and its local data.");
+    } else if let Some(dir) = dir {
+        println!("Removed {name:?}. Local mail retained. Configured Maildir: {}", dir.display());
+    } else {
+        println!("Removed {name:?} from the config.");
+    }
+    Ok(cfg)
+}
+
+/// Check every selected account and return an error if any probe fails.
+pub fn test(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<()> {
+    if let Some(n) = name {
+        anyhow::ensure!(cfg.accounts.iter().any(|a| a.name == n) || cfg.dav.iter().any(|a| a.name == n), "no account named {n:?}");
+    }
+    let mut failed = 0;
+    let mut checked = 0;
+    for step in accounts::doctor_plan(cfg).into_iter().filter(|s| name.is_none_or(|n| n == s.account)) {
+        let check = thurn_core::send::block_on(step.run(paths));
+        checked += 1;
+        match check.result {
+            Ok(message) => println!("{}: ok    {}: {message}", check.account, check.what),
+            Err(error) => {
+                failed += 1;
+                println!("{}: FAIL  {}: {error}", check.account, check.what);
+            }
+        }
+    }
+    anyhow::ensure!(checked > 0, "no enabled account services to test");
+    if failed > 0 {
+        bail!("{failed} check(s) failed");
+    }
+    Ok(())
+}
+
+pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let tail = rest.get(1..).unwrap_or_default();
+    let args = match sub {
+        "add" => parse_args(tail, &["email", "name", "display-name", "user", "provider", "client-id", "client-secret",
+            "incoming", "jmap-url", "carddav-url", "caldav-url", "auth", "password", "password-cmd", "imap-host", "smtp-host", "imap-port", "smtp-port", "imap-security", "smtp-security"], &["no-test"], 1)?,
+        "add-dav" => parse_args(tail, &["password", "password-cmd", "oauth-account"], &[], 4)?,
+        "remove" | "rm" => parse_args(tail, &[], &["purge", "force"], 1)?,
+        "test" => parse_args(tail, &[], &[], 1)?,
+        _ => parse_args(tail, &[], &[], 0)?,
+    };
+    match sub {
+        "list" => list(cfg, paths),
+        "add" => add(paths, &args).map(|_| ()),
+        "add-dav" => add_dav(paths, &args),
+        "remove" | "rm" => remove(paths, &args).map(|_| ()),
+        "test" => test(cfg.context("no config")?, paths, args.positional.first().map(String::as_str)),
+        _ => bail!("thurn-cli account list | add [EMAIL] | add-dav NAME carddav|caldav URL USER [...] | remove NAME [--purge] | test [NAME]"),
+    }
+}
+
+
+#[cfg(test)]
+mod argument_tests {
+    use super::parse_args;
+
+    #[test]
+    fn options_may_precede_the_title_or_include_the_value() {
+        for tokens in [vec!["--on", "2026-12-03", "meeting"], vec!["meeting", "--on=2026-12-03"]] {
+            let input = tokens.into_iter().map(String::from).collect::<Vec<_>>();
+            let parsed = parse_args(&input, &["on"], &[], 1).unwrap();
+            assert_eq!(parsed.positional, ["meeting"]);
+            assert_eq!(parsed.get("on").as_deref(), Some("2026-12-03"));
+        }
+        for tokens in [vec!["meeting", "--on"], vec!["meeting", "--one=DATE"], vec!["meeting", "--on", "--unknown"], vec!["meeting", "extra"]] {
+            let input = tokens.into_iter().map(String::from).collect::<Vec<_>>();
+            assert!(parse_args(&input, &["on"], &[], 1).is_err());
+        }
+    }
+}

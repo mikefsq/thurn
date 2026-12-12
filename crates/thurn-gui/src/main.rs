@@ -1,0 +1,3777 @@
+//! GTK4 desktop mail window with folder navigation, search, message list, and preview.
+//! Uses thurn-core for mail operations and thurn-render for message display.
+
+mod addressbook;
+mod calact;
+mod calendar;
+mod complete;
+mod contactform;
+mod compose;
+mod invitebar;
+#[cfg(feature = "webkit")]
+mod compare;
+mod extra;
+mod folders;
+mod folder_cache;
+use folder_cache::{Key as FolderKey, Loaded, Stamp};
+#[cfg(feature = "webkit")]
+mod htmlview;
+mod list;
+mod menus;
+mod msgwin;
+mod preview;
+mod richtext;
+mod settings;
+mod spell;
+mod tools;
+
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
+use thurn_core::compose::OriginalMessage;
+use thurn_core::Paths;
+use thurn_core::config::{Config, DefaultView};
+use thurn_core::store::{self, Folder, Row, Store};
+use thurn_core::sync::{Cmd, Engine, Event};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const SEARCH_LIMIT: usize = 5000;
+const MARK_READ_AFTER: Duration = Duration::from_secs(2);
+/// Sending waits this long, with Undo in the status bar.
+const UNDO_SEND: Duration = Duration::from_secs(10);
+
+type QueuedJobs<T> = RefCell<std::collections::VecDeque<Box<dyn FnOnce(&Rc<T>)>>>;
+
+struct Pending {
+    due: Instant,
+    draft: thurn_core::compose::Draft,
+    window: Rc<compose::Compose>,
+}
+
+const CSS: &str = r#"
+button, entry, menubutton > button, togglebutton { border-radius: 2px; min-height: 24px; padding: 1px 8px; }
+.toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
+.toolbar button { padding: 1px 6px; }
+.searchbar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.folders row { min-height: 0; padding: 1px 6px; }
+.folders .count { font-size: smaller; opacity: 0.85; }
+.folders .account { font-weight: bold; }
+columnview.messages row { min-height: 0; }
+columnview.messages button.sent-arrow { min-width: 0; min-height: 0; padding: 0 2px; margin: 0; }
+.folders row:hover:not(:selected), columnview.messages row:hover:not(:selected) { background-color: alpha(#808080, 0.18); }
+columnview.messages row cell { padding: 2px 6px; }
+columnview.messages > header > button { padding: 2px 6px; border-radius: 0; }
+.unread { font-weight: bold; }
+.dim { opacity: 0.6; }
+.thread-arrow { opacity: 0.75; }
+.monospace { font-family: monospace; }
+.warn { color: @warning_color; }
+.bad, .flagged { color: @error_color; }
+.newsender { color: @theme_selected_bg_color; }
+row:selected .newsender, row:selected .warn, row:selected .bad, row:selected .flagged { color: inherit; }
+.msg-header { padding: 8px 12px 6px 12px; }
+.msg-header .sender { font-weight: bold; }
+.msg-header .subject { font-size: 1.3em; font-weight: bold; margin-top: 4px; }
+.verified { color: @success_color; }
+.banner { padding: 3px 12px; }
+.banner.good { background: alpha(@success_color, 0.18); }
+.banner.warn { background: alpha(@warning_color, 0.25); color: inherit; }
+.banner.bad { background: alpha(@error_color, 0.30); color: inherit; }
+.invite-bar { padding: 6px 12px; background: alpha(#3b82f6, 0.14); border-top: 1px solid alpha(#3b82f6, 0.35); }
+.msg-tools { padding: 3px 12px; border-top: 1px solid alpha(currentColor, 0.12); border-bottom: 1px solid alpha(currentColor, 0.12); }
+menubutton.warn > button { color: @warning_color; }
+.attach-bar { padding: 3px 12px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.attachments { padding: 4px 0; }
+.attachment { padding: 3px 8px; border: 1px solid alpha(currentColor, 0.2); }
+textview.body, textview.body text { font-family: monospace; }
+.statusbar { padding: 2px 8px; border-top: 1px solid alpha(currentColor, 0.15); font-size: smaller; }
+columnview.messages > header { background-color: alpha(currentColor, 0.07); border-bottom: 1px solid alpha(currentColor, 0.3); }
+columnview.messages > header > button { padding-top: 3px; padding-bottom: 3px; }
+.statusbar.error { color: @error_color; }
+.links { padding: 8px; }
+.conversation { padding: 6px 12px 12px 12px; border-top: 1px solid alpha(currentColor, 0.15); }
+.conv-title { font-weight: bold; opacity: 0.8; margin: 4px 0; }
+.conv-item { padding: 1px 0; }
+.section-title { font-weight: bold; margin-top: 10px; border-bottom: 1px solid alpha(currentColor, 0.15); padding-bottom: 2px; }
+"#;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    AllInboxes,
+    Folder(i64),
+}
+
+pub(crate) type GuiAction = Box<dyn Fn(&Rc<Gui>)>;
+/// A step of a scripted demo: when (ms), and what (with the screenshot folder).
+pub(crate) type DemoStep = (u64, Box<dyn Fn(&Rc<Gui>, &std::path::Path)>);
+
+/// Window layout and view settings, remembered in gui-state.
+#[derive(Default)]
+struct UiState {
+    compose_headers: Vec<String>,
+    widths: Vec<(String, i32)>,
+    sort: Option<(String, bool)>,
+    folders_pane: Option<i32>,
+    preview_pane: Option<i32>,
+    size: Option<(i32, i32)>,
+    collapsed: HashSet<Vec<String>>,
+    view: Option<(String, String)>,
+    threads: bool,
+    hidden: Vec<String>,
+    /// Message text size (1.0 = as the theme has it).
+    zoom: f64,
+    /// Optional columns switched on (Recipients, Size, Tags, Account).
+    extra: Vec<String>,
+    order: Vec<String>,
+}
+
+const OPTIONAL_COLUMNS: [&str; 4] = ["to", "size", "tags", "account"];
+
+impl UiState {
+    fn load(path: &std::path::Path) -> Self {
+        let mut s = UiState { threads: true, zoom: 1.0, ..Default::default() };
+        let Ok(text) = std::fs::read_to_string(path) else { return s };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once(" = ") else { continue };
+            match k {
+                k if k.starts_with("width.") => {
+                    if let Ok(w) = v.parse() {
+                        s.widths.push((k[6..].to_string(), w));
+                    }
+                }
+                "sort" => s.sort = v.split_once(' ').map(|(c, d)| (c.to_string(), d == "asc")),
+                "pane.folders" => s.folders_pane = v.parse().ok(),
+                "pane.preview" => s.preview_pane = v.parse().ok(),
+                "size" => s.size = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))),
+                "collapsed" => {
+                    s.collapsed.insert(v.split('\u{1f}').map(str::to_string).collect());
+                }
+                "view" => s.view = v.split_once('\u{1f}').map(|(a, n)| (a.to_string(), n.to_string())),
+                "threads" => s.threads = v == "on",
+                "hidden" => s.hidden = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
+                "zoom" => s.zoom = v.parse::<f64>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
+                "compose.headers" => s.compose_headers = v.split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
+                "columns" => s.extra = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
+                "order" => s.order = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn save(&self, path: &std::path::Path) {
+        let mut t = String::new();
+        for (k, w) in &self.widths {
+            t.push_str(&format!("width.{k} = {w}\n"));
+        }
+        if let Some((c, asc)) = &self.sort {
+            t.push_str(&format!("sort = {c} {}\n", if *asc { "asc" } else { "desc" }));
+        }
+        if let Some(p) = self.folders_pane {
+            t.push_str(&format!("pane.folders = {p}\n"));
+        }
+        if let Some(p) = self.preview_pane {
+            t.push_str(&format!("pane.preview = {p}\n"));
+        }
+        if let Some((w, h)) = self.size {
+            t.push_str(&format!("size = {w}x{h}\n"));
+        }
+        let mut c: Vec<String> = self.collapsed.iter().map(|k| k.join("\u{1f}")).collect();
+        c.sort();
+        for k in c {
+            t.push_str(&format!("collapsed = {k}\n"));
+        }
+        if let Some((a, n)) = &self.view {
+            t.push_str(&format!("view = {a}\u{1f}{n}\n"));
+        }
+        t.push_str(&format!("threads = {}\n", if self.threads { "on" } else { "off" }));
+        t.push_str(&format!("hidden = {}\n", self.hidden.join(",")));
+        t.push_str(&format!("zoom = {:.2}\n", self.zoom));
+        t.push_str(&format!("compose.headers = {}\n", self.compose_headers.join(",")));
+        t.push_str(&format!("columns = {}\n", self.extra.join(",")));
+        if !self.order.is_empty() {
+            t.push_str(&format!("order = {}\n", self.order.join(",")));
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, t).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+            log::warn!("cannot save {}", path.display());
+        }
+    }
+}
+
+struct RowLoad {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for RowLoad {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+}
+
+struct Gui {
+    cfg: Config,
+    paths: Paths,
+    store: Store,
+    engine: Engine,
+    rx: mpsc::Receiver<Event>,
+    window: gtk::ApplicationWindow,
+    folders: folders::FolderPane,
+    list: list::MessageList,
+    preview: preview::Preview,
+    search: gtk::SearchEntry,
+    toggles: Vec<(gtk::ToggleButton, &'static str)>,
+    status: gtk::Label,
+    count: gtk::Label,
+    list_spinner: gtk::Spinner,
+    folders_paned: gtk::Paned,
+    preview_paned: gtk::Paned,
+    view: Cell<View>,
+    threaded: Cell<bool>,
+    compose_headers: RefCell<Vec<String>>,
+    folder_list: RefCell<Vec<Folder>>,
+    /// The message shown, its Text/HTML choice, and when it was shown.
+    shown: Cell<Option<(i64, thurn_render::Choice)>>,
+    shown_at: Cell<Option<Instant>>,
+    /// Per-message preference for the sender's Original layout.
+    original: Cell<bool>,
+    /// Retain the original folder for each moved message until the undo action expires.
+    last_act: RefCell<Option<(Vec<UndoMove>, Instant)>>,
+    undo_act: gtk::Button,
+    saved_btn: gtk::MenuButton,
+    searches: RefCell<Vec<thurn_core::config::SavedSearch>>,
+    /// Notify only for messages above this inbox ID watermark.
+    notified_upto: Cell<i64>,
+    /// Negative IDs identify .eml files opened outside the store.
+    pub(crate) files: RefCell<std::collections::HashMap<i64, Vec<u8>>>,
+    /// what thurn has done, for Tools → Activity (and the window while open)
+    pub(crate) activity: RefCell<std::collections::VecDeque<tools::Entry>>,
+    pub(crate) activity_win: RefCell<Option<tools::ActivityWindow>>,
+    pub(crate) calact_win: RefCell<Option<Rc<calact::CalActivity>>>,
+    pub(crate) menu_state: menus::State,
+    pub(crate) abook: RefCell<Option<Rc<addressbook::AddressBook>>>,
+    pub(crate) calwin: RefCell<Option<Rc<calendar::CalendarWin>>>,
+    /// Time the status display independently of the activity history.
+    status_at: Cell<Instant>,
+    /// the message pane's measured background color (Clean is drawn on it)
+    pane_bg: Cell<Option<gdk::RGBA>>,
+    /// Zero delegates message-list wheel scrolling to GTK.
+    pub(crate) scroll_lines: Cell<f64>,
+    /// Zero uses the default scrolling step.
+    pub(crate) message_lines: Cell<f64>,
+    /// How HTML mail opens (Settings → General; [view] default)
+    default_view_action: gio::SimpleAction,
+    /// Ignore programmatic selection changes while refilling the list.
+    refilling: Cell<bool>,
+    /// Last store change applied to the displayed list.
+    seq: Cell<i64>,
+    /// message text size (View → Zoom), and the style that applies it
+    zoom: Cell<f64>,
+    zoom_css: gtk::CssProvider,
+    contacts: thurn_core_book::Book,
+    contacts_generation: Cell<u64>,
+    pub(crate) history: RefCell<Option<Rc<thurn_core::checks::History>>>,
+    checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dirty_rows: Cell<bool>,
+    dirty_folders: Cell<bool>,
+    folder_load: Cell<bool>,
+    last_folder_load: Cell<Instant>,
+    restoring_folder: Cell<bool>,
+    row_load: RefCell<Option<RowLoad>>,
+    weak: std::rc::Weak<Gui>,
+    folder_cache: RefCell<folder_cache::Cache>,
+    active_folder: RefCell<Option<(FolderKey, Stamp)>>,
+    opening_cache: Arc<store::browse::OpeningCache>,
+    opening_visible: Cell<bool>,
+    warm_queue: RefCell<std::collections::VecDeque<i64>>,
+    warm_load: Cell<bool>,
+    row_context: RefCell<Option<(View, String)>>,
+    select_after_load: Cell<Option<i64>>,
+    last_reload: Cell<Instant>,
+    state_path: std::path::PathBuf,
+    collapsed: RefCell<HashSet<Vec<String>>>,
+    composers: RefCell<Vec<Rc<compose::Compose>>>,
+    /// Messages waiting to be sent, and the status bar's Undo button.
+    pending: RefCell<Vec<Pending>>,
+    undo: gtk::Button,
+    settings: RefCell<Option<Rc<settings::Settings>>>,
+    restart_requested: Cell<bool>,
+    quit_after_compose: Cell<bool>,
+    message_windows: RefCell<Vec<std::rc::Weak<msgwin::MessageWindow>>>,
+    /// The message's own HTML, rendered (cleaned, nothing can load).
+    #[cfg(feature = "webkit")]
+    html: htmlview::HtmlView,
+}
+
+/// Background-built address book shared with sender checks.
+mod thurn_core_book {
+    use thurn_core::contacts::Contact;
+    use std::sync::{Arc, Mutex};
+
+    /// Filled on a thread, replaced when the address books change.
+    #[derive(Clone, Default)]
+    pub struct Book(Arc<Mutex<Option<Arc<Vec<Contact>>>>>);
+
+    impl Book {
+        pub fn get(&self) -> Option<Arc<Vec<Contact>>> {
+            self.0.lock().unwrap().clone()
+        }
+        pub fn set(&self, v: Vec<Contact>) {
+            *self.0.lock().unwrap() = Some(Arc::new(v));
+        }
+    }
+}
+
+impl Gui {
+    fn pim_config(&self) -> Config {
+        Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg.clone())
+    }
+
+    fn account_of(&self, fid: i64) -> Option<String> {
+        self.folder_list.borrow().iter().find(|f| f.id == fid).map(|f| f.account.clone())
+    }
+
+    fn view_folders(&self) -> Vec<i64> {
+        match self.view.get() {
+            View::AllInboxes => self.folder_list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox") && self.cfg.mail_accounts().any(|a| a.name == f.account)).map(|f| f.id).collect(),
+            View::Folder(id) => vec![id],
+        }
+    }
+
+    fn set_status(&self, text: &str, error: bool) {
+        self.status.set_text(text);
+        self.status_at.set(Instant::now());
+        if error {
+            self.status.add_css_class("error");
+        } else {
+            self.status.remove_css_class("error");
+        }
+    }
+
+    fn reload_folders(&self) {
+        if self.folder_load.replace(true) {
+            self.dirty_folders.set(true);
+            return;
+        }
+        let paths = self.paths.clone();
+        let weak = self.weak.clone();
+        self.last_folder_load.set(Instant::now());
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || Store::open_reader(&paths).and_then(|store| store.folders())).await;
+            let Some(gui) = weak.upgrade() else { return };
+            gui.folder_load.set(false);
+            match result {
+                Ok(Ok(folders)) => {
+                    gui.apply_folders(folders);
+                    gui.notify_new_mail();
+                }
+                Ok(Err(e)) => gui.set_status(&format!("Folders: {e:#}"), true),
+                Err(_) => gui.set_status("Folder loader stopped", true),
+            }
+        });
+    }
+
+    fn apply_folders(&self, folders: Vec<Folder>) {
+        let previous = self.view_folders();
+        *self.list.mailboxes.borrow_mut() =
+            folders.iter().map(|f| (f.id, (self.short_mailbox(f), self.cfg.account_color(&f.account)))).collect();
+        *self.list.sent_folders.borrow_mut() =
+            folders.iter().filter(|f| matches!(f.special.as_deref(), Some("sent" | "drafts"))).map(|f| f.id).collect();
+        *self.folder_list.borrow_mut() = folders;
+        let nodes = thurn_core::folder_tree::build(&self.cfg, &self.folder_list.borrow());
+        // Restore expansion from the currently displayed tree.
+        let now_collapsed = self.folders.collapsed();
+        if !now_collapsed.is_empty() || self.folders.selected().is_some() {
+            *self.collapsed.borrow_mut() = now_collapsed;
+        }
+        let select = self.folders.selected().map(|n| n.key).filter(|key| nodes.iter().any(|n| n.key == *key)).or_else(|| {
+            match self.view.get() {
+                View::AllInboxes => Some(vec![]),
+                View::Folder(id) => nodes.iter().find(|n| n.folder == Some(id)).map(|n| n.key.clone()),
+            }
+        });
+        let select = select.unwrap_or_else(|| { self.view.set(View::AllInboxes); vec![] });
+        self.restoring_folder.set(true);
+        self.folders.set(nodes, &self.collapsed.borrow(), Some(&select));
+        self.restoring_folder.set(false);
+        if self.row_context.borrow().is_none() || previous != self.view_folders() {
+            self.reload_rows();
+        }
+        self.plan_folder_warmup();
+        let unread: i64 = self.folder_list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox")).map(|f| f.unread).sum();
+        self.window.set_title(Some(&if unread > 0 { format!("thurn — {unread} unread") } else { "thurn".to_string() }));
+    }
+
+    /// New mail in the inboxes since last time: a desktop notification
+    /// (one per message, or one for several). Clicking opens it.
+    fn notify_new_mail(&self) {
+        let upto = self.notified_upto.get();
+        let Ok(max) = self.store.max_message_id() else { return };
+        if max <= upto {
+            return;
+        }
+        self.notified_upto.set(max);
+        if !self.cfg.view.notify {
+            return;
+        }
+        let since = chrono::Utc::now().timestamp() - 86_400;  // Exclude historical downloads from new-mail notifications.
+        let Ok(new) = self.store.new_inbox_mail(upto, since) else { return };
+        if new.is_empty() || new.len() > 50 {
+            return;  // Treat large bursts as initial sync to avoid flooding the user with notifications.
+        }
+        let Some(app) = self.window.application() else { return };
+        if new.len() <= 3 {
+            for (id, sender, subject) in &new {
+                let n = gio::Notification::new(&format!("New mail from {sender}"));
+                n.set_body(Some(subject));
+                n.set_default_action_and_target_value("app.show-message", Some(&id.to_variant()));
+                app.send_notification(Some(&format!("mail-{id}")), &n);
+            }
+        } else {
+            let n = gio::Notification::new(&format!("{} new messages", new.len()));
+            let names: Vec<&str> = new.iter().map(|(_, s, _)| s.as_str()).take(4).collect();
+            n.set_body(Some(&format!("From {}{}", names.join(", "), if new.len() > 4 { ", …" } else { "" })));
+            n.set_default_action_and_target_value("app.show-message", Some(&new.last().map(|m| m.0).unwrap_or(0).to_variant()));
+            app.send_notification(Some("mail-several"), &n);
+        }
+    }
+
+    /// Open a message from a notification: the main window, the message selected.
+    pub(crate) fn show_message(&self, id: i64) {
+        self.window.present();
+        if self.list.selected().is_some_and(|r| r.id == id) {
+            return;
+        }
+        if self.store.row(id).ok().flatten().is_some() {
+            self.view.set(View::AllInboxes);
+            self.search.set_text("");
+            self.reload_rows();
+            self.select_after_load.set(Some(id));
+        }
+    }
+
+    pub(crate) fn open_mailto(self: &Rc<Self>, uri: &str) {
+        let Some((to, subject, body)) = thurn_core::compose::parse_mailto(uri) else { return };
+        let Some(account) = self.mail_account(self.list.selected()) else { return };
+        let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg, &account) else { return };
+        let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=')
+                && k.eq_ignore_ascii_case("cc")
+            {
+                d.cc = thurn_core::compose::parse_addrs(&v.replace("%40", "@").replace("%20", " "));
+            }
+        }
+        d.to = thurn_core::compose::parse_addrs(&to);
+        d.subject = subject;
+        if !body.is_empty() {
+            d.body = format!("{body}{}", d.body);
+        }
+        self.window.present();
+        compose::Compose::open(self, d, None, None);
+    }
+
+    fn show_sent_copies(self: &Rc<Self>, id: i64, action: thurn_core::compose::SentAction, button: &gtk::Button) {
+        let copies = match self.store.sent_copies(id, action) {
+            Ok(rows) => rows.into_iter().filter(|r| self.account_of(r.folder_id)
+                .is_some_and(|account| self.cfg.mail_accounts().any(|a| a.name == account))).collect::<Vec<_>>(),
+            Err(e) => return self.set_status(&format!("Could not look up sent messages: {e}"), true),
+        };
+        let popover = gtk::Popover::new();
+        // Return focus to this row when the picker closes so GTK keeps its scroll position.
+        popover.set_parent(button);
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        if copies.is_empty() {
+            choices.append(&gtk::Label::new(Some("No matching sent copy is available.")));
+        }
+        for row in copies {
+            let label = gtk::Label::builder().label(format!("{}  ·  {}", chrono_full(row.date), row.recipients))
+                .xalign(0.0).max_width_chars(64).ellipsize(gtk::pango::EllipsizeMode::End).build();
+            let choice = gtk::Button::builder().child(&label).tooltip_text(&row.subject).build();
+            let (gui, pop) = (self.weak.clone(), popover.downgrade());
+            choice.connect_clicked(move |_| {
+                if let Some(pop) = pop.upgrade() { pop.popdown(); }
+                if let Some(gui) = gui.upgrade() { msgwin::MessageWindow::open_related(&gui, row.clone()); }
+            });
+            choices.append(&choice);
+        }
+        popover.set_child(Some(&gtk::ScrolledWindow::builder().child(&choices).max_content_height(360)
+            .propagate_natural_height(true).propagate_natural_width(true).build()));
+        popover.connect_closed(|p| p.unparent());
+        popover.popup();
+    }
+
+    /// Display external .eml files without importing them.
+    pub(crate) fn open_eml(self: &Rc<Self>, path: &std::path::Path) {
+        let Ok(raw) = std::fs::read(path) else {
+            return self.set_status(&format!("can't read {}", path.display()), true);
+        };
+        let id = -(self.files.borrow().len() as i64) - 1;
+        let msg = mail_parser::MessageParser::default().parse_headers(&raw);
+        let row = Row {
+            id,
+            folder_id: 0,
+            date: msg.as_ref().and_then(|m| m.date()).map(|d| d.to_timestamp()).unwrap_or(0),
+            sender: msg.as_ref().and_then(|m| m.from()).and_then(|a| a.first()).and_then(|a| a.name().or(a.address())).unwrap_or("").to_string(),
+            subject: msg.as_ref().and_then(|m| m.subject()).unwrap_or("").to_string(),
+            flags: store::SEEN,
+            draft_schedule: None,
+            sent_actions: 0,
+            has_body: true,
+            message_id: msg.as_ref().and_then(|m| m.message_id()).map(str::to_string),
+            refs: String::new(),
+            check: 0,
+            new_sender: false,
+            attachment: false,
+            keywords: String::new(),
+            recipients: msg.as_ref().and_then(|m| m.to()).and_then(|a| a.first()).and_then(|a| a.address()).unwrap_or("").to_string(),
+            size: 0,
+        };
+        self.files.borrow_mut().insert(id, raw);
+        msgwin::MessageWindow::open(self, row);
+    }
+
+    fn short_mailbox(&self, f: &Folder) -> String {
+        if f.special.as_deref() == Some("inbox") { f.account.clone() } else { format!("{}/{}", f.account, f.name) }
+    }
+
+    /// The query from the search box and the toggles.
+    fn query(&self) -> String {
+        let mut q = self.cfg.resolve_tags(self.search.text().trim());
+        for (t, term) in &self.toggles {
+            if t.is_active() {
+                q.push(' ');
+                q.push_str(term);
+            }
+        }
+        q.trim().to_string()
+    }
+
+    fn reload_rows(&self) {
+        self.reload_rows_hiding(&[]);
+    }
+
+    /// Omit pending moves until the mail engine updates the store.
+    fn reload_rows_hiding(&self, hide: &[i64]) {
+        self.row_load.borrow_mut().take();
+        let q = self.query();
+        let context = (self.view.get(), q.clone());
+        let switched = self.row_context.borrow().as_ref() != Some(&context);
+        if switched {
+            self.opening_visible.set(false);
+            *self.row_context.borrow_mut() = Some(context);
+            self.refilling.set(true);
+            let mut old = self.list.install(Default::default(), &[]);
+            self.refilling.set(false);
+            if let Some((key, stamp)) = self.active_folder.take() {
+                old.park();
+                self.folder_cache.borrow_mut().put(key, Loaded { rows: old, stamp });
+            } else {
+                old.discard();
+            }
+            self.show_selected(false);
+            self.select_after_load.set(None);
+        }
+        let everywhere = q.split_whitespace().any(|w| w.starts_with("in:") || w.starts_with("account:"));
+        if let Some(c) = self.list.column("mailbox") {
+            c.set_visible(everywhere || self.view.get() == View::AllInboxes);
+        }
+        let spec = self.folder_key(self.view_folders());
+        let key = (q.is_empty() && hide.is_empty()).then(|| spec.clone());
+        self.dirty_rows.set(false);
+        if let Some(key) = &key
+            && switched
+        {
+            let cached = self.folder_cache.borrow_mut().take(key, &self.store);
+            if let Some(data) = cached {
+                self.install_loaded(data, Some(key.clone()));
+                self.warm_next();
+                return;
+            }
+        }
+        self.count.set_text("Loading messages…");
+        self.list_spinner.start();
+        *self.row_load.borrow_mut() = Some(self.start_load(spec, key, q, everywhere, hide.to_vec(), switched));
+    }
+
+    fn whole_list_ready(&self) -> bool {
+        if self.opening_visible.get() {
+            self.set_status("This command needs the full message list.", false);
+            return false;
+        }
+        true
+    }
+
+    /// Apply changes since the last list refresh. Rebuild when the current view cannot incorporate
+    /// them in place.
+    pub(crate) fn refresh_rows(&self) {
+        if self.row_load.borrow().is_some() { self.dirty_rows.set(true); return; }
+        if !self.query().is_empty() {
+            return self.reload_rows();
+        }
+        let t0 = Instant::now();
+        let Ok(Some((seq, ids))) = self.store.changes_since(self.seq.get(), 500) else { return self.reload_rows() };
+        self.dirty_rows.set(false);
+        self.last_reload.set(Instant::now());
+        if ids.is_empty() {
+            self.seq.set(seq);
+            return;
+        }
+        // In-place updates locate each changed id in the displayed model. A
+        // large burst is cheaper to rebuild off-thread than to scan it per id.
+        if ids.len().saturating_mul(self.list.len() as usize) > 2_000_000 {
+            return self.reload_rows();
+        }
+        let folders: HashSet<i64> = self.view_folders().into_iter().collect();
+        let (mut rows, mut gone) = (vec![], vec![]);
+        for id in ids {
+            match self.store.row(id) {
+                Ok(Some(r)) if folders.contains(&r.folder_id) => rows.push(r),
+                Ok(_) => gone.push(id),
+                Err(_) => return self.reload_rows(),
+            }
+        }
+        let n = (rows.len(), gone.len());
+        let keep: Vec<i64> = self.list.selected_all().into_iter().map(|r| r.id).collect();
+        self.refilling.set(true);
+        let ok = self.list.apply(rows, &gone, self.threaded.get());
+        if ok {
+            let now: Vec<i64> = self.list.selected_all().into_iter().map(|r| r.id).collect();
+            if now != keep {
+                let still: Vec<i64> = keep.iter().copied().filter(|id| !gone.contains(id)).collect();
+                self.list.select_ids(&still);
+            }
+        }
+        self.refilling.set(false);
+        if !ok {
+            return self.reload_rows();
+        }
+        self.seq.set(seq);
+        self.count.set_text(&format!("{} messages", self.list.total()));
+        log::debug!("refresh: {} changed, {} gone, in {:?}", n.0, n.1, t0.elapsed());
+        self.show_selected(false);
+    }
+
+    /// Multiply the current zoom by the requested factor. Zero restores the theme size.
+    pub(crate) fn zoom_by(&self, by: f64) {
+        let z = if by == 0.0 { 1.0 } else { (self.zoom.get() * by).clamp(0.5, 3.0) };
+        self.zoom.set(z);
+        self.apply_zoom();
+        self.set_status(&format!("text size {:.0}%", z * 100.0), false);
+        self.save_state();
+    }
+
+    fn apply_zoom(&self) {
+        let z = self.zoom.get();
+        self.zoom_css.load_from_string(&format!("textview.body, .conversation textview {{ font-size: {:.0}%; }}", z * 100.0));
+        #[cfg(feature = "webkit")]
+        self.html.set_zoom(z);
+    }
+
+    /// Toggle the selected tag as a group. Clear it only when all selected messages already carry
+    /// it.
+    pub(crate) fn toggle_tag(&self, n: Option<usize>) {
+        let rows = self.list.selected_all();
+        if rows.is_empty() {
+            return;
+        }
+        let tags = self.cfg.tags();
+        let has = |r: &Row, k: &str| r.keywords.split_whitespace().any(|x| x == k);
+        let changes: Vec<(String, bool)> = match n {
+            Some(i) => {
+                let Some(t) = tags.get(i) else { return };
+                let k = t.keyword();
+                let on = !rows.iter().all(|r| has(r, &k));
+                vec![(k, on)]
+            }
+            None => tags.iter().map(|t| (t.keyword(), false)).collect(),
+        };
+        for r in &rows {
+            let Some(acct) = self.account_of(r.folder_id) else { continue };
+            let Ok(account) = self.cfg.account(&acct) else { continue };
+            if let Some(e) = changes.iter().filter(|(k, on)| *on && !has(r, k)).find_map(|(k, _)| account.validate_keyword(k).err()) {
+                self.set_status(&e.to_string(), true);
+                continue;
+            }
+            for (k, on) in &changes {
+                if has(r, k) != *on {
+                    self.engine.send(&acct, Cmd::SetKeyword { id: r.id, keyword: k.clone(), on: *on });
+                }
+            }
+            // Show flag edits immediately while the engine persists them.
+            let changes = changes.clone();
+            self.update_row(r.id, move |row| {
+                let mut set: Vec<String> = row.keywords.split_whitespace().map(str::to_string).collect();
+                for (k, on) in &changes {
+                    set.retain(|x| x != k);
+                    if *on {
+                        set.push(k.clone());
+                    }
+                }
+                set.sort();
+                row.keywords = set.join(" ");
+            });
+        }
+        if let Some(r) = self.list.selected() {
+            let mine: Vec<String> = r.keywords.split_whitespace().map(str::to_string).collect();
+            self.preview.set_tags(&tags.into_iter().filter(|t| mine.contains(&t.keyword())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
+        }
+    }
+
+    /// The ★ menu: each saved search (click: search it; ✕: forget it), and
+    /// Save This Search….
+    pub(crate) fn fill_saved_searches(self: &Rc<Self>) {
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        b.set_margin_start(4);
+        b.set_margin_end(4);
+        b.set_margin_top(4);
+        b.set_margin_bottom(4);
+        let searches = self.searches.borrow().clone();
+        if searches.is_empty() {
+            b.append(&gtk::Label::builder().label("No saved searches yet.").xalign(0.0).css_classes(["dim"]).build());
+        }
+        for s in searches {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let go = gtk::Button::builder().label(&s.name).tooltip_text(&s.query).hexpand(true).css_classes(["flat"]).build();
+            if let Some(l) = go.child().and_downcast::<gtk::Label>() {
+                l.set_xalign(0.0);
+            }
+            let (g, q) = (Rc::downgrade(self), s.query.clone());
+            go.connect_clicked(move |_| {
+                if let Some(g) = g.upgrade() {
+                    g.saved_btn.popdown();
+                    g.search.set_text(&q);
+                }
+            });
+            let rm = gtk::Button::builder().label("✕").tooltip_text("Forget this search").css_classes(["flat"]).build();
+            let (g, name) = (Rc::downgrade(self), s.name.clone());
+            rm.connect_clicked(move |_| {
+                let Some(g) = g.upgrade() else { return };
+                match thurn_core::accounts::remove_search(&g.paths.config_file, &name) {
+                    Ok(c) => {
+                        *g.searches.borrow_mut() = c.searches;
+                        g.fill_saved_searches();
+                    }
+                    Err(e) => g.set_status(&format!("{e:#}"), true),
+                }
+            });
+            row.append(&go);
+            row.append(&rm);
+            b.append(&row);
+        }
+        b.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let save = gtk::Button::builder().label("Save This Search…").css_classes(["flat"]).build();
+        let g = Rc::downgrade(self);
+        save.connect_clicked(move |_| {
+            let Some(g) = g.upgrade() else { return };
+            g.saved_btn.popdown();
+            let q = g.search.text().trim().to_string();
+            if q.is_empty() {
+                return g.set_status("type a search first, then save it", false);
+            }
+            let g2 = Rc::downgrade(&g);
+            crate::extra::ask_text(g.window.upcast_ref(), "Save Search", &format!("A name for “{q}”:"), "", "Save", move |name| {
+                let Some(g) = g2.upgrade() else { return };
+                match thurn_core::accounts::add_search(&g.paths.config_file, &name, &q) {
+                    Ok(c) => {
+                        *g.searches.borrow_mut() = c.searches;
+                        g.fill_saved_searches();
+                        g.set_status(&format!("saved the search “{name}”"), false);
+                    }
+                    Err(e) => g.set_status(&format!("{e:#}"), true),
+                }
+            });
+        });
+        b.append(&save);
+        self.saved_btn.set_popover(Some(&gtk::Popover::builder().child(&b).build()));
+    }
+
+    /// The focused widget in the window in front (a message window's commands
+    /// come here too).
+    fn focus_widget(&self) -> Option<gtk::Widget> {
+        let win = self.window.application().and_then(|a| a.active_window()).unwrap_or_else(|| self.window.clone().upcast());
+        gtk::prelude::GtkWindowExt::focus(&win)
+    }
+
+    /// Run a text command on the focused text (`action`, e.g. "clipboard.copy"),
+    /// or a WebKit editing command on a focused message page. False if
+    /// nothing focused can do it.
+    pub(crate) fn edit_focused(&self, action: &str, web: Option<&str>) -> bool {
+        let Some(w) = self.focus_widget() else { return false };
+        #[cfg(feature = "webkit")]
+        if let Some(cmd) = web {
+            let mut x = Some(w.clone());
+            while let Some(c) = x {
+                if let Some(v) = c.downcast_ref::<webkit6::WebView>() {
+                    webkit6::prelude::WebViewExt::execute_editing_command(v, cmd);
+                    return true;
+                }
+                x = c.parent();
+            }
+        }
+        #[cfg(not(feature = "webkit"))]
+        let _ = web;
+        let text = w.is::<gtk::Text>() || w.is::<gtk::TextView>();
+        text && w.activate_action(action, None).is_ok()
+    }
+
+    fn focus_in_list(&self) -> bool {
+        self.focus_widget().is_some_and(|w| w.is_ancestor(&self.list.view) || w == *self.list.view.upcast_ref::<gtk::Widget>())
+    }
+
+    /// Edit → Undo (Ctrl+Z): the last delete / archive / move, put back.
+    /// A moved message is known again once its new folder has synced: ask
+    /// for that, and move each back as soon as it's there.
+    pub(crate) fn undo_last(self: &Rc<Self>) {
+        let Some((moves, _)) = self.last_act.borrow_mut().take() else {
+            return self.set_status("nothing to undo", false);
+        };
+        self.undo_act.set_visible(false);
+        let n = moves.len();
+        self.set_status(&format!("putting {n} message{} back…", if n == 1 { "" } else { "s" }), false);
+        self.engine.sync_now();
+        let waiting = Rc::new(RefCell::new(moves));
+        let tries = Rc::new(Cell::new(0));
+        let g = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
+            waiting.borrow_mut().retain(|m| {
+                let Ok(Some(fid)) = g.store.folder_named(&m.account, &m.to) else { return false };
+                match g.store.find_in_folder(fid, &m.message_id) {
+                    Ok(Some(id)) => {
+                        g.engine.send(&m.account, Cmd::Act { id, target: thurn_core::actions::Target::Folder(m.from.clone()) });
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            tries.set(tries.get() + 1);
+            if waiting.borrow().is_empty() {
+                return glib::ControlFlow::Break;
+            }
+            if tries.get() % 6 == 0 {
+                g.engine.sync_now();
+            }
+            if tries.get() > 60 {
+                g.set_status(&format!("{} message(s) couldn't be found to put back", waiting.borrow().len()), true);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    /// Restore selection after GTK replaces a row. Suppress callbacks during restoration.
+    fn update_row(&self, id: i64, f: impl Fn(&mut Row)) {
+        let keep: Vec<i64> = self.list.selected_all().into_iter().map(|r| r.id).collect();
+        self.refilling.set(true);
+        self.list.update(id, f);
+        if self.list.selected_all().len() != keep.len() {
+            self.list.select_ids(&keep);
+        }
+        self.refilling.set(false);
+    }
+
+    fn history(&self) -> Rc<thurn_core::checks::History> {
+        if let Some(h) = self.history.borrow().as_ref() {
+            return h.clone();
+        }
+        match self.contacts.get() {
+            Some(list) => {
+                let h = Rc::new(thurn_core::checks::History::from_contacts(&list));
+                *self.history.borrow_mut() = Some(h.clone());
+                h
+            }
+            None => Rc::new(Default::default()),
+        }
+    }
+
+    fn default_view(&self) -> DefaultView {
+        let state = self.default_view_action.state().expect("default view action has a state");
+        DefaultView::parse(state.str().expect("default view state is a string"))
+    }
+
+    fn apply_default_view(&self, view: DefaultView) {
+        self.default_view_action.set_state(&view.as_str().to_variant());
+        if let Some((id, _)) = self.shown.get() {
+            let (choice, original) = view.choice();
+            self.original.set(original);
+            self.shown.set(Some((id, choice)));
+        }
+    }
+
+    pub(crate) fn show_selected_again(&self) {
+        self.show_selected(true);
+    }
+
+    fn show_selected(&self, refresh: bool) {
+        let Some(row) = self.list.selected() else {
+            if std::env::var_os("THURN_TRACE_SELECTION").is_some() {
+                eprintln!("show_selected: nothing ({} selected)\n{}", self.list.selection.selection().size(), std::backtrace::Backtrace::force_capture());
+            }
+            log::debug!("show_selected: nothing selected");
+            self.shown.set(None);
+            let n = self.list.selection.selection().size();
+            self.preview.empty.set_text(&if n > 1 { format!("{n} messages selected") } else { "No message selected".to_string() });
+            self.preview.show_message(false);
+            return;
+        };
+        let choice = match self.shown.get() {
+            Some((id, c)) if id == row.id => {
+                if !refresh {
+                    return;
+                }
+                c
+            }
+            _ => {
+                self.shown_at.set(Some(Instant::now()));
+                let (choice, original) = self.default_view().choice();
+                self.original.set(original);
+                choice
+            }
+        };
+        self.shown.set(Some((row.id, choice)));
+        self.preview.show_message(true);
+        self.render(&row, choice);
+    }
+
+    fn render(&self, row: &Row, choice: thurn_render::Choice) {
+        let pane = Pane {
+            p: &self.preview,
+            #[cfg(feature = "webkit")]
+            html: &self.html,
+            original: self.original.get(),
+            conversation: true,
+        };
+        self.render_in(&pane, row, choice);
+    }
+
+    pub(crate) fn render_in(&self, pane: &Pane, row: &Row, choice: thurn_render::Choice) {
+        log::debug!("render message {} ({choice:?}, original {})", row.id, pane.original);
+        let p = pane.p;
+        let raw = self.files.borrow().get(&row.id).cloned().or_else(|| self.store.load_body(row.id).ok().flatten());
+        let Some(raw) = raw else {
+            if let Some(acct) = self.account_of(row.folder_id) {
+                self.engine.send(&acct, Cmd::FetchBody(row.id));
+            }
+            p.sender.set_text(&row.sender);
+            p.address.set_text("");
+            p.verified.set_text("");
+            p.to.set_text("");
+            p.date.set_text(&list::short_date(row.date));
+            p.subject.set_text(&row.subject);
+            p.set_banners(&[]);
+            p.set_text(&thurn_render::text_to_rendered("fetching the message…"), None);
+            p.set_links(&[]);
+            p.set_images(&[]);
+            self.set_attachments(p, row.id, &[], None);
+            return;
+        };
+        let opened = thurn_core::crypto::open_quiet(&raw);
+        if opened.report.partial
+            && let Some(acct) = self.account_of(row.folder_id)
+        {
+            self.engine.send(&acct, Cmd::Complete(row.id));  // Verify signatures against the complete message bytes.
+        }
+        let mut lines = opened.report.lines();
+        let mut verified = String::new();
+        let mut spam_warning = None;
+        let checks = if row.id < 0 {
+            lines.push((thurn_core::crypto::Tone::Warn, "Opened from a file: not checked like your mail".into()));
+            Err(anyhow::anyhow!("from a file"))
+        } else {
+            self.store.load_checks(row.id).and_then(|cached| match cached {
+                Some(report) => Ok(report),
+                None => thurn_core::checks::evaluate(&self.store, &self.cfg, &self.history(), row.id, &raw),
+            })
+        };
+        match checks {
+            Ok(c) => {
+                for f in c.findings {
+                    if f.bogofilter_spam {
+                        spam_warning = Some(f.text);
+                    } else if f.level == 0 {
+                        verified = f.text.split_once(" (").map(|(_, r)| format!("✔ {}", r.trim_end_matches(')'))).unwrap_or(format!("✔ {}", f.text));
+                    } else {
+                        lines.push((f.tone, f.text));
+                    }
+                }
+            }
+            Err(e) => log::warn!("checks: {e:#}"),
+        }
+        if self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("drafts") {
+            use thurn_core::compose::DraftSchedule;
+            match self.store.row(row.id).ok().flatten().and_then(|r| r.draft_schedule) {
+                Some(DraftSchedule::Scheduled(at)) => {
+                    let message = format!("Scheduled for {}. Double-click to change the time or send now.", compose::fmt_when(at));
+                    lines.insert(0, (thurn_core::crypto::Tone::Good, message));
+                }
+                Some(status) => lines.insert(0, (thurn_core::crypto::Tone::Warn, status.notice().unwrap_or_default().into())),
+                None => {}
+            }
+        }
+        let junk = self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("junk");
+        p.set_banners(&lines);
+        if junk || spam_warning.is_some() {
+            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            bar.add_css_class("banner");
+            bar.add_css_class("warn");
+            bar.append(&gtk::Label::new(Some(spam_warning.as_deref().unwrap_or("This message is in Junk."))));
+            let button = gtk::Button::with_label("Not Spam");
+            bar.append(&button);
+            p.banners.append(&bar);
+            p.banners.set_visible(true);
+            let row = row.clone();
+            let weak = bar.downgrade();
+            button.connect_clicked(move |_| {
+                let Some(g) = GUI.with(|g| g.borrow().clone()) else { return };
+                let result = (|| -> anyhow::Result<()> {
+                    use anyhow::Context;
+                    let destination = if junk {
+                        let account = g.account_of(row.folder_id).context("unknown mail account")?;
+                        let folder = g.store.special_folder(&account, "inbox")?.map(|(_, name)| name)
+                            .or_else(|| g.store.folder_named(&account, "INBOX").ok().flatten().map(|_| "INBOX".to_owned()))
+                            .context("this account has no Inbox")?;
+                        Some(folder)
+                    } else { None };
+                    let filters = thurn_core::filters::Filters::detect(&g.cfg, &g.paths);
+                    g.store.mark_spam_verdict(row.id, false, &filters)?;
+                    if let Some(bar) = weak.upgrade() { bar.set_visible(false); }
+                    if let Some(folder) = destination {
+                        g.act_rows(vec![row.clone()], thurn_core::actions::Target::Folder(folder));
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result { g.set_status(&format!("{e:#}"), true); }
+            });
+        }
+        p.verified.set_text(&verified);
+        let sealed = opened.report.decrypt_error.is_some() || opened.report.locked;
+        let shown: &[u8] = opened.display.as_deref().unwrap_or(&raw);
+        match GUI.with(|g| g.borrow().clone()) {
+            Some(g) if !sealed => g.set_invite(p, self.account_of(row.folder_id), shown),
+            _ => p.invite.set_visible(false),
+        }
+        let msg = mail_parser::MessageParser::default().parse_headers(shown);
+        let addr = |a: Option<&mail_parser::Address>| {
+            a.map(|a| {
+                a.iter()
+                    .map(|x| match (x.name(), x.address()) {
+                        (Some(n), Some(e)) => format!("{n} <{e}>"),
+                        (n, e) => n.or(e).unwrap_or("").to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+        };
+        let (name, email) = msg
+            .as_ref()
+            .and_then(|m| m.from())
+            .and_then(|a| a.first())
+            .map(|a| (a.name().unwrap_or(a.address().unwrap_or("")).to_string(), a.address().unwrap_or("").to_string()))
+            .unwrap_or((row.sender.clone(), String::new()));
+        p.sender.set_text(&name);
+        p.address.set_text(&email);
+        let mut to = addr(msg.as_ref().and_then(|m| m.to()));
+        let cc = addr(msg.as_ref().and_then(|m| m.cc()));
+        if !cc.is_empty() {
+            to.push_str(&format!("   Cc {cc}"));
+        }
+        p.to.set_text(&to);
+        p.date.set_text(&chrono_full(row.date));
+        p.subject.set_text(msg.as_ref().and_then(|m| m.subject()).unwrap_or(&row.subject));
+
+        let s = if sealed {
+            thurn_render::Shown { rendered: thurn_render::text_to_rendered("(encrypted)"), ..Default::default() }
+        } else {
+            thurn_render::render_message(shown, 110, choice)
+        };
+        let webkit_html = cfg!(feature = "webkit") && !sealed && thurn_render::bodies(shown).html.is_some();
+        p.text_btn.set_visible(s.both);
+        p.html_btn.set_visible(s.both || webkit_html);
+        p.original_btn.set_visible(webkit_html);
+        if s.html && webkit_html && pane.original {
+            p.original_btn.set_active(true);
+        } else if s.html {
+            p.html_btn.set_active(true);
+        } else {
+            p.text_btn.set_active(true);
+        }
+        p.browser_btn.set_sensitive(!sealed && opened.report.encrypted.is_none() && thurn_render::bodies(shown).html.is_some());
+        let note = s.auto_reason.map(|r| format!("({r}: showing the HTML version)"));
+        p.set_links(&s.rendered.links);
+        self.set_unsubscribe(p, row.folder_id, if sealed { None } else { thurn_core::compose::list_info(shown) });
+        let mine: Vec<&str> = row.keywords.split_whitespace().collect();
+        p.set_tags(&self.cfg.tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
+        let rendered = self.show_html(pane, shown, s.html && !sealed);
+        if !rendered {
+            p.set_text(&s.rendered, note.as_deref());
+        }
+
+        let items = if sealed { vec![] } else { thurn_core::attachments::list(shown) };
+        let images: Vec<(String, Vec<u8>)> = items
+            .iter()
+            .filter(|a| a.content_type.starts_with("image/") && !a.on_server && a.size < 20 << 20)
+            .filter_map(|a| Some((a.name.clone(), thurn_core::attachments::bytes(shown, a.index)?)))
+            .collect();
+        p.set_images(&images);
+        self.set_attachments(p, row.id, &items, opened.report.encrypted.map(|_| ()));
+        if !items.is_empty() {
+            self.scan_banner(p, row.id, shown, items.iter().any(|a| a.on_server));
+        }
+        if pane.conversation {
+            self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
+        }
+    }
+
+    /// Lines of the message per wheel step, in the text and HTML views.
+    pub(crate) fn set_message_lines(&self, n: f64) {
+        self.message_lines.set(n);
+        #[cfg(feature = "webkit")]
+        htmlview::set_wheel_lines(n);
+    }
+
+    /// Animated scrolling (Settings → General): the message views, and the
+    /// list and folder panes (GTK's kinetic scrolling).
+    pub(crate) fn set_smooth_scrolling(&self, on: bool) {
+        #[cfg(feature = "webkit")]
+        htmlview::set_smooth_scrolling(on);
+        for w in [self.list.view.upcast_ref::<gtk::Widget>(), self.folders.view.upcast_ref(), self.preview.text.upcast_ref()] {
+            if let Some(sw) = w.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {
+                sw.set_kinetic_scrolling(on);
+            }
+        }
+    }
+
+    /// Fall back to theme colors until the pane has been measured.
+    #[cfg(feature = "webkit")]
+    fn pane_color(&self, p: &preview::Preview) -> gdk::RGBA {
+        if let Some(c) = self.pane_bg.get() {
+            return c;
+        }
+        #[allow(deprecated)]
+        let ctx = p.root.style_context();
+        #[allow(deprecated)]
+        let c = ["theme_bg_color", "window_bg_color", "theme_base_color"].iter().find_map(|n| ctx.lookup_color(n));
+        c.map(|c| gdk::RGBA::new(c.red(), c.green(), c.blue(), 1.0)).unwrap_or(gdk::RGBA::new(0.22, 0.24, 0.29, 1.0))
+    }
+
+    /// Sample the rendered pane because named theme colors can differ from its actual background.
+    fn measure_pane_color(&self) -> Option<gdk::RGBA> {
+        let w = &self.preview.root;
+        if !self.window.is_mapped() || w.width() < 8 || w.height() < 8 {
+            return None;
+        }
+        // Sample an unpainted corner of the whole window because the pane may inherit its
+        // background.
+        let at = w.compute_point(&self.window, &gtk::graphene::Point::new(2.0, 2.0))?;
+        let paintable = gtk::WidgetPaintable::new(Some(&self.window));
+        let snap = gtk::Snapshot::new();
+        paintable.snapshot(&snap, self.window.width() as f64, self.window.height() as f64);
+        let node = snap.to_node()?;
+        let renderer = self.window.native()?.renderer()?;
+        let tex = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(at.x(), at.y(), 2.0, 2.0)));
+        let mut px = [0u8; 16];
+        tex.download(&mut px, 8);
+        // Read the premultiplied BGRA pixel layout supplied by GDK.
+        let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+        (a > 200).then(|| gdk::RGBA::new(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0))
+    }
+
+    /// Show the unsubscribe methods supplied by the message. Web destinations are available for
+    /// copying.
+    fn set_unsubscribe(&self, p: &preview::Preview, folder_id: i64, list: Option<thurn_core::compose::ListInfo>) {
+        let ways = list.as_ref().map(|l| l.unsubscribe.clone()).unwrap_or_default();
+        p.unsub_btn.set_visible(!ways.is_empty());
+        if ways.is_empty() {
+            return;
+        }
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        b.add_css_class("links");
+        if let Some(id) = list.as_ref().and_then(|l| l.id.clone()) {
+            b.append(&gtk::Label::builder().label(format!("List: {id}")).xalign(0.0).wrap(true).css_classes(["dim"]).build());
+        }
+        let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
+        for u in ways {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            if let Some((addr, subject, body)) = thurn_core::compose::parse_mailto(&u) {
+                row.append(&gtk::Label::builder().label(format!("Email {addr}")).xalign(0.0).hexpand(true).wrap(true).build());
+                let write = gtk::Button::with_label("Write It…");
+                write.set_tooltip_text(Some("Draft an unsubscribe request for review"));
+                let (g, mb) = (Rc::downgrade(&gui), p.unsub_btn.clone());
+                write.connect_clicked(move |_| {
+                    let Some(g) = g.upgrade() else { return };
+                    mb.popdown();
+                    let Some(account) = g.account_of(folder_id).or_else(|| g.cfg.mail_accounts().next().map(|a| a.name.clone())) else { return };
+                    match thurn_core::compose::Draft::new(&g.cfg, &account) {
+                        Ok(mut d) => {
+                            d.to = thurn_core::compose::parse_addrs(&addr);
+                            d.subject = if subject.is_empty() { "unsubscribe".into() } else { subject.clone() };
+                            if !body.is_empty() {
+                                d.body = body.clone();
+                            }
+                            compose::Compose::open(&g, d, None, None);
+                        }
+                        Err(e) => g.set_status(&format!("{e:#}"), true),
+                    }
+                });
+                row.append(&write);
+            } else {
+                let l = thurn_render::links::inspect(0, "", &u);
+                let text = gtk::Label::builder().xalign(0.0).hexpand(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).selectable(true).max_width_chars(60).build();
+                let warn = l.warnings.first().map(|w| format!("\n⚠ {w}")).unwrap_or_default();
+                text.set_text(&format!("Web page: {}{warn}", l.target));
+                row.append(&text);
+                let copy = gtk::Button::with_label("Copy Address");
+                let (t, mb) = (l.target.clone(), p.unsub_btn.clone());
+                copy.connect_clicked(move |b| {
+                    b.clipboard().set_text(&t);
+                    mb.popdown();
+                });
+                row.append(&copy);
+            }
+            b.append(&row);
+        }
+        b.append(&gtk::Label::builder().label("thurn never opens these; check the address first.").xalign(0.0).css_classes(["dim"]).build());
+        p.unsub_btn.set_popover(Some(&gtk::Popover::builder().child(&b).build()));
+    }
+
+    /// Return false when the caller should fall back to the text renderer.
+    #[allow(unused_variables)]
+    fn show_html(&self, pane: &Pane, raw: &[u8], wanted: bool) -> bool {
+        #[cfg(feature = "webkit")]
+        if wanted && let Some(html) = thurn_render::bodies(raw).html {
+            let inline = thurn_render::inline_parts(raw);
+            if pane.original {
+                pane.html.load_original(&thurn_render::browser::for_viewer(&html, &inline));
+            } else {
+                let bg = self.pane_color(pane.p);
+                pane.html.load_clean(&thurn_render::browser::for_clean(&html, &inline, &pane.html.theme_css(bg)), bg);
+            }
+            pane.p.stack.set_visible_child_name("html");
+            return true;
+        }
+        pane.p.stack.set_visible_child_name("text");
+        false
+    }
+
+    #[cfg(feature = "webkit")]
+    fn hover_link(&self, uri: Option<&str>, label: &str) {
+        if let Some(uri) = uri {
+            let link = thurn_render::links::inspect(0, label, uri);
+            let warning = link.warnings.first().map(|w| format!("   ⚠ {w}")).unwrap_or_default();
+            self.set_status(&format!("→ {}{warning}", link.target), !warning.is_empty());
+        } else {
+            self.set_status("", false);
+        }
+    }
+
+    /// A link clicked in the rendered HTML: its destination, and Copy.
+    /// Opening the destination requires an explicit click in the preview.
+    #[allow(dead_code)]
+    pub(crate) fn show_link(&self, parent: &gtk::Widget, uri: &str, label: &str, x: f64, y: f64) {
+        let l = thurn_render::links::inspect(0, label, uri);
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        b.add_css_class("links");
+        let esc = |s: &str| glib::markup_escape_text(s).to_string();
+        if !l.host.is_empty() {
+            let server = gtk::Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).max_width_chars(70).build();
+            server.set_markup(&format!("Server  <b>{}</b>", esc(&l.host)));
+            b.append(&server);
+        }
+        let goes = gtk::Label::builder().label(&l.target).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).selectable(true).max_width_chars(70).build();
+        b.append(&goes);
+        if !l.wrappers.is_empty() {
+            b.append(&gtk::Label::builder().label(format!("unwrapped from {}", l.wrappers.join(", "))).xalign(0.0).css_classes(["dim"]).build());
+        }
+        for w in &l.warnings {
+            b.append(&gtk::Label::builder().label(format!("⚠ {w}")).xalign(0.0).wrap(true).css_classes(["warn"]).build());
+        }
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let status = gtk::Label::builder().xalign(0.0).hexpand(true).css_classes(["dim"]).build();
+        row.append(&status);
+        if let Some(open) = preview::open_link_button(&l.target) { row.append(&open); }
+        let copy = gtk::Button::with_label("Copy Address");
+        let t = l.target.clone();
+        row.append(&copy);
+        b.append(&row);
+        let pop = gtk::Popover::builder().child(&b).build();
+        pop.set_parent(parent);
+        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        copy.connect_clicked(move |b| {
+            b.clipboard().set_text(&t);
+            status.set_text("Address copied");
+        });
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        pop.popup();
+        copy.grab_focus();
+        goes.select_region(0, 0);
+    }
+
+    /// Selecting a conversation member opens it in the list or in a separate conversation window.
+    fn set_conversation(&self, p: &preview::Preview, row: &Row, window: bool) {
+        let others: Vec<(i64, String, bool)> = if self.threaded.get() || window {
+            self.list
+                .thread_of(row.id)
+                .into_iter()
+                .filter(|r| r.id != row.id)
+                .map(|r| (r.id, format!("{}   ·   {}   ·   {}", r.sender, list::short_date(r.date), r.subject), r.flags & store::SEEN == 0))
+                .collect()
+        } else {
+            vec![]
+        };
+        let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
+        let (g1, g2) = (Rc::downgrade(&gui), Rc::downgrade(&gui));
+        p.set_conversation(
+            &others,
+            Rc::new(move |id| {
+                let g = g1.upgrade()?;
+                let raw = g.store.load_body(id).ok().flatten()?;
+                let opened = thurn_core::crypto::open_quiet(&raw);
+                if opened.report.decrypt_error.is_some() || opened.report.locked {
+                    return Some(thurn_render::text_to_rendered("(encrypted)"));
+                }
+                Some(thurn_render::render_message(opened.display.as_deref().unwrap_or(&raw), 110, thurn_render::Choice::Auto).rendered)
+            }),
+            Rc::new(move |id| {
+                if let Some(g) = g2.upgrade() {
+                    if window {
+                        if let Ok(Some(r)) = g.store.row(id) {
+                            msgwin::MessageWindow::open_conversation(&g, r);
+                        }
+                    } else {
+                        g.list.select_ids(&[id]);
+                    }
+                }
+            }),
+        );
+    }
+
+    fn set_attachments(&self, p: &preview::Preview, id: i64, items: &[thurn_core::attachments::Attachment], decrypted: Option<()>) {
+        let fb = &p.attachments;
+        while let Some(c) = fb.first_child() {
+            fb.remove(&c);
+        }
+        fb.set_sensitive(true);
+        fb.set_visible(!items.is_empty());
+        // Collapse the attachment list so image-heavy newsletters leave room for the message body.
+        {
+            let bar = &p.attach_bar;
+            bar.set_visible(!items.is_empty());
+            bar.set_expanded(false);
+            let total: usize = items.iter().map(|a| a.size).sum();
+            // Give non-image attachments priority because images are already visible inline.
+            let mut files: Vec<_> = items.iter().filter(|a| !a.content_type.to_ascii_lowercase().starts_with("image/")).collect();
+            files.sort_by_key(|a| std::cmp::Reverse(a.size));
+            let names: Vec<&str> = files.iter().take(3).map(|a| a.name.as_str()).collect();
+            let count = if items.len() == 1 { "1 attachment".to_string() } else { format!("{} attachments", items.len()) };
+            let more = if files.len() > 3 { ", …" } else { "" };
+            let named = if names.is_empty() { String::new() } else { format!(": {}{more}", names.join(", ")) };
+            let label = gtk::Label::builder()
+                .label(format!("{count} · {}{named}", preview::size_text(total)))
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .hexpand(true)
+                .width_chars(20)
+                .xalign(0.0)
+                .build();
+            bar.set_label_widget(Some(&label));
+        }
+        let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
+        for a in items {
+            let (g1, g2, g3) = (Rc::downgrade(&gui), Rc::downgrade(&gui), Rc::downgrade(&gui));
+            let (index, name, on_server) = (a.index, a.name.clone(), a.on_server);
+            let name2 = name.clone();
+            let open_name = name.clone();
+            let parent = fb.root().and_downcast::<gtk::Window>().unwrap_or_else(|| self.window.clone().upcast());
+            let parent = parent.downgrade();
+            let open_parent = parent.clone();
+            let tile = preview::attachment_tile(
+                &a.name,
+                &a.content_type,
+                a.size,
+                a.on_server,
+                move || {
+                    if let (Some(g), Some(parent)) = (g1.upgrade(), open_parent.upgrade()) {
+                        g.access_attachment(&parent, id, index, &open_name, on_server, false);
+                    }
+                },
+                move || {
+                    if let (Some(g), Some(parent)) = (g2.upgrade(), parent.upgrade()) {
+                        g.access_attachment(&parent, id, index, &name, on_server, true);
+                    }
+                },
+                move || {
+                    let g = g3.upgrade()?;
+                    if decrypted.is_some() {
+                        g.set_status("decrypted attachments aren't written to disk for dragging; use Save As", true);
+                        return None;
+                    }
+                    g.drag_file(id, index, &name2, on_server)
+                },
+            );
+            fb.append(&tile);
+        }
+    }
+
+    fn scan_banner(&self, p: &preview::Preview, id: i64, shown: &[u8], partial: bool) {
+        use thurn_core::filters::{AttachmentAccess, Filters, attachment_access};
+        let cfg = Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg.clone());
+        let access = attachment_access(&cfg, &self.paths, &self.store, shown);
+        if matches!(access, Ok(AttachmentAccess::Allowed)) { return; }
+        let unavailable = matches!(access, Ok(AttachmentAccess::ConfirmUnscanned));
+        let hash = store::digest(shown);
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        bar.add_css_class("banner");
+        bar.add_css_class("warn");
+        let label = gtk::Label::new(Some(if unavailable { "ClamAV is unavailable. Choose an attachment to open or save it." } else { "Attachments haven’t been scanned." }));
+        bar.append(&label);
+        let button = gtk::Button::with_label(if partial { "Fetch and scan" } else { "Scan" });
+        bar.append(&button);
+        p.banners.append(&bar);
+        p.banners.set_visible(true);
+        let tiles = p.attachments.clone();
+        tiles.set_sensitive(unavailable);
+        let weak_gui = GUI.with(|g| Rc::downgrade(g.borrow().as_ref().unwrap()));
+        let weak = weak_gui.clone();
+        let progress = label.clone();
+        let retry_tiles = tiles.downgrade();
+        button.connect_clicked(move |button| {
+            let Some(g) = weak.upgrade() else { return };
+            let retry_tiles = retry_tiles.clone();
+            let raw = if partial { None } else {
+                let Some(raw) = g.message_bytes(id, false) else { return };
+                Some(raw)
+            };
+            let gui = Rc::downgrade(&g);
+            let paths = g.paths.clone();
+            let (send, recv) = mpsc::channel();
+            std::thread::spawn(move || {
+                let result = (|| -> anyhow::Result<()> {
+                    let cfg = Config::load(&paths.config_file)?;
+                    let filters = Filters::detect(&cfg, &paths);
+                    anyhow::ensure!(filters.has_scanner(), "ClamAV is unavailable or disabled");
+                    let store = Store::open(&paths)?;
+                    let raw = match raw {
+                        Some(raw) => raw,
+                        None => {
+                            let account = store.account_of(id)?.ok_or_else(|| anyhow::anyhow!("No account for this message"))?;
+                            thurn_core::send::block_on(thurn_core::actions::complete(cfg.account(&account)?, &paths, id))?;
+                            let raw = store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("Message download failed"))?;
+                            let _ = send.send(Ok(false));
+                            thurn_core::crypto::open_quiet(&raw).display.unwrap_or(raw)
+                        }
+                    };
+                    filters.scan_batch(&store, Some((id, raw)), 0, cfg.filters.batch_mib.unwrap_or(500))?;
+                    Ok(())
+                })();
+                let _ = send.send(result.map(|()| true));
+            });
+            button.set_sensitive(false);
+            progress.set_text("Scanning attachments…");
+            let (button, label) = (button.downgrade(), progress.downgrade());
+            glib::timeout_add_local(Duration::from_millis(200), move || {
+                match recv.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Ok(Ok(false)) => {
+                        if let Some(g) = gui.upgrade() {
+                            if g.shown.get().is_some_and(|(s, _)| s == id) { g.show_selected_again(); }
+                            for w in g.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) { w.body_ready(&g, id); }
+                        }
+                        return glib::ControlFlow::Continue;
+                    }
+                    Ok(Err(e)) => {
+                        if let Some(g) = gui.upgrade() {
+                            g.set_status(&format!("Scan failed: {e:#}"), true);
+                            if let Some(tiles) = retry_tiles.upgrade() {
+                                let cfg = Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg.clone());
+                                tiles.set_sensitive(!Filters::detect(&cfg, &g.paths).has_scanner());
+                            }
+                        }
+                        if let (Some(b), Some(l)) = (button.upgrade(), label.upgrade()) {
+                            l.set_text(&format!("Scan failed: {e:#}"));
+                            b.set_sensitive(true);
+                        }
+                    }
+                    _ => {}
+                }
+                glib::ControlFlow::Break
+            });
+        });
+        let bar = bar.downgrade();
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let (Some(bar), Some(g)) = (bar.upgrade(), weak_gui.upgrade()) else { return glib::ControlFlow::Break };
+            if bar.parent().is_none() { return glib::ControlFlow::Break; }
+            match g.store.malware_scan(&hash) {
+                Ok(Some(None)) => { tiles.set_sensitive(true); bar.set_visible(false); }
+                Ok(Some(Some(sig))) => { label.set_text(&format!("Attachment blocked: {sig}")); tiles.set_sensitive(false); button.set_visible(false); }
+                _ => return glib::ControlFlow::Continue,
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn attachment_access(&self, raw: &[u8]) -> anyhow::Result<thurn_core::filters::AttachmentAccess> {
+        let cfg = Config::load(&self.paths.config_file)?;
+        thurn_core::filters::attachment_access(&cfg, &self.paths, &self.store, raw)
+    }
+
+    fn message_bytes(&self, id: i64, on_server: bool) -> Option<Vec<u8>> {
+        if let Some(raw) = self.files.borrow().get(&id) {
+            return Some(raw.clone());
+        }
+        if on_server {
+            if let Some(acct) = self.store.account_of(id).ok().flatten() {
+                self.engine.send(&acct, Cmd::Complete(id));
+            }
+            self.set_status("downloading the attachment — try again in a moment", false);
+            return None;
+        }
+        let raw = self.store.load_body(id).ok().flatten()?;
+        // Keep decrypted message bytes in memory for display operations.
+        let opened = thurn_core::crypto::open_quiet(&raw);
+        Some(opened.display.unwrap_or(raw))
+    }
+
+    async fn confirm_attachment_access(&self, raw: &[u8], parent: &gtk::Window, name: &str, action: &str) -> bool {
+        use thurn_core::filters::AttachmentAccess;
+        let result = match self.attachment_access(raw) {
+            Ok(AttachmentAccess::Allowed) => return true,
+            Ok(AttachmentAccess::ConfirmUnscanned) => {
+                if !extra::confirm_unscanned(parent, name, action).await { return false; }
+                self.attachment_access(raw)
+            }
+            err => err,
+        };
+        if let Err(e) = result {
+            self.set_status(&format!("{e:#}"), true);
+            return false;
+        }
+        true
+    }
+
+    fn access_attachment(self: &Rc<Self>, parent: &gtk::Window, id: i64, index: usize, name: &str, on_server: bool, save: bool) {
+        let Some(raw) = self.message_bytes(id, on_server) else { return };
+        let (gui, parent, name) = (self.clone(), parent.clone(), name.to_owned());
+        glib::spawn_future_local(async move {
+            let result: anyhow::Result<()> = async {
+                if save {
+                    let dialog = gtk::FileDialog::builder().title("Save Attachment").initial_name(&name).modal(true).build();
+                    dialog.set_initial_folder(Some(&gio::File::for_path(thurn_core::attachments::download_dir())));
+                    let Ok(file) = dialog.save_future(Some(&parent)).await else { return Ok(()) };
+                    let path = file.path().ok_or_else(|| anyhow::anyhow!("Choose a local destination for this file."))?;
+                    if !gui.confirm_attachment_access(&raw, &parent, &name, "Save").await { return Ok(()); }
+                    thurn_core::attachments::save_as(&raw, index, &path)?;
+                    gui.set_status(&format!("saved {}", path.display()), false);
+                } else {
+                    if !gui.confirm_attachment_access(&raw, &parent, &name, "Open").await { return Ok(()); }
+                    let path = thurn_core::attachments::open(&raw, index, &gui.paths.tmp())?;
+                    gui.set_status(&format!("opened {}", path.display()), false);
+                }
+                Ok(())
+            }.await;
+            if let Err(e) = result { gui.set_status(&format!("{e:#}"), true); }
+        });
+    }
+
+    fn drag_file(&self, id: i64, index: usize, _name: &str, on_server: bool) -> Option<gio::File> {
+        let raw = self.message_bytes(id, on_server)?;
+        match self.attachment_access(&raw) {
+            Ok(thurn_core::filters::AttachmentAccess::Allowed) => {}
+            Ok(_) => { self.set_status("Choose Open or Save to confirm access to this unscanned attachment.", true); return None; }
+            Err(e) => { self.set_status(&format!("{e:#}"), true); return None; }
+        }
+        let dir = self.paths.tmp().join(format!("drag-{}", thurn_core::compose::random_hex(6).ok()?));
+        std::fs::create_dir_all(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = thurn_core::attachments::save(&raw, index, &dir).ok()?;
+        Some(gio::File::for_path(path))
+    }
+
+    /// New message, reply or forward of the selected message, in a compose window.
+    fn start_compose(self: &Rc<Self>, mode: &str) {
+        let pane = Pane {
+            p: &self.preview,
+            #[cfg(feature = "webkit")]
+            html: &self.html,
+            original: self.original.get(),
+            conversation: false,
+        };
+        self.compose_for_row(mode, self.list.selected(), &pane);
+    }
+
+    fn mail_account(&self, row: Option<Row>) -> Option<String> {
+        let account = row.and_then(|r| self.account_of(r.folder_id)).or_else(|| self.cfg.mail_accounts().next().map(|a| a.name.clone()));
+        if account.is_none() { self.set_status("Add a mail account in Account Settings to use mail.", false); }
+        account
+    }
+
+    fn compose_for_row(self: &Rc<Self>, mode: &str, row: Option<Row>, pane: &Pane) {
+        use thurn_core::compose::{Draft, ReplyKind};
+        let Some(account) = self.mail_account(row.clone()) else { return };
+        if mode == "compose" {
+            match Draft::new(&self.cfg, &account) {
+                Ok(d) => {
+                    compose::Compose::open(self, d, None, None);
+                }
+                Err(e) => self.set_status(&format!("{e:#}"), true),
+            }
+            return;
+        }
+        let Some(row) = row else {
+            self.set_status("select a message first", false);
+            return;
+        };
+        let Some(raw) = self.store.load_body(row.id).ok().flatten() else {
+            self.engine.send(&account, Cmd::FetchBody(row.id));
+            self.set_status("the message is still downloading — try again in a moment", false);
+            return;
+        };
+        if mode == "forward" && self.store.is_partial(row.id).unwrap_or(false) {
+            self.engine.send(&account, Cmd::Complete(row.id));
+            self.set_status("downloading the attachments first — try again in a moment", false);
+            return;
+        }
+        let kind = match mode {
+            "reply" => Some(ReplyKind::Sender),
+            "reply-all" => Some(ReplyKind::All),
+            "reply-list" => Some(ReplyKind::List),
+            _ => None,
+        };
+        let g = Rc::downgrade(self);
+        let id = row.id;
+        let folder_role = self.store.folder_special(row.folder_id).ok().flatten();
+        Self::selected_text(pane, move |selection| {
+            let Some(g) = g.upgrade() else { return };
+            let draft = match kind {
+                Some(k) => Draft::reply_quoting(&g.cfg, &account, folder_role.as_deref(), &raw, k, selection.as_deref()).map(|mut d| {
+                    d.answers = Some(id);
+                    d
+                }),
+                None => Draft::forward(&g.cfg, &account, &raw),
+            };
+            match draft {
+                Ok(d) => {
+                    compose::Compose::open(&g, d, Some(OriginalMessage { account, folder_role, raw }), kind);
+                }
+                Err(e) => g.set_status(&format!("{e:#}"), true),
+            }
+        });
+    }
+
+    /// Text selected in the message view (text or rendered HTML), if any.
+    fn selected_text(pane: &Pane, done: impl FnOnce(Option<String>) + 'static) {
+        #[cfg(feature = "webkit")]
+        if pane.p.stack.visible_child_name().as_deref() == Some("html") {
+            return pane.html.selected_text(done);
+        }
+        let buf = pane.p.text.buffer();
+        let sel = buf.selection_bounds().map(|(a, b)| buf.text(&a, &b, false).to_string()).filter(|s| !s.trim().is_empty());
+        done(sel);
+    }
+
+    /// Send after a few seconds, so it can still be undone.
+    fn queue_send(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) {
+        self.pending.borrow_mut().push(Pending { due: Instant::now() + UNDO_SEND, draft, window });
+        self.undo.set_visible(true);
+        self.show_pending();
+    }
+
+    fn show_pending(&self) {
+        let p = self.pending.borrow();
+        if let Some(next) = p.iter().map(|x| x.due).min() {
+            let secs = next.saturating_duration_since(Instant::now()).as_secs() + 1;
+            let n = p.len();
+            self.set_status(&format!("Sending {} in {secs} s", if n == 1 { "your message".to_string() } else { format!("{n} messages") }), false);
+        }
+    }
+
+    /// Undo restores the newest pending message to its composer.
+    fn undo_send(self: &Rc<Self>) {
+        let Some(p) = self.pending.borrow_mut().pop() else { return };
+        self.undo.set_visible(!self.pending.borrow().is_empty());
+        self.set_status("not sent — the message is open again", false);
+        p.window.reopen();
+    }
+
+    /// Hand due messages (or all, when quitting) to the engine.
+    fn flush_sends(&self, all: bool) {
+        let now = Instant::now();
+        let due: Vec<Pending> = {
+            let mut p = self.pending.borrow_mut();
+            let (go, wait): (Vec<Pending>, Vec<Pending>) = p.drain(..).partition(|x| all || x.due <= now);
+            *p = wait;
+            go
+        };
+        for p in due {
+            self.set_status(&format!("sending from {}…", p.draft.from.email), false);
+            p.window.submit(p.draft, thurn_core::send::ComposeAction::Send);
+        }
+        if self.pending.borrow().is_empty() {
+            self.undo.set_visible(false);
+        } else {
+            self.show_pending();
+        }
+    }
+
+    /// Wait for this process to exit before starting the replacement sync engines.
+    fn restart(&self) {
+        self.restart_requested.set(true);
+        self.window.close();
+    }
+
+    fn launch_replacement(&self) -> std::io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let pid = std::process::id();
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$0\"")
+            .arg(&exe)
+            .arg(pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+
+    fn act(&self, target: thurn_core::actions::Target) {
+        self.act_rows(self.list.selected_all(), target);
+    }
+
+    fn act_rows(&self, rows: Vec<Row>, target: thurn_core::actions::Target) {
+        // Confirm permanent deletion in Trash.
+        let in_trash = |r: &Row| self.store.folder_special(r.folder_id).ok().flatten().as_deref() == Some("trash");
+        let forever = if target == thurn_core::actions::Target::Trash { rows.iter().filter(|r| in_trash(r)).count() } else { 0 };
+        if forever > 0 {
+            let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
+            let what = if forever == 1 { rows.iter().find(|r| in_trash(r)).map(|r| format!("“{}”", r.subject)).unwrap_or_default() } else { format!("{forever} messages") };
+            let detail = if forever == 1 && rows.len() == 1 {
+                "It's in Trash: it's deleted from the server, and Undo can't bring it back.".to_string()
+            } else if forever == rows.len() {
+                "They're in Trash: deleted from the server, and Undo can't bring them back.".to_string()
+            } else {
+                format!("{forever} of them are in Trash and are deleted from the server; the others go to Trash.")
+            };
+            extra::confirm(self.window.upcast_ref(), &format!("Permanently delete {what}?"), &detail, "Delete Permanently", move || {
+                gui.act_on(rows, target);
+            });
+            return;
+        }
+        self.act_on(rows, target);
+    }
+
+    /// Accept folder drops only within the source account.
+    fn drop_on_folder(&self, folder: i64, ids: Vec<i64>) {
+        let Some(f) = self.folder_list.borrow().iter().find(|f| f.id == folder).cloned() else { return };
+        let mut rows = vec![];
+        for id in ids {
+            match self.store.row(id) {
+                Ok(Some(r)) if r.folder_id == folder => {}
+                Ok(Some(r)) if self.account_of(r.folder_id).as_deref() == Some(f.account.as_str()) => rows.push(r),
+                Ok(Some(_)) => {
+                    self.set_status("messages can only be moved within their own account", true);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !rows.is_empty() {
+            self.act_on(rows, thurn_core::actions::Target::Folder(f.name));
+        }
+    }
+
+    fn act_on(&self, rows: Vec<Row>, target: thurn_core::actions::Target) {
+        if rows.is_empty() {
+            return;
+        }
+        if target == thurn_core::actions::Target::Junk {
+            let filters = thurn_core::filters::Filters::detect(&self.cfg, &self.paths);
+            for row in &rows {
+                if let Err(e) = self.store.mark_spam_verdict(row.id, true, &filters) {
+                    self.set_status(&format!("Spam training failed: {e:#}"), true);
+                }
+            }
+        }
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let next = self.list.neighbor_after_removal(&ids.iter().copied().collect());
+        for w in self.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+            if ids.contains(&w.id()) {
+                w.window.close();
+            }
+        }
+        let mut undo = vec![];
+        for row in &rows {
+            if let Some(acct) = self.account_of(row.folder_id) {
+                // A permanent Trash deletion has no undo record.
+                let gone_for_good = target == thurn_core::actions::Target::Trash
+                    && self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("trash");
+                let to = match &target {
+                    thurn_core::actions::Target::Trash => self.store.special_folder(&acct, "trash").ok().flatten().map(|(_, n)| n),
+                    thurn_core::actions::Target::Junk => self.store.special_folder(&acct, "junk").ok().flatten().map(|(_, n)| n),
+                    thurn_core::actions::Target::Archive => self.store.special_folder(&acct, "archive").ok().flatten().map(|(_, n)| n),
+                    thurn_core::actions::Target::Folder(n) => Some(n.clone()),
+                    thurn_core::actions::Target::Delete => None,
+                };
+                if !gone_for_good
+                    && let (Some(to), Some(mid)) = (to, row.message_id.clone())
+                    && let Some(f) = self.folder_list.borrow().iter().find(|f| f.id == row.folder_id)
+                {
+                    undo.push(UndoMove { account: acct.clone(), message_id: mid, to, from: f.name.clone() });
+                }
+                self.engine.send(&acct, Cmd::Act { id: row.id, target: target.clone() });
+            }
+        }
+        self.undo_act.set_visible(!undo.is_empty());
+        *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));
+        // Remove rows immediately while the background move proceeds.
+        self.refilling.set(true);
+        let ok = self.list.apply(vec![], &ids, self.threaded.get());
+        self.refilling.set(false);
+        if ok && self.row_load.borrow().is_none() {
+            self.count.set_text(&format!("{} messages", self.list.total()));
+        } else {
+            self.reload_rows_hiding(&ids);
+        }
+        self.list.select_ids(next.as_slice());
+        self.set_status(&format!("working on {} message{}…", ids.len(), if ids.len() == 1 { "" } else { "s" }), false);
+    }
+
+    /// Restrict move destinations to the selected messages' account.
+    fn move_dialog(self: &Rc<Self>) {
+        let rows = self.list.selected_all();
+        let Some(first) = rows.first() else { return };
+        let Some(account) = self.account_of(first.folder_id) else { return };
+        if rows.iter().any(|r| self.account_of(r.folder_id).as_deref() != Some(account.as_str())) {
+            self.set_status("messages from different accounts can't be moved together", true);
+            return;
+        }
+        let here: HashSet<i64> = rows.iter().map(|r| r.folder_id).collect();
+        let mut folders: Vec<String> = self
+            .folder_list
+            .borrow()
+            .iter()
+            .filter(|f| f.account == account && f.selectable && !(here.len() == 1 && here.contains(&f.id)))
+            .map(|f| f.name.clone())
+            .collect();
+        folders.sort_by_key(|n| n.to_lowercase());
+        let dlg = gtk::Window::builder()
+            .title(format!("Move {} message{} — {account}", rows.len(), if rows.len() == 1 { "" } else { "s" }))
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(420)
+            .default_height(480)
+            .build();
+        let filter = gtk::SearchEntry::builder().placeholder_text("Type to filter folders").build();
+        let list = gtk::ListBox::new();
+        for name in &folders {
+            let l = gtk::Label::builder().label(name).xalign(0.0).margin_start(6).margin_top(2).margin_bottom(2).build();
+            let r = gtk::ListBoxRow::new();
+            r.set_child(Some(&l));
+            r.set_widget_name(name);
+            list.append(&r);
+        }
+        let f2 = filter.clone();
+        list.set_filter_func(move |row| {
+            let q = f2.text().to_lowercase();
+            q.is_empty() || row.widget_name().to_lowercase().contains(&q)
+        });
+        let l2 = list.clone();
+        filter.connect_search_changed(move |_| {
+            l2.invalidate_filter();
+            // Keep a visible folder selected so Enter always has a target.
+            let mut i = 0;
+            while let Some(r) = l2.row_at_index(i) {
+                if r.is_child_visible() {
+                    l2.select_row(Some(&r));
+                    break;
+                }
+                i += 1;
+            }
+        });
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        b.set_margin_start(8);
+        b.set_margin_end(8);
+        b.set_margin_top(8);
+        b.set_margin_bottom(8);
+        b.append(&filter);
+        b.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());
+        let go = gtk::Button::with_label("Move");
+        go.add_css_class("suggested-action");
+        b.append(&go);
+        dlg.set_child(Some(&b));
+        let account2 = account.clone();
+        let choose = {
+            let (g, d, l) = (Rc::downgrade(self), dlg.clone(), list.clone());
+            Rc::new(move || {
+                let (Some(g), Some(r)) = (g.upgrade(), l.selected_row()) else { return };
+                d.close();
+                menus::moved(&g, &account2, &r.widget_name());
+                g.act(thurn_core::actions::Target::Folder(r.widget_name().to_string()));
+            })
+        };
+        let c = choose.clone();
+        list.connect_row_activated(move |_, _| c());
+        let c = choose.clone();
+        go.connect_clicked(move |_| c());
+        let (c, l3) = (choose.clone(), list.clone());
+        filter.connect_activate(move |_| {
+            if l3.selected_row().is_some() {
+                c();
+            }
+        });
+        if let Some(r) = list.row_at_index(0) {
+            list.select_row(Some(&r));
+        }
+        dlg.present();
+        filter.grab_focus();
+    }
+
+    /// Provide local message IDs for internal drops and .eml files for external drops.
+    fn drag_content(&self, pos: u32) -> Option<gdk::ContentProvider> {
+        let mut rows = if self.list.selection.is_selected(pos) { self.list.selected_all() } else { vec![] };
+        if rows.is_empty() {
+            self.list.selection.select_item(pos, true);
+            rows = self.list.selected_all();
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+        let dir = self.paths.tmp().join(format!("drag-{}", thurn_core::compose::random_hex(6).ok()?));
+        std::fs::create_dir_all(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut files = vec![];
+        for r in &rows {
+            // Export the stored message bytes, including the original encryption.
+            let Some(raw) = self.store.load_body(r.id).ok().flatten() else { continue };
+            let base = thurn_core::attachments::safe_name(if r.subject.trim().is_empty() { "message" } else { r.subject.trim() });
+            let mut path = dir.join(format!("{base}.eml"));
+            let mut n = 2;
+            while path.exists() {
+                path = dir.join(format!("{base} ({n}).eml"));
+                n += 1;
+            }
+            if std::fs::write(&path, raw).is_ok() {
+                files.push(gio::File::for_path(path));
+            }
+        }
+        let text = gdk::ContentProvider::for_value(&format!("{}{}", folders::DRAG_PREFIX, ids.join(",")).to_value());
+        if files.is_empty() {
+            return Some(text);
+        }
+        let list = gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value());
+        Some(gdk::ContentProvider::new_union(&[text, list]))
+    }
+
+    /// Mute / unmute the selected message's thread (new replies arrive read).
+    fn toggle_mute(&self) {
+        if self.threaded.get() && !self.whole_list_ready() { return; }
+        let Some(row) = self.list.selected() else { return };
+        let thread = if self.threaded.get() { self.list.thread_of(row.id) } else { vec![row.clone()] };
+        let ids: Vec<String> = thread.iter().filter_map(|r| r.message_id.clone()).collect();
+        let Some(mid) = row.message_id.clone() else { return };
+        let on = !self.store.is_muted(&mid).unwrap_or(false);
+        if let Err(e) = self.store.set_muted(&ids, on) {
+            return self.set_status(&format!("{e:#}"), true);
+        }
+        if on {
+            // Muting a thread also marks its current messages read.
+            for r in thread.iter().filter(|r| r.flags & store::SEEN == 0) {
+                if let Some(acct) = self.account_of(r.folder_id) {
+                    self.engine.send(&acct, Cmd::SetFlag { id: r.id, flag: store::SEEN, on: true });
+                }
+                self.update_row(r.id, |x| x.flags |= store::SEEN);
+            }
+        }
+        self.set_status(if on { "thread muted: new replies arrive read" } else { "thread unmuted" }, false);
+    }
+
+    /// Block / unblock the selected message's sender (new mail goes to Spam).
+    fn toggle_block(self: &Rc<Self>) {
+        let Some(row) = self.list.selected() else { return };
+        let addr = self.store.sender_addr(row.id).ok().flatten().unwrap_or_default();
+        if addr.is_empty() {
+            return;
+        }
+        if self.store.is_blocked(&addr).unwrap_or(false) {
+            let _ = self.store.set_blocked(&addr, false);
+            return self.set_status(&format!("{addr} is no longer blocked"), false);
+        }
+        let ask = gtk::AlertDialog::builder()
+            .message(format!("Block {addr}?"))
+            .detail("New mail from this address goes to the Spam folder, and the spam filter learns from it. Unblock it the same way.")
+            .buttons(["Cancel", "Block", "Block and Move This to Spam"])
+            .cancel_button(0)
+            .default_button(1)
+            .build();
+        let g = Rc::downgrade(self);
+        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let Some(g) = g.upgrade() else { return };
+            if !matches!(res, Ok(1 | 2)) {
+                return;
+            }
+            if let Err(e) = g.store.set_blocked(&addr, true) {
+                return g.set_status(&format!("{e:#}"), true);
+            }
+            g.set_status(&format!("{addr} blocked: new mail goes to Spam"), false);
+            if res == Ok(2)
+                && let Some(acct) = g.account_of(row.folder_id)
+                && let Ok(Some((_, junk))) = g.store.special_folder(&acct, "junk")
+            {
+                g.act_on(vec![row.clone()], thurn_core::actions::Target::Folder(junk));
+            }
+        });
+    }
+
+    /// Read / flag on all selected messages: set if any lacks it, else clear.
+    fn toggle_flag(&self, flag: u8) {
+        let rows = self.list.selected_all();
+        let on = rows.iter().any(|r| r.flags & flag == 0);
+        for row in &rows {
+            if (row.flags & flag != 0) == on {
+                continue;
+            }
+            if let Some(acct) = self.account_of(row.folder_id) {
+                self.engine.send(&acct, Cmd::SetFlag { id: row.id, flag, on });
+            }
+            self.update_row(row.id, |r| if on { r.flags |= flag } else { r.flags &= !flag });
+        }
+        if flag == store::SEEN {
+            self.shown_at.set(None);  // Suppress the preview's automatic read after an explicit mark-unread action.
+        }
+    }
+
+    fn view_in_browser(&self) {
+        let Some(row) = self.list.selected() else { return };
+        self.view_row_in_browser(&row);
+    }
+
+    fn view_row_in_browser(&self, row: &Row) {
+        let result = (|| -> anyhow::Result<()> {
+            let raw = self.store.load_body(row.id)?.ok_or_else(|| anyhow::anyhow!("message not downloaded yet"))?;
+            if thurn_core::crypto::open_quiet(&raw).report.encrypted.is_some() {
+                anyhow::bail!("Browser preview is unavailable for encrypted messages.");
+            }
+            let html = thurn_render::bodies(&raw).html.ok_or_else(|| anyhow::anyhow!("this message has no HTML version"))?;
+            let page = thurn_render::browser::sanitize(&html, &row.subject, &thurn_render::inline_parts(&raw));
+            let dir = self.paths.tmp();
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("view-{}.html", thurn_core::compose::random_hex(6)?));
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            std::io::Write::write_all(&mut o.open(&path)?, page.as_bytes())?;
+            thurn_core::attachments::open_path(&path)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.set_status("Opened a local copy in your browser.", false),
+            Err(e) => self.set_status(&format!("{e:#}"), true),
+        }
+    }
+
+    fn save_state(&self) {
+        let hidden = ["attach", "status", "from", "date"]
+            .iter()
+            .filter(|k| self.list.column(k).is_some_and(|c| !c.is_visible()))
+            .map(|k| k.to_string())
+            .collect();
+        let extra = OPTIONAL_COLUMNS.iter().filter(|k| self.list.column(k).is_some_and(|c| c.is_visible())).map(|k| k.to_string()).collect();
+        let cols = self.list.view.columns();
+        let order = (0..cols.n_items())
+            .filter_map(|i| cols.item(i).and_downcast::<gtk::ColumnViewColumn>())
+            .filter_map(|c| self.list.columns.iter().find(|(_, x)| *x == c).map(|(k, _)| k.to_string()))
+            .collect();
+        let mut st = UiState {
+            collapsed: self.folders.collapsed(),
+            threads: self.threaded.get(),
+            compose_headers: self.compose_headers.borrow().clone(),
+            hidden,
+            extra,
+            order,
+            zoom: self.zoom.get(),
+            ..Default::default()
+        };
+        for (k, c) in &self.list.columns {
+            st.widths.push((k.to_string(), c.fixed_width()));
+        }
+        if let Some(sorter) = self.list.view.sorter().and_downcast::<gtk::ColumnViewSorter>()
+            && let Some(col) = sorter.primary_sort_column()
+            && let Some((k, _)) = self.list.columns.iter().find(|(_, c)| *c == col)
+        {
+            st.sort = Some((k.to_string(), sorter.primary_sort_order() == gtk::SortType::Ascending));
+        }
+        st.folders_pane = Some(self.folders_paned.position());
+        st.preview_pane = Some(self.preview_paned.position());
+        st.size = Some((self.window.width(), self.window.height()));
+        if let View::Folder(id) = self.view.get()
+            && let Some(f) = self.folder_list.borrow().iter().find(|f| f.id == id)
+        {
+            st.view = Some((f.account.clone(), f.name.clone()));
+        }
+        st.save(&self.state_path);
+    }
+
+    /// Engine events and timers (called every 100 ms).
+    fn tick(&self) {
+        if !self.pending.borrow().is_empty() {
+            self.flush_sends(false);
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(6) && let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Event::Status(s) => {
+                    self.record_activity(&s, false);
+                    self.set_status(&s, false)
+                }
+                Event::Error(e) => {
+                    self.record_activity(&e, true);
+                    self.set_status(&e, true)
+                }
+                Event::Folders => {
+                    self.dirty_folders.set(true);
+                    if self.store.change_seq().is_ok_and(|seq| seq != self.seq.get()) { self.dirty_rows.set(true); }
+                }
+                Event::Changed(fid) => {
+                    self.folder_cache.borrow_mut().remove_if(|k|k.folders.contains(&fid));
+                    self.dirty_folders.set(true);
+                    if self.view_folders().contains(&fid) || self.list.sent_folders.borrow().contains(&fid) || !self.query().is_empty() {
+                        self.dirty_rows.set(true);
+                    }
+                }
+                Event::Body(id) => {
+                    if self.shown.get().is_some_and(|(s, _)| s == id) {
+                        self.show_selected(true);
+                    }
+                    for w in self.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+                        w.body_ready(self, id);
+                    }
+                }
+                Event::Done(_) | Event::Found(_) => {}
+            }
+        }
+        if self.checks_dirty.load(std::sync::atomic::Ordering::Relaxed) && self.last_reload.get().elapsed() > Duration::from_secs(5) {
+            self.checks_dirty.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.dirty_rows.set(true);
+        }
+        if self.last_folder_load.get().elapsed() > Duration::from_millis(700)
+            && !self.folder_load.get() && self.dirty_folders.replace(false) {
+            self.reload_folders();
+        }
+        if self.last_reload.get().elapsed() > Duration::from_millis(700) && self.dirty_rows.get() {
+            self.refresh_rows();
+        }
+        // Sample the actual pane background after GTK draws it.
+        if self.pane_bg.get().is_none()
+            && let Some(c) = self.measure_pane_color()
+        {
+            log::debug!("message pane color {c}");
+            self.pane_bg.set(Some(c));
+            #[cfg(feature = "webkit")]
+            if self.preview.stack.visible_child_name().as_deref() == Some("html") && !self.original.get() {
+                self.show_selected(true);
+            }
+        }
+        // Give errors a longer display time than routine status messages.
+        let keep = if self.status.has_css_class("error") { Duration::from_secs(15) } else { Duration::from_secs(5) };
+        if !self.status.text().is_empty() && self.status_at.get().elapsed() > keep {
+            self.status.set_text("");
+            self.status.remove_css_class("error");
+        }
+        if self.last_act.borrow().as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(20)) {
+            self.last_act.borrow_mut().take();
+            self.undo_act.set_visible(false);
+        }
+        // Delay marking a message read until it has been displayed briefly.
+        if let (Some(at), Some(row)) = (self.shown_at.get(), self.list.selected())
+            && at.elapsed() > MARK_READ_AFTER
+        {
+            self.shown_at.set(None);
+            if row.flags & store::SEEN == 0 {
+                self.toggle_flag(store::SEEN);
+                self.shown_at.set(None);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static GUI: RefCell<Option<Rc<Gui>>> = const { RefCell::new(None) };
+}
+
+/// Apply configured line steps to discrete wheel events and preserve touchpad scrolling.
+pub(crate) fn text_wheel(gui: &Rc<Gui>, text: &gtk::TextView) {
+    let Some(sw) = text.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() else { return };
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let (g, adj, t) = (Rc::downgrade(gui), sw.vadjustment(), text.clone());
+    wheel.connect_scroll(move |c, _, dy| {
+        let Some(g) = g.upgrade() else { return glib::Propagation::Proceed };
+        let lines = g.message_lines.get();
+        if lines <= 0.0 || c.unit() != gdk::ScrollUnit::Wheel {
+            return glib::Propagation::Proceed;
+        }
+        // Derive scroll steps from actual row height.
+        let (_, h) = t.line_yrange(&t.buffer().start_iter());
+        let line = if h > 4 { f64::from(h) } else { 18.0 };
+        let to = adj.value() + dy * lines * line;
+        adj.set_value(to.clamp(adj.lower(), (adj.upper() - adj.page_size()).max(adj.lower())));
+        glib::Propagation::Stop
+    });
+    sw.add_controller(wheel);
+}
+
+/// Use Message-ID to find the destination copy because a move assigns a new local row ID.
+#[derive(Clone)]
+pub(crate) struct UndoMove {
+    account: String,
+    message_id: String,
+    to: String,
+    from: String,
+}
+
+/// Where a message is shown: the main window's message pane, or a message window.
+pub(crate) struct Pane<'a> {
+    pub p: &'a preview::Preview,
+    #[cfg(feature = "webkit")]
+    pub html: &'a htmlview::HtmlView,
+    pub original: bool,
+    pub conversation: bool,
+}
+
+fn chrono_full(ts: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local.timestamp_opt(ts, 0).single().map(|t| t.format("%a %Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
+fn tool_button(icon: &str, label: &str, action: &str, tip: &str) -> gtk::Button {
+    let b = gtk::Button::new();
+    let c = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    c.append(&gtk::Image::from_icon_name(icon));
+    c.append(&gtk::Label::new(Some(label)));
+    b.set_child(Some(&c));
+    b.set_action_name(Some(action));
+    b.set_tooltip_text(Some(tip));
+    b.add_css_class("flat");
+    b
+}
+
+fn folder_menu() -> gio::Menu {
+    let m = gio::Menu::new();
+    let s1 = gio::Menu::new();
+    for (l, a) in [("New Folder…", "win.folder-new"), ("Rename Folder…", "win.folder-rename"), ("Delete Folder…", "win.folder-delete")] {
+        s1.append(Some(l), Some(a));
+    }
+    let s2 = gio::Menu::new();
+    for (l, a) in [("Mark Folder Read", "win.folder-read"), ("Empty Trash…", "win.empty-trash"), ("Empty Spam…", "win.empty-junk")] {
+        s2.append(Some(l), Some(a));
+    }
+    let s3 = gio::Menu::new();
+    s3.append(Some("Subscriptions…"), Some("win.subscriptions"));
+    m.append_section(None, &s1);
+    m.append_section(None, &s2);
+    m.append_section(None, &s3);
+    m
+}
+
+/// Closes every open popover inside `w` (the menu bar's menus).
+fn close_popovers(w: &gtk::Widget) {
+    let mut c = w.first_child();
+    while let Some(child) = c {
+        if let Some(p) = child.downcast_ref::<gtk::Popover>()
+            && p.is_visible()
+        {
+            p.popdown();
+        }
+        close_popovers(&child);
+        c = child.next_sibling();
+    }
+}
+
+fn menus(app: &gtk::Application) {
+    gtk::Window::set_default_icon_name("dev.thurn.Mail");
+    menus::build(app);
+}
+
+fn build(
+    app: &gtk::Application,
+    screenshot: Option<std::path::PathBuf>,
+    demo: Option<std::path::PathBuf>,
+    demo_settings: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    let paths = Paths::discover()?;
+    let cfg = Config::load_for_setup(&paths.config_file)?;
+    let provider = gtk::CssProvider::new();
+    // Breeze's scrollbar thumb has 18px of negative cross-axis margins and
+    // 10px of border. Its 6px minimum therefore measures as -2px in GTK.
+    let breeze_scrollbars = if gtk::Settings::default().and_then(|s| s.gtk_theme_name())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with("breeze")) {
+        "scrollbar.vertical slider { min-width: 8px; } scrollbar.horizontal slider { min-height: 8px; }"
+    } else { "" };
+    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{}{}", folders::ROLE_CSS, folders::account_css(&cfg)));
+    gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+
+    let (tx, rx) = mpsc::channel();
+    let store = Store::open(&paths)?;
+    let engine = Engine::start_with_store(&cfg, &paths, tx, false, &store)?;
+    let state_path = paths.data_dir.join("gui-state");
+    let st = UiState::load(&state_path);
+
+    let window = gtk::ApplicationWindow::builder().application(app).title("thurn").default_width(1280).default_height(860).build();
+    if let Some((w, h)) = st.size {
+        window.set_default_size(w, h);
+    }
+    // Use a window-owned menu bar so outside clicks can dismiss its menus.
+    window.set_show_menubar(false);
+
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    toolbar.add_css_class("toolbar");
+    for (icon, label, action, tip) in [
+        ("mail-send-receive-symbolic", "Get Messages", "win.sync", "Check all accounts now (F5)"),
+        ("mail-message-new-symbolic", "Write", "win.compose", "New message (Ctrl+N)"),
+    ] {
+        toolbar.append(&tool_button(icon, label, action, tip));
+    }
+    toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    for (icon, label, action, tip) in [
+        ("mail-reply-sender-symbolic", "Reply", "win.reply", "Ctrl+R"),
+        ("mail-reply-all-symbolic", "Reply All", "win.reply-all", "Ctrl+Shift+R"),
+        ("mail-forward-symbolic", "Forward", "win.forward", "Ctrl+L"),
+    ] {
+        toolbar.append(&tool_button(icon, label, action, tip));
+    }
+    toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+    for (icon, label, action, tip) in [
+        ("folder-documents-symbolic", "Archive", "win.archive", "Ctrl+E"),
+        ("mail-mark-junk-symbolic", "Spam", "win.junk", "Move to the Spam folder"),
+        ("user-trash-symbolic", "Delete", "win.delete", "Delete"),
+    ] {
+        toolbar.append(&tool_button(icon, label, action, tip));
+    }
+
+    let search = gtk::SearchEntry::builder()
+        .placeholder_text("Search messages")
+        .tooltip_text("Example: from:alex has:attachment. To search other folders, use in:Archive or account:work.")
+        .hexpand(true)
+        .build();
+    let searchbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    searchbar.add_css_class("searchbar");
+    let saved_btn = gtk::MenuButton::builder().label("★").tooltip_text("Saved searches").build();
+    searchbar.append(&saved_btn);
+    searchbar.append(&search);
+    let mut toggles = vec![];
+    for (label, term, tip) in [
+        ("Unread", "is:unread", "Only unread messages"),
+        ("Flagged", "is:flagged", "Only flagged messages"),
+        ("📎", "has:attachment", "Only messages with attachments"),
+        ("⚠", "is:suspicious", "Only messages the checks found suspicious"),
+    ] {
+        let t = gtk::ToggleButton::with_label(label);
+        t.set_tooltip_text(Some(tip));
+        searchbar.append(&t);
+        toggles.push((t, term));
+    }
+
+    let folders = folders::FolderPane::new();
+    let list = list::MessageList::new();
+    for (k, w) in &st.widths {
+        if *w < 0 {
+            continue;  // Replace the legacy stretch width with the default column width.
+        }
+        if let Some(c) = list.column(k) {
+            c.set_fixed_width(if k == "status" { (*w).max(76) } else { *w });
+        }
+    }
+    for (i, k) in st.order.iter().enumerate() {
+        if let Some(c) = list.column(k) {
+            list.view.insert_column(i as u32, c);
+        }
+    }
+    let sort_col = st.sort.as_ref().and_then(|(k, _)| list.column(k)).cloned().or_else(|| list.column("date").cloned());
+    let asc = st.sort.as_ref().is_some_and(|(_, a)| *a);
+    list.view.sort_by_column(sort_col.as_ref(), if asc { gtk::SortType::Ascending } else { gtk::SortType::Descending });
+    list.sort_changed();
+    let preview = preview::Preview::new();
+
+    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    list_box.append(&searchbar);
+    list_box.append(&gtk::ScrolledWindow::builder().child(&list.view).vexpand(true).build());
+    let preview_paned = gtk::Paned::builder().orientation(gtk::Orientation::Vertical).start_child(&list_box).end_child(&preview.root).build();
+    preview_paned.set_position(st.preview_pane.unwrap_or(330));
+    preview_paned.set_wide_handle(true);
+    let folders_paned = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .start_child(&gtk::ScrolledWindow::builder().child(&folders.view).hscrollbar_policy(gtk::PolicyType::Never).build())
+        .end_child(&preview_paned)
+        .resize_start_child(false)
+        .build();
+    folders_paned.set_position(st.folders_pane.unwrap_or(250));
+    folders_paned.set_wide_handle(true);
+    let status = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+    let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    statusbar.add_css_class("statusbar");
+    statusbar.append(&status);
+    let undo = gtk::Button::with_label("Undo Send");
+    undo.set_visible(false);
+    statusbar.append(&undo);
+    let undo_act = gtk::Button::with_label("Undo");
+    undo_act.set_visible(false);
+    undo_act.set_tooltip_text(Some("Restore messages to their original folders (Ctrl+Z)"));
+    statusbar.append(&undo_act);
+
+    // Reserve the loading label's space even when only the total is shown.
+    let count = gtk::Label::builder()
+        .xalign(1.0)
+        .width_chars(42)
+        .max_width_chars(42)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["dim"])
+        .build();
+    statusbar.append(&count);
+    let list_spinner = gtk::Spinner::builder().width_request(16).height_request(16).valign(gtk::Align::Center).build();
+    statusbar.append(&list_spinner);
+
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let menubar = gtk::PopoverMenuBar::from_model(app.menubar().as_ref());
+    root.append(&menubar);
+    {
+        let close = gtk::GestureClick::new();
+        close.set_button(0);
+        close.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (mb, w) = (menubar.downgrade(), window.downgrade());
+        close.connect_pressed(move |_, _, x, y| {
+            let (Some(mb), Some(w)) = (mb.upgrade(), w.upgrade()) else { return };
+            if w.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|p| p == mb || p.is_ancestor(&mb)) {
+                return;
+            }
+            close_popovers(mb.upcast_ref());
+        });
+        window.add_controller(close);
+    }
+    root.append(&toolbar);
+    folders_paned.set_vexpand(true);
+    root.append(&folders_paned);
+    root.append(&statusbar);
+    window.set_child(Some(&root));
+
+    let checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+    Store::start_sent_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), checks_dirty.clone());
+    thurn_core::checks::start_background(&cfg, &paths, checks_dirty.clone());
+
+    let default_view_action = gio::SimpleAction::new_stateful(
+        "default-body-view", Some(glib::VariantTy::STRING), &cfg.view.default.as_str().to_variant(),
+    );
+    let gui = Rc::new_cyclic(|weak| Gui {
+        weak: weak.clone(),
+        folder_cache: Default::default(),
+        active_folder: Default::default(),
+        opening_cache: Default::default(),
+        opening_visible: Cell::new(false),
+        warm_queue: Default::default(),
+        warm_load: Default::default(),
+        cfg,
+        paths,
+        store,
+        engine,
+        rx,
+        window: window.clone(),
+        folders,
+        list,
+        preview,
+        search,
+        toggles,
+        status,
+        count,
+        list_spinner,
+        folders_paned,
+        preview_paned,
+        view: Cell::new(View::AllInboxes),
+        threaded: Cell::new(st.threads),
+        compose_headers: RefCell::new(st.compose_headers.clone()),
+        folder_list: RefCell::new(vec![]),
+        shown: Cell::new(None),
+        shown_at: Cell::new(None),
+        original: Cell::new(false),
+        refilling: Cell::new(false),
+        default_view_action,
+        scroll_lines: Cell::new(0.0),
+        message_lines: Cell::new(0.0),
+        pane_bg: Cell::new(None),
+        status_at: Cell::new(Instant::now()),
+        activity: RefCell::new(Default::default()),
+        activity_win: RefCell::new(None),
+        calact_win: RefCell::new(None),
+        menu_state: Default::default(),
+        abook: RefCell::new(None),
+        calwin: RefCell::new(None),
+        notified_upto: Cell::new(0),
+        files: RefCell::new(Default::default()),
+        seq: Cell::new(0),
+        zoom: Cell::new(st.zoom),
+        zoom_css: gtk::CssProvider::new(),
+        contacts: Default::default(),
+        contacts_generation: Cell::new(0),
+        history: RefCell::new(None),
+        checks_dirty,
+        dirty_rows: Cell::new(false),
+        dirty_folders: Cell::new(false),
+        folder_load: Cell::new(false),
+        last_folder_load: Cell::new(Instant::now()),
+        restoring_folder: Cell::new(false),
+        row_load: RefCell::default(),
+        row_context: RefCell::default(),
+        select_after_load: Cell::new(None),
+        last_reload: Cell::new(Instant::now()),
+        state_path,
+        collapsed: RefCell::new(st.collapsed.clone()),
+        composers: RefCell::new(vec![]),
+        pending: RefCell::new(vec![]),
+        undo,
+        undo_act,
+        last_act: RefCell::new(None),
+        saved_btn,
+        searches: RefCell::new(vec![]),
+        settings: RefCell::new(None),
+        restart_requested: Cell::new(false),
+        quit_after_compose: Cell::new(false),
+        message_windows: RefCell::default(),
+        #[cfg(feature = "webkit")]
+        html: {
+            let on_link: htmlview::OnLink = Rc::new(|uri, label, x, y| {
+                if let Some(g) = GUI.with(|g| g.borrow().clone()) {
+                    g.show_link(g.html.widget.upcast_ref(), uri, label, x, y);
+                }
+            });
+            let on_hover: htmlview::OnHover = Rc::new(|uri, label| {
+                if let Some(g) = GUI.with(|g| g.borrow().clone()) {
+                    g.hover_link(uri, label);
+                }
+            });
+            htmlview::HtmlView::new(on_link, on_hover)
+        },
+    });
+    #[cfg(feature = "webkit")]
+    gui.preview.stack.add_named(&gui.html.widget, Some("html"));
+    gui.preview.stack.connect_visible_child_name_notify(|s| log::debug!("message pane shows {:?}", s.visible_child_name()));
+    let g = Rc::downgrade(&gui);
+    gui.undo_act.connect_clicked(move |_| {
+        if let Some(g) = g.upgrade() {
+            g.undo_last();
+        }
+    });
+    let g = Rc::downgrade(&gui);
+    gui.undo.connect_clicked(move |_| {
+        if let Some(g) = g.upgrade() {
+            g.undo_send();
+        }
+    });
+    GUI.with(|g| *g.borrow_mut() = Some(gui.clone()));
+    gui.start_contacts_sync();
+    gui.start_calendar_sync();
+    gui.start_reminders();
+    let dev_run = screenshot.is_some() || demo.is_some() || demo_settings.is_some() || std::env::args().any(|a| a.starts_with("--demo"));
+    if !dev_run || std::env::var_os("THURN_SHOT_PLAIN").is_some() {
+        let g = Rc::downgrade(&gui);
+        glib::timeout_add_local_once(Duration::from_millis(800), move || {
+            if let Some(g) = g.upgrade() {
+                g.warn_plain_passwords();
+            }
+        });
+    }
+    *gui.list.tags.borrow_mut() = gui.cfg.tags().iter().map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
+    gui.notified_upto.set(gui.store.max_message_id().unwrap_or(0));
+    let show = gio::SimpleAction::new("show-message", Some(glib::VariantTy::INT64));
+    let g = Rc::downgrade(&gui);
+    show.connect_activate(move |_, v| {
+        if let (Some(g), Some(id)) = (g.upgrade(), v.and_then(|v| v.get::<i64>())) {
+            g.show_message(id);
+        }
+    });
+    app.add_action(&show);
+    gui.set_smooth_scrolling(gui.cfg.view.smooth_scrolling);
+    gui.scroll_lines.set(gui.cfg.view.list_scroll_lines.unwrap_or(0.0));
+    gui.set_message_lines(gui.cfg.view.message_scroll_lines.unwrap_or(0.0));
+    text_wheel(&gui, &gui.preview.text);
+    if let Some(sw) = gui.list.view.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (g, adj) = (Rc::downgrade(&gui), sw.vadjustment());
+        wheel.connect_scroll(move |c, _, dy| {
+            let Some(g) = g.upgrade() else { return glib::Propagation::Proceed };
+            let lines = g.scroll_lines.get();
+            // Apply wheel overrides only to discrete steps so touchpads retain continuous
+            // scrolling.
+            if lines <= 0.0 || c.unit() != gdk::ScrollUnit::Wheel || g.list.len() == 0 {
+                return glib::Propagation::Proceed;
+            }
+            let row = adj.upper() / f64::from(g.list.len());  // Rows have a uniform height, so their average gives the wheel step.
+            let to = adj.value() + dy * lines * row;
+            adj.set_value(to.clamp(adj.lower(), (adj.upper() - adj.page_size()).max(adj.lower())));
+            glib::Propagation::Stop
+        });
+        sw.add_controller(wheel);
+    }
+    *gui.searches.borrow_mut() = gui.cfg.searches.clone();
+    gui.fill_saved_searches();
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("display"),
+        &gui.zoom_css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+    );
+    gui.apply_zoom();
+    gui.reload_contacts();
+
+    if let Some((account, name)) = &st.view
+        && let Ok(Some(fid)) = gui.store.folder_named(account, name)
+    {
+        gui.view.set(View::Folder(fid));
+    }
+    gui.reload_folders();
+
+    // Preserve the open message when a header click reorders the list.
+    if let Some(sorter) = gui.list.view.sorter() {
+        let g = Rc::downgrade(&gui);
+        sorter.connect_changed(move |_, _| {
+            if let Some(g) = g.upgrade() {
+                g.refilling.set(true);
+                let previous = g.list.sort_order();
+                g.list.sort_changed();
+                if previous != g.list.sort_order() {
+                    g.active_folder.take();
+                    g.plan_folder_warmup();
+                }
+                if g.row_load.borrow().is_some() || g.list.is_paged() {
+                    g.reload_rows();
+                }
+                g.refilling.set(false);
+                g.show_selected(false);
+                g.save_state();
+            }
+        });
+    }
+
+    let g = Rc::downgrade(&gui);
+    gui.folders.selection.connect_selected_notify(move |_| {
+        let Some(g) = g.upgrade() else { return };
+        if g.restoring_folder.get() { return; }
+        let Some(node) = g.folders.selected() else { return };
+        let view = match node.folder {
+            Some(id) => View::Folder(id),
+            None if node.key.is_empty() => View::AllInboxes,
+            None => return,
+        };
+        if g.view.get() != view {
+            g.view.set(view);
+            g.reload_rows();
+        }
+    });
+    let g = Rc::downgrade(&gui);
+    gui.list.selection.connect_selection_changed(move |_, _, _| {
+        if let Some(g) = g.upgrade()
+            && !g.refilling.get()
+        {
+            g.show_selected(false);
+        }
+    });
+    let g = Rc::downgrade(&gui);
+    gui.search.connect_search_changed(move |_| {
+        if let Some(g) = g.upgrade() {
+            g.reload_rows();
+        }
+    });
+    for (t, _) in &gui.toggles {
+        let g = Rc::downgrade(&gui);
+        t.connect_toggled(move |_| {
+            if let Some(g) = g.upgrade() {
+                g.reload_rows();
+            }
+        });
+    }
+    for (btn, html, original) in [(&gui.preview.text_btn, false, false), (&gui.preview.html_btn, true, false), (&gui.preview.original_btn, true, true)] {
+        let g = Rc::downgrade(&gui);
+        btn.connect_clicked(move |_| {
+            let Some(g) = g.upgrade() else { return };
+            if let Some((id, _)) = g.shown.get() {
+                g.original.set(original);
+                g.shown.set(Some((id, if html { thurn_render::Choice::Html } else { thurn_render::Choice::Text })));
+                g.show_selected(true);
+            }
+        });
+    }
+    let keys = gtk::EventControllerKey::new();
+    let g = Rc::downgrade(&gui);
+    keys.connect_key_pressed(move |_, key, _, _| {
+        let Some(g) = g.upgrade() else { return glib::Propagation::Proceed };
+        if key == gdk::Key::Delete {
+            g.act(thurn_core::actions::Target::Trash);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    gui.list.view.add_controller(keys);
+
+    let add = |name: &str, f: GuiAction| {
+        let a = gio::SimpleAction::new(name, None);
+        let g = Rc::downgrade(&gui);
+        a.connect_activate(move |_, _| {
+            if let Some(g) = g.upgrade() {
+                f(&g);
+            }
+        });
+        window.add_action(&a);
+    };
+    add("sync", Box::new(|g| {
+        g.engine.sync_now();
+        g.set_status("checking for new mail…", false);
+    }));
+    add("find", Box::new(|g| {
+        g.search.grab_focus();
+    }));
+    add("find-message", Box::new(|g| g.find_open()));
+    add("undo", Box::new(|g| g.undo_last()));
+    // Give focused text widgets their own editing commands before dispatching list actions.
+    add("edit-undo", Box::new(|g| {
+        if !g.edit_focused("text.undo", None) {
+            g.undo_last();
+        }
+    }));
+    add("edit-redo", Box::new(|g| {
+        g.edit_focused("text.redo", None);
+    }));
+    add("edit-cut", Box::new(|g| {
+        g.edit_focused("clipboard.cut", None);
+    }));
+    add("edit-copy", Box::new(|g| {
+        #[cfg(feature = "webkit")]
+        let web = Some(webkit6::EDITING_COMMAND_COPY.as_str());
+        #[cfg(not(feature = "webkit"))]
+        let web = None;
+        g.edit_focused("clipboard.copy", web);
+    }));
+    add("edit-paste", Box::new(|g| {
+        g.edit_focused("clipboard.paste", None);
+    }));
+    add("edit-select-all", Box::new(|g| {
+        #[cfg(feature = "webkit")]
+        let web = Some(webkit6::EDITING_COMMAND_SELECT_ALL.as_str());
+        #[cfg(not(feature = "webkit"))]
+        let web = None;
+        if g.focus_in_list() && !g.whole_list_ready() { return; }
+        if !g.edit_focused("selection.select-all", web) && g.focus_in_list() {
+            g.list.selection.select_all();
+        }
+    }));
+    add("find-next", Box::new(|g| g.find_run(true, true)));
+    add("find-prev", Box::new(|g| g.find_run(true, false)));
+    add("zoom-in", Box::new(|g| g.zoom_by(1.1)));
+    add("zoom-out", Box::new(|g| g.zoom_by(1.0 / 1.1)));
+    add("zoom-reset", Box::new(|g| g.zoom_by(0.0)));
+    add("source", Box::new(|g| g.show_source(false)));
+    add("headers", Box::new(|g| g.show_source(true)));
+    add("print", Box::new(|g| g.print(None)));
+    add("save-messages", Box::new(|g| g.save_messages()));
+    add("go-next", Box::new(|g| g.go(true, false)));
+    add("go-prev", Box::new(|g| g.go(false, false)));
+    add("go-next-unread", Box::new(|g| g.go(true, true)));
+    add("go-prev-unread", Box::new(|g| g.go(false, true)));
+    add("folder-new", Box::new(|g| g.folder_new()));
+    add("folder-rename", Box::new(|g| g.folder_rename()));
+    add("folder-delete", Box::new(|g| g.folder_delete()));
+    add("folder-read", Box::new(|g| g.folder_mark_read()));
+    add("empty-trash", Box::new(|g| g.folder_empty(Some("trash"))));
+    add("empty-junk", Box::new(|g| g.folder_empty(Some("junk"))));
+    add("forward-attached", Box::new(|g| g.compose_from_message("forward-attached")));
+    add("edit-new", Box::new(|g| g.compose_from_message("edit")));
+    add("redirect", Box::new(|g| g.redirect_dialog()));
+    add("from-template", Box::new(|g| g.template_dialog()));
+    add("activity", Box::new(|g| g.activity_window()));
+    add("calendar-activity", Box::new(|g| g.calendar_activity()));
+    add("address-book", Box::new(|g| {
+        g.address_book();
+    }));
+    add("add-sender", Box::new(|g| g.add_sender()));
+    add("calendar", Box::new(|g| {
+        g.calendar_window();
+    }));
+    add("keys", Box::new(|g| g.keys_window()));
+    add("subscriptions", Box::new(|g| g.subscriptions_dialog()));
+    add("delete", Box::new(|g| g.act(thurn_core::actions::Target::Trash)));
+    add("archive", Box::new(|g| g.act(thurn_core::actions::Target::Archive)));
+    add("junk", Box::new(|g| g.act(thurn_core::actions::Target::Junk)));
+    add("toggle-read", Box::new(|g| g.toggle_flag(store::SEEN)));
+    add("toggle-flag", Box::new(|g| g.toggle_flag(store::FLAGGED)));
+    add("browser", Box::new(|g| g.view_in_browser()));
+    add("links", Box::new(|g| g.preview.links_btn.popup()));
+    let g = Rc::downgrade(&gui);
+    gui.default_view_action.connect_change_state(move |_, value| {
+        let Some(g) = g.upgrade() else { return };
+        let Some(key @ ("clean" | "original" | "text")) = value.and_then(|v| v.str()) else { return };
+        let view = DefaultView::parse(key);
+        if view != g.default_view() {
+            let edit = (vec!["view", "default"], thurn_core::accounts::Value::Str(key.into()));
+            if let Err(e) = thurn_core::accounts::update(&g.paths.config_file, "", &[edit]) {
+                g.set_status(&format!("Could not save the default message format: {e:#}"), true);
+                return;
+            }
+        }
+        g.apply_default_view(view);
+        g.show_selected_again();
+    });
+    window.add_action(&gui.default_view_action);
+    let threads = gio::SimpleAction::new_stateful("threads", None, &gui.threaded.get().to_variant());
+    let g = Rc::downgrade(&gui);
+    threads.connect_activate(move |a, _| {
+        let Some(g) = g.upgrade() else { return };
+        let on = !g.threaded.get();
+        g.threaded.set(on);
+        g.plan_folder_warmup();
+        a.set_state(&on.to_variant());
+        g.reload_rows();
+        g.save_state();
+    });
+    window.add_action(&threads);
+
+    // Persist column order after GTK reorders the header widgets.
+    let g = Rc::downgrade(&gui);
+    gui.list.view.columns().connect_items_changed(move |_, _, _, _| {
+        if let Some(g) = g.upgrade() {
+            g.save_state();
+        }
+    });
+    // Subject is required. Mailbox visibility follows the current view.
+    for key in ["attach", "status", "from", "date", "to", "size", "tags", "account"] {
+        // Hide newly introduced columns until the user selects them.
+        let visible = if OPTIONAL_COLUMNS.contains(&key) { st.extra.iter().any(|h| h == key) } else { !st.hidden.iter().any(|h| h == key) };
+        if let Some(c) = gui.list.column(key) {
+            c.set_visible(visible);
+        }
+        let a = gio::SimpleAction::new_stateful(&format!("col-{key}"), None, &visible.to_variant());
+        let g = Rc::downgrade(&gui);
+        a.connect_activate(move |a, _| {
+            let Some(g) = g.upgrade() else { return };
+            let Some(c) = g.list.column(key) else { return };
+            c.set_visible(!c.is_visible());
+            a.set_state(&c.is_visible().to_variant());
+            g.save_state();
+        });
+        window.add_action(&a);
+    }
+
+    let tag_menu = gio::Menu::new();
+    {
+        let items = gio::Menu::new();
+        for (i, t) in gui.cfg.tags().iter().enumerate() {
+            let label = if i < 9 { format!("{}   ({})", t.name, i + 1) } else { t.name.clone() };
+            items.append(Some(&label), Some(&format!("win.tag-{}", i + 1)));
+            let a = gio::SimpleAction::new(&format!("tag-{}", i + 1), None);
+            let g = Rc::downgrade(&gui);
+            a.connect_activate(move |_, _| {
+                if let Some(g) = g.upgrade() {
+                    g.toggle_tag(Some(i));
+                }
+            });
+            window.add_action(&a);
+        }
+        tag_menu.append_section(None, &items);
+        let none = gio::Menu::new();
+        none.append(Some("Remove All Tags   (0)"), Some("win.tag-0"));
+        tag_menu.append_section(None, &none);
+        let a = gio::SimpleAction::new("tag-0", None);
+        let g = Rc::downgrade(&gui);
+        a.connect_activate(move |_, _| {
+            if let Some(g) = g.upgrade() {
+                g.toggle_tag(None);
+            }
+        });
+        window.add_action(&a);
+        if let Some(bar) = app.menubar()
+            && let Some(message) = (0..bar.n_items()).find_map(|i| {
+                let label = bar.item_attribute_value(i, "label", None)?.get::<String>()?;
+                (label == "_Message").then(|| bar.item_link(i, "submenu"))?
+            })
+            && let Ok(message) = message.downcast::<gio::Menu>()
+        {
+            message.insert_submenu(3, Some("Tag"), &tag_menu);
+        }
+    }
+
+    // Select the clicked message before dispatching its context-menu action.
+    let menu = gio::Menu::new();
+    let section = |items: &[(&str, &str)]| {
+        let m = gio::Menu::new();
+        for (label, action) in items {
+            m.append(Some(label), Some(action));
+        }
+        m
+    };
+    menu.append_section(None, &section(&[("Reply", "win.reply"), ("Reply All", "win.reply-all"), ("Reply to List", "win.reply-list"), ("Forward", "win.forward")]));
+    menu.append_section(None, &section(&[("Forward as Attachment", "win.forward-attached"), ("Redirect…", "win.redirect"), ("Edit as New / Edit Draft", "win.edit-new")]));
+    menu.append_submenu(Some("Tag"), &tag_menu);
+    menu.append_section(None, &section(&[("Mark Read / Unread", "win.toggle-read"), ("Flag / Unflag", "win.toggle-flag")]));
+    menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
+    menu.append_section(None, &section(&[("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
+    menu.append_section(None, &section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]));
+    menu.append_section(None, &section(&[("Save As…", "win.save-messages"), ("Print…", "win.print")]));
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.set_parent(&gui.list.view);
+    let p2 = popover.clone();
+    gui.list.view.connect_destroy(move |_| p2.unparent());
+    popover.set_has_arrow(false);
+    let g = Rc::downgrade(&gui);
+    *gui.list.context.borrow_mut() = Some(Rc::new(move |pos, w, x, y| {
+        let Some(g) = g.upgrade() else { return };
+        if !g.list.selection.is_selected(pos) {
+            g.list.selection.select_item(pos, true);
+        }
+        let at = w.compute_point(&g.list.view, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+        popover.popup();
+    }));
+    let fpop = gtk::PopoverMenu::from_model(Some(&folder_menu()));
+    fpop.set_parent(&gui.folders.view);
+    let p2 = fpop.clone();
+    gui.folders.view.connect_destroy(move |_| p2.unparent());
+    fpop.set_has_arrow(false);
+    let g = Rc::downgrade(&gui);
+    *gui.folders.context.borrow_mut() = Some(Rc::new(move |folder, w, x, y| {
+        let Some(g) = g.upgrade() else { return };
+        let sel = &g.folders.selection;
+        for p in 0..sel.n_items() {
+            let node = sel.item(p).and_downcast::<gtk::TreeListRow>().and_then(|r| r.item()).and_downcast::<glib::BoxedAnyObject>().map(|o| o.borrow::<thurn_core::folder_tree::Node>().folder);
+            if node == Some(folder) {
+                sel.set_selected(p);
+                break;
+            }
+        }
+        let at = w.compute_point(&g.folders.view, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
+        fpop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+        fpop.popup();
+    }));
+
+    let f = &gui.preview.find_entry;
+    let g = Rc::downgrade(&gui);
+    f.connect_search_changed(move |_| {
+        if let Some(g) = g.upgrade() {
+            g.find_run(false, true);
+        }
+    });
+    for (sig_next, forward) in [(true, true), (false, false)] {
+        let g = Rc::downgrade(&gui);
+        let run = move || {
+            if let Some(g) = g.upgrade() {
+                g.find_run(true, forward);
+            }
+        };
+        let r = run.clone();
+        if sig_next {
+            f.connect_activate(move |_| r());
+            f.connect_next_match(move |_| run());
+            let g = Rc::downgrade(&gui);
+            gui.preview.find_next.connect_clicked(move |_| {
+                if let Some(g) = g.upgrade() {
+                    g.find_run(true, true);
+                }
+            });
+        } else {
+            f.connect_previous_match(move |_| r());
+            let g = Rc::downgrade(&gui);
+            gui.preview.find_prev.connect_clicked(move |_| {
+                if let Some(g) = g.upgrade() {
+                    g.find_run(true, false);
+                }
+            });
+        }
+    }
+    let keys = gtk::EventControllerKey::new();
+    let g = Rc::downgrade(&gui);
+    keys.connect_key_pressed(move |_, k, _, m| {
+        let Some(g) = g.upgrade() else { return glib::Propagation::Proceed };
+        if (k == gdk::Key::Return || k == gdk::Key::KP_Enter) && m.contains(gdk::ModifierType::SHIFT_MASK) {
+            g.find_run(true, false);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    f.add_controller(keys);
+    let g = Rc::downgrade(&gui);
+    f.connect_stop_search(move |_| {
+        if let Some(g) = g.upgrade() {
+            g.preview.find_bar.set_visible(false);
+            #[cfg(feature = "webkit")]
+            g.html.find("", |_| {});
+        }
+    });
+
+    // Skip message navigation shortcuts while a text field has focus.
+    let keys = gtk::EventControllerKey::new();
+    let g = Rc::downgrade(&gui);
+    keys.connect_key_pressed(move |_, k, _, m| {
+        let Some(g) = g.upgrade() else { return glib::Propagation::Proceed };
+        if let Some(w) = gtk::prelude::GtkWindowExt::focus(&g.window)
+            && (w.is::<gtk::Text>() || w.is::<gtk::TextView>() && w.downcast_ref::<gtk::TextView>().is_some_and(|t| t.is_editable()))
+        {
+            return glib::Propagation::Proceed;
+        }
+        if m.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(d) = k.to_unicode().and_then(|c| c.to_digit(10)) {
+            g.toggle_tag(if d == 0 { None } else { Some(d as usize - 1) });
+            return glib::Propagation::Stop;
+        }
+        match k {
+            gdk::Key::n => g.go(true, true),
+            gdk::Key::p => g.go(false, true),
+            gdk::Key::f | gdk::Key::bracketright => g.go(true, false),
+            gdk::Key::b | gdk::Key::bracketleft => g.go(false, false),
+            k if g.focus_in_list() && menus::letter(&g, k) => {}
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    gui.window.add_controller(keys);
+
+    // Open drafts in the editor and other messages in a reader window.
+    let g = Rc::downgrade(&gui);
+    gui.list.view.connect_activate(move |_, position| {
+        let Some(g) = g.upgrade() else { return };
+        g.list.selection.select_item(position, true);
+        let Some(r) = g.list.selected() else { return };
+        let role = g.store.folder_special(r.folder_id).ok().flatten();
+        if role.as_deref() == Some("drafts") {
+            g.compose_from_message("edit");
+        } else if role.as_deref() == Some("templates") {
+            g.new_from_template(r.id);  // Templates start a fresh composition on every use.
+        } else {
+            msgwin::MessageWindow::open(&g, r);
+        }
+    });
+
+    for name in ["compose", "reply", "reply-all", "reply-list", "forward"] {
+        let a = gio::SimpleAction::new(name, None);
+        let g = Rc::downgrade(&gui);
+        let mode = name.to_string();
+        a.connect_activate(move |_, _| {
+            if let Some(g) = g.upgrade() {
+                g.start_compose(&mode);
+            }
+        });
+        window.add_action(&a);
+    }
+    add("mute", Box::new(|g| g.toggle_mute()));
+    let a = gio::SimpleAction::new("block", None);
+    let g = Rc::downgrade(&gui);
+    a.connect_activate(move |_, _| {
+        if let Some(g) = g.upgrade() {
+            g.toggle_block();
+        }
+    });
+    window.add_action(&a);
+    // Internal drops move messages. External drops export .eml files.
+    let g = Rc::downgrade(&gui);
+    *gui.list.drag.borrow_mut() = Some(Rc::new(move |pos| g.upgrade()?.drag_content(pos)));
+    let g = Rc::downgrade(&gui);
+    *gui.folders.on_drop.borrow_mut() = Some(Rc::new(move |folder, ids| {
+        if let Some(g) = g.upgrade() {
+            g.drop_on_folder(folder, ids);
+        }
+    }));
+    let a = gio::SimpleAction::new("move", None);
+    let g = Rc::downgrade(&gui);
+    a.connect_activate(move |_, _| {
+        if let Some(g) = g.upgrade() {
+            g.move_dialog();
+        }
+    });
+    window.add_action(&a);
+    let a = gio::SimpleAction::new("settings", None);
+    let g = Rc::downgrade(&gui);
+    a.connect_activate(move |_, _| {
+        if let Some(g) = g.upgrade() {
+            settings::Settings::open(&g);
+        }
+    });
+    window.add_action(&a);
+    menus::install(&gui, app);
+    let quit = gio::SimpleAction::new("quit", None);
+    let w = window.clone();
+    quit.connect_activate(move |_, _| w.close());
+    app.add_action(&quit);
+
+    let g = Rc::downgrade(&gui);
+    window.connect_close_request(move |_| {
+        if let Some(g) = g.upgrade() {
+            g.flush_sends(true);
+            if g.composers.borrow().iter().any(|c| c.busy()) {
+                g.quit_after_compose.set(true);
+                g.set_status("Waiting for the compose operation to finish…", false);
+                return glib::Propagation::Stop;
+            }
+            g.save_state();
+            // Give open composers a chance to confirm unsaved changes.
+            let open: Vec<Rc<compose::Compose>> = g.composers.borrow().clone();
+            for c in open {
+                c.close();
+            }
+            if !g.composers.borrow().is_empty() {
+                g.restart_requested.set(false);
+                return glib::Propagation::Stop;
+            }
+            if g.restart_requested.replace(false) {
+                if let Err(e) = g.launch_replacement() {
+                    g.set_status(&format!("Could not restart: {e}"), true);
+                    return glib::Propagation::Stop;
+                }
+                let settings = g.settings.borrow().clone();
+                if let Some(s) = settings {
+                    s.close();
+                }
+            }
+
+        }
+        glib::Propagation::Proceed
+    });
+
+    let g = Rc::downgrade(&gui);
+    glib::timeout_add_local(Duration::from_millis(100), move || match g.upgrade() {
+        Some(g) => {
+            g.tick();
+            glib::ControlFlow::Continue
+        }
+        None => glib::ControlFlow::Break,
+    });
+
+    window.present();
+    if gui.cfg.accounts.is_empty() && gui.cfg.dav.is_empty() {
+        let g = gui.clone();
+        glib::idle_add_local_once(move || {
+            settings::Settings::open(&g);
+            if let Some(settings) = g.settings.borrow().as_ref() { settings.add_dialog(); }
+        });
+    }
+    if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg, &gui.paths).startup_notice(&gui.cfg) {
+        gui.set_status(&notice, true);
+        let n = gio::Notification::new("Mail filters");
+        n.set_body(Some(&notice));
+        if let Some(app) = window.application() { app.send_notification(Some("filter-availability"), &n); }
+    }
+    if let Some(dir) = demo {
+        compose::demo(&gui, dir);
+    }
+    if let Some(dir) = demo_settings {
+        settings::demo(&gui, dir);
+    }
+    if std::env::args().any(|a| a == "--demo-quote") {
+        compose::demo_quote(&gui);
+    }
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--demo-rich").nth(1) {
+        compose::demo_rich(&gui, dir.into());
+    }
+    if std::env::args().any(|a| a == "--demo-rules") {
+        let g = Rc::downgrade(&gui);
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            let Some(g) = g.upgrade() else { return };
+            g.list.selection.select_item(0, true);
+            let first = g.list.selected().unwrap();
+            g.toggle_mute();
+            eprintln!("demo: muted {:?}: {:?} ({})", first.subject, first.message_id.as_ref().map(|m| g.store.is_muted(m).unwrap()), g.status.text());
+            g.list.selection.select_item(1, true);
+            let second = g.list.selected().unwrap();
+            let studio = g.folder_list.borrow().iter().find(|f| f.name == "Studio").map(|f| f.id).unwrap();
+            g.drop_on_folder(studio, vec![second.id]);
+            eprintln!("demo: dropped {:?} on Studio ({})", second.subject, g.status.text());
+        });
+        let w = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(7000), move || w.close());
+    }
+    if let Some(folder) = std::env::args().skip_while(|a| a != "--demo-move").nth(1) {
+        let g = Rc::downgrade(&gui);
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            let Some(g) = g.upgrade() else { return };
+            g.list.selection.select_item(0, true);
+            eprintln!("demo: moving {:?}", g.list.selected().map(|r| r.subject));
+            g.move_dialog();
+            for w in gtk::Window::list_toplevels() {
+                let Ok(win) = w.downcast::<gtk::Window>() else { continue };
+                if !win.title().is_some_and(|t| t.starts_with("Move ")) {
+                    continue;
+                }
+                let mut stack = vec![win.upcast::<gtk::Widget>()];
+                while let Some(x) = stack.pop() {
+                    if let Some(e) = x.downcast_ref::<gtk::SearchEntry>() {
+                        e.set_text(&folder);
+                        let e2 = e.clone();
+                        glib::timeout_add_local_once(Duration::from_millis(600), move || e2.emit_activate());
+                    }
+                    let mut c = x.first_child();
+                    while let Some(ch) = c {
+                        c = ch.next_sibling();
+                        stack.push(ch);
+                    }
+                }
+            }
+        });
+        let w = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(8000), move || w.close());
+    }
+
+    // The screenshot action test runs destructive commands. Use a disposable profile.
+    if screenshot.is_some() && std::env::var_os("THURN_SHOT_ACTIONS").is_some() {
+        fn walk(m: &gio::MenuModel, out: &mut Vec<(String, Option<glib::Variant>, String)>) {
+            for i in 0..m.n_items() {
+                let label = m.item_attribute_value(i, "label", None).and_then(|v| v.get::<String>()).unwrap_or_default();
+                if let Some(a) = m.item_attribute_value(i, "action", None).and_then(|v| v.get::<String>()) {
+                    out.push((a, m.item_attribute_value(i, "target", None), label.clone()));
+                }
+                for link in ["section", "submenu"] {
+                    if let Some(sub) = m.item_link(i, link) {
+                        walk(&sub, out);
+                    }
+                }
+            }
+        }
+        let mut items = vec![];
+        if let Some(bar) = app.menubar() {
+            walk(&bar, &mut items);
+        }
+        // Run irreversible actions and exit commands last, if enabled.
+        let skip = ["app.quit", "app.close-window", "win.print", "win.accounts-import"];
+        let late = ["win.delete", "win.junk", "win.archive", "win.empty-trash", "win.empty-junk", "win.folder-delete", "win.block", "win.move-again", "win.folder-rename"];
+        items.retain(|(a, _, _)| !skip.contains(&a.as_str()));
+        items.sort_by_key(|(a, _, _)| late.contains(&a.as_str()));
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|(a, t, _)| seen.insert(format!("{a}{t:?}")));
+        eprintln!("ACTIONS: {} to try", items.len());
+        let g = Rc::downgrade(&gui);
+        let app2 = app.clone();
+        let queue = Rc::new(RefCell::new(items.into_iter()));
+        glib::timeout_add_local(Duration::from_millis(1300), move || {
+            let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
+            // Message actions require an active selection throughout the test.
+            if g.list.selected().is_none() && g.list.len() > 0 {
+                g.list.selection.select_item(0, true);
+            }
+            let Some((action, target, label)) = queue.borrow_mut().next() else {
+                eprintln!("ACTIONS: done");
+                return glib::ControlFlow::Break;
+            };
+            let (group, name) = action.split_once('.').unwrap_or(("win", &action));
+            let found: Option<gio::Action> = if group == "app" { app2.lookup_action(name) } else { g.window.lookup_action(name) };
+            let state = match &found {
+                None => "MISSING",
+                Some(a) if !a.is_enabled() => "DISABLED",
+                Some(_) => "ok",
+            };
+            g.set_status("", false);
+            if found.as_ref().is_some_and(|a| a.is_enabled()) {
+                if group == "app" {
+                    gio::prelude::ActionGroupExt::activate_action(&app2, name, target.as_ref());
+                } else {
+                    gio::prelude::ActionGroupExt::activate_action(&g.window, name, target.as_ref());
+                }
+            }
+            let g2 = Rc::downgrade(&g);
+            let (action, label) = (action.clone(), label.clone());
+            glib::timeout_add_local_once(Duration::from_millis(900), move || {
+                let Some(g) = g2.upgrade() else { return };
+                let wins: Vec<String> = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).filter(|w| w.is_visible()).filter_map(|w| w.title().map(|t| t.to_string())).filter(|t| t != "thurn").collect();
+                eprintln!("ACTION {action:<28} [{state}] {label:<32} status: {:?}  windows: {wins:?}", g.status.text());
+                // Close each action's dialogs before testing the next command.
+                for w in gtk::Window::list_toplevels() {
+                    if let Ok(w) = w.downcast::<gtk::Window>()
+                        && w.is_visible()
+                        && !w.is::<gtk::ApplicationWindow>()
+                    {
+                        w.close();
+                    }
+                }
+            });
+            glib::ControlFlow::Continue
+        });
+    }
+
+    if let Some(path) = screenshot {
+        if let Ok(q) = std::env::var("THURN_SHOT_SEARCH") {
+            gui.search.set_text(&q);
+        }
+        if let Ok(p) = std::env::var("THURN_SHOT_LATER_DIALOG") {
+            let g = Rc::downgrade(&gui);
+            glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                let Some(g) = g.upgrade() else { return };
+                g.start_compose("compose");
+                glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                    for w in gtk::Window::list_toplevels() {
+                        if let Ok(w) = w.downcast::<gtk::Window>()
+                            && w.title().is_some_and(|t| t.contains("New Message"))
+                        {
+                            let later = compose::find_button(w.upcast_ref(), "Send Later…");
+                            if let Some(b) = later {
+                                b.emit_clicked();
+                            }
+                        }
+                    }
+                    glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                        for w in gtk::Window::list_toplevels() {
+                            if let Ok(w) = w.downcast::<gtk::Window>()
+                                && w.title().as_deref() == Some("Send Later")
+                            {
+                                compose::snapshot(&w, std::path::Path::new(&p));
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        let g = Rc::downgrade(&gui);
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            if let Some(g) = g.upgrade() {
+                if g.list.selected().is_none() && g.list.len() > 0 {
+                    g.list.selection.select_item(0, true);
+                }
+                if let Some(r) = g.list.selected() {
+                    let thread = g.list.thread_of(r.id);
+                    if thread.len() > 1 {
+                        g.list.select_ids(&[thread.last().unwrap().id]);
+                    }
+                }
+                g.show_selected(true);
+                match std::env::var("THURN_SHOT_VIEW").as_deref() {
+                    Ok("original") => g.preview.original_btn.emit_clicked(),
+                    Ok("text") => g.preview.text_btn.emit_clicked(),
+                    _ => {}
+                }
+                for k in std::env::var("THURN_SHOT_GO").unwrap_or_default().chars() {
+                    match k {
+                        'n' => g.go(true, true),
+                        'p' => g.go(false, true),
+                        'f' => g.go(true, false),
+                        'b' => g.go(false, false),
+                        _ => {}
+                    }
+                    eprintln!("go {k}: {}", g.list.selected().map(|r| r.subject).unwrap_or_default());
+                }
+                // Exercise a sync-style refresh while a message stays open.
+                if std::env::var_os("THURN_SHOT_RELOAD").is_some() {
+                    let before = (g.shown.get().map(|(id, _)| id), g.original.get());
+                    g.reload_rows();
+                    eprintln!("reload: before {before:?}, after {:?}", (g.shown.get().map(|(id, _)| id), g.original.get()));
+                }
+                for at in std::env::var("THURN_SHOT_SYNC").unwrap_or_default().split(',').filter_map(|t| t.parse::<u64>().ok()) {
+                    let g2 = Rc::downgrade(&g);
+                    glib::timeout_add_local_once(Duration::from_millis(at), move || {
+                        if let Some(g) = g2.upgrade() {
+                            g.engine.sync_now();
+                        }
+                    });
+                }
+                if let Ok(keys) = std::env::var("THURN_SHOT_LATER") {
+                    let g2 = Rc::downgrade(&g);
+                    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+                        if let Some(g) = g2.upgrade() {
+                            for k in keys.chars() {
+                                match k {
+                                    'c' => g.preview.html_btn.emit_clicked(),
+                                    'o' => g.preview.original_btn.emit_clicked(),
+                                    's' => g.list.view.sort_by_column(g.list.column("subject"), gtk::SortType::Ascending),
+                                    d @ '0'..='9' => {
+                                        let n = d.to_digit(10).unwrap_or(0) as usize;
+                                        g.toggle_tag(if n == 0 { None } else { Some(n - 1) });
+                                    }
+                                    'z' => g.zoom_by(1.5),
+                                    'C' => {
+                                        let w = g.calendar_window();
+                                        let view = std::env::var("THURN_SHOT_CAL").unwrap_or_default();
+                                        let date = std::env::var("THURN_SHOT_DATE").ok().and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok());
+                                        w.shot_setup(&view, date);
+                                        glib::timeout_add_local_once(Duration::from_millis(3500), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.clone().downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.starts_with("Calendar"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/tool.png"));
+                                                }
+                                                if let Ok(w) = w.clone().downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.starts_with("Event") || t.starts_with("New Event"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/tool2.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    k @ ('B' | 'R') => {
+                                        if k == 'R' { g.add_sender() } else { g.address_book().select_first_later() }
+                                        glib::timeout_add_local_once(Duration::from_millis(3500), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.starts_with("Address Book"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/tool.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'G' => gio::prelude::ActionGroupExt::activate_action(&g.window, "threads-expand", None),
+                                    k @ ('X' | 'H') => {
+                                        gio::prelude::ActionGroupExt::activate_action(&g.window, if k == 'X' { "doctor" } else { "shortcuts" }, None);
+                                        if k == 'X' && std::env::var_os("THURN_SHOT_DOCTOR_START").is_some() {
+                                            glib::timeout_add_local_once(Duration::from_millis(500), || {
+                                                for w in gtk::Window::list_toplevels() {
+                                                    if let Some(b) = compose::find_button(&w, "Start") {
+                                                        b.emit_clicked();
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        glib::timeout_add_local_once(Duration::from_millis(4000), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.starts_with("Connection Doctor") || t.starts_with("Keyboard"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/tool.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'V' => {
+                                        g.calendar_activity();
+                                        glib::timeout_add_local_once(Duration::from_millis(2500), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.starts_with("Calendar Activity"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/tool.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    k @ ('K' | 'Y') => {
+                                        if k == 'K' { g.keys_window() } else { g.activity_window() }
+                                        glib::timeout_add_local_once(Duration::from_millis(1200), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.starts_with("Keys") || t.starts_with("Activity"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/tool.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'E' => {
+                                        let raw = std::fs::read(std::env::var("THURN_SHOT_URI").unwrap_or_default()).unwrap_or_default();
+                                        if let Some(a) = g.cfg.mail_accounts().next() && let Ok(d) = thurn_core::compose::Draft::edit_as_new(&g.cfg, &a.name, &raw, true) {
+                                            compose::Compose::open(&g, d, None, None);
+                                        }
+                                        glib::timeout_add_local_once(Duration::from_millis(1200), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| !t.starts_with("thurn"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/opened.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'O' => {
+                                        let uri = std::env::var("THURN_SHOT_URI").unwrap_or_default();
+                                        if uri.starts_with("mailto:") {
+                                            g.open_mailto(&uri);
+                                        } else {
+                                            g.open_eml(std::path::Path::new(&uri));
+                                        }
+                                        glib::timeout_add_local_once(Duration::from_millis(1200), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| !t.starts_with("thurn"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/opened.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'S' => {
+                                        g.folders.selection.set_selected(1);
+                                        g.subscriptions_dialog();
+                                        glib::timeout_add_local_once(Duration::from_millis(2500), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.starts_with("Subscriptions"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/subs.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'I' => {
+                                        if let Some(a) = g.cfg.mail_accounts().next() && let Ok(d) = thurn_core::compose::Draft::new(&g.cfg, &a.name) {
+                                            let c = compose::Compose::open(&g, d, None, None);
+                                            if let Some(raw) = c.demo_inline(std::path::Path::new("/tmp/pixel.png")) {
+                                                let _ = std::fs::write("/tmp/inline.eml", raw);
+                                            }
+                                        }
+                                    }
+                                    'N' => {
+                                        g.start_compose("compose");
+                                        glib::timeout_add_local_once(Duration::from_millis(800), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().is_some_and(|t| t.contains("New Message"))
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/newmsg.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'T' => {
+                                        g.template_dialog();
+                                        glib::timeout_add_local_once(Duration::from_millis(800), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && w.title().as_deref() == Some("New Message from Template")
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/templates.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    #[cfg(feature = "webkit")]
+                                    'J' => {
+                                        let g3 = Rc::downgrade(&g);
+                                        glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                                            if let Some(g) = g3.upgrade() {
+                                                g.html.scroll_lines(6.0);
+                                            }
+                                        });
+                                    }
+                                    'Z' => g.zoom_by(0.0),
+                                    'd' => {
+                                        g.act(thurn_core::actions::Target::Trash);
+                                        glib::timeout_add_local_once(Duration::from_millis(800), || {
+                                            for w in gtk::Window::list_toplevels() {
+                                                if let Ok(w) = w.downcast::<gtk::Window>()
+                                                    && !w.is::<gtk::ApplicationWindow>()
+                                                    && w.is_visible()
+                                                {
+                                                    compose::snapshot(&w, std::path::Path::new("/tmp/dialog.png"));
+                                                }
+                                            }
+                                        });
+                                    }
+                                    'u' => g.undo_last(),
+                                    'A' => {
+                                        g.list.selection.select_all();
+                                    }
+                                    'P' => g.print(std::env::var("THURN_SHOT_PDF2").ok().map(Into::into)),
+                                    'w' => {
+                                        if let Some(r) = g.list.selected() {
+                                            msgwin::MessageWindow::open(&g, r);
+                                            glib::timeout_add_local_once(Duration::from_millis(1500), || {
+                                                for w in gtk::Window::list_toplevels() {
+                                                    if let Ok(w) = w.downcast::<gtk::Window>()
+                                                        && w.child().is_some_and(|c| c.is::<gtk::Box>())
+                                                        && w.default_width() == 900
+                                                        && w.default_height() == 800
+                                                    {
+                                                        compose::snapshot(&w, std::path::Path::new("/tmp/msgwin.png"));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                    _ => g.go(k == 'f', false),
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Ok(t) = std::env::var("THURN_SHOT_FIND") {
+                    g.find_open();
+                    g.preview.find_entry.set_text(&t);
+                }
+                if let Ok(p) = std::env::var("THURN_SHOT_SOURCE") {
+                    g.show_source(false);
+                    glib::timeout_add_local_once(Duration::from_millis(800), move || {
+                        for w in gtk::Window::list_toplevels() {
+                            if let Ok(w) = w.downcast::<gtk::Window>()
+                                && w.title().is_some_and(|t| t.starts_with("Source"))
+                            {
+                                compose::snapshot(&w, std::path::Path::new(&p));
+                                w.close();
+                            }
+                        }
+                    });
+                }
+                if let Ok(p) = std::env::var("THURN_SHOT_PDF") {
+                    g.print(Some(p.into()));
+                }
+            }
+        });
+        let w = window.clone();
+        let wait = std::env::var("THURN_SHOT_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(3500);
+        let gd = Rc::downgrade(&gui);
+        glib::timeout_add_local_once(Duration::from_millis(wait), move || {
+            if std::env::var_os("THURN_SHOT_DUMP").is_some()
+                && let Some(g) = gd.upgrade()
+            {
+                fn dump(w: &gtk::Widget, depth: usize) {
+                    if depth > 6 {
+                        return;
+                    }
+                    eprintln!("{}{} {}x{} visible={}", "  ".repeat(depth), w.type_().name(), w.width(), w.height(), w.is_visible());
+                    let mut c = w.first_child();
+                    while let Some(x) = c {
+                        dump(&x, depth + 1);
+                        c = x.next_sibling();
+                    }
+                }
+                dump(g.preview.root.upcast_ref(), 0);
+            }
+            let paintable = gtk::WidgetPaintable::new(Some(&w));
+            let snap = gtk::Snapshot::new();
+            paintable.snapshot(&snap, w.width() as f64, w.height() as f64);
+            let saved = snap
+                .to_node()
+                .and_then(|node| w.native().and_then(|n| n.renderer()).map(|r| r.render_texture(&node, None)))
+                .map(|tex| tex.save_to_png(&path));
+            match saved {
+                Some(Ok(())) => eprintln!("screenshot: {}", path.display()),
+                _ => eprintln!("screenshot failed"),
+            }
+            w.close();
+        });
+    }
+    Ok(())
+}
+
+/// `thurn --register`: a desktop entry in ~/.local/share/applications,
+/// so the desktop offers thurn for mail links and .eml files (choose it in
+/// Settings → Default Applications, or `xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto`).
+fn register() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let data = glib::user_data_dir();
+    let theme = data.join("icons/hicolor");
+    let icons = theme.join("scalable/apps");
+    std::fs::create_dir_all(&icons)?;
+    let icon = icons.join("dev.thurn.Mail.svg");
+    std::fs::write(&icon, include_bytes!("../../../packaging/dev.thurn.Mail.svg"))?;
+    if theme.join("icon-theme.cache").is_file() {
+        let _ = std::process::Command::new("gtk-update-icon-cache").args(["-f", "-t"]).arg(&theme).status();
+    }
+
+    let dir = data.join("applications");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("dev.thurn.Mail.desktop");
+    let desktop = include_str!("../../../packaging/dev.thurn.Mail.desktop")
+        .replace("Exec=thurn %U", &format!("Exec=\"{}\" %U", exe.display()));
+    std::fs::write(&file, desktop)?;
+    println!("Installed {}", icon.display());
+    let _ = std::process::Command::new("update-desktop-database").arg(&dir).status();
+    println!("Installed {}", file.display());
+    println!("To use Thurn for mail links, choose it as your default email application.");
+    println!("From a terminal: xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto message/rfc822");
+    Ok(())
+}
+
+fn main() -> glib::ExitCode {
+    // Prefer shared memory because DMA-BUF can leave WebKit pages blank on NVIDIA X11 and remote
+    // desktops. Set WEBKIT_DISABLE_DMABUF_RENDERER=0 to test GPU rendering.
+    #[cfg(feature = "webkit")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // SAFETY: This runs before any threads start.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("thurn {}", thurn_core::build::VERSION);
+        println!("  commit  {}", thurn_core::build::HASH);
+        println!("  tag     {}", thurn_core::build::TAG);
+        println!("  branch  {}", thurn_core::build::BRANCH);
+        println!("  built   {}", thurn_core::build::DATE);
+        return glib::ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--register") {
+        return match register() {
+            Ok(()) => glib::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("thurn: {e}");
+                glib::ExitCode::FAILURE
+            }
+        };
+    }
+    let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    let demo = args.iter().position(|a| a == "--demo-compose").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    let demo_settings = args.iter().position(|a| a == "--demo-settings").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    if let Ok(paths) = Paths::discover() {
+        let _ = thurn_core::logging::init(&paths);
+    }
+    log::info!("thurn {} started", thurn_core::build::describe());
+    #[cfg(feature = "webkit")]
+    if let Some(i) = args.iter().position(|a| a == "--compare-clean") {
+        let (list, out) = (args.get(i + 1).cloned().unwrap_or_default(), args.get(i + 2).cloned().unwrap_or_else(|| "clean-report.txt".into()));
+        let app = gtk::Application::builder().application_id("dev.thurn.Compare").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+        app.connect_activate(move |app| compare::run(app, list.clone().into(), out.clone().into()));
+        return app.run_with_args(&args[..1]);
+    }
+    // Route external mail links and files to the running instance. Development profiles run
+    // separately.
+    let dev = screenshot.is_some() || demo.is_some() || demo_settings.is_some() || args.iter().any(|a| a.starts_with("--demo"));
+    let flags = if dev { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::HANDLES_OPEN };
+    let app = gtk::Application::builder().application_id("dev.thurn.Mail").flags(flags).build();
+    app.connect_startup(menus);
+    let start = {
+        let (screenshot, demo, demo_settings) = (screenshot.clone(), demo.clone(), demo_settings.clone());
+        move |app: &gtk::Application| -> bool {
+            if GUI.with(|g| g.borrow().is_some()) {
+                return true;
+            }
+            match build(app, screenshot.clone(), demo.clone(), demo_settings.clone()) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("thurn: {e:#}");
+                    log::error!("{e:#}");
+                    app.quit();
+                    false
+                }
+            }
+        }
+    };
+    let s2 = start.clone();
+    app.connect_activate(move |app| {
+        if s2(app)
+            && let Some(g) = GUI.with(|g| g.borrow().clone())
+        {
+            g.window.present();
+        }
+    });
+    app.connect_open(move |app, files, _| {
+        if !start(app) {
+            return;
+        }
+        let Some(g) = GUI.with(|g| g.borrow().clone()) else { return };
+        for f in files {
+            let uri = f.uri().to_string();
+            if uri.to_ascii_lowercase().starts_with("mailto:") {
+                g.open_mailto(&uri);
+            } else if let Some(p) = f.path() {
+                g.open_eml(&p);
+            }
+        }
+    });
+    // Forward only URI and file arguments to GTK.
+    let mut pass = vec![args[0].clone()];
+    if !dev {
+        pass.extend(args[1..].iter().filter(|a| !a.starts_with("--")).cloned());
+    }
+    app.run_with_args(&pass)
+}

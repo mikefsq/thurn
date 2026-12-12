@@ -1,0 +1,285 @@
+//! Search queries.
+//!
+//! ```text
+//! budget report            match every word and allow prefix matches on the last
+//! "quarterly report"       phrase
+//! from:bob  to:carol       match part of a sender or recipient name or address
+//! subject:invoice          substring of the subject
+//! filename:pdf             substring of an attachment name
+//! body:widgets             word in the message text only
+//! is:unread is:read is:flagged is:answered is:draft is:suspicious is:dangerous
+//! is:new-sender               first message from that sender (message checks)
+//! is:spam is:virus           (local filters, if installed)
+//! has:attachment
+//! in:INBOX  in:proofs      folder (full name, last part, or role: inbox, sent…)
+//! account:work
+//! after:2026-01-01 before:2026-06   newer:30d older:1y
+//! larger:5M smaller:100K
+//! ```
+
+use crate::config::{parse_size, parse_window, Window};
+use anyhow::{Result, bail};
+use chrono::{NaiveDate, TimeZone, Utc};
+
+/// Parsed filters and full-text expressions for SQL generation.
+#[derive(Debug, Default, PartialEq)]
+pub struct Query {
+    /// FTS5 expression for the word index (None = no words).
+    pub words: Option<String>,
+    /// FTS5 expression for the substring index.
+    pub substrings: Option<String>,
+    /// Extra SQL conditions with their parameters (m = messages, f = folders).
+    pub conditions: Vec<(String, Vec<String>)>,
+    /// The plain words and phrases, for asking a server to search too.
+    pub text: Vec<String>,
+}
+
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn date(s: &str) -> Result<i64> {
+    let parts: Vec<&str> = s.split('-').collect();
+    let (y, m, d) = match parts.as_slice() {
+        [y] => (y.parse()?, 1, 1),
+        [y, m] => (y.parse()?, m.parse()?, 1),
+        [y, m, d] => (y.parse()?, m.parse()?, d.parse()?),
+        _ => bail!("bad date {s:?} (use YYYY, YYYY-MM or YYYY-MM-DD)"),
+    };
+    let day = NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| anyhow::anyhow!("bad date {s:?}"))?;
+    Ok(Utc.from_utc_datetime(&day.and_hms_opt(0, 0, 0).unwrap()).timestamp())
+}
+
+/// Interpret a partial end date through the end of its specified period.
+fn date_end(s: &str) -> Result<i64> {
+    let start = date(s)?;
+    let next = match s.split('-').count() {
+        1 => date(&format!("{}", s.parse::<i32>()? + 1))?,
+        2 => {
+            let (y, m) = s.split_once('-').unwrap();
+            let (y, m): (i32, u32) = (y.parse()?, m.parse()?);
+            if m == 12 { date(&format!("{}-01", y + 1))? } else { date(&format!("{y}-{:02}", m + 1))? }
+        }
+        _ => start + 86400,
+    };
+    Ok(next)
+}
+
+fn ago(s: &str) -> Result<i64> {
+    match parse_window(s)? {
+        Window::Days(d) => Ok(Utc::now().timestamp() - d as i64 * 86400),
+        _ => bail!("use a duration like 30d, 6m, 1y"),
+    }
+}
+
+/// Split into tokens, keeping "quoted phrases" (also after a prefix: subject:"a b").
+fn tokens(q: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in q.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Identify searches that require downloaded bodies or attachment metadata.
+pub fn needs_body(q: &str) -> bool {
+    tokens(q).iter().any(|tok| match tok.split_once(':') {
+        Some((k, v)) if !k.is_empty() && !k.starts_with('"') => {
+            matches!(k.to_ascii_lowercase().as_str(), "body" | "filename" | "has") && !v.trim_matches('"').is_empty()
+        }
+        _ => !tok.trim_matches('"').is_empty(),
+    })
+}
+
+pub fn parse(q: &str) -> Result<Query> {
+    let mut words: Vec<String> = vec![];
+    let mut subs: Vec<String> = vec![];
+    let mut q_out = Query::default();
+    let toks = tokens(q);
+    let last_plain = toks.iter().rposition(|t| !t.contains(':') && !t.starts_with('"'));
+    for (i, tok) in toks.iter().enumerate() {
+        let (key, val) = match tok.split_once(':') {
+            Some((k, v)) if !k.is_empty() && !k.starts_with('"') => (Some(k.to_ascii_lowercase()), v.trim_matches('"').to_string()),
+            _ => (None, tok.trim_matches('"').to_string()),
+        };
+        if val.is_empty() {
+            continue;
+        }
+        let cond = |sql: &str, params: Vec<String>| (sql.to_string(), params);
+        match key.as_deref() {
+            None => {
+                let phrase = tok.starts_with('"');
+                let star = if !phrase && Some(i) == last_plain { "*" } else { "" };
+                words.push(format!("{}{star}", quote(&val)));
+                q_out.text.push(val);
+            }
+            Some(k @ ("from" | "to" | "subject" | "filename")) => {
+                let col = match k {
+                    "from" => "sender",
+                    "to" => "recipients",
+                    "filename" => "attachments",
+                    _ => "subject",
+                };
+                if val.chars().count() >= 3 {
+                    subs.push(format!("{col}:{}", quote(&val)));
+                } else {
+                    words.push(format!("{col}:{}*", quote(&val)));
+                }
+            }
+            Some("body") => words.push(format!("body:{}", quote(&val))),
+            Some("is") => q_out.conditions.push(match val.to_ascii_lowercase().as_str() {
+                "unread" | "new" => cond("m.flags & 1 = 0", vec![]),
+                "read" | "seen" => cond("m.flags & 1 != 0", vec![]),
+                "flagged" | "starred" => cond("m.flags & 4 != 0", vec![]),
+                "answered" | "replied" => cond("m.flags & 2 != 0", vec![]),
+                "draft" => cond("m.flags & 16 != 0", vec![]),
+                // message checks (checks.rs): 2 suspicious, 3 dangerous
+                "suspicious" => cond("EXISTS (SELECT 1 FROM checks c WHERE c.message = m.id AND c.level >= 2)", vec![]),
+                "dangerous" => cond("EXISTS (SELECT 1 FROM checks c WHERE c.message = m.id AND c.level >= 3)", vec![]),
+                "new-sender" => cond("EXISTS (SELECT 1 FROM checks c WHERE c.message = m.id AND c.new_sender)", vec![]),
+                "spam" => cond("EXISTS (SELECT 1 FROM filters x WHERE x.message = m.id AND x.spam = 'S')", vec![]),
+                "virus" => cond("(SELECT CASE WHEN s.digest IS NULL THEN x.virus ELSE s.signature END FROM (SELECT 1) LEFT JOIN filters x ON x.message=m.id LEFT JOIN malware_scans s ON s.digest=m.sha256) IS NOT NULL", vec![]),
+                other => bail!("unknown is:{other} (unread, read, flagged, answered, draft, suspicious, dangerous, new-sender, spam, virus)"),
+            }),
+            Some("has") => match val.to_ascii_lowercase().as_str() {
+                "attachment" | "attachments" => {
+                    q_out.conditions.push(cond("EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id)", vec![]))
+                }
+                other => bail!("unknown has:{other} (attachment)"),
+            },
+            Some("in") => q_out.conditions.push(cond(
+                "(lower(f.name) = lower(?) OR lower(f.name) LIKE '%/' || lower(?) OR f.special = lower(?))",
+                vec![val.clone(), val.clone(), val],
+            )),
+            Some("account") => q_out.conditions.push(cond("f.account = ?", vec![val])),
+            // Stored tag searches use server keywords resolved from configured names.
+            Some("tag") => q_out.conditions.push(cond("(' ' || m.keywords || ' ') LIKE '% ' || ? || ' %'", vec![val])),
+            Some("after") => q_out.conditions.push(cond("m.date >= ?", vec![date(&val)?.to_string()])),
+            Some("before") => q_out.conditions.push(cond("m.date < ?", vec![date(&val)?.to_string()])),
+            Some("on") => {
+                q_out.conditions.push(cond("m.date >= ?", vec![date(&val)?.to_string()]));
+                q_out.conditions.push(cond("m.date < ?", vec![date_end(&val)?.to_string()]));
+            }
+            Some("newer") => q_out.conditions.push(cond("m.date >= ?", vec![ago(&val)?.to_string()])),
+            Some("older") => q_out.conditions.push(cond("m.date < ?", vec![ago(&val)?.to_string()])),
+            Some("larger") => q_out.conditions.push(cond("m.size > ?", vec![parse_size(&val)?.to_string()])),
+            Some("smaller") => q_out.conditions.push(cond("m.size < ?", vec![parse_size(&val)?.to_string()])),
+            Some(other) => {
+                // Treat unknown prefixes as ordinary text so URLs and times remain searchable.
+                let _ = other;
+                words.push(quote(tok));
+                q_out.text.push(tok.clone());
+            }
+        }
+    }
+    q_out.words = (!words.is_empty()).then(|| words.join(" AND "));
+    q_out.substrings = (!subs.is_empty()).then(|| subs.join(" AND "));
+    Ok(q_out)
+}
+
+impl Query {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.is_none() && self.substrings.is_none() && self.conditions.is_empty()
+    }
+
+    /// SQL selecting matching message ids (and their columns) newest first.
+    pub fn sql(&self, select: &str, ids: Option<usize>) -> (String, Vec<String>) {
+        let mut sql = format!("{select} FROM messages m JOIN folders f ON f.id = m.folder_id WHERE 1 = 1");
+        let mut params = vec![];
+        if let Some(w) = &self.words {
+            sql.push_str(" AND m.id IN (SELECT rowid FROM fts WHERE fts MATCH ?)");
+            params.push(w.clone());
+        }
+        if let Some(s) = &self.substrings {
+            sql.push_str(" AND m.id IN (SELECT rowid FROM fts_sub WHERE fts_sub MATCH ?)");
+            params.push(s.clone());
+        }
+        for (c, p) in &self.conditions {
+            sql.push_str(" AND ");
+            sql.push_str(c);
+            params.extend(p.iter().cloned());
+        }
+        if let Some(n) = ids {
+            sql.push_str(&format!(" AND m.id IN ({})", vec!["?"; n].join(",")));
+        }
+        sql.push_str(" ORDER BY m.date DESC");
+        (sql, params)
+    }
+}
+
+/// Ask the server to search message text (for bodies that aren't local).
+/// Returns local message ids; their headers are always local.
+pub async fn server(acct: &crate::config::Account, paths: &crate::Paths, words: &[String]) -> Result<Vec<i64>> {
+    use crate::store::Store;
+    if words.is_empty() {
+        return Ok(vec![]);
+    }
+    let store = Store::open(paths)?;
+    let mut out = vec![];
+    if acct.is_jmap() || acct.receives_graph() {
+        let ids = if acct.receives_graph() { crate::graph_inbox::search(acct, paths, words).await? } else { crate::jmap::search_text(acct, paths, words).await? };
+        for rid in ids {
+            for (fid, uid) in store.rows_for_rid(&acct.name, &rid)? {
+                out.extend(store.ids_for_uids(fid, &[uid])?);
+            }
+        }
+    } else {
+        let folders: Vec<(i64, String)> = store
+            .folders()?
+            .into_iter()
+            .filter(|f| f.account == acct.name && f.selectable)
+            .map(|f| (f.id, f.name))
+            .collect();
+        let mut link = crate::sync::Link::connect(acct, paths).await?;
+        for (fid, name) in folders {
+            let uids = link.search_text(&name, words).await?;
+            out.extend(store.ids_for_uids(fid, &uids)?);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn which_searches_need_the_text() {
+        for q in ["invoice", "from:a body:paid", "\"quarterly report\"", "has:attachment", "filename:pdf", "subject:x total"] {
+            assert!(needs_body(q), "{q}");
+        }
+        for q in ["from:github.com", "subject:\"[thurn]\" to:me", "is:unread tag:work", "from:a larger:1M"] {
+            assert!(!needs_body(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn parses() {
+        let q = parse("budget \"quarterly report\" from:alice is:unread has:attachment filename:pdf in:inbox after:2026-01 larger:1M re").unwrap();
+        assert_eq!(q.words.as_deref(), Some("\"budget\" AND \"quarterly report\" AND \"re\"*"));
+        assert_eq!(q.substrings.as_deref(), Some("sender:\"alice\" AND attachments:\"pdf\""));
+        assert_eq!(parse("to:jo").unwrap().words.as_deref(), Some("recipients:\"jo\"*"));
+        assert_eq!(q.text, ["budget", "quarterly report", "re"]);
+        assert_eq!(q.conditions.len(), 5);
+        assert!(parse("is:bogus").is_err());
+        assert!(parse("after:2026-13").is_err());
+        assert_eq!(parse("meeting 10:30").unwrap().words.as_deref(), Some("\"meeting\"* AND \"10:30\""));
+        assert_eq!(date_end("2026-12").unwrap(), date("2027-01").unwrap());
+    }
+}

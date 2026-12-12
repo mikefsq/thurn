@@ -1,0 +1,590 @@
+//! Shared message preview for the main pane and standalone reader windows.
+
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
+use thurn_core::crypto::Tone;
+use thurn_render::{Kind, Link, Rendered};
+
+pub struct Preview {
+    pub root: gtk::Box,
+    pub sender: gtk::Label,
+    pub verified: gtk::Label,
+    pub address: gtk::Label,
+    pub to: gtk::Label,
+    pub date: gtk::Label,
+    pub subject: gtk::Label,
+    pub tags: gtk::Box,
+    pub banners: gtk::Box,
+    pub invite: gtk::Box,
+    pub text_btn: gtk::ToggleButton,
+    pub html_btn: gtk::ToggleButton,
+    /// the HTML as the sender designed it (only with WebKit)
+    pub original_btn: gtk::ToggleButton,
+    pub links_btn: gtk::MenuButton,
+    /// Display List-Unsubscribe destinations for inspection.
+    pub unsub_btn: gtk::MenuButton,
+    pub browser_btn: gtk::Button,
+    pub attachments: gtk::FlowBox,
+    /// the attachments, folded to one line ("28 attachments · 1.1 MB: …")
+    pub attach_bar: gtk::Expander,
+    pub text: gtk::TextView,
+    pub images: gtk::Box,
+    pub conversation: gtk::Box,
+    /// "text" (text and HTML-as-text) or "html" (the rendered HTML view).
+    pub stack: gtk::Stack,
+    pub empty: gtk::Label,
+    /// Track the current find query and match position in the message pane.
+    pub find_bar: gtk::Box,
+    pub find_entry: gtk::SearchEntry,
+    pub find_prev: gtk::Button,
+    pub find_next: gtk::Button,
+    pub find_note: gtk::Label,
+}
+
+fn button(icon: &str, label: &str, action: &str) -> gtk::Button {
+    let b = gtk::Button::new();
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    content.append(&gtk::Image::from_icon_name(icon));
+    content.append(&gtk::Label::new(Some(label)));
+    b.set_child(Some(&content));
+    b.set_action_name(Some(action));
+    b
+}
+
+pub(crate) fn open_link_button(target: &str) -> Option<gtk::Button> {
+    let uri = glib::Uri::parse(target, glib::UriFlags::NONE).ok()?;
+    if !matches!(uri.scheme().as_str(), "https" | "http") || uri.host().is_none() { return None; }
+    let target = target.to_owned();
+    let button = gtk::Button::with_label("Open in browser");
+    button.connect_clicked(move |b| {
+        if let Err(error) = gio::AppInfo::launch_default_for_uri(&target, None::<&gio::AppLaunchContext>) {
+            let window = b.root().and_downcast::<gtk::Window>();
+            gtk::AlertDialog::builder().message("Could not open link").detail(error.to_string()).build().show(window.as_ref());
+        }
+    });
+    Some(button)
+}
+
+impl Preview {
+    pub fn new() -> Self {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("preview");
+
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        header.add_css_class("msg-header");
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let name_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let sender = gtk::Label::builder().xalign(0.0).css_classes(["sender"]).selectable(true).build();
+        let verified = gtk::Label::builder().xalign(0.0).css_classes(["verified"]).build();
+        name_line.append(&sender);
+        name_line.append(&verified);
+        let address = gtk::Label::builder().xalign(0.0).css_classes(["dim"]).selectable(true).build();
+        who.append(&name_line);
+        who.append(&address);
+        who.set_hexpand(true);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        for (icon, label, action) in [
+            ("mail-reply-sender-symbolic", "Reply", "win.reply"),
+            ("mail-reply-all-symbolic", "Reply All", "win.reply-all"),
+            ("mail-forward-symbolic", "Forward", "win.forward"),
+            ("folder-documents-symbolic", "Archive", "win.archive"),
+            ("mail-mark-junk-symbolic", "Spam", "win.junk"),
+            ("user-trash-symbolic", "Delete", "win.delete"),
+        ] {
+            actions.append(&button(icon, label, action));
+        }
+        top.append(&who);
+        top.append(&actions);
+        let to_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let to_label = gtk::Label::builder().label("To").css_classes(["dim"]).build();
+        let to = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).selectable(true).build();
+        let date = gtk::Label::builder().xalign(1.0).css_classes(["dim"]).build();
+        to_line.append(&to_label);
+        to_line.append(&to);
+        to_line.append(&date);
+        let subject = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["subject"]).selectable(true).build();
+        header.append(&top);
+        header.append(&to_line);
+        header.append(&subject);
+        let tags = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        tags.set_visible(false);
+        header.append(&tags);
+
+        let banners = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let invite = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        invite.add_css_class("invite-bar");
+        invite.set_visible(false);
+
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        tools.add_css_class("msg-tools");
+        let text_btn = gtk::ToggleButton::with_label("Text");
+        // WebKit provides Clean and Original views. The fallback renders HTML as text.
+        let html_btn = gtk::ToggleButton::with_label(if cfg!(feature = "webkit") { "Clean" } else { "HTML" });
+        html_btn.set_group(Some(&text_btn));
+        let original_btn = gtk::ToggleButton::with_label("Original");
+        original_btn.set_group(Some(&text_btn));
+        original_btn.set_visible(false);
+        let switch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        switch.add_css_class("linked");
+        switch.append(&text_btn);
+        switch.append(&html_btn);
+        switch.append(&original_btn);
+        let links_btn = gtk::MenuButton::builder().label("Links").build();
+        let unsub_btn = gtk::MenuButton::builder().label("Unsubscribe…").visible(false).build();
+        unsub_btn.set_tooltip_text(Some("Show unsubscribe options"));
+        let browser_btn = gtk::Button::with_label("Open in Browser");
+        browser_btn.set_action_name(Some("win.browser"));
+        browser_btn.set_tooltip_text(Some("Open a sanitized copy with remote content and links disabled"));
+        tools.append(&switch);
+        tools.append(&links_btn);
+        tools.append(&unsub_btn);
+        tools.append(&browser_btn);
+
+        let attachments = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(8)
+            .row_spacing(4)
+            .column_spacing(4)
+            .css_classes(["attachments"])
+            .build();
+        let attach_bar = gtk::Expander::builder().child(&attachments).css_classes(["attach-bar"]).visible(false).build();
+
+        let text = gtk::TextView::builder()
+            .editable(false)
+            .cursor_visible(false)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .left_margin(12)
+            .right_margin(12)
+            .top_margin(8)
+            .bottom_margin(8)
+            .css_classes(["body"])
+            .build();
+        let buf = text.buffer();
+        let table = buf.tag_table();
+        for tag in [
+            gtk::TextTag::builder().name("strong").weight(700).build(),
+            gtk::TextTag::builder().name("em").style(gtk::pango::Style::Italic).build(),
+            gtk::TextTag::builder().name("code").family("monospace").build(),
+            gtk::TextTag::builder().name("link").foreground("#3a7bd5").underline(gtk::pango::Underline::Single).build(),
+            gtk::TextTag::builder().name("marker").foreground("#3a7bd5").scale(0.85).build(),
+            gtk::TextTag::builder().name("dim").foreground("#888888").build(),
+        ] {
+            table.add(&tag);
+        }
+        let images = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let conversation = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        conversation.add_css_class("conversation");
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&text);
+        body.append(&images);
+        body.append(&conversation);
+        let scroll = gtk::ScrolledWindow::builder().child(&body).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
+        let stack = gtk::Stack::new();
+        stack.set_vexpand(true);
+        stack.add_named(&scroll, Some("text"));
+
+        let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        find_bar.add_css_class("find-bar");
+        find_bar.set_visible(false);
+        let find_entry = gtk::SearchEntry::builder().placeholder_text("Find in this message").width_chars(30).build();
+        let find_prev = gtk::Button::from_icon_name("go-up-symbolic");
+        find_prev.set_tooltip_text(Some("Previous (Shift+Enter)"));
+        let find_next = gtk::Button::from_icon_name("go-down-symbolic");
+        find_next.set_tooltip_text(Some("Next (Enter)"));
+        let find_note = gtk::Label::builder().css_classes(["dim"]).hexpand(true).xalign(0.0).build();
+        let find_close = gtk::Button::from_icon_name("window-close-symbolic");
+        find_close.add_css_class("flat");
+        find_close.set_tooltip_text(Some("Close (Escape)"));
+        for w in [find_entry.upcast_ref::<gtk::Widget>(), find_prev.upcast_ref(), find_next.upcast_ref(), find_note.upcast_ref(), find_close.upcast_ref()] {
+            find_bar.append(w);
+        }
+        let fb = find_bar.clone();
+        find_close.connect_clicked(move |_| fb.set_visible(false));
+
+        let empty = gtk::Label::builder().label("No message selected").css_classes(["dim"]).vexpand(true).build();
+        root.append(&empty);
+        for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), tools.upcast_ref(), attach_bar.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref()] {
+            root.append(w);
+        }
+        let p = Self {
+            root,
+            sender,
+            verified,
+            address,
+            to,
+            date,
+            subject,
+            tags,
+            banners,
+            invite,
+            text_btn,
+            html_btn,
+            original_btn,
+            links_btn,
+            unsub_btn,
+            browser_btn,
+            attachments,
+            attach_bar,
+            text,
+            images,
+            conversation,
+            stack,
+            find_bar,
+            find_entry,
+            find_prev,
+            find_next,
+            find_note,
+            empty,
+        };
+        p.show_message(false);
+        p
+    }
+
+    pub fn show_message(&self, yes: bool) {
+        log::debug!("message pane: {}", if yes { "message" } else { "empty" });
+        self.empty.set_visible(!yes);
+        let mut w = self.empty.next_sibling();
+        while let Some(x) = w {
+            // Keep the find bar open while navigating between messages.
+            if x != *self.find_bar.upcast_ref::<gtk::Widget>() || !yes {
+                x.set_visible(yes);
+            }
+            w = x.next_sibling();
+        }
+        self.attach_bar.set_visible(yes && self.attachments.first_child().is_some());
+    }
+
+    /// The message's tags: (name, color).
+    pub fn set_tags(&self, tags: &[(String, String)]) {
+        while let Some(c) = self.tags.first_child() {
+            self.tags.remove(&c);
+        }
+        self.tags.set_visible(!tags.is_empty());
+        for (name, color) in tags {
+            let l = gtk::Label::new(None);
+            l.set_markup(&format!(
+                "<span background=\"{color}\" foreground=\"#ffffff\"> {} </span>",
+                glib::markup_escape_text(name)
+            ));
+            l.add_css_class("tag-chip");
+            self.tags.append(&l);
+        }
+    }
+
+    pub fn set_banners(&self, lines: &[(Tone, String)]) {
+        while let Some(c) = self.banners.first_child() {
+            self.banners.remove(&c);
+        }
+        for (tone, text) in lines {
+            let (mark, class) = match tone {
+                Tone::Good => ("✔", "good"),
+                Tone::Warn => ("!", "warn"),
+                Tone::Bad => ("✘", "bad"),
+            };
+            let l = gtk::Label::builder().label(format!("{mark}  {text}")).xalign(0.0).wrap(true).css_classes(["banner", class]).build();
+            self.banners.append(&l);
+        }
+        self.banners.set_visible(!lines.is_empty());
+    }
+
+    pub fn set_text(&self, r: &Rendered, note: Option<&str>) {
+        let buf = self.text.buffer();
+        buf.set_text("");
+        let mut end = buf.end_iter();
+        if let Some(n) = note {
+            buf.insert_with_tags_by_name(&mut end, &format!("{n}\n\n"), &["dim"]);
+        }
+        for (i, line) in r.lines.iter().enumerate() {
+            for (t, k) in line {
+                let tag = match k {
+                    Kind::Plain => None,
+                    Kind::Strong => Some("strong"),
+                    Kind::Emphasis => Some("em"),
+                    Kind::Code => Some("code"),
+                    Kind::Link(_) => Some("link"),
+                    Kind::Marker(_) => Some("marker"),
+                    Kind::Image => Some("dim"),
+                };
+                match tag {
+                    Some(tag) => buf.insert_with_tags_by_name(&mut end, t, &[tag]),
+                    None => buf.insert(&mut end, t),
+                }
+            }
+            if i + 1 < r.lines.len() {
+                buf.insert(&mut end, "\n");
+            }
+        }
+        buf.place_cursor(&buf.start_iter());
+        // Remeasure after layout so GTK reports the new content height.
+        let t = self.text.clone();
+        glib::idle_add_local_once(move || t.queue_resize());
+    }
+
+    /// List message links and their destinations with a copy action.
+    pub fn set_links(&self, links: &[Link]) {
+        self.links_btn.set_label(&match links.len() {
+            0 => "No links".to_string(),
+            1 => "1 Link".to_string(),
+            n => format!("{n} Links"),
+        });
+        self.links_btn.set_sensitive(!links.is_empty());
+        let warn = links.iter().any(|l| !l.warnings.is_empty());
+        if warn {
+            self.links_btn.add_css_class("warn");
+        } else {
+            self.links_btn.remove_css_class("warn");
+        }
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        list.add_css_class("links");
+        list.append(&gtk::Label::builder().label("Check the destination before opening a link.").xalign(0.0).css_classes(["dim"]).build());
+        for l in links {
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let title = if l.text.is_empty() { format!("[{}]", l.n) } else { format!("[{}]  “{}”", l.n, l.text) };
+            head.append(&gtk::Label::builder().label(title).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build());
+            let copy = gtk::Button::with_label("Copy");
+            let target = l.target.clone();
+            copy.connect_clicked(move |b| b.clipboard().set_text(&target));
+            head.append(&copy);
+            if let Some(open) = open_link_button(&l.target) { head.append(&open); }
+            row.append(&head);
+            let goes = gtk::Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).selectable(true).max_width_chars(80).build();
+            let esc = |s: &str| glib::markup_escape_text(s).to_string();
+            let marked = match l.target.split_once(&l.host).filter(|_| !l.host.is_empty()) {
+                Some((a, b)) => format!("→ {}<b>{}</b>{}", esc(a), esc(&l.host), esc(b)),
+                None => format!("→ {}", esc(&l.target)),
+            };
+            goes.set_markup(&marked);
+            row.append(&goes);
+            if !l.wrappers.is_empty() {
+                row.append(&gtk::Label::builder().label(format!("unwrapped from {}", l.wrappers.join(", "))).xalign(0.0).css_classes(["dim"]).build());
+            }
+            if let Some(u) = &l.host_unicode {
+                row.append(&gtk::Label::builder().label(format!("site {} (written as {u})", l.host)).xalign(0.0).css_classes(["dim"]).build());
+            }
+            for w in &l.warnings {
+                row.append(&gtk::Label::builder().label(format!("⚠ {w}")).xalign(0.0).wrap(true).css_classes(["warn"]).build());
+            }
+            list.append(&row);
+            list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&list)
+            .propagate_natural_height(true)
+            .max_content_height(500)
+            .min_content_width(520)
+            .build();
+        let pop = gtk::Popover::builder().child(&scroll).build();
+        self.links_btn.set_popover(Some(&pop));
+    }
+
+    /// Show images embedded in the message without requesting remote resources.
+    pub fn set_images(&self, images: &[(String, Vec<u8>)]) {
+        while let Some(c) = self.images.first_child() {
+            self.images.remove(&c);
+        }
+        for (name, data) in images {
+            let Ok(tex) = gdk::Texture::from_bytes(&glib::Bytes::from(data)) else { continue };
+            let pic = gtk::Picture::for_paintable(&tex);
+            pic.set_can_shrink(true);
+            pic.set_content_fit(gtk::ContentFit::ScaleDown);
+            pic.set_halign(gtk::Align::Start);
+            pic.set_tooltip_text(Some(name));
+            pic.set_margin_start(12);
+            pic.set_size_request(-1, (tex.height()).min(600));
+            self.images.append(&pic);
+        }
+    }
+}
+
+pub fn size_text(bytes: usize) -> String {
+    let kb = bytes.div_ceil(1024);
+    if kb >= 1024 { format!("{:.1} MB", kb as f64 / 1024.0) } else { format!("{kb} KB") }
+}
+
+pub fn attachment_tile(
+    name: &str,
+    content_type: &str,
+    size: usize,
+    on_server: bool,
+    open: impl Fn() + 'static,
+    save_as: impl Fn() + 'static,
+    drag_file: impl Fn() -> Option<gio::File> + 'static,
+) -> gtk::Widget {
+    let tile = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    tile.add_css_class("attachment");
+    let icon = gio::content_type_get_icon(&gio::content_type_from_mime_type(content_type).unwrap_or_else(|| content_type.into()));
+    tile.append(&gtk::Image::from_gicon(&icon));
+    let size = size_text(size);
+    let label = gtk::Label::builder().label(format!("{name}\n{size}{}", if on_server { " · on the server" } else { "" })).xalign(0.0).build();
+    tile.append(&label);
+    tile.set_tooltip_text(Some("Double-click to open, right-click to save, or drag to a folder"));
+
+    let open = std::rc::Rc::new(open);
+    let save_as = std::rc::Rc::new(save_as);
+    let click = gtk::GestureClick::new();
+    let o = open.clone();
+    click.connect_pressed(move |_, n, _, _| {
+        if n == 2 {
+            o();
+        }
+    });
+    tile.add_controller(click);
+
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let open_b = gtk::Button::with_label("Open");
+    let save_b = gtk::Button::with_label("Save As…");
+    open_b.add_css_class("flat");
+    save_b.add_css_class("flat");
+    menu.append(&open_b);
+    menu.append(&save_b);
+    let pop = gtk::Popover::builder().child(&menu).has_arrow(false).build();
+    pop.set_parent(&tile);
+    let (p1, p2) = (pop.clone(), pop.clone());
+    let o = open.clone();
+    open_b.connect_clicked(move |_| {
+        p1.popdown();
+        o();
+    });
+    let s = save_as.clone();
+    save_b.connect_clicked(move |_| {
+        p2.popdown();
+        s();
+    });
+    let right = gtk::GestureClick::builder().button(3).build();
+    let p3 = pop.clone();
+    right.connect_pressed(move |_, _, x, y| {
+        p3.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        p3.popup();
+    });
+    tile.add_controller(right);
+
+    // Materialize the private temporary file only when a drag starts.
+    let drag = gtk::DragSource::new();
+    drag.set_actions(gdk::DragAction::COPY);
+    drag.connect_prepare(move |_, _, _| {
+        let file = drag_file()?;
+        Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&[file]).to_value()))
+    });
+    tile.add_controller(drag);
+    tile.upcast()
+}
+
+/// Collapse quoted text in conversations because adjacent messages already contain the original.
+pub fn fold_quotes(r: &Rendered) -> Rendered {
+    let mut out = Rendered { links: r.links.clone(), lines: vec![] };
+    let mut quoted = 0;
+    let flush = |out: &mut Rendered, n: &mut usize| {
+        if *n > 0 {
+            out.lines.push(vec![(format!("… {} quoted line{}", n, if *n == 1 { "" } else { "s" }), Kind::Image)]);
+            *n = 0;
+        }
+    };
+    for line in &r.lines {
+        let text: String = line.iter().map(|(t, _)| t.as_str()).collect();
+        if text.trim_start().starts_with('>') {
+            quoted += 1;
+        } else {
+            flush(&mut out, &mut quoted);
+            out.lines.push(line.clone());
+        }
+    }
+    flush(&mut out, &mut quoted);
+    out
+}
+
+/// One folded message of the conversation: (id, "Sender · date · subject").
+pub type Load = std::rc::Rc<dyn Fn(i64) -> Option<Rendered>>;
+pub type Jump = std::rc::Rc<dyn Fn(i64)>;
+
+impl Preview {
+    /// Expand conversation messages inline with their quoted history collapsed.
+    pub fn set_conversation(&self, others: &[(i64, String, bool)], load: Load, jump: Jump) {
+        while let Some(c) = self.conversation.first_child() {
+            self.conversation.remove(&c);
+        }
+        self.conversation.set_visible(!others.is_empty());
+        if others.is_empty() {
+            return;
+        }
+        let n = others.len();
+        self.conversation.append(
+            &gtk::Label::builder()
+                .label(format!("This conversation — {n} other message{}", if n == 1 { "" } else { "s" }))
+                .xalign(0.0)
+                .css_classes(["conv-title"])
+                .build(),
+        );
+        for (id, title, unread) in others {
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let l = gtk::Label::builder().label(title).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+            if *unread {
+                l.add_css_class("unread");
+            }
+            head.append(&l);
+            let open = gtk::Button::with_label("Open");
+            open.add_css_class("flat");
+            open.set_tooltip_text(Some("Show this message in the list"));
+            let (jump, id2) = (jump.clone(), *id);
+            open.connect_clicked(move |_| jump(id2));
+            head.append(&open);
+            let exp = gtk::Expander::builder().label_widget(&head).build();
+            exp.add_css_class("conv-item");
+            let (load, id3) = (load.clone(), *id);
+            exp.connect_expanded_notify(move |e| {
+                if !e.is_expanded() || e.child().is_some() {
+                    return;
+                }
+                let tv = gtk::TextView::builder()
+                    .editable(false)
+                    .cursor_visible(false)
+                    .wrap_mode(gtk::WrapMode::WordChar)
+                    .left_margin(16)
+                    .right_margin(12)
+                    .top_margin(4)
+                    .bottom_margin(8)
+                    .css_classes(["body"])
+                    .build();
+                let p = Preview::text_only(&tv);
+                match load(id3) {
+                    Some(r) => p(&fold_quotes(&r)),
+                    None => tv.buffer().set_text("(not downloaded yet)"),
+                }
+                e.set_child(Some(&tv));
+            });
+            self.conversation.append(&exp);
+        }
+    }
+
+    fn text_only(tv: &gtk::TextView) -> impl Fn(&Rendered) + '_ {
+        let buf = tv.buffer();
+        let table = buf.tag_table();
+        for tag in [
+            gtk::TextTag::builder().name("strong").weight(700).build(),
+            gtk::TextTag::builder().name("em").style(gtk::pango::Style::Italic).build(),
+            gtk::TextTag::builder().name("link").foreground("#3a7bd5").underline(gtk::pango::Underline::Single).build(),
+            gtk::TextTag::builder().name("dim").foreground("#888888").build(),
+        ] {
+            table.add(&tag);
+        }
+        move |r: &Rendered| {
+            let buf = tv.buffer();
+            let mut end = buf.end_iter();
+            for (i, line) in r.lines.iter().enumerate() {
+                for (t, k) in line {
+                    match k {
+                        Kind::Strong => buf.insert_with_tags_by_name(&mut end, t, &["strong"]),
+                        Kind::Emphasis => buf.insert_with_tags_by_name(&mut end, t, &["em"]),
+                        Kind::Link(_) | Kind::Marker(_) => buf.insert_with_tags_by_name(&mut end, t, &["link"]),
+                        Kind::Image => buf.insert_with_tags_by_name(&mut end, t, &["dim"]),
+                        _ => buf.insert(&mut end, t),
+                    }
+                }
+                if i + 1 < r.lines.len() {
+                    buf.insert(&mut end, "\n");
+                }
+            }
+        }
+    }
+}
