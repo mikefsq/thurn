@@ -132,7 +132,7 @@ impl Gui {
 
     pub(super) fn plan_folder_warmup(&self) {
         let folders = self.folder_list.borrow();
-        let enabled: HashSet<_> = self.cfg.mail_accounts().map(|a| a.name.as_str()).collect();
+        let enabled: HashSet<_> = self.cfg.mailbox_names().collect();
         let mut eligible: Vec<_> = folders
             .iter()
             .filter(|f| f.selectable && f.total > 0 && enabled.contains(f.account.as_str()))

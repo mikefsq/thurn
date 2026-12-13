@@ -9,7 +9,7 @@
     <name>Thurn contributors</name>
   </developer>
   <description>
-    <p>Read IMAP, JMAP, and Microsoft 365 mail. Manage CalDAV calendars and tasks, CardDAV contacts, and Microsoft Graph calendars and contacts.</p>
+    <p>Read IMAP, JMAP, and Microsoft 365 mail. Archive messages and attachments in a local Maildir. Sync contacts through CardDAV, JMAP, or Microsoft Graph. Sync calendars through CalDAV or Microsoft Graph, or try experimental JMAP calendars.</p>
     <ul>
       <li>View events by day, week, month, or year.</li>
       <li>The reader blocks remote message content and shows link destinations.</li>
@@ -17,6 +17,7 @@
       <li>Search downloaded mail or organize it with threads, tags, rules and saved searches.</li>
     </ul>
   </description>
+  <url type="homepage">https://github.com/mikefsq/thurn</url>
   <launchable type="desktop-id">dev.thurn.Mail.desktop</launchable>
   <provides>
     <binary>thurn</binary>

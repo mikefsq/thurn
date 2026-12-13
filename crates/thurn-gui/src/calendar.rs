@@ -979,7 +979,7 @@ impl CalendarWin {
         let where_ = gtk::Label::builder().label(&c.url).xalign(0.0).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).css_classes(["dim"]).build();
         rows.push((if c.is_subscription() { "Subscribed to" } else { "On the server" }, where_.upcast()));
         if c.readonly && !c.is_subscription() {
-            rows.push(("", gtk::Label::builder().label("Read-only shared calendar.").xalign(0.0).css_classes(["dim"]).build().upcast()));
+            rows.push(("", gtk::Label::builder().label("Read-only calendar.").xalign(0.0).css_classes(["dim"]).build().upcast()));
         }
         let (dlg, ok) = self.dialog(&format!("{} — Info", c.name), &rows, "Save");
         let (w, c2, d2) = (Rc::downgrade(self), c.clone(), dlg.clone());
@@ -2626,7 +2626,7 @@ impl CalendarWin {
         if let Some((_, o)) = &existing {
             let mut lines = vec![];
             if readonly {
-                lines.push("Read only (a subscription, or a calendar shared with you).".to_string());
+                lines.push("This calendar is read-only.".to_string());
             }
             if o.meeting && !invited_me {
                 lines.push("Saving asks before sending anything to the invitees.".to_string());

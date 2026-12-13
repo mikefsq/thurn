@@ -203,6 +203,14 @@ def main():
         assert paths.index("second-page") < paths.index("mailFolders/F/messages/delta")
         assert rows()==[("Replacement",0)]
         assert not any(path.endswith("/$value") for path,_ in Mailbox.requests)
+        archive = Path(home) / "Archive"
+        cli("account", "add-local", "Disk", str(archive), "--create")
+        Mailbox.requests.clear()
+        cli("archive", "new@example.test", "--to-local", "Disk", "--copy")
+        assert ("messages/new/$value", {}) in Mailbox.requests
+        assert [p.read_bytes() for sub in ("cur", "new") for p in (archive / sub).iterdir()] == [MIME.replace(b"one@example", b"new@example")]
+        cli("account", "remove", "Disk")
+        Mailbox.requests.clear()
         cli("complete", "new@example.test")
         assert ("messages/new/$value", {}) in Mailbox.requests
         cli("move", "new@example.test", "INBOX/Renamed project")

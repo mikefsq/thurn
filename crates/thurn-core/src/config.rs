@@ -7,6 +7,8 @@ use std::time::Duration;
 pub struct Config {
     #[serde(default, rename = "account")]
     pub accounts: Vec<Account>,
+    #[serde(default, rename = "local")]
+    pub local: Vec<LocalMailbox>,
     /// OpenPGP keyserver for manual lookups.
     /// Default: hkps://keys.openpgp.org
     pub keyserver: Option<String>,
@@ -42,6 +44,13 @@ pub struct Config {
     pub logging: LogPrefs,
     #[serde(default)]
     pub security: SecurityPrefs,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LocalMailbox {
+    pub name: String,
+    pub path: std::path::PathBuf,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -671,9 +680,13 @@ impl Account {
         self.dav.as_ref().is_some_and(|d| d.jmap)
     }
 
+    pub fn jmap_calendars(&self) -> bool {
+        self.cal.as_ref().is_some_and(|c| c.jmap)
+    }
+
     pub(crate) fn jmap_base(&self) -> Option<&str> {
         self.jmap.as_ref().map(|j| j.url.as_str()).or_else(|| {
-            (self.jmap_contacts() && self.fastmail_server() && matches!(self.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. }))
+            ((self.jmap_contacts() || self.jmap_calendars()) && self.fastmail_server() && matches!(self.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. }))
                 .then_some("https://api.fastmail.com")
         })
     }
@@ -1070,7 +1083,7 @@ pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per ma
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let cfg = Self::load_for_setup(path)?;
-        if cfg.accounts.is_empty() && cfg.dav.is_empty() {
+        if cfg.accounts.is_empty() && cfg.dav.is_empty() && cfg.local.is_empty() {
             bail!("no accounts configured in {} — add one with `thurn-cli account add`", path.display());
         }
         Ok(cfg)
@@ -1134,7 +1147,9 @@ impl Config {
             if a.jmap_contacts() {
                 anyhow::ensure!(a.jmap_base().is_some() && a.dav.as_ref().is_some_and(|d| d.url.is_none()), "JMAP contacts require JMAP mail or Fastmail OAuth, and a separate CardDAV URL cannot be set");
             }
-            anyhow::ensure!(!a.cal.as_ref().is_some_and(|d| d.jmap), "Use CalDAV for calendars");
+            if a.jmap_calendars() {
+                anyhow::ensure!(a.jmap_base().is_some() && a.cal.as_ref().is_some_and(|c| c.url.is_none()), "JMAP calendars require JMAP mail or Fastmail OAuth, and cannot use a CalDAV URL");
+            }
             if matches!(a.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. }) {
                 anyhow::ensure!(a.fastmail_server(), "Fastmail sign-in requires a Fastmail incoming server");
                 if let Some(smtp) = &a.smtp {
@@ -1169,10 +1184,15 @@ impl Config {
             }
         }
         let mut names = std::collections::HashSet::new();
-        for n in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)) {
+        for n in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)).chain(cfg.local.iter().map(|l| &l.name)) {
             if !names.insert(n) {
                 bail!("two accounts are named {n:?}");
             }
+        }
+        for (i, local) in cfg.local.iter().enumerate() {
+            anyhow::ensure!(!local.name.trim().is_empty() && !local.name.contains('/') && !local.name.chars().any(char::is_control), "invalid local mailbox name");
+            anyhow::ensure!(local.path.is_absolute(), "choose an absolute Maildir path");
+            anyhow::ensure!(!cfg.local[..i].iter().any(|other| other.path.starts_with(&local.path) || local.path.starts_with(&other.path)), "local mailbox paths overlap");
         }
         for d in &cfg.dav {
             for origin in &d.allowed_origins {
@@ -1275,6 +1295,10 @@ impl Config {
             out.push(format!("{}: password", d.name));
         }
         out
+    }
+
+    pub fn mailbox_names(&self) -> impl Iterator<Item = &str> {
+        self.mail_accounts().map(|a| a.name.as_str()).chain(self.local.iter().map(|l| l.name.as_str()))
     }
 
     pub fn mail_accounts(&self) -> impl Iterator<Item = &Account> {

@@ -354,10 +354,11 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     add("move-again", Box::new(|g| {
         let last = g.menu_state.last_move.borrow().clone();
         match last {
-            Some((acct, folder)) if g.list.selected_all().iter().all(|r| g.account_of(r.folder_id).as_deref() == Some(acct.as_str())) => {
-                g.act(thurn_core::actions::Target::Folder(folder));
+            Some((acct, folder)) => {
+                let destination = g.folder_list.borrow().iter().find(|f| f.selectable && f.account == acct && f.name == folder).cloned();
+                if let Some(f) = destination { g.transfer_to(g.list.selected_all(), f, true); }
+                else { g.set_status("The previous destination folder is unavailable", true); }
             }
-            Some((acct, _)) => g.set_status(&format!("Move Again works within {acct}"), true),
             None => g.set_status("nothing moved yet (Move To… first)", false),
         }
     }));
@@ -446,9 +447,9 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
 
     ACCOUNTS.with(|m| {
         m.remove_all();
-        for a in gui.cfg.mail_accounts() {
-            let i = gio::MenuItem::new(Some(&a.name), None);
-            i.set_action_and_target_value(Some("win.sync-account"), Some(&a.name.to_variant()));
+        for name in gui.cfg.mailbox_names() {
+            let i = gio::MenuItem::new(Some(name), None);
+            i.set_action_and_target_value(Some("win.sync-account"), Some(&name.to_variant()));
             m.append_item(&i);
         }
     });
@@ -556,14 +557,14 @@ impl Gui {
     }
 
     /// A folder picker (type to filter): every account's folders.
-    fn pick_folder(self: &Rc<Self>, title: &str, ok: &str, account: Option<&str>, done: impl Fn(&Rc<Gui>, store::Folder) + 'static) {
-        let mut folders: Vec<store::Folder> = self.folder_list.borrow().iter().filter(|f| f.selectable && account.is_none_or(|a| f.account == a)).cloned().collect();
+    fn pick_folder(self: &Rc<Self>, title: &str, ok: &str, include: impl Fn(&store::Folder) -> bool, done: impl Fn(&Rc<Gui>, store::Folder) + 'static) {
+        let mut folders: Vec<store::Folder> = self.folder_list.borrow().iter().filter(|f| f.selectable && include(f)).cloned().collect();
         folders.sort_by_key(|f| (f.account.to_lowercase(), f.name.to_lowercase()));
         let dlg = gtk::Window::builder().title(title).transient_for(&self.window).modal(true).default_width(420).default_height(480).build();
         let filter = gtk::SearchEntry::builder().placeholder_text("Type to filter folders").build();
         let list = gtk::ListBox::new();
         for (i, f) in folders.iter().enumerate() {
-            let text = if account.is_some() { f.name.clone() } else { format!("{} — {}", f.name, f.account) };
+            let text = format!("{} — {}", f.name, f.account);
             let l = gtk::Label::builder().label(&text).xalign(0.0).margin_start(6).margin_top(2).margin_bottom(2).build();
             let r = gtk::ListBoxRow::new();
             r.set_child(Some(&l));
@@ -579,6 +580,7 @@ impl Gui {
         let l2 = list.clone();
         filter.connect_search_changed(move |_| {
             l2.invalidate_filter();
+            l2.unselect_all();
             let mut i = 0;
             while let Some(r) = l2.row_at_index(i) {
                 if r.is_child_visible() {
@@ -617,12 +619,13 @@ impl Gui {
                 }
             }
         });
+        list.select_row(list.row_at_index(0).as_ref());
         dlg.present();
         filter.grab_focus();
     }
 
     fn go_folder_dialog(self: &Rc<Self>) {
-        self.pick_folder("Go to Folder", "Go", None, |g, f| {
+        self.pick_folder("Go to Folder", "Go", |_| true, |g, f| {
             let nodes = thurn_core::folder_tree::build(&g.cfg, &g.folder_list.borrow());
             if let Some(n) = nodes.iter().find(|n| n.folder == Some(f.id)) {
                 g.folders.select_key(&n.key);
@@ -630,54 +633,84 @@ impl Gui {
         });
     }
 
-    /// Create a local copy for upload to the destination during sync.
-    fn copy_dialog(self: &Rc<Self>) {
+    pub(super) fn move_dialog(self: &Rc<Self>) { self.transfer_dialog(true); }
+
+    fn copy_dialog(self: &Rc<Self>) { self.transfer_dialog(false); }
+
+    fn transfer_dialog(self: &Rc<Self>, moving: bool) {
         let rows = self.list.selected_all();
-        let Some(first) = rows.first() else { return };
-        let Some(account) = self.account_of(first.folder_id) else { return };
-        if rows.iter().any(|r| self.account_of(r.folder_id).as_deref() != Some(account.as_str())) {
-            return self.set_status("messages from different accounts can't be copied together", true);
+        if rows.is_empty() { return; }
+        let verb = if moving { "Move" } else { "Copy" };
+        let title = format!("{verb} {} message{}", rows.len(), if rows.len() == 1 { "" } else { "s" });
+        let folders: std::collections::HashSet<_> = rows.iter().map(|r| r.folder_id).collect();
+        let sources: std::collections::HashSet<_> = folders.iter().map(|id| self.account_of(*id)).collect();
+        let include = |f: &store::Folder| {
+            (self.cfg.local.iter().any(|l| l.name == f.account) || (sources.len() == 1 && sources.contains(&Some(f.account.clone()))))
+                && !(moving && folders.len() == 1 && folders.contains(&f.id))
+        };
+        self.pick_folder(&title, verb, include, move |g, f| g.transfer_to(rows.clone(), f, moving));
+    }
+
+    pub(super) fn transfer_to(self: &Rc<Self>, mut rows: Vec<store::Row>, f: store::Folder, moving: bool) {
+        let archive = self.cfg.local.iter().find(|l| l.name == f.account).cloned();
+        if moving { rows.retain(|r| r.folder_id != f.id); }
+        if rows.is_empty() { return; }
+        let within_account = rows.iter().all(|r| self.account_of(r.folder_id).as_deref() == Some(&f.account));
+        if !within_account && archive.is_none() {
+            return self.set_status("Choose a folder in the source account or a local Maildir", true);
         }
-        let title = format!("Copy {} message{} — {account}", rows.len(), if rows.len() == 1 { "" } else { "s" });
-        let acct = account.clone();
-        self.pick_folder(&title, "Copy", Some(&account), move |g, f| {
-            // Fetch complete messages in the background before using their attachments.
-            g.set_status(&format!("copying {} to {}…", rows.len(), f.name), false);
-            let (paths, acct_name, folder) = (g.paths.clone(), acct.clone(), f.name.clone());
-            let Ok(account) = g.cfg.account(&acct_name).cloned() else { return };
-            let ids: Vec<(i64, u8)> = rows.iter().map(|r| (r.id, r.flags)).collect();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let r = (|| -> anyhow::Result<usize> {
-                    let mut n = 0;
-                    for (id, flags) in ids {
-                        thurn_core::send::block_on(thurn_core::actions::complete(&account, &paths, id))?;
-                        let store = store::Store::open(&paths)?;
-                        let raw = store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("The server returned no message"))?;
-                        store.copy_local(&acct_name, &folder, &raw, flags)?;
-                        n += 1;
+        if moving && within_account {
+            moved(self, &f.account, &f.name);
+            return self.act_on(rows, thurn_core::actions::Target::Folder(f.name));
+        }
+
+        let (verb, past) = if moving { ("Moving", "Moved") } else { ("Copying", "Copied") };
+        self.set_status(&format!("{verb} {} to {} — {}…", rows.len(), f.name, f.account), false);
+        let (paths, dest) = (self.paths.clone(), f.clone());
+        let source = self.cfg.account(&f.account).ok().cloned();
+        let total = rows.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut count = 0;
+            let result = thurn_core::send::block_on(async {
+                let store = store::Store::open(&paths)?;
+                for row in rows {
+                    if let Some(archive) = &archive {
+                        thurn_core::actions::archive::ArchiveTransfer {
+                            paths: &paths, store: &store, destination: &dest, archive, moving,
+                        }.transfer(&row).await?;
+                    } else {
+                        let account = source.as_ref().ok_or_else(|| anyhow::anyhow!("Source account unavailable"))?;
+                        thurn_core::actions::complete(account, &paths, row.id).await?;
+                        let raw = store.load_body(row.id)?.ok_or_else(|| anyhow::anyhow!("Message content is unavailable"))?;
+                        store.copy_local(&dest.account, &dest.name, &raw, row.flags)?;
                     }
-                    Ok(n)
-                })();
-                let _ = tx.send(r.map_err(|e| format!("{e:#}")));
-            });
-            let (w, acct, folder) = (Rc::downgrade(g), acct.clone(), f.name.clone());
-            glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                r => {
-                    if let (Some(g), Ok(r)) = (w.upgrade(), r) {
-                        match r {
-                            Ok(n) => {
-                                g.set_status(&format!("copied {n} to {folder}"), false);
-                                let _ = &folder;
-                                g.engine.sync_account(&acct);
-                            }
-                            Err(e) => g.set_status(&format!("copy: {e}"), true),
-                        }
-                    }
-                    glib::ControlFlow::Break
+                    count += 1;
                 }
+                Ok::<(), anyhow::Error>(())
             });
+            let _ = tx.send((count, result.map_err(|e| format!("{e:#}"))));
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
+            let Some(g) = weak.upgrade() else { return glib::ControlFlow::Break };
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(_) => g.set_status("The transfer was interrupted", true),
+                Ok((count, result)) => {
+                    g.engine.sync_account(&f.account);
+                    g.refresh_rows();
+                    let status = format!("{past} {count} of {total} to {} — {}", f.name, f.account);
+                    match result {
+                        Ok(()) => {
+                            if moving { moved(&g, &f.account, &f.name); }
+                            g.set_status(&status, false);
+                        }
+                        Err(e) => g.set_status(&format!("{status}. {e}"), true),
+                    }
+                }
+            }
+            glib::ControlFlow::Break
         });
     }
 

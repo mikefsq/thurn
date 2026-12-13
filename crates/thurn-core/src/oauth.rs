@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
-struct Token {
+pub struct Token {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<String>,
     access_token: String,
@@ -31,7 +31,7 @@ struct TokenResponse {
 struct Endpoints {
     auth: String,
     token: String,
-    scope: &'static str,
+    scope: String,
 }
 
 fn endpoints(provider: Provider, tenant: &str) -> Endpoints {
@@ -39,17 +39,17 @@ fn endpoints(provider: Provider, tenant: &str) -> Endpoints {
         Provider::Fastmail => Endpoints {
             auth: "https://api.fastmail.com/oauth/authorize".into(),
             token: "https://api.fastmail.com/oauth/refresh".into(),
-            scope: "urn:ietf:params:oauth:scope:mail offline_access",
+            scope: "urn:ietf:params:oauth:scope:mail offline_access".into(),
         },
         Provider::Microsoft => Endpoints {
             auth: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"),
             token: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
-            scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+            scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access".into(),
         },
         Provider::Google => Endpoints {
             auth: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             token: "https://oauth2.googleapis.com/token".into(),
-            scope: "https://mail.google.com/",
+            scope: "https://mail.google.com/".into(),
         },
     }
 }
@@ -90,7 +90,13 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
     match &acct.auth {
         Auth::Oauth2 { provider, client_id, client_secret, tenant } => {
             let mut ep = endpoints(*provider, tenant);
-            if acct.receives_graph() { ep.scope = "https://graph.microsoft.com/Mail.ReadWrite offline_access"; }
+            if *provider == Provider::Microsoft && !acct.mail_enabled {
+                let mut scopes = graph_scopes(acct);
+                if !scopes.is_empty() { scopes.push("offline_access"); }
+                ep.scope = scopes.join(" ");
+            } else if acct.receives_graph() {
+                ep.scope = format!("{GRAPH_MAIL_RW} offline_access");
+            }
             Ok(match (client_id.as_deref(), provider) {
                 (Some(id), _) => OAuthCfg { ep, client_id: id, client_secret: client_secret.as_deref(), borrowed: false, paste: false },
                 (None, Provider::Fastmail) => OAuthCfg { ep, client_id: fastmail_client_id(), client_secret: None, borrowed: false, paste: false },
@@ -326,11 +332,11 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
     if fastmail {
         url += "&prompt=consent";
         let mut resources = Vec::new();
-        if acct.is_jmap() || (acct.jmap_contacts() && contacts_on(acct)) { resources.push("https://api.fastmail.com/jmap/session"); }
+        if acct.is_jmap() || (acct.jmap_contacts() && contacts_on(acct)) || (acct.jmap_calendars() && calendars_on(acct)) { resources.push("https://api.fastmail.com/jmap/session"); }
         if acct.imap.is_some() { resources.push("imap.fastmail.com"); }
         if acct.smtp.is_some() { resources.push("smtp.fastmail.com"); }
         if contacts_on(acct) && !acct.jmap_contacts() { resources.push("https://carddav.fastmail.com"); }
-        if calendars_on(acct) { resources.push("https://caldav.fastmail.com"); }
+        if calendars_on(acct) && !acct.jmap_calendars() { resources.push("https://caldav.fastmail.com"); }
         for resource in resources { url += &format!("&resource={}", pct(resource)); }
     } else {
         url += "&prompt=select_account&access_type=offline";
@@ -356,6 +362,18 @@ pub fn open_browser(url: &str) {
 
 /// Exchange the captured redirect or loopback response for tokens and save them.
 pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) -> Result<()> {
+    exchange(acct, s, pasted)?.store(acct, paths)
+}
+
+impl Token {
+    pub fn store(&self, acct: &Account, paths: &Paths) -> Result<()> {
+        save(&token_path(acct, paths), self)
+    }
+
+    pub(crate) fn bearer(&self) -> &str { &self.access_token }
+}
+
+pub(crate) fn exchange(acct: &Account, s: SignIn, pasted: Option<&str>) -> Result<Token> {
     let mut cfg = oauth_cfg(acct)?;
     cfg.client_id = &s.client_id;
     let code = match (pasted, s.listener) {
@@ -380,13 +398,13 @@ pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) ->
         ("redirect_uri", s.redirect), ("code_verifier", s.verifier),
     ];
     let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
-    if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) { form.push(("scope", cfg.ep.scope.into())); }
+    if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) { form.push(("scope", cfg.ep.scope.clone())); }
     let mut tok = post_token(&cfg, form)?;
     if fastmail { tok.client_id = Some(s.client_id); }
     if tok.refresh_token.is_empty() {
         bail!("provider returned no refresh token");
     }
-    save(&token_path(acct, paths), &tok)
+    Ok(tok)
 }
 
 pub fn authorize(acct: &Account, paths: &Paths, paste: bool) -> Result<()> {
@@ -440,9 +458,10 @@ fn graph_scopes(acct: &Account) -> Vec<&'static str> {
 
 /// Request consent for enabled services together so Graph can obtain its own token later.
 fn consent_scope(acct: &Account, cfg: &OAuthCfg, config: &crate::config::Config) -> String {
-    let mut s = cfg.ep.scope.to_string();
+    let mut s = cfg.ep.scope.clone();
     match &acct.auth {
         Auth::Oauth2 { provider: Provider::Microsoft, .. } => {
+            if !acct.mail_enabled { return s; }
             // Request Mail.Send only for Graph submission. Tenant policy may block unnecessary scopes.
             if acct.receives_graph() && !acct.sends_through_graph() { s += &format!(" {SMTP_SEND}"); }
             let send = acct.sends_through_graph().then_some(GRAPH_MAIL_SEND);
@@ -461,7 +480,7 @@ fn consent_scope(acct: &Account, cfg: &OAuthCfg, config: &crate::config::Config)
             let uses = |dav: &crate::config::Dav| dav.enabled != Some(false)
                 && dav.oauth_account.as_deref() == Some(acct.name.as_str());
             let mut scopes = vec![];
-            if acct.mail_enabled { scopes.push(cfg.ep.scope); }
+            if acct.mail_enabled { scopes.push(cfg.ep.scope.as_str()); }
             if contacts_on(acct) || linked(crate::config::DavKind::Carddav) || config.accounts.iter().any(|a| a.dav.as_ref().is_some_and(uses)) {
                 scopes.push("https://www.googleapis.com/auth/carddav");
             }
@@ -570,7 +589,7 @@ pub async fn access_token(acct: &Account, paths: &Paths) -> Result<String> {
         let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", tok.refresh_token.clone())];
         // Omit scopes on Google refresh to retain prior grants. Microsoft needs a resource-specific scope.
         if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) {
-            form.push(("scope", cfg.ep.scope.into()));
+            form.push(("scope", cfg.ep.scope.clone()));
         }
         let mut new = post_token(&cfg, form)
         .with_context(|| format!("refreshing token for {} (run `thurn-cli auth {}`?)", acct.name, acct.name))?;

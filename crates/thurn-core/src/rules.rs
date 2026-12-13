@@ -19,7 +19,7 @@ pub(crate) async fn apply_new<R: Remote>(remote: &mut R, store: &mut Store, path
     let mark = store.state(account, MARK).ok().flatten().and_then(|m| m.parse::<i64>().ok());
     let ids = match store.inbox_ids_after(account, mark.unwrap_or(0)) {
         Ok(ids) => ids,
-        Err(e) => return log::warn!("{account}: rules: {e:#}"),
+        Err(e) => return log::warn!(account; "rules: {e:#}"),
     };
     let Some(&last) = ids.last() else {
         if mark.is_none() {
@@ -31,15 +31,15 @@ pub(crate) async fn apply_new<R: Remote>(remote: &mut R, store: &mut Store, path
     if mark.is_some() {
         let cfg = match Config::load(&paths.config_file) {
             Ok(cfg) => cfg,
-            Err(e) => return log::warn!("{account}: rules: {e:#}"),
+            Err(e) => return log::warn!(account; "rules: {e:#}"),
         };
         let rules = rules_for(&cfg, account);
         for line in run(remote, store, &cfg, account, &rules, ids).await {
-            log::info!("{account}: rule {line}");
+            log::info!(account; "rule {line}");
         }
     }
     if let Err(e) = store.set_state(account, MARK, Some(&last.to_string())) {
-        log::warn!("{account}: rules: {e:#}");
+        log::warn!(account; "rules: {e:#}");
     }
 }
 
@@ -54,7 +54,7 @@ async fn run<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account
     if rules.iter().any(|r| crate::search::needs_body(&r.when)) {
         for id in &ids {
             if let Err(e) = download(remote, store, *id).await {
-                log::warn!("{account}: rules: message {id}: {e:#}");
+                log::warn!(account; "rules: message {id}: {e:#}");
             }
         }
     }

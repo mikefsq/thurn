@@ -7,6 +7,7 @@ use thurn_render::{Kind, Link, Rendered};
 
 pub struct Preview {
     pub root: gtk::Box,
+    content: gtk::Box,
     pub sender: gtk::Label,
     pub verified: gtk::Label,
     pub address: gtk::Label,
@@ -202,13 +203,17 @@ impl Preview {
         let fb = find_bar.clone();
         find_close.connect_clicked(move |_| fb.set_visible(false));
 
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.set_visible(false);
         let empty = gtk::Label::builder().label("No message selected").css_classes(["dim"]).vexpand(true).build();
         root.append(&empty);
+        root.append(&content);
         for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), tools.upcast_ref(), attach_bar.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref()] {
-            root.append(w);
+            content.append(w);
         }
-        let p = Self {
+        Self {
             root,
+            content,
             sender,
             verified,
             address,
@@ -236,23 +241,18 @@ impl Preview {
             find_next,
             find_note,
             empty,
-        };
-        p.show_message(false);
-        p
+        }
     }
 
-    pub fn show_message(&self, yes: bool) {
-        log::debug!("message pane: {}", if yes { "message" } else { "empty" });
-        self.empty.set_visible(!yes);
-        let mut w = self.empty.next_sibling();
-        while let Some(x) = w {
-            // Keep the find bar open while navigating between messages.
-            if x != *self.find_bar.upcast_ref::<gtk::Widget>() || !yes {
-                x.set_visible(yes);
-            }
-            w = x.next_sibling();
-        }
-        self.attach_bar.set_visible(yes && self.attachments.first_child().is_some());
+    pub fn show_status(&self, message: &str) {
+        self.content.set_visible(false);
+        self.empty.set_text(message);
+        self.empty.set_visible(true);
+    }
+
+    pub fn show_content(&self) {
+        self.empty.set_visible(false);
+        self.content.set_visible(true);
     }
 
     /// The message's tags: (name, color).

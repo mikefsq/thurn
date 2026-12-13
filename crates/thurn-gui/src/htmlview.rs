@@ -165,7 +165,12 @@ impl HtmlView {
             gtk::glib::Propagation::Stop
         });
         view.add_controller(wheel);
-        view.connect_load_changed(|_, ev| log::debug!("webkit: load {ev:?}"));
+        view.connect_load_changed(|view, ev| {
+            log::debug!("webkit: load {ev:?}");
+            if ev == webkit6::LoadEvent::Committed {
+                view.set_visible(true);
+            }
+        });
         view.set_zoom_level(self.zoom.get());
         if let Some(old) = self.current.replace(Some(view.clone())) {
             self.widget.remove(&old);
@@ -269,6 +274,8 @@ impl HtmlView {
         log::debug!("webkit: {} page ({} bytes)", if clean { "clean" } else { "original" }, page.len());
         // Reusing the view avoids starting a WebKit process for each message.
         let view = self.view();
+        // WebKit can keep painting the previous document until the new load commits.
+        view.set_visible(false);
         view.set_background_color(&if clean { self.bg.get() } else { gtk::gdk::RGBA::WHITE });
         view.load_html(page, Some("about:blank"));
     }

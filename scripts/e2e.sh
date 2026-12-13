@@ -14,6 +14,7 @@ if [ "$profile" = release ] || [ -z "${THURN_TEST_CLI:-}" ]; then
     export THURN_TEST_CLI="$target_dir/$output_dir/thurn-cli"
 fi
 python3 -I -u scripts/e2e_attachment_scan.py
+python3 -I -u scripts/e2e_local_archive.py
 scripts/testserver.sh seed 5000 >/dev/null
 cargo test --locked -p thurn-dav --test radicale -- --ignored
 python3 -I -u scripts/e2e_maildir.py
@@ -37,6 +38,7 @@ python3 -I -u scripts/e2e_render.py
 python3 -I -u scripts/e2e_checks.py
 python3 -I -u scripts/e2e_contacts.py
 python3 -I -u scripts/e2e_calendar.py
+python3 -I -u scripts/e2e_jmap_calendars.py
 python3 -I -u scripts/e2e_invites.py
 python3 -I -u scripts/e2e_graph_mail.py
 python3 -I -u scripts/e2e_graph.py

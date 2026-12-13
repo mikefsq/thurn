@@ -30,8 +30,7 @@ impl Preset {
 pub const GOOGLE_APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
 
 #[derive(Clone, Copy, Debug)]
-pub struct GoogleServices {
-    pub mail: bool,
+pub struct PresetServices {
     pub contacts: bool,
     pub calendars: bool,
 }
@@ -45,6 +44,8 @@ pub struct Spec {
     pub jmap_url: Option<String>,
     pub api_token: bool,
     pub jmap_contacts: bool,
+    pub jmap_calendars: bool,
+    pub mail_disabled: bool,
     pub contacts_disabled: bool,
     pub calendars_disabled: bool,
     pub carddav_url: Option<String>,
@@ -56,7 +57,7 @@ pub struct Spec {
     pub smtp_host: String,
     pub graph_send: bool,
     pub graph_receive: bool,
-    pub google_services: Option<GoogleServices>,
+    pub preset_services: Option<PresetServices>,
     pub microsoft_tenant: Option<String>,
     pub smtp_port: Option<u16>,
     pub smtp_security: Option<Security>,
@@ -92,7 +93,7 @@ impl Spec {
         }
         if p == Preset::Fastmail && (self.jmap_url.is_some() || self.password.is_none() && self.password_cmd.is_none()) {
             self.jmap_contacts = self.carddav_url.is_none();
-            if !self.api_token && self.caldav_url.is_none() {
+            if !self.jmap_calendars && !self.api_token && self.caldav_url.is_none() {
                 self.caldav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars);
             }
         }
@@ -112,14 +113,15 @@ impl Spec {
     pub fn set_fastmail_services(&mut self, native_contacts: bool, contacts_on: bool, calendars_on: bool) -> Result<()> {
         self.carddav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Contacts);
         self.caldav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars);
-        self.set_jmap_services(native_contacts, contacts_on && (!self.api_token || native_contacts), calendars_on && !self.api_token)
+        self.set_jmap_services(native_contacts, contacts_on && (!self.api_token || native_contacts), calendars_on && (!self.api_token || self.jmap_calendars))
     }
 
     pub fn set_jmap_services(&mut self, native_contacts: bool, contacts_on: bool, calendars_on: bool) -> Result<()> {
         anyhow::ensure!(!contacts_on || native_contacts || self.carddav_url.is_some(), "Enter the CardDAV server URL or disable contacts.");
-        anyhow::ensure!(!calendars_on || self.caldav_url.is_some(), "Enter the CalDAV server URL or disable calendars.");
+        anyhow::ensure!(!calendars_on || self.jmap_calendars || self.caldav_url.is_some(), "Enter the CalDAV server URL or disable calendars.");
         self.jmap_contacts = native_contacts;
         if native_contacts { self.carddav_url = None; }
+        if self.jmap_calendars { self.caldav_url = None; }
         self.contacts_disabled = !contacts_on;
         self.calendars_disabled = !calendars_on;
         if self.calendars_disabled { self.calendar_mail_accounts.clear(); }
@@ -127,6 +129,7 @@ impl Spec {
     }
 
     fn to_toml(&self) -> Result<String> {
+        anyhow::ensure!(!self.jmap_calendars || self.caldav_url.is_none(), "Choose JMAP calendars or a CalDAV URL");
         if self.name.is_empty() || (!self.graph_receive && self.jmap_url.is_none() && self.imap_host.is_empty()) {
             bail!("account needs a name and an IMAP host");
         }
@@ -140,11 +143,11 @@ impl Spec {
             Security::Plain => "plain",
         };
         let mut t = format!("\n[[account]]\nname = {}\n", q(&self.name));
-        if let Some(services) = self.google_services {
-            anyhow::ensure!(matches!(self.oauth, Some((crate::config::Provider::Google, _))), "Choose Google sign-in for Google services.");
-            anyhow::ensure!(services.mail || services.contacts || services.calendars, "Choose Mail, Contacts, or Calendars.");
-            if !services.mail { t += "mail_enabled = false\n"; }
+        if let Some(services) = self.preset_services {
+            anyhow::ensure!(matches!(self.oauth, Some((crate::config::Provider::Microsoft | crate::config::Provider::Google, _))), "Sign in with the provider to use its contacts or calendars.");
+            anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars, "Choose Mail, Contacts, or Calendars.");
         }
+        if self.mail_disabled { t += "mail_enabled = false\n"; }
         t += &format!("\n[[account.identity]]\naddress = {}\n", q(&self.email));
         if let Some(n) = &self.display_name {
             t += &format!("name = {}\n", q(n));
@@ -182,13 +185,15 @@ impl Spec {
                 t += &format!("\n[account.{section}]\nurl = {}\n", q(url));
             } else if section == "dav" && self.jmap_contacts {
                 t += "\n[account.dav]\njmap = true\n";
+            } else if section == "cal" && self.jmap_calendars {
+                t += "\n[account.cal]\njmap = true\n";
             } else if section == "cal" && !self.calendar_mail_accounts.is_empty() {
                 t += "\n[account.cal]\n";
-            } else if self.google_services.is_some_and(|s| if section == "dav" { s.contacts } else { s.calendars }) {
+            } else if self.preset_services.is_some_and(|s| if section == "dav" { s.contacts } else { s.calendars }) {
                 t += &format!("\n[account.{section}]\nenabled = true\n");
             }
             if (section == "dav" && self.contacts_disabled && (url.is_some() || self.jmap_contacts))
-                || (section == "cal" && self.calendars_disabled && url.is_some()) {
+                || (section == "cal" && self.calendars_disabled && (url.is_some() || self.jmap_calendars)) {
                 t += "enabled = false\n";
             }
             if section == "cal" && !self.calendar_mail_accounts.is_empty() {
@@ -293,7 +298,7 @@ fn find_account<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> Result<&
     if name.is_empty() {
         return Ok(doc.as_table_mut());
     }
-    let list = ["account", "dav"]
+    let list = ["account", "dav", "local"]
         .into_iter()
         .find(|k| doc.get(k).and_then(|a| a.as_array_of_tables()).is_some_and(|a| a.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))))
         .with_context(|| format!("no account named {name:?}"))?;
@@ -316,6 +321,66 @@ pub struct DavSpec {
     pub password_cmd: Option<String>,
     /// Use this (Google) mail account's sign-in.
     pub oauth_account: Option<String>,
+}
+
+pub fn add_local(paths: &Paths, name: &str, directory: &Path) -> Result<Config> {
+    let path = directory.canonicalize().context("Open the Maildir folder")?;
+    crate::store::local::validate_root(paths, &path)?;
+    register_local(paths, name, &path, false)
+}
+
+/// Initialize a new or empty directory as a private Maildir and attach it.
+pub fn create_local(paths: &Paths, name: &str, directory: &Path) -> Result<Config> {
+    anyhow::ensure!(directory.is_absolute(), "Choose a folder or enter its full path");
+    let path = if directory.try_exists()? {
+        directory.canonicalize()?
+    } else {
+        let parent = directory.parent().context("Choose a folder for the archive")?;
+        parent.canonicalize().context("Choose an existing parent folder")?
+            .join(directory.file_name().context("Enter a name for the archive folder")?)
+    };
+    crate::store::local::validate_location(paths, &path)?;
+    register_local(paths, name, &path, true)
+}
+
+fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Result<Config> {
+    let mut doc: toml_edit::DocumentMut = read_config_text(&paths.config_file)?.parse()?;
+    let mut table = toml_edit::Table::new();
+    table["name"] = toml_edit::value(name.trim());
+    table["path"] = toml_edit::value(path.to_str().context("Maildir path must be UTF-8")?);
+    doc.entry("local").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()))
+        .as_array_of_tables_mut().context("expected [[local]]")?.push(table);
+    let cfg = validate_text(&doc.to_string())?;
+    let store = crate::store::Store::open(paths)?;
+    store.check_local_source(cfg.local.last().unwrap())?;
+    let mut created = Vec::new();
+    let result = (|| -> Result<()> {
+        if create {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut dir = std::fs::DirBuilder::new();
+            dir.mode(0o700);
+            if path.try_exists()? {
+                anyhow::ensure!(path.is_dir() && path.read_dir()?.next().is_none(), "Choose an empty folder or enter a new folder path");
+            } else {
+                dir.create(path).context("Create the archive folder")?;
+                created.push(path.to_owned());
+            }
+            for sub in ["cur", "new", "tmp"] {
+                let child = path.join(sub);
+                dir.create(&child).with_context(|| format!("Create Maildir directory {sub}"))?;
+                created.push(child);
+            }
+        }
+        write_config(&paths.config_file, &doc.to_string())
+    })();
+    if let Err(error) = result {
+        for dir in created.iter().rev() {
+            // A delivery made during setup belongs to the user.
+            let _ = std::fs::remove_dir(dir);
+        }
+        return Err(error);
+    }
+    Ok(cfg)
 }
 
 pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
@@ -410,60 +475,73 @@ pub enum Leaf {
     List,
 }
 
-/// Enumerate nested settings by path, excluding arrays of tables such as identities.
-pub fn leaves(config_file: &Path, account: &str) -> Vec<(Vec<String>, Leaf)> {
-    fn walk(t: &dyn toml_edit::TableLike, at: &mut Vec<String>, out: &mut Vec<(Vec<String>, Leaf)>) {
-        for (k, item) in t.iter() {
-            at.push(k.to_string());
-            match item {
-                toml_edit::Item::Table(t) => walk(t, at, out),
-                toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => walk(t, at, out),
-                toml_edit::Item::Value(v) => {
-                    let leaf = match v {
-                        toml_edit::Value::Integer(_) => Leaf::Int,
-                        toml_edit::Value::Float(_) => Leaf::Float,
-                        toml_edit::Value::Boolean(_) => Leaf::Bool,
-                        toml_edit::Value::Array(_) => Leaf::List,
-                        _ => Leaf::Str,
-                    };
-                    out.push((at.clone(), leaf));
-                }
-                _ => {}
-            }
-            at.pop();
-        }
+/// Read the editable values for a settings form once, including fields with implicit defaults.
+#[derive(Default)]
+pub struct AccountSettings(toml_edit::Table);
+
+impl AccountSettings {
+    pub fn read(config_file: &Path, account: &str) -> Result<Self> {
+        let mut doc: toml_edit::DocumentMut = read_config_text(config_file)?.parse()?;
+        Ok(Self(std::mem::take(find_account(&mut doc, account)?)))
     }
-    let Ok(text) = read_config_text(config_file) else { return vec![] };
-    let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else { return vec![] };
-    let Ok(acct) = find_account(&mut doc, account) else { return vec![] };
-    let mut out = vec![];
-    walk(acct, &mut vec![], &mut out);
-    out
+
+    /// Nested settings, excluding arrays of tables such as identities.
+    pub fn leaves(&self) -> Vec<(Vec<String>, Leaf)> {
+        fn walk(t: &dyn toml_edit::TableLike, at: &mut Vec<String>, out: &mut Vec<(Vec<String>, Leaf)>) {
+            for (k, item) in t.iter() {
+                at.push(k.to_string());
+                match item {
+                    toml_edit::Item::Table(t) => walk(t, at, out),
+                    toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => walk(t, at, out),
+                    toml_edit::Item::Value(v) => {
+                        let leaf = match v {
+                            toml_edit::Value::Integer(_) => Leaf::Int,
+                            toml_edit::Value::Float(_) => Leaf::Float,
+                            toml_edit::Value::Boolean(_) => Leaf::Bool,
+                            toml_edit::Value::Array(_) => Leaf::List,
+                            _ => Leaf::Str,
+                        };
+                        out.push((at.clone(), leaf));
+                    }
+                    _ => {}
+                }
+                at.pop();
+            }
+        }
+        let mut out = vec![];
+        walk(&self.0, &mut vec![], &mut out);
+        out
+    }
+
+    /// Display a scalar without quotes and join list entries with commas.
+    pub fn get(&self, path: &[&str]) -> Option<String> {
+        let mut item: &toml_edit::Item = self.0.get(path.first()?)?;
+        let mut k = 1;
+        while k < path.len() {
+            item = match item {
+                toml_edit::Item::ArrayOfTables(a) => {
+                    let t = a.get(path[k].parse().ok()?)?;
+                    k += 1;
+                    t.get(path.get(k)?)?
+                }
+                other => other.get(path[k])?,
+            };
+            k += 1;
+        }
+        Some(match item.as_value()? {
+            toml_edit::Value::String(s) => s.value().clone(),
+            toml_edit::Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "),
+            v => v.to_string().trim().to_string(),
+        })
+    }
 }
 
-/// Format a setting for display without string quotes. Join list entries with commas.
+pub fn leaves(config_file: &Path, account: &str) -> Vec<(Vec<String>, Leaf)> {
+    AccountSettings::read(config_file, account).map(|s| s.leaves()).unwrap_or_default()
+}
+
 pub fn get(config_file: &Path, account: &str, path: &[&str]) -> Option<String> {
-    let text = read_config_text(config_file).ok()?;
-    let mut doc: toml_edit::DocumentMut = text.parse().ok()?;
-    let acct = find_account(&mut doc, account).ok()?;
-    let mut item: &toml_edit::Item = acct.get(path.first()?)?;
-    let mut k = 1;
-    while k < path.len() {
-        item = match item {
-            toml_edit::Item::ArrayOfTables(a) => {
-                let t = a.get(path[k].parse().ok()?)?;
-                k += 1;
-                t.get(path.get(k)?)?
-            }
-            other => other.get(path[k])?,
-        };
-        k += 1;
-    }
-    Some(match item.as_value()? {
-        toml_edit::Value::String(s) => s.value().clone(),
-        toml_edit::Value::Array(a) => a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "),
-        v => v.to_string().trim().to_string(),
-    })
+    AccountSettings::read(config_file, account).ok()?.get(path)
 }
 
 pub fn add_identity(config_file: &Path, account: &str, address: &str, name: Option<&str>) -> Result<Config> {
@@ -742,8 +820,7 @@ pub fn remove_identity(config_file: &Path, account: &str, index: usize) -> Resul
     check_and_write(config_file, &doc.to_string())
 }
 
-/// Preserve formatting outside the new account block.
-pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
+fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
     let text = read_config_text(config_file)?;
     let existing: Config = toml::from_str(&text).context("the current config doesn't parse; fix it first")?;
     if existing.accounts.iter().any(|a| a.name == spec.name) {
@@ -754,6 +831,31 @@ pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
         text.push('\n');
     }
     text.push_str(&spec.to_toml()?);
+    Ok(text)
+}
+
+
+/// Verify the selected calendar protocol before fixing it in a new account.
+/// Keep any new OAuth grant in memory until the user finishes adding the account.
+pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crate::oauth::Token>> {
+    let cfg = validate_text(&with_new_account(&paths.config_file, spec)?)?;
+    let acct = cfg.account(&spec.name)?;
+    if matches!(&acct.auth, crate::config::Auth::Oauth2 { .. }) {
+        let signin = crate::oauth::begin(acct, false, &cfg)?;
+        anyhow::ensure!(!signin.paste, "Calendar setup requires a loopback sign-in");
+        crate::oauth::open_browser(&signin.url);
+        let token = crate::oauth::exchange(acct, signin, None)?;
+        crate::send::block_on(crate::jmap_calendar::test_bearer(acct, token.bearer()))?;
+        Ok(Some(token))
+    } else {
+        crate::send::block_on(crate::jmap_calendar::test(acct, paths))?;
+        Ok(None)
+    }
+}
+
+/// Preserve formatting outside the new account block.
+pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
+    let text = with_new_account(config_file, spec)?;
     let cfg = check_and_write(config_file, &text)?;
     match spec.password.as_deref().filter(|_| spec.oauth.is_none() && spec.password_cmd.is_none()) {
         Some(pw) => into_keyring(config_file, &spec.name, pw, &["auth", if spec.api_token { "token" } else { "password" }], cfg),
@@ -805,11 +907,9 @@ pub fn remove(config_file: &Path, name: &str) -> Result<Config> {
 fn without_account(config_file: &Path, name: &str) -> Result<String> {
     let text = read_config_text(config_file)?;
     let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
-    let list = if doc.get("dav").and_then(|a| a.as_array_of_tables()).is_some_and(|a| a.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))) {
-        "dav"
-    } else {
-        "account"
-    };
+    let list = ["account", "dav", "local"].into_iter().find(|key| doc.get(key).and_then(|a| a.as_array_of_tables())
+        .is_some_and(|a| a.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))))
+        .context("account not found")?;
     let accounts = doc.get_mut(list).and_then(|i| i.as_array_of_tables_mut()).context("no accounts in the config")?;
     let idx = accounts
         .iter()
@@ -933,6 +1033,7 @@ enum GraphCheck {
 
 enum StepKind {
     JmapContacts(Box<Account>),
+    JmapCalendars(Box<Account>),
     Receive(Box<Account>),
     Send(Box<Account>),
     Dav(Box<Account>, crate::config::Dav, thurn_dav::Kind),
@@ -981,6 +1082,10 @@ pub fn doctor_plan(cfg: &Config) -> Vec<Step> {
 fn dav_steps(acct: &Account, out: &mut Vec<Step>) {
     for (dav, kind) in [(&acct.dav, thurn_dav::Kind::Contacts), (&acct.cal, thurn_dav::Kind::Calendars)] {
         if let Some(d) = dav.as_ref().filter(|d| d.enabled != Some(false)) {
+            if kind == thurn_dav::Kind::Calendars && acct.jmap_calendars() {
+                out.push(Step { account: acct.name.clone(), what: "Calendars (JMAP)".into(), kind: StepKind::JmapCalendars(Box::new(acct.clone())) });
+                continue;
+            }
             if kind == thurn_dav::Kind::Contacts && acct.jmap_contacts() {
                 out.push(Step { account: acct.name.clone(), what: "Contacts (JMAP)".into(), kind: StepKind::JmapContacts(Box::new(acct.clone())) });
                 continue;
@@ -1005,6 +1110,8 @@ impl Step {
         let t = std::time::Instant::now();
         let result: std::result::Result<String, String> = match &self.kind {
             StepKind::Known(r) => r.clone(),
+            StepKind::JmapCalendars(acct) => crate::jmap_calendar::test(acct, paths).await
+                .map(|n| format!("{n} calendars")).map_err(|e| format!("{e:#}")),
             StepKind::JmapContacts(acct) => crate::jmap_contacts::test(acct, paths).await
                 .map(|n| format!("{n} address books")).map_err(|e| format!("{e:#}")),
             StepKind::Receive(acct) => async {
@@ -1114,6 +1221,15 @@ pub fn move_passwords_to_keyring(config_file: &Path) -> Result<Vec<String>> {
 pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config, Option<std::path::PathBuf>)> {
     let text = without_account(&paths.config_file, name)?;
     let remaining = validate_text(&text)?;
+    if Config::load_for_setup(&paths.config_file)?.local.iter().any(|l| l.name == name) {
+        let store = crate::store::Store::open_index(paths, false)?;
+        let _lock = crate::store::lock_account(&paths.data_dir, name)?.context("Maildir is being indexed. Try removing the account again when it finishes.")?;
+        store.transaction(|s| {
+            s.forget_account(name)?;
+            write_config(&paths.config_file, &text)
+        })?;
+        return Ok((remaining, None));
+    }
     let roots = paths.read_mail_roots()?;
     let account_dir = |name: &str| {
         roots.get(name).map(|root| root.join(crate::maildir::folder_dir(name, "INBOX", None).parent().unwrap()))
@@ -1124,18 +1240,17 @@ pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config,
         if names.iter().any(|n| Path::new(n).file_name() != Some(std::ffi::OsStr::new(n))) {
             bail!("invalid token filename for {name:?}");
         }
-        // Open the store while the account's configured mail root is still available.
-        let store = crate::store::Store::open(paths)?;
         if let Some(dir) = &dir {
-            let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
-            let resolved = dir.canonicalize().ok();
+            crate::store::local::protect_archives(dir, &remaining.local)?;
             for account in &remaining.accounts {
                 let Some(other) = account_dir(&account.name) else { continue };
-                if overlaps(dir, &other) || resolved.as_ref().zip(other.canonicalize().ok()).is_some_and(|(a, b)| overlaps(a, &b)) {
+                if crate::store::local::overlaps(dir, &other)? {
                     bail!("cannot purge {} because it overlaps the Maildir for {:?}", dir.display(), account.name);
                 }
             }
         }
+        // Opening the store can relocate a Maildir. Check the deletion boundary first.
+        let store = crate::store::Store::open(paths)?;
         store.purge_outbox(paths, name)?;
         if let Some(dir) = &dir {
             match std::fs::remove_dir_all(dir) {
@@ -1157,7 +1272,7 @@ pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config,
         }
     } else {
         // Cancel pending sends before an account name can be reused.
-        crate::store::Store::open(paths)?.cancel_schedules(name)?;
+        crate::store::Store::open_index(paths, false)?.cancel_schedules(name)?;
     }
     write_config(&paths.config_file, &text)?;
     Ok((remaining, dir))
@@ -1563,7 +1678,8 @@ mod tests {
         let paths = tmp("google-calendar-only");
         let mut spec = Spec {
             name: "work".into(), email: "me@company.example".into(),
-            google_services: Some(GoogleServices { mail: false, contacts: false, calendars: true }),
+            mail_disabled: true,
+            preset_services: Some(PresetServices { contacts: false, calendars: true }),
             ..Default::default()
         };
         spec.apply_preset(Preset::Google, None).unwrap();
@@ -1584,6 +1700,38 @@ mod tests {
     }
 
     #[test]
+    fn microsoft_setup_enables_only_the_selected_services() {
+        for mail in [false, true] {
+            for contacts in [false, true] {
+                for calendars in [false, true] {
+                    let mut spec = Spec {
+                        name: "work".into(), email: "user@example.org".into(),
+                        mail_disabled: !mail, graph_send: true, graph_receive: true,
+                        preset_services: Some(PresetServices { contacts, calendars }),
+                        ..Default::default()
+                    };
+                    spec.apply_preset(Preset::Microsoft, None).unwrap();
+                    if !(mail || contacts || calendars) {
+                        assert!(spec.to_toml().unwrap_err().to_string().contains("Choose Mail, Contacts, or Calendars"));
+                        continue;
+                    }
+                    let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+                    assert_eq!(cfg.mail_accounts().count(), usize::from(mail));
+                    assert_eq!(crate::addressbook::accounts(&cfg).len(), usize::from(contacts));
+                    assert_eq!(crate::calendar::accounts(&cfg).len(), usize::from(calendars));
+                    let signup = crate::oauth::begin(&cfg.accounts[0], true, &cfg).unwrap();
+                    let url = reqwest::Url::parse(&signup.url).unwrap();
+                    let (_, scope) = url.query_pairs().find(|(k, _)| k == "scope").unwrap();
+                    for (permission, enabled) in [("Mail.ReadWrite", mail), ("Mail.Send", mail), ("Contacts.ReadWrite", contacts), ("Calendars.ReadWrite", calendars)] {
+                        assert_eq!(scope.contains(permission), enabled, "{scope}");
+                    }
+                    assert!(scope.contains("offline_access") && !scope.contains("outlook.office.com"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn generic_jmap_service_choices_survive_account_creation() {
         let mut spec = Spec { name: "work".into(), email: "user@example.org".into(),
             jmap_url: Some("https://mail.example.org".into()), password_cmd: Some("example-command".into()),
@@ -1596,10 +1744,12 @@ mod tests {
             spec.carddav_url = Some("https://contacts.example.org/".into());
             spec.caldav_url = calendars.then(|| "https://calendar.example.org/".into());
             spec.calendar_mail_accounts = vec!["work".into()];
+            spec.mail_disabled = calendars;
             spec.set_jmap_services(native, contacts, calendars).unwrap();
             add(&paths.config_file, &spec).unwrap();
             let cfg = Config::load(&paths.config_file).unwrap();
             let account = cfg.account("work").unwrap();
+            assert_eq!(cfg.mail_accounts().count(), usize::from(!spec.mail_disabled));
             assert_eq!(account.jmap_base(), Some("https://mail.example.org"));
             assert_eq!(account.jmap_contacts(), native);
             assert_eq!(account.dav.as_ref().unwrap().url.as_deref(), (!native).then_some("https://contacts.example.org/"));
@@ -1632,6 +1782,28 @@ mod tests {
         let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
         assert!(crate::addressbook::accounts(&cfg).is_empty() && crate::calendar::accounts(&cfg).is_empty());
         assert!(cfg.accounts[0].jmap_contacts());
+    }
+
+    #[test]
+    fn fastmail_native_calendar_uses_jmap_resource_for_either_mail_protocol() {
+        for jmap_mail in [true, false] {
+            let mut spec = Spec {
+                name: "fastmail".into(), email: "me@example.org".into(), jmap_calendars: true,
+                jmap_url: jmap_mail.then(|| "https://api.fastmail.com".into()), ..Default::default()
+            };
+            spec.apply_preset(Preset::Fastmail, Some("fixture".into())).unwrap();
+            spec.set_fastmail_services(false, false, true).unwrap();
+            let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+            let a = &cfg.accounts[0];
+            assert!(a.jmap_calendars() && a.cal.as_ref().unwrap().url.is_none());
+            assert_eq!(a.jmap_base(), Some("https://api.fastmail.com"));
+            let signin = crate::oauth::begin(a, false, &cfg).unwrap();
+            let url = reqwest::Url::parse(&signin.url).unwrap();
+            let resources: Vec<_> = url.query_pairs().filter(|(k, _)| k == "resource").map(|(_, v)| v).collect();
+            assert!(resources.iter().any(|r| r == "https://api.fastmail.com/jmap/session"));
+            assert!(!resources.iter().any(|r| r == "https://caldav.fastmail.com"));
+            assert!(doctor_plan(&cfg).iter().any(|step| matches!(step.kind, StepKind::JmapCalendars(_))));
+        }
     }
 
     #[test]

@@ -49,6 +49,16 @@ MAN
         /^[^ ]/ { print ".PP" }
         { sub(/^ +/, ""); print }
     '
+    cat <<'MAN'
+.SH EXAMPLES
+Create a local archive in your home directory and copy a message into it.
+The original stays in its mailbox.
+.PP
+.nf
+thurn-cli account add-local Archive "$HOME/Archive" \-\-create
+thurn-cli archive 'message-id@example.org' \-\-to-local Archive \-\-copy
+.fi
+MAN
     files_and_environment
     printf '%s\n' '.SH SEE ALSO' '\fBthurn\fR(1)'
 } > "$OUT/thurn-cli.1"
@@ -66,10 +76,14 @@ thurn \\- mail, calendars, and contacts for the Linux desktop
 .B thurn \-\-screenshot
 .I FILE.png
 .SH DESCRIPTION
-Read mail through IMAP, JMAP, or Microsoft Graph. Manage calendars and tasks
-with CalDAV and contacts with CardDAV. Microsoft Graph also supports calendars
-and contacts. Browse events by day, week, month, or year. The reader blocks remote message content and displays
-link destinations.
+Read mail through IMAP, JMAP, or Microsoft Graph. Create or attach a local
+Maildir to archive messages and their attachments. Moving a message to a local
+archive verifies the complete copy before removing it from the source folder.
+.PP
+Manage contacts through CardDAV, JMAP, or Microsoft Graph. Sync and edit
+calendars through CalDAV, Microsoft Graph, or experimental JMAP calendar support.
+Browse events by day, week, month, or year. The reader blocks remote message
+content and displays link destinations.
 .PP
 Message files and mailto: links open in the running application.
 .SH OPTIONS

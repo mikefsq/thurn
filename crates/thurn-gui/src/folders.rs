@@ -19,9 +19,9 @@ pub const ROLE_CSS: &str = "
 
 const ROLES: [&str; 6] = ["inbox", "drafts", "sent", "archive", "junk", "trash"];
 
-/// Messages dropped on a folder: (folder id, message ids).
 pub type FolderMenuFn = Rc<RefCell<Option<Rc<dyn Fn(Option<i64>, &gtk::Widget, f64, f64)>>>>;
-pub type DropFn = Rc<RefCell<Option<Rc<dyn Fn(i64, Vec<i64>)>>>>;
+/// The negotiated drag action distinguishes Copy from Move.
+pub type DropFn = Rc<RefCell<Option<Rc<dyn Fn(i64, Vec<i64>, bool)>>>>;
 
 /// What thurn puts on a drag of messages (besides .eml files for other programs).
 pub const DRAG_PREFIX: &str = "thurn-messages:";
@@ -132,12 +132,23 @@ impl FolderPane {
             expander.set_child(Some(&row));
             let target = gtk::DropTarget::new(glib::types::Type::STRING, gtk::gdk::DragAction::MOVE | gtk::gdk::DragAction::COPY);
             let (od, r2) = (od.clone(), row.clone());
-            target.connect_drop(move |_, value, _, _| {
+            let preferred = |target: &gtk::DropTarget, _: f64, _: f64| {
+                if target.current_event_state().contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                    gtk::gdk::DragAction::COPY
+                } else {
+                    gtk::gdk::DragAction::MOVE
+                }
+            };
+            target.connect_enter(preferred);
+            target.connect_motion(preferred);
+            target.connect_drop(move |target, value, _, _| {
+                let Some(drag) = target.current_drop().and_then(|drop| drop.drag()) else { return false };
+                let moving = drag.selected_action() == gtk::gdk::DragAction::MOVE;
                 let (Ok(text), Ok(folder)) = (value.get::<String>(), r2.widget_name().parse::<i64>()) else { return false };
                 let Some(ids) = text.strip_prefix(DRAG_PREFIX) else { return false };
-                let ids: Vec<i64> = ids.split(',').filter_map(|x| x.parse().ok()).collect();
+                let Ok(ids) = ids.split(',').map(str::parse).collect::<Result<Vec<i64>, _>>() else { return false };
                 if let Some(f) = od.borrow().clone() {
-                    f(folder, ids);
+                    f(folder, ids, moving);
                 }
                 true
             });

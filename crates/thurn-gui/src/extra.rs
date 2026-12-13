@@ -118,7 +118,9 @@ impl Gui {
     pub(crate) fn folder_delete(self: &Rc<Self>) {
         let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
         let g = Rc::downgrade(self);
-        let detail = format!("{} and the {} messages in it are deleted on the server. This can't be undone.", f.name, f.total);
+        let detail = if self.cfg.local.iter().any(|l| l.name == f.account) {
+            "The local folder must be empty before it can be removed.".to_owned()
+        } else { format!("{} and the {} messages in it are deleted on the server. This can't be undone.", f.name, f.total) };
         confirm(self.window.upcast_ref(), &format!("Delete the folder {}?", f.name), &detail, "Delete Folder", move || {
             if let Some(g) = g.upgrade() {
                 g.folder_cmd(&f.account, FolderOp::Delete { folder: f.name.clone() });
@@ -152,7 +154,7 @@ impl Gui {
 
     pub(crate) fn folder_mark_read(&self) {
         let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
-        match thurn_core::actions::mark_folder_read(&self.store, f.id) {
+        match thurn_core::actions::mark_folder_read(&self.store, &self.paths, &self.cfg, &f.account, &f.name) {
             Ok(n) => {
                 self.set_status(&format!("{}: {n} marked read", f.name), false);
                 self.engine.sync_now();

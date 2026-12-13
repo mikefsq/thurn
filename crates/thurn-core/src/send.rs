@@ -160,7 +160,7 @@ pub async fn transmit(acct: &Account, paths: &Paths, built: &Built) -> Result<Ro
         // Microsoft tenants can disable SMTP authentication. A refusal before submission permits
         // Graph fallback.
         Err((e, _)) if acct.is_microsoft() && sign_in_refused(&e) && !crate::graph_mail::too_big(built) => {
-            log::warn!("{}: Microsoft refused SMTP sign-in ({e}); sending through Microsoft Graph", acct.name);
+            log::warn!(account = acct.name.as_str(); "Microsoft refused SMTP sign-in ({e}); sending through Microsoft Graph");
             crate::graph_mail::send(acct, paths, built)
                 .await
                 .map(|()| Route::Graph)
@@ -212,7 +212,7 @@ pub async fn transmit_and_file(acct: &Account, paths: &Paths, built: &Built) -> 
     if files_copy(acct, route) {
         let store = Store::open(paths)?;
         if store.deliver_local(&acct.name, "sent", &built.sent_copy, store::SEEN)?.is_none() {
-            log::warn!("{}: no Sent folder for the copy of {}", acct.name, built.message_id);
+            log::warn!(account = acct.name.as_str(); "no Sent folder for the copy of {}", built.message_id);
         }
     }
     Ok(())
@@ -407,7 +407,7 @@ async fn discard_recovery(acct: &Account, paths: &Paths, store: &mut Store, (sou
     }
     .await;
     if let Err(e) = result {
-        log::warn!("{}: could not remove the earlier copy of a failed send from Drafts: {e:#}", acct.name);
+        log::warn!(account = acct.name.as_str(); "could not remove the earlier copy of a failed send from Drafts: {e:#}");
     }
 }
 

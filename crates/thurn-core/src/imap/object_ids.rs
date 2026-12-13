@@ -1,0 +1,177 @@
+//! RFC 8474 metadata. async-imap's high-level SELECT and FETCH results omit
+//! these attributes, so consume the parsed responses through the matching tag.
+use super::{Conn, uid_set};
+use anyhow::{Context, Result, ensure};
+use async_imap::imap_proto::{AttributeValue, MailboxDatum, Response, ResponseCode, Status};
+
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub exists: u32,
+    pub uid_validity: Option<u32>,
+    pub highest_modseq: Option<u64>,
+    pub mailbox_id: Option<String>,
+}
+
+pub(crate) struct MessageIds {
+    pub uid: u32,
+    pub email: String,
+    pub thread: Option<String>,
+}
+
+async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>)) -> Result<()> {
+    let tag = conn.run_command(cmd).await?;
+    loop {
+        let data = conn
+            .read_response()
+            .await?
+            .context("IMAP connection closed")?;
+        match data.parsed() {
+            Response::Done {
+                tag: got,
+                status,
+                outcome,
+            } if got == &tag => {
+                ensure!(
+                    *status == Status::Ok,
+                    "IMAP command failed: {status:?} {outcome:?}"
+                );
+                return Ok(());
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => anyhow::bail!("IMAP server closed the session"),
+            resp => visit(resp),
+        }
+    }
+}
+
+pub(crate) async fn select(conn: &mut Conn, name: &str, condstore: bool) -> Result<Selection> {
+    ensure!(!name.contains(['\r', '\n', '\0']), "Invalid mailbox name");
+    let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let opts = if condstore { " (CONDSTORE)" } else { "" };
+    let mut selected = Selection::default();
+    command(conn, &format!("SELECT \"{quoted}\"{opts}"), |r| match r {
+        Response::MailboxData(MailboxDatum::Exists(n)) => selected.exists = *n,
+        Response::Data {
+            status: Status::Ok,
+            outcome,
+        } => match &outcome.code {
+            Some(ResponseCode::UidValidity(n)) => selected.uid_validity = Some(*n),
+            Some(ResponseCode::HighestModSeq(n)) => selected.highest_modseq = Some(*n),
+            None => {
+                // imap-proto returns unrecognised response codes in the information string.
+                if let Some((code, rest)) = outcome
+                    .information
+                    .as_deref()
+                    .and_then(|s| s.split_once(" ("))
+                    && code.eq_ignore_ascii_case("[MAILBOXID")
+                    && let Some((id, _)) = rest.split_once(")]")
+                    && (1..=255).contains(&id.len())
+                    && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                {
+                    selected.mailbox_id = Some(id.to_owned());
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    })
+    .await?;
+    Ok(selected)
+}
+
+pub(crate) async fn fetch(conn: &mut Conn, uids: &[u32]) -> Result<Vec<MessageIds>> {
+    let mut ids = Vec::new();
+    command(
+        conn,
+        &format!("UID FETCH {} (UID EMAILID THREADID)", uid_set(uids)),
+        |r| {
+            let Response::Fetch(_, attrs) = r else { return };
+            let (mut uid, mut email, mut thread) = (None, None, None);
+            for attr in attrs {
+                match attr {
+                    AttributeValue::Uid(n) => uid = Some(*n),
+                    AttributeValue::EmailId(id) => email = Some(id.to_string()),
+                    AttributeValue::ThreadId(id) => thread = id.as_deref().map(str::to_owned),
+                    _ => {}
+                }
+            }
+            if let (Some(uid), Some(email)) = (uid, email)
+                && uids.binary_search(&uid).is_ok()
+            {
+                ids.push(MessageIds { uid, email, thread });
+            }
+        },
+    )
+    .await?;
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn selection_and_fetch_keep_opaque_ids_and_accept_nil_threads() -> Result<()> {
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            for (expected, reply, completion) in [
+                ("LOGIN", "", "OK login"),
+                (
+                    "SELECT \"a\\\"b\" (CONDSTORE)",
+                    "* 3 EXISTS\r\n* OK [UIDVALIDITY 54] epoch\r\n* OK [HIGHESTMODSEQ 78] highest\r\n* OK [MAILBOXID (bOx)] stable\r\n",
+                    "OK selected",
+                ),
+                (
+                    "UID FETCH 4:5 (UID EMAILID THREADID)",
+                    "* 1 FETCH (UID 4 EMAILID (aB) THREADID NIL)\r\n* 2 FETCH (THREADID (T9) UID 5 EMAILID (Ab))\r\n* 3 FETCH (UID 6 FLAGS ())\r\n",
+                    "OK done",
+                ),
+                (
+                    "UID FETCH 4 (UID EMAILID THREADID)",
+                    "* 1 FETCH (UID 4 EMAILID (partial) THREADID NIL)\r\n",
+                    "NO rejected",
+                ),
+            ] {
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                if expected == "LOGIN" {
+                    assert!(cmd.starts_with("LOGIN "));
+                } else {
+                    assert_eq!(cmd, expected);
+                }
+                server
+                    .get_mut()
+                    .write_all(format!("{reply}{tag} {completion}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = async_imap::Client::new(Box::new(client) as Box<dyn crate::imap::Io>);
+        let mut conn = client.login("u", "p").await.map_err(|(e, _)| e)?;
+        let mb = select(&mut conn, "a\"b", true).await?;
+        assert_eq!(
+            (
+                mb.mailbox_id.as_deref(),
+                mb.uid_validity,
+                mb.highest_modseq,
+                mb.exists
+            ),
+            (Some("bOx"), Some(54), Some(78), 3)
+        );
+        let ids = fetch(&mut conn, &[4, 5]).await?;
+        assert_eq!(
+            ids.iter()
+                .map(|i| (i.uid, i.email.as_str(), i.thread.as_deref()))
+                .collect::<Vec<_>>(),
+            [(4, "aB", None), (5, "Ab", Some("T9"))]
+        );
+        assert!(fetch(&mut conn, &[4]).await.is_err());
+        server.await?;
+        Ok(())
+    }
+}

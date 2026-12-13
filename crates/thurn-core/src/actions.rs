@@ -1,8 +1,10 @@
 //! Shared delete, archive, and move operations. Update the server first, then move the
 //! local file to avoid downloading it again. Deleting from Trash is permanent.
 
+pub mod archive;
+
 use crate::Paths;
-use crate::config::Account;
+use crate::config::{Account, Config, LocalMailbox};
 use crate::store::Store;
 use crate::sync::Remote;
 use anyhow::{Context, Result, bail};
@@ -17,6 +19,27 @@ pub enum Target {
     Delete,
 }
 
+impl Target {
+    pub(crate) fn moved_to(&self, name: &str) -> String {
+        match self {
+            Self::Trash => "moved to Trash".into(),
+            Self::Junk => "moved to Spam".into(),
+            Self::Archive => "archived".into(),
+            Self::Delete => "deleted".into(),
+            Self::Folder(_) => format!("moved to {name}"),
+        }
+    }
+}
+
+// Serialize direct commands with the archive worker and account removal. Recheck the
+// attachment under the lock so a settings change cannot redirect an old command.
+fn lock_local(paths: &Paths, local: &LocalMailbox) -> Result<std::fs::File> {
+    let lock = crate::store::lock_account(&paths.data_dir, &local.name)?.context("Local Maildir is busy. Try again when indexing finishes.")?;
+    anyhow::ensure!(Config::load_for_setup(&paths.config_file)?.local.contains(local), "Local Maildir account changed");
+    crate::store::local::validate_root(paths, &local.path)?;
+    Ok(lock)
+}
+
 /// Move new mail from blocked senders to Spam, where the filter can learn from it. Log failures
 /// and continue.
 pub(crate) async fn apply_blocked<R: Remote>(remote: &mut R, store: &mut Store, account: &str) {
@@ -25,13 +48,13 @@ pub(crate) async fn apply_blocked<R: Remote>(remote: &mut R, store: &mut Store, 
         _ => return,
     };
     let Ok(Some((_, junk))) = store.special_folder(account, "junk") else {
-        log::warn!("{account}: blocked sender's mail stays: no Spam folder");
+        log::warn!(account; "blocked sender's mail stays: no Spam folder");
         return;
     };
     for id in ids {
         match apply(remote, store, account, id, &Target::Folder(junk.clone())).await {
-            Ok(_) => log::info!("{account}: mail from a blocked sender moved to {junk}"),
-            Err(e) => log::warn!("{account}: moving blocked mail: {e:#}"),
+            Ok(_) => log::info!(account; "mail from a blocked sender moved to {junk}"),
+            Err(e) => log::warn!(account; "moving blocked mail: {e:#}"),
         }
     }
 }
@@ -115,7 +138,10 @@ pub(crate) async fn folder_op<R: Remote>(remote: &mut R, store: &mut Store, acco
 }
 
 /// Mark local rows read and return the changed count. Wake the syncer to push flags.
-pub fn mark_folder_read(store: &Store, folder: i64) -> Result<usize> {
+pub fn mark_folder_read(store: &Store, paths: &Paths, cfg: &Config, account: &str, name: &str) -> Result<usize> {
+    let local = cfg.local.iter().find(|l| l.name == account);
+    let _lock = local.map(|l| lock_local(paths, l)).transpose()?;
+    let folder = store.folder_named(account, name)?.with_context(|| format!("no folder {name} in {account}"))?;
     let ids = store.unread_in(folder)?;
     for id in &ids {
         store.set_flag(*id, crate::store::SEEN, true)?;
@@ -152,18 +178,34 @@ pub(crate) async fn apply<R: Remote>(remote: &mut R, store: &mut Store, account:
     }
     remote.move_msg(&loc.folder, loc.uid, &to_name).await?;
     store.relocate(id, to_fid)?;
-    Ok(match target {
-        Target::Trash => "moved to Trash".into(),
-        Target::Junk => "moved to Spam".into(),
-        Target::Archive => "archived".into(),
-        Target::Delete => "deleted".into(),
-        Target::Folder(_) => format!("moved to {to_name}"),
-    })
+    Ok(target.moved_to(&to_name))
 }
 
-/// Open a temporary CLI connection for one action.
-pub async fn run(acct: &Account, paths: &Paths, id: i64, target: &Target) -> Result<String> {
+/// Deliver a CLI message to a configured archive using the same checks as drag and drop.
+pub async fn to_local_archive(paths: &Paths, store: &Store, local: &LocalMailbox, folder: &str, id: i64, moving: bool) -> Result<()> {
+    {
+        let _lock = lock_local(paths, local)?;
+        store.scan_local(local)?;
+    }
+    let destination = store.folders()?.into_iter()
+        .find(|f| f.account == local.name && f.name == folder)
+        .with_context(|| format!("No folder {folder} in {}", local.name))?;
+    let row = store.row(id)?.context("Source message disappeared")?;
+    archive::ArchiveTransfer { paths, store, destination: &destination, archive: local, moving }
+        .transfer(&row).await?;
+    let _lock = lock_local(paths, local).context("Message saved. Run sync to update the archive index")?;
+    store.scan_local(local).context("Message saved. Run sync to update the archive index")?;
+    Ok(())
+}
+
+/// Apply a CLI action to the indexed message in its owning mailbox.
+pub async fn run(cfg: &Config, paths: &Paths, account: &str, id: i64, target: &Target) -> Result<String> {
     let mut store = Store::open(paths)?;
+    if let Some(local) = cfg.local.iter().find(|l| l.name == account) {
+        let _lock = lock_local(paths, local)?;
+        return store.local_move(local, id, target);
+    }
+    let acct = cfg.account(account)?;
     if acct.receives_graph() {
         let mut r = crate::graph_inbox::GraphRemote::connect(acct, paths).await?;
         apply(&mut r, &mut store, &acct.name, id, target).await
@@ -265,8 +307,21 @@ pub async fn set_subscriptions(acct: &Account, paths: &Paths, changes: &[(Server
 }
 
 /// Refresh the folder listing after a successful CLI operation.
-pub async fn run_folder(acct: &Account, paths: &Paths, op: &FolderOp) -> Result<String> {
+pub async fn run_folder(cfg: &Config, paths: &Paths, account: &str, op: &FolderOp) -> Result<String> {
     let mut store = Store::open(paths)?;
+    if let Some(local) = cfg.local.iter().find(|l| l.name == account) {
+        let _lock = lock_local(paths, local)?;
+        store.scan_local(local)?;
+        store.local_folder_action(local, op)?;
+        store.scan_local(local)?;
+        return Ok(match op {
+            FolderOp::Create { name, .. } => format!("created {name}"),
+            FolderOp::Rename { folder, name } => format!("renamed {folder} to {name}"),
+            FolderOp::Delete { folder } => format!("deleted the folder {folder}"),
+            FolderOp::Empty { folder } => format!("emptied {folder}"),
+        });
+    }
+    let acct = cfg.account(account)?;
     if acct.receives_graph() {
         let mut r = crate::graph_inbox::GraphRemote::connect(acct, paths).await?;
         folder_op(&mut r, &mut store, &acct.name, op).await

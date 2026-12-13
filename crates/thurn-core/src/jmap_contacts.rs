@@ -7,135 +7,16 @@ use crate::{
     store::Store,
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use crate::jmap::collections::{CollectionApi, array, field, revision};
 use calcard::{jscontact::JSContact, vcard::VCard};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use thurn_dav::vcard::Card;
 
 const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 const STATE: &str = "jmap.contacts.snapshot";
 
-struct Contacts {
-    http: reqwest::Client,
-    api: String,
-    account: String,
-    page: usize,
-}
-
-impl Contacts {
-    async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
-        let client = crate::jmap::session(acct, paths).await?;
-        let session = client.session();
-        let account = session.primary_accounts().find(|(cap, _)| cap.as_str() == CONTACTS)
-            .map(|(_, id)| id.clone()).context("JMAP session has no primary contacts account; allow contacts access and sign in again")?;
-        let api = reqwest::Url::parse(session.api_url())?;
-        let base = reqwest::Url::parse(acct.jmap_base().context("No JMAP server")?)?;
-        // The authenticated session can advertise a regional HTTPS API host.
-        ensure!(
-            api.origin() == base.origin()
-                || (base.scheme() == "https"
-                    && api.scheme() == "https"
-                    && api.username().is_empty()
-                    && api.password().is_none()),
-            "Unexpected origin for JMAP contacts API"
-        );
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(client.timeout())
-            .default_headers(client.headers().clone())
-            .build()?;
-        let page = session
-            .core_capabilities()
-            .context("Missing JMAP core capabilities")?
-            .max_objects_in_get()
-            .clamp(1, 256);
-        Ok(Self {
-            http,
-            api: api.into(),
-            account,
-            page,
-        })
-    }
-
-    async fn call(&self, method: &str, mut args: Value) -> Result<Value> {
-        args["accountId"] = json!(self.account);
-        let body = json!({"using":["urn:ietf:params:jmap:core", CONTACTS], "methodCalls":[[method,args,"c"]]});
-        let res: Value = self
-            .http
-            .post(&self.api)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let response = &res["methodResponses"][0];
-        ensure!(response[2] == "c", "Missing {method} response");
-        if response[0] == "error" {
-            bail!(
-                "{method}: {}",
-                response[1]["type"].as_str().unwrap_or("unknown JMAP error")
-            );
-        }
-        ensure!(
-            response[0] == method && response[1]["accountId"] == self.account.as_str(),
-            "Unexpected {method} response"
-        );
-        Ok(response[1].clone())
-    }
-
-    async fn cards(&self, state: &str) -> Result<Vec<Value>> {
-        let mut cards = vec![];
-        let mut seen = HashSet::new();
-        let mut query_state = None;
-        loop {
-            let query = self
-                .call(
-                    "ContactCard/query",
-                    json!({"position":cards.len(), "limit":self.page}),
-                )
-                .await?;
-            let now = field(&query, "queryState")?;
-            ensure!(
-                query_state.get_or_insert_with(|| now.to_owned()) == now,
-                "Address book changed during listing; retry sync"
-            );
-            let ids = array(&query, "ids")?;
-            if ids.is_empty() {
-                break;
-            }
-            ensure!(
-                query["position"].as_u64() == Some(cards.len() as u64),
-                "Unexpected contact query position"
-            );
-            let mut pending = HashSet::new();
-            for id in ids {
-                let id = id.as_str().context("Invalid contact ID")?;
-                ensure!(seen.insert(id.to_owned()), "Repeated contact ID in query");
-                pending.insert(id);
-            }
-            let page = self.call("ContactCard/get", json!({"ids":ids})).await?;
-            ensure!(
-                field(&page, "state")? == state,
-                "Contacts changed during sync; retry sync"
-            );
-            for card in array(&page, "list")? {
-                ensure!(
-                    pending.remove(field(card, "id")?),
-                    "Unexpected card in ContactCard/get"
-                );
-                cards.push(card.clone());
-            }
-            ensure!(
-                pending.is_empty(),
-                "Contact disappeared during sync; retry sync"
-            );
-        }
-        Ok(cards)
-    }
-
+impl CollectionApi {
     async fn current(&self, entry: &Entry) -> Result<(Value, String)> {
         let res = self
             .call("ContactCard/get", json!({"ids":[entry.url]}))
@@ -149,21 +30,6 @@ impl Contacts {
         );
         Ok((card.clone(), field(&res, "state")?.into()))
     }
-}
-
-fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
-    v[k].as_str().with_context(|| format!("Missing JMAP {k}"))
-}
-
-fn array<'a>(v: &'a Value, k: &str) -> Result<&'a Vec<Value>> {
-    v[k].as_array()
-        .with_context(|| format!("Missing JMAP {k} list"))
-}
-
-fn revision(card: &Value) -> String {
-    let mut canonical = card.clone();
-    canonical.sort_all_objects();
-    URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.to_string().as_bytes()))
 }
 
 fn as_vcard(card: &Value) -> Result<String> {
@@ -194,12 +60,12 @@ fn as_js(card: &Card) -> Result<Value> {
 }
 
 pub(crate) async fn test(acct: &Account, paths: &Paths) -> Result<usize> {
-    let c = Contacts::connect(acct, paths).await?;
+    let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
     Ok(array(&c.call("AddressBook/get", json!({})).await?, "list")?.len())
 }
 
 pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
-    let c = Contacts::connect(acct, paths).await?;
+    let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
     let store = Store::open(paths)?;
     let previous = store.state(&acct.name, STATE)?;
     let books = c.call("AddressBook/get", json!({})).await?;
@@ -209,7 +75,7 @@ pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     if previous.as_ref() == Some(&stamp) {
         return Ok(0);
     }
-    let cards = c.cards(state).await?;
+    let cards = c.snapshot("ContactCard", state).await?;
     store.transaction(|s| {
         ensure!(
             s.state(&acct.name, STATE)? == previous,
@@ -302,7 +168,7 @@ pub(crate) async fn save(
     entry: Option<&Entry>,
     card: &Card,
 ) -> Result<String> {
-    let c = Contacts::connect(acct, paths).await?;
+    let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
     let mut new = as_js(card)?;
     let id = if let Some(e) = entry {
         let (_, state) = c.current(e).await?;
@@ -333,7 +199,7 @@ pub(crate) async fn save(
 }
 
 pub(crate) async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Result<()> {
-    let c = Contacts::connect(acct, paths).await?;
+    let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
     let (card, state) = c.current(entry).await?;
     let memberships = card["addressBookIds"]
         .as_object()

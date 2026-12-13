@@ -3,7 +3,8 @@ use crate::maildir;
 
 #[derive(Default)]
 pub(crate) struct Server {
-    moves: Vec<(String, u32, String)>,
+    pub(crate) moves: Vec<(String, u32, String)>,
+    pub(crate) message: Vec<u8>,
     uploads: Vec<Vec<u8>>,
     disconnect: bool,
 }
@@ -50,7 +51,8 @@ impl Remote for Server {
         unreachable!()
     }
     async fn fetch_message(&mut self, _: &str, _: i64, _: u32) -> Result<Vec<u8>> {
-        unreachable!()
+        anyhow::ensure!(!self.message.is_empty(), "unexpected fetch");
+        Ok(self.message.clone())
     }
 }
 

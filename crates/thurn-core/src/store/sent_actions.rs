@@ -143,7 +143,7 @@ impl Store {
                                 Ok(0) => break,
                                 Ok(_) => dirty.store(true, std::sync::atomic::Ordering::Relaxed),
                                 Err(e) => {
-                                    log::warn!("Sent header index for {account}: {e:#}");
+                                    log::warn!(account = account.as_str(); "Sent header index: {e:#}");
                                     break;
                                 }
                             }

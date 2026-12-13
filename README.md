@@ -1,8 +1,8 @@
 # Thurn
 
-Thurn is a Linux mail, calendar, and contacts client with a GTK4 desktop app that stores mail in maildir format, and indexes all email with SQLite to enable fast offline searches. It supports IMAP, CalDAV, CardDAV, JMAP and Microsoft Graph.
+Thurn is a GTK4 Linux mail, calendar, and contacts client that stores mail in maildir format, and indexes all email with SQLite to enable fast offline searches. It supports IMAP, CalDAV, CardDAV, JMAP and Microsoft Graph.
 
-The calendar integration works with CalDAV and Microsoft Graph. So regular CalDAV, Google Calendar and Microsoft calendars are all supported together.
+The calendar integration works with CalDAV and Microsoft Graph, with experimental JMAP calendar sync and editing. So regular CalDAV, Google Calendar and Microsoft calendars are all supported together.
 
 Thurn is privacy focused. It renders HTML mail without remote images and scripts in text format. It displays URLs for inspection before allowing copying or opening in a browser. It can use ClamAV to scan attachments, and can filter spam locally with Bogofilter. It also supports OpenPGP or S/MIME. 
 
@@ -18,12 +18,7 @@ On Debian 13, install the native build dependencies with:
 sudo apt install build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libgpgme-dev libclang-dev clang mold
 ```
 
-See the [Gentoo ebuild](packaging/gentoo/mail-client/thurn/thurn-9999.ebuild) for Gentoo package names. Build the release binaries with:
-
-
-## Build and Install with Cargo
-
-From the repository root
+See the [Gentoo ebuild](packaging/gentoo/mail-client/thurn/thurn-9999.ebuild) for Gentoo package names. From the repository root, build with
 
 ```sh
 cargo build --release --locked --workspace

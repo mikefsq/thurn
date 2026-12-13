@@ -154,12 +154,14 @@ pub fn accounts(cfg: &Config) -> Vec<Account> {
 }
 
 pub(crate) async fn client(acct: &Account, paths: &Paths) -> Result<Client> {
+    anyhow::ensure!(!acct.jmap_calendars(), "This operation requires CalDAV");
     let Some(dav) = &acct.cal else { bail!("account {} has no calendars turned on", acct.name) };
     crate::addressbook::client_for(acct, paths, dav, Kind::Calendars).await
 }
 
 /// Return the number of changed calendar objects.
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
+    if acct.jmap_calendars() { return crate::jmap_calendar::sync(acct, paths).await; }
     if crate::graph_calendar::uses_graph(acct) {
         return crate::graph_calendar::sync(acct, paths).await;
     }
@@ -180,7 +182,7 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
             }
         }
         // A delegation lookup failure must preserve the existing delegated calendars.
-        Err(e) => log::warn!("{}: delegated calendars could not be listed, keeping them as they were: {e:#}", acct.name),
+        Err(e) => log::warn!(account = acct.name.as_str(); "delegated calendars could not be listed, keeping them as they were: {e:#}"),
     }
     let store = Store::open(paths)?;
     let mut keep = if delegated.is_err() { keep_delegated(&store.calendars()?, &acct.name, &mut found) } else { vec![] };
@@ -214,6 +216,7 @@ fn keep_delegated(cached: &[crate::store::CalendarRow], account: &str, found: &m
 
 
 pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str, color: &str) -> Result<()> {
+    if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, None, name, color, false).await; }
     if crate::graph_calendar::uses_graph(acct) {
         return crate::graph_calendar::create_calendar(acct, paths, name).await;
     }
@@ -224,6 +227,7 @@ pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str, color: &
 
 /// Empty fields leave the existing name or color unchanged.
 pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
+    if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), name, color, false).await; }
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::rename_calendar(acct, paths, cal, name, color).await;
     }
@@ -236,6 +240,7 @@ pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &
 
 /// Deletion removes the collection and its contents on the server.
 pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
+    if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), "", "", true).await; }
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::delete_calendar(acct, paths, cal).await;
     }
@@ -1307,6 +1312,7 @@ pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> 
     root.set_raw("VERSION", &[], "2.0");
     root.set_raw("PRODID", &[], "-//thurn//calendar//EN");
     root.children.push(ev);
+    if acct.jmap_calendars() { return crate::jmap_calendar::put(acct, paths, cal, &root, None, None).await; }
     let c = client(acct, paths).await?;
     let url = c.new_url(Kind::Calendars, &cal.url, &uid)?;
     let data = root.to_string();
@@ -1328,6 +1334,7 @@ pub(crate) async fn put_back(acct: &Account, paths: &Paths, cal: &Calendar, o: &
         return crate::graph_calendar::put_ical(acct, paths, cal, &root, Some(o)).await.map(|_| ());
     }
     no_scheduling(&mut root);
+    if acct.jmap_calendars() { return crate::jmap_calendar::put(acct, paths, cal, &root, Some(o), None).await.map(|_| ()); }
     let c = client(acct, paths).await?;
     let data = root.to_string();
     let etag = c.put(Kind::Calendars, &o.url, &data, Some(&o.etag)).await?;
@@ -1432,7 +1439,12 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
     no_scheduling(&mut root);
     let data = root.to_string();
     // Write the destination before removing the source so a failed move preserves the event.
-    let url = if crate::graph_calendar::is_graph(to) {
+    if from_acct.jmap_calendars() && to_acct.jmap_calendars() && from.account == to.account {
+        return crate::jmap_calendar::put(to_acct, paths, to, &root, Some(o), Some(from)).await;
+    }
+    let url = if to_acct.jmap_calendars() {
+        crate::jmap_calendar::put(to_acct, paths, to, &root, None, None).await?
+    } else if crate::graph_calendar::is_graph(to) {
         crate::graph_calendar::put_ical(to_acct, paths, to, &root, None).await.with_context(|| format!("adding it to {}", to.name))?
     } else {
         let tc = client(to_acct, paths).await?;
@@ -1441,18 +1453,7 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
         store_after_put(&tc, paths, to, &url, etag, &data).await?;
         url
     };
-    let removed = if crate::graph_calendar::is_graph(from) {
-        crate::graph_calendar::delete(from_acct, paths, o).await
-    } else {
-        async {
-            let fc = client(from_acct, paths).await?;
-            fc.delete(&o.url, Some(&o.etag)).await?;
-            Store::open(paths)?.delete_event(o.calendar, &o.url)?;
-            Ok(())
-        }
-        .await
-    };
-    removed.with_context(|| format!("it is now in {} too, but removing it from {} failed", to.name, from.name))?;
+    delete(from_acct, paths, from, o).await.with_context(|| format!("it is now in {} too, but removing it from {} failed", to.name, from.name))?;
     Ok(url)
 }
 
@@ -1679,7 +1680,9 @@ pub async fn update_following(acct: &Account, paths: &Paths, cal: &Calendar, o: 
     let edit = Edit { repeat: rules.successor, ..e.clone() };
     let uid = crate::store::digest(format!("{}\0{}\0{instance}", o.url, occ.uid).as_bytes());
     let root = successor_root(o, &occ.uid, instance, &uid, &edit, e.repeat == Repeat::Never, rules.next_slot)?;
-    if graph {
+    if acct.jmap_calendars() {
+        crate::jmap_calendar::create_successor(acct, paths, cal, o, &root).await?;
+    } else if graph {
         crate::graph_calendar::create_successor(acct, paths, cal, o, &edit, &root, instance).await?;
     } else {
         let c = client(acct, paths).await?;
@@ -1779,6 +1782,9 @@ pub async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -
     }
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::delete(acct, paths, o).await;
+    }
+    if acct.jmap_calendars() {
+        return crate::jmap_calendar::delete(acct, paths, cal, o).await;
     }
     let c = client(acct, paths).await?;
     c.delete(&o.url, Some(&o.etag)).await?;
@@ -1913,6 +1919,8 @@ pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str)
             anyhow::ensure!(!(crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o)),
                 "This meeting is already managed by Microsoft 365");
             put_back(&acct, paths, cal, o, one).await?;
+        } else if acct.jmap_calendars() {
+            crate::jmap_calendar::put(&acct, paths, cal, &one, None, None).await?;
         } else if crate::graph_calendar::is_graph(cal) {
             crate::graph_calendar::put_ical(&acct, paths, cal, &one, None).await?;
         } else {

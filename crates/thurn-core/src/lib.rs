@@ -35,6 +35,7 @@ pub mod imap;
 pub mod invite;
 pub mod jmap;
 mod jmap_contacts;
+mod jmap_calendar;
 pub mod maildir;
 pub mod oauth;
 pub mod partial;
@@ -134,6 +135,10 @@ impl Paths {
     }
 
     pub(crate) fn read_mail_roots(&self) -> anyhow::Result<std::collections::HashMap<String, PathBuf>> {
+        Ok(self.mail_locations()?.0)
+    }
+
+    pub(crate) fn mail_locations(&self) -> anyhow::Result<(std::collections::HashMap<String, PathBuf>, Vec<config::LocalMailbox>)> {
         #[derive(serde::Deserialize)]
         struct A {
             name: String,
@@ -143,15 +148,17 @@ impl Paths {
         struct Only {
             #[serde(default, rename = "account")]
             accounts: Vec<A>,
+            #[serde(default)]
+            local: Vec<config::LocalMailbox>,
         }
         let cfg: Only = toml::from_str(&std::fs::read_to_string(&self.config_file)?)?;
-        Ok(cfg.accounts
+        Ok((cfg.accounts
             .into_iter()
             .map(|a| {
                 let root = a.mail_dir.filter(|d| !d.trim().is_empty()).map(|d| expand_home(d.trim())).unwrap_or_else(|| self.mail());
                 (a.name, root)
             })
-            .collect())
+            .collect(), cfg.local))
     }
     /// Calendar invites land here as plain .ics files for a calendar app to pick up.
     pub fn invites(&self) -> PathBuf {

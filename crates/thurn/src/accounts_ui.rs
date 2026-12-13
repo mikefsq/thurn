@@ -128,7 +128,7 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
             println!("{}  {} — {} ({})", d.name, d.kind.label(), d.url, d.user);
         }
     }
-    let Some(cfg) = cfg.filter(|c| !c.accounts.is_empty() || !c.dav.is_empty()) else {
+    let Some(cfg) = cfg.filter(|c| !c.accounts.is_empty() || !c.dav.is_empty() || !c.local.is_empty()) else {
         println!("No accounts configured. Run thurn-cli account add you@example.com to add one.");
         return Ok(());
     };
@@ -137,6 +137,10 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
         let entry = counts.entry(folder.account).or_default();
         entry.0 += folder.total;
         entry.1 += folder.unread;
+    }
+    for archive in &cfg.local {
+        let (total, unread) = counts.get(&archive.name).copied().unwrap_or_default();
+        println!("{}  Local Maildir — {} ({total} messages, {unread} unread)", archive.name, archive.path.display());
     }
     for a in &cfg.accounts {
         let auth = match &a.auth {
@@ -201,7 +205,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         graph_send: false,
         graph_receive: false,
         microsoft_tenant: None,
-        google_services: None,
+        preset_services: None,
         imap_port: args.get("imap-port").map(|p| p.parse()).transpose()?,
         smtp_port: args.get("smtp-port").map(|p| p.parse()).transpose()?,
         imap_security: args.get("imap-security").map(|s| security(&s)).transpose()?,
@@ -209,6 +213,8 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         jmap_url: args.get("jmap-url"),
         api_token: false,
         jmap_contacts: false,
+        jmap_calendars: args.has("jmap-calendars"),
+        mail_disabled: false,
         contacts_disabled: false,
         calendars_disabled: false,
         carddav_url: args.get("carddav-url"),
@@ -284,10 +290,14 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
             spec.password_cmd = Some(cmd);
         }
     }
+    let checked = spec.jmap_calendars && !args.has("no-test") && (spec.oauth.is_none() || interactive());
+    let grant = if checked { accounts::check_new_jmap_calendar(paths, &spec)? } else { None };
     let cfg = accounts::add(&paths.config_file, &spec)?;
     println!("Added account {:?} to {}", spec.name, paths.config_file.display());
     let acct = cfg.account(&spec.name)?;
-    if spec.oauth.is_some() {
+    if let Some(grant) = grant {
+        grant.store(acct, paths)?;
+    } else if spec.oauth.is_some() {
         if interactive() && yes("Sign in now?", true) {
             thurn_core::oauth::authorize(acct, paths, false)?;
         } else {
@@ -303,12 +313,16 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
 
 pub fn remove(paths: &Paths, args: &Args) -> Result<Config> {
     let name = args.positional.first().context("which account? thurn-cli account remove NAME [--purge]")?;
-    let purge = args.has("purge") || (interactive() && !args.has("force") && yes("Also delete its local mail, index and sign-in token? (the server is not touched)", false));
+    let cfg = Config::load_for_setup(&paths.config_file)?;
+    let local = cfg.local.iter().find(|l| l.name == *name);
+    let purge = local.is_none() && (args.has("purge") || (interactive() && !args.has("force") && yes("Also delete its local mail, index and sign-in token? (the server is not touched)", false)));
     if interactive() && !args.has("force") && !yes(&format!("Remove account {name:?} from the config?"), false) {
         bail!("canceled");
     }
     let (cfg, dir) = accounts::remove_account(paths, name, purge)?;
-    if purge {
+    if let Some(local) = local {
+        println!("Detached {name:?}. Mail is retained in {}.", local.path.display());
+    } else if purge {
         println!("Removed {name:?} and its local data.");
     } else if let Some(dir) = dir {
         println!("Removed {name:?}. Local mail retained. Configured Maildir: {}", dir.display());
@@ -321,10 +335,20 @@ pub fn remove(paths: &Paths, args: &Args) -> Result<Config> {
 /// Check every selected account and return an error if any probe fails.
 pub fn test(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<()> {
     if let Some(n) = name {
-        anyhow::ensure!(cfg.accounts.iter().any(|a| a.name == n) || cfg.dav.iter().any(|a| a.name == n), "no account named {n:?}");
+        anyhow::ensure!(cfg.accounts.iter().any(|a| a.name == n) || cfg.dav.iter().any(|a| a.name == n) || cfg.local.iter().any(|a| a.name == n), "no account named {n:?}");
     }
     let mut failed = 0;
     let mut checked = 0;
+    for archive in cfg.local.iter().filter(|l| name.is_none_or(|n| n == l.name)) {
+        checked += 1;
+        match thurn_core::store::local::validate_root(paths, &archive.path) {
+            Ok(()) => println!("{}: ok    Maildir {}", archive.name, archive.path.display()),
+            Err(error) => {
+                failed += 1;
+                println!("{}: FAIL  Maildir: {error}", archive.name);
+            }
+        }
+    }
     for step in accounts::doctor_plan(cfg).into_iter().filter(|s| name.is_none_or(|n| n == s.account)) {
         let check = thurn_core::send::block_on(step.run(paths));
         checked += 1;
@@ -348,7 +372,8 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
     let tail = rest.get(1..).unwrap_or_default();
     let args = match sub {
         "add" => parse_args(tail, &["email", "name", "display-name", "user", "provider", "client-id", "client-secret",
-            "incoming", "jmap-url", "carddav-url", "caldav-url", "auth", "password", "password-cmd", "imap-host", "smtp-host", "imap-port", "smtp-port", "imap-security", "smtp-security"], &["no-test"], 1)?,
+            "incoming", "jmap-url", "carddav-url", "caldav-url", "auth", "password", "password-cmd", "imap-host", "smtp-host", "imap-port", "smtp-port", "imap-security", "smtp-security"], &["no-test", "jmap-calendars"], 1)?,
+        "add-local" => parse_args(tail, &[], &["create"], 2)?,
         "add-dav" => parse_args(tail, &["password", "password-cmd", "oauth-account"], &[], 4)?,
         "remove" | "rm" => parse_args(tail, &[], &["purge", "force"], 1)?,
         "test" => parse_args(tail, &[], &[], 1)?,
@@ -357,10 +382,21 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
     match sub {
         "list" => list(cfg, paths),
         "add" => add(paths, &args).map(|_| ()),
+        "add-local" => {
+            let [name, dir] = args.positional.as_slice() else { bail!("thurn-cli account add-local NAME PATH [--create]") };
+            let path = std::path::absolute(dir)?;
+            if args.has("create") {
+                accounts::create_local(paths, name, &path)?;
+            } else {
+                accounts::add_local(paths, name, &path)?;
+            }
+            println!("Attached {name:?} at {}.", path.display());
+            Ok(())
+        }
         "add-dav" => add_dav(paths, &args),
         "remove" | "rm" => remove(paths, &args).map(|_| ()),
         "test" => test(cfg.context("no config")?, paths, args.positional.first().map(String::as_str)),
-        _ => bail!("thurn-cli account list | add [EMAIL] | add-dav NAME carddav|caldav URL USER [...] | remove NAME [--purge] | test [NAME]"),
+        _ => bail!("thurn-cli account list | add [EMAIL] | add-local NAME PATH [--create] | add-dav NAME carddav|caldav URL USER [...] | remove NAME [--purge] | test [NAME]"),
     }
 }
 

@@ -41,8 +41,11 @@ Messages
   thurn-cli edit MESSAGE-ID                Resume a draft or edit a message as new
   thurn-cli delete MESSAGE-ID              Move to Trash. Deleting from Trash is permanent.
   thurn-cli archive MESSAGE-ID             Move to Archive
+  thurn-cli archive MESSAGE-ID --to-local ACCOUNT [--folder FOLDER] [--copy]
+    Move the complete message to a local Maildir (default folder INBOX). Use --copy to keep the source.
   thurn-cli move MESSAGE-ID FOLDER         Move within the same account
-  thurn-cli tag MESSAGE-ID +NAME|-NAME...  Add or remove tags locally and sync changes to the server
+    For delete, archive, and move, use --local-id NUMBER in place of MESSAGE-ID to select an exact copy.
+  thurn-cli tag [--local-id] ID +NAME|-NAME...  Add or remove tags. Local Maildir tags stay in the index.
   thurn-cli attachments MESSAGE-ID [--save N [DIR]] [--open N]
   thurn-cli show [--text|--html] MESSAGE-ID
     Print message text, signature and encryption status, and link destinations.
@@ -55,7 +58,7 @@ Folders and rules
   thurn-cli folder list [ACCOUNT]           List cached folders with unread and total counts
   thurn-cli folder new ACCOUNT NAME [--in FOLDER]
   thurn-cli folder rename ACCOUNT FOLDER NEWNAME
-  thurn-cli folder delete ACCOUNT FOLDER          Delete a folder with no subfolders
+  thurn-cli folder delete ACCOUNT FOLDER          Delete a folder with no subfolders. Local folders must also be empty.
   thurn-cli folder empty ACCOUNT FOLDER           Permanently empty Trash or Spam
   thurn-cli folder read ACCOUNT FOLDER            Mark all messages as read
   thurn-cli folder subscriptions ACCOUNT          List server folders ([x] means subscribed)
@@ -70,14 +73,16 @@ Accounts and keys
   thurn-cli account add [EMAIL] [OPTIONS]  Prompt for missing account details in a terminal
     --name NAME  --display-name NAME  --user USER  --provider microsoft|google|fastmail|other
     --incoming imap|jmap|graph  --jmap-url HTTPS_BASE_URL  --auth password|token|oauth
-    --carddav-url URL  --caldav-url URL
+    --carddav-url URL  --caldav-url URL | --jmap-calendars (experimental)
     --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
     --smtp-host HOST|none  --smtp-port PORT  --smtp-security tls|starttls|plain
     --client-id ID  --client-secret SECRET  --password-cmd COMMAND | --password PASSWORD  --no-test
     Fastmail OAuth uses Thurn’s registration. Override it with --client-id ID.
+  thurn-cli account add-local NAME PATH [--create]  Attach a Maildir or create one in a new or empty directory
   thurn-cli account add-dav NAME carddav|caldav URL USER
     [--password-cmd C | --password P | --oauth-account MAILACCOUNT]
-  thurn-cli account remove NAME [--purge]  Remove the account. Use --purge to delete local data.
+  thurn-cli account remove NAME [--purge]  Remove an account and optionally delete its cached mail.
+    Removing a local Maildir detaches it and clears its index. Its files stay on disk, including with --purge.
   thurn-cli account keyring                Move passwords from config.toml to the keyring
   thurn-cli account test [NAME]            Test the configured mail, contact, and calendar services
   thurn-cli export FILE                    Encrypt configuration and sign-in tokens with a passphrase
@@ -221,13 +226,16 @@ fn run() -> Result<()> {
         },
         Some("tag") => {
             let cfg = Config::load(&paths.config_file)?;
-            let (Some(msgid), true) = (args.get(1), args.len() > 2) else { bail!("{USAGE}") };
+            let opts = accounts_ui::parse_args(&args[1..], &[], &["local-id"], usize::MAX)?;
+            let [msgid, changes @ ..] = opts.positional.as_slice() else { bail!("{USAGE}") };
+            anyhow::ensure!(!changes.is_empty(), "Provide at least one +NAME or -NAME");
             let store = Store::open(&paths)?;
-            let (id, account) = store.find_message_id(msgid)?.ok_or_else(|| anyhow::anyhow!("no message with Message-ID {msgid}"))?;
-            let acct = cfg.account(&account)?;
+            let (id, account) = if opts.has("local-id") { local_record(&store, msgid)? } else { store.message_for_action(msgid)? };
+            let local = cfg.local.iter().any(|l| l.name == account);
+            let acct = if local { None } else { Some(cfg.account(&account)?) };
             let tags = cfg.tags();
-            let mut changes = Vec::new();
-            for a in &args[2..] {
+            let mut edits = Vec::new();
+            for a in changes {
                 let (on, name) = if let Some(n) = a.strip_prefix('+') {
                     (true, n)
                 } else if let Some(n) = a.strip_prefix('-') {
@@ -240,12 +248,12 @@ fn run() -> Result<()> {
                     .find(|t| t.name.eq_ignore_ascii_case(name) || t.keyword() == name)
                     .ok_or_else(|| anyhow::anyhow!("no tag {name:?} (tags: {})", tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")))?;
                 let keyword = tag.keyword();
-                if on {
+                if on && let Some(acct) = acct {
                     acct.validate_keyword(&keyword)?;  // Allow removal of legacy keywords even when adding them would be rejected.
                 }
-                changes.push((keyword, on));
+                edits.push((keyword, on));
             }
-            for (keyword, on) in changes {
+            for (keyword, on) in edits {
                 store.set_keyword(id, &keyword, on)?;
             }
             println!("tags: {}", store.row(id)?.map(|r| r.keywords).unwrap_or_default());
@@ -271,16 +279,35 @@ fn run() -> Result<()> {
         Some(cmd @ ("delete" | "archive" | "move")) => {
             use thurn_core::actions::{self, Target};
             let cfg = Config::load(&paths.config_file)?;
-            let Some(msgid) = args.get(1) else { bail!("{USAGE}") };
+            let opts = if cmd == "archive" {
+                accounts_ui::parse_args(&args[1..], &["to-local", "folder"], &["local-id", "copy"], 1)?
+            } else {
+                accounts_ui::parse_args(&args[1..], &[], &["local-id"], if cmd == "move" { 2 } else { 1 })?
+            };
+            let msgid = opts.positional.first().context(USAGE)?;
             let target = match cmd {
                 "delete" => Target::Trash,
                 "archive" => Target::Archive,
-                _ => Target::Folder(args.get(2).cloned().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?),
+                _ => Target::Folder(opts.positional.get(1).context(USAGE)?.clone()),
             };
             let store = Store::open(&paths)?;
-            let (id, account) = store.find_message_id(msgid)?.ok_or_else(|| anyhow::anyhow!("no message with Message-ID {msgid}"))?;
+            let (id, account) = if opts.has("local-id") {
+                local_record(&store, msgid)?
+            } else {
+                store.message_for_action(msgid)?
+            };
+            if let Some(name) = opts.get("to-local") {
+                let local = cfg.local.iter().find(|l| l.name == name)
+                    .with_context(|| format!("No local Maildir account named {name}"))?;
+                let folder = opts.get("folder").unwrap_or_else(|| "INBOX".into());
+                let moving = !opts.has("copy");
+                thurn_core::send::block_on(actions::to_local_archive(&paths, &store, local, &folder, id, moving))?;
+                println!("{} to {name}/{folder}", if moving { "moved" } else { "copied" });
+                return Ok(());
+            }
+            anyhow::ensure!(!opts.has("copy") && opts.get("folder").is_none(), "--copy and --folder require --to-local");
             drop(store);
-            let msg = thurn_core::send::block_on(actions::run(cfg.account(&account)?, &paths, id, &target))?;
+            let msg = thurn_core::send::block_on(actions::run(&cfg, &paths, &account, id, &target))?;
             println!("{msg}");
             Ok(())
         }
@@ -296,7 +323,8 @@ fn run() -> Result<()> {
             use thurn_core::actions::{self, FolderOp};
             let cfg = Config::load(&paths.config_file)?;
             let arg = |i: usize| args.get(i).cloned().ok_or_else(|| anyhow::anyhow!("{USAGE}"));
-            let acct = cfg.account(&arg(2)?)?;
+            let account = arg(2)?;
+            let local = cfg.local.iter().any(|l| l.name == account);
             let op = match args.get(1).map(String::as_str) {
                 Some("new") => FolderOp::Create {
                     name: arg(3)?,
@@ -307,13 +335,15 @@ fn run() -> Result<()> {
                 Some("empty") => {
                     let folder = arg(3)?;
                     let store = Store::open(&paths)?;
-                    let special = store.folders()?.into_iter().find(|f| f.account == acct.name && f.name == folder).and_then(|f| f.special);
+                    let special = store.folders()?.into_iter().find(|f| f.account == account && f.name == folder).and_then(|f| f.special);
                     if !matches!(special.as_deref(), Some("trash" | "junk")) {
                         bail!("only Trash and Spam folders can be emptied");
                     }
                     FolderOp::Empty { folder }
                 }
                 Some(cmd @ ("subscriptions" | "subscribe" | "unsubscribe")) => {
+                    anyhow::ensure!(!local, "Local Maildirs do not use server folder subscriptions");
+                    let acct = cfg.account(&account)?;
                     let all = thurn_core::send::block_on(actions::server_folders(acct, &paths))?;
                     if cmd == "subscriptions" {
                         for f in &all {
@@ -328,6 +358,8 @@ fn run() -> Result<()> {
                     return Ok(());
                 }
                 Some("subscribed-only") => {
+                    anyhow::ensure!(!local, "Local Maildirs do not use server folder subscriptions");
+                    let acct = cfg.account(&account)?;
                     let on = arg(3)? == "on";
                     actions::set_subscribed_only(&Store::open(&paths)?, &acct.name, on)?;
                     println!("{}: {}", acct.name, if on { "only subscribed folders" } else { "all folders" });
@@ -336,13 +368,15 @@ fn run() -> Result<()> {
                 Some("read") => {
                     let store = Store::open(&paths)?;
                     let folder = arg(3)?;
-                    let fid = store.folder_named(&acct.name, &folder)?.ok_or_else(|| anyhow::anyhow!("no folder {folder}"))?;
-                    println!("{} marked read (sent to the server at the next sync)", actions::mark_folder_read(&store, fid)?);
+                    if !local { cfg.account(&account)?; }
+                    let n = actions::mark_folder_read(&store, &paths, &cfg, &account, &folder)?;
+                    let sync = if local { "" } else { " (sent to the server at the next sync)" };
+                    println!("{n} marked read{sync}");
                     return Ok(());
                 }
                 _ => bail!("{USAGE}"),
             };
-            println!("{}", thurn_core::send::block_on(actions::run_folder(acct, &paths, &op))?);
+            println!("{}", thurn_core::send::block_on(actions::run_folder(&cfg, &paths, &account, &op))?);
             Ok(())
         }
         Some("check") => {
@@ -451,8 +485,7 @@ fn run() -> Result<()> {
             };
             let store = Store::open(&paths)?;
             let (id, account) = store.find_message_id(&msgid)?.ok_or_else(|| anyhow::anyhow!("no message with Message-ID {msgid}"))?;
-            drop(store);
-            let done = thurn_core::send::block_on(thurn_core::actions::complete(cfg.account(&account)?, &paths, id))?;
+            let done = complete_message(&cfg, &paths, &store, &account, id)?;
             println!("{}", if done { "complete: attachments downloaded" } else { "already complete" });
             Ok(())
         }
@@ -465,7 +498,7 @@ fn run() -> Result<()> {
             // Download deferred parts before saving or opening attachments.
             if (pos("--save").is_some() || pos("--open").is_some()) && (store.is_partial(id)? || store.load_body(id)?.is_none()) {
                 let cfg = Config::load(&paths.config_file)?;
-                thurn_core::send::block_on(thurn_core::actions::complete(cfg.account(&account)?, &paths, id))?;
+                complete_message(&cfg, &paths, &store, &account, id)?;
             }
             let raw = store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("message not downloaded yet"))?;
             if let Some(i) = pos("--save").or_else(|| pos("--open")) {
@@ -626,7 +659,7 @@ fn run() -> Result<()> {
 fn sync(cfg: Config, paths: Paths, once: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let _engine = Engine::start(&cfg, &paths, tx, once)?;
-    let mut remaining: std::collections::BTreeSet<_> = cfg.mail_accounts().map(|a| a.name.as_str()).collect();
+    let mut remaining: std::collections::BTreeSet<_> = cfg.mailbox_names().collect();
     let mut failed = false;
     for ev in rx {
         match ev {
@@ -753,12 +786,24 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, rest: &[&str]) -> Result<
     Ok(())
 }
 
+fn complete_message(cfg: &Config, paths: &Paths, store: &Store, account: &str, id: i64) -> Result<bool> {
+    if cfg.local.iter().any(|local| local.name == account) {
+        anyhow::ensure!(store.load_complete_body(id)?.is_some(), "The full message is unavailable in the local Maildir");
+        return Ok(false);
+    }
+    thurn_core::send::block_on(thurn_core::actions::complete(cfg.account(account)?, paths, id))
+}
+
+fn local_record(store: &Store, value: &str) -> Result<(i64, String)> {
+    let id = value.parse::<i64>().context("expected a numeric local record ID")?;
+    Ok((id, store.account_of(id)?.with_context(|| format!("no local message {id}"))?))
+}
+
 fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     use thurn_core::crypto::{self, Tone};
     let store = Store::open(paths)?;
     let (id, account) = if opts.has("local-id") {
-        let id = msgid.parse::<i64>().context("expected a numeric local record ID")?;
-        (id, store.account_of(id)?.with_context(|| format!("no local message {id}"))?)
+        local_record(&store, msgid)?
     } else {
         store.find_message_id(msgid)?.with_context(|| format!("no message with Message-ID {msgid}"))?
     };
@@ -788,7 +833,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     let needs_full = raw.as_ref().is_none_or(|r| crypto::open(r).report.partial);
     if needs_full {
         let cfg = Config::load(&paths.config_file)?;
-        thurn_core::send::block_on(thurn_core::actions::complete(cfg.account(&account)?, paths, id))?;
+        complete_message(&cfg, paths, &store, &account, id)?;
         raw = store.load_body(id)?;
     }
     let raw = raw.ok_or_else(|| anyhow::anyhow!("message not available"))?;

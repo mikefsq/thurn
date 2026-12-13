@@ -244,6 +244,9 @@ struct Gui {
     searches: RefCell<Vec<thurn_core::config::SavedSearch>>,
     /// Notify only for messages above this inbox ID watermark.
     notified_upto: Cell<i64>,
+    notification_pending: Cell<bool>,
+    launched: i64,
+    synced_inboxes: Vec<i64>,
     /// Negative IDs identify .eml files opened outside the store.
     pub(crate) files: RefCell<std::collections::HashMap<i64, Vec<u8>>>,
     /// what thurn has done, for Tools → Activity (and the window while open)
@@ -335,7 +338,7 @@ impl Gui {
 
     fn view_folders(&self) -> Vec<i64> {
         match self.view.get() {
-            View::AllInboxes => self.folder_list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox") && self.cfg.mail_accounts().any(|a| a.name == f.account)).map(|f| f.id).collect(),
+            View::AllInboxes => self.folder_list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox") && self.cfg.mailbox_names().any(|a| a == f.account)).map(|f| f.id).collect(),
             View::Folder(id) => vec![id],
         }
     }
@@ -404,38 +407,39 @@ impl Gui {
         self.window.set_title(Some(&if unread > 0 { format!("thurn — {unread} unread") } else { "thurn".to_string() }));
     }
 
-    /// New mail in the inboxes since last time: a desktop notification
-    /// (one per message, or one for several). Clicking opens it.
     fn notify_new_mail(&self) {
+        if !self.cfg.view.notify || self.notification_pending.replace(true) { return; }
+        let weak = self.weak.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_secs(3), move || {
+            if let Some(gui) = weak.upgrade() {
+                gui.notification_pending.set(false);
+                gui.send_mail_notification();
+            }
+        });
+    }
+
+    fn send_mail_notification(&self) {
         let upto = self.notified_upto.get();
         let Ok(max) = self.store.max_message_id() else { return };
-        if max <= upto {
-            return;
-        }
+        if max <= upto { return; }
+        let since = chrono::Utc::now().timestamp() - 86_400;
+        let Ok(new) = self.store.new_inbox_mail(upto, max, since, self.launched, &self.synced_inboxes) else { return };
         self.notified_upto.set(max);
-        if !self.cfg.view.notify {
-            return;
-        }
-        let since = chrono::Utc::now().timestamp() - 86_400;  // Exclude historical downloads from new-mail notifications.
-        let Ok(new) = self.store.new_inbox_mail(upto, since) else { return };
-        if new.is_empty() || new.len() > 50 {
-            return;  // Treat large bursts as initial sync to avoid flooding the user with notifications.
-        }
+        let Some((id, sender, subject)) = new.first() else { return };
         let Some(app) = self.window.application() else { return };
-        if new.len() <= 3 {
-            for (id, sender, subject) in &new {
-                let n = gio::Notification::new(&format!("New mail from {sender}"));
-                n.set_body(Some(subject));
-                n.set_default_action_and_target_value("app.show-message", Some(&id.to_variant()));
-                app.send_notification(Some(&format!("mail-{id}")), &n);
-            }
+        let n = if new.len() == 1 {
+            let n = gio::Notification::new(&format!("New mail from {sender}"));
+            n.set_body(Some(subject));
+            n
         } else {
-            let n = gio::Notification::new(&format!("{} new messages", new.len()));
-            let names: Vec<&str> = new.iter().map(|(_, s, _)| s.as_str()).take(4).collect();
+            let count = if new.len() == 51 { "More than 50".into() } else { new.len().to_string() };
+            let n = gio::Notification::new(&format!("{count} new messages"));
+            let names: Vec<&str> = new.iter().take(4).map(|(_, s, _)| s.as_str()).collect();
             n.set_body(Some(&format!("From {}{}", names.join(", "), if new.len() > 4 { ", …" } else { "" })));
-            n.set_default_action_and_target_value("app.show-message", Some(&new.last().map(|m| m.0).unwrap_or(0).to_variant()));
-            app.send_notification(Some("mail-several"), &n);
-        }
+            n
+        };
+        n.set_default_action_and_target_value("app.show-message", Some(&id.to_variant()));
+        app.send_notification(Some(&format!("mail-{id}")), &n);
     }
 
     /// Open a message from a notification: the main window, the message selected.
@@ -690,8 +694,8 @@ impl Gui {
         };
         for r in &rows {
             let Some(acct) = self.account_of(r.folder_id) else { continue };
-            let Ok(account) = self.cfg.account(&acct) else { continue };
-            if let Some(e) = changes.iter().filter(|(k, on)| *on && !has(r, k)).find_map(|(k, _)| account.validate_keyword(k).err()) {
+            if let Ok(account) = self.cfg.account(&acct)
+                && let Some(e) = changes.iter().filter(|(k, on)| *on && !has(r, k)).find_map(|(k, _)| account.validate_keyword(k).err()) {
                 self.set_status(&e.to_string(), true);
                 continue;
             }
@@ -907,8 +911,7 @@ impl Gui {
             log::debug!("show_selected: nothing selected");
             self.shown.set(None);
             let n = self.list.selection.selection().size();
-            self.preview.empty.set_text(&if n > 1 { format!("{n} messages selected") } else { "No message selected".to_string() });
-            self.preview.show_message(false);
+            self.preview.show_status(&if n > 1 { format!("{n} messages selected") } else { "No message selected".to_string() });
             return;
         };
         let choice = match self.shown.get() {
@@ -926,7 +929,6 @@ impl Gui {
             }
         };
         self.shown.set(Some((row.id, choice)));
-        self.preview.show_message(true);
         self.render(&row, choice);
     }
 
@@ -946,20 +948,10 @@ impl Gui {
         let p = pane.p;
         let raw = self.files.borrow().get(&row.id).cloned().or_else(|| self.store.load_body(row.id).ok().flatten());
         let Some(raw) = raw else {
+            p.show_status("Loading message…");
             if let Some(acct) = self.account_of(row.folder_id) {
                 self.engine.send(&acct, Cmd::FetchBody(row.id));
             }
-            p.sender.set_text(&row.sender);
-            p.address.set_text("");
-            p.verified.set_text("");
-            p.to.set_text("");
-            p.date.set_text(&list::short_date(row.date));
-            p.subject.set_text(&row.subject);
-            p.set_banners(&[]);
-            p.set_text(&thurn_render::text_to_rendered("fetching the message…"), None);
-            p.set_links(&[]);
-            p.set_images(&[]);
-            self.set_attachments(p, row.id, &[], None);
             return;
         };
         let opened = thurn_core::crypto::open_quiet(&raw);
@@ -1031,9 +1023,10 @@ impl Gui {
                     } else { None };
                     let filters = thurn_core::filters::Filters::detect(&g.cfg, &g.paths);
                     g.store.mark_spam_verdict(row.id, false, &filters)?;
-                    if let Some(bar) = weak.upgrade() { bar.set_visible(false); }
                     if let Some(folder) = destination {
                         g.act_rows(vec![row.clone()], thurn_core::actions::Target::Folder(folder));
+                    } else if let Some(bar) = weak.upgrade() {
+                        bar.set_visible(false);
                     }
                     Ok(())
                 })();
@@ -1118,6 +1111,7 @@ impl Gui {
         if pane.conversation {
             self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
         }
+        p.show_content();
     }
 
     /// Lines of the message per wheel step, in the text and HTML views.
@@ -1198,7 +1192,7 @@ impl Gui {
                 write.connect_clicked(move |_| {
                     let Some(g) = g.upgrade() else { return };
                     mb.popdown();
-                    let Some(account) = g.account_of(folder_id).or_else(|| g.cfg.mail_accounts().next().map(|a| a.name.clone())) else { return };
+                    let Some(account) = g.account_of(folder_id).filter(|n| g.cfg.mail_accounts().any(|a| a.name == *n)).or_else(|| g.cfg.mail_accounts().next().map(|a| a.name.clone())) else { return };
                     match thurn_core::compose::Draft::new(&g.cfg, &account) {
                         Ok(mut d) => {
                             d.to = thurn_core::compose::parse_addrs(&addr);
@@ -1603,8 +1597,8 @@ impl Gui {
     }
 
     fn mail_account(&self, row: Option<Row>) -> Option<String> {
-        let account = row.and_then(|r| self.account_of(r.folder_id)).or_else(|| self.cfg.mail_accounts().next().map(|a| a.name.clone()));
-        if account.is_none() { self.set_status("Add a mail account in Account Settings to use mail.", false); }
+        let account = row.and_then(|r| self.account_of(r.folder_id)).filter(|n| self.cfg.mail_accounts().any(|a| a.name == *n)).or_else(|| self.cfg.mail_accounts().next().map(|a| a.name.clone()));
+        if account.is_none() { self.set_status("Add a sending account in Account Settings to send mail.", false); }
         account
     }
 
@@ -1747,11 +1741,11 @@ impl Gui {
             let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
             let what = if forever == 1 { rows.iter().find(|r| in_trash(r)).map(|r| format!("“{}”", r.subject)).unwrap_or_default() } else { format!("{forever} messages") };
             let detail = if forever == 1 && rows.len() == 1 {
-                "It's in Trash: it's deleted from the server, and Undo can't bring it back.".to_string()
+                "It's in Trash: it will be permanently deleted.".to_string()
             } else if forever == rows.len() {
-                "They're in Trash: deleted from the server, and Undo can't bring them back.".to_string()
+                "These messages will be permanently deleted from Trash.".to_string()
             } else {
-                format!("{forever} of them are in Trash and are deleted from the server; the others go to Trash.")
+                format!("{forever} of them are already in Trash and will be permanently deleted. The others will move to Trash.")
             };
             extra::confirm(self.window.upcast_ref(), &format!("Permanently delete {what}?"), &detail, "Delete Permanently", move || {
                 gui.act_on(rows, target);
@@ -1761,24 +1755,16 @@ impl Gui {
         self.act_on(rows, target);
     }
 
-    /// Accept folder drops only within the source account.
-    fn drop_on_folder(&self, folder: i64, ids: Vec<i64>) {
-        let Some(f) = self.folder_list.borrow().iter().find(|f| f.id == folder).cloned() else { return };
-        let mut rows = vec![];
+    fn drop_on_folder(self: &Rc<Self>, folder: i64, ids: Vec<i64>, moving: bool) {
+        let Some(f) = self.folder_list.borrow().iter().find(|f| f.id == folder && f.selectable).cloned() else { return };
+        let mut rows = Vec::new();
         for id in ids {
             match self.store.row(id) {
-                Ok(Some(r)) if r.folder_id == folder => {}
-                Ok(Some(r)) if self.account_of(r.folder_id).as_deref() == Some(f.account.as_str()) => rows.push(r),
-                Ok(Some(_)) => {
-                    self.set_status("messages can only be moved within their own account", true);
-                    return;
-                }
-                _ => {}
+                Ok(Some(row)) => rows.push(row),
+                _ => return self.set_status("A dragged message is no longer available", true),
             }
         }
-        if !rows.is_empty() {
-            self.act_on(rows, thurn_core::actions::Target::Folder(f.name));
-        }
+        self.transfer_to(rows, f, moving);
     }
 
     fn act_on(&self, rows: Vec<Row>, target: thurn_core::actions::Target) {
@@ -1824,6 +1810,11 @@ impl Gui {
         }
         self.undo_act.set_visible(!undo.is_empty());
         *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));
+        // When the last row goes away, GTK would move focus into the preview while
+        // disposing the old row. Give focus to the folder pane while both still exist.
+        if next.is_none() && self.focus_in_list() {
+            self.folders.view.grab_focus();
+        }
         // Remove rows immediately while the background move proceeds.
         self.refilling.set(true);
         let ok = self.list.apply(vec![], &ids, self.threaded.get());
@@ -1837,96 +1828,6 @@ impl Gui {
         self.set_status(&format!("working on {} message{}…", ids.len(), if ids.len() == 1 { "" } else { "s" }), false);
     }
 
-    /// Restrict move destinations to the selected messages' account.
-    fn move_dialog(self: &Rc<Self>) {
-        let rows = self.list.selected_all();
-        let Some(first) = rows.first() else { return };
-        let Some(account) = self.account_of(first.folder_id) else { return };
-        if rows.iter().any(|r| self.account_of(r.folder_id).as_deref() != Some(account.as_str())) {
-            self.set_status("messages from different accounts can't be moved together", true);
-            return;
-        }
-        let here: HashSet<i64> = rows.iter().map(|r| r.folder_id).collect();
-        let mut folders: Vec<String> = self
-            .folder_list
-            .borrow()
-            .iter()
-            .filter(|f| f.account == account && f.selectable && !(here.len() == 1 && here.contains(&f.id)))
-            .map(|f| f.name.clone())
-            .collect();
-        folders.sort_by_key(|n| n.to_lowercase());
-        let dlg = gtk::Window::builder()
-            .title(format!("Move {} message{} — {account}", rows.len(), if rows.len() == 1 { "" } else { "s" }))
-            .transient_for(&self.window)
-            .modal(true)
-            .default_width(420)
-            .default_height(480)
-            .build();
-        let filter = gtk::SearchEntry::builder().placeholder_text("Type to filter folders").build();
-        let list = gtk::ListBox::new();
-        for name in &folders {
-            let l = gtk::Label::builder().label(name).xalign(0.0).margin_start(6).margin_top(2).margin_bottom(2).build();
-            let r = gtk::ListBoxRow::new();
-            r.set_child(Some(&l));
-            r.set_widget_name(name);
-            list.append(&r);
-        }
-        let f2 = filter.clone();
-        list.set_filter_func(move |row| {
-            let q = f2.text().to_lowercase();
-            q.is_empty() || row.widget_name().to_lowercase().contains(&q)
-        });
-        let l2 = list.clone();
-        filter.connect_search_changed(move |_| {
-            l2.invalidate_filter();
-            // Keep a visible folder selected so Enter always has a target.
-            let mut i = 0;
-            while let Some(r) = l2.row_at_index(i) {
-                if r.is_child_visible() {
-                    l2.select_row(Some(&r));
-                    break;
-                }
-                i += 1;
-            }
-        });
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        b.set_margin_start(8);
-        b.set_margin_end(8);
-        b.set_margin_top(8);
-        b.set_margin_bottom(8);
-        b.append(&filter);
-        b.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());
-        let go = gtk::Button::with_label("Move");
-        go.add_css_class("suggested-action");
-        b.append(&go);
-        dlg.set_child(Some(&b));
-        let account2 = account.clone();
-        let choose = {
-            let (g, d, l) = (Rc::downgrade(self), dlg.clone(), list.clone());
-            Rc::new(move || {
-                let (Some(g), Some(r)) = (g.upgrade(), l.selected_row()) else { return };
-                d.close();
-                menus::moved(&g, &account2, &r.widget_name());
-                g.act(thurn_core::actions::Target::Folder(r.widget_name().to_string()));
-            })
-        };
-        let c = choose.clone();
-        list.connect_row_activated(move |_, _| c());
-        let c = choose.clone();
-        go.connect_clicked(move |_| c());
-        let (c, l3) = (choose.clone(), list.clone());
-        filter.connect_activate(move |_| {
-            if l3.selected_row().is_some() {
-                c();
-            }
-        });
-        if let Some(r) = list.row_at_index(0) {
-            list.select_row(Some(&r));
-        }
-        dlg.present();
-        filter.grab_focus();
-    }
-
     /// Provide local message IDs for internal drops and .eml files for external drops.
     fn drag_content(&self, pos: u32) -> Option<gdk::ContentProvider> {
         let mut rows = if self.list.selection.is_selected(pos) { self.list.selected_all() } else { vec![] };
@@ -1938,8 +1839,10 @@ impl Gui {
             return None;
         }
         let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
-        let dir = self.paths.tmp().join(format!("drag-{}", thurn_core::compose::random_hex(6).ok()?));
-        std::fs::create_dir_all(&dir).ok()?;
+        let text = gdk::ContentProvider::for_value(&format!("{}{}", folders::DRAG_PREFIX, ids.join(",")).to_value());
+        let Ok(nonce) = thurn_core::compose::random_hex(6) else { return Some(text) };
+        let dir = self.paths.tmp().join(format!("drag-{}", nonce));
+        if std::fs::create_dir_all(&dir).is_err() { return Some(text); }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1948,7 +1851,7 @@ impl Gui {
         let mut files = vec![];
         for r in &rows {
             // Export the stored message bytes, including the original encryption.
-            let Some(raw) = self.store.load_body(r.id).ok().flatten() else { continue };
+            let Some(raw) = self.store.load_complete_body(r.id).ok().flatten() else { return Some(text) };
             let base = thurn_core::attachments::safe_name(if r.subject.trim().is_empty() { "message" } else { r.subject.trim() });
             let mut path = dir.join(format!("{base}.eml"));
             let mut n = 2;
@@ -1956,13 +1859,8 @@ impl Gui {
                 path = dir.join(format!("{base} ({n}).eml"));
                 n += 1;
             }
-            if std::fs::write(&path, raw).is_ok() {
-                files.push(gio::File::for_path(path));
-            }
-        }
-        let text = gdk::ContentProvider::for_value(&format!("{}{}", folders::DRAG_PREFIX, ids.join(",")).to_value());
-        if files.is_empty() {
-            return Some(text);
+            if std::fs::write(&path, raw).is_err() { return Some(text); }
+            files.push(gio::File::for_path(path));
         }
         let list = gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value());
         Some(gdk::ContentProvider::new_union(&[text, list]))
@@ -2322,6 +2220,9 @@ fn build(
 
     let (tx, rx) = mpsc::channel();
     let store = Store::open(&paths)?;
+    let launched = chrono::Utc::now().timestamp();
+    let notified_upto = store.max_message_id()?;
+    let synced_inboxes = store.synced_inbox_ids()?;
     let engine = Engine::start_with_store(&cfg, &paths, tx, false, &store)?;
     let state_path = paths.data_dir.join("gui-state");
     let st = UiState::load(&state_path);
@@ -2513,7 +2414,8 @@ fn build(
         menu_state: Default::default(),
         abook: RefCell::new(None),
         calwin: RefCell::new(None),
-        notified_upto: Cell::new(0),
+        notified_upto: Cell::new(notified_upto),
+        launched, synced_inboxes, notification_pending: Cell::new(false),
         files: RefCell::new(Default::default()),
         seq: Cell::new(0),
         zoom: Cell::new(st.zoom),
@@ -2588,7 +2490,6 @@ fn build(
         });
     }
     *gui.list.tags.borrow_mut() = gui.cfg.tags().iter().map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
-    gui.notified_upto.set(gui.store.max_message_id().unwrap_or(0));
     let show = gio::SimpleAction::new("show-message", Some(glib::VariantTy::INT64));
     let g = Rc::downgrade(&gui);
     show.connect_activate(move |_, v| {
@@ -2924,7 +2825,7 @@ fn build(
     menu.append_submenu(Some("Tag"), &tag_menu);
     let flags = section(&[("Flag / Unflag", "win.toggle-flag")]);
     menu.append_section(None, &flags);
-    menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
+    menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
     menu.append_section(None, &section(&[("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
     menu.append_section(None, &section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]));
     menu.append_section(None, &section(&[("Save As…", "win.save-messages"), ("Print…", "win.print")]));
@@ -3086,13 +2987,13 @@ fn build(
         }
     });
     window.add_action(&a);
-    // Internal drops move messages. External drops export .eml files.
+    // Internal drops file messages. External drops export .eml files.
     let g = Rc::downgrade(&gui);
     *gui.list.drag.borrow_mut() = Some(Rc::new(move |pos| g.upgrade()?.drag_content(pos)));
     let g = Rc::downgrade(&gui);
-    *gui.folders.on_drop.borrow_mut() = Some(Rc::new(move |folder, ids| {
+    *gui.folders.on_drop.borrow_mut() = Some(Rc::new(move |folder, ids, moving| {
         if let Some(g) = g.upgrade() {
-            g.drop_on_folder(folder, ids);
+            g.drop_on_folder(folder, ids, moving);
         }
     }));
     let a = gio::SimpleAction::new("move", None);
@@ -3161,7 +3062,7 @@ fn build(
     });
 
     window.present();
-    if gui.cfg.accounts.is_empty() && gui.cfg.dav.is_empty() {
+    if gui.cfg.accounts.is_empty() && gui.cfg.dav.is_empty() && gui.cfg.local.is_empty() {
         let g = gui.clone();
         glib::idle_add_local_once(move || {
             settings::Settings::open(&g);
@@ -3197,7 +3098,7 @@ fn build(
             g.list.selection.select_item(1, true);
             let second = g.list.selected().unwrap();
             let studio = g.folder_list.borrow().iter().find(|f| f.name == "Studio").map(|f| f.id).unwrap();
-            g.drop_on_folder(studio, vec![second.id]);
+            g.drop_on_folder(studio, vec![second.id], true);
             eprintln!("demo: dropped {:?} on Studio ({})", second.subject, g.status.text());
         });
         let w = window.clone();

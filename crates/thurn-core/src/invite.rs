@@ -296,7 +296,9 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
             }
             calendar::no_scheduling(&mut root);
             let acct = &cfg.pim_account(&target.account)?;
-            if crate::graph_calendar::is_graph(target) {
+            if acct.jmap_calendars() {
+                crate::jmap_calendar::put(acct, paths, target, &root, None, None).await?;
+            } else if crate::graph_calendar::is_graph(target) {
                 crate::graph_calendar::put_ical(acct, paths, target, &root, None).await?;
             } else {
                 let c = calendar::client(acct, paths).await?;
@@ -885,6 +887,7 @@ fn event_for(root: &Component, uid: &str, instance: Option<i64>, length: Duratio
 /// of it) to `start`–`end`, from the address it was sent to.
 #[allow(clippy::too_many_arguments)]
 pub async fn propose(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, uid: &str, instance: Option<i64>, length: Duration, start: DateTime<Utc>, end: DateTime<Utc>, comment: &str) -> Result<String> {
+    anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
     if end <= start {
         bail!("the proposed end is before its start");
     }

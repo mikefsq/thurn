@@ -110,7 +110,6 @@ impl MessageWindow {
             glib::Propagation::Proceed
         });
         window.add_controller(keys);
-        w.preview.show_message(true);
         let mut windows = gui.message_windows.borrow_mut();
         windows.retain(|w| w.strong_count() > 0);
         windows.push(Rc::downgrade(&w));

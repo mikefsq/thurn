@@ -30,6 +30,17 @@ pub fn available() -> bool {
     enabled() && apart(|| Ok(SecretService::connect(EncryptionType::Dh)?.get_default_collection().is_ok())).unwrap_or(false)
 }
 
+/// Check item metadata without unlocking the collection or reading the password.
+pub fn contains(kind: &str, name: &str) -> bool {
+    if !enabled() { return false; }
+    let present = || -> Result<bool> {
+        let ss = SecretService::connect(EncryptionType::Plain)?;
+        let items = ss.search_items(HashMap::from([("application", APP), ("kind", kind), ("name", name)]))?;
+        Ok(!items.unlocked.is_empty() || !items.locked.is_empty())
+    };
+    present().unwrap_or(false)
+}
+
 /// Missing credentials and keyring failures both yield None.
 pub fn get(kind: &str, name: &str) -> Option<String> {
     lookup(kind, name).map_err(|e| log::warn!("keyring: {e:#}")).ok().flatten()

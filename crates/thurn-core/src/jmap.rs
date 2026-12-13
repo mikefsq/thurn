@@ -3,6 +3,8 @@
 //! mailboxes has one index row and one hard link per mailbox, with folder-local
 //! numbering.
 
+pub(crate) mod collections;
+
 use crate::config::{Account, Auth, Window};
 use crate::store::{self, Header, Store};
 use crate::sync::{Cmd, Ctx, Event, Kick, Remote, backoff, push_flags, push_local};
@@ -16,6 +18,7 @@ use jmap_client::email::{Email, EmailAddress, Property};
 use jmap_client::event_source::PushNotification;
 use jmap_client::mailbox::Role;
 use jmap_client::{DataType, Get};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -59,14 +62,17 @@ pub async fn connect(acct: &Account, paths: &Paths) -> Result<Client> {
 }
 
 pub(crate) async fn session(acct: &Account, paths: &Paths) -> Result<Client> {
-    crate::ensure_crypto();
-    let base = acct.jmap_base().context("No JMAP server configured")?;
     let creds = match &acct.auth {
         Auth::Password { .. } => Credentials::basic(acct.user(), &crate::imap::password(acct).await?),
         Auth::Token { .. } => Credentials::bearer(crate::imap::password(acct).await?),
         Auth::Oauth2 { .. } => Credentials::bearer(oauth::access_token(acct, paths).await?),
     };
-    let url = base.trim_end_matches('/');
+    session_with_credentials(acct, creds).await
+}
+
+pub(crate) async fn session_with_credentials(acct: &Account, creds: Credentials) -> Result<Client> {
+    crate::ensure_crypto();
+    let url = acct.jmap_base().context("No JMAP server configured")?.trim_end_matches('/');
     let host = url.split("://").nth(1).and_then(|r| r.split(['/', ':']).next()).unwrap_or("").to_string();
     Client::new()
         .credentials(creds)
@@ -110,10 +116,14 @@ async fn email_one(client: &Client, id: &str, props: &[Property]) -> Result<Opti
     Ok(get_emails(client, &[id.to_string()], props).await?.pop())
 }
 
-async fn email_update(client: &Client, id: &str, f: impl FnOnce(&mut Email<jmap_client::Set>)) -> Result<()> {
-    let mut r = req(client);
-    f(r.set_email().update(id));
-    check_set(&mut r.send_single::<EmailSetResponse>().await?, &[id.to_string()])
+/// JMAP set members can only be true. Removing one requires a JSON null patch.
+fn membership_patch<'a>(property: &str, add: impl IntoIterator<Item = &'a str>, remove: impl IntoIterator<Item = &'a str>) -> Value {
+    let mut patch = serde_json::Map::new();
+    for (key, value) in add.into_iter().map(|k| (k, Value::Bool(true))).chain(remove.into_iter().map(|k| (k, Value::Null))) {
+        let escaped = key.replace('~', "~0").replace('/', "~1");
+        patch.insert(format!("{property}/{escaped}"), value);
+    }
+    Value::Object(patch)
 }
 
 async fn email_destroy(client: &Client, id: &str) -> Result<()> {
@@ -938,6 +948,7 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
 /// folder → mailbox and uid → email id lookups.
 pub(crate) struct JmapRemote {
     client: Client,
+    api: collections::CollectionApi,
     store: Store,
     account: String,
 }
@@ -951,7 +962,25 @@ impl JmapRemote {
     }
 
     pub(crate) async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
-        Ok(Self { client: connect(acct, paths).await?, store: Store::open(paths)?, account: acct.name.clone() })
+        let client = connect(acct, paths).await?;
+        let api = collections::CollectionApi::from_session(acct, &client, "urn:ietf:params:jmap:mail")?;
+        Ok(Self { client, api, store: Store::open(paths)?, account: acct.name.clone() })
+    }
+
+    async fn patch_emails(&mut self, ids: &[String], patch: Value) -> Result<()> {
+        let limit = self.client.session().core_capabilities().context("Missing JMAP core capabilities")?.max_objects_in_set().max(1);
+        for batch in ids.chunks(limit) {
+            let updates: serde_json::Map<_, _> = batch.iter().map(|id| (id.clone(), patch.clone())).collect();
+            let reply = self.api.call("Email/set", json!({"update":updates})).await?;
+            check_set(&mut serde_json::from_value(reply)?, batch)?;
+        }
+        Ok(())
+    }
+
+    async fn patch_keywords(&mut self, folder: &str, uids: &[u32], patch: Value) -> Result<()> {
+        let (fid, _) = self.mailbox(folder)?;
+        let ids = uids.iter().map(|uid| self.rid(fid, *uid)).collect::<Result<Vec<_>>>()?;
+        self.patch_emails(&ids, patch).await
     }
 
     fn mailbox(&self, folder: &str) -> Result<(i64, String)> {
@@ -985,63 +1014,40 @@ impl Remote for JmapRemote {
     }
 
     async fn store_flags(&mut self, folder: &str, uids: &[u32], add: u8, rem: u8) -> Result<()> {
-        let (fid, _) = self.mailbox(folder)?;
-        let rids = uids.iter().map(|u| self.rid(fid, *u)).collect::<Result<Vec<_>>>()?;
-        let mut r = req(&self.client);
-        let set = r.set_email();
-        for rid in &rids {
-            let u = set.update(rid);
-            for k in keywords_of(add) {
-                u.keyword(k, true);
-            }
-            for k in keywords_of(rem) {
-                u.keyword(k, false);
-            }
-        }
-        check_set(&mut r.send_single::<EmailSetResponse>().await?, &rids)
+        self.patch_keywords(folder, uids, membership_patch("keywords", keywords_of(add), keywords_of(rem))).await
     }
 
     async fn move_msg(&mut self, from: &str, uid: u32, to: &str) -> Result<()> {
         let (fid, from_mb) = self.mailbox(from)?;
         let (_, to_mb) = self.mailbox(to)?;
         let rid = self.rid(fid, uid)?;
-        let mut r = req(&self.client);
-        r.set_email().update(&rid).mailbox_id(&from_mb, false).mailbox_id(&to_mb, true);
-        check_set(&mut r.send_single::<EmailSetResponse>().await?, &[rid])
+        if from_mb == to_mb { return Ok(()); }
+        self.patch_emails(&[rid], membership_patch("mailboxIds", [to_mb.as_str()], [from_mb.as_str()])).await
     }
 
     async fn delete_msg(&mut self, folder: &str, uid: u32) -> Result<()> {
         let (fid, mb) = self.mailbox(folder)?;
         let rid = self.rid(fid, uid)?;
-        match email_one(&self.client, &rid, &[Property::Id, Property::MailboxIds]).await? {
-            Some(e) if e.mailbox_ids().len() > 1 => {
-                // Preserve memberships in other mailboxes when removing this one.
-                email_update(&self.client, &rid, |u| {
-                    u.mailbox_id(&mb, false);
-                })
-                .await?;
-            }
-            Some(_) => email_destroy(&self.client, &rid).await?,
-            None => {}
+        let result = self.api.call("Email/get", json!({"ids":[rid], "properties":["id","mailboxIds"]})).await?;
+        let Some(email) = collections::array(&result, "list")?.first() else {
+            anyhow::ensure!(collections::array(&result, "notFound")?.contains(&json!(rid)), "Incomplete Email/get response");
+            return Ok(());
+        };
+        anyhow::ensure!(collections::field(email, "id")? == rid, "Unexpected Email/get ID");
+        let memberships = email["mailboxIds"].as_object().context("Missing email mailbox memberships")?;
+        if !memberships.contains_key(&mb) { return Ok(()); }
+        if memberships.len() > 1 {
+            self.patch_emails(&[rid], membership_patch("mailboxIds", [], [mb.as_str()])).await?;
+        } else {
+            // Another client could have added a membership since Email/get.
+            let result = self.api.call("Email/set", json!({"destroy":[rid], "ifInState":collections::field(&result, "state")?})).await?;
+            serde_json::from_value::<EmailSetResponse>(result)?.destroyed(&rid)?;
         }
         Ok(())
     }
 
     async fn store_keywords(&mut self, folder: &str, uids: &[u32], add: &[String], rem: &[String]) -> Result<()> {
-        let (fid, _) = self.mailbox(folder)?;
-        let rids = uids.iter().map(|u| self.rid(fid, *u)).collect::<Result<Vec<_>>>()?;
-        let mut r = req(&self.client);
-        let set = r.set_email();
-        for rid in &rids {
-            let u = set.update(rid);
-            for k in add {
-                u.keyword(k, true);
-            }
-            for k in rem {
-                u.keyword(k, false);
-            }
-        }
-        check_set(&mut r.send_single::<EmailSetResponse>().await?, &rids)
+        self.patch_keywords(folder, uids, membership_patch("keywords", add.iter().map(String::as_str), rem.iter().map(String::as_str))).await
     }
 
     async fn delete_msgs(&mut self, folder: &str, uids: &[u32]) -> Result<()> {
@@ -1108,7 +1114,7 @@ pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: b
 async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, attempt: &mut u32) -> Result<()> {
     ctx.status("connecting (JMAP)");
     let client = connect(&ctx.acct, &ctx.paths).await?;
-    let mut remote = JmapRemote { client: connect(&ctx.acct, &ctx.paths).await?, store: Store::open(&ctx.paths)?, account: ctx.acct.name.clone() };
+    let mut remote = JmapRemote::connect(&ctx.acct, &ctx.paths).await?;
     let mut store = Store::open(&ctx.paths)?;
     let downloader = Downloader::new(&client)?;
     loop {
@@ -1166,6 +1172,11 @@ async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32) 
     let mut stream = client.event_source(Some([DataType::Email, DataType::Mailbox]), false, Some(60), None).await?;
     *attempt = 0;
     while let Some(n) = stream.next().await {
+        // jmap-client 0.4.5 decodes a comment-only SSE heartbeat as empty JSON.
+        // Continue reading this stream, preserving errors for malformed payloads.
+        if matches!(&n, Err(jmap_client::Error::Parse(e)) if e.is_eof() && e.line() == 1 && e.column() == 0) {
+            continue;
+        }
         if let PushNotification::StateChange(_) = n?
             && kick.send(Kick::All).is_err() {
                 return Ok(());
@@ -1213,7 +1224,10 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
                 if let Some(f) = fid {
                     ctx.send(Event::Changed(f));
                 }
-                r.map(|msg| ctx.status(msg))
+                r.map(|msg| {
+                    let _ = kick.send(Kick::All);
+                    ctx.status(msg)
+                })
             }
             Cmd::Folder(op) => {
                 let r = async {
@@ -1552,9 +1566,8 @@ mod submission_tests {
         let e = submit(&account(port), &paths, &built).await.unwrap_err();
         assert!(crate::send::not_sent(&e), "{e:#}");
     }
-    /// A JMAP server answering each method with `answer(method)`: Ok(the
-    /// method's arguments) or Err(a method error type).
-    async fn fake_jmap(answer: fn(&str) -> std::result::Result<serde_json::Value, &'static str>) -> u16 {
+    /// Serve a loopback JMAP session and dispatch its method calls to the test.
+    async fn fake_jmap(answer: impl Fn(&str, &Value) -> std::result::Result<Value, &'static str> + Send + 'static) -> u16 {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1586,7 +1599,7 @@ mod submission_tests {
                 } else {
                     let call: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let (method, id) = (call["methodCalls"][0][0].as_str().unwrap(), call["methodCalls"][0][2].clone());
-                    let response = match answer(method) {
+                    let response = match answer(method, &call["methodCalls"][0][1]) {
                         Ok(args) => serde_json::json!([method, args, id]),
                         Err(kind) => serde_json::json!(["error", {"type": kind}, id]),
                     };
@@ -1598,6 +1611,40 @@ mod submission_tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn mailbox_moves_and_keyword_removals_send_membership_patches() {
+        let (_dir, ctx, store, inbox, _, _events) = crate::sync::maildir_tests::fixture();
+        let spam = store.upsert_folder("a", "Spam", None, Some("junk"), true).unwrap();
+        store.set_folder_remote(spam, "P4-").unwrap();
+        store.set_folder_remote(inbox, "P-F").unwrap();
+        let uid = store.uid_for(spam, "message").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let port = fake_jmap(move |method, args| {
+            match method {
+                "Email/get" => Ok(json!({"accountId":"a","state":"s","list":[{"id":"message","mailboxIds":{"P4-":true,"keep":true}}],"notFound":[]})),
+                "Email/set" => {
+                    tx.send(args.clone()).unwrap();
+                    Ok(json!({"accountId":"a","oldState":"s","newState":"t","updated":{"message":null}}))
+                }
+                _ => Err("unknownMethod"),
+            }
+        }).await;
+        let mut remote = JmapRemote::connect(&account(port), &ctx.paths).await.unwrap();
+        remote.move_msg("Spam", uid, "INBOX").await.unwrap();
+        remote.store_flags("Spam", &[uid], store::FLAGGED, store::SEEN).await.unwrap();
+        remote.store_keywords("Spam", &[uid], &[], &["a/b~c".into()]).await.unwrap();
+        remote.delete_msg("Spam", uid).await.unwrap();
+        for patch in [
+            json!({"mailboxIds/P4-":null,"mailboxIds/P-F":true}),
+            json!({"keywords/$flagged":true,"keywords/$seen":null}),
+            json!({"keywords/a~1b~0c":null}),
+            json!({"mailboxIds/P4-":null}),
+        ] {
+            assert_eq!(rx.try_recv().unwrap(), json!({"accountId":"a","update":{"message":patch}}));
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     /// Permanent staging refusals require user action. Temporary server errors remain retryable.
@@ -1628,7 +1675,7 @@ mod submission_tests {
             (|_| Err("serverUnavailable"), None),
         ];
         for (answer, action) in cases {
-            let e = submit(&account(fake_jmap(answer).await), &paths, &built).await.unwrap_err();
+            let e = submit(&account(fake_jmap(move |method, _| answer(method)).await), &paths, &built).await.unwrap_err();
             assert!(crate::send::not_sent(&e), "{e:#}");
             assert_eq!(crate::send::refused(&e), action.is_some(), "{e:#}");
             if let Some(action) = action {

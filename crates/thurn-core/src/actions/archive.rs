@@ -1,0 +1,499 @@
+//! Copy complete MIME into a configured Maildir before retiring a move's source.
+use super::{Remote, Target};
+use crate::{
+    Paths,
+    config::{Config, LocalMailbox},
+    maildir::{self, Entry},
+    store::{self, Folder, Location, Row, Store},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
+
+pub struct ArchiveTransfer<'a> {
+    pub paths: &'a Paths,
+    pub store: &'a Store,
+    pub destination: &'a Folder,
+    pub archive: &'a LocalMailbox,
+    pub moving: bool,
+}
+
+impl ArchiveTransfer<'_> {
+    pub async fn transfer(&self, row: &Row) -> Result<()> {
+        ensure!(row.folder_id != self.destination.id, "Message is already in the destination folder");
+        let s = self.store;
+        let cfg = Config::load_for_setup(&self.paths.config_file)?;
+        let loc = s.location(row.id)?.context("Source message disappeared")?;
+        self.check_source(row, &loc)?;
+        let source = cfg.local.iter().find(|a| a.name == loc.account);
+        // Opposing moves between archives must take the two locks in the same order.
+        let mut locals = vec![self.archive];
+        if let Some(other) = source.filter(|l| *l != self.archive) {
+            locals.push(other);
+            locals.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        let mut locks = Vec::new();
+        for local in locals {
+            locks.push(self.lock(local).await?);
+        }
+        let current = Config::load_for_setup(&self.paths.config_file)?;
+        ensure!(
+            current.local.contains(self.archive)
+                && source.is_none_or(|l| current.local.contains(l)),
+            "Maildir account changed"
+        );
+        let cached = s.transaction(|s| {
+            self.check_source(row, &loc)?;
+            s.load_complete_body(row.id)
+        })?;
+
+        if let Some(local) = source {
+            let raw = cached.context("Local message file is unavailable")?;
+            self.deliver(row, &raw)?;
+            if self.moving {
+                self.check_source(row, &loc)?;
+                let (dir, _, rel) = s.local_message(local, row.id)?;
+                verify_bytes(&fs::File::open(dir.join(rel))?, &raw)
+                    .context("Message saved in the archive, but the local original changed")?;
+                s.local_move(local, row.id, &Target::Delete)
+                    .context("Archived, but removing the local original failed")?;
+                self.finish(row)?;
+            }
+        } else {
+            let acct = current.account(&loc.account)?;
+            if !self.moving
+                && let Some(raw) = cached.as_ref()
+            {
+                return self.deliver(row, raw);
+            }
+            if acct.receives_graph() {
+                self.from_remote(
+                    &mut crate::graph_inbox::GraphRemote::connect(acct, self.paths).await?,
+                    row,
+                    &loc,
+                    cached,
+                )
+                .await?;
+            } else if acct.is_jmap() {
+                self.from_remote(
+                    &mut crate::jmap::JmapRemote::connect(acct, self.paths).await?,
+                    row,
+                    &loc,
+                    cached,
+                )
+                .await?;
+            } else {
+                self.from_remote(
+                    &mut crate::sync::Link::connect(acct, self.paths).await?,
+                    row,
+                    &loc,
+                    cached,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn lock(&self, local: &LocalMailbox) -> Result<fs::File> {
+        for _ in 0..50 {
+            if let Some(lock) = store::lock_account(&self.paths.data_dir, &local.name)? {
+                return Ok(lock);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("{} is busy. Try again when indexing finishes.", local.name)
+    }
+
+    fn check_source(&self, row: &Row, loc: &Location) -> Result<()> {
+        ensure!(
+            self.store.folder_of(row.id)? == Some(row.folder_id)
+                && self
+                    .store
+                    .location(row.id)?
+                    .is_some_and(|l| l.account == loc.account
+                        && l.folder == loc.folder
+                        && l.uid == loc.uid),
+            "Source message moved. Refresh the folder and try again."
+        );
+        Ok(())
+    }
+
+    async fn from_remote<R: Remote>(
+        &self,
+        remote: &mut R,
+        row: &Row,
+        loc: &Location,
+        cached: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let epoch = self.store.folder_state(row.folder_id)?.uidvalidity;
+        ensure!(
+            loc.uid != 0 && remote.matches_uidvalidity(&loc.folder, epoch).await?,
+            "Source folder changed. Sync it before archiving."
+        );
+        self.check_source(row, loc)?;
+        let raw = match cached {
+            Some(raw) => raw,
+            None => {
+                remote
+                    .fetch_message(&loc.folder, row.folder_id, loc.uid)
+                    .await?
+            }
+        };
+        self.deliver(row, &raw)?;
+        if self.moving {
+            self.check_source(row, loc)?;
+            let trash = self
+                .store
+                .special_folder(&loc.account, "trash")?
+                .filter(|(fid, _)| *fid != row.folder_id);
+            remote.retire_archived(&loc.folder, loc.uid, trash.as_ref().map(|(_, name)| name.as_str())).await
+                .context("Message saved in the archive, but the server did not confirm removal from the source folder")?;
+            self.store
+                .retire_archive_source(row.id, row.folder_id, loc.uid, trash.map(|(fid, _)| fid))
+                .context(
+                    "Server confirmed the move. Refresh the source folder to update its cache",
+                )?;
+            self.finish(row)?;
+        }
+        Ok(())
+    }
+
+    // Earlier builds recorded only in-flight moves, using the source row as the key.
+    fn receipt(&self, row: &Row) -> String {
+        format!(
+            "archive_move.{}.{}.{}",
+            self.destination.id, row.folder_id, row.id
+        )
+    }
+
+    fn finish(&self, row: &Row) -> Result<()> {
+        self.store
+            .set_state(&self.archive.name, &self.receipt(row), None)
+    }
+
+    fn destination_dir(&self) -> Result<std::path::PathBuf> {
+        ensure!(
+            self.destination.account == self.archive.name
+                && self
+                    .store
+                    .folder_named(&self.archive.name, &self.destination.name)?
+                    == Some(self.destination.id),
+            "Archive folder changed"
+        );
+        let dir = self.store.dir(self.destination.id)?;
+        ensure!(
+            dir.starts_with(&self.archive.path) && dir.canonicalize()? == dir,
+            "Archive folder moved"
+        );
+        store::local::validate_root(self.paths, &self.archive.path)?;
+        store::local::check_dir(&dir)?;
+        Ok(dir)
+    }
+
+    fn deliver(&self, row: &Row, raw: &[u8]) -> Result<()> {
+        ensure!(!raw.is_empty(), "Empty message returned by the source");
+        let dir = self.destination_dir()?;
+        ensure!(
+            !crate::partial::has_placeholder(raw),
+            "The message still contains deferred attachments"
+        );
+        let digest = store::digest(raw);
+        let entry = Entry {
+            sub: "new",
+            base: store::local::archive_basename(&digest),
+            info: String::new(),
+        }
+        .with_flags(row.flags & !store::DELETED);
+        let expected = entry.rel();
+        let pending_key = store::local::archive_pending_key(self.destination.id, &digest);
+        let pending = self.store.state(&self.archive.name, &pending_key)?;
+        let old_move = self.store.state(&self.archive.name, &self.receipt(row))?;
+        let mut candidates = self.store.archive_matches(self.destination.id, &digest)?;
+        candidates.extend(pending);
+        candidates.push(expected.clone());
+        let mut file = None;
+        for rel in &candidates {
+            ensure!(
+                matches!(std::path::Path::new(rel).components().collect::<Vec<_>>().as_slice(),
+                [std::path::Component::Normal(sub), std::path::Component::Normal(_)] if *sub == "new" || *sub == "cur"),
+                "Invalid archive filename"
+            );
+            let path = dir.join(rel);
+            if path.try_exists()? {
+                file = Some(path);
+                break;
+            }
+        }
+        // Maildir flags can change between publication and indexing, including during downtime.
+        if file.is_none() && (candidates.len() > 1 || old_move.is_some()) {
+            let mut bases: std::collections::HashSet<_> = candidates
+                .iter()
+                .filter_map(|rel| {
+                    let (_, name) = rel.split_once('/')?;
+                    Some(Entry::parse("cur", name).base)
+                })
+                .collect();
+            bases.extend(old_move);
+            file = maildir::list(&dir)?
+                .into_iter()
+                .find(|e| bases.contains(&e.base))
+                .map(|e| dir.join(e.rel()));
+        }
+        let file = match file {
+            Some(path) => path,
+            None => {
+                // Keep a lookup until the local indexer records the digest, even if Thurn exits.
+                self.store
+                    .set_state(&self.archive.name, &pending_key, Some(&expected))?;
+                let path = dir.join(expected);
+                let mut tmp = tempfile::NamedTempFile::new_in(dir.join("tmp"))?;
+                tmp.write_all(raw)?;
+                tmp.as_file().sync_all()?;
+                tmp.persist_noclobber(&path)?;
+                path
+            }
+        };
+        ensure!(
+            fs::symlink_metadata(&file)?.is_file(),
+            "Archive file changed"
+        );
+        let saved = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&file)?;
+        verify_bytes(&saved, raw).context("Archive contents differ from the source")?;
+        saved.sync_all()?;
+        fs::File::open(file.parent().context("Missing Maildir")?)?.sync_all()?;
+        let archived = saved.metadata()?;
+        let linked = fs::symlink_metadata(&file)?;
+        ensure!(
+            (archived.dev(), archived.ino()) == (linked.dev(), linked.ino()),
+            "Archive file moved during verification. Retry the transfer."
+        );
+        Ok(())
+    }
+}
+
+fn verify_bytes(mut file: &fs::File, raw: &[u8]) -> Result<()> {
+    ensure!(
+        file.metadata()?.len() == raw.len() as u64,
+        "Message size changed"
+    );
+    let mut buffer = [0; 16384];
+    for bytes in raw.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..bytes.len()])?;
+        ensure!(&buffer[..bytes.len()] == bytes, "Message contents changed");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        accounts,
+        sync::maildir_tests::{Server, fixture},
+    };
+
+    #[tokio::test]
+    async fn partial_mail_is_archived_in_full_and_a_failed_move_can_be_retried() -> Result<()> {
+        let (temp, ctx, mut store, inbox, _, _) = fixture();
+        let cfg = accounts::create_local(&ctx.paths, "Disk", &temp.path().join("Disk"))?;
+        let archive = &cfg.local[0];
+        store.scan_local(archive)?;
+        let folder = store
+            .folders()?
+            .into_iter()
+            .find(|f| f.account == "Disk")
+            .unwrap();
+        let raw = b"Subject: Archive test\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=agenda.pdf\r\n\r\n%PDF-1.4\x00\xff";
+        let header = store::parse_header(7, raw, None, raw.len() as u32, store::SEEN);
+        store.insert_headers(inbox, &[header])?;
+        store.store_partial(inbox, 7, b"Subject: Archive test\r\n\r\nplaceholder")?;
+        let row = store.list(&[inbox])?.pop().unwrap();
+        let loc = store.location(row.id)?.unwrap();
+        let transfer = ArchiveTransfer {
+            paths: &ctx.paths,
+            store: &store,
+            destination: &folder,
+            archive,
+            moving: true,
+        };
+        let mut server = Server::default();
+        server.message = b"Content-Type: message/external-body; access-type=x-thurn\r\n\r\nContent-Type: application/pdf\r\n".to_vec();
+        assert!(
+            transfer
+                .from_remote(&mut server, &row, &loc, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("deferred attachments")
+        );
+        assert!(server.moves.is_empty());
+        assert!(maildir::list(&archive.path)?.is_empty());
+        server.message = raw.to_vec();
+        fs::rename(archive.path.join("tmp"), archive.path.join("offline"))?;
+        assert!(
+            transfer
+                .from_remote(&mut server, &row, &loc, None)
+                .await
+                .is_err()
+        );
+        assert!(server.moves.is_empty());
+        fs::rename(archive.path.join("offline"), archive.path.join("tmp"))?;
+        assert!(
+            transfer
+                .from_remote(&mut server, &row, &loc, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("server did not confirm")
+        );
+        assert_eq!(store.folder_of(row.id)?, Some(inbox));
+        let path = archive
+            .path
+            .join(maildir::list(&archive.path)?.pop().unwrap().rel());
+        assert_eq!(fs::read(&path)?, raw);
+        // Another mail reader changes flags between attempts.
+        fs::rename(
+            &path,
+            path.with_file_name(
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace(":2,S", ":2,FS"),
+            ),
+        )?;
+        transfer.from_remote(&mut server, &row, &loc, None).await?;
+        assert_eq!(maildir::list(&archive.path)?.len(), 1);
+        assert_eq!(server.moves, vec![("INBOX".into(), 7, "Trash".into()); 2]);
+        assert!(store.folder_of(row.id)?.is_none());
+        store.scan_local(archive)?;
+        let archived = store.list(&[folder.id])?.pop().unwrap();
+        assert_eq!(store.load_body(archived.id)?.unwrap(), raw);
+        assert_eq!(archived.flags, store::SEEN | store::FLAGGED);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_copy_after_reopen_before_and_after_indexing() -> Result<()> {
+        let (temp, ctx, store, _, _, _) = fixture();
+        let paths = &ctx.paths;
+        accounts::create_local(paths, "Source", &temp.path().join("Source"))?;
+        let cfg = accounts::create_local(paths, "Disk", &temp.path().join("Disk"))?;
+        let (src, dest) = (&cfg.local[0], &cfg.local[1]);
+        let raw = b"Message-ID: <shared@example.test>\r\nSubject: Meeting\r\n\r\nFirst version";
+        let changed =
+            b"Message-ID: <shared@example.test>\r\nSubject: Meeting\r\n\r\nUpdated agenda";
+        fs::write(src.path.join("new/first"), raw)?;
+        fs::write(src.path.join("new/second"), changed)?;
+        store.scan_local(src)?;
+        store.scan_local(dest)?;
+        let folder = store
+            .folders()?
+            .into_iter()
+            .find(|f| f.account == dest.name)
+            .unwrap();
+        let rows = store.list(&[store.folder_named(&src.name, "INBOX")?.unwrap()])?;
+        let first = rows
+            .iter()
+            .find(|r| store.load_body(r.id).unwrap().as_deref() == Some(raw.as_slice()))
+            .unwrap();
+        let other = rows.iter().find(|r| r.id != first.id).unwrap();
+        let copy = ArchiveTransfer {
+            paths,
+            store: &store,
+            destination: &folder,
+            archive: dest,
+            moving: false,
+        };
+        copy.transfer(first).await?;
+        drop(store);
+        // Simulate closing mid-batch, before indexing or starting the second message.
+        let file = maildir::list(&dest.path)?.pop().unwrap();
+        fs::rename(
+            dest.path.join(file.rel()),
+            dest.path.join(file.with_flags(store::SEEN).rel()),
+        )?;
+        let store = Store::open(paths)?;
+        let copy = ArchiveTransfer {
+            paths,
+            store: &store,
+            destination: &folder,
+            archive: dest,
+            moving: false,
+        };
+        copy.transfer(first).await?;
+        copy.transfer(other).await?;
+        store.scan_local(dest)?;
+        assert!(
+            store
+                .state(
+                    &dest.name,
+                    &store::local::archive_pending_key(folder.id, &store::digest(raw))
+                )?
+                .is_none()
+        );
+        // Older archives also have arbitrary filenames. Find them by the indexed digest.
+        fs::rename(
+            dest.path.join(file.with_flags(store::SEEN).rel()),
+            dest.path.join("cur/old-name:2,S"),
+        )?;
+        store.scan_local(dest)?;
+        copy.transfer(first).await?;
+        copy.transfer(other).await?;
+        assert_eq!(maildir::list(&dest.path)?.len(), 2);
+        assert_eq!(fs::read(dest.path.join("cur/old-name:2,S"))?, raw);
+        assert_eq!(maildir::list(&src.path)?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn copy_and_move_between_attached_maildirs() -> Result<()> {
+        let (temp, ctx, store, _, _, _) = fixture();
+        let paths = &ctx.paths;
+        accounts::create_local(paths, "First", &temp.path().join("first"))?;
+        let cfg = accounts::create_local(paths, "Second", &temp.path().join("second"))?;
+        let (src, dest) = (&cfg.local[0], &cfg.local[1]);
+        let source = src.path.join("new/original");
+        let raw = b"Subject: Example\r\n\r\nOriginal MIME";
+        fs::write(&source, raw)?;
+        store.scan_local(src)?;
+        store.scan_local(dest)?;
+        let folder = store
+            .folders()?
+            .into_iter()
+            .find(|f| f.account == dest.name)
+            .unwrap();
+        let row = store
+            .list(&[store.folder_named(&src.name, "INBOX")?.unwrap()])?
+            .pop()
+            .unwrap();
+        let mut transfer = ArchiveTransfer {
+            paths,
+            store: &store,
+            destination: &folder,
+            archive: dest,
+            moving: false,
+        };
+        transfer.transfer(&row).await?;
+        assert!(source.exists());
+        transfer.moving = true;
+        fs::rename(&dest.path, temp.path().join("unmounted"))?;
+        assert!(transfer.transfer(&row).await.is_err());
+        assert!(source.exists());
+        fs::rename(temp.path().join("unmounted"), &dest.path)?;
+        transfer.transfer(&row).await?;
+        assert!(!source.exists());
+        let copies = maildir::list(&dest.path)?;
+        assert_eq!(copies.len(), 1);
+        for entry in copies {
+            assert_eq!(fs::read(dest.path.join(entry.rel()))?, raw);
+        }
+        Ok(())
+    }
+}

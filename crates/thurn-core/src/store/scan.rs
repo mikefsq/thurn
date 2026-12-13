@@ -54,7 +54,7 @@ impl Store {
             }
         }
         // No deletion, move or new upload is decided from an unstable listing.
-        log::info!("{account}: the Maildir kept changing during the scan; checking again on the next pass");
+        log::info!(account; "the Maildir kept changing during the scan; checking again on the next pass");
         Ok(LocalChanges::default())
     }
 

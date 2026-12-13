@@ -379,7 +379,7 @@ struct App {
 pub fn run(cfg: Config, paths: Paths) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let engine = Engine::start(&cfg, &paths, tx, false)?;
-    let setup = cfg.accounts.is_empty() && cfg.dav.is_empty();
+    let setup = cfg.accounts.is_empty() && cfg.dav.is_empty() && cfg.local.is_empty();
     let mut app = App {
         store: Store::open(&paths)?,
         cfg,
@@ -1034,7 +1034,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.accounts.is_some() {
-                    if let Some(i) = item.filter(|i| *i < usize::from(r.height.saturating_sub(3)) / 2 * 2).map(|i| self.hit.popup_top + i / 2).filter(|&i| i < (self.cfg.accounts.len() + self.cfg.dav.len())) {
+                    if let Some(i) = item.filter(|i| *i < usize::from(r.height.saturating_sub(3)) / 2 * 2).map(|i| self.hit.popup_top + i / 2).filter(|&i| i < self.account_count()) {
                         self.accounts = Some(i);
                     }
                     return Ok(());
@@ -1062,7 +1062,7 @@ impl App {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if inside && !matches!(self.overlay, Some(Overlay::Help)) => {
                 let code = if m.kind == MouseEventKind::ScrollDown { KeyCode::Down } else { KeyCode::Up };
                 if self.accounts.is_some() {
-                    let n = self.cfg.accounts.len() + self.cfg.dav.len();
+                    let n = self.account_count();
                     self.accounts = self.accounts.map(|s| if code == KeyCode::Down { (s + 1).min(n.saturating_sub(1)) } else { s.saturating_sub(1) });
                 } else if let Some(ov) = self.overlay.take() {
                     self.overlay = self.overlay_key(ov, key(code))?;
@@ -1395,8 +1395,8 @@ impl App {
             return Ok(true);
         }
         if let Some(sel) = self.accounts {
-            let n = self.cfg.accounts.len() + self.cfg.dav.len();
-            let name = self.cfg.accounts.iter().map(|a| &a.name).chain(self.cfg.dav.iter().map(|a| &a.name)).nth(sel).cloned();
+            let n = self.account_count();
+            let name = self.cfg.accounts.iter().map(|a| &a.name).chain(self.cfg.dav.iter().map(|a| &a.name)).chain(self.cfg.local.iter().map(|a| &a.name)).nth(sel).cloned();
             match k.code {
                 KeyCode::Esc | KeyCode::Char('A') | KeyCode::Char('q') => self.accounts = None,
                 KeyCode::Char('j') | KeyCode::Down => self.accounts = Some((sel + 1).min(n.saturating_sub(1))),
@@ -1876,7 +1876,7 @@ impl App {
         self.history = None;
         self.contacts_cache = None;
         self.preview = None;
-        self.accounts = self.accounts.map(|s| s.min((self.cfg.accounts.len() + self.cfg.dav.len()).saturating_sub(1)));
+        self.accounts = self.accounts.map(|s| s.min(self.account_count().saturating_sub(1)));
         self.status = "config reloaded".into();
         self.reload_folders()?;
         self.reload_rows()?;
@@ -2147,10 +2147,14 @@ impl App {
         self.hit.popup = Some((r, r.y + first_item));
     }
 
+    fn account_count(&self) -> usize {
+        self.cfg.accounts.len() + self.cfg.dav.len() + self.cfg.local.len()
+    }
+
     fn draw_accounts(&mut self, f: &mut Frame, sel: usize) {
         let area = f.area();
         let w = area.width.saturating_sub(8).min(110);
-        let h = ((self.cfg.accounts.len() + self.cfg.dav.len()) as u16 * 2 + 4).min(area.height.saturating_sub(4));
+        let h = (self.account_count() as u16 * 2 + 4).min(area.height.saturating_sub(4));
         let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + 2, width: w, height: h };
         let mut lines = Vec::new();
         for (i, a) in self.cfg.accounts.iter().enumerate() {
@@ -2170,6 +2174,11 @@ impl App {
             let style = if self.cfg.accounts.len() + i == sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
             lines.push(Line::styled(format!(" {}   {}", d.name, d.kind.label()), style.add_modifier(Modifier::BOLD)));
             lines.push(Line::styled(format!("   {}   {}", d.user, d.url), style));
+        }
+        for local in &self.cfg.local {
+            let style = if lines.len() / 2 == sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            lines.push(Line::styled(format!(" {}   Local Maildir", local.name), style.add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(format!("   {}", local.path.display()), style));
         }
         let visible = usize::from(h.saturating_sub(3)) / 2;
         let first = (sel + 1).saturating_sub(visible.max(1));

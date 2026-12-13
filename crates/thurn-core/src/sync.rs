@@ -3,6 +3,8 @@
 //! notifications from watched folders and external Maildir changes wake the worker
 //! between polls.
 
+mod local;
+
 use crate::config::{Account, Config, LocalDelete, Window};
 use crate::imap::{self, Connected, uid_set};
 use crate::store::{self, FolderState, Header, Store};
@@ -139,7 +141,7 @@ impl Engine {
             accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
         }
         if !once && !accounts.is_empty() {
-            let (cfg, paths, watched) = (cfg.clone(), paths.clone(), accounts.clone());
+            let (cfg, paths, watched, ev) = (cfg.clone(), paths.clone(), accounts.clone(), ev.clone());
             rt.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     let watcher = watch_maildir(&cfg, &paths, &watched)?;
@@ -153,6 +155,12 @@ impl Engine {
                     Err(e) => { let _ = ev.send(Event::Error(format!("Maildir watcher: {e}"))); }
                 }
             });
+        }
+        for mailbox in &cfg.local {
+            let (cmd, commands) = unbounded_channel();
+            let (kick, kicks) = unbounded_channel();
+            rt.spawn(local::worker(mailbox.clone(), paths.clone(), ev.clone(), commands, kicks, once));
+            accounts.insert(mailbox.name.clone(), Handles { cmd, kick });
         }
         Ok(Self { rt: Some(rt), accounts })
     }
@@ -208,14 +216,14 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     pub(crate) fn status(&self, msg: impl std::fmt::Display) {
-        let line = format!("{}: {msg}", self.acct.name);
-        log::info!("{line}");
-        let _ = self.ev.send(Event::Status(line));
+        let msg = msg.to_string();
+        log::info!(account = self.acct.name.as_str(); "{msg}");
+        let _ = self.ev.send(Event::Status(format!("{}: {msg}", self.acct.name)));
     }
     pub(crate) fn error(&self, msg: impl std::fmt::Display) {
-        let line = format!("{}: {msg}", self.acct.name);
-        log::error!("{line}");
-        let _ = self.ev.send(Event::Error(line));
+        let msg = msg.to_string();
+        log::error!(account = self.acct.name.as_str(); "{msg}");
+        let _ = self.ev.send(Event::Error(format!("{}: {msg}", self.acct.name)));
     }
     pub(crate) fn send(&self, e: Event) {
         let _ = self.ev.send(e);
@@ -226,6 +234,7 @@ impl Ctx {
 pub(crate) struct Link {
     c: Connected,
     selected: Option<String>,
+    object_mailbox: Option<(u32, String)>,
     acct: Account,
     paths: Paths,
 }
@@ -242,17 +251,17 @@ impl Link {
 
     pub(crate) async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
         let server = acct.server();
-        log::info!("{}: connecting to {server}", acct.name);
+        log::info!(account = acct.name.as_str(); "connecting to {server}");
         let c = imap::connect(acct, paths).await.with_context(|| format!("connecting to {server}"))?;
-        log::info!("{}: connected (CONDSTORE {})", acct.name, if c.condstore { "yes" } else { "no" });
-        Ok(Self { c, selected: None, acct: acct.clone(), paths: paths.clone() })
+        log::info!(account = acct.name.as_str(); "connected (CONDSTORE {})", if c.condstore { "yes" } else { "no" });
+        Ok(Self { c, selected: None, object_mailbox: None, acct: acct.clone(), paths: paths.clone() })
     }
 
     /// Reconnect and reselect the folder after a parse error leaves the IMAP session state
     /// unknown.
     async fn reconnect(&mut self) -> Result<()> {
         let folder = self.selected.take();
-        log::info!("{}: reconnecting", self.acct.name);
+        log::info!(account = self.acct.name.as_str(); "reconnecting");
         self.c = imap::connect(&self.acct, &self.paths).await.context("reconnecting")?;
         if let Some(f) = folder {
             self.select(&f).await?;
@@ -270,7 +279,7 @@ impl Link {
             Ok(f) => return Ok((read(f), vec![])),
             Err(e) => e,
         };
-        log::warn!("{}: structure of {} messages failed ({}); narrowing down", self.acct.name, batch.len(), brief(&first));
+        log::warn!(account = self.acct.name.as_str(); "structure of {} messages failed ({}); narrowing down", batch.len(), brief(&first));
         let (mut ok, mut bad) = (vec![], vec![]);
         for piece in batch.chunks(HEADER_RETRY_CHUNK) {
             self.reconnect().await?;
@@ -284,7 +293,7 @@ impl Link {
                         match self.uid_fetch(&uid.to_string(), "(UID BODYSTRUCTURE)").await {
                             Ok(f) => ok.extend(read(f)),
                             Err(e) => {
-                                log::warn!("{}: UID {uid}: structure unreadable ({}); downloading it whole", self.acct.name, brief(&e));
+                                log::warn!(account = self.acct.name.as_str(); "UID {uid}: structure unreadable ({}); downloading it whole", brief(&e));
                                 bad.push(uid);
                                 self.reconnect().await?;
                             }
@@ -304,8 +313,7 @@ impl Link {
             Err(e) => e,
         };
         log::warn!(
-            "{}: {name}: headers of UIDs {}-{} failed ({}); retrying in pieces",
-            self.acct.name,
+            account = self.acct.name.as_str(); "{name}: headers of UIDs {}-{} failed ({}); retrying in pieces",
             chunk[0],
             chunk[chunk.len() - 1],
             brief(&first)
@@ -317,8 +325,7 @@ impl Link {
                 Ok(f) => out.extend(f),
                 Err(e) => {
                     log::warn!(
-                        "{}: {name}: UIDs {}-{} again ({}); fetching them without their structure",
-                        self.acct.name,
+                        account = self.acct.name.as_str(); "{name}: UIDs {}-{} again ({}); fetching them without their structure",
                         piece[0],
                         piece[piece.len() - 1],
                         brief(&e)
@@ -333,14 +340,23 @@ impl Link {
         Ok(out)
     }
 
-    async fn select(&mut self, name: &str) -> Result<async_imap::types::Mailbox> {
+    async fn select(&mut self, name: &str) -> Result<imap::object_ids::Selection> {
         self.selected = None;
-        let mb = if self.c.condstore {
-            self.c.session.select_condstore(name).await
+        self.object_mailbox = None;
+        let mb = if self.c.objectid {
+            imap::object_ids::select(&mut self.c.session, name, self.c.condstore).await
+                .with_context(|| format!("selecting {name}"))?
         } else {
-            self.c.session.select(name).await
-        }
-        .with_context(|| format!("selecting {name}"))?;
+            let m = if self.c.condstore {
+                self.c.session.select_condstore(name).await
+            } else {
+                self.c.session.select(name).await
+            }.with_context(|| format!("selecting {name}"))?;
+            imap::object_ids::Selection {
+                exists: m.exists, uid_validity: m.uid_validity, highest_modseq: m.highest_modseq, mailbox_id: None,
+            }
+        };
+        self.object_mailbox = mb.uid_validity.zip(mb.mailbox_id.clone());
         self.selected = Some(name.to_string());
         Ok(mb)
     }
@@ -364,7 +380,7 @@ impl Link {
     pub(crate) async fn fetch_full(&mut self, folder: &str, uid: u32) -> Result<Vec<u8>> {
         self.ensure_selected(folder).await?;
         let fetches = self.uid_fetch(&uid.to_string(), "(UID BODY.PEEK[])").await?;
-        Ok(fetches.iter().find_map(|f| f.body()).context("message is gone on the server")?.to_vec())
+        Ok(fetches.iter().filter(|f| f.uid == Some(uid)).find_map(|f| f.body()).context("message is gone on the server")?.to_vec())
     }
 
     async fn uid_fetch(&mut self, set: &str, query: &str) -> Result<Vec<Fetch>> {
@@ -413,6 +429,12 @@ pub(crate) trait Remote: Send {
     fn store_flags(&mut self, folder: &str, uids: &[u32], add: u8, rem: u8) -> impl Future<Output = Result<()>> + Send;
     fn move_msg(&mut self, from: &str, uid: u32, to: &str) -> impl Future<Output = Result<()>> + Send;
     fn delete_msg(&mut self, folder: &str, uid: u32) -> impl Future<Output = Result<()>> + Send;
+    async fn retire_archived(&mut self, folder: &str, uid: u32, trash: Option<&str>) -> Result<()> {
+        match trash {
+            Some(trash) => self.move_msg(folder, uid, trash).await,
+            None => self.delete_msg(folder, uid).await,
+        }
+    }
     fn append(&mut self, folder: &str, raw: &[u8], flags: u8, date: i64) -> impl Future<Output = Result<()>> + Send;
     /// Permanently delete the messages when emptying a folder.
     fn delete_msgs(&mut self, folder: &str, uids: &[u32]) -> impl Future<Output = Result<()>> + Send;
@@ -464,6 +486,16 @@ fn imap_folder_path(full: &str, name: &str) -> Result<String> {
 }
 
 impl Remote for Link {
+    async fn retire_archived(&mut self, folder: &str, uid: u32, trash: Option<&str>) -> Result<()> {
+        // A plain EXPUNGE would also remove unrelated mail marked deleted by another client.
+        anyhow::ensure!(self.c.uidplus || (trash.is_some() && self.c.move_cmd),
+            "This IMAP server cannot safely remove a single archived message");
+        match trash {
+            Some(trash) => self.move_msg(folder, uid, trash).await,
+            None => self.delete_msg(folder, uid).await,
+        }
+    }
+
     async fn matches_uidvalidity(&mut self, folder: &str, epoch: u32) -> Result<bool> {
         Ok(self.select(folder).await?.uid_validity == Some(epoch))
     }
@@ -506,7 +538,7 @@ impl Remote for Link {
         // Skip unsupported keywords in legacy pending edits. The server never stored them, so
         // removal needs no command.
         for keyword in add.iter().filter(|k| self.acct.validate_keyword(k).is_err()) {
-            log::warn!("{}: {folder}: tag {keyword:?} cannot be stored on the server", self.acct.name);
+            log::warn!(account = self.acct.name.as_str(); "{folder}: tag {keyword:?} cannot be stored on the server");
         }
         self.ensure_selected(folder).await?;
         let set = uid_set(uids);
@@ -677,7 +709,8 @@ async fn run_syncer(
     for (id, name) in &folders {
         sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
     }
-    let mut backfill: VecDeque<(i64, String)> = folders.iter().cloned().collect();
+    // The cursor bounds each pass even if a requested UID has just been expunged.
+    let mut backfill: VecDeque<_> = folders.iter().cloned().map(|(id, name)| (id, name, i64::MAX)).collect();
     let mut next_poll = Instant::now() + ctx.acct.sync.poll_interval;
 
     let mut pending: Vec<Kick> = Vec::new();
@@ -704,8 +737,8 @@ async fn run_syncer(
             ctx.send(Event::Folders);
             for (id, name) in &folders {
                 sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
-                if !backfill.iter().any(|(i, _)| i == id) {
-                    backfill.push_back((*id, name.clone()));
+                if !backfill.iter().any(|(i, _, _)| i == id) {
+                    backfill.push_back((*id, name.clone(), i64::MAX));
                 }
             }
             next_poll = Instant::now() + ctx.acct.sync.poll_interval;
@@ -713,17 +746,31 @@ async fn run_syncer(
             for name in wanted.into_iter().filter_map(|k| if let Kick::Folder(n) = k { Some(n) } else { None }) {
                 if let Some((id, name)) = folders.iter().find(|(_, n)| *n == name) {
                     sync_folder_isolated(ctx, &mut link, &mut store, *id, name, false).await?;
-                    if !backfill.iter().any(|(i, _)| i == id) {
-                        backfill.push_front((*id, name.clone()));
+                    if !backfill.iter().any(|(i, _, _)| i == id) {
+                        backfill.push_front((*id, name.clone(), i64::MAX));
                     }
                 }
             }
         }
 
-        if let Some((id, name)) = backfill.front().cloned() {
-            if fetch_bodies(ctx, &mut link, &mut store, id, &name).await? == 0 {
-                backfill.pop_front();
-                if backfill.is_empty() && !once { ctx.status("up to date"); }
+        if let Some((id, name, before)) = backfill.pop_front() {
+            let next = if link.c.objectid && before > 0 {
+                match backfill_object_ids(&mut link, &mut store, id, &name, before).await {
+                    Ok(next) => next,
+                    Err(e) => {
+                        ctx.error(format!("{name}: IMAP object IDs: {e:#}"));
+                        link.reconnect().await?;
+                        0
+                    }
+                }
+            } else { 0 };
+            let bodies = fetch_bodies(ctx, &mut link, &mut store, id, &name).await?;
+            if bodies > 0 {
+                backfill.push_front((id, name, next));
+            } else if next > 0 {
+                backfill.push_back((id, name, next));
+            } else if backfill.is_empty() && !once {
+                ctx.status("up to date");
             }
             continue;
         }
@@ -831,7 +878,7 @@ async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid
     let started = std::time::Instant::now();
     match sync_folder(ctx, link, store, fid, name, full).await {
         Ok(()) => {
-            log::debug!("{}: {name} synced in {:.1}s", ctx.acct.name, started.elapsed().as_secs_f32());
+            log::debug!(account = ctx.acct.name.as_str(); "{name} synced in {:.1}s", started.elapsed().as_secs_f32());
             if store.folder_special(fid)?.as_deref() == Some("inbox") {
                 crate::actions::apply_blocked(link, store, &ctx.acct.name).await;
                 crate::rules::apply_new(link, store, &ctx.paths, &ctx.acct.name).await;
@@ -860,12 +907,15 @@ async fn sync_folder(
     let mut st = store.folder_state(fid)?;
     // A fresh or interrupted folder listing needs a full baseline.
     let uidvalidity = mb.uid_validity.unwrap_or(0);
-    let fresh = st.uidvalidity == 0 || st.uidvalidity != uidvalidity;
+    let replaced = if let Some(id) = &mb.mailbox_id {
+        store.imap_mailbox_id(fid)?.is_some_and(|old| old != *id)
+    } else { false };
+    let fresh = st.uidvalidity == 0 || st.uidvalidity != uidvalidity || replaced;
     let mut changed = false;
-    if st.uidvalidity != uidvalidity {
+    if st.uidvalidity != uidvalidity || replaced {
         // Zero identifies an uninitialized index whose cached files can still be relinked.
         if st.uidvalidity != 0 {
-            ctx.status(format!("{name}: UIDVALIDITY changed, resyncing"));
+            ctx.status(format!("{name}: mailbox identity changed, resyncing"));
             store.reset_folder(fid)?;
         }
         st = FolderState { uidvalidity, ..Default::default() };
@@ -965,11 +1015,27 @@ async fn sync_folder(
 
     st.server_exists = mb.exists;
     st.highestmodseq = mb.highest_modseq.unwrap_or(0);
-    store.set_folder_state(fid, st)?;
+    store.transaction(|s| {
+        s.set_folder_state(fid, st)?;
+        if let Some(id) = &mb.mailbox_id { s.set_imap_mailbox_id(fid, id)?; }
+        Ok(())
+    })?;
     if changed {
         ctx.send(Event::Changed(fid));
     }
     Ok(())
+}
+
+/// Fill one page of missing identifiers, newest first. Advance past UIDs that
+/// disappeared during the request; the next folder reconciliation handles them.
+async fn backfill_object_ids(link: &mut Link, store: &mut Store, fid: i64, name: &str, before: i64) -> Result<i64> {
+    let uids = store.missing_imap_ids(fid, before, HEADER_CHUNK)?;
+    let Some(&first) = uids.first() else { return Ok(0) };
+    link.ensure_selected(name).await?;
+    let Some((epoch, mailbox)) = &link.object_mailbox else { return Ok(0) };
+    let ids = imap::object_ids::fetch(&mut link.c.session, &uids).await?;
+    store.save_imap_ids(fid, *epoch, mailbox, &ids)?;
+    Ok(if uids.len() == HEADER_CHUNK { i64::from(first) } else { 0 })
 }
 
 /// Push merged flags to the server, batched by identical change.

@@ -32,7 +32,7 @@ pub fn build(cfg: &Config, folders: &[Folder]) -> Vec<Node> {
         Some("trash") => 5,
         _ => 6,
     };
-    let inbox_unread = folders.iter().filter(|f| f.special.as_deref() == Some("inbox") && cfg.mail_accounts().any(|a| a.name == f.account)).map(|f| f.unread).sum();
+    let inbox_unread = folders.iter().filter(|f| f.special.as_deref() == Some("inbox") && cfg.mailbox_names().any(|a| a == f.account)).map(|f| f.unread).sum();
     let mut tree = vec![Node {
         key: vec![],
         label: "All Inboxes".into(),
@@ -42,16 +42,16 @@ pub fn build(cfg: &Config, folders: &[Folder]) -> Vec<Node> {
         unread: inbox_unread,
         special: Some("inbox".into()),
     }];
-    for acct in cfg.mail_accounts() {
+    for account in cfg.mailbox_names() {
         // Some servers list children without listing their parent folder.
         let mut paths: BTreeMap<Vec<String>, Option<&Folder>> = BTreeMap::new();
         // The account row doubles as Inbox, so its children appear directly below it.
-        let inbox = folders.iter().find(|f| f.account == acct.name && f.special.as_deref() == Some("inbox"));
+        let inbox = folders.iter().find(|f| f.account == account && f.special.as_deref() == Some("inbox"));
         let inbox_parts: Option<Vec<String>> = inbox.map(|f| match &f.delim {
             Some(d) if !d.is_empty() => f.name.split(d.as_str()).map(str::to_string).collect(),
             _ => vec![f.name.clone()],
         });
-        for f in folders.iter().filter(|f| f.account == acct.name) {
+        for f in folders.iter().filter(|f| f.account == account) {
             let mut parts: Vec<String> = match &f.delim {
                 Some(d) if !d.is_empty() => f.name.split(d.as_str()).map(str::to_string).collect(),
                 _ => vec![f.name.clone()],
@@ -76,10 +76,10 @@ pub fn build(cfg: &Config, folders: &[Folder]) -> Vec<Node> {
         entries.sort_by_cached_key(|(p, _)| {
             p.iter().enumerate().map(|(i, s)| (if i == 0 { top_rank[s] } else { 0 }, s.to_lowercase())).collect::<Vec<_>>()
         });
-        let acct_key = vec![acct.name.clone()];
+        let acct_key = vec![account.to_owned()];
         tree.push(Node {
             key: acct_key.clone(),
-            label: acct.name.clone(),
+            label: account.to_owned(),
             depth: 0,
             folder: inbox.filter(|f| f.selectable).map(|f| f.id),
             has_children: !entries.is_empty(),

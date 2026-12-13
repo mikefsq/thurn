@@ -1,0 +1,233 @@
+"""Exercise JMAP calendars through account setup and the real calendar CLI."""
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_paths import CLI
+
+CORE = "urn:ietf:params:jmap:core"
+CAL = "urn:ietf:params:jmap:calendars"
+MAIL = "urn:ietf:params:jmap:mail"
+
+
+class Server(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        core = dict(maxSizeUpload=100000, maxConcurrentUpload=1, maxSizeRequest=100000,
+                    maxConcurrentRequests=1, maxCallsInRequest=8, maxObjectsInGet=1,
+                    maxObjectsInSet=1, collationAlgorithms=[])
+        caps = {CORE: core, MAIL: {}}
+        primary = {MAIL: "mail"}
+        if self.server.supported:
+            caps[CAL] = {}
+            primary[CAL] = "schedule"
+        accounts = {key: dict(name=key, isPersonal=True, isReadOnly=self.server.readonly, accountCapabilities={cap: {}})
+                    for cap, key in primary.items()}
+        self.reply(dict(capabilities=caps, accounts=accounts, primaryAccounts=primary, username="test",
+                        apiUrl=base+"/api", downloadUrl=base+"/d", uploadUrl=base+"/u",
+                        eventSourceUrl=base+"/events", state="session"))
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        (method, args, tag), = request["methodCalls"]
+        assert CAL in request["using"] and args["accountId"] == "schedule"
+        s = self.server
+        s.calls.append(method)
+        result = dict(accountId="schedule", state=str(s.version))
+        if method == "Calendar/get":
+            result.update(state=s.books, list=[dict(id=x, name=s.names[x], myRights={"mayWriteAll": x != "Home" or not s.home_readonly}) for x in s.names])
+        elif method == "Calendar/set":
+            if "create" in args:
+                s.names["extra"] = args["create"]["calendar"]["name"]
+                result["created"] = {"calendar": {"id": "extra"}}
+            else:
+                assert args["destroy"] == ["extra"] and args["onDestroyRemoveEvents"] is True
+                del s.names["extra"]
+                result["destroyed"] = ["extra"]
+            s.books += "*"
+        elif method == "CalendarEvent/set":
+            assert not s.readonly and args["sendSchedulingMessages"] is False
+            if "ifInState" in args:
+                assert args["ifInState"] == str(s.version)
+            if "create" in args:
+                (key, item), = args["create"].items()
+                event_id = "new" if key == "event" else key
+                assert item["version"] == "2.0" and "iCalendar" not in item
+                s.events[event_id] = dict(item, id=event_id)
+                result["created"] = {key: {"id": event_id}}
+            elif "update" in args:
+                (key, patch), = args["update"].items()
+                item = s.events[key]
+                for path, value in patch.items():
+                    *parents, leaf = [p.replace("~1", "/").replace("~0", "~") for p in path.split("/")]
+                    obj = item
+                    for part in parents:
+                        obj = obj[part]
+                    if value is None:
+                        obj.pop(leaf, None)
+                    else:
+                        obj[leaf] = value
+                result["updated"] = {key: None}
+            else:
+                key, = args["destroy"]
+                del s.events[key]
+                result["destroyed"] = [key]
+            s.version += 1
+            result["newState"] = str(s.version)
+        elif method == "CalendarEvent/query":
+            keys = [key for key, event in s.events.items() if not args.get("filter") or event["uid"] == args["filter"]["uid"]]
+            pos = (keys.index(args["anchor"]) + args["anchorOffset"]
+                   if "anchor" in args else args.get("position", 0))
+            ids = keys[pos:pos+args["limit"]]
+            result.update(ids=ids, position=pos if "anchor" in args else 0, queryState=str(s.version))
+        elif method == "CalendarEvent/get":
+            result["list"] = [s.events[x] for x in args["ids"] if x in s.events and not s.incomplete]
+        elif method == "CalendarEvent/changes" and s.version == 2:
+            result.update(oldState="1", newState="2", created=[], updated=["series"],
+                          destroyed=["day"], hasMoreChanges=False)
+        elif method == "CalendarEvent/changes":
+            method, result = "error", {"type": "cannotCalculateChanges"}
+        else:
+            raise AssertionError(method)
+        self.reply({"methodResponses": [[method, result, tag]]})
+
+
+with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server) as server:
+    def run(*args, success=True):
+        r = subprocess.run([CLI, *args], env=dict(os.environ, THURN_HOME=home),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        out = r.stdout + r.stderr
+        assert (r.returncode == 0) == success, out
+        return out
+
+    server.names = {"Work":"Work", "Home":"Home"}
+    server.books = "books"
+    server.home_readonly = False
+    server.readonly = True
+    server.version = 1
+    server.supported = True
+    server.calls = []
+    server.incomplete = False
+    server.events = {
+        "series": {"@type": "Event", "id": "series", "uid": "uid-series", "calendarIds": {"Work": True},
+                   "title": "Weekly check-in", "start": "2026-10-20T09:00:00", "timeZone": "Europe/Paris",
+                   "duration": "PT30M", "example.org:custom": "preserved", "recurrenceRule": {"frequency": "weekly", "count": 4},
+                   "recurrenceOverrides": {"2026-11-03T09:00:00": {"start": "2026-11-03T11:00:00"},
+                                           "2026-11-10T09:00:00": {"excluded": True}}},
+        "day": {"@type": "Event", "id": "day", "uid": "uid-day", "calendarIds": {"Home": True},
+                "title": "Holiday", "start": "2026-10-21T00:00:00", "showWithoutTime": True, "duration": "P1D"},
+    }
+    Thread(target=server.serve_forever, daemon=True).start()
+    run("account", "add", "test@example.org", "--name", "local", "--incoming", "jmap",
+        "--jmap-url", f"http://127.0.0.1:{server.server_port}", "--jmap-calendars",
+        "--auth", "token", "--password-cmd", "printf fixture", "--no-test")
+    assert "2 events in 2 calendars" in run("calendar", "sync")
+    assert "read only" in run("calendar", "list")
+    agenda = run("calendar", "agenda", "2026-10-19", "25", "--tz", "UTC")
+    assert all(x in agenda for x in ["Holiday", "07:00", "08:00", "10:00"]), agenda
+    assert agenda.count("Weekly check-in") == 3, agenda
+    with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+        raw = db.execute("select jmap_json from events where url='series'").fetchone()[0]
+        assert json.loads(raw) == server.events["series"]
+    assert "VALUE=DATE" in run("calendar", "show", "uid-day")
+    exported = run("calendar", "export", "Work")
+    assert "BEGIN:VCALENDAR" in exported and "RECURRENCE-ID" in exported
+    ics = Path(home) / "roundtrip.ics"
+    ics.write_text(exported)
+    server.calls.clear()
+    for args in [
+        ("add", "New event", "2026-10-21", "--calendar", "Home"),
+        ("edit", "Weekly check-in", "--title", "Edited"),
+        ("edit", "Weekly check-in", "--following", "2026-10-27", "--title", "Edited"),
+        ("move", "Weekly check-in", "--to", "Home"),
+        ("delete", "Weekly check-in"),
+        ("delete", "Weekly check-in", "--on", "2026-10-27"),
+        ("import", str(ics), "--calendar", "Work"),
+        ("new-calendar", "local", "Another"),
+        ("delete-calendar", "Work"),
+        ("cancel", "Weekly check-in"),
+    ]:
+        message = run("calendar", *args, success=False).lower()
+        assert "read only" in message or "read-only" in message, (args, message)
+    assert not any(call.endswith("/set") for call in server.calls), server.calls
+    assert "0 changes" in run("calendar", "sync")
+    server.calls.clear()
+    server.version = 2
+    del server.events["day"]
+    server.events["series"].update(title="Team meeting", calendarIds={"Home": True})
+    server.incomplete = True
+    assert "Incomplete CalendarEvent/get" in run("calendar", "sync", success=False)
+    assert "Weekly check-in" in run("calendar", "show", "uid-series", "--calendar", "Work")
+    assert "Holiday" in run("calendar", "show", "uid-day")
+    server.incomplete = False
+    assert "1 events in 2 calendars" in run("calendar", "sync")
+    assert "CalendarEvent/changes" in server.calls and "CalendarEvent/query" not in server.calls
+    assert "Team meeting" in run("calendar", "show", "uid-series", "--calendar", "Home")
+    run("calendar", "show", "uid-series", "--calendar", "Work", success=False)
+    server.supported = False
+    assert CAL in run("calendar", "sync", success=False)
+    assert CAL in run("account", "add", "other@example.org", "--name", "unsupported", "--incoming", "jmap",
+                      "--jmap-url", f"http://127.0.0.1:{server.server_port}", "--jmap-calendars",
+                      "--password-cmd", "printf fixture", success=False)
+    assert "unsupported" not in (Path(home) / "config.toml").read_text()
+    assert "Team meeting" in run("calendar", "show", "uid-series")
+    run("calendar", "new-calendar", "local", "Example", success=False)
+    server.supported = True
+    server.version = 3
+    server.events.clear()
+    assert "0 events in 2 calendars" in run("calendar", "sync")
+    server.readonly = False
+    server.home_readonly = True
+    with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+        db.execute("update account_state set value=? where key=?", (json.dumps(["schedule", "books", "3"]), "jmap.calendar.snapshot"))
+    server.calls.clear()
+    run("calendar", "sync")
+    assert "CalendarEvent/query" not in server.calls
+    assert "read only" in run("calendar", "add", "Forbidden", "2026-10-21", "--calendar", "Home", success=False)
+    server.home_readonly = False
+    server.books = "new books"
+    run("calendar", "sync")
+    assert "read only" not in run("calendar", "list")
+    run("calendar", "add", "Writable series", "2026-10-20 09:00", "--tz", "Europe/Paris",
+        "--repeat", "weekly", "--calendar", "Work")
+    item = server.events["new"]
+    assert item["title"] == "Writable series" and item["calendarIds"] == {"Work": True}
+    assert item["timeZone"] == "Europe/Paris" and item["recurrenceRule"]["frequency"] == "weekly"
+    item["example.org:custom"] = {"serverOnly": True}
+    server.version += 1
+    assert "changed on the server" in run("calendar", "edit", "Writable series", "--title", "Stale", success=False)
+    run("calendar", "sync")
+    run("calendar", "edit", "Writable series", "--title", "Updated series")
+    assert item["title"] == "Updated series" and item["example.org:custom"] == {"serverOnly": True}
+    run("calendar", "move", "Updated series", "--to", "Home")
+    assert item["calendarIds"] == {"Home": True}
+    run("calendar", "delete", "Updated series", "--on", "2026-10-27")
+    assert item["recurrenceOverrides"]["2026-10-27T09:00:00"]["excluded"]
+    run("calendar", "edit", "Updated series", "--following", "2026-11-03", "--title", "Successor")
+    assert server.events["successor"]["title"] == "Successor"
+    run("calendar", "delete", "Successor")
+    run("calendar", "new-calendar", "local", "Another")
+    run("calendar", "delete-calendar", "Another")
+    run("calendar", "delete", "Updated series")
+    assert not server.events
+    server.shutdown()
+print("PASS: JMAP calendar setup, recurring events, time zones, writes, stale edits, read-only access, changes and recovery")

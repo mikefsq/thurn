@@ -1,6 +1,8 @@
 //! Connect and authenticate to IMAP using TLS or STARTTLS and password or XOAUTH2
 //! authentication.
 
+pub(crate) mod object_ids;
+
 use crate::config::{Account, Auth, Security};
 use crate::{Paths, oauth};
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +22,7 @@ pub type Conn = Session<Box<dyn Io>>;
 pub struct Connected {
     pub session: Conn,
     pub condstore: bool,
+    pub objectid: bool,
     pub idle: bool,
     /// Fall back to COPY and expunge when the server lacks RFC 6851 MOVE.
     pub move_cmd: bool,
@@ -83,6 +86,7 @@ pub async fn connect(acct: &Account, paths: &Paths) -> Result<Connected> {
     }
     Ok(Connected {
         condstore: caps.has_str("CONDSTORE") || caps.has_str("QRESYNC"),
+        objectid: caps.has_str("OBJECTID"),
         idle: caps.has_str("IDLE"),
         move_cmd: caps.has_str("MOVE"),
         uidplus: caps.has_str("UIDPLUS"),
