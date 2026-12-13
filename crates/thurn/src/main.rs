@@ -151,6 +151,7 @@ Invitations
 Run thurn-cli paths to find the log file. Set THURN_LOG=debug for details."##;
 
 fn main() -> std::process::ExitCode {
+    thurn_core::configure_allocator();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

@@ -621,6 +621,19 @@ impl Gui {
         if !self.query().is_empty() {
             return self.reload_rows();
         }
+        if self.list.is_paged() {
+            match self.list.refresh_paged(self.seq.get()) {
+                Ok(Some(seq)) => {
+                    self.seq.set(seq);
+                    self.dirty_rows.set(false);
+                    self.last_reload.set(Instant::now());
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("Refreshing message pages: {error:#}"),
+            }
+            return self.reload_rows();
+        }
         let t0 = Instant::now();
         let Ok(Some((seq, ids))) = self.store.changes_since(self.seq.get(), 500) else { return self.reload_rows() };
         self.dirty_rows.set(false);
@@ -631,7 +644,7 @@ impl Gui {
         }
         // In-place updates locate each changed id in the displayed model. A
         // large burst is cheaper to rebuild off-thread than to scan it per id.
-        if !self.list.is_paged() && ids.len().saturating_mul(self.list.len() as usize) > 2_000_000 {
+        if ids.len().saturating_mul(self.list.len() as usize) > 2_000_000 {
             return self.reload_rows();
         }
         let folders: HashSet<i64> = self.view_folders().into_iter().collect();
@@ -3622,6 +3635,7 @@ fn register() -> std::io::Result<()> {
 }
 
 fn main() -> glib::ExitCode {
+    thurn_core::configure_allocator();
     // Prefer shared memory because DMA-BUF can leave WebKit pages blank on NVIDIA X11 and remote
     // desktops. Set WEBKIT_DISABLE_DMABUF_RENDERER=0 to test GPU rendering.
     #[cfg(feature = "webkit")]

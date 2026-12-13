@@ -1449,7 +1449,7 @@ impl Store {
         Ok(count.try_into()?)
     }
 
-    pub(crate) fn jmap_missing_bodies(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize) -> Result<Vec<(u32, i64)>> {
+    pub(crate) fn pending_downloads(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize) -> Result<Vec<(u32, i64)>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT m.uid, m.id FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
              WHERE m.folder_id=?1 AND m.body_state=0 AND m.received>=?2 AND m.size<=?3
@@ -1461,7 +1461,7 @@ impl Store {
 
     /// A mailbox update may remove an in-flight message and reuse its folder UID.
     /// Check the original row inside the same transaction as the write.
-    pub(crate) fn pending_jmap_attempts(&self, id: i64, folder: i64, uid: u32) -> Result<Option<i64>> {
+    pub(crate) fn pending_body_attempts(&self, id: i64, folder: i64, uid: u32) -> Result<Option<i64>> {
         let mut query = self.db.prepare_cached(
             "SELECT coalesce(r.attempts, 0) FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
              WHERE m.id=?1 AND m.folder_id=?2 AND m.uid=?3 AND m.body_state=0"
@@ -1531,7 +1531,7 @@ impl Store {
             let sha = sha_hex(raw);
             let entry = maildir::new_entry(date, &sha, uid, flags);
             let dir = self.dir(folder)?;
-            maildir::deliver(&dir, &entry, raw, None)?;
+            maildir::deliver_download(&dir, &entry, raw, None)?;
             if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
                 let _ = std::fs::remove_file(dir.join(old));
             }
@@ -1539,7 +1539,7 @@ impl Store {
                 "UPDATE messages SET file = ?2, sha256 = NULL, partial_sha256 = ?3, body_state = 3 WHERE id = ?1",
                 params![id, entry.rel(), sha],
             )?;
-            return self.index_body(id, raw);
+            return self.index_download(id, raw, true);
         }
         let sha = sha_hex(raw);
         let dir = self.dir(folder)?;
@@ -1559,7 +1559,7 @@ impl Store {
 
         let entry = maildir::new_entry(date, &sha, uid, flags);
         let twin = self.same_content(&sha)?;
-        maildir::deliver(&dir, &entry, raw, twin.as_deref())?;
+        maildir::deliver_download(&dir, &entry, raw, twin.as_deref())?;
         if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
             let _ = std::fs::remove_file(dir.join(old));
         }
@@ -1567,7 +1567,7 @@ impl Store {
             "UPDATE messages SET file = ?2, sha256 = ?3, partial_sha256 = NULL, body_state = 1 WHERE id = ?1",
             params![id, entry.rel(), sha],
         )?;
-        self.index_body(id, raw)
+        self.index_download(id, raw, true)
     }
 
     /// Path of an existing local file with this content (for hard links).
@@ -1589,6 +1589,13 @@ impl Store {
     }
 
     fn index_body(&self, id: i64, raw: &[u8]) -> Result<()> {
+        self.index_download(id, raw, false)
+    }
+
+    fn index_download(&self, id: i64, raw: &[u8], headers_indexed: bool) -> Result<()> {
+        // The trigram index contains headers and attachment names, never body text.
+        // On a normal download the headers were indexed at insertion.
+        let previous = headers_indexed.then(|| attachment_names(&self.db, id)).transpose()?;
         // Count deferred attachment markers separately from locally available parts.
         self.db.execute("DELETE FROM attachments WHERE message = ?1", [id])?;
         for a in crate::attachments::list(raw).into_iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
@@ -1613,7 +1620,7 @@ impl Store {
             }
             self.queue_invites(id, &msg)?;
         }
-        write_index(&self.db, id, &body)
+        write_text_index(&self.db, id, &body, previous.as_deref())
     }
 
     /// Queue each calendar MIME part separately by receiving account and message. Record its
@@ -2356,14 +2363,28 @@ impl Store {
     /// Train on Junk as spam. Use read mail outside Junk and Trash as ham after two days, allowing
     /// time for reclassification.
     pub fn to_train(&self, since: i64, limit: usize) -> Result<Vec<(i64, bool, Option<bool>)>> {
+        // Keep the age cutoff indexable. Explicit corrections have no cutoff,
+        // so start that branch from the small feedback table and look up copies
+        // by digest. Only one branch can select a given message.
         let mut stmt = self.db.prepare(
-            "SELECT m.id, coalesce(v.spam, f.special IS 'junk'), coalesce(v.trained,x.trained) FROM messages m JOIN folders f ON f.id = m.folder_id
-             LEFT JOIN filters x ON x.message = m.id
+            "SELECT m.id, f.special IS 'junk', x.trained, m.received
+             FROM messages m JOIN folders f ON f.id=m.folder_id
+             LEFT JOIN filters x ON x.message=m.id
              LEFT JOIN spam_feedback v ON v.account=f.account AND v.digest=coalesce(m.sha256,m.partial_sha256)
-             WHERE m.body_state IN (1, 3) AND (v.spam IS NOT NULL OR (m.received >= ?1
-               AND (f.special = 'junk' OR (m.flags & 1 != 0 AND m.received < ?2 AND coalesce(f.special, '') NOT IN ('trash', 'drafts', 'sent')))))
-               AND coalesce(v.trained,x.trained) IS NOT coalesce(v.spam,f.special IS 'junk')
-             ORDER BY m.received DESC LIMIT ?3",
+             WHERE m.body_state IN (1, 3) AND m.received >= ?1
+               AND (f.special = 'junk' OR (m.flags & 1 != 0 AND m.received < ?2
+                    AND coalesce(f.special, '') NOT IN ('trash', 'drafts', 'sent')))
+               AND x.trained IS NOT (f.special IS 'junk')
+               AND v.spam IS NULL
+             UNION ALL
+             SELECT m.id, v.spam, coalesce(v.trained,x.trained), m.received
+             FROM spam_feedback v CROSS JOIN messages m
+             JOIN folders f ON f.id=m.folder_id AND f.account=v.account
+             LEFT JOIN filters x ON x.message=m.id
+             WHERE m.body_state IN (1, 3)
+               AND (m.sha256=v.digest OR (m.sha256 IS NULL AND m.partial_sha256=v.digest))
+               AND coalesce(v.trained,x.trained) IS NOT v.spam
+             ORDER BY received DESC LIMIT ?3",
         )?;
         let two_days_ago = chrono::Utc::now().timestamp() - 2 * 86_400;
         let rows = stmt.query_map(params![since, two_days_ago, limit as i64], |r| {
@@ -2960,29 +2981,39 @@ impl Store {
 
 }
 
+fn attachment_names(db: &Connection, id: i64) -> Result<String> {
+    let names: Vec<String> = db
+        .prepare_cached("SELECT name FROM attachments WHERE message = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(names.join(" "))
+}
+
 /// (Re)write a message's rows in both search indexes.
 fn write_index(db: &Connection, id: i64, body: &str) -> Result<()> {
+    write_text_index(db, id, body, None)
+}
+
+fn write_text_index(db: &Connection, id: i64, body: &str, indexed_names: Option<&str>) -> Result<()> {
     let (subject, sender, addr, recipients): (String, String, String, String) = db.query_row(
         "SELECT subject, sender, sender_addr, recipients FROM messages WHERE id = ?1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let sender = if addr.is_empty() || sender == addr { sender } else { format!("{sender} {addr}") };
-    let names: Vec<String> = db
-        .prepare_cached("SELECT name FROM attachments WHERE message = ?1")?
-        .query_map([id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let names = names.join(" ");
+    let names = attachment_names(db, id)?;
     db.execute("DELETE FROM fts WHERE rowid = ?1", [id])?;
-    db.execute("DELETE FROM fts_sub WHERE rowid = ?1", [id])?;
     db.execute(
         "INSERT INTO fts (rowid, subject, sender, recipients, attachments, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, subject, sender, recipients, names, body],
     )?;
-    db.execute(
-        "INSERT INTO fts_sub (rowid, subject, sender, recipients, attachments) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, subject, sender, recipients, names],
-    )?;
+    if indexed_names != Some(names.as_str()) {
+        db.execute("DELETE FROM fts_sub WHERE rowid = ?1", [id])?;
+        db.execute(
+            "INSERT INTO fts_sub (rowid, subject, sender, recipients, attachments) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, subject, sender, recipients, names],
+        )?;
+    }
     Ok(())
 }
 
@@ -3149,24 +3180,45 @@ fn migrate_locked(db: &Connection) -> Result<()> {
         db.execute_batch("UPDATE folders SET highestmodseq = 0")?;
     }
     // Notify open lists only of real changes. Sync can write the same flags repeatedly.
+    // Existing cursors predate classification. Treat their entries as structural
+    // changes. Unclassified writers (sent actions and draft schedules) only repaint.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS changes (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'row'
+    )")?;
+    if !has("changes", "kind")? {
+        db.execute_batch(
+            "ALTER TABLE changes ADD COLUMN kind TEXT NOT NULL DEFAULT 'row';
+             UPDATE changes SET kind='layout';
+             DROP TRIGGER IF EXISTS changes_insert;
+             DROP TRIGGER IF EXISTS changes_update;
+             DROP TRIGGER IF EXISTS changes_delete;
+             DROP TRIGGER IF EXISTS changes_list_fields;
+             DROP TRIGGER IF EXISTS changes_attachment;
+             DROP TRIGGER IF EXISTS changes_attachment_delete;",
+        )?;
+    }
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER NOT NULL);
-         CREATE TRIGGER IF NOT EXISTS changes_insert AFTER INSERT ON messages
-           BEGIN INSERT INTO changes (message) VALUES (new.id); END;
+        "CREATE TRIGGER IF NOT EXISTS changes_insert AFTER INSERT ON messages
+           BEGIN INSERT INTO changes (message,kind) VALUES (new.id,'layout'); END;
          CREATE TRIGGER IF NOT EXISTS changes_update AFTER UPDATE ON messages
            WHEN old.flags IS NOT new.flags OR old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date
              OR old.sender IS NOT new.sender OR old.subject IS NOT new.subject OR old.body_state IS NOT new.body_state
              OR old.refs IS NOT new.refs OR old.message_id IS NOT new.message_id OR old.keywords IS NOT new.keywords
-           BEGIN INSERT INTO changes (message) VALUES (new.id); END;
+           BEGIN INSERT INTO changes (message,kind) VALUES (new.id,
+             CASE WHEN old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date OR old.refs IS NOT new.refs
+                    OR old.message_id IS NOT new.message_id OR old.sender IS NOT new.sender OR old.subject IS NOT new.subject
+                  THEN 'layout'
+                  WHEN (old.flags & 1) != (new.flags & 1) OR old.keywords IS NOT new.keywords THEN 'flags'
+                  ELSE 'row' END); END;
          CREATE TRIGGER IF NOT EXISTS changes_delete AFTER DELETE ON messages
-           BEGIN INSERT INTO changes (message) VALUES (old.id); END;
+           BEGIN INSERT INTO changes (message,kind) VALUES (old.id,'layout'); END;
          CREATE TRIGGER IF NOT EXISTS changes_check AFTER INSERT ON checks
            BEGIN INSERT INTO changes (message) VALUES (new.message); END;
          CREATE TRIGGER IF NOT EXISTS changes_check_update AFTER UPDATE ON checks
            WHEN old.level IS NOT new.level OR old.new_sender IS NOT new.new_sender
            BEGIN INSERT INTO changes (message) VALUES (new.message); END;
          CREATE TRIGGER IF NOT EXISTS changes_attachment AFTER INSERT ON attachments
-           BEGIN INSERT INTO changes (message) VALUES (new.message); END;",
+           BEGIN INSERT INTO changes (message,kind) VALUES (new.message,'attachment'); END;",
     )?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS folder_revisions (folder INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
@@ -3176,9 +3228,10 @@ fn migrate_locked(db: &Connection) -> Result<()> {
          END;
          CREATE TRIGGER IF NOT EXISTS changes_list_fields AFTER UPDATE OF size,recipients,sha256,file ON messages
            WHEN old.size IS NOT new.size OR old.recipients IS NOT new.recipients OR old.sha256 IS NOT new.sha256 OR old.file IS NOT new.file
-           BEGIN INSERT INTO changes(message) VALUES(new.id); END;
+           BEGIN INSERT INTO changes(message,kind) VALUES(new.id,
+             CASE WHEN old.size IS NOT new.size OR old.recipients IS NOT new.recipients THEN 'layout' ELSE 'row' END); END;
          CREATE TRIGGER IF NOT EXISTS changes_attachment_delete AFTER DELETE ON attachments
-           BEGIN INSERT INTO changes(message) VALUES(old.message); END;
+           BEGIN INSERT INTO changes(message,kind) VALUES(old.message,'attachment'); END;
          CREATE TRIGGER IF NOT EXISTS changes_check_delete AFTER DELETE ON checks
            BEGIN INSERT INTO changes(message) VALUES(old.message); END;
          CREATE TRIGGER IF NOT EXISTS folder_revision_labels AFTER UPDATE OF account,name,special,dir ON folders
@@ -3466,6 +3519,47 @@ mod tests {
         assert_eq!(cache.read(&store,&[a,b],false)?.rows[0].subject,"Revised");
         assert_eq!(cache.read(&store,&[a,b],true)?.rows[0].date,1);
         drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_change_log_preserves_cursor_and_distinguishes_reorders() -> Result<()> {
+        use browse::{Browse, SortKey};
+        let (mut writer, dir) = temp_store("change-kinds");
+        let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
+        let a = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        let b = writer.upsert_folder("a", "Archive", None, None, true)?;
+        let raw = msg(1, "One");
+        writer.insert_headers(a, &[parse_header(1, &raw, None, raw.len() as u32, SEEN)])?;
+        let seq = writer.change_seq()?;
+        writer.db.execute_batch(
+            "DROP TRIGGER changes_insert; DROP TRIGGER changes_update; DROP TRIGGER changes_delete;
+             DROP TRIGGER changes_attachment; DROP TRIGGER changes_attachment_delete; DROP TRIGGER changes_list_fields;
+             ALTER TABLE changes DROP COLUMN kind;
+             CREATE TRIGGER changes_update AFTER UPDATE ON messages
+               BEGIN INSERT INTO changes(message) VALUES(new.id); END;"
+        )?;
+        drop(writer);
+        let writer = Store::open(&paths)?;
+        assert_eq!(writer.change_seq()?, seq);
+        let build = |folder, sort| Browse::new(Store::open_reader(&paths)?, &[folder], false, sort, &[]);
+        let inbox = build(a, None)?;
+        let attachments = build(a, Some((SortKey::Attach, false)))?;
+        let archive = build(b, None)?;
+        let empty = Default::default();
+        assert!(inbox.refresh_since(0, &empty)?.is_none());
+        writer.store_body(a, 1, &raw)?;
+        assert!(inbox.refresh_since(seq, &empty)?.unwrap().1.is_empty());
+        let seq = writer.change_seq()?;
+        writer.db.execute("INSERT INTO attachments(message,name,type,size) VALUES(1,'a','text/plain',1)", [])?;
+        assert!(inbox.refresh_since(seq, &empty)?.is_some());
+        assert!(attachments.refresh_since(seq, &empty)?.is_none());
+        let seq = writer.change_seq()?;
+        writer.db.execute("UPDATE messages SET folder_id=?1 WHERE folder_id=?2", params![b,a])?;
+        assert!(inbox.refresh_since(seq, &empty)?.is_none());
+        assert!(archive.refresh_since(seq, &empty)?.is_none());
+        drop((inbox, attachments, archive, writer));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -4134,6 +4228,8 @@ mod tests {
             "DROP INDEX pending_move_source;
              ALTER TABLE pending DROP COLUMN moved_from;
              ALTER TABLE pending DROP COLUMN upload_failures;
+             DROP INDEX messages_by_partial_sha;
+             DROP INDEX messages_local_received;
              ALTER TABLE messages DROP COLUMN partial_sha256;
              PRAGMA user_version = 6;
              INSERT INTO folders (id, account, name, dir, uidvalidity) VALUES (1,'a','INBOX','a/INBOX',1), (2,'a','Archive','a/Archive',1);
@@ -4189,6 +4285,8 @@ mod tests {
             "DROP INDEX pending_move_source;
              ALTER TABLE pending DROP COLUMN moved_from;
              ALTER TABLE pending DROP COLUMN upload_failures;
+             DROP INDEX messages_by_partial_sha;
+             DROP INDEX messages_local_received;
              ALTER TABLE messages DROP COLUMN partial_sha256;
              PRAGMA user_version = 6;
              INSERT INTO folders (id, account, name, dir, uidvalidity) VALUES (1,'a','INBOX','a/INBOX',1);
@@ -4326,6 +4424,51 @@ mod tests {
         assert_eq!(s.count_from_domain("example.com", i64::MAX).unwrap(), 0);
         drop(s);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn spam_queries_skip_history_but_honor_explicit_corrections() -> Result<()> {
+        let (mut s, dir) = temp_store("spam-window");
+        let inbox = s.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        let junk = s.upsert_folder("a", "Spam", None, Some("junk"), true)?;
+        let other = s.upsert_folder("b", "INBOX", None, Some("inbox"), true)?;
+        // Old local mail and recent headers must cost no work on each poll.
+        s.db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3000)
+             INSERT INTO messages(folder_id,uid,date,received,sender,recipients,subject,size,body_state)
+             SELECT ?1,i,0,i%2*200,'','','',1,1-i%2 FROM n", [inbox])?;
+        let insert = |folder: i64, received: i64, state: i64, digest: &str| -> Result<i64> {
+            s.db.execute(
+                "INSERT INTO messages(folder_id,uid,date,received,sender,recipients,subject,size,flags,
+                                      body_state,sha256,partial_sha256)
+                 VALUES(?1,3000+?2,0,?2,'','','',1,1,?3,
+                        CASE WHEN ?3=1 THEN ?4 END, CASE WHEN ?3=3 THEN ?4 END)",
+                params![folder, received, state, digest])?;
+            Ok(s.db.last_insert_rowid())
+        };
+        let old = insert(inbox, 10, 3, "partial")?;
+        insert(other, 10, 3, "partial")?;
+        let ham = insert(inbox, 100, 1, "read")?;
+        let spam = insert(junk, 101, 1, "junk")?;
+        let corrected = insert(junk, 102, 1, "corrected")?;
+        s.db.execute_batch(
+            "INSERT INTO spam_feedback(account,digest,spam,trained) VALUES
+                ('a','partial',1,NULL), ('a','corrected',0,1)")?;
+        s.save_filtered(ham, Some(("H", 0.0)), None)?;
+
+        // Bound SQLite VM work instead of asserting a particular query plan.
+        s.db.progress_handler(5000, Some(|| true))?;
+        assert_eq!(s.unfiltered(100, 10)?, [(corrected, false), (spam, false)]);
+        let pending = s.to_train(100, 10)?;
+        assert_eq!(pending, [(corrected, false, Some(true)), (spam, true, None),
+                             (ham, false, None), (old, true, None)]);
+        assert_eq!(s.to_train(100, 2)?, pending[..2]);
+        s.save_trained(corrected, false)?;
+        s.save_trained(old, true)?;
+        assert_eq!(s.to_train(100, 10)?, pending[1..3]);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

@@ -49,6 +49,26 @@ pub mod threads;
 
 use std::path::PathBuf;
 
+/// Call once at executable startup, before starting any workers. On glibc,
+/// freeing a large MIME buffer can raise the adaptive mmap threshold for
+/// subsequent downloads. Each worker can then retain megabytes of freed
+/// buffers in its heap. Keep large allocations eligible for direct release.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
+            || std::env::var("GLIBC_TUNABLES").is_ok_and(|s| {
+                s.split(':').any(|v| v.starts_with("glibc.malloc."))
+            })
+        {
+            return;
+        }
+        // SAFETY: mallopt takes two integers and is called before threading.
+        // Failure leaves the allocator's existing policy in effect.
+        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 512 * 1024) };
+    }
+}
+
 /// Make text safe for a terminal. Multiline output keeps line breaks and tabs.
 pub fn terminal_text(text: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
     let replace = |ch: char| ch.is_control() && !(multiline && matches!(ch, '\n' | '\t'));

@@ -3,7 +3,10 @@
 //! UID.
 
 use crate::store::{ANSWERED, DELETED, DRAFT, FLAGGED, FORWARDED, SEEN};
+use std::collections::VecDeque;
 use std::fs::{self, File};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -149,6 +152,36 @@ pub fn flush(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     f.sync_all()
+}
+
+// The watcher can see both a rename-to and a paired rename for one download.
+// A late or evicted notification safely falls back to normal reconciliation.
+static DOWNLOADS: Mutex<VecDeque<(Instant, PathBuf)>> = Mutex::new(VecDeque::new());
+
+fn recent_downloads() -> std::sync::MutexGuard<'static, VecDeque<(Instant, PathBuf)>> {
+    let mut recent = DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    while recent.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(5)) {
+        recent.pop_front();
+    }
+    recent
+}
+
+/// Register the destination before publication. Local deliveries awaiting upload
+/// use deliver() directly and must wake the account.
+pub(crate) fn deliver_download(dir: &Path, e: &Entry, raw: &[u8], link_from: Option<&Path>) -> std::io::Result<PathBuf> {
+    let dest = dir.join(e.rel());
+    {
+        let mut recent = recent_downloads();
+        if recent.len() >= 1024 { recent.pop_front(); }
+        recent.push_back((Instant::now(), dest.clone()));
+    }
+    deliver(dir, e, raw, link_from).inspect_err(|_| {
+        recent_downloads().retain(|(_, path)| *path != dest);
+    })
+}
+
+pub(crate) fn just_downloaded(path: &Path) -> bool {
+    recent_downloads().iter().rev().any(|(_, dest)| dest == path)
 }
 
 /// Stage bytes in tmp/ before publishing the complete file. An identical source can be hard-linked.

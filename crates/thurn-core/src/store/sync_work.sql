@@ -3,6 +3,13 @@ CREATE INDEX IF NOT EXISTS messages_dirty_keywords ON messages(folder_id) WHERE 
 CREATE INDEX IF NOT EXISTS messages_missing_bodies ON messages(folder_id, received DESC, uid, size)
     WHERE body_state = 0;
 
+-- Both Bogofilter passes look for recent local mail across all folders.
+-- Explicit feedback also applies to old mail, by full or partial digest.
+CREATE INDEX IF NOT EXISTS messages_local_received ON messages(received DESC, folder_id, flags)
+    WHERE body_state IN (1, 3);
+CREATE INDEX IF NOT EXISTS messages_by_partial_sha ON messages(partial_sha256)
+    WHERE partial_sha256 IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS pending_checks (
     message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     date INTEGER NOT NULL

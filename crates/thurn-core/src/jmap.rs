@@ -7,6 +7,7 @@ pub(crate) mod collections;
 
 use crate::config::{Account, Auth, Window};
 use crate::store::{self, Header, Store};
+use crate::sync::body_batch::{Body, BodyBatch};
 use crate::sync::{Cmd, Ctx, Event, Kick, OfflineProgress, Remote, backoff, push_flags, push_local};
 use crate::{Paths, oauth};
 use anyhow::{Context, Result, anyhow, bail};
@@ -970,6 +971,7 @@ struct DownloadedBody {
 /// worker on disconnect cancels the requests, leaving their rows pending.
 #[derive(Default)]
 struct Backfill {
+    ready: BodyBatch,
     progress: OfflineProgress,
     folder: Option<i64>,
     active: HashSet<i64>,
@@ -987,23 +989,32 @@ impl Backfill {
     }
 
     async fn finish_one(&mut self, ctx: &Ctx, store: &mut Store, fid: i64, name: &str) -> Result<()> {
-        let body = self.downloads.join_next().await.context("No active JMAP download")??;
+        let body = self.ready.wait(self.downloads.join_next(), ctx, store, fid, name, &mut self.progress)
+            .await?.context("No active JMAP download")??;
         self.active.remove(&body.message);
         self.save(ctx, store, fid, name, body, false)
     }
 
     fn save(&mut self, ctx: &Ctx, store: &mut Store, folder: i64, name: &str, body: DownloadedBody, partial: bool) -> Result<()> {
         let DownloadedBody { message, uid, blob, result } = body;
+        ctx.network.check()?;
+        if !partial && let Ok(raw) = result {
+            if self.ready.add(Body { message, uid, raw: Some(raw), blob: Some(blob) }) {
+                self.ready.commit(ctx, store, folder, name, &mut self.progress)?;
+            }
+            return Ok(());
+        }
+        // Partial assembly is sequential. Commit it and individual failures
+        // immediately, including when credentials must be refreshed.
+        self.ready.commit(ctx, store, folder, name, &mut self.progress)?;
         let result = match result {
-            Err(error) if unauthorized(&error) => return Err(error.context("JMAP body download")),
+            Err(e) if unauthorized(&e) => return Err(e.context("JMAP body download")),
             other => other,
         };
-        ctx.network.check()?;
         let attempts = store.transaction(|s| {
-            let Some(attempts) = s.pending_jmap_attempts(message, folder, uid)? else { return Ok(None) };
+            let Some(attempts) = s.pending_body_attempts(message, folder, uid)? else { return Ok(None) };
             match &result {
-                Ok(raw) if partial => s.store_partial(folder, uid, raw)?,
-                Ok(raw) => s.store_body(folder, uid, raw)?,
+                Ok(raw) => s.store_partial(folder, uid, raw)?,
                 Err(_) => s.defer_jmap_body(folder, uid)?,
             }
             Ok(Some(attempts))
@@ -1037,10 +1048,11 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
     // before issuing another Email/get, even on a single-connection server.
     if queue.downloads.len() >= dl.parallel {
         queue.finish_one(ctx, store, fid, name).await?;
+        queue.ready.commit(ctx, store, fid, name, &mut queue.progress)?;
         store.flush()?;
         ctx.send(Event::Changed(fid));
     }
-    let mut missing = store.jmap_missing_bodies(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH + queue.active.len())?;
+    let mut missing = store.pending_downloads(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH + queue.active.len())?;
     missing.retain(|(_, id)| !queue.active.contains(id));
     missing.truncate(BODY_BATCH);
     let count = missing.len() + queue.active.len();
@@ -1079,10 +1091,13 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
         if queue.downloads.is_empty() || (more && queue.downloads.len() < dl.parallel) { break; }
         queue.finish_one(ctx, store, fid, name).await?;
     }
-    let skipped: Vec<u32> = by_uid.into_keys().collect();
+    for (uid, message) in by_uid {
+        if queue.ready.add(Body { message, uid, raw: None, blob: None }) {
+            queue.ready.commit(ctx, store, fid, name, &mut queue.progress)?;
+        }
+    }
+    queue.ready.commit(ctx, store, fid, name, &mut queue.progress)?;
     store.flush()?;
-    store.mark_body_unavailable(fid, &skipped)?;
-    if !skipped.is_empty() { queue.progress.advance(ctx, name, skipped.len()); }
     ctx.send(Event::Changed(fid));
     Ok(count)
 }
@@ -1322,6 +1337,7 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
                     // Part-by-part assembly keeps its own state until a page is saved.
                     wake = wait_for_check(kicks, &mut local_pending, local_check, next_poll),
                         if !once && whole_messages => {
+                        queue.ready.commit(ctx, &store, *fid, name, &mut queue.progress)?;
                         if !wake { return Ok(()); }
                         store.flush()?;
                         ctx.send(Event::Changed(*fid));
@@ -1329,6 +1345,9 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
                     }
                     result = ctx.network.read(fetch_bodies(ctx, &client, &downloader, &mut store, *fid, name, &mut queue)) => result,
                 };
+                if batch.as_ref().is_err_and(|e| e.is::<crate::sync::network::NetworkChanged>()) {
+                    queue.ready.commit(ctx, &store, *fid, name, &mut queue.progress)?;
+                }
                 match batch {
                     Ok(0) => break,
                     Ok(_) => {
@@ -1375,45 +1394,67 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
     }
 }
 
-/// EventSource: one connection, every folder. Each state change wakes the syncer.
+/// EventSource covers all folders. A replacement stream cannot tell us which
+/// changes were missed while disconnected, so catch up from the durable cursor.
 pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
-    let mut attempt = 0;
+    let mut attempt: u32 = 0;
     loop {
         let mut connection = ctx.network.connected().await;
         let result = tokio::select! {
             biased;
             _ = connection.changed() => { attempt = 0; continue; }
+            _ = kick.closed() => return,
             result = run_pusher(&ctx, &kick, &mut attempt) => result,
         };
-        if let Err(e) = result && !crate::sync::network::interrupted(&e) {
-            ctx.status(format!("push interrupted: {e:#}"));
-        }
         if kick.is_closed() {
             return;
         }
+        let temporary = match &result {
+            Ok(()) => true, // clean EOF or an interrupted stream
+            Err(e) => crate::sync::network::interrupted(e),
+        };
+        let delay = if temporary {
+            Duration::from_secs((2u64 << attempt.min(8)).min(300))
+        } else {
+            if let Err(e) = result { ctx.status(format!("push interrupted: {e:#}")); }
+            backoff(attempt)
+        };
+        log::info!(account = ctx.acct.name.as_str(); "JMAP push disconnected, retrying in {}s", delay.as_secs());
         tokio::select! {
             _ = connection.changed() => attempt = 0,
-            _ = sleep(backoff(attempt)) => attempt += 1,
+            _ = kick.closed() => return,
+            _ = sleep(delay) => attempt = attempt.saturating_add(1),
         }
     }
 }
 
 async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32) -> Result<()> {
     let client = connect(&ctx.acct, &ctx.paths).await?;
-    let mut stream = client.event_source(Some([DataType::Email, DataType::Mailbox]), false, Some(60), None).await?;
-    *attempt = 0;
-    while let Some(n) = stream.next().await {
-        // jmap-client 0.4.5 decodes a comment-only SSE heartbeat as empty JSON.
-        // Continue reading this stream, preserving errors for malformed payloads.
-        if matches!(&n, Err(jmap_client::Error::Parse(e)) if e.is_eof() && e.line() == 1 && e.column() == 0) {
-            continue;
-        }
-        if let PushNotification::StateChange(_) = n?
-            && kick.send(Kick::All).is_err() {
-                return Ok(());
-            }
+    let mut stream = tokio::time::timeout(client.timeout(),
+        client.event_source(Some([DataType::Email, DataType::Mailbox]), false, Some(60), None))
+        .await.context("JMAP push connection timed out")??;
+    let started = Instant::now();
+    if *attempt > 0 {
+        log::info!(account = ctx.acct.name.as_str(); "JMAP push reconnected, checking for missed mail");
+        if kick.send(Kick::All).is_err() { return Ok(()); }
     }
-    bail!("event stream closed")
+    while let Some(n) = stream.next().await {
+        match n {
+            // jmap-client 0.4.5 decodes a comment-only SSE heartbeat as empty JSON.
+            Err(jmap_client::Error::Parse(e)) if e.is_eof() && e.line() == 1 && e.column() == 0 => {}
+            // Only transport errors while reading an established stream are
+            // routine disconnects. Keep auth, TLS and event parsing errors visible.
+            Err(jmap_client::Error::Transport(_)) => break,
+            Err(error) => return Err(error.into()),
+            Ok(PushNotification::StateChange(_)) => {
+                if kick.send(Kick::All).is_err() { return Ok(()); }
+            }
+            Ok(_) => {}
+        }
+    }
+    // An endpoint that immediately closes each new stream must keep backing off.
+    if started.elapsed() >= Duration::from_secs(60) { *attempt = 0; }
+    Ok(())
 }
 
 pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSender<Kick>) {
@@ -1862,6 +1903,13 @@ mod submission_tests {
                     let _ = sock.get_mut().write_all(http.as_bytes()).await;
                     continue;
                 }
+                if head.starts_with("GET /e ") {
+                    let bytes = answer("EventSource", &Value::Null).unwrap();
+                    // Intentionally terminate the stream before the declared length.
+                    let http = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n{}", bytes.as_str().unwrap());
+                    let _ = sock.get_mut().write_all(http.as_bytes()).await;
+                    continue;
+                }
                 let reply = if head.starts_with("GET") {
                     let core = serde_json::json!({"maxSizeUpload": 50_000_000, "maxConcurrentUpload": 4, "maxSizeRequest": 10_000_000,
                         "maxConcurrentRequests": 4, "maxCallsInRequest": 16, "maxObjectsInGet": 500, "maxObjectsInSet": 500, "collationAlgorithms": []});
@@ -1892,6 +1940,23 @@ mod submission_tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn interrupted_push_catches_up_after_reconnecting_without_a_new_event() -> Result<()> {
+        let (_dir, mut ctx, _store, _, _, events) = crate::sync::maildir_tests::fixture();
+        let port = fake_jmap(|method, _| {
+            assert_eq!(method, "EventSource");
+            Ok(json!(": heartbeat\n\n"))
+        }).await;
+        ctx.acct = account(port);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(pusher(ctx, tx));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(6), rx.recv()).await?, Some(Kick::All));
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), worker).await??;
+        assert!(!events.try_iter().any(|ev| matches!(ev, Event::Error(_) | Event::Status(_))));
+        Ok(())
     }
 
     #[tokio::test]
@@ -2046,6 +2111,7 @@ mod submission_tests {
         store.delete_uids(inbox, &[1])?;
         store.insert_headers(inbox, &[header()])?;
         queue.save(&ctx, &mut store, inbox, "INBOX", late(), false)?;
+        queue.ready.commit(&ctx, &store, inbox, "INBOX", &mut queue.progress)?;
         assert_eq!(store.missing_bodies(inbox, None, 8, 1)?, [(1, 8)]);
         Ok(())
     }

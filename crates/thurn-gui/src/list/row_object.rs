@@ -36,6 +36,10 @@ impl RowObject {
         obj
     }
 
+    pub fn message_id(&self) -> Option<i64> {
+        self.imp().item.borrow().as_ref().map(|item| item.row.id)
+    }
+
     pub fn item(&self) -> Option<Item> {
         self.imp().item.borrow().clone()
     }

@@ -119,6 +119,17 @@ async fn watcher_detects_delivery_under_tmp() -> Result<()> {
     let accounts = HashMap::from([(account, Handles { cmd, kick })]);
     let _watcher = watch_maildir(&cfg, &paths, &accounts)?;
 
+    let entry = maildir::new_entry(42, "0123456789abcdef", 42, 0);
+    let path = maildir::deliver_download(&folder, &entry, b"download", None)?;
+    let second = maildir::new_entry(42, "0123456789abcdef", 43, 0);
+    maildir::deliver_download(&folder, &second, b"download", Some(&path))?;
+    assert!(tokio::time::timeout(Duration::from_millis(200), kicks.recv()).await.is_err(),
+            "our own downloads woke the watcher");
+    // An external edit of that same file must still wake it immediately.
+    maildir::rename(&folder, &entry, &entry.with_flags(store::SEEN))?;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), kicks.recv()).await?, Some(Kick::Local));
+    while tokio::time::timeout(Duration::from_millis(100), kicks.recv()).await.is_ok() {}
+
     let staged = folder.join("tmp/message");
     std::fs::write(&staged, b"Subject: test\r\n\r\nbody")?;
     assert!(tokio::time::timeout(Duration::from_millis(200), kicks.recv()).await.is_err());

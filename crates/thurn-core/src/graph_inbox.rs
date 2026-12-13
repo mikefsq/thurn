@@ -1,5 +1,6 @@
 //! Exchange mailbox sync. Baseline scans checkpoint each applied page. A folder's
 //! final delta link is committed after reconciliation and pending local changes.
+use crate::sync::body_batch::{Body, BodyBatch};
 use crate::{
     Paths,
     config::{Account, Attachments, Window},
@@ -899,14 +900,14 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: b
             loop {
                 const BATCH_SIZE: usize = 64;
                 let missing =
-                    store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, BATCH_SIZE)?;
+                    store.pending_downloads(fid, policy.bodies.since(), policy.max_body_size, BATCH_SIZE)?;
                 if missing.is_empty() {
                     break;
                 }
                 progress.begin(ctx, &store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
-                for (uid, _) in missing {
-                    ctx.network.check()?;
-                    let result = ctx.network.read(async {
+                let mut ready = BodyBatch::default();
+                for (uid, message) in missing {
+                    let request = ctx.network.read(async {
                         if let Attachments::UpTo(limit) = policy.attachments {
                             let id = remote.rid(fid, uid)?;
                             let mut url = endpoint(&["messages", &id, "attachments"])?;
@@ -922,16 +923,21 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: b
                             }
                         }
                         remote.mime(fid, uid, policy.max_body_size).await.context("Graph download message body")
-                    })
-                    .await;
-                    match result {
-                        Ok(Some(raw)) => store.store_body(fid, uid, &raw)?,
-                        Ok(None) => store.mark_body_unavailable(fid, &[uid])?,
-                        Err(e) if is_not_found(&e) => store.mark_body_unavailable(fid, &[uid])?,
-                        Err(e) => return Err(e),
+                    });
+                    let result = ready.wait(request, ctx, &mut store, fid, &folder.name, progress).await?;
+                    let raw = match result {
+                        Ok(raw) => raw,
+                        Err(e) if is_not_found(&e) => None,
+                        Err(e) => {
+                            ready.commit(ctx, &store, fid, &folder.name, progress)?;
+                            return Err(e);
+                        }
+                    };
+                    if ready.add(Body { message, uid, raw, blob: None }) {
+                        ready.commit(ctx, &store, fid, &folder.name, progress)?;
                     }
-                    progress.advance(ctx, &folder.name, 1);
                 }
+                ready.commit(ctx, &store, fid, &folder.name, progress)?;
                 store.flush()?;
                 ctx.send(Event::Changed(fid));
                 wake.drain(kicks);

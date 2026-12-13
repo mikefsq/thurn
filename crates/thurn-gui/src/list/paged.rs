@@ -353,9 +353,22 @@ impl Paged {
         rows
     }
 
-    pub fn cached_row(&self, id: i64) -> Option<&Row> {
-        self.pages.iter().flat_map(|(_, page)| page.iter().flatten())
-            .find(|item| item.row.id == id).map(|item| &item.row)
+    pub fn refresh_since(
+        &mut self,
+        seq: i64,
+        live: impl Iterator<Item = i64>,
+    ) -> anyhow::Result<Option<(i64, Vec<Row>)>> {
+        let cached = self.pages.iter()
+            .flat_map(|(_, page)| page.iter().flatten().map(|item| item.row.id))
+            .chain(live)
+            .collect();
+        let delta = self.index.refresh_since(seq, &cached)?;
+        if delta.as_ref().is_some_and(|(next, _)| *next != seq) {
+            // A prefetch started before this snapshot may still contain old headers.
+            self.ahead = None;
+            self.last_page = None;
+        }
+        Ok(delta)
     }
 
     pub fn update(&mut self, row: &Row) -> Option<(i64, bool)> {
@@ -377,6 +390,61 @@ mod tests {
         Paths,
         store::{Store, browse::SortKey, parse_header},
     };
+
+    #[test]
+    fn backfill_keeps_the_index_and_invalidates_stale_prefetch() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("thurn-refresh-test-{}", std::process::id()));
+        let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
+        let mut writer = Store::open(&paths)?;
+        let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        let other = writer.upsert_folder("b", "INBOX", None, Some("inbox"), true)?;
+        let headers: Vec<_> = (1..=1024).map(|uid| {
+            let mut h = parse_header(uid, b"Subject: Test\r\n\r\n", Some(uid as i64), 42, 1);
+            h.message_id = Some(uid.to_string());
+            if uid == 1024 { h.refs = "1".into(); }
+            h
+        }).collect();
+        writer.insert_headers(folder, &headers)?;
+        let build = |sort| Browse::new(Store::open_reader(&paths)?, &[folder], true, sort, &[]);
+        let mut page = Paged::new(build(None)?);
+        page.prepare(paths.clone(), &[])?;
+        page.read_ahead(PAGE);
+        assert!(page.ahead.is_some());
+        let seq = writer.change_seq()?;
+        writer.insert_headers(other, &headers[..1])?;
+        writer.transaction(|s| {
+            for id in 2..=700 { s.set_flag(id, thurn_core::store::FLAGGED, true)?; }
+            Ok(())
+        })?;
+        let body = b"Subject: Test\r\n\r\nBody";
+        writer.store_body(folder, 1024, body)?;
+        writer.store_body(folder, 850, body)?;
+        writer.store_body(folder, 810, body)?;
+        writer.set_flag(1, thurn_core::store::SEEN, false)?;
+        let (seq, rows) = page.refresh_since(seq, [810].into_iter())?.expect("no reordering");
+        assert!(page.ahead.is_none());
+        let mut changed = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        changed.sort_unstable();
+        assert_eq!(changed, [1, 810, 1024]); // folded reply, live uncached row, cached root
+        for row in rows { page.update(&row); }
+        let top = page.line(0).unwrap();
+        assert!(top.row.has_body && top.thread_unread);
+        assert!(page.line(174).unwrap().row.has_body);
+        let status = build(Some((SortKey::Status, true)))?;
+        writer.set_flag(1, thurn_core::store::SEEN, true)?;
+        assert!(status.refresh_since(seq, &Default::default())?.is_none());
+        let (seq, rows) = page.refresh_since(seq, std::iter::empty())?.unwrap();
+        for row in rows { page.update(&row); }
+        assert!(!page.line(0).unwrap().thread_unread);
+        writer.discard(700)?;
+        assert!(page.refresh_since(seq, std::iter::empty())?.is_none());
+        let seq = writer.change_seq()?;
+        writer.insert_headers(folder, &[parse_header(1025, body, Some(2048), 42, 0)])?;
+        assert!(page.refresh_since(seq, std::iter::empty())?.is_none());
+        drop((status, page, writer));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn distant_pages_and_threads_keep_their_positions_with_a_bounded_cache() -> anyhow::Result<()> {

@@ -4,7 +4,7 @@ use super::{Row, SEEN, Store};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, functions::FunctionFlags, params};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -24,6 +24,8 @@ pub enum SortKey {
 
 pub struct Browse {
     store: Store,
+    folders: Vec<i64>,
+    sort: SortKey,
     pub roots: usize,
     pub messages: usize,
 }
@@ -275,6 +277,8 @@ impl Browse {
         store.db.progress_handler(0, None::<fn() -> bool>)?;
         Ok(Self {
             store,
+            folders: folders.to_vec(),
+            sort: key,
             roots,
             messages: roots + folded,
         })
@@ -282,6 +286,63 @@ impl Browse {
 
     pub fn folder_revision(&self, folders: &[i64]) -> Result<i64> {
         self.store.folder_revision(folders)
+    }
+
+    /// Read changes and headers from one snapshot. Only a change to membership,
+    /// thread structure or ordering requires replacing the position index.
+    /// Unloaded headers are read fresh when their page is requested.
+    pub fn refresh_since(
+        &self,
+        seq: i64,
+        cached: &HashSet<i64>,
+    ) -> Result<Option<(i64, Vec<Row>)>> {
+        let tx = self.store.db.unchecked_transaction()?;
+        let newest = self.store.change_seq()?;
+        if newest == seq {
+            return Ok(Some((seq, vec![])));
+        }
+        let oldest: Option<i64> = tx.query_row("SELECT min(seq) FROM changes", [], |r| r.get(0))?;
+        if newest < seq || oldest.is_none_or(|first| first > seq + 1) {
+            return Ok(None);
+        }
+        let mut changed = HashSet::new();
+        let mut query = tx.prepare_cached("SELECT message,kind FROM changes WHERE seq > ?1")?;
+        let mut changes = query.query([seq])?;
+        let mut member = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.members WHERE id=?1)")?;
+        let mut folder = tx.prepare_cached("SELECT folder_id FROM messages WHERE id=?1")?;
+        while let Some(change) = changes.next()? {
+            let id = change.get::<_, i64>(0)?;
+            let kind = change.get_ref(1)?.as_str()?;
+            let reorders = match kind {
+                "row" => false,
+                "attachment" => self.sort == SortKey::Attach,
+                "flags" => matches!(self.sort, SortKey::Status | SortKey::Tags),
+                _ => true,
+            };
+            // A move or deletion can affect the old view even when the current
+            // header is gone or belongs to a different folder.
+            if reorders {
+                let current: Option<i64> = folder.query_row([id], |r| r.get(0)).optional()?;
+                if current.is_some_and(|fid| self.folders.contains(&fid)) || self.locate(id)?.is_some() {
+                    return Ok(None);
+                }
+            }
+            // Folded or evicted replies still contribute to thread unread counts.
+            if cached.contains(&id) || (kind == "flags" && member.query_row([id], |r| r.get::<_, bool>(0))?) {
+                changed.insert(id);
+                // A bulk flag change can touch every thread. Rebuild that case
+                // on a worker rather than materializing the whole folder here.
+                if changed.len() > 512 {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(changed.len());
+        for id in changed {
+            let Some(row) = self.store.row(id)? else { return Ok(None) };
+            rows.push(row);
+        }
+        Ok(Some((newest, rows)))
     }
 
     /// Opening headers are owned by the GUI once prepared. Don't retain a

@@ -69,10 +69,11 @@ fn with_drag(w: &impl IsA<gtk::Widget>, li: &gtk::ListItem) {
 fn with_context(w: &impl IsA<gtk::Widget>, li: &gtk::ListItem, ctx: &ContextFn) {
     with_drag(w, li);
     let click = gtk::GestureClick::builder().button(3).build();
-    let (li, ctx, w2) = (li.downgrade(), ctx.clone(), w.clone().upcast::<gtk::Widget>());
-    click.connect_pressed(move |_, _, x, y| {
-        let (Some(li), Some(f)) = (li.upgrade(), ctx.borrow().clone()) else { return };
-        f(li.position(), &w2, x, y);
+    let (li, ctx) = (li.downgrade(), ctx.clone());
+    // The cell owns its controller. Capturing the cell here would keep it alive after unbind.
+    click.connect_pressed(move |gesture, _, x, y| {
+        let (Some(li), Some(f), Some(cell)) = (li.upgrade(), ctx.borrow().clone(), gesture.widget()) else { return };
+        f(li.position(), &cell, x, y);
     });
     w.add_controller(click);
 }
@@ -270,6 +271,20 @@ mod model {
         pub(super) fn paged(&self) -> std::cell::Ref<'_, Option<Paged>> {
             self.imp().paged.borrow()
         }
+        pub(super) fn refresh_paged(&self, seq: i64) -> anyhow::Result<Option<i64>> {
+            let delta = {
+                let mut pages = self.imp().paged.borrow_mut();
+                let Some(page) = pages.as_mut() else { return Ok(None) };
+                // GTK can hold a row after the page that supplied it was evicted.
+                let objects = self.imp().objects.borrow();
+                let live = objects.values().filter_map(|weak| weak.upgrade()?.message_id());
+                page.refresh_since(seq, live)?
+            };
+            let Some((next, rows)) = delta else { return Ok(None) };
+            for row in rows { self.update_paged(&row); }
+            Ok(Some(next))
+        }
+
         pub(super) fn update_paged(&self, row: &thurn_core::store::Row) -> bool {
             let summary = self.imp().paged.borrow_mut().as_mut().map(|p| p.update(row));
             let Some(summary) = summary else { return false };
@@ -602,9 +617,10 @@ impl MessageList {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
             let arrow = gtk::Label::builder().width_chars(2).css_classes(["thread-arrow"]).build();
             let click = gtk::GestureClick::new();
-            let (m, a) = (m2.clone(), arrow.clone());
+            let m = m2.clone();
             click.connect_pressed(move |g, _, _, _| {
-                if let Ok(id) = a.widget_name().parse::<i64>() {
+                if let Some(arrow) = g.widget()
+                    && let Ok(id) = arrow.widget_name().parse::<i64>() {
                     g.set_state(gtk::EventSequenceState::Claimed);  // Expanding a thread should preserve the current message selection.
                     m.toggle(id);
                 }
@@ -770,8 +786,9 @@ impl MessageList {
         }
         // Stretch the final column so dragging a divider moves the edge under the pointer.
         let fill = {
-            let view = view.clone();
+            let view = view.downgrade();
             move || {
+                let Some(view) = view.upgrade() else { return };
                 let cols = view.columns();
                 let all: Vec<gtk::ColumnViewColumn> = (0..cols.n_items()).filter_map(|i| cols.item(i).and_downcast()).collect();
                 let last = all.iter().rposition(|c| c.is_visible());
@@ -992,30 +1009,14 @@ impl MessageList {
         }
     }
 
-    /// Apply changed and removed rows in place. Return false when a thread changes shape and the
-    /// caller must reload.
+    pub(super) fn refresh_paged(&self, seq: i64) -> anyhow::Result<Option<i64>> {
+        self.lines.refresh_paged(seq)
+    }
+
+    /// Apply small-list updates or an optimistic removal before a move completes.
     pub fn apply(&self, rows: Vec<Row>, gone: &[i64], threaded: bool) -> bool {
         if self.is_paged() {
-            if gone.iter().any(|&id| self.contains_id(id)) { return false; }
-            {
-                let pages = self.lines.paged();
-                let page = pages.as_ref().unwrap();
-                let sort = self.sort.get().map(|(key, _)| key);
-                if !rows.iter().all(|r| page.cached_row(r.id).is_some_and(|old| {
-                    old.date == r.date && old.message_id == r.message_id && old.refs == r.refs && old.folder_id == r.folder_id
-                        && match sort {
-                            Some(SortKey::Status | SortKey::Tags) => false,
-                            Some(SortKey::Subject) => old.subject == r.subject,
-                            Some(SortKey::From) => old.sender == r.sender,
-                            Some(SortKey::To) => old.recipients == r.recipients,
-                            Some(SortKey::Attach) => old.attachment == r.attachment,
-                            Some(SortKey::Size) => old.size == r.size,
-                            _ => true,
-                        }
-                })) { return false; }
-            }
-            for row in rows { self.update(row); }
-            return true;
+            return rows.is_empty() && !gone.iter().any(|&id| self.contains_id(id));
         }
         let in_thread = |id: i64| self.lines.kids().values().any(|v| v.iter().any(|k| k.row.id == id));
         let mut new = vec![];

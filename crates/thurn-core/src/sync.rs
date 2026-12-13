@@ -3,6 +3,7 @@
 //! notifications from watched folders and external Maildir changes wake the worker
 //! between polls.
 
+pub(crate) mod body_batch;
 mod local;
 pub mod network;
 use network::Network;
@@ -699,7 +700,7 @@ fn flag_names(flags: u8) -> String {
 /// Wake each account's syncer when its part of the Maildir changes (each
 /// account's mail folder, wherever its `mail_dir` puts it).
 fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles>) -> Result<notify::RecommendedWatcher> {
-    use notify::Watcher;
+    use notify::{EventKind, Watcher, event::{CreateKind, ModifyKind, RenameMode}};
     let roots = paths.mail_roots();
     // Route each filesystem event to the account owning the first path component.
     let own: Vec<(std::path::PathBuf, UnboundedSender<Kick>)> = cfg
@@ -720,16 +721,23 @@ fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles
         if matches!(ev.kind, notify::EventKind::Access(_)) {
             return;
         }
-        for p in &ev.paths {
+        for (i, p) in ev.paths.iter().enumerate() {
             let Some((relative, tx)) = own.iter().find_map(|(root, tx)| {
                 p.strip_prefix(root).ok().map(|relative| (relative, tx))
             }) else { continue };
             // Only directory names within this account identify Maildir staging.
             // After cur/ or new/ the remaining component is a message filename.
             let staged = relative.iter().take_while(|c| *c != "cur" && *c != "new").any(|c| c == "tmp");
-            if !staged {
-                let _ = tx.send(Kick::Local);
-            }
+            if staged { continue; }
+            // Ignore only the destination of our own publication. A move out
+            // of cur/new, flag rename or deletion must still trigger a scan.
+            let published = match ev.kind {
+                EventKind::Create(CreateKind::File) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => true,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => i == 1,
+                _ => false,
+            };
+            if published && crate::maildir::just_downloaded(p) { continue; }
+            let _ = tx.send(Kick::Local);
         }
     }, config)?;
     for d in watched {

@@ -131,7 +131,7 @@ impl FolderPane {
             let expander = gtk::TreeExpander::new();
             expander.set_child(Some(&row));
             let target = gtk::DropTarget::new(glib::types::Type::STRING, gtk::gdk::DragAction::MOVE | gtk::gdk::DragAction::COPY);
-            let (od, r2) = (od.clone(), row.clone());
+            let od = od.clone();
             let preferred = |target: &gtk::DropTarget, _: f64, _: f64| {
                 if target.current_event_state().contains(gtk::gdk::ModifierType::CONTROL_MASK) {
                     gtk::gdk::DragAction::COPY
@@ -144,7 +144,8 @@ impl FolderPane {
             target.connect_drop(move |target, value, _, _| {
                 let Some(drag) = target.current_drop().and_then(|drop| drop.drag()) else { return false };
                 let moving = drag.selected_action() == gtk::gdk::DragAction::MOVE;
-                let (Ok(text), Ok(folder)) = (value.get::<String>(), r2.widget_name().parse::<i64>()) else { return false };
+                let Some(row) = target.widget() else { return false };
+                let (Ok(text), Ok(folder)) = (value.get::<String>(), row.widget_name().parse::<i64>()) else { return false };
                 let Some(ids) = text.strip_prefix(DRAG_PREFIX) else { return false };
                 let Ok(ids) = ids.split(',').map(str::parse).collect::<Result<Vec<i64>, _>>() else { return false };
                 if let Some(f) = od.borrow().clone() {
@@ -155,10 +156,10 @@ impl FolderPane {
             row.add_controller(target);
             let click = gtk::GestureClick::new();
             click.set_button(3);
-            let (cx, r3) = (cx.clone(), row.clone());
-            click.connect_pressed(move |_, _, x, y| {
-                if let Some(f) = cx.borrow().clone() {
-                    f(r3.widget_name().parse::<i64>().ok(), r3.upcast_ref(), x, y);
+            let cx = cx.clone();
+            click.connect_pressed(move |gesture, _, x, y| {
+                if let (Some(f), Some(row)) = (cx.borrow().clone(), gesture.widget()) {
+                    f(row.widget_name().parse::<i64>().ok(), &row, x, y);
                 }
             });
             row.add_controller(click);
