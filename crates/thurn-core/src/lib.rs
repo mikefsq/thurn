@@ -34,6 +34,7 @@ pub mod crypto;
 pub mod imap;
 pub mod invite;
 pub mod jmap;
+mod jmap_contacts;
 pub mod maildir;
 pub mod oauth;
 pub mod partial;

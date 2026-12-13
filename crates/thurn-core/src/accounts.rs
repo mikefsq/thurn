@@ -44,6 +44,9 @@ pub struct Spec {
     /// JMAP discovery base; mutually exclusive with IMAP.
     pub jmap_url: Option<String>,
     pub api_token: bool,
+    pub jmap_contacts: bool,
+    pub contacts_disabled: bool,
+    pub calendars_disabled: bool,
     pub carddav_url: Option<String>,
     pub caldav_url: Option<String>,
     pub calendar_mail_accounts: Vec<String>,
@@ -87,6 +90,12 @@ impl Spec {
             self.smtp_host = smtp.into();
             self.smtp_security.get_or_insert(smtp_sec);
         }
+        if p == Preset::Fastmail && (self.jmap_url.is_some() || self.password.is_none() && self.password_cmd.is_none()) {
+            self.jmap_contacts = self.carddav_url.is_none();
+            if !self.api_token && self.caldav_url.is_none() {
+                self.caldav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars);
+            }
+        }
         if let Some(provider) = provider
             && !self.api_token
             && self.password_cmd.is_none()
@@ -96,6 +105,24 @@ impl Spec {
             // configured or default client registration.
             self.oauth = Some((provider, client_id));
         }
+        Ok(())
+    }
+
+    /// Apply the Fastmail form's service choices after setting the mail protocol and credential.
+    pub fn set_fastmail_services(&mut self, native_contacts: bool, contacts_on: bool, calendars_on: bool) -> Result<()> {
+        self.carddav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Contacts);
+        self.caldav_url = thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars);
+        self.set_jmap_services(native_contacts, contacts_on && (!self.api_token || native_contacts), calendars_on && !self.api_token)
+    }
+
+    pub fn set_jmap_services(&mut self, native_contacts: bool, contacts_on: bool, calendars_on: bool) -> Result<()> {
+        anyhow::ensure!(!contacts_on || native_contacts || self.carddav_url.is_some(), "Enter the CardDAV server URL or disable contacts.");
+        anyhow::ensure!(!calendars_on || self.caldav_url.is_some(), "Enter the CalDAV server URL or disable calendars.");
+        self.jmap_contacts = native_contacts;
+        if native_contacts { self.carddav_url = None; }
+        self.contacts_disabled = !contacts_on;
+        self.calendars_disabled = !calendars_on;
+        if self.calendars_disabled { self.calendar_mail_accounts.clear(); }
         Ok(())
     }
 
@@ -153,10 +180,16 @@ impl Spec {
             if let Some(url) = url {
                 thurn_dav::server_url(url)?;
                 t += &format!("\n[account.{section}]\nurl = {}\n", q(url));
+            } else if section == "dav" && self.jmap_contacts {
+                t += "\n[account.dav]\njmap = true\n";
             } else if section == "cal" && !self.calendar_mail_accounts.is_empty() {
                 t += "\n[account.cal]\n";
             } else if self.google_services.is_some_and(|s| if section == "dav" { s.contacts } else { s.calendars }) {
                 t += &format!("\n[account.{section}]\nenabled = true\n");
+            }
+            if (section == "dav" && self.contacts_disabled && (url.is_some() || self.jmap_contacts))
+                || (section == "cal" && self.calendars_disabled && url.is_some()) {
+                t += "enabled = false\n";
             }
             if section == "cal" && !self.calendar_mail_accounts.is_empty() {
                 let accounts: toml_edit::Array = self.calendar_mail_accounts.iter().map(String::as_str).collect();
@@ -899,6 +932,7 @@ enum GraphCheck {
 }
 
 enum StepKind {
+    JmapContacts(Box<Account>),
     Receive(Box<Account>),
     Send(Box<Account>),
     Dav(Box<Account>, crate::config::Dav, thurn_dav::Kind),
@@ -947,7 +981,10 @@ pub fn doctor_plan(cfg: &Config) -> Vec<Step> {
 fn dav_steps(acct: &Account, out: &mut Vec<Step>) {
     for (dav, kind) in [(&acct.dav, thurn_dav::Kind::Contacts), (&acct.cal, thurn_dav::Kind::Calendars)] {
         if let Some(d) = dav.as_ref().filter(|d| d.enabled != Some(false)) {
-            // Use the same Microsoft 365 Graph default as sync when no DAV server is configured.
+            if kind == thurn_dav::Kind::Contacts && acct.jmap_contacts() {
+                out.push(Step { account: acct.name.clone(), what: "Contacts (JMAP)".into(), kind: StepKind::JmapContacts(Box::new(acct.clone())) });
+                continue;
+            }
             if acct.is_microsoft() && d.url.is_none() {
                 let (what, check) = if kind == thurn_dav::Kind::Calendars { ("Calendars", GraphCheck::Calendars) } else { ("Contacts", GraphCheck::Contacts) };
                 out.push(Step { account: acct.name.clone(), what: format!("{what} (Microsoft Graph) https://graph.microsoft.com"), kind: StepKind::Graph(Box::new(acct.clone()), check) });
@@ -968,6 +1005,8 @@ impl Step {
         let t = std::time::Instant::now();
         let result: std::result::Result<String, String> = match &self.kind {
             StepKind::Known(r) => r.clone(),
+            StepKind::JmapContacts(acct) => crate::jmap_contacts::test(acct, paths).await
+                .map(|n| format!("{n} address books")).map_err(|e| format!("{e:#}")),
             StepKind::Receive(acct) => async {
                 if acct.receives_graph() {
                     crate::graph_inbox::test(acct, paths).await
@@ -1545,6 +1584,86 @@ mod tests {
     }
 
     #[test]
+    fn generic_jmap_service_choices_survive_account_creation() {
+        let mut spec = Spec { name: "work".into(), email: "user@example.org".into(),
+            jmap_url: Some("https://mail.example.org".into()), password_cmd: Some("example-command".into()),
+            ..Default::default() };
+        assert!(spec.set_jmap_services(false, true, false).is_err());
+        assert!(spec.set_jmap_services(true, true, true).is_err());
+
+        for (native, contacts, calendars) in [(true, true, true), (false, true, true), (false, true, false), (true, false, false)] {
+            let paths = tmp(&format!("generic-jmap-{native}-{contacts}-{calendars}"));
+            spec.carddav_url = Some("https://contacts.example.org/".into());
+            spec.caldav_url = calendars.then(|| "https://calendar.example.org/".into());
+            spec.calendar_mail_accounts = vec!["work".into()];
+            spec.set_jmap_services(native, contacts, calendars).unwrap();
+            add(&paths.config_file, &spec).unwrap();
+            let cfg = Config::load(&paths.config_file).unwrap();
+            let account = cfg.account("work").unwrap();
+            assert_eq!(account.jmap_base(), Some("https://mail.example.org"));
+            assert_eq!(account.jmap_contacts(), native);
+            assert_eq!(account.dav.as_ref().unwrap().url.as_deref(), (!native).then_some("https://contacts.example.org/"));
+            assert_eq!(!crate::addressbook::accounts(&cfg).is_empty(), contacts);
+            assert_eq!(!crate::calendar::accounts(&cfg).is_empty(), calendars);
+            assert_eq!(account.cal.as_ref().and_then(|c| c.url.as_deref()), calendars.then_some("https://calendar.example.org/"));
+            assert_eq!(account.cal.as_ref().is_some_and(|c| c.mail_accounts == ["work"]), calendars);
+            std::fs::remove_dir_all(paths.config_file.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn fastmail_jmap_service_defaults_and_consent() {
+        let mut spec = Spec { name: "fm".into(), email: "test@example.org".into(),
+            jmap_url: Some("https://api.fastmail.com".into()), ..Default::default() };
+        spec.apply_preset(Preset::Fastmail, Some("test-client".into())).unwrap();
+        let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+        let account = &cfg.accounts[0];
+        assert!(account.jmap_contacts());
+        assert_eq!(account.cal.as_ref().unwrap().url, thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars));
+        let signin = crate::oauth::begin(account, false, &cfg).unwrap();
+        let url = reqwest::Url::parse(&signin.url).unwrap();
+        let scope = url.query_pairs().find(|(k, _)| k == "scope").unwrap().1;
+        assert!(scope.contains("scope:contacts") && scope.contains("scope:calendars"));
+        let resources: Vec<_> = url.query_pairs().filter(|(k, _)| k == "resource").map(|(_, v)| v).collect();
+        assert_eq!(resources, ["https://api.fastmail.com/jmap/session", "https://caldav.fastmail.com"]);
+
+        spec.contacts_disabled = true;
+        spec.caldav_url = None;
+        let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+        assert!(crate::addressbook::accounts(&cfg).is_empty() && crate::calendar::accounts(&cfg).is_empty());
+        assert!(cfg.accounts[0].jmap_contacts());
+    }
+
+    #[test]
+    fn fastmail_contact_protocol_is_independent_of_incoming_mail() {
+        for jmap_mail in [false, true] {
+            for jmap_contacts in [false, true] {
+                let mut spec = Spec { name: "fm".into(), email: "test@example.org".into(),
+                    jmap_url: jmap_mail.then(|| "https://api.fastmail.com".into()), ..Default::default() };
+                spec.apply_preset(Preset::Fastmail, Some("fixture".into())).unwrap();
+                spec.set_fastmail_services(jmap_contacts, true, true).unwrap();
+                let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+                let a = &cfg.accounts[0];
+                assert_eq!(a.is_jmap(), jmap_mail);
+                assert_eq!(a.jmap_contacts(), jmap_contacts);
+                let signin = crate::oauth::begin(a, false, &cfg).unwrap();
+                let url = reqwest::Url::parse(&signin.url).unwrap();
+                let has = |resource: &str| url.query_pairs().any(|(k, v)| k == "resource" && v == resource);
+                assert_eq!(has("imap.fastmail.com"), !jmap_mail);
+                assert_eq!(has("https://api.fastmail.com/jmap/session"), jmap_mail || jmap_contacts);
+                assert_eq!(has("https://carddav.fastmail.com"), !jmap_contacts);
+                assert!(has("https://caldav.fastmail.com"));
+                if jmap_contacts { assert_eq!(a.jmap_base(), Some("https://api.fastmail.com")); }
+
+                spec.set_fastmail_services(jmap_contacts, false, false).unwrap();
+                let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+                assert_eq!(cfg.accounts[0].jmap_contacts(), jmap_contacts);
+                assert!(crate::addressbook::accounts(&cfg).is_empty() && crate::calendar::accounts(&cfg).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn fastmail_jmap_credentials_and_dav_choices() {
         let mut s = Spec { name: "fm".into(), email: "person@custom.example".into(),
             jmap_url: Some("https://api.fastmail.com".into()),
@@ -1553,7 +1672,7 @@ mod tests {
         let cfg = validate_text(&s.to_toml().unwrap()).unwrap();
         let a = cfg.account("fm").unwrap();
         assert!(a.fastmail_server() && a.is_jmap() && a.smtp.is_none());
-        assert!(a.cal.is_none() && a.dav.is_some());
+        assert!(a.cal.is_some() && a.dav.is_some() && !a.jmap_contacts());
         assert!(matches!(a.auth, crate::config::Auth::Oauth2 { provider: crate::config::Provider::Fastmail, .. }));
         s.api_token = true;
         s.oauth = None;

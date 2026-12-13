@@ -233,6 +233,7 @@ fn google_dav(base: &str) -> bool {
 
 /// Synchronize one account and return the number of changed cards.
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
+    if acct.jmap_contacts() { return crate::jmap_contacts::sync(acct, paths).await; }
     if uses_graph(acct) {
         return sync_graph(acct, paths).await;
     }
@@ -265,6 +266,7 @@ fn hint(acct: &Account, e: anyhow::Error) -> anyhow::Error {
 
 /// Create a card in the specified book or replace the supplied entry. Return its stored URL.
 pub async fn save(acct: &Account, paths: &Paths, book: &Book, entry: Option<&Entry>, card: &Card) -> Result<String> {
+    if acct.jmap_contacts() { return crate::jmap_contacts::save(acct, paths, book, entry, card).await; }
     if uses_graph(acct) {
         let g = graph(acct, paths).await?;
         let st = match entry {
@@ -302,6 +304,7 @@ pub async fn save(acct: &Account, paths: &Paths, book: &Book, entry: Option<&Ent
 }
 
 pub async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Result<()> {
+    if acct.jmap_contacts() { return crate::jmap_contacts::delete(acct, paths, entry).await; }
     if uses_graph(acct) {
         graph(acct, paths).await?.delete(&entry.url, &entry.etag).await?;
         Store::open(paths)?.delete_card(entry.book, &entry.url)?;
@@ -323,7 +326,7 @@ pub fn new_uid() -> String {
 pub fn calendar_servers(cfg: &crate::config::Config) -> Vec<Account> {
     let mut v = crate::calendar::accounts(cfg);
     for a in accounts(cfg) {
-        if a.cal.is_none() && !v.iter().any(|b| b.name == a.name) {
+        if a.cal.is_none() && !a.jmap_contacts() && !v.iter().any(|b| b.name == a.name) {
             v.push(a);
         }
     }
@@ -335,7 +338,7 @@ fn calendar_service(acct: &Account) -> Result<Kind> {
     if acct.cal.is_some() {
         return Ok(Kind::Calendars);
     }
-    anyhow::ensure!(acct.dav.is_some(), "account {} has no calendar or contacts server", acct.name);
+    anyhow::ensure!(acct.dav.is_some() && !acct.jmap_contacts(), "account {} has no CalDAV server", acct.name);
     anyhow::ensure!(!uses_graph(acct), "{}: Microsoft 365 calendars are for the calendar app (Graph), not CalDAV", acct.name);
     Ok(Kind::Contacts)
 }

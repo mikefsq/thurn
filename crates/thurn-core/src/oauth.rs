@@ -68,8 +68,12 @@ const THUNDERBIRD_REDIRECT: &str = "https://localhost";
 const FASTMAIL_METADATA_URL: Option<&str> = option_env!("THURN_FASTMAIL_CLIENT_METADATA_URL");
 const FASTMAIL_METADATA: Option<&str> = option_env!("THURN_FASTMAIL_CLIENT_METADATA");
 
-pub fn fastmail_identity_bundled() -> bool {
-    FASTMAIL_METADATA_URL.is_some() || FASTMAIL_METADATA.is_some()
+/// URL-based clients use the published Thurn registration unless the packager
+/// supplies another URL or explicitly opts into dynamic registration.
+pub fn fastmail_client_id() -> &'static str {
+    FASTMAIL_METADATA_URL.unwrap_or_else(|| if FASTMAIL_METADATA.is_some() { "" } else {
+        "https://raw.githubusercontent.com/mikefsq/thurn/main/oauth/fastmail.json"
+    })
 }
 
 struct OAuthCfg<'a> {
@@ -89,7 +93,7 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
             if acct.receives_graph() { ep.scope = "https://graph.microsoft.com/Mail.ReadWrite offline_access"; }
             Ok(match (client_id.as_deref(), provider) {
                 (Some(id), _) => OAuthCfg { ep, client_id: id, client_secret: client_secret.as_deref(), borrowed: false, paste: false },
-                (None, Provider::Fastmail) => OAuthCfg { ep, client_id: FASTMAIL_METADATA_URL.unwrap_or(""), client_secret: None, borrowed: false, paste: false },
+                (None, Provider::Fastmail) => OAuthCfg { ep, client_id: fastmail_client_id(), client_secret: None, borrowed: false, paste: false },
                 (None, Provider::Microsoft) => OAuthCfg { ep, client_id: THUNDERBIRD_MICROSOFT_CLIENT_ID, client_secret: None, borrowed: true, paste: true },
                 (None, Provider::Google) => {
                     OAuthCfg { ep, client_id: THUNDERBIRD_GOOGLE_CLIENT_ID, client_secret: Some(THUNDERBIRD_GOOGLE_CLIENT_SECRET), borrowed: true, paste: false }
@@ -322,10 +326,10 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
     if fastmail {
         url += "&prompt=consent";
         let mut resources = Vec::new();
-        if acct.is_jmap() { resources.push("https://api.fastmail.com/jmap/session"); }
+        if acct.is_jmap() || (acct.jmap_contacts() && contacts_on(acct)) { resources.push("https://api.fastmail.com/jmap/session"); }
         if acct.imap.is_some() { resources.push("imap.fastmail.com"); }
         if acct.smtp.is_some() { resources.push("smtp.fastmail.com"); }
-        if contacts_on(acct) { resources.push("https://carddav.fastmail.com"); }
+        if contacts_on(acct) && !acct.jmap_contacts() { resources.push("https://carddav.fastmail.com"); }
         if calendars_on(acct) { resources.push("https://caldav.fastmail.com"); }
         for resource in resources { url += &format!("&resource={}", pct(resource)); }
     } else {
@@ -613,8 +617,12 @@ enabled=true
     if let Auth::Oauth2 { client_id, .. } = &mut account.auth { *client_id = None; }
     let defaults = oauth_cfg(&account).unwrap();
     assert!(!defaults.borrowed && !defaults.paste && defaults.client_secret.is_none());
-    assert_eq!(defaults.client_id, FASTMAIL_METADATA_URL.unwrap_or(""));
-    if let Some(metadata_url) = FASTMAIL_METADATA_URL {
+    let metadata_url = fastmail_client_id();
+    if FASTMAIL_METADATA.is_none() && FASTMAIL_METADATA_URL.is_none() {
+        let published: serde_json::Value = serde_json::from_str(include_str!("../../../oauth/fastmail.json")).unwrap();
+        assert_eq!(defaults.client_id, published["client_id"].as_str().unwrap());
+    }
+    if !metadata_url.is_empty() {
         let signin = begin(&account, false, &cfg).unwrap();
         let url = reqwest::Url::parse(&signin.url).unwrap();
         assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == metadata_url));

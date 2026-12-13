@@ -49,28 +49,32 @@ const HEADER_PROPS: [Property; 14] = [
 
 pub async fn connect(acct: &Account, paths: &Paths) -> Result<Client> {
     acct.require_mail()?;
-    crate::ensure_crypto();
-    let j = acct.jmap.as_ref().with_context(|| format!("account {} is not a JMAP account", acct.name))?;
-    let creds = match &acct.auth {
-        Auth::Password { .. } => Credentials::basic(&j.user, &crate::imap::password(acct).await?),
-        Auth::Token { .. } => Credentials::bearer(crate::imap::password(acct).await?),
-        Auth::Oauth2 { .. } => Credentials::bearer(oauth::access_token(acct, paths).await?),
-    };
-    let url = j.url.trim_end_matches('/');
-    let host = url.split("://").nth(1).and_then(|r| r.split(['/', ':']).next()).unwrap_or("").to_string();
-    let mut client = Client::new()
-        .credentials(creds)
-        .timeout(Duration::from_secs(120))
-        .follow_redirects([host])
-        .connect(url)
-        .await
-        .with_context(|| format!("connecting to JMAP server {url}"))?;
+    let mut client = session(acct, paths).await?;
     let mail_account = client.session().primary_accounts()
         .find(|(cap, _)| cap.as_str() == "urn:ietf:params:jmap:mail")
         .map(|(_, id)| id.clone()).context("JMAP session has no primary mail account")?;
     client.set_default_account_id(mail_account);
     require_capability(&client, "urn:ietf:params:jmap:mail")?;
     Ok(client)
+}
+
+pub(crate) async fn session(acct: &Account, paths: &Paths) -> Result<Client> {
+    crate::ensure_crypto();
+    let base = acct.jmap_base().context("No JMAP server configured")?;
+    let creds = match &acct.auth {
+        Auth::Password { .. } => Credentials::basic(acct.user(), &crate::imap::password(acct).await?),
+        Auth::Token { .. } => Credentials::bearer(crate::imap::password(acct).await?),
+        Auth::Oauth2 { .. } => Credentials::bearer(oauth::access_token(acct, paths).await?),
+    };
+    let url = base.trim_end_matches('/');
+    let host = url.split("://").nth(1).and_then(|r| r.split(['/', ':']).next()).unwrap_or("").to_string();
+    Client::new()
+        .credentials(creds)
+        .timeout(Duration::from_secs(120))
+        .follow_redirects([host])
+        .connect(url)
+        .await
+        .with_context(|| format!("connecting to JMAP server {url}"))
 }
 
 pub(crate) fn require_capability(client: &Client, capability: &str) -> Result<()> {

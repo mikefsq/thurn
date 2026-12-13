@@ -621,7 +621,7 @@ impl Gui {
         }
         // In-place updates locate each changed id in the displayed model. A
         // large burst is cheaper to rebuild off-thread than to scan it per id.
-        if ids.len().saturating_mul(self.list.len() as usize) > 2_000_000 {
+        if !self.list.is_paged() && ids.len().saturating_mul(self.list.len() as usize) > 2_000_000 {
             return self.reload_rows();
         }
         let folders: HashSet<i64> = self.view_folders().into_iter().collect();
@@ -702,7 +702,7 @@ impl Gui {
             }
             // Show flag edits immediately while the engine persists them.
             let changes = changes.clone();
-            self.update_row(r.id, move |row| {
+            self.update_row(r.clone(), move |row| {
                 let mut set: Vec<String> = row.keywords.split_whitespace().map(str::to_string).collect();
                 for (k, on) in &changes {
                     set.retain(|x| x != k);
@@ -862,15 +862,9 @@ impl Gui {
         });
     }
 
-    /// Restore selection after GTK replaces a row. Suppress callbacks during restoration.
-    fn update_row(&self, id: i64, f: impl Fn(&mut Row)) {
-        let keep: Vec<i64> = self.list.selected_all().into_iter().map(|r| r.id).collect();
-        self.refilling.set(true);
-        self.list.update(id, f);
-        if self.list.selected_all().len() != keep.len() {
-            self.list.select_ids(&keep);
-        }
-        self.refilling.set(false);
+    fn update_row(&self, mut row: Row, f: impl FnOnce(&mut Row)) {
+        f(&mut row);
+        self.list.update(row);
     }
 
     fn history(&self) -> Rc<thurn_core::checks::History> {
@@ -1991,7 +1985,7 @@ impl Gui {
                 if let Some(acct) = self.account_of(r.folder_id) {
                     self.engine.send(&acct, Cmd::SetFlag { id: r.id, flag: store::SEEN, on: true });
                 }
-                self.update_row(r.id, |x| x.flags |= store::SEEN);
+                self.update_row(r.clone(), |x| x.flags |= store::SEEN);
             }
         }
         self.set_status(if on { "thread muted: new replies arrive read" } else { "thread unmuted" }, false);
@@ -2038,14 +2032,18 @@ impl Gui {
     fn toggle_flag(&self, flag: u8) {
         let rows = self.list.selected_all();
         let on = rows.iter().any(|r| r.flags & flag == 0);
-        for row in &rows {
+        self.set_flags(rows, flag, on);
+    }
+
+    fn set_flags(&self, rows: Vec<Row>, flag: u8, on: bool) {
+        for row in rows {
             if (row.flags & flag != 0) == on {
                 continue;
             }
             if let Some(acct) = self.account_of(row.folder_id) {
                 self.engine.send(&acct, Cmd::SetFlag { id: row.id, flag, on });
             }
-            self.update_row(row.id, |r| if on { r.flags |= flag } else { r.flags &= !flag });
+            self.update_row(row, |r| if on { r.flags |= flag } else { r.flags &= !flag });
         }
         if flag == store::SEEN {
             self.shown_at.set(None);  // Suppress the preview's automatic read after an explicit mark-unread action.
@@ -2200,8 +2198,7 @@ impl Gui {
         {
             self.shown_at.set(None);
             if row.flags & store::SEEN == 0 {
-                self.toggle_flag(store::SEEN);
-                self.shown_at.set(None);
+                self.set_flags(vec![row], store::SEEN, true);
             }
         }
     }
@@ -2812,6 +2809,12 @@ fn build(
     add("junk", Box::new(|g| g.act(thurn_core::actions::Target::Junk)));
     add("toggle-read", Box::new(|g| g.toggle_flag(store::SEEN)));
     add("toggle-flag", Box::new(|g| g.toggle_flag(store::FLAGGED)));
+    for (name, read) in [("mark-selection-read", true), ("mark-selection-unread", false)] {
+        add(name, Box::new(move |g| {
+            let rows = g.list.selected_read_targets();
+            g.set_flags(rows, store::SEEN, read);
+        }));
+    }
     add("browser", Box::new(|g| g.view_in_browser()));
     add("links", Box::new(|g| g.preview.links_btn.popup()));
     let g = Rc::downgrade(&gui);
@@ -2919,7 +2922,8 @@ fn build(
     menu.append_section(None, &section(&[("Reply", "win.reply"), ("Reply All", "win.reply-all"), ("Reply to List", "win.reply-list"), ("Forward", "win.forward")]));
     menu.append_section(None, &section(&[("Forward as Attachment", "win.forward-attached"), ("Redirect…", "win.redirect"), ("Edit as New / Edit Draft", "win.edit-new")]));
     menu.append_submenu(Some("Tag"), &tag_menu);
-    menu.append_section(None, &section(&[("Mark Read / Unread", "win.toggle-read"), ("Flag / Unflag", "win.toggle-flag")]));
+    let flags = section(&[("Flag / Unflag", "win.toggle-flag")]);
+    menu.append_section(None, &flags);
     menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
     menu.append_section(None, &section(&[("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
     menu.append_section(None, &section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]));
@@ -2935,6 +2939,9 @@ fn build(
         if !g.list.selection.is_selected(pos) {
             g.list.selection.select_item(pos, true);
         }
+        let (label, read) = g.list.read_menu_action();
+        if flags.n_items() > 1 { flags.remove(0); }
+        flags.prepend(Some(label), Some(if read { "win.mark-selection-read" } else { "win.mark-selection-unread" }));
         let at = w.compute_point(&g.list.view, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
         popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
         popover.popup();

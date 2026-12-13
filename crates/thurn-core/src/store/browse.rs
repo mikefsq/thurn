@@ -212,8 +212,9 @@ impl Browse {
         }
         store.db.execute_batch("PRAGMA temp_store=FILE; BEGIN;
             CREATE TEMP TABLE roots(pos INTEGER PRIMARY KEY, id INTEGER UNIQUE NOT NULL);
-            CREATE TEMP TABLE groups(root INTEGER PRIMARY KEY, n INTEGER NOT NULL, unread INTEGER NOT NULL);
-            CREATE TEMP TABLE members(id INTEGER PRIMARY KEY, root INTEGER NOT NULL, ord INTEGER NOT NULL, depth INTEGER NOT NULL, UNIQUE(root,ord));")?;
+            CREATE TEMP TABLE groups(root INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+            CREATE TEMP TABLE members(id INTEGER PRIMARY KEY, root INTEGER NOT NULL, ord INTEGER NOT NULL, depth INTEGER NOT NULL, unread INTEGER NOT NULL, UNIQUE(root,ord));
+            CREATE INDEX temp.unread_members ON members(root) WHERE unread=1;")?;
         let folded = if threaded {
             build_groups(&store, &scope)?
         } else {
@@ -291,7 +292,7 @@ impl Browse {
 
     pub fn root_page(&self, pos: usize, limit: usize) -> Result<Vec<Slot>> {
         let mut stmt = self.store.db.prepare_cached(
-            "SELECT r.id,coalesce(g.n,1),coalesce(g.unread,0) FROM roots r
+            "SELECT r.id,coalesce(g.n,1),EXISTS(SELECT 1 FROM members m WHERE m.root=g.root AND m.unread=1) FROM roots r
             LEFT JOIN groups g ON g.root=r.id WHERE r.pos>?1 ORDER BY r.pos LIMIT ?2",
         )?;
         Ok(stmt
@@ -308,7 +309,7 @@ impl Browse {
 
     pub fn replies(&self, root: i64, offset: usize, limit: usize) -> Result<Vec<Slot>> {
         let mut stmt = self.store.db.prepare_cached(
-            "SELECT id,depth FROM members WHERE root=?1 AND ord>=?2 ORDER BY ord LIMIT ?3",
+            "SELECT id,depth,unread FROM members WHERE root=?1 AND ord>=?2 ORDER BY ord LIMIT ?3",
         )?;
         Ok(stmt
             .query_map(params![root, offset as i64, limit as i64], |r| {
@@ -316,7 +317,7 @@ impl Browse {
                     id: r.get(0)?,
                     depth: r.get(1)?,
                     count: 1,
-                    unread: false,
+                    unread: r.get(2)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -335,6 +336,18 @@ impl Browse {
                 ))
             })
             .optional()?)
+    }
+
+    /// Keep the folded unread indicator current even when its page is evicted.
+    pub fn set_member_unread(&self, id: i64, unread: bool) -> Result<Option<(i64, bool)>> {
+        let mut member = self.store.db.prepare_cached(
+            "UPDATE temp.members SET unread=?2 WHERE id=?1 AND unread!=?2 RETURNING root")?;
+        let root: Option<i64> = member.query_row(params![id, unread], |r| r.get(0)).optional()?;
+        let Some(root) = root else { return Ok(None) };
+        let mut group = self.store.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM temp.members WHERE root=?1 AND unread=1)")?;
+        let any = group.query_row([root], |r| r.get(0))?;
+        Ok(Some((root, any)))
     }
 
     pub fn groups(&self) -> Result<Vec<(usize, i64, usize)>> {
@@ -455,8 +468,8 @@ fn build_groups(store: &Store, scope: &str) -> Result<usize> {
     );
     let mut members = store
         .db
-        .prepare("INSERT INTO members VALUES(?1,?2,?3,?4)")?;
-    let mut groups = store.db.prepare("INSERT INTO groups VALUES(?1,?2,?3)")?;
+        .prepare("INSERT INTO members VALUES(?1,?2,?3,?4,?5)")?;
+    let mut groups = store.db.prepare("INSERT INTO groups VALUES(?1,?2)")?;
     let mut folded = 0;
     for group in lines
         .chunk_by(|a, b| a.thread == b.thread)
@@ -468,14 +481,14 @@ fn build_groups(store: &Store, scope: &str) -> Result<usize> {
             .max_by_key(|k| (k.1, k.0))
             .unwrap()
             .0;
-        let unread = group.iter().any(|l| keys[l.row].4 & SEEN == 0);
-        groups.execute(params![root, group.len() as i64, unread])?;
+        groups.execute(params![root, group.len() as i64])?;
         for (ord, l) in group.iter().enumerate() {
             members.execute(params![
                 keys[l.row].0,
                 root,
                 ord as i64,
-                l.depth.saturating_add(1)
+                l.depth.saturating_add(1),
+                keys[l.row].4 & SEEN == 0
             ])?;
         }
         folded += group.len() - 1;

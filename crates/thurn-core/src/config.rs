@@ -456,6 +456,9 @@ pub struct GraphMail {
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Dav {
+    /// Sync this address book using the mail account’s JMAP Contacts capability.
+    #[serde(default)]
+    pub jmap: bool,
     /// Additional mail accounts whose invitations may go into this calendar.
     #[serde(default)]
     pub mail_accounts: Vec<String>,
@@ -522,6 +525,7 @@ impl DavAccount {
     /// Convert standalone DAV settings to the per-account representation.
     pub fn settings(&self) -> Dav {
         Dav {
+            jmap: false,
             mail_accounts: self.mail_accounts.clone().unwrap_or_default(),
             allowed_origins: self.allowed_origins.clone(),
             enabled: self.enabled,
@@ -661,6 +665,17 @@ impl Account {
             (None, None) if self.receives_graph() => self.identities.first().map_or("", |i| i.address.as_str()),
             (None, None) => "",
         }
+    }
+
+    pub fn jmap_contacts(&self) -> bool {
+        self.dav.as_ref().is_some_and(|d| d.jmap)
+    }
+
+    pub(crate) fn jmap_base(&self) -> Option<&str> {
+        self.jmap.as_ref().map(|j| j.url.as_str()).or_else(|| {
+            (self.jmap_contacts() && self.fastmail_server() && matches!(self.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. }))
+                .then_some("https://api.fastmail.com")
+        })
     }
 
     pub fn fastmail_server(&self) -> bool {
@@ -1116,6 +1131,10 @@ impl Config {
                 bail!("account {}: configure exactly one incoming mail protocol (IMAP, JMAP or Microsoft Graph)", a.name);
             }
             anyhow::ensure!(!a.receives_graph() || a.is_microsoft(), "Graph mail requires Microsoft OAuth");
+            if a.jmap_contacts() {
+                anyhow::ensure!(a.jmap_base().is_some() && a.dav.as_ref().is_some_and(|d| d.url.is_none()), "JMAP contacts require JMAP mail or Fastmail OAuth, and a separate CardDAV URL cannot be set");
+            }
+            anyhow::ensure!(!a.cal.as_ref().is_some_and(|d| d.jmap), "Use CalDAV for calendars");
             if matches!(a.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. }) {
                 anyhow::ensure!(a.fastmail_server(), "Fastmail sign-in requires a Fastmail incoming server");
                 if let Some(smtp) = &a.smtp {

@@ -508,7 +508,7 @@ pub struct FolderState {
     pub server_exists: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub id: i64,
     pub folder_id: i64,

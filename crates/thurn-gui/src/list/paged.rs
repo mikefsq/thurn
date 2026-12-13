@@ -118,7 +118,7 @@ impl Paged {
             .map(|(slot, open)| {
                 let mut item = Item::new(rows.get(&slot.id)?.clone(), slot.depth);
                 item.count = slot.count;
-                item.thread_unread = slot.unread;
+                item.thread_unread = slot.count > 1 && slot.unread;
                 item.open = open;
                 Some(item)
             })
@@ -337,44 +337,37 @@ impl Paged {
         if members.is_empty() {
             return self.index.row(root).ok().flatten().into_iter().collect();
         }
-        let mut rows: Vec<_> = members
-            .into_iter()
-            .filter_map(|m| self.index.row(m.id).ok().flatten())
-            .collect();
+        let mut rows = Vec::with_capacity(members.len());
+        for chunk in members.chunks(256) {
+            let Ok(mut found) = self.index.rows(chunk) else { return vec![] };
+            for slot in chunk {
+                if let Some(mut row) = found.remove(&slot.id) {
+                    // Include local read edits while the sync worker persists the flag.
+                    if slot.unread { row.flags &= !thurn_core::store::SEEN; }
+                    else { row.flags |= thurn_core::store::SEEN; }
+                    rows.push(row);
+                }
+            }
+        }
         rows.sort_by_key(|r| (r.date, r.id));
         rows
     }
 
-    pub fn can_replace_singleton(&self, row: &Row) -> bool {
-        self.pages
-            .iter()
-            .flat_map(|(_, page)| page.iter().flatten())
-            .any(|item| {
-                let old = &item.row;
-                old.id == row.id
-                    && item.depth == 0
-                    && item.count == 1
-                    && old.date == row.date
-                    && old.message_id == row.message_id
-                    && old.refs == row.refs
-            })
+    pub fn cached_row(&self, id: i64) -> Option<&Row> {
+        self.pages.iter().flat_map(|(_, page)| page.iter().flatten())
+            .find(|item| item.row.id == id).map(|item| &item.row)
     }
 
-    pub fn update(&mut self, id: i64, f: impl Fn(&mut Row)) -> Vec<usize> {
+    pub fn update(&mut self, row: &Row) -> Option<(i64, bool)> {
         self.ahead = None;
-        let mut changed = vec![];
-        for (start, page) in &mut self.pages {
-            for (i, item) in page.iter_mut().enumerate() {
-                if let Some(it) = item
-                    && it.row.id == id
-                {
-                    f(&mut it.row);
-                    changed.push(*start + i);
-                }
-            }
+        let summary = self.index.set_member_unread(row.id, row.flags & thurn_core::store::SEEN == 0)
+            .inspect_err(|e| log::warn!("Updating thread unread count: {e:#}")).ok().flatten();
+        for (_, page) in &mut self.pages {
+            for item in page.iter_mut().flatten() { item.apply_header(row, summary); }
         }
-        changed
+        summary
     }
+
 }
 
 #[cfg(test)]
@@ -439,6 +432,19 @@ mod tests {
         assert_eq!(p.index.neighbor(Some(962), true, false, true)?, Some(1));
         assert_eq!(p.index.neighbor(Some(961), false, false, true)?, Some(2));
         assert!(matches!(p.place(1), Some(Place::Reply(961, 0, None))));
+        // Both representations of the newest message and a folded member share
+        // one unread aggregate. It must survive page eviction and repeated sync.
+        let mut newest = b.row.clone();
+        let mut older = p.index.row(1)?.unwrap();
+        for row in [&mut newest, &mut older] { row.flags &= !thurn_core::store::SEEN; p.update(row); }
+        newest.flags |= thurn_core::store::SEEN;
+        p.update(&newest);
+        assert!(p.line(63).unwrap().thread_unread);
+        older.flags |= thurn_core::store::SEEN;
+        p.update(&older);
+        p.update(&older);
+        p.pages.clear();
+        assert!(!p.line(63).unwrap().thread_unread);
         p.set_open(&a, true);
         p.set_open(&b, true);
         assert_eq!(

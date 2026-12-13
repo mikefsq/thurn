@@ -74,7 +74,7 @@ Accounts and keys
     --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
     --smtp-host HOST|none  --smtp-port PORT  --smtp-security tls|starttls|plain
     --client-id ID  --client-secret SECRET  --password-cmd COMMAND | --password PASSWORD  --no-test
-    For Fastmail OAuth, supply --client-id ID if the build has no registration metadata.
+    Fastmail OAuth uses Thurn’s registration. Override it with --client-id ID.
   thurn-cli account add-dav NAME carddav|caldav URL USER
     [--password-cmd C | --password P | --oauth-account MAILACCOUNT]
   thurn-cli account remove NAME [--purge]  Remove the account. Use --purge to delete local data.

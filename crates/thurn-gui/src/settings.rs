@@ -828,7 +828,7 @@ impl Settings {
                     self.field(&g, 1, name, "Client ID", &["auth", "client_id"], Kind::Text, "optional: your own Google OAuth app (default: Thunderbird's)");
                     self.field(&g, 2, name, "Client secret", &["auth", "client_secret"], Kind::Text, "with your own Client ID only");
                 } else if *provider == thurn_core::config::Provider::Fastmail {
-                    self.field(&g, 1, name, "Client ID or metadata URL", &["auth", "client_id"], Kind::Text, "Optional override for this build");
+                    self.field(&g, 1, name, "Client ID or metadata URL", &["auth", "client_id"], Kind::Text, thurn_core::oauth::fastmail_client_id());
                 } else {
                     self.field(&g, 1, name, "Application ID", &["auth", "client_id"], Kind::Text, thurn_core::oauth::THUNDERBIRD_MICROSOFT_CLIENT_ID);
                     self.field(&g, 2, name, "Client secret", &["auth", "client_secret"], Kind::MaskedText, "Optional for a custom registration");
@@ -991,7 +991,10 @@ impl Settings {
 
         let t = self.tab("Address Book");
         let microsoft = kind == AcctType::Microsoft;
-        if microsoft {
+        if acct.jmap_contacts() {
+            let g = self.section(&t, "JMAP contacts");
+            self.field(&g, 0, name, "Use", &["dav", "enabled"], Kind::CheckOn, "address books");
+        } else if microsoft {
             let g = self.section(&t, "Microsoft 365 contacts");
             self.field(&g, 0, name, "Use", &["dav", "enabled"], if acct.dav.is_some() { Kind::CheckOn } else { Kind::Check }, "contacts");
             self.graph_server(&g, 1);
@@ -1053,7 +1056,7 @@ impl Settings {
         let rest: Vec<(Vec<String>, Kind)> = accounts::leaves(&self.config_file(), name)
             .into_iter()
             // Skip fields already managed by the identity editor or account type selector.
-            .filter(|(p, _)| p[0] != "name" && p[0] != "identity" && !shown.contains(p) && !(p[0] == "auth" && matches!(p.get(1).map(String::as_str), Some("method" | "provider"))))
+            .filter(|(p, _)| p[0] != "name" && p[0] != "identity" && p.as_slice() != ["dav", "jmap"] && !shown.contains(p) && !(p[0] == "auth" && matches!(p.get(1).map(String::as_str), Some("method" | "provider"))))
             .map(|(p, k)| {
                 let kind = match k {
                     accounts::Leaf::Bool => Kind::Check,
@@ -2021,7 +2024,7 @@ impl Settings {
     fn change_mail_auth(self: &Rc<Self>, acct: &Account) {
         let mut choices = Vec::new();
         if acct.fastmail_server() { choices.push(("Sign in with Fastmail", "oauth2")); }
-        if !acct.is_jmap() || !acct.fastmail_server() { choices.push(("Password or app password", "password")); }
+        if !acct.fastmail_server() || (!acct.is_jmap() && !acct.jmap_contacts()) { choices.push(("Password or app password", "password")); }
         if acct.is_jmap() && acct.smtp.is_none() { choices.push(("API token", "token")); }
         let dialog = gtk::Window::builder().title("Change authentication").modal(true).transient_for(&self.window).build();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -2032,7 +2035,7 @@ impl Settings {
         let update = {
             let (method, choices, label) = (method.clone(), choices.clone(), label.clone());
             move || label.set_text(match choices[method.selected() as usize].1 {
-                "oauth2" => "Fastmail Application ID (for a registered client)",
+                "oauth2" => "Client ID override (optional)",
                 "token" => "API token",
                 _ => "Password or app password",
             })
@@ -2100,12 +2103,40 @@ impl Settings {
         use_mail.set_active(true);
         for check in [&use_mail, &use_contacts, &use_calendars] { google_services.append(check); }
         let (sources, source_checks) = self.invitation_sources();
+        let fast_id = gtk::Entry::builder().text(thurn_core::oauth::fastmail_client_id()).hexpand(true).build();
+        let contacts_protocols = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let native_contacts = gtk::CheckButton::with_label("JMAP");
+        let dav_contacts = gtk::CheckButton::with_label("CardDAV");
+        dav_contacts.set_group(Some(&native_contacts));
+        native_contacts.set_active(true);
+        let enable_contacts = gtk::CheckButton::with_label("Enable contacts");
+        for button in [&native_contacts, &dav_contacts, &enable_contacts] { contacts_protocols.append(button); }
+        enable_contacts.set_active(true);
+        let calendar_protocols = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let dav_cal = gtk::CheckButton::with_label("CalDAV");
+        let native_cal = gtk::CheckButton::with_label("JMAP (experimental)");
+        native_cal.set_group(Some(&dav_cal));
+        native_cal.set_sensitive(false);
+        native_cal.set_tooltip_text(Some("JMAP calendar sync is not implemented yet."));
+        dav_cal.set_active(true);
+        let enable_calendars = gtk::CheckButton::with_label("Enable calendars");
+        for button in [&dav_cal, &native_cal, &enable_calendars] { calendar_protocols.append(button); }
+        enable_calendars.set_active(true);
+        let id_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        id_row.append(&app_id);
+        id_row.append(&fast_id);
+        let contacts_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        contacts_row.append(&contacts_protocols);
+        contacts_row.append(&carddav);
+        let calendars_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        calendars_row.append(&calendar_protocols);
+        calendars_row.append(&caldav);
         let rows: [(&str, gtk::Widget); 22] = [
             ("Email", email.clone().upcast()),
             ("Your name", name.clone().upcast()),
             ("Sign in with", google_mode.clone().upcast()),
             ("Password", password.clone().upcast()),
-            ("Application ID", app_id.clone().upcast()),
+            ("Application ID", id_row.clone().upcast()),
             ("Client secret", app_secret.clone().upcast()),
             ("IMAP server", imap.clone().upcast()),
             ("Send using", outgoing.clone().upcast()),
@@ -2114,8 +2145,8 @@ impl Settings {
             ("Authentication", fast_auth.clone().upcast()),
             ("Authentication", generic_auth.clone().upcast()),
             ("JMAP base URL", jmap_url.clone().upcast()),
-            ("Contacts", carddav.clone().upcast()),
-            ("Calendars", caldav.clone().upcast()),
+            ("Contacts", contacts_row.clone().upcast()),
+            ("Calendars", calendars_row.clone().upcast()),
             ("Receive via", ms_receive.clone().upcast()),
             ("Send via", ms_send.clone().upcast()),
             ("Application ID", ms_id.clone().upcast()),
@@ -2145,6 +2176,8 @@ impl Settings {
         };
         let update = {
             let (chosen, password, imap, smtp, hint, google_mode) = (chosen.clone(), password.clone(), imap.clone(), smtp.clone(), hint.clone(), google_mode.clone());
+            let (fast_id, enable_contacts, enable_calendars) = (fast_id.clone(), enable_contacts.clone(), enable_calendars.clone());
+            let (native_contacts, dav_contacts) = (native_contacts.clone(), dav_contacts.clone());
             let (app_id, app_secret) = (app_id.clone(), app_secret.clone());
             let (selected, transport, fast_auth, generic_auth, jmap_url) = (selected.clone(), transport.clone(), fast_auth.clone(), generic_auth.clone(), jmap_url.clone());
             let extra = labels[9..15].to_vec();
@@ -2163,15 +2196,28 @@ impl Settings {
                 let fast = preset == Some(accounts::Preset::Fastmail);
                 let generic_jmap = selected() == SetupType::Jmap;
                 let jmap = generic_jmap || fast && transport.selected() == 0;
+                let token = jmap && (if fast { fast_auth.selected() == 1 } else { generic_auth.selected() == 1 });
+                let app_password = fast && !jmap && fast_auth.selected() == 1;
+                native_contacts.set_sensitive(!app_password);
+                native_contacts.set_tooltip_text(app_password.then_some("JMAP contacts require Fastmail sign-in or a JMAP API token."));
+                if app_password { dav_contacts.set_active(true); }
+                contacts_protocols.set_visible(fast || generic_jmap);
+                calendar_protocols.set_visible(fast || generic_jmap);
+                enable_contacts.set_visible(!fast || !token || native_contacts.is_active());
+                enable_calendars.set_visible(!fast || !token);
+                contacts_row.set_visible(preset.is_none() || fast);
+                calendars_row.set_visible(preset.is_none() || fast);
                 for (n, widget, show) in [(0, transport.upcast_ref::<gtk::Widget>(), fast), (1, fast_auth.upcast_ref(), fast),
-                    (2, generic_auth.upcast_ref(), generic_jmap), (3, jmap_url.upcast_ref(), generic_jmap),
-                    (4, carddav.upcast_ref(), preset.is_none() || fast), (5, caldav.upcast_ref(), preset.is_none() || fast)] {
+                    (2, generic_auth.upcast_ref(), generic_jmap), (3, jmap_url.upcast_ref(), generic_jmap)] {
                     extra[n].set_visible(show);
                     widget.set_visible(show);
                 }
-                carddav.set_placeholder_text(Some(if fast { "Optional: https://carddav.fastmail.com" } else { "Optional CardDAV URL" }));
-                caldav.set_placeholder_text(Some(if fast { "Optional: https://caldav.fastmail.com" } else { "Optional CalDAV URL" }));
-                let token = jmap && (if fast { fast_auth.selected() == 1 } else { generic_auth.selected() == 1 });
+                for label in &extra[4..6] { label.set_visible(preset.is_none() || fast); }
+                let generic_imap = selected() == SetupType::Imap;
+                carddav.set_visible(generic_imap || generic_jmap && !native_contacts.is_active() && enable_contacts.is_active());
+                caldav.set_visible(generic_imap || generic_jmap && enable_calendars.is_active());
+                carddav.set_placeholder_text(Some(if generic_jmap { "CardDAV server URL" } else { "Optional CardDAV URL" }));
+                caldav.set_placeholder_text(Some(if generic_jmap { "CalDAV server URL" } else { "Optional CalDAV URL" }));
                 outgoing_label.set_visible(jmap);
                 outgoing.set_visible(jmap);
                 outgoing.set_sensitive(!token);
@@ -2188,30 +2234,31 @@ impl Settings {
                 google_mode.set_visible(google);
                 mode_label.set_visible(google);
                 let google_sign_in = google && google_mode.selected() == 0;
-                for widget in [source_label.upcast_ref::<gtk::Widget>(), sources.upcast_ref()] { widget.set_visible(sources.is_sensitive() && (!google || google_sign_in)); }
+                for widget in [source_label.upcast_ref::<gtk::Widget>(), sources.upcast_ref()] { widget.set_visible(sources.is_sensitive() && (!google || google_sign_in) && (!fast || !token) && (!(fast || generic_jmap) || enable_calendars.is_active())); }
                 google_services.set_visible(google_sign_in);
                 services_label.set_visible(google_sign_in);
                 let no_password = preset == Some(accounts::Preset::Microsoft) || google_sign_in || fast && fast_auth.selected() == 0;
                 password.set_visible(!no_password);
                 pw_label.set_visible(!no_password);
-                for w in [app_id.clone().upcast::<gtk::Widget>(), id_label.clone().upcast()] {
-                    w.set_visible(google_sign_in || fast && fast_auth.selected() == 0 && !thurn_core::oauth::fastmail_identity_bundled());
-                }
+                let fast_oauth = fast && fast_auth.selected() == 0;
+                app_id.set_visible(google_sign_in);
+                fast_id.set_visible(fast_oauth);
+                id_row.set_visible(google_sign_in || fast_oauth);
+                id_label.set_visible(google_sign_in || fast_oauth);
                 for w in [app_secret.clone().upcast::<gtk::Widget>(), secret_label.clone().upcast()] {
                     w.set_visible(google_sign_in);
                 }
                 id_label.set_text(if fast { "Client ID or metadata URL" } else { "Application ID" });
-                app_id.set_placeholder_text(Some(if fast { "Thurn’s published client metadata URL or client ID" } else { "empty: Thunderbird’s registration" }));
+
                 hint.set_markup(&match preset {
                     Some(accounts::Preset::Google) if google_sign_in => "Google will show ‘Thunderbird’ unless you use your own client ID.".into(),
                     Some(accounts::Preset::Google) => format!(
                         "Create an <b>app password</b> at <a href=\"{0}\">{0}</a> (2-Step Verification must be on). Calendars and contacts need Google sign-in.",
                         accounts::GOOGLE_APP_PASSWORDS
                     ),
-                    Some(accounts::Preset::Fastmail) if no_password && !thurn_core::oauth::fastmail_identity_bundled() =>
-                        "This build has no bundled Thurn OAuth metadata. Enter Thurn’s client metadata URL or client ID to use browser sign-in.".into(),
                     Some(accounts::Preset::Fastmail) if no_password => "Sign in to Fastmail in your browser as Thurn.".into(),
-                    Some(accounts::Preset::Fastmail) if jmap => "Use a Fastmail API token with mail and submission access.".into(),
+                    Some(accounts::Preset::Fastmail) if jmap && native_contacts.is_active() && enable_contacts.is_active() => "Use a token with mail, submission, and contacts access. To enable DAV sync, add an app password in Account Settings.".into(),
+                    Some(accounts::Preset::Fastmail) if jmap => "Use a token with mail and submission access. To enable DAV sync, add an app password in Account Settings.".into(),
                     Some(accounts::Preset::Fastmail) => "Use a Fastmail app password.".into(),
                     Some(accounts::Preset::Microsoft) => "Leave Application ID empty to sign in as Mozilla Thunderbird. A custom desktop registration uses a local browser callback.".into(),
                     None => String::new(),
@@ -2226,6 +2273,12 @@ impl Settings {
             fa.set_model(Some(&gtk::StringList::new(&["Sign in with Fastmail", label])));
             fa.set_selected(selected);
         });
+        let protocol_changed = update.clone();
+        native_contacts.connect_toggled(move |_| protocol_changed());
+        let contacts_changed = update.clone();
+        enable_contacts.connect_toggled(move |_| contacts_changed());
+        let calendar_changed = update.clone();
+        enable_calendars.connect_toggled(move |_| calendar_changed());
         for dropdown in [&transport, &fast_auth, &generic_auth, &outgoing] {
             let u = update.clone();
             dropdown.connect_selected_notify(move |_| u());
@@ -2297,7 +2350,7 @@ impl Settings {
             let result = (|| -> anyhow::Result<Config> {
                 let fast = preset == Some(accounts::Preset::Fastmail);
                 let generic_jmap = selected() == SetupType::Jmap;
-                if fast || preset.is_none() {
+                if preset.is_none() {
                     spec.carddav_url = Some(carddav.text().trim().to_owned()).filter(|s| !s.is_empty());
                     spec.caldav_url = Some(caldav.text().trim().to_owned()).filter(|s| !s.is_empty());
                 }
@@ -2343,12 +2396,21 @@ impl Settings {
                     let id = Some(ms_id.text().trim().to_owned()).filter(|s| !s.is_empty());
                     anyhow::ensure!(spec.client_secret.is_none() || id.is_some(), "Enter the application ID for this client secret.");
                     id
+                } else if fast && fast_auth.selected() == 0 {
+                    Some(fast_id.text().trim().to_owned()).filter(|id| !id.is_empty())
                 } else {
                     spec.client_secret = gtk::prelude::WidgetExt::is_visible(&app_secret).then(|| app_secret.text().trim().to_string()).filter(|i| !i.is_empty());
                     gtk::prelude::WidgetExt::is_visible(&app_id).then(|| app_id.text().trim().to_string()).filter(|i| !i.is_empty())
                 };
                 if let Some(p) = preset {
                     spec.apply_preset(p, own_id)?;
+                    if fast {
+                        spec.set_fastmail_services(native_contacts.is_active(), enable_contacts.is_active(), enable_calendars.is_active())?;
+                    }
+                } else if generic_jmap {
+                    if !enable_contacts.is_active() { spec.carddav_url = None; }
+                    if !enable_calendars.is_active() { spec.caldav_url = None; }
+                    spec.set_jmap_services(native_contacts.is_active(), enable_contacts.is_active(), enable_calendars.is_active())?;
                 } else if spec.imap_host.is_empty() && spec.jmap_url.is_none() {
                     anyhow::bail!("Enter the IMAP server.");
                 }

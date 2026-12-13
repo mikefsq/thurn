@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub row: Row,
     /// Thread size on the summary row. Individual messages have a count of one.
@@ -26,6 +26,19 @@ impl Item {
     fn new(row: Row, depth: u16) -> Self {
         Item { date: row.date, count: 1, depth, thread_unread: false, open: false, row }
     }
+
+    fn apply_header(&mut self, row: &Row, summary: Option<(i64, bool)>) -> bool {
+        let header_changed = self.row.id == row.id && self.row != *row;
+        if header_changed { self.row = row.clone(); }
+        if let Some((root, unread)) = summary
+            && self.depth == 0 && root == self.row.id && unread != self.thread_unread
+        {
+            self.thread_unread = unread;
+            return true;
+        }
+        header_changed
+    }
+
 }
 
 /// Right click on a line: (its position, the widget clicked, x, y).
@@ -117,6 +130,8 @@ fn tags_of(item: &Item, tags: &[(String, String, String)]) -> Vec<(usize, String
     tags.iter().enumerate().filter(|(_, (k, _, _))| mine.contains(&k.as_str())).map(|(i, (_, c, _))| (i, c.clone())).collect()
 }
 
+mod row_object;
+use row_object::{RowObject, bind_cell};
 mod paged;
 use paged::Paged;
 use thurn_core::store::browse::{Browse, SortKey};
@@ -163,7 +178,7 @@ fn summarize(root: &mut Item, kids: &[Item]) {
 /// Materialize GTK objects on demand for visible rows. Replies occupy positions only while their
 /// thread is expanded.
 mod model {
-    use super::{Item, Paged, PreparedRows};
+    use super::{Item, Paged, PreparedRows, RowObject};
     use gtk::glib::subclass::prelude::*;
     use gtk::prelude::*;
     use gtk::{gio, glib};
@@ -177,12 +192,12 @@ mod model {
         #[derive(Default)]
         pub struct RowModel {
             pub(super) paged: RefCell<Option<Paged>>,
-            pub(super) objects: RefCell<HashMap<u32, glib::WeakRef<glib::BoxedAnyObject>>>,
+            pub(super) objects: RefCell<HashMap<u32, glib::WeakRef<RowObject>>>,
             pub lines: RefCell<Vec<Item>>,
             /// Reply rows keyed by the root message ID and stored in conversation order.
             pub kids: RefCell<HashMap<i64, Vec<Item>>>,
             /// Key objects by row role as well as ID because the newest message can appear twice.
-            pub made: RefCell<HashMap<(i64, bool), glib::BoxedAnyObject>>,
+            pub made: RefCell<HashMap<(i64, bool), RowObject>>,
         }
 
         #[glib::object_subclass]
@@ -196,7 +211,7 @@ mod model {
 
         impl ListModelImpl for RowModel {
             fn item_type(&self) -> glib::Type {
-                glib::BoxedAnyObject::static_type()
+                RowObject::static_type()
             }
             fn n_items(&self) -> u32 {
                 self.paged.borrow().as_ref().map_or_else(|| self.lines.borrow().len(), Paged::len) as u32
@@ -210,11 +225,7 @@ mod model {
                     if let Some(obj) = objects.get(&position).and_then(glib::WeakRef::upgrade) {
                         return Some(obj.upcast());
                     }
-                    let obj = match page.line(position as usize) {
-                        Some(item) => glib::BoxedAnyObject::new(item),
-                        // The message can be deleted between a sync and its view refresh.
-                        None => glib::BoxedAnyObject::new(()),
-                    };
+                    let obj = RowObject::new(page.line(position as usize));
                     page.read_ahead(position as usize);
                     if objects.len() >= 512 {
                         objects.retain(|_, r| r.upgrade().is_some());
@@ -225,7 +236,7 @@ mod model {
                 let lines = self.lines.borrow();
                 let it = lines.get(position as usize)?;
                 let mut made = self.made.borrow_mut();
-                Some(made.entry((it.row.id, it.depth == 0)).or_insert_with(|| glib::BoxedAnyObject::new(it.clone())).clone().upcast())
+                Some(made.entry((it.row.id, it.depth == 0)).or_insert_with(|| RowObject::new(Some(it.clone()))).clone().upcast())
             }
         }
     }
@@ -259,13 +270,12 @@ mod model {
         pub(super) fn paged(&self) -> std::cell::Ref<'_, Option<Paged>> {
             self.imp().paged.borrow()
         }
-        pub(super) fn update_paged(&self, id: i64, f: impl Fn(&mut thurn_core::store::Row)) -> bool {
-            let changed = self.imp().paged.borrow_mut().as_mut().map(|p| p.update(id, f));
-            let Some(changed) = changed else { return false };
-            for pos in changed {
-                self.imp().objects.borrow_mut().remove(&(pos as u32));
-                self.items_changed(pos as u32, 1, 1);
-            }
+        pub(super) fn update_paged(&self, row: &thurn_core::store::Row) -> bool {
+            let summary = self.imp().paged.borrow_mut().as_mut().map(|p| p.update(row));
+            let Some(summary) = summary else { return false };
+            // GTK can still hold a row after its header page is evicted.
+            let live: Vec<_> = self.imp().objects.borrow().values().filter_map(glib::WeakRef::upgrade).collect();
+            for obj in live { obj.apply_header(row, summary); }
             true
         }
         pub(super) fn expand_paged(&self, open: bool) -> bool {
@@ -339,9 +349,9 @@ mod model {
             PreparedRows { roots: old, kids: old_kids, page: old_page }
         }
         pub fn replace(&self, pos: usize, item: Item) {
-            let old = std::mem::replace(&mut self.imp().lines.borrow_mut()[pos], item);
-            self.imp().made.borrow_mut().remove(&(old.row.id, old.depth == 0));
-            self.items_changed(pos as u32, 1, 1);
+            let obj = self.imp().made.borrow().get(&(item.row.id, item.depth == 0)).cloned();
+            self.imp().lines.borrow_mut()[pos] = item.clone();
+            if let Some(obj) = obj { obj.update(item); }
         }
         pub fn remove(&self, pos: usize) {
             let old = self.imp().lines.borrow_mut().remove(pos);
@@ -444,7 +454,7 @@ mod model {
 }
 
 fn item_of(obj: &glib::Object) -> Option<Item> {
-    Some(obj.downcast_ref::<glib::BoxedAnyObject>()?.try_borrow::<Item>().ok()?.clone())
+    obj.downcast_ref::<RowObject>()?.item()
 }
 
 /// Show the time for today's mail, the day and time within the current year, and the date
@@ -502,8 +512,7 @@ fn label_column(
         with_context(&l, li, &ctx);
         li.set_child(Some(&l));
     });
-    factory.connect_bind(move |_, li| {
-        let li = li.downcast_ref::<gtk::ListItem>().unwrap();
+    bind_cell(&factory, move |li| {
         let (Some(obj), Some(l)) = (li.item(), li.child().and_downcast::<gtk::Label>()) else { return };
         let Some(i) = item_of(&obj) else {
             l.set_text("");
@@ -539,8 +548,7 @@ fn status_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
         }
         li.set_child(Some(&cell));
     });
-    factory.connect_bind(|_, li| {
-        let li = li.downcast_ref::<gtk::ListItem>().unwrap();
+    bind_cell(&factory, |li| {
         let cell = li.child().unwrap();
         let status = cell.first_child().unwrap().downcast::<gtk::Label>().unwrap();
         let reply = status.next_sibling().unwrap();
@@ -607,8 +615,7 @@ impl MessageList {
             with_context(&row, li, &c2);
             li.set_child(Some(&row));
         });
-        factory.connect_bind(move |_, li| {
-            let li = li.downcast_ref::<gtk::ListItem>().unwrap();
+        bind_cell(&factory, move |li| {
             let (Some(obj), Some(row)) = (li.item(), li.child().and_downcast::<gtk::Box>()) else { return };
             let arrow = row.first_child().and_downcast::<gtk::Label>().unwrap();
             let l = arrow.next_sibling().and_downcast::<gtk::Label>().unwrap();
@@ -711,8 +718,7 @@ impl MessageList {
             with_context(&l, li, &c3);
             li.set_child(Some(&l));
         });
-        factory.connect_bind(move |_, li| {
-            let li = li.downcast_ref::<gtk::ListItem>().unwrap();
+        bind_cell(&factory, move |li| {
             let (Some(obj), Some(l)) = (li.item(), li.child().and_downcast::<gtk::Label>()) else { return };
             let Some(i) = item_of(&obj) else {
                 l.set_text("");
@@ -876,6 +882,18 @@ impl MessageList {
     }
 
     pub(super) fn install(&self, rows: PreparedRows, keep: &[i64]) -> PreparedRows {
+        // Searches are re-evaluated against SQLite. A flag change often leaves the
+        // exact same result set, so keep the live GTK rows and scroll adjustment.
+        if rows.page.is_none() && rows.kids.is_empty() && !self.is_paged() && self.lines.kids().is_empty() {
+            let old = self.lines.lines();
+            if old.len() == rows.roots.len() && old.iter().zip(&rows.roots).all(|(a, b)| a.row.id == b.row.id) {
+                let changed: Vec<_> = old.iter().zip(rows.roots).enumerate()
+                    .filter_map(|(pos, (a, b))| (a != &b).then_some((pos, b))).collect();
+                drop(old);
+                for (pos, item) in changed { self.lines.replace(pos, item); }
+                return PreparedRows::default();
+            }
+        }
         let mut page = rows.page;
         if let Some(next) = page.as_mut()
             && let Some(previous) = self.lines.paged().as_ref()
@@ -883,7 +901,7 @@ impl MessageList {
             next.restore_open(previous);
         }
         // The opening list can already be scrolled when the full index arrives.
-        let anchor = page.as_ref().and_then(|_| self.view.vadjustment())
+        let anchor = self.view.vadjustment()
             .filter(|a| a.value() > 0.0 && a.upper() > 0.0)
             .and_then(|a| self.lines.line((a.value() / a.upper() * self.len() as f64) as usize))
             .map(|item| item.row.id);
@@ -978,18 +996,25 @@ impl MessageList {
     /// caller must reload.
     pub fn apply(&self, rows: Vec<Row>, gone: &[i64], threaded: bool) -> bool {
         if self.is_paged() {
-            // A read flag or spam verdict on a displayed singleton doesn't move it
-            // in date order. Structural changes get a fresh index on the worker.
-            if gone.iter().any(|&id| self.contains_id(id)) {
-                return false;
+            if gone.iter().any(|&id| self.contains_id(id)) { return false; }
+            {
+                let pages = self.lines.paged();
+                let page = pages.as_ref().unwrap();
+                let sort = self.sort.get().map(|(key, _)| key);
+                if !rows.iter().all(|r| page.cached_row(r.id).is_some_and(|old| {
+                    old.date == r.date && old.message_id == r.message_id && old.refs == r.refs && old.folder_id == r.folder_id
+                        && match sort {
+                            Some(SortKey::Status | SortKey::Tags) => false,
+                            Some(SortKey::Subject) => old.subject == r.subject,
+                            Some(SortKey::From) => old.sender == r.sender,
+                            Some(SortKey::To) => old.recipients == r.recipients,
+                            Some(SortKey::Attach) => old.attachment == r.attachment,
+                            Some(SortKey::Size) => old.size == r.size,
+                            _ => true,
+                        }
+                })) { return false; }
             }
-            let date_order = self.sort.get().is_none_or(|(key, _)| key == SortKey::Date);
-            if !rows.is_empty() && (!date_order || !rows.iter().all(|r| self.lines.paged().as_ref().unwrap().can_replace_singleton(r))) {
-                return false;
-            }
-            for row in rows {
-                self.update(row.id, |r| *r = row.clone());
-            }
+            for row in rows { self.update(row); }
             return true;
         }
         let in_thread = |id: i64| self.lines.kids().values().any(|v| v.iter().any(|k| k.row.id == id));
@@ -1003,8 +1028,7 @@ impl MessageList {
             if threaded && self.find_row(row.id).is_some_and(|r| r.refs != row.refs) {
                 return false;
             }
-            let id = row.id;
-            self.update(id, move |r| *r = row.clone());
+            self.update(row);
         }
         for &id in gone {
             if threaded && in_thread(id) {
@@ -1119,23 +1143,43 @@ impl MessageList {
         }
     }
 
-    /// The selected messages, in list order.
-    pub fn selected_all(&self) -> Vec<Row> {
+    fn selected_items(&self) -> Vec<Item> {
         let set = self.selection.selection();
         let mut out = vec![];
-        let mut seen = HashSet::new();
-        if let Some((mut it, first)) = gtk::BitsetIter::init_first(&set) {
-            let mut p = Some(first);
-            while let Some(pos) = p {
-                if let Some(i) = self.lines.line(pos as usize)
-                    && seen.insert(i.row.id)
-                {
-                    out.push(i.row);
-                }
-                p = it.next();
+        if let Some((it, first)) = gtk::BitsetIter::init_first(&set) {
+            for pos in std::iter::once(first).chain(it) {
+                if let Some(item) = self.lines.line(pos as usize) { out.push(item); }
             }
         }
         out
+    }
+
+    /// The selected messages, in list order.
+    pub fn selected_all(&self) -> Vec<Row> {
+        let mut seen = HashSet::new();
+        self.selected_items().into_iter().map(|i| i.row).filter(|r| seen.insert(r.id)).collect()
+    }
+
+    pub fn read_menu_action(&self) -> (&'static str, bool) {
+        let items = self.selected_items();
+        let read = items.iter().any(|i| i.row.flags & store::SEEN == 0 || i.thread_unread);
+        let thread = items.iter().any(|i| i.count > 1);
+        let label = match (thread, items.len(), read) {
+            (true, 1, true) => "Mark Thread Read",
+            (true, 1, false) => "Mark Thread Unread",
+            (_, 1, true) => "Mark Read",
+            (_, 1, false) => "Mark Unread",
+            (_, _, true) => "Mark Selection Read",
+            (_, _, false) => "Mark Selection Unread",
+        };
+        (label, read)
+    }
+
+    pub fn selected_read_targets(&self) -> Vec<Row> {
+        let mut seen = HashSet::new();
+        self.selected_items().into_iter().flat_map(|item| {
+            if item.count > 1 { self.thread_of(item.row.id) } else { vec![item.row] }
+        }).filter(|r| seen.insert(r.id)).collect()
     }
 
     /// Return a message only for a single-row selection.
@@ -1210,27 +1254,15 @@ impl MessageList {
 
     /// Update both appearances of a thread's newest message when its summary and reply are
     /// visible.
-    pub fn update(&self, id: i64, f: impl Fn(&mut Row)) {
-        if self.lines.update_paged(id, &f) {
-            return;
-        }
-        let spots: Vec<(i64, usize, Row)> = self
-            .lines
-            .kids()
-            .iter()
-            .flat_map(|(root, v)| v.iter().enumerate().filter(|(_, k)| k.row.id == id).map(|(i, k)| (*root, i, k.row.clone())).collect::<Vec<_>>())
-            .collect();
-        for (root, idx, mut row) in spots {
-            f(&mut row);
-            self.set_reply(root, idx, Some(row));
-            if root != id {
-                self.refresh_root(root, None);
-            }
-        }
-        if let Some(p) = self.lines.line_of(id)
-            && let Some(mut row) = self.lines.line(p).map(|i| i.row)
-        {
-            f(&mut row);
+    pub fn update(&self, row: Row) {
+        if self.lines.update_paged(&row) { return; }
+        let id = row.id;
+        let spot = self.lines.kids().iter().find_map(|(root, kids)|
+            kids.iter().position(|k| k.row.id == id).map(|idx| (*root, idx)));
+        if let Some((root, idx)) = spot {
+            self.set_reply(root, idx, Some(row.clone()));
+            self.refresh_root(root, (root == id).then_some(row));
+        } else {
             self.refresh_root(id, Some(row));
         }
     }
@@ -1269,6 +1301,78 @@ mod tests {
             recipients: String::new(),
             size: 0,
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn read_updates_preserve_scroll_selection_and_thread_scope() {
+        gtk::init().unwrap();
+        fn label_with_text(widget: &gtk::Widget, text: &str) -> Option<gtk::Label> {
+            if let Some(label) = widget.downcast_ref::<gtk::Label>() && label.text() == text {
+                return Some(label.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(w) = child {
+                if let Some(label) = label_with_text(&w, text) { return Some(label); }
+                child = w.next_sibling();
+            }
+            None
+        }
+        let list = MessageList::new();
+        let rows = (1..=300).rev().map(|id| {
+            let mut r = row(id);
+            r.subject = format!("Message {id}");
+            r.message_id = Some(format!("id{id}"));
+            if id == 201 { r.refs = "id101".into(); }
+            r
+        }).collect();
+        list.install(PreparedRows::build(rows, true, None, &HashMap::new()), &[]).discard();
+        let scroll = gtk::ScrolledWindow::builder().child(&list.view).build();
+        let window = gtk::Window::builder().child(&scroll).default_width(600).default_height(320)
+            .focusable(false).opacity(0.0).build();
+        let settle = || {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(180);
+            while std::time::Instant::now() < end {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        window.present();
+        settle();
+        let pos = list.lines.line_of(201).unwrap();
+        list.lines.set_open(pos, true);
+        list.go_to(201);
+        settle();
+        // The newest message also appears as the last child in the expanded conversation.
+        let child = (pos + 2) as u32;
+        list.selection.select_item(child, true);
+        assert_eq!(list.read_menu_action(), ("Mark Read", true));
+        assert_eq!(list.selected_read_targets().len(), 1);
+        let before = scroll.vadjustment().value();
+        assert!(before > 0.0);
+        let label = label_with_text(list.view.upcast_ref(), "Message 201").unwrap();
+        assert!(label.has_css_class("unread"));
+        let unchanged = list.lines.item(child).unwrap();
+        let mut newest = list.selected().unwrap();
+        newest.flags |= store::SEEN;
+        list.update(newest);
+        settle();
+        assert!(!label.has_css_class("unread"));
+        assert_eq!(list.lines.item(child).unwrap(), unchanged);
+        assert!(list.selection.is_selected(child));
+        assert_eq!(scroll.vadjustment().value(), before);
+
+        list.selection.select_item(pos as u32, true);
+        assert_eq!(list.read_menu_action(), ("Mark Thread Read", true));
+        for mut member in list.selected_read_targets() {
+            member.flags |= store::SEEN;
+            list.update(member);
+        }
+        assert_eq!(list.read_menu_action(), ("Mark Thread Unread", false));
+        list.lines.set_open(pos, false);
+        assert_eq!(list.selected_read_targets().len(), 2);
+        assert!(list.selected_read_targets().iter().all(|r| r.flags & store::SEEN != 0));
+        window.close();
     }
 
     #[test]
