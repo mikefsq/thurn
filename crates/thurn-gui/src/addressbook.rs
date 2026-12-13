@@ -447,7 +447,7 @@ impl AddressBook {
                             if let Some(g) = me.gui() {
                                 g.set_status(&e, true);
                             }
-                            let d = gtk::AlertDialog::builder().message("The address book was not changed").detail(&e).build();
+                            let d = gtk::AlertDialog::builder().message("Address book operation failed").detail(&e).build();
                             d.show(Some(&me.window));
                         }
                         Err(_) => me.status.set_text("The address book operation was interrupted."),
@@ -463,6 +463,93 @@ impl AddressBook {
                     glib::ControlFlow::Break
                 }
             }
+        });
+    }
+
+    fn choose_contact_file(self: &Rc<Self>) {
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("vCard contact files"));
+        filter.add_mime_type("text/vcard");
+        for suffix in ["vcf", "vcard", "icard"] { filter.add_suffix(suffix); }
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let weak = Rc::downgrade(self);
+        gtk::FileDialog::builder().title("Open Contacts").filters(&filters).build()
+            .open(Some(&self.window), gio::Cancellable::NONE, move |result| {
+                if let (Some(me), Ok(file)) = (weak.upgrade(), result) { me.open_contact_file(&file); }
+            });
+    }
+
+    pub(crate) fn open_contact_file(self: &Rc<Self>, file: &gio::File) {
+        let weak = Rc::downgrade(self);
+        let name = file.basename().unwrap_or_default().to_string_lossy().into_owned();
+        file.load_contents_async(gio::Cancellable::NONE, move |result| {
+            let Some(me) = weak.upgrade() else { return };
+            let error = |reason: &str| {
+                gtk::AlertDialog::builder().message(format!("Cannot open {name}")).detail(reason)
+                    .build().show(Some(&me.window));
+            };
+            let bytes = match result { Ok((bytes, _)) => bytes, Err(e) => return error(e.message()) };
+            let Ok(text) = std::str::from_utf8(&bytes) else { return error("The contact file is not valid UTF-8.") };
+            let cards = thurn_dav::vcard::parse_all(text.trim_start_matches('\u{feff}'));
+            if cards.is_empty() { return error("This file contains no vCard contacts.") }
+            let descriptions = cards.iter().map(|card| {
+                let mut lines = vec![card.name()];
+                if !card.org().is_empty() { lines.push(card.org()); }
+                lines.extend(card.emails().into_iter().chain(card.phones()).map(|(_, value)| value));
+                lines.join("\n")
+            }).collect::<Vec<_>>();
+            let dialog = gtk::Window::builder().title("Import Contacts").transient_for(&me.window)
+                .modal(true).default_width(440).destroy_with_parent(true).build();
+            let area = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            dialog.set_child(Some(&area));
+            area.set_margin_top(12);
+            area.set_margin_bottom(12);
+            area.set_margin_start(12);
+            area.set_margin_end(12);
+            area.append(&gtk::Label::builder().label(&name).xalign(0.0).wrap(true).build());
+            let preview = gtk::Label::builder().label(descriptions.join("\n\n")).xalign(0.0).wrap(true)
+                .selectable(true).max_width_chars(60).build();
+            area.append(&gtk::ScrolledWindow::builder().child(&preview).max_content_height(260)
+                .propagate_natural_height(true).build());
+            let books = me.books.borrow().clone();
+            let names: Vec<_> = books.iter().map(|b| format!("{} ({})", b.name, b.account)).collect();
+            let picker = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            if books.is_empty() {
+                area.append(&gtk::Label::new(Some("No address book available")));
+            } else {
+                area.append(&gtk::Label::builder().label("Import into address book").xalign(0.0).build());
+                area.append(&picker);
+            }
+            let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            buttons.set_halign(gtk::Align::End);
+            let close = gtk::Button::with_label("Close");
+            let import = gtk::Button::with_label("Import");
+            import.set_sensitive(!books.is_empty());
+            buttons.append(&close);
+            buttons.append(&import);
+            area.append(&buttons);
+            let window = dialog.downgrade();
+            close.connect_clicked(move |_| { if let Some(window) = window.upgrade() { window.close(); } });
+            let window = dialog.downgrade();
+            let weak = Rc::downgrade(&me);
+            import.connect_clicked(move |_| {
+                if let Some(window) = window.upgrade() { window.close(); }
+                let (Some(me), Some(book)) = (weak.upgrade(), books.get(picker.selected() as usize).cloned()) else { return };
+                let Some(g) = me.gui() else { return };
+                let (cfg, paths, cards) = (g.cfg.clone(), g.paths.clone(), cards.clone());
+                me.run("Importing contacts", move || thurn_core::send::block_on(async {
+                    let acct = cfg.pim_account(&book.account).map_err(|e| e.to_string())?;
+                    let total = cards.len();
+                    for (i, card) in cards.into_iter().enumerate() {
+                        let name = card.name();
+                        ab::import_card(&acct, &paths, &book, card).await
+                            .map_err(|e| format!("Imported {i} of {total} into {}. {name}: {e:#}", book.name))?;
+                    }
+                    Ok(format!("Imported {total} into {}", book.name))
+                }), |_, _| {});
+            });
+            dialog.present();
         });
     }
 
@@ -699,13 +786,14 @@ impl Gui {
         let window = gtk::Window::builder().title("Address Book — thurn").default_width(1100).default_height(720).transient_for(&self.window).build();
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let new_contact = gtk::Button::with_label("New Contact");
+        let import = gtk::Button::with_label("Import…");
         let new_list = gtk::Button::with_label("New List");
         let write = gtk::Button::with_label("Write");
         let delete = gtk::Button::with_label("Delete");
         delete.set_tooltip_text(Some("Delete the contact, or remove collected addresses from the list (Delete key)"));
         let sync = gtk::Button::with_label("Sync");
         let search = gtk::SearchEntry::builder().placeholder_text("Search names, addresses, organizations").hexpand(true).build();
-        for b in [&new_contact, &new_list, &write, &delete] {
+        for b in [&new_contact, &new_list, &import, &write, &delete] {
             bar.append(b);
         }
         bar.append(&search);
@@ -849,6 +937,7 @@ impl Gui {
                 }
             });
         };
+        on(&import, AddressBook::choose_contact_file);
         on(&new_contact, |me| me.new_card(false, "", "", None));
         on(&new_list, |me| me.new_card(true, "New List", "", None));
         on(&write, |me| me.write_to());

@@ -134,13 +134,11 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let book = pick_book(cfg, paths, book_flag.as_deref())?;
             let acct = &cfg.pim_account(&book.account)?;
             let mut n = 0;
-            for mut card in vcard::parse_all(&text) {
-                if card.uid().is_empty() {
-                    card.set_text("UID", &addressbook::new_uid());
-                }
-                match block_on(addressbook::save(acct, paths, &book, None, &card)) {
+            for card in vcard::parse_all(text.trim_start_matches('\u{feff}')) {
+                let name = card.name();
+                match block_on(addressbook::import_card(acct, paths, &book, card)) {
                     Ok(_) => n += 1,
-                    Err(e) => eprintln!("{}: {e:#}", card.name()),
+                    Err(e) => eprintln!("{name}: {e:#}"),
                 }
             }
             println!("imported {n} into {}", book.name);

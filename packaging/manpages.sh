@@ -68,7 +68,7 @@ cat > "$OUT/thurn.1" <<MAN
 thurn \\- mail, calendars, and contacts for the Linux desktop
 .SH SYNOPSIS
 .B thurn
-[\\fIFILE.eml\\fR | \\fImailto:URI\\fR]...
+[\\fIFILE.eml\\fR | \\fIFILE.ics\\fR | \\fIFILE.vcf\\fR | \\fImailto:URI\\fR]...
 .br
 .B thurn
 .RB { \-\-register " | " \-\-version }
@@ -85,12 +85,14 @@ calendars through CalDAV, Microsoft Graph, or experimental JMAP calendar support
 Browse events by day, week, month, or year. The reader blocks remote message
 content and displays link destinations.
 .PP
-Message files and mailto: links open in the running application.
+Message files, iCalendar event files, and mailto: links open in the running application.
+Open .ics, .ical, .icalendar, and legacy .vcs files to preview events before importing.
+Open .vcf, .vcard, or a vCard named .icard to preview contacts and choose an address book.
 .SH OPTIONS
 .TP
 .B \-\-register
 Install the desktop entry and icon in the user data directory so Thurn can
-handle mailto: links and .eml files.
+handle mailto: links, .eml messages, calendar files, and vCard contacts.
 .TP
 .BR \-V ", " \-\-version
 Print the version and build information, then exit.

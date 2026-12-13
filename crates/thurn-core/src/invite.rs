@@ -85,9 +85,31 @@ pub struct Invite {
     pub ical: Component,
 }
 
-/// The first calendar part of a message (text/calendar, or an .ics file).
+/// The reader may display closed event records from an incomplete attachment.
+pub enum InvitationPreview {
+    Complete(Invite),
+    Incomplete(Invite),
+}
+
 pub fn find(raw: &[u8], receiving_account: &str) -> Option<Invite> {
+    match find_calendar_part(raw, receiving_account, false)? {
+        InvitationPreview::Complete(inv) => Some(inv),
+        InvitationPreview::Incomplete(_) => None,
+    }
+}
+
+pub fn preview(raw: &[u8], receiving_account: &str) -> Option<InvitationPreview> {
+    find_calendar_part(raw, receiving_account, true)
+}
+
+fn find_calendar_part(raw: &[u8], receiving_account: &str, allow_preview: bool) -> Option<InvitationPreview> {
     let msg = mail_parser::MessageParser::default().parse(raw)?;
+    let identify = |mut inv: Invite| {
+        inv.sender = crate::checks::message_sender(&msg);
+        inv.receiving_account = receiving_account.to_owned();
+        inv
+    };
+    let mut incomplete = None;
     for part in &msg.parts {
         let is_cal = part.is_content_type("text", "calendar")
             || part.is_content_type("application", "ics")
@@ -95,14 +117,23 @@ pub fn find(raw: &[u8], receiving_account: &str) -> Option<Invite> {
         if !is_cal {
             continue;
         }
-        let text = String::from_utf8_lossy(part.contents()).to_string();
-        if let Some(mut i) = parse(&text) {
-            i.sender = crate::checks::message_sender(&msg);
-            i.receiving_account = receiving_account.to_owned();
-            return Some(i);
+        let text = String::from_utf8_lossy(part.contents());
+        if let Some(inv) = parse(&text) {
+            return Some(InvitationPreview::Complete(identify(inv)));
+        }
+        if allow_preview && incomplete.is_none() {
+            // Only supply the missing outer terminator. An open event or alarm
+            // still leaves an unclosed component and cannot produce a preview.
+            let text = text.trim_end_matches(['\r', '\n']);
+            if text.lines().last().is_some_and(|line| line.eq_ignore_ascii_case("END:VEVENT"))
+                && let Some(inv) = parse(&format!("{text}\r\nEND:VCALENDAR\r\n"))
+                && inv.ical.name == "VCALENDAR"
+            {
+                incomplete = Some(InvitationPreview::Incomplete(identify(inv)));
+            }
         }
     }
-    None
+    incomplete
 }
 
 /// Reads an iCalendar text as an invitation (its first event).
@@ -1749,6 +1780,26 @@ mod tests {
         assert!(current_revision(&parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:8")).unwrap(), &o, true)?);
         assert!(!current_revision(&parse(REQ).unwrap(), &o, false)?);
         Ok(())
+    }
+
+    #[test]
+    fn preview_closed_events_in_an_unterminated_calendar() {
+        let exception = "BEGIN:VEVENT\r\nUID:inv1\r\nRECURRENCE-ID:20261217T220000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT\r\n";
+        let unfinished = REQ.replace("END:VCALENDAR\r\n", exception);
+        let mail = |parts: &[&str]| invitation_mail("preview", "alice@example.com", false, parts);
+        let raw = mail(&[&unfinished]);
+        let Some(InvitationPreview::Incomplete(inv)) = preview(&raw, "work") else { panic!("expected an incomplete invitation") };
+        assert_eq!(inv.summary, "Board meeting");
+        assert_eq!(inv.receiving_account, "work");
+        assert_eq!(inv.ical.children_named("VEVENT").count(), 2);
+        assert!(find(&raw, "work").is_none());
+
+        let complete = REQ.replace("Board meeting", "Complete invitation");
+        let Some(InvitationPreview::Complete(inv)) = preview(&mail(&[&unfinished, &complete]), "work") else {
+            panic!("expected the complete invitation");
+        };
+        assert_eq!(inv.summary, "Complete invitation");
+        assert!(preview(&mail(&[REQ.split("END:VALARM").next().unwrap()]), "work").is_none());
     }
 
     #[test]

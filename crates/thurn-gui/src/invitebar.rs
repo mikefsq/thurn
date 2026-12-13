@@ -35,11 +35,25 @@ impl Gui {
 
     fn show_invitation(self: &Rc<Self>, b: &gtk::Box, account: &str, raw: &[u8], selected: Option<i64>) {
         while let Some(c) = b.first_child() { b.remove(&c); }
-        let Some(inv) = invite::find(raw, account) else {
+        let Some(preview) = invite::preview(raw, account) else {
             b.set_visible(false);
             return;
         };
         b.set_visible(true);
+        let inv = match preview {
+            invite::InvitationPreview::Complete(inv) => inv,
+            invite::InvitationPreview::Incomplete(inv) => {
+                let mut details = vec![inv.summary.clone(), when(&inv)];
+                if inv.recurring { details.push("Repeating event".into()); }
+                if let Some(org) = &inv.organizer { details.push(format!("Organizer: {}", org.addr())); }
+                if !inv.location.is_empty() { details.push(inv.location); }
+                details.retain(|line| !line.is_empty());
+                b.append(&gtk::Label::builder().label(details.join(" · ")).xalign(0.0).wrap(true).build());
+                b.append(&gtk::Label::builder().label("Calendar attachment is incomplete. Import and RSVP are unavailable.")
+                    .xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build());
+                return;
+            }
+        };
         // External messages lack a receiving account. Wait for the user to choose one before
         // matching identities.
         if account.is_empty() {

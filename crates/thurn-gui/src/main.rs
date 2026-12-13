@@ -4,6 +4,7 @@
 mod addressbook;
 mod calact;
 mod calendar;
+mod vcalendar;
 mod complete;
 mod contactform;
 mod compose;
@@ -922,6 +923,7 @@ impl Gui {
                 c
             }
             _ => {
+                self.preview.scroll_to_top();
                 self.shown_at.set(Some(Instant::now()));
                 let (choice, original) = self.default_view().choice();
                 self.original.set(original);
@@ -3563,7 +3565,7 @@ fn build(
 }
 
 /// `thurn --register`: a desktop entry in ~/.local/share/applications,
-/// so the desktop offers thurn for mail links and .eml files (choose it in
+/// so the desktop offers thurn for mail links, messages, calendars, and contacts (choose it in
 /// Settings → Default Applications, or `xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto`).
 fn register() -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
@@ -3587,7 +3589,9 @@ fn register() -> std::io::Result<()> {
     let _ = std::process::Command::new("update-desktop-database").arg(&dir).status();
     println!("Installed {}", file.display());
     println!("To use Thurn for mail links, choose it as your default email application.");
-    println!("From a terminal: xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto message/rfc822");
+    println!("For contact files: xdg-mime default dev.thurn.Mail.desktop text/vcard");
+    println!("For calendar files: xdg-mime default dev.thurn.Mail.desktop text/calendar");
+    println!("For mail: xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto message/rfc822");
     Ok(())
 }
 
@@ -3672,7 +3676,23 @@ fn main() -> glib::ExitCode {
             if uri.to_ascii_lowercase().starts_with("mailto:") {
                 g.open_mailto(&uri);
             } else if let Some(p) = f.path() {
-                g.open_eml(&p);
+                let ext = p.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+                match ext.as_str() {
+                    "ics" | "vcs" | "ical" | "icalendar" => g.calendar_window().open_calendar_file(f),
+                    "vcf" | "vcard" | "icard" => g.address_book().open_contact_file(f),
+                    "eml" => g.open_eml(&p),
+                    _ => {
+                        let mime = f.query_info("standard::content-type", gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+                            .ok().and_then(|info| info.content_type()).unwrap_or_default();
+                        if gio::content_type_is_a(&mime, "text/calendar") {
+                            g.calendar_window().open_calendar_file(f);
+                        } else if gio::content_type_is_a(&mime, "text/vcard") {
+                            g.address_book().open_contact_file(f);
+                        } else {
+                            g.open_eml(&p);
+                        }
+                    }
+                }
             }
         }
     });

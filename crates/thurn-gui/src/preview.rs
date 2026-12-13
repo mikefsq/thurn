@@ -7,7 +7,7 @@ use thurn_render::{Kind, Link, Rendered};
 
 pub struct Preview {
     pub root: gtk::Box,
-    content: gtk::Box,
+    content: gtk::ScrolledWindow,
     pub sender: gtk::Label,
     pub verified: gtk::Label,
     pub address: gtk::Label,
@@ -183,6 +183,7 @@ impl Preview {
         let scroll = gtk::ScrolledWindow::builder().child(&body).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
+        stack.set_height_request(96);
         stack.add_named(&scroll, Some("text"));
 
         let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -203,13 +204,20 @@ impl Preview {
         let fb = find_bar.clone();
         find_close.connect_clicked(move |_| fb.set_visible(false));
 
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // The split pane can be shorter than the combined headers and controls.
+        // Give those rows their measured height and scroll the preview when necessary.
+        let rows = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let content = gtk::ScrolledWindow::builder()
+            .child(&rows)
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
         content.set_visible(false);
         let empty = gtk::Label::builder().label("No message selected").css_classes(["dim"]).vexpand(true).build();
         root.append(&empty);
         root.append(&content);
         for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), tools.upcast_ref(), attach_bar.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref()] {
-            content.append(w);
+            rows.append(w);
         }
         Self {
             root,
@@ -242,6 +250,10 @@ impl Preview {
             find_note,
             empty,
         }
+    }
+
+    pub fn scroll_to_top(&self) {
+        self.content.vadjustment().set_value(0.0);
     }
 
     pub fn show_status(&self, message: &str) {
@@ -586,5 +598,48 @@ impl Preview {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn scan_warning_and_invitation_have_separate_rows_in_a_short_pane() {
+        gtk::init().unwrap();
+        let preview = Preview::new();
+        let scan = gtk::Button::with_label("Scan");
+        let warning = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        warning.append(&gtk::Label::new(Some("Attachments haven’t been scanned.")));
+        warning.append(&scan);
+        let heading = gtk::Label::new(Some("Invitation from the organizer"));
+        let guests = gtk::Label::new(Some(&"Guest (no answer yet), ".repeat(70)));
+        guests.set_wrap(true);
+        preview.invite.append(&heading);
+        preview.invite.append(&guests);
+        preview.invite.set_visible(true);
+        preview.show_content();
+        preview.root.allocate(900, 220, -1, None);
+        preview.banners.append(&warning);
+        preview.root.allocate(900, 220, -1, None);
+
+        let bounds = |w: &gtk::Widget| w.compute_bounds(&preview.root).unwrap();
+        let scan_bounds = bounds(scan.upcast_ref());
+        assert!(scan_bounds.height() > 0.0);
+        assert!(scan_bounds.y() + scan_bounds.height() <= bounds(heading.upcast_ref()).y());
+        assert!(preview.stack.height() >= 96);
+        let scroll = preview.content.vadjustment();
+        assert!(scroll.upper() > scroll.page_size());
+        let body = bounds(preview.stack.upcast_ref());
+        scroll.set_value(scroll.upper());
+        assert!(body.y() >= scroll.value() as f32);
+        assert!(body.y() + body.height() - scroll.value() as f32 <= scroll.page_size() as f32);
+        preview.scroll_to_top();
+        assert_eq!(scroll.value(), 0.0);
+
+        preview.root.allocate(900, 900, -1, None);
+        assert_eq!(scroll.upper(), scroll.page_size());
     }
 }

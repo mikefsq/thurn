@@ -13,8 +13,12 @@ HOMEPAGE="https://github.com/mikefsq/thurn"
 EGIT_REPO_URI="https://github.com/mikefsq/thurn.git"
 
 LICENSE="GPL-3+"
-# Include dependency licenses for the live checkout.
-LICENSE+=" Apache-2.0 BSD BSD-2 Boost-1.0 CDLA-Permissive-2.0 ISC MIT MPL-2.0 Unicode-3.0 ZLIB"
+# Rust dependencies, bundled SQLite, and AppStream metadata.
+LICENSE+="
+	0BSD Apache-2.0 Apache-2.0-with-LLVM-exceptions BSD BSD-2 Boost-1.0
+	CC0-1.0 CDLA-Permissive-2.0 ISC LGPL-2.1 MIT MPL-2.0 public-domain
+	Unicode-3.0 Unlicense ZLIB
+"
 SLOT="0"
 IUSE="+webkit"
 
@@ -22,6 +26,7 @@ DEPEND="
 	>=gui-libs/gtk-4.12:4
 	>=dev-libs/glib-2.74:2
 	app-crypt/gpgme:=
+	dev-libs/libical:=
 	x11-libs/cairo
 	x11-libs/gdk-pixbuf:2
 	x11-libs/pango

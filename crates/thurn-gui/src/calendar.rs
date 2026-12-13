@@ -775,27 +775,74 @@ impl CalendarWin {
     fn import(self: &Rc<Self>) {
         let w = Rc::downgrade(self);
         let filter = gtk::FileFilter::new();
-        filter.add_pattern("*.ics");
-        filter.set_name(Some("Calendar files (.ics)"));
+        filter.add_mime_type("text/calendar");
+        for suffix in ["ics", "vcs", "ical", "icalendar"] { filter.add_suffix(suffix); }
+        filter.set_name(Some("Calendar files"));
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         filters.append(&filter);
         gtk::FileDialog::builder().title("Import Events").filters(&filters).modal(true).build().open(Some(&self.window), gio::Cancellable::NONE, move |r| {
             let (Some(me), Ok(file)) = (w.upgrade(), r) else { return };
-            let Some(path) = file.path() else { return };
-            let Ok(text) = std::fs::read_to_string(&path) else { return };
-            let cals: Vec<Calendar> = me.cals.borrow().iter().filter(|c| !c.readonly && c.has_events()).cloned().collect();
-            if cals.is_empty() {
-                return;
+            me.open_calendar_file(&file);
+        });
+    }
+
+    /// Preview a calendar file before the user chooses whether and where to import it.
+    pub(crate) fn open_calendar_file(self: &Rc<Self>, file: &gio::File) {
+        let name = file.basename().unwrap_or_default().to_string_lossy().into_owned();
+        let weak = Rc::downgrade(self);
+        file.load_contents_async(gio::Cancellable::NONE, move |result| {
+            let Some(me) = weak.upgrade() else { return };
+            let error = |reason: &str| {
+                gtk::AlertDialog::builder().message(format!("Cannot open {name}")).detail(reason)
+                    .build().show(Some(&me.window));
+            };
+            let bytes = match result {
+                Ok((bytes, _)) => bytes,
+                Err(e) => return error(e.message()),
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else { return error("The file is not valid UTF-8.") };
+            let text = text.trim_start_matches('\u{feff}');
+            let Some(mut root) = cal::parse_ical(text).filter(|root| root.name == "VCALENDAR") else {
+                return error("The file does not contain an iCalendar calendar.");
+            };
+            let converted;
+            let text = if root.text("VERSION").trim() == "1.0" {
+                converted = match crate::vcalendar::convert(text) {
+                    Ok(text) => text,
+                    Err(e) => return error(&e.to_string()),
+                };
+                let Some(calendar) = cal::parse_ical(&converted) else { return error("Cannot read the converted events.") };
+                root = calendar;
+                converted.as_str()
+            } else { text };
+            let mut events = Vec::new();
+            for event in root.children_named("VEVENT") {
+                let summary = event.text("SUMMARY");
+                let title = if summary.is_empty() { "Untitled event" } else { &summary };
+                let start = event.get("DTSTART").and_then(|p| {
+                    if let Ok(date) = NaiveDate::parse_from_str(&p.value, "%Y%m%d") {
+                        return Some(date.format("%a %-d %b %Y").to_string());
+                    }
+                    let at = chrono::DateTime::from_timestamp(cal::when_of(p)?, 0)?;
+                    Some(at.with_timezone(&me.tz.get()).format(&format!("%a %-d %b %Y {} %Z", hm())).to_string())
+                });
+                events.push(match start { Some(start) => format!("{title} — {start}"), None => title.to_owned() });
             }
+            if events.is_empty() { return error("The calendar file contains no events to import.") }
+            let preview = gtk::Label::builder().label(events.join("\n")).selectable(true).xalign(0.0).wrap(true).max_width_chars(60).build();
+            let scroll = gtk::ScrolledWindow::builder().child(&preview).max_content_height(240).propagate_natural_height(true).build();
+            let cals: Vec<Calendar> = me.cals.borrow().iter().filter(|c| !c.readonly && c.has_events()).cloned().collect();
             let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, c.account)).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let which = gtk::DropDown::from_strings(&refs);
-            let n = thurn_core::calendar::parse_ical(&text).map(|r| r.children_named("VEVENT").count()).unwrap_or(0);
-            let (dlg, ok) = me.dialog(
-                "Import Events",
-                &[("File", gtk::Label::builder().label(format!("{} ({n} events)", path.display())).xalign(0.0).wrap(true).build().upcast()), ("Into", which.clone().upcast())],
-                "Import",
-            );
+            let which = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            let target: gtk::Widget = if cals.is_empty() {
+                gtk::Label::builder().label("No writable calendar available").xalign(0.0).build().upcast()
+            } else { which.clone().upcast() };
+            let (dlg, ok) = me.dialog("Import Events", &[
+                ("File", gtk::Label::builder().label(&name).xalign(0.0).wrap(true).build().upcast()),
+                ("Events", scroll.upcast()), ("Into", target),
+            ], "Import");
+            ok.set_sensitive(!cals.is_empty());
+            let text = text.to_owned();
             let (w2, d2) = (Rc::downgrade(&me), dlg.clone());
             ok.connect_clicked(move |_| {
                 let Some(me) = w2.upgrade() else { return };

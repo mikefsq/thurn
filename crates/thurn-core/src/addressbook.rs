@@ -264,6 +264,12 @@ fn hint(acct: &Account, e: anyhow::Error) -> anyhow::Error {
     e
 }
 
+/// Import one contact, preserving identifiers used by group memberships.
+pub async fn import_card(acct: &Account, paths: &Paths, book: &Book, mut card: Card) -> Result<String> {
+    if card.uid().is_empty() { card.set_text("UID", &new_uid()); }
+    save(acct, paths, book, None, &card).await
+}
+
 /// Create a card in the specified book or replace the supplied entry. Return its stored URL.
 pub async fn save(acct: &Account, paths: &Paths, book: &Book, entry: Option<&Entry>, card: &Card) -> Result<String> {
     if acct.jmap_contacts() { return crate::jmap_contacts::save(acct, paths, book, entry, card).await; }
