@@ -978,6 +978,13 @@ impl Compose {
 
     pub fn submit(self: &Rc<Self>, draft: Draft, action: thurn_core::send::ComposeAction) {
         let Some(g) = self.gui.upgrade() else { return };
+        if matches!(action, thurn_core::send::ComposeAction::Send) && !g.connectivity.network.online() {
+            g.quit_after_compose.set(false);
+            g.restart_requested.set(false);
+            self.window.present();
+            self.say("Offline · Save this draft or use Send Later", false);
+            return;
+        }
         if self.submitting.replace(true) { return; }
         self.window.set_sensitive(false);
         self.say("Working…", false);

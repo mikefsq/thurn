@@ -6,6 +6,7 @@ mod calact;
 mod calendar;
 mod vcalendar;
 mod complete;
+mod connectivity;
 mod contactform;
 mod compose;
 mod invitebar;
@@ -217,6 +218,10 @@ struct Gui {
     paths: Paths,
     store: Store,
     engine: Engine,
+    connectivity: connectivity::Connectivity,
+    contact_sync: connectivity::Refresh,
+    invite_check_due: Cell<bool>,
+    calendar_sync: connectivity::Refresh,
     rx: mpsc::Receiver<Event>,
     window: gtk::ApplicationWindow,
     folders: folders::FolderPane,
@@ -950,6 +955,10 @@ impl Gui {
         let p = pane.p;
         let raw = self.files.borrow().get(&row.id).cloned().or_else(|| self.store.load_body(row.id).ok().flatten());
         let Some(raw) = raw else {
+            if !self.connectivity.network.online() {
+                p.show_status("Offline · This message hasn’t been downloaded");
+                return;
+            }
             p.show_status("Loading message…");
             if let Some(acct) = self.account_of(row.folder_id) {
                 self.engine.send(&acct, Cmd::FetchBody(row.id));
@@ -957,7 +966,7 @@ impl Gui {
             return;
         };
         let opened = thurn_core::crypto::open_quiet(&raw);
-        if opened.report.partial
+        if opened.report.partial && self.connectivity.network.online()
             && let Some(acct) = self.account_of(row.folder_id)
         {
             self.engine.send(&acct, Cmd::Complete(row.id));  // Verify signatures against the complete message bytes.
@@ -1773,6 +1782,12 @@ impl Gui {
         if rows.is_empty() {
             return;
         }
+        if !self.connectivity.network.online() && rows.iter().any(|r|
+            self.account_of(r.folder_id).is_some_and(|name| self.cfg.mail_accounts().any(|a| a.name == name)))
+        {
+            self.set_status("Offline · Moving server mail requires a connection", false);
+            return;
+        }
         if target == thurn_core::actions::Target::Junk {
             let filters = thurn_core::filters::Filters::detect(&self.cfg, &self.paths);
             for row in &rows {
@@ -2023,7 +2038,11 @@ impl Gui {
     }
 
     /// Engine events and timers (called every 100 ms).
-    fn tick(&self) {
+    fn tick(self: &Rc<Self>) {
+        if self.connectivity.network.online() {
+            self.refresh_contacts_if_due();
+            self.refresh_calendar_if_due();
+        }
         if !self.pending.borrow().is_empty() {
             self.flush_sends(false);
         }
@@ -2225,7 +2244,8 @@ fn build(
     let launched = chrono::Utc::now().timestamp();
     let notified_upto = store.max_message_id()?;
     let synced_inboxes = store.synced_inbox_ids()?;
-    let engine = Engine::start_with_store(&cfg, &paths, tx, false, &store)?;
+    let connectivity = connectivity::Connectivity::new();
+    let engine = Engine::start_with_network(&cfg, &paths, tx, false, &store, connectivity.network.clone())?;
     let state_path = paths.data_dir.join("gui-state");
     let st = UiState::load(&state_path);
 
@@ -2339,6 +2359,7 @@ fn build(
         .ellipsize(gtk::pango::EllipsizeMode::End)
         .css_classes(["dim"])
         .build();
+    statusbar.append(&connectivity.indicator);
     statusbar.append(&count);
     let list_spinner = gtk::Spinner::builder().width_request(16).height_request(16).valign(gtk::Align::Center).build();
     statusbar.append(&list_spinner);
@@ -2385,6 +2406,10 @@ fn build(
         paths,
         store,
         engine,
+        connectivity,
+        contact_sync: Default::default(),
+        invite_check_due: Cell::new(false),
+        calendar_sync: Default::default(),
         rx,
         window: window.clone(),
         folders,
@@ -2479,6 +2504,7 @@ fn build(
         }
     });
     GUI.with(|g| *g.borrow_mut() = Some(gui.clone()));
+    gui.watch_network();
     gui.start_contacts_sync();
     gui.start_calendar_sync();
     gui.start_reminders();
@@ -2634,7 +2660,7 @@ fn build(
     };
     add("sync", Box::new(|g| {
         g.engine.sync_now();
-        g.set_status("checking for new mail…", false);
+        g.set_status(if g.connectivity.network.online() { "Checking for new mail…" } else { "Offline · Mail will sync on reconnect" }, false);
     }));
     add("find", Box::new(|g| {
         g.search.grab_focus();

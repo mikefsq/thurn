@@ -123,6 +123,13 @@ fn role(name: &str) -> Option<&'static str> {
 }
 
 impl Store {
+    // Persist this before publishing a file so a crash cannot leave the folder
+    // marked clean when the directory timestamp happens to stay the same.
+    pub(crate) fn invalidate_archive(&self, folder: i64) -> Result<()> {
+        self.db.execute("UPDATE folders SET scan_mtime=0 WHERE id=?1", [folder])?;
+        Ok(())
+    }
+
     pub(crate) fn archive_matches(&self, folder: i64, digest: &str) -> Result<Vec<String>> {
         let mut query = self.db.prepare("SELECT file FROM messages WHERE sha256=?1 AND folder_id=?2 AND body_state=1 AND file IS NOT NULL")?;
         Ok(query.query_map(params![digest, folder], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
@@ -144,23 +151,25 @@ impl Store {
         Ok(())
     }
 
-    fn local_folder(&self, account: &str, name: &str, path: &Path) -> Result<i64> {
+    fn local_folder(&self, account: &str, name: &str, path: &Path) -> Result<(i64, bool)> {
         let path = path.to_str().context("Maildir path must be UTF-8")?;
         if let Some(id) = self.folder_named(account, name)? {
-            if self.dir(id)? != Path::new(path) {
+            let moved = self.dir(id)? != Path::new(path);
+            if moved {
                 self.db.execute(
                     "UPDATE folders SET dir=?2,scan_mtime=0 WHERE id=?1",
                     params![id, path],
                 )?;
             }
-            return Ok(id);
+            return Ok((id, moved));
         }
-        Ok(self.db.query_row(
+        let id = self.db.query_row(
             "INSERT INTO folders(account,name,dir,delim,special) VALUES(?1,?2,?3,'/',?4)
             RETURNING id",
             params![account, name, path, role(name)],
             |r| r.get(0),
-        )?)
+        )?;
+        Ok((id, true))
     }
 
     pub(crate) fn scan_local(&self, local: &LocalMailbox) -> Result<bool> {
@@ -170,15 +179,18 @@ impl Store {
             self.set_state(&local.name, "local.path", local.path.to_str())?;
         }
         let mut changed = false;
+        let cache_before = maildir::mtime_cache_cutoff();
         for (name, path) in &dirs {
-            let fid = self.local_folder(&local.name, name, path)?;
+            let (fid, folder_changed) = self.local_folder(&local.name, name, path)?;
+            changed |= folder_changed;
             let stamp = maildir::mtime(path);
+            let cache_stamp = if stamp < cache_before { stamp } else { 0 };
             let previous: i64 =
                 self.db
                     .query_row("SELECT scan_mtime FROM folders WHERE id=?1", [fid], |r| {
                         r.get(0)
                     })?;
-            if stamp != 0 && stamp == previous {
+            if cache_stamp != 0 && cache_stamp == previous {
                 continue;
             }
             // Match exact paths first. Another writer can leave two distinct messages
@@ -202,6 +214,10 @@ impl Store {
                     missing.entry((Entry::parse("cur", name).base, digest)).or_default().push(id);
                 }
             }
+            if files.is_empty() && missing.is_empty() && cache_stamp == previous {
+                continue;
+            }
+            changed |= !files.is_empty() || !missing.is_empty();
             let mut uid = self.max_uid(fid)?;
             for (rel, entry) in files {
                 let file = path.join(&rel);
@@ -238,11 +254,10 @@ impl Store {
                 }
                 s.db.execute(
                     "UPDATE folders SET scan_mtime=?2 WHERE id=?1",
-                    params![fid, stamp],
+                    params![fid, cache_stamp],
                 )?;
                 Ok(())
             })?;
-            changed = true;
         }
         for name in self.selectable_folder_names(&local.name)? {
             if !dirs.contains_key(&name) {
@@ -339,7 +354,7 @@ impl Store {
             .find(|(_, p)| **p == destdir)
             .map(|(n, _)| n)
             .unwrap_or(&dest);
-        let fid = self.local_folder(&local.name, destname, &destdir)?;
+        let (fid, _) = self.local_folder(&local.name, destname, &destdir)?;
         let uid = self
             .max_uid(fid)?
             .checked_add(1)

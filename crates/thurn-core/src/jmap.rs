@@ -7,7 +7,7 @@ pub(crate) mod collections;
 
 use crate::config::{Account, Auth, Window};
 use crate::store::{self, Header, Store};
-use crate::sync::{Cmd, Ctx, Event, Kick, Remote, backoff, push_flags, push_local};
+use crate::sync::{Cmd, Ctx, Event, Kick, OfflineProgress, Remote, backoff, push_flags, push_local};
 use crate::{Paths, oauth};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
@@ -61,11 +61,38 @@ pub async fn connect(acct: &Account, paths: &Paths) -> Result<Client> {
     Ok(client)
 }
 
+fn unauthorized(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<jmap_client::Error>() {
+        Some(jmap_client::Error::Server(status)) => status.split_whitespace().next() == Some("401"),
+        Some(jmap_client::Error::Problem(problem)) => problem.status() == Some(401),
+        _ => error.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(reqwest::StatusCode::UNAUTHORIZED),
+    }
+}
+
+fn bearer(client: &Client) -> Option<&str> {
+    client.headers().get(reqwest::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+fn sign_in_error(error: anyhow::Error) -> anyhow::Error {
+    if unauthorized(&error) {
+        error.context("JMAP rejected the credentials. Check the account sign-in in Settings.")
+    } else { error }
+}
+
 pub(crate) async fn session(acct: &Account, paths: &Paths) -> Result<Client> {
     let creds = match &acct.auth {
         Auth::Password { .. } => Credentials::basic(acct.user(), &crate::imap::password(acct).await?),
         Auth::Token { .. } => Credentials::bearer(crate::imap::password(acct).await?),
-        Auth::Oauth2 { .. } => Credentials::bearer(oauth::access_token(acct, paths).await?),
+        Auth::Oauth2 { .. } => {
+            let token = oauth::access_token(acct, paths).await?;
+            match session_with_credentials(acct, Credentials::bearer(token.clone())).await {
+                Err(e) if unauthorized(&e) => {
+                    let fresh = oauth::access_token_except(acct, paths, Some(&token)).await?;
+                    return session_with_credentials(acct, Credentials::bearer(fresh)).await.map_err(sign_in_error);
+                }
+                result => return result,
+            }
+        }
     };
     session_with_credentials(acct, creds).await
 }
@@ -446,6 +473,7 @@ async fn sync_emails<R: Remote>(
     let fid_of: HashMap<&str, i64> = folders.iter().map(|(f, _, m)| (m.as_str(), *f)).collect();
     let mut state = state;
     loop {
+        ctx.network.check()?;
         let ch = match client.changes(&state).await {
             Ok(ch) => ch,
             Err(jmap_client::Error::Method(e)) if *e.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges => {
@@ -460,7 +488,7 @@ async fn sync_emails<R: Remote>(
         }
         let ids: Vec<String> = ch.created().iter().chain(ch.updated()).cloned().collect();
         for chunk in ids.chunks(client.page_size()) {
-            let page = client.get_page(chunk, &HEADER_PROPS).await?;
+            let page = ctx.network.read(client.get_page(chunk, &HEADER_PROPS)).await?;
             updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
         }
         updates.merge(ctx, remote, store, folders).await?;
@@ -472,6 +500,7 @@ async fn sync_emails<R: Remote>(
     }
     // Local flag changes (UI or another Maildir client) not yet pushed.
     for (fid, name, mbid) in folders {
+        ctx.network.check()?;
         // List new mailboxes in full because Email/changes omits unchanged messages.
         if store.folder_state(*fid)?.uidvalidity == 0 {
             if ctx.acct.sync.headers == Window::None {
@@ -512,21 +541,25 @@ async fn full_sync<R: Remote>(ctx: &Ctx, client: &impl EmailReader, remote: &mut
     };
     // Capture the baseline before listing. Publish it only after every request,
     // local change and flag push succeeds. Later changes replay from this point.
-    let state = client.get_page(&[], &[Property::Id]).await?.state().to_owned();
+    let state = ctx.network.read(client.get_page(&[], &[Property::Id])).await?.state().to_owned();
     let cached = store.remote_email_ids(&ctx.acct.name)?;
     let fid_of = folders.iter().map(|(f, _, m)| (m.as_str(), *f)).collect();
     let mut new_ids = HashSet::new();
     let mut fresh = Vec::new();
     let mut updates = EmailUpdates::default();
     for (fid, name, mbid) in folders {
+        ctx.network.check()?;
         if store.folder_state(*fid)?.uidvalidity == 0 {
             fresh.push(*fid);
         }
-        let ids = client.mailbox_ids(mbid, since).await?;
+        let ids = ctx.network.read(client.mailbox_ids(mbid, since)).await?;
         let ids: Vec<_> = ids.into_iter().filter(|id| !cached.contains(id) && new_ids.insert(id.clone())).collect();
-        for chunk in ids.chunks(client.page_size()) {
-            let page = client.get_page(chunk, &HEADER_PROPS).await?;
+        for (index, chunk) in ids.chunks(client.page_size()).enumerate() {
+            let page = ctx.network.read(client.get_page(chunk, &HEADER_PROPS)).await?;
             updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
+            if ids.len() > client.page_size() {
+                ctx.status(format!("{name}: headers {}/{}", index * client.page_size() + chunk.len(), ids.len()));
+            }
         }
         ctx.status(format!("{name}: listed"));
     }
@@ -534,10 +567,10 @@ async fn full_sync<R: Remote>(ctx: &Ctx, client: &impl EmailReader, remote: &mut
     // current memberships and keywords, fetching headers only for new rows.
     let cached: Vec<_> = cached.into_iter().collect();
     for chunk in cached.chunks(client.page_size()) {
-        let page = client.get_page(chunk, &[Property::Id, Property::MailboxIds, Property::Keywords]).await?;
+        let page = ctx.network.read(client.get_page(chunk, &[Property::Id, Property::MailboxIds, Property::Keywords])).await?;
         let need_headers = updates.apply_page(ctx, store, &fid_of, chunk, page, false)?;
         if !need_headers.is_empty() {
-            let page = client.get_page(&need_headers, &HEADER_PROPS).await?;
+            let page = ctx.network.read(client.get_page(&need_headers, &HEADER_PROPS)).await?;
             updates.apply_page(ctx, store, &fid_of, &need_headers, page, true)?;
         }
     }
@@ -633,6 +666,7 @@ impl EmailUpdates {
     async fn merge<R: Remote>(mut self, ctx: &Ctx, remote: &mut R, store: &mut Store,
                               folders: &[(i64, String, String)]) -> Result<()> {
         for (fid, name, _) in folders {
+            ctx.network.check()?;
             if let Some(tags) = self.tags.remove(fid) {
                 let pushes = store.merge_keywords(*fid, &tags)?;
                 crate::sync::push_keywords(remote, store, *fid, name, &pushes).await?;
@@ -650,10 +684,10 @@ impl EmailUpdates {
 /// Populate a newly included mailbox and relink its pre-existing Maildir files.
 async fn list_mailbox(ctx: &Ctx, client: &impl EmailReader, store: &mut Store, fid: i64, name: &str,
                       mbid: &str, since: Option<i64>) -> Result<()> {
-    let ids = client.mailbox_ids(mbid, since).await?;
+    let ids = ctx.network.read(client.mailbox_ids(mbid, since)).await?;
     let total = ids.len();
     for (n, chunk) in ids.chunks(client.page_size()).enumerate() {
-        let mut page = client.get_page(chunk, &HEADER_PROPS).await?;
+        let mut page = ctx.network.read(client.get_page(chunk, &HEADER_PROPS)).await?;
         validate_page(chunk, &page)?;
         let emails = page.take_list();
         let mut headers = Vec::with_capacity(emails.len());
@@ -674,7 +708,10 @@ async fn list_mailbox(ctx: &Ctx, client: &impl EmailReader, store: &mut Store, f
     mark_listed(store, fid)
 }
 
+const BLOB_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Reuse the HTTP client across blob downloads to avoid a TLS handshake per message.
+#[derive(Clone)]
 pub(crate) struct Downloader {
     http: reqwest::Client,
     template: String,
@@ -685,10 +722,8 @@ pub(crate) struct Downloader {
 
 impl Downloader {
     pub(crate) fn new(client: &Client) -> Result<Self> {
-        let mut headers = client.headers().clone();
-        headers.remove(reqwest::header::CONTENT_TYPE);
         Ok(Self {
-            http: reqwest::Client::builder().default_headers(headers).timeout(Duration::from_secs(300)).build()?,
+            http: Self::http_client(client.headers().clone(), BLOB_IDLE_TIMEOUT)?,
             template: client.session().download_url().to_string(),
             account: client.default_account_id().to_string(),
             parallel: client
@@ -701,6 +736,15 @@ impl Downloader {
         })
     }
 
+    fn http_client(mut headers: reqwest::header::HeaderMap, idle: Duration) -> Result<reqwest::Client> {
+        headers.remove(reqwest::header::CONTENT_TYPE);
+        Ok(reqwest::Client::builder()
+            .default_headers(headers)
+            .connect_timeout(idle)
+            .read_timeout(idle)
+            .build()?)
+    }
+
     pub(crate) async fn get(&self, blob: &str) -> Result<Vec<u8>> {
         let url = self
             .template
@@ -710,7 +754,10 @@ impl Downloader {
             .replace("{type}", "message%2Frfc822");
         let mut wait = Duration::from_secs(1);
         for attempt in 0..8 {
-            let resp = self.http.get(&url).send().await?;
+            let started = Instant::now();
+            let resp = self.http.get(&url).send().await.with_context(|| {
+                format!("Waiting for download headers, 0 body bytes received in {:.1}s", started.elapsed().as_secs_f64())
+            })?;
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < 7 {
                 sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
@@ -718,7 +765,7 @@ impl Downloader {
             }
             if resp.status() == reqwest::StatusCode::BAD_REQUEST && attempt < 7 {
                 // Back off when JMAP reports a concurrency or request limit.
-                let body = resp.text().await.unwrap_or_default();
+                let body = resp.text().await.context("Reading JMAP download error response")?;
                 if body.contains("error:limit") {
                     sleep(wait).await;
                     wait = (wait * 2).min(Duration::from_secs(60));
@@ -726,8 +773,25 @@ impl Downloader {
                 }
                 anyhow::bail!("download failed (400): {body}");
             }
-            let resp = resp.error_for_status()?;
-            return Ok(resp.bytes().await?.to_vec());
+            let mut resp = resp.error_for_status()?;
+            let expected = resp.content_length();
+            let mut body = Vec::new();
+            let mut last_progress = Instant::now();
+            while let Some(chunk) = resp.chunk().await.with_context(|| {
+                let size = match expected {
+                    Some(total) => format!("{} of {total} bytes", body.len()),
+                    None => format!("{} bytes", body.len()),
+                };
+                let since = if body.is_empty() { "since response headers" } else { "since last body data" };
+                format!("Download interrupted after {size}, {:.1}s {since}, {:.1}s total",
+                    last_progress.elapsed().as_secs_f64(), started.elapsed().as_secs_f64())
+            })? {
+                if !chunk.is_empty() {
+                    last_progress = Instant::now();
+                    body.extend_from_slice(&chunk);
+                }
+            }
+            return Ok(body);
         }
         unreachable!()
     }
@@ -752,7 +816,8 @@ async fn without_attachments(
     rids: &[String],
     uid_of: &HashMap<String, u32>,
     limit: u64,
-) -> Result<(Vec<(u32, String)>, Vec<(u32, Vec<u8>)>)> {
+    mut received: impl FnMut(u32, &str, Result<Vec<u8>>) -> Result<()>,
+) -> Result<Vec<(u32, String)>> {
     use crate::partial::{Node, Path};
     use serde_json::{Value, json};
     struct Part {
@@ -809,7 +874,6 @@ async fn without_attachments(
     let api_url = client.session().api_url().to_string();
     let using: Vec<String> = req(client).using.iter().filter_map(|u| serde_json::to_value(u).ok()?.as_str().map(str::to_string)).collect();
     let mut whole = vec![];
-    let mut done = vec![];
     for chunk in rids.chunks(GET_CHUNK) {
         let body = json!({
             "using": using,
@@ -823,6 +887,7 @@ async fn without_attachments(
         let bytes = dl
             .http
             .post(&api_url)
+            .timeout(Duration::from_secs(300))
             .header("Content-Type", "application/json")
             .body(serde_json::to_vec(&body)?)
             .send()
@@ -853,13 +918,17 @@ async fn without_attachments(
                 .filter(|(_, mime)| !*mime)
                 .filter_map(|(p, _)| Some((p.clone(), parts.get(&p)?.blob.clone()?)))
                 .collect();
-            let bodies: HashMap<Path, Vec<u8>> = futures::stream::iter(keep)
+            let bodies = futures::stream::iter(keep)
                 .map(|(p, b)| async move { dl.get(&b).await.map(|raw| (p, raw)) })
                 .buffer_unordered(dl.parallel)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
-                .collect::<Result<_>>()?;
+                .collect::<Result<HashMap<Path, Vec<u8>>>>();
+            let bodies = match bodies {
+                Ok(bodies) => bodies,
+                Err(error) => { received(uid, blob, Err(error))?; continue; }
+            };
             let kept: std::collections::HashSet<Path> = bodies.keys().cloned().collect();
             let mime = |p: &[u32]| -> Option<Vec<u8>> {
                 let h = &parts.get(p)?.headers;
@@ -882,66 +951,140 @@ async fn without_attachments(
             // RFC 8621 uses the message headers for the root body part.
             let header = parts.get(&Vec::<u32>::new()).map(|p| p.headers.clone()).unwrap_or_default();
             match crate::partial::assemble(&header, &root, &omit, &message_id, &mime, &body) {
-                Some(raw) => done.push((uid, raw)),
+                Some(raw) => received(uid, blob, Ok(raw))?,
                 None => whole.push((uid, blob.to_string())),
             }
         }
     }
-    Ok((whole, done))
+    Ok(whole)
 }
 
-/// Download one batch of missing bodies for a folder; returns how many.
-async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut Store, fid: i64, name: &str) -> Result<usize> {
+struct DownloadedBody {
+    message: i64,
+    uid: u32,
+    blob: String,
+    result: Result<Vec<u8>>,
+}
+
+/// Keep only active requests across pages and mailbox checks. Dropping the
+/// worker on disconnect cancels the requests, leaving their rows pending.
+#[derive(Default)]
+struct Backfill {
+    progress: OfflineProgress,
+    folder: Option<i64>,
+    active: HashSet<i64>,
+    downloads: tokio::task::JoinSet<DownloadedBody>,
+}
+
+impl Backfill {
+    fn start(&mut self, dl: &Downloader, message: i64, uid: u32, blob: String) {
+        let dl = dl.clone();
+        self.active.insert(message);
+        self.downloads.spawn(async move {
+            let result = dl.get(&blob).await;
+            DownloadedBody { message, uid, blob, result }
+        });
+    }
+
+    async fn finish_one(&mut self, ctx: &Ctx, store: &mut Store, fid: i64, name: &str) -> Result<()> {
+        let body = self.downloads.join_next().await.context("No active JMAP download")??;
+        self.active.remove(&body.message);
+        self.save(ctx, store, fid, name, body, false)
+    }
+
+    fn save(&mut self, ctx: &Ctx, store: &mut Store, folder: i64, name: &str, body: DownloadedBody, partial: bool) -> Result<()> {
+        let DownloadedBody { message, uid, blob, result } = body;
+        let result = match result {
+            Err(error) if unauthorized(&error) => return Err(error.context("JMAP body download")),
+            other => other,
+        };
+        ctx.network.check()?;
+        let attempts = store.transaction(|s| {
+            let Some(attempts) = s.pending_jmap_attempts(message, folder, uid)? else { return Ok(None) };
+            match &result {
+                Ok(raw) if partial => s.store_partial(folder, uid, raw)?,
+                Ok(raw) => s.store_body(folder, uid, raw)?,
+                Err(_) => s.defer_jmap_body(folder, uid)?,
+            }
+            Ok(Some(attempts))
+        })?;
+        let Some(attempts) = attempts else { return Ok(()) };
+        match result {
+            Ok(raw) => {
+                if attempts > 0 {
+                    let reference = crate::logging::request_ref(&blob);
+                    log::info!(account = ctx.acct.name.as_str(); "JMAP body download {reference} recovered after {attempts} failures ({} bytes)", raw.len());
+                }
+                self.progress.advance(ctx, name, 1);
+            }
+            Err(error) => {
+                let reference = crate::logging::request_ref(&blob);
+                let message = format!("JMAP body download {reference} deferred: {error:#}");
+                if crate::sync::network::interrupted(&error) { ctx.status(message); }
+                else { ctx.error(message); }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Keep slots busy across metadata pages. A slow blob occupies one slot,
+/// while the next page can start as soon as another slot is free.
+async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut Store, fid: i64, name: &str, queue: &mut Backfill) -> Result<usize> {
+    ctx.network.check()?;
     let policy = &ctx.acct.sync;
-    let missing = store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH)?;
-    if missing.is_empty() {
+    // A push can interrupt a page with every request slot occupied. Free one
+    // before issuing another Email/get, even on a single-connection server.
+    if queue.downloads.len() >= dl.parallel {
+        queue.finish_one(ctx, store, fid, name).await?;
+        store.flush()?;
+        ctx.send(Event::Changed(fid));
+    }
+    let mut missing = store.jmap_missing_bodies(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH + queue.active.len())?;
+    missing.retain(|(_, id)| !queue.active.contains(id));
+    missing.truncate(BODY_BATCH);
+    let count = missing.len() + queue.active.len();
+    if count == 0 {
         return Ok(0);
     }
+    queue.folder = Some(fid);
+    queue.progress.begin(ctx, store, fid, name, count, BODY_BATCH)?;
     let mut rids = Vec::new();
     let mut uid_of = HashMap::new();
-    for (uid, _) in &missing {
-        if let Some(rid) = store.rid_for(fid, *uid)? {
-            uid_of.insert(rid.clone(), *uid);
+    for &(uid, _) in &missing {
+        if let Some(rid) = store.rid_for(fid, uid)? {
+            uid_of.insert(rid.clone(), uid);
             rids.push(rid);
         }
     }
-    ctx.status(format!("{name}: downloading {} messages", missing.len()));
-    let (wanted, partial) = match policy.attachments {
-        crate::config::Attachments::All => (
-            get_emails(client, &rids, &[Property::Id, Property::BlobId])
-                .await?
-                .iter()
-                .filter_map(|e| Some((*uid_of.get(e.id()?)?, e.blob_id()?.to_string())))
-                .collect(),
-            vec![],
-        ),
-        crate::config::Attachments::UpTo(limit) => without_attachments(client, dl, &rids, &uid_of, limit).await?,
+    let more = missing.len() == BODY_BATCH && policy.attachments == crate::config::Attachments::All;
+    let mut by_uid: HashMap<_, _> = missing.into_iter().collect();
+    let wanted = match policy.attachments {
+        crate::config::Attachments::All => get_emails(client, &rids, &[Property::Id, Property::BlobId])
+            .await?.iter().filter_map(|e| Some((*uid_of.get(e.id()?)?, e.blob_id()?.to_string()))).collect(),
+        crate::config::Attachments::UpTo(limit) => without_attachments(client, dl, &rids, &uid_of, limit,
+            |uid, blob, result| {
+                let message = by_uid.remove(&uid).context("Unexpected JMAP body ID")?;
+                let body = DownloadedBody { message, uid, blob: blob.to_owned(), result };
+                queue.save(ctx, store, fid, name, body, true)
+            }).await?,
     };
-    // One HTTP request per message: run several at once.
-    let bodies: Vec<(u32, Vec<u8>)> = futures::stream::iter(wanted)
-        .map(|(uid, blob)| async move { dl.get(&blob).await.map(|raw| (uid, raw)) })
-        .buffer_unordered(dl.parallel)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<Result<_>>()?;
-    let got = store.transaction(|s| {
-        let mut got = std::collections::HashSet::new();
-        for (uid, raw) in &bodies {
-            s.store_body(fid, *uid, raw)?;
-            got.insert(*uid);
+    let mut wanted = wanted.into_iter();
+    loop {
+        while queue.downloads.len() < dl.parallel {
+            let Some((uid, blob)) = wanted.next() else { break };
+            let message = by_uid.remove(&uid).context("Unexpected JMAP body ID")?;
+            queue.start(dl, message, uid, blob);
         }
-        for (uid, raw) in &partial {
-            s.store_partial(fid, *uid, raw)?;
-            got.insert(*uid);
-        }
-        Ok(got)
-    })?;
+        if queue.downloads.is_empty() || (more && queue.downloads.len() < dl.parallel) { break; }
+        queue.finish_one(ctx, store, fid, name).await?;
+    }
+    let skipped: Vec<u32> = by_uid.into_keys().collect();
     store.flush()?;
-    let skipped: Vec<u32> = missing.iter().map(|(u, _)| *u).filter(|u| !got.contains(u)).collect();
     store.mark_body_unavailable(fid, &skipped)?;
+    if !skipped.is_empty() { queue.progress.advance(ctx, name, skipped.len()); }
     ctx.send(Event::Changed(fid));
-    Ok(missing.len())
+    Ok(count)
 }
 
 /// Server writes for local changes. Keeps its own index connection for
@@ -1005,6 +1148,9 @@ fn check_set(resp: &mut EmailSetResponse, ids: &[String]) -> Result<()> {
 }
 
 impl crate::sync::IndexedRemote for JmapRemote {
+    fn bearer(&self) -> Option<&str> {
+        bearer(&self.client)
+    }
     async fn connect(acct: &Account, paths: &Paths) -> Result<Self> { Self::connect(acct, paths).await }
 }
 
@@ -1093,62 +1239,139 @@ impl Remote for JmapRemote {
 pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: bool) {
     let mut attempt = 0;
     loop {
-        match run_syncer(&ctx, &mut kicks, once, &mut attempt).await {
+        let mut connection = ctx.network.connected().await;
+        match run_syncer(&ctx, &mut kicks, once, &mut attempt, &mut connection).await {
             Ok(()) => {
                 ctx.send(Event::Done(ctx.acct.name.clone()));
                 return;
             }
             Err(e) => {
-                ctx.error(format!("{e:#}"));
+                if e.is::<crate::sync::network::NetworkChanged>() || connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
+                ctx.sync_failure(&e, once, attempt);
                 if once {
                     ctx.send(Event::Done(ctx.acct.name.clone()));
                     return;
                 }
-                sleep(backoff(attempt)).await;
-                attempt += 1;
+                tokio::select! {
+                    _ = connection.changed() => attempt = 0,
+                    _ = sleep(backoff(attempt)) => attempt += 1,
+                }
             }
         }
     }
 }
 
-async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, attempt: &mut u32) -> Result<()> {
+/// Maildir writes from this worker also wake the watcher. Coalesce those
+/// notifications without delaying push, manual checks or the fallback poll.
+async fn wait_for_check(
+    kicks: &mut UnboundedReceiver<Kick>,
+    local_pending: &mut bool,
+    local_check: Instant,
+    next_poll: Instant,
+) -> bool {
+    loop {
+        tokio::select! {
+            _ = sleep_until(next_poll) => return true,
+            _ = sleep_until(local_check), if *local_pending => return true,
+            kick = kicks.recv() => match kick {
+                Some(Kick::Local) => *local_pending = true,
+                Some(Kick::All | Kick::Folder(_)) => return true,
+                None => return false,
+            }
+        }
+    }
+}
+
+async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, attempt: &mut u32, connection: &mut tokio::sync::watch::Receiver<bool>) -> Result<()> {
     ctx.status("connecting (JMAP)");
-    let client = connect(&ctx.acct, &ctx.paths).await?;
+    let mut client = connect(&ctx.acct, &ctx.paths).await?;
+    ctx.network.check()?;
     let mut remote = JmapRemote::connect(&ctx.acct, &ctx.paths).await?;
     let mut store = Store::open(&ctx.paths)?;
-    let downloader = Downloader::new(&client)?;
-    loop {
-        let folders = sync_mailboxes(ctx, &client, &mut store).await?;
+    let mut downloader = Downloader::new(&client)?;
+    let mut queue = Backfill::default();
+    'sync: loop {
+        ctx.network.check()?;
+        while kicks.try_recv().is_ok() {}
+        let mut folders = ctx.network.read(sync_mailboxes(ctx, &client, &mut store)).await?;
         ctx.send(Event::Folders);
         push_local(ctx, &mut remote, &mut store).await?;
         sync_emails(ctx, &client, &mut remote, &mut store, &folders).await?;
+        ctx.network.check()?;
         crate::actions::apply_blocked(&mut remote, &mut store, &ctx.acct.name).await;
         crate::rules::apply_new(&mut remote, &mut store, &ctx.paths, &ctx.acct.name).await;
 
-        // Bodies, newest first, folder by folder; a push interrupts.
-        let mut interrupted = false;
-        'bodies: for (fid, name, _) in &folders {
-            while fetch_bodies(ctx, &client, &downloader, &mut store, *fid, name).await? > 0 {
-                if !kicks.is_empty() {
-                    interrupted = true;
-                    break 'bodies;
+        // Resume in-flight downloads in their original folder after a push.
+        if !queue.active.is_empty() {
+            if let Some(index) = folders.iter().position(|(fid, _, _)| Some(*fid) == queue.folder) {
+                folders[..=index].rotate_right(1);
+            } else {
+                queue = Backfill::default();
+            }
+        }
+        let whole_messages = ctx.acct.sync.attachments == crate::config::Attachments::All;
+        let mut local_pending = false;
+        let next_poll = Instant::now() + ctx.acct.sync.poll_interval;
+        let local_check = Instant::now() + Duration::from_secs(30);
+        let mut retry_at = None;
+        let mut waiting = 0;
+        for (fid, name, _) in &folders {
+            let mut refreshed = false;
+            loop {
+                let batch = tokio::select! {
+                    // Part-by-part assembly keeps its own state until a page is saved.
+                    wake = wait_for_check(kicks, &mut local_pending, local_check, next_poll),
+                        if !once && whole_messages => {
+                        if !wake { return Ok(()); }
+                        store.flush()?;
+                        ctx.send(Event::Changed(*fid));
+                        continue 'sync;
+                    }
+                    result = ctx.network.read(fetch_bodies(ctx, &client, &downloader, &mut store, *fid, name, &mut queue)) => result,
+                };
+                match batch {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        refreshed = false;
+                        if !once && !whole_messages
+                            && (!kicks.is_empty() || Instant::now() >= next_poll) {
+                            continue 'sync;
+                        }
+                    }
+                    Err(error) if unauthorized(&error) && !refreshed => {
+                        ctx.network.check()?;
+                        queue = Backfill::default();
+                        if matches!(ctx.acct.auth, Auth::Oauth2 { .. }) {
+                            oauth::access_token_except(&ctx.acct, &ctx.paths, bearer(&client)).await?;
+                        }
+                        client = connect(&ctx.acct, &ctx.paths).await?;
+                        downloader = Downloader::new(&client)?;
+                        refreshed = true;
+                    }
+                    Err(error) => return Err(sign_in_error(error).context("JMAP download message bodies")),
                 }
             }
+            if let (Some(t), count) = store.jmap_body_retry_status(*fid, ctx.acct.sync.bodies.since(), ctx.acct.sync.max_body_size)? {
+                waiting += count;
+                retry_at = Some(retry_at.map_or(t, |previous: i64| previous.min(t)));
+            }
         }
-        if !interrupted {
-            *attempt = 0;
+        *attempt = 0;
+        if retry_at.is_some() {
+            if once { bail!("JMAP body downloads pending retry"); }
+            ctx.status(format!("Mail checked. Offline downloads waiting to retry: {waiting}"));
+        } else {
             ctx.status("up to date");
-            if once {
-                return Ok(());
-            }
-            // Push (EventSource) or the Maildir watcher wakes us; poll as a fallback.
-            let deadline = Instant::now() + ctx.acct.sync.poll_interval;
-            tokio::select! {
-                k = kicks.recv() => if k.is_none() { return Ok(()) },
-                _ = sleep_until(deadline) => {}
-            }
         }
-        while kicks.try_recv().is_ok() {}
+        if once { return Ok(()); }
+        if local_pending { continue; }
+        let wait = retry_at.map(|t| Duration::from_secs((t - chrono::Utc::now().timestamp()).max(0) as u64))
+            .unwrap_or(ctx.acct.sync.poll_interval);
+        tokio::select! {
+            _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),
+            kick = kicks.recv() => if kick.is_none() { return Ok(()) },
+            _ = sleep_until(next_poll.min(Instant::now() + wait)) => {}
+        }
     }
 }
 
@@ -1156,14 +1379,22 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
 pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
     let mut attempt = 0;
     loop {
-        if let Err(e) = run_pusher(&ctx, &kick, &mut attempt).await {
+        let mut connection = ctx.network.connected().await;
+        let result = tokio::select! {
+            biased;
+            _ = connection.changed() => { attempt = 0; continue; }
+            result = run_pusher(&ctx, &kick, &mut attempt) => result,
+        };
+        if let Err(e) = result && !crate::sync::network::interrupted(&e) {
             ctx.status(format!("push interrupted: {e:#}"));
         }
         if kick.is_closed() {
             return;
         }
-        sleep(backoff(attempt)).await;
-        attempt += 1;
+        tokio::select! {
+            _ = connection.changed() => attempt = 0,
+            _ = sleep(backoff(attempt)) => attempt += 1,
+        }
     }
 }
 
@@ -1191,7 +1422,13 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
         Err(e) => return ctx.error(e),
     };
     let mut remote: Option<R> = None;
+    let mut connection = ctx.network.subscribe();
     while let Some(cmd) = rx.recv().await {
+        if connection.has_changed().unwrap_or(false) {
+            remote = None;
+            connection.borrow_and_update();
+        }
+        if ctx.offline_command(&store, &cmd) { continue; }
         let r = match cmd {
             Cmd::Transmit(built) => crate::send::transmit(&ctx.acct, &ctx.paths, &built)
                 .await
@@ -1241,7 +1478,36 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
                 let _ = kick.send(Kick::All);
                 r.map(|msg| ctx.status(msg))
             }
-            cmd => handle(&ctx, &mut store, &mut remote, &cmd).await,
+            cmd => {
+                let operation = match &cmd {
+                    Cmd::FetchBody(_) => "download message",
+                    Cmd::Complete(_) => "download complete message",
+                    Cmd::SetFlag { .. } => "update message flag",
+                    Cmd::SetKeyword { .. } => "update message keyword",
+                    _ => unreachable!(),
+                };
+                let result = async {
+                    let first = handle(&ctx, &mut store, &mut remote, &cmd).await;
+                    if let Err(e) = &first && unauthorized(e) && ctx.acct.is_jmap()
+                        && let Some(session) = remote.take()
+                    {
+                        ctx.network.check()?;
+                        if matches!(ctx.acct.auth, Auth::Oauth2 { .. }) {
+                            oauth::access_token_except(&ctx.acct, &ctx.paths, session.bearer()).await?;
+                        }
+                        return handle(&ctx, &mut store, &mut remote, &cmd).await.map_err(sign_in_error);
+                    }
+                    first
+                }.await.with_context(|| format!("{}: {operation}", if ctx.acct.receives_graph() { "Graph" } else { "JMAP" }));
+                match result {
+                    Err(error) if crate::sync::network::interrupted(&error) => {
+                        remote = None;
+                        ctx.sync_failure(&error, false, 0);
+                        Ok(())
+                    }
+                    result => result,
+                }
+            }
         };
         if let Err(e) = r {
             remote = None;
@@ -1271,13 +1537,14 @@ async fn handle<R: crate::sync::IndexedRemote>(ctx: &Ctx, store: &mut Store, rem
         ctx.send(Event::Body(id));
         return Ok(());
     }
+    if !ctx.network.online() { return Ok(()); }
     if remote.is_none() {
         *remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
     }
     let r = remote.as_mut().unwrap();
     match cmd {
         Cmd::FetchBody(_) | Cmd::Complete(_) => {
-            let raw = r.fetch_message(&loc.folder, fid, loc.uid).await?;
+            let raw = ctx.network.read(r.fetch_message(&loc.folder, fid, loc.uid)).await?;
             store.store_body(fid, loc.uid, &raw)?;
             store.flush()?;
             ctx.send(Event::Body(id));
@@ -1585,6 +1852,16 @@ mod submission_tests {
                     .unwrap_or(0);
                 let mut body = vec![0; len];
                 sock.read_exact(&mut body).await.unwrap();
+                if head.starts_with("GET /d/") {
+                    let path = head.split_whitespace().nth(1).unwrap();
+                    let (status, bytes) = match answer("Blob/get", &json!(path.trim_start_matches("/d/"))) {
+                        Ok(v) => ("200 OK", v.as_str().unwrap().to_owned()),
+                        Err(status) => (status, String::new()),
+                    };
+                    let http = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bytes}", bytes.len());
+                    let _ = sock.get_mut().write_all(http.as_bytes()).await;
+                    continue;
+                }
                 let reply = if head.starts_with("GET") {
                     let core = serde_json::json!({"maxSizeUpload": 50_000_000, "maxConcurrentUpload": 4, "maxSizeRequest": 10_000_000,
                         "maxConcurrentRequests": 4, "maxCallsInRequest": 16, "maxObjectsInGet": 500, "maxObjectsInSet": 500, "collationAlgorithms": []});
@@ -1593,7 +1870,7 @@ mod submission_tests {
                         "capabilities": {"urn:ietf:params:jmap:core": core, "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}},
                         "accounts": {"a": {"name": "a", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:submission": {}}}},
                         "primaryAccounts": {"urn:ietf:params:jmap:mail": "a", "urn:ietf:params:jmap:submission": "a"},
-                        "username": "a", "apiUrl": format!("{url}/api"), "downloadUrl": format!("{url}/d"),
+                        "username": "a", "apiUrl": format!("{url}/api"), "downloadUrl": format!("{url}/d/{{blobId}}"),
                         "uploadUrl": format!("{url}/u"), "eventSourceUrl": format!("{url}/e"), "state": "s"
                     })
                 } else {
@@ -1601,6 +1878,10 @@ mod submission_tests {
                     let (method, id) = (call["methodCalls"][0][0].as_str().unwrap(), call["methodCalls"][0][2].clone());
                     let response = match answer(method, &call["methodCalls"][0][1]) {
                         Ok(args) => serde_json::json!([method, args, id]),
+                        Err("401 Unauthorized") => {
+                            let _ = sock.get_mut().write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                            continue;
+                        }
                         Err(kind) => serde_json::json!(["error", {"type": kind}, id]),
                     };
                     serde_json::json!({"methodResponses": [response], "sessionState": "s"})
@@ -1611,6 +1892,296 @@ mod submission_tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn blob_timeout_resets_on_progress_and_reports_stalled_transfers() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let idle = Duration::from_millis(600);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let dl = Downloader {
+            http: Downloader::http_client(Default::default(), idle)?,
+            template: format!("http://127.0.0.1:{port}/{{blobId}}"),
+            account: String::new(),
+            parallel: 1,
+        };
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = String::new();
+                    BufReader::new(&mut socket).read_line(&mut request).await.unwrap();
+                    if request.starts_with("GET /slow ") {
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+                            .await
+                            .unwrap();
+                        for _ in 0..8 {
+                            sleep(idle / 5).await;
+                            socket.write_all(b"x").await.unwrap();
+                        }
+                    } else if request.starts_with("GET /stalled ") {
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc")
+                            .await
+                            .unwrap();
+                        // Keep the connection open until the client's read timer fires.
+                        sleep(idle * 2).await;
+                    } else {
+                        assert!(request.starts_with("GET /headers "));
+                        sleep(idle * 2).await;
+                    }
+                });
+            }
+        });
+
+        assert_eq!(dl.get("slow").await?, b"xxxxxxxx");
+        let stalled = dl.get("stalled").await.unwrap_err();
+        assert!(crate::sync::network::interrupted(&stalled), "{stalled:#}");
+        let progress = stalled.to_string();
+        assert!(progress.contains("3 of 8 bytes"), "{progress}");
+        let seconds: f64 = progress
+            .split(", ")
+            .nth(1)
+            .unwrap()
+            .split_once("s since last body data")
+            .unwrap()
+            .0
+            .parse()?;
+        assert!(seconds >= idle.as_secs_f64(), "{progress}");
+        let headers = dl.get("headers").await.unwrap_err();
+        assert!(crate::sync::network::interrupted(&headers), "{headers:#}");
+        assert!(
+            headers.to_string().contains("0 body bytes received"),
+            "{headers:#}"
+        );
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn slow_download_allows_another_page_and_survives_a_push() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::timeout;
+        let (_dir, mut ctx, mut store, inbox, _, _events) = crate::sync::maildir_tests::fixture();
+        let port = fake_jmap(|method, args| {
+            assert_eq!(method, "Email/get");
+            let list: Vec<_> = args["ids"].as_array().unwrap().iter()
+                .map(|id| json!({"id":id,"blobId":id})).collect();
+            Ok(json!({"accountId":"a","state":"s","list":list,"notFound":[]}))
+        }).await;
+        ctx.acct = account(port);
+        ctx.acct.sync.bodies = Window::All;
+        let client = connect(&ctx.acct, &ctx.paths).await?;
+        let mut dl = Downloader::new(&client)?;
+        dl.parallel = 2;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        dl.template = format!("http://{}/{{blobId}}", listener.local_addr()?);
+        let (kick, mut kicks) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut slow = None;
+            let mut requests = HashSet::new();
+            while requests.len() < BODY_BATCH + 1 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                BufReader::new(&mut socket).read_line(&mut request).await.unwrap();
+                let path = request.split_whitespace().nth(1).unwrap().to_owned();
+                assert!(requests.insert(path.clone()), "duplicate request for {path}");
+                if path == "/0" {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc").await.unwrap();
+                    slow = Some(socket);
+                } else {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfast").await.unwrap();
+                }
+            }
+            kick.send(Kick::Local).unwrap();
+            kick.send(Kick::All).unwrap();
+            released.await.unwrap();
+            slow.unwrap().write_all(b"defgh").await.unwrap();
+        });
+        let mut headers = Vec::new();
+        for index in 0..=BODY_BATCH {
+            let uid = store.uid_for(inbox, &index.to_string())?;
+            let time = (BODY_BATCH - index) as i64;
+            headers.push(store::parse_header(uid, b"Subject: test\r\n\r\n", Some(time), 8, 0));
+        }
+        store.insert_headers(inbox, &headers)?;
+        let mut queue = Backfill::default();
+        let limit = Duration::from_secs(15);
+        let first = fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue);
+        assert_eq!(timeout(limit, first).await??, BODY_BATCH);
+        assert_eq!(queue.active.len(), 1);
+        let deadline = Instant::now() + limit;
+        let mut local = false;
+        tokio::select! {
+            wake = wait_for_check(&mut kicks, &mut local, deadline, deadline) => assert!(wake),
+            result = fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue) =>
+                panic!("stalled transfer finished before release: {result:?}"),
+        }
+        assert!(local);
+        assert!(Instant::now() < deadline, "the last page waited on the slow message");
+        release.send(()).unwrap();
+        timeout(limit, fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue)).await??;
+        server.await?;
+        assert!(queue.active.is_empty());
+        assert_eq!(store.pending_body_count(inbox, None, 8)?, 0);
+        let slow = store.ids_for_uids(inbox, &[headers[0].uid])?[0];
+        assert_eq!(store.load_body(slow)?.unwrap(), b"abcdefgh");
+        Ok(())
+    }
+
+    #[test]
+    fn late_download_cannot_replace_an_interactive_fetch_or_reused_uid() -> Result<()> {
+        let (_dir, ctx, mut store, inbox, _, _events) = crate::sync::maildir_tests::fixture();
+        let header = || store::parse_header(1, b"Subject: test\r\n\r\n", None, 8, 0);
+        store.insert_headers(inbox, &[header()])?;
+        let message = store.ids_for_uids(inbox, &[1])?[0];
+        let late = || DownloadedBody { message, uid: 1, blob: "old".into(), result: Ok(b"old".to_vec()) };
+        let mut queue = Backfill::default();
+        store.store_body(inbox, 1, b"complete")?;
+        queue.save(&ctx, &mut store, inbox, "INBOX", late(), true)?;
+        assert_eq!(store.load_body(message)?.unwrap(), b"complete");
+        store.delete_uids(inbox, &[1])?;
+        store.insert_headers(inbox, &[header()])?;
+        queue.save(&ctx, &mut store, inbox, "INBOX", late(), false)?;
+        assert_eq!(store.missing_bodies(inbox, None, 8, 1)?, [(1, 8)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_blob_is_deferred_individually_and_can_be_opened_immediately() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+        let (_dir, mut ctx, mut store, inbox, _, events) = crate::sync::maildir_tests::fixture();
+        let mut queue = Backfill::default();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let port = fake_jmap(move |method, args| match method {
+            "Email/get" => {
+                let list: Vec<_> = args["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| json!({"id":id,"blobId":id}))
+                    .collect();
+                Ok(json!({"accountId":"a","state":"s","list":list,"notFound":[]}))
+            }
+            "Blob/get" => {
+                let mut requests = log.lock().unwrap();
+                let first = !requests.contains(args);
+                requests.push(args.clone());
+                if first && matches!(args.as_str(), Some("bad" | "scheduled")) {
+                    Err("503 Service Unavailable")
+                } else {
+                    Ok(json!("Subject: cached\r\n\r\nbody"))
+                }
+            }
+            _ => Err("unknownMethod"),
+        })
+        .await;
+        ctx.acct = account(port);
+        ctx.acct.sync.bodies = Window::All;
+        store.set_folder_remote(inbox, "inbox")?;
+        let header = |uid| store::parse_header(uid, b"Subject: header\r\n\r\n", None, 42, 0);
+        let good = store.uid_for(inbox, "good")?;
+        let bad = store.uid_for(inbox, "bad")?;
+        let scheduled = store.uid_for(inbox, "scheduled")?;
+        store.insert_headers(inbox, &[header(good), header(bad), header(scheduled)])?;
+        let client = connect(&ctx.acct, &ctx.paths).await?;
+        let dl = Downloader::new(&client)?;
+        assert_eq!(
+            fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
+            3
+        );
+        assert!(events.try_iter().any(|event| matches!(event, Event::Status(s) if s.contains("0 of 3 messages processed (3 remaining)"))));
+        assert_eq!(store.pending_body_count(inbox, None, 41)?, 0);
+        assert_eq!(store.pending_body_count(inbox, Some(i64::MAX), 42)?, 0);
+        assert_eq!(store.pending_body_count(inbox, None, 42)?, 2);
+        drop(store);
+        let mut store = Store::open(&ctx.paths)?;
+        assert_eq!(store.missing_bodies(inbox, None, i64::MAX as u64, 20)?.len(), 2);
+        assert_eq!(store.jmap_body_retry_status(inbox, None, 42)?.1, 2);
+        assert_eq!(
+            fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
+            0
+        );
+        let later = store.uid_for(inbox, "later")?;
+        store.insert_headers(inbox, &[header(later)])?;
+        assert_eq!(
+            fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
+            1
+        );
+        let raw = JmapRemote::connect(&ctx.acct, &ctx.paths)
+            .await?
+            .fetch_full(inbox, bad)
+            .await?;
+        store.store_body(inbox, bad, &raw)?;
+        let db = rusqlite::Connection::open(ctx.paths.db())?;
+        assert_eq!(
+            db.execute("UPDATE jmap_body_retries SET retry_at=unixepoch()-1", [])?,
+            1
+        );
+        assert_eq!(
+            fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
+            1
+        );
+        assert_eq!(store.jmap_body_retry_status(inbox, None, i64::MAX as u64)?, (None, 0));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.iter().filter(|v| *v == "good").count(), 1);
+        assert_eq!(requests.iter().filter(|v| *v == "bad").count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interactive_flag_retries_one_unauthorized_response() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        for recover in [true, false] {
+            let (_dir, mut ctx, mut store, inbox, _, events) = crate::sync::maildir_tests::fixture();
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = count.clone();
+            let port = fake_jmap(move |method, _| match method {
+                "Email/set" if calls.fetch_add(1, Ordering::SeqCst) > 0 && recover => {
+                    Ok(json!({"accountId":"a","oldState":"s","newState":"t","updated":{"message":null}}))
+                }
+                "Email/set" => Err("401 Unauthorized"),
+                _ => Err("unknownMethod"),
+            })
+            .await;
+            ctx.acct = account(port);
+            store.set_folder_remote(inbox, "inbox")?;
+            let uid = store.uid_for(inbox, "message")?;
+            store.insert_headers(
+                inbox,
+                &[store::parse_header(uid, b"Subject: test\r\n\r\n", None, 42, 0)],
+            )?;
+            let id = store.list(&[inbox])?[0].id;
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let (kick, _) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(Cmd::SetFlag {
+                id,
+                flag: store::SEEN,
+                on: true,
+            })
+            .unwrap();
+            drop(tx);
+            interactive::<JmapRemote>(ctx, rx, kick).await;
+            assert_eq!(count.load(Ordering::SeqCst), 2);
+            let errors: Vec<_> = events
+                .try_iter()
+                .filter_map(|e| if let Event::Error(s) = e { Some(s) } else { None })
+                .collect();
+            if recover {
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                assert_eq!(errors.len(), 1);
+                assert!(errors[0].contains("update message flag") && errors[0].contains("sign-in"));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

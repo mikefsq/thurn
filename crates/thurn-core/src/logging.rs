@@ -2,7 +2,8 @@
 //! info level. Redact addresses, associated names and quoted text by default.
 
 use crate::Paths;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::sync::OnceLock;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -44,9 +45,69 @@ fn level() -> log::LevelFilter {
     }
 }
 
+// A private salt keeps request references stable across restarts of this profile.
+static LOG_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn load_key(directory: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    let path = directory.join("log-key");
+    let mut key = [0; 32];
+    match std::fs::File::open(&path) {
+        Ok(mut file) => { file.read_exact(&mut key)?; return Ok(key); }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
+    tmp.write_all(&key)?;
+    match tmp.persist_noclobber(&path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::File::open(path)?.read_exact(&mut key)?;
+        }
+        Err(e) => return Err(e.error),
+    }
+    Ok(key)
+}
+
+pub(crate) fn request_ref(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if let Some(key) = LOG_KEY.get() {
+        let hash = Sha256::new().chain_update(key).chain_update(value).finalize();
+        return format!("{:016x}", u64::from_be_bytes(hash[..8].try_into().unwrap()));
+    }
+    // Also protect diagnostics when file logging is unavailable.
+    use std::hash::{BuildHasher, RandomState};
+    static PROCESS_KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    format!("{:016x}", PROCESS_KEY.hash_one(value))
+}
+
+pub(crate) fn mask_urls(text: &str) -> String {
+    let mut rest = text;
+    let mut out = String::with_capacity(text.len());
+    while let Some(start) = rest.as_bytes().windows(7).position(|s|
+        s.eq_ignore_ascii_case(b"http://") || s.eq_ignore_ascii_case(b"https:/"))
+    {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`')).unwrap_or(rest.len());
+        let url = rest[..end].trim_end_matches([')', ']', ',', '.', ';', ':']);
+        let host = reqwest::Url::parse(url).ok();
+        let provider = match host.as_ref().and_then(|u| u.host_str()) {
+            Some("graph.microsoft.com") => "Microsoft Graph",
+            Some(h) if h == "api.fastmail.com" || h.ends_with(".fastmailusercontent.com") => "Fastmail",
+            _ => "HTTP",
+        };
+        out.push_str(&format!("[{provider} request {}]", request_ref(url)));
+        rest = &rest[url.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Mask addresses, preceding display names and curly-quoted subjects or event titles in log
 /// output.
 pub fn redact(line: &str) -> String {
+    let line = mask_urls(line);
     let c: Vec<char> = line.chars().collect();
     let local = |x: char| x.is_alphanumeric() || "._%+-'".contains(x);
     let host = |x: char| x.is_alphanumeric() || ".-".contains(x);
@@ -188,6 +249,9 @@ pub fn init(paths: &Paths) -> std::io::Result<PathBuf> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    if let Some(dir) = path.parent() && let Ok(key) = load_key(dir) {
+        let _ = LOG_KEY.set(key);
+    }
     let f = open(&path)?;
     let size = f.metadata()?.len();
     // Read existing preferences directly because loading the config normally creates a starter file.
@@ -238,6 +302,18 @@ mod tests {
         assert!(text(Some("new"), true).starts_with("account 3: "));
         assert_eq!(text(None, true), "reply to *** <***> about “***”");
         assert_eq!(text(Some("me@example.org"), false), "me@example.org: reply to Alice Smith <me@example.org> about “Travel”");
+    }
+
+    #[test]
+    fn private_request_refs_hide_paths_and_are_repeatable() {
+        let url = "https://name:secret@graph.microsoft.com/v1.0/me/messages/private-id/$value?token=private";
+        let left = redact(&format!("download: GET {url}: timeout for url ({url})"));
+        let reference = format!("[Microsoft Graph request {}]", super::request_ref(url));
+        assert_eq!(left.matches(&reference).count(), 2);
+        for private in ["secret", "private", "name:", "https://"] { assert!(!left.contains(private)); }
+        assert_ne!(super::mask_urls(url), super::mask_urls(&format!("{url}2")));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::load_key(dir.path()).unwrap(), super::load_key(dir.path()).unwrap());
     }
 
     #[test]

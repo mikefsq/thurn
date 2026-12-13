@@ -2157,27 +2157,8 @@ impl CalendarWin {
 
     pub fn sync(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
-        let (cfg, paths) = (g.pim_config(), g.paths.clone());
-        self.run("Syncing", move || {
-            let mut errors = vec![];
-            let mut n = 0;
-            for a in cal::accounts(&cfg) {
-                match thurn_core::send::block_on(cal::sync(&a, &paths)) {
-                    Ok(k) => n += k,
-                    Err(e) => errors.push(format!("{}: {e:#}", a.name)),
-                }
-            }
-            // Reload subscriptions because Settings can change while the calendar is open.
-            if let Ok(now) = Config::load(&paths.config_file)
-                && !now.subscriptions.is_empty()
-            {
-                match thurn_core::send::block_on(cal::sync_subscriptions(&now, &paths, false)) {
-                    Ok(k) => n += k,
-                    Err(e) => errors.push(format!("subscriptions: {e:#}")),
-                }
-            }
-            if errors.is_empty() { Ok(format!("Up to date ({n} changes)")) } else { Err(errors.join("\n")) }
-        });
+        g.calendar_sync.request();
+        self.status.set_text(if g.connectivity.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
     }
 
 
@@ -3590,68 +3571,84 @@ impl Gui {
         let minutes = Config::load(&self.paths.config_file).ok().and_then(|c| c.calendar.sync_minutes).unwrap_or(15).max(1);
         glib::timeout_add_local(std::time::Duration::from_secs(minutes * 60), move || {
             let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
-            if g.calwin.borrow().as_ref().is_some_and(|w| w.busy.get()) {
-                return glib::ControlFlow::Continue;
-            }
-            g.sync_calendars_now();
+            g.invite_check_due.set(true);
+            g.calendar_sync.request();
             glib::ControlFlow::Continue
         });
     }
 
     /// One calendar sync (and, after it, invitations applied if that's
     /// on, and answers given on another device found).
-    pub(crate) fn sync_calendars_now(self: &Rc<Self>) {
+    pub(crate) fn refresh_calendar_if_due(self: &Rc<Self>) {
+        if self.calwin.borrow().as_ref().is_some_and(|w| w.busy.get()) || !self.calendar_sync.start() { return; }
         {
             let g = self.clone();
             let (cfg, paths) = (g.pim_config(), g.paths.clone());
             if cal::accounts(&cfg).is_empty() && cfg.subscriptions.is_empty() {
+                g.calendar_sync.finish(false);
                 return;
             }
-            let (tx, rx) = std::sync::mpsc::channel::<(Vec<(String, bool)>, Vec<invite::Elsewhere>)>();
+            let network = g.connectivity.network.clone();
+            let check_invites = g.invite_check_due.replace(false);
+            let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let mut out = vec![];
+                let mut retry = false;
                 for a in cal::accounts(&cfg) {
-                    match thurn_core::send::block_on(cal::sync(&a, &paths)) {
+                    if !network.online() { retry = true; break; }
+                    match thurn_core::send::block_on(network.read(cal::sync(&a, &paths))) {
                         Ok(n) if n > 0 => out.push((format!("{}: calendar: {n} changes", a.name), false)),
                         Ok(_) => {}
+                        Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
                         Err(e) => out.push((format!("{}: calendar: {e:#}", a.name), true)),
                     }
                 }
-                if let Ok(now) = Config::load(&paths.config_file)
+                if network.online() && let Ok(now) = Config::load(&paths.config_file)
                     && !now.subscriptions.is_empty()
                 {
-                    match thurn_core::send::block_on(cal::sync_subscriptions(&now, &paths, false)) {
+                    match thurn_core::send::block_on(network.read(cal::sync_subscriptions(&now, &paths, false))) {
                         Ok(n) if n > 0 => out.push((format!("calendar subscriptions: {n} changed"), false)),
                         Ok(_) => {}
+                        Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
                         Err(e) => out.push((format!("calendar subscriptions: {e:#}"), true)),
                     }
                 }
                 // Settings may have changed since the window opened.
                 let now = Config::load(&paths.config_file).unwrap_or(cfg);
-                match thurn_core::send::block_on(invite::auto_apply(&now, &paths)) {
-                    Ok(done) => out.extend(done.into_iter().map(|m| (format!("calendar: applied: {m}"), false))),
-                    Err(e) => out.push((format!("calendar: applying invitations: {e:#}"), true)),
+                let mut elsewhere = vec![];
+                if check_invites && network.online() {
+                    match thurn_core::send::block_on(invite::auto_apply(&now, &paths)) {
+                        Ok(done) => out.extend(done.into_iter().map(|m| (format!("calendar: applied: {m}"), false))),
+                        Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
+                        Err(e) => out.push((format!("calendar: applying invitations: {e:#}"), true)),
+                    }
+                    elsewhere = invite::answered_elsewhere(&now, &paths).unwrap_or_default();
                 }
-                let elsewhere = invite::answered_elsewhere(&now, &paths).unwrap_or_default();
-                let _ = tx.send((out, elsewhere));
+                let _ = tx.send((out, elsewhere, retry));
             });
             let w = Rc::downgrade(&g);
             glib::timeout_add_local(std::time::Duration::from_millis(500), move || match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Ok((lines, elsewhere)) => {
+                Ok((lines, elsewhere, retry)) => {
                     if let Some(g) = w.upgrade() {
+                        g.calendar_sync.finish(retry);
+                        if retry && check_invites { g.invite_check_due.set(true); }
                         for (l, err) in &lines {
                             g.record_activity(l, *err);
                         }
                         let win = g.calwin.borrow().clone();
-                        if let (Some(win), false) = (win, lines.is_empty()) {
+                        if let Some(win) = win {
                             win.reload();
+                            win.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
                         }
                         g.ask_elsewhere(elsewhere);
                     }
                     glib::ControlFlow::Break
                 }
-                Err(_) => glib::ControlFlow::Break,
+                Err(_) => {
+                    if let Some(g) = w.upgrade() { g.calendar_sync.finish(false); }
+                    glib::ControlFlow::Break
+                }
             });
         }
     }

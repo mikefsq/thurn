@@ -624,10 +624,12 @@ async fn sync_folder(
     let mut prefetched = tokio::task::JoinSet::new();
     let final_cursor = loop {
         ensure!(visited.insert(next.clone()), "Graph delta repeated a page");
-        let page = match prefetched.join_next().await {
-            Some(task) => task??,
-            None => fetch_delta_page(&remote.graph, &next, next != first && !reset_attempted).await?,
-        };
+        let page = ctx.network.read(async {
+            match prefetched.join_next().await {
+                Some(task) => task?,
+                None => fetch_delta_page(&remote.graph, &next, next != first && !reset_attempted).await,
+            }
+        }).await?;
         let Some(page) = page else {
             fresh = true;
             reset_attempted = true;
@@ -776,23 +778,64 @@ async fn sync_folder(
     Ok(())
 }
 
-async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>) -> Result<()> {
+/// Local deliveries also wake the watcher. Only external edits need a server write.
+async fn reconcile_maildir(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Store) -> Result<()> {
+    let touched = sync::push_local(ctx, remote, store).await?;
+    if touched.is_empty() { return Ok(()); }
+    for (fid, name, _) in store.remote_folders(&ctx.acct.name)? {
+        if touched.contains(&fid) {
+            let flags = store.merge_flags(fid, &[])?;
+            sync::push_flags(remote, store, fid, &name, &flags).await?;
+            let tags = store.merge_keywords(fid, &[])?;
+            sync::push_keywords(remote, store, fid, &name, &tags).await?;
+            ctx.send(Event::Changed(fid));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Wakeups {
+    local: bool,
+    check: bool,
+}
+
+impl Wakeups {
+    fn add(&mut self, kick: Kick) {
+        match kick {
+            Kick::Local => self.local = true,
+            Kick::All | Kick::Folder(_) => self.check = true,
+        }
+    }
+
+    fn drain(&mut self, kicks: &mut UnboundedReceiver<Kick>) {
+        while let Ok(kick) = kicks.try_recv() { self.add(kick); }
+    }
+}
+
+async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: bool,
+                   poll_at: Option<tokio::time::Instant>, progress: &mut sync::OfflineProgress) -> Result<bool> {
     let locks = ctx.paths.data_dir.join("graph-mail-sync");
     std::fs::create_dir_all(&locks)?;
     let _lock = loop {
+        ctx.network.check()?;
         if let Some(lock) = store::lock_account(&locks, &ctx.acct.name)? {
             break lock;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     };
     let mut remote = GraphRemote::connect(&ctx.acct, &ctx.paths).await?;
-    let folders = discover(&remote.graph).await?;
+    let mut store = Store::open(&ctx.paths)?;
+    if local_only {
+        reconcile_maildir(ctx, &mut remote, &mut store).await?;
+        return Ok(true);
+    }
+    let folders = ctx.network.read(discover(&remote.graph)).await?;
     let names: HashMap<_, _> = folders
         .iter()
         .map(|f| (f.id.as_str(), f.name.as_str()))
         .collect();
     let account = &ctx.acct.name;
-    let mut store = Store::open(&ctx.paths)?;
     let paths: HashSet<_> = folders
         .iter()
         .map(|f| crate::maildir::folder_dir(account, &f.name, Some("/")))
@@ -834,11 +877,15 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>) -> Result<()>
     ctx.send(Event::Folders);
     sync::push_local(ctx, &mut remote, &mut store).await?;
     for &(f, fid) in &active {
+        ctx.network.check()?;
         sync_folder(ctx, &mut remote, &mut store, f, fid).await?;
     }
+    ctx.network.check()?;
     crate::actions::apply_blocked(&mut remote, &mut store, account).await;
     crate::rules::apply_new(&mut remote, &mut store, &ctx.paths, account).await;
     let policy = &ctx.acct.sync;
+    let mut wake = Wakeups::default();
+    let mut last_scan = tokio::time::Instant::now();
     if policy.bodies != Window::None {
         for (folder, fid) in active {
             let key = format!("graph.body-policy.{fid}.{}", folder.id);
@@ -850,13 +897,16 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>) -> Result<()>
                 })?;
             }
             loop {
+                const BATCH_SIZE: usize = 64;
                 let missing =
-                    store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, 64)?;
+                    store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, BATCH_SIZE)?;
                 if missing.is_empty() {
                     break;
                 }
+                progress.begin(ctx, &store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
                 for (uid, _) in missing {
-                    let result = async {
+                    ctx.network.check()?;
+                    let result = ctx.network.read(async {
                         if let Attachments::UpTo(limit) = policy.attachments {
                             let id = remote.rid(fid, uid)?;
                             let mut url = endpoint(&["messages", &id, "attachments"])?;
@@ -871,8 +921,8 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>) -> Result<()>
                                 return Ok(None);
                             }
                         }
-                        remote.mime(fid, uid, policy.max_body_size).await
-                    }
+                        remote.mime(fid, uid, policy.max_body_size).await.context("Graph download message body")
+                    })
                     .await;
                     match result {
                         Ok(Some(raw)) => store.store_body(fid, uid, &raw)?,
@@ -880,40 +930,81 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>) -> Result<()>
                         Err(e) if is_not_found(&e) => store.mark_body_unavailable(fid, &[uid])?,
                         Err(e) => return Err(e),
                     }
+                    progress.advance(ctx, &folder.name, 1);
                 }
                 store.flush()?;
                 ctx.send(Event::Changed(fid));
-                if !kicks.is_empty() {
-                    return Ok(());
+                wake.drain(kicks);
+                if wake.check || poll_at.is_some_and(|t| tokio::time::Instant::now() >= t) {
+                    return Ok(false);
+                }
+                if wake.local && last_scan.elapsed() >= std::time::Duration::from_secs(30) {
+                    reconcile_maildir(ctx, &mut remote, &mut store).await?;
+                    wake.local = false;
+                    last_scan = tokio::time::Instant::now();
                 }
             }
         }
     }
-    Ok(())
+    if wake.local { reconcile_maildir(ctx, &mut remote, &mut store).await?; }
+    Ok(true)
 }
 
 pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: bool) {
+    use tokio::time::{Instant, sleep_until};
     let mut attempt = 0;
+    let mut local_only = false;
+    let mut poll_at = Instant::now();
+    let mut progress = sync::OfflineProgress::default();
     loop {
-        ctx.status("syncing Microsoft Graph mail");
-        let wait = match sync_once(&ctx, &mut kicks).await {
-            Ok(()) => {
+        let mut connection = ctx.network.connected().await;
+        if !local_only {
+            poll_at = Instant::now() + ctx.acct.sync.poll_interval;
+            ctx.status("syncing Microsoft Graph mail");
+        }
+        match sync_once(&ctx, &mut kicks, local_only, (!once).then_some(poll_at), &mut progress).await {
+            Ok(complete) => {
                 attempt = 0;
-                ctx.status("up to date");
-                ctx.acct.sync.poll_interval
+                if !complete { local_only = false; continue; }
+                if !local_only {
+                    ctx.status("up to date");
+                    poll_at = Instant::now() + ctx.acct.sync.poll_interval;
+                }
             }
             Err(e) => {
-                ctx.error(format!("{e:#}"));
-                let wait = sync::backoff(attempt);
-                attempt += 1;
-                wait
+                local_only = false;
+                if connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
+                ctx.sync_failure(&e, once, attempt);
+                if !once {
+                    let retry_at = Instant::now() + sync::backoff(attempt);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = connection.changed() => { attempt = 0; break; }
+                            _ = sleep_until(retry_at) => { attempt += 1; break; }
+                            kick = kicks.recv() => match kick {
+                                Some(Kick::Local) => {}
+                                Some(_) => break,
+                                None => return,
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if once { ctx.send(Event::Done(ctx.acct.name.clone())); return; }
+        local_only = tokio::select! {
+            biased;
+            _ = connection.changed() => false,
+            _ = sleep_until(poll_at) => false,
+            k = kicks.recv() => {
+                let Some(kick) = k else { return };
+                let mut wake = Wakeups::default();
+                wake.add(kick);
+                wake.drain(&mut kicks);
+                !wake.check
             }
         };
-        if once {
-            ctx.send(Event::Done(ctx.acct.name.clone()));
-            return;
-        }
-        tokio::select! { k=kicks.recv()=>if k.is_none(){return}, _=tokio::time::sleep(wait)=>{} }
-        while kicks.try_recv().is_ok() {}
     }
 }

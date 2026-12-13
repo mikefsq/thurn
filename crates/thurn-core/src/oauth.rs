@@ -571,6 +571,12 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
 /// Rotate and persist the refresh token when renewing an expired access token.
 pub async fn access_token(acct: &Account, paths: &Paths) -> Result<String> {
     if acct.receives_graph() { return graph_token_for(acct, paths, vec![SMTP_SEND], "SMTP submission").await; }
+    access_token_except(acct, paths, None).await
+}
+
+/// If another worker already renewed the rejected token, reuse its replacement.
+pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected: Option<&str>) -> Result<String> {
+    let rejected = rejected.map(str::to_owned);
     let acct = acct.clone();
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
@@ -581,7 +587,7 @@ pub async fn access_token(acct: &Account, paths: &Paths) -> Result<String> {
         let tok = load(&path).with_context(|| format!("no OAuth token for {}: sign in (Account Settings, or `thurn-cli auth {}`)", acct.name, acct.name))?;
         let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
         anyhow::ensure!(fastmail == tok.client_id.is_some(), "sign in again with the configured provider");
-        if tok.expires_at > chrono::Utc::now().timestamp() + 120 {
+        if tok.expires_at > chrono::Utc::now().timestamp() + 120 && rejected.as_ref() != Some(&tok.access_token) {
             return Ok(tok.access_token);
         }
         let mut cfg = oauth_cfg(&acct)?;

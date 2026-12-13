@@ -277,14 +277,25 @@ fn staged(dir: &Path, account: &str, key: &str) -> PathBuf {
 
 /// Commit the claim before contacting the server. After a crash, the account lock allows
 /// cleanup while the unresolved claim prevents resubmission.
-pub(crate) async fn process(cfg: &Config, acct: &Account, paths: &Paths) -> Result<Vec<Result<String, String>>> {
-    process_with(cfg, acct, paths, send::transmit).await
+pub(crate) async fn process(cfg: &Config, acct: &Account, paths: &Paths, network: &crate::sync::network::Network) -> Result<Vec<Result<String, String>>> {
+    process_jobs(cfg, acct, paths, || network.online(), send::transmit).await
 }
 
+#[cfg(test)]
 async fn process_with(
     cfg: &Config,
     acct: &Account,
     paths: &Paths,
+    transmit: impl AsyncFn(&Account, &Paths, &Built) -> Result<send::Route>,
+) -> Result<Vec<Result<String, String>>> {
+    process_jobs(cfg, acct, paths, || true, transmit).await
+}
+
+async fn process_jobs(
+    cfg: &Config,
+    acct: &Account,
+    paths: &Paths,
+    online: impl Fn() -> bool,
     transmit: impl AsyncFn(&Account, &Paths, &Built) -> Result<send::Route>,
 ) -> Result<Vec<Result<String, String>>> {
     let dir = private_dir(paths)?;
@@ -317,6 +328,7 @@ async fn process_with(
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (key, digest, state, at) in jobs {
+        if !online() { break; }
         let files = staged(&dir, &acct.name, &key);
         let source = DraftSource {
             account: acct.name.clone(),
@@ -594,6 +606,10 @@ password="unused"
             .unwrap();
         store.store_body(folder, 1, raw).unwrap();
         store.uids_in(folder).unwrap()[0].0
+    }
+
+    async fn process(cfg: &Config, acct: &Account, paths: &Paths) -> Result<Vec<Result<String, String>>> {
+        super::process(cfg, acct, paths, &crate::sync::network::Network::new(true)).await
     }
 
     #[test]
@@ -965,6 +981,10 @@ password="unused"
             calls.set(calls.get() + 1);
             Err(anyhow::anyhow!("could not resolve the server").context(send::NotSent))
         };
+        let deferred = process_jobs(&cfg, &cfg.accounts[0], &paths, || false, &offline).await.unwrap();
+        assert!(deferred.is_empty());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         for _ in 0..2 {
             let notes = process_with(&cfg, &cfg.accounts[0], &paths, &offline).await.unwrap();
             assert!(notes.iter().all(|n| n.as_ref().is_err_and(|e| e.contains("Trying again"))));

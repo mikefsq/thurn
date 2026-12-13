@@ -1,0 +1,199 @@
+//! Pause remote work on disconnect or suspend. Readiness after resume can lag behind the lid.
+use crate::Gui;
+use gtk::{gio, glib, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+use thurn_core::sync::network::Network;
+
+pub(crate) struct Connectivity {
+    pub network: Network,
+    pub indicator: gtk::Label,
+    monitor: gio::NetworkMonitor,
+    sleeping: Cell<bool>,
+    restoring: RefCell<Option<glib::SourceId>>,
+    sleep_subscription: RefCell<Option<gio::SignalSubscription>>,
+}
+
+fn available(monitor: &gio::NetworkMonitor) -> bool {
+    monitor.is_network_available() && monitor.connectivity() != gio::NetworkConnectivity::Portal
+}
+
+impl Connectivity {
+    pub fn new() -> Self {
+        let monitor = gio::NetworkMonitor::default();
+        let online = available(&monitor);
+        let indicator = gtk::Label::builder()
+            .label("Offline")
+            .visible(!online)
+            .tooltip_text("Sync will resume when the network reconnects")
+            .build();
+        Self {
+            network: Network::new(online),
+            indicator,
+            monitor,
+            sleeping: Cell::new(false),
+            restoring: Default::default(),
+            sleep_subscription: Default::default(),
+        }
+    }
+}
+
+impl Gui {
+    pub(crate) fn watch_network(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.connectivity
+            .monitor
+            .connect_network_changed(move |_, _| {
+                if let Some(g) = weak.upgrade() {
+                    g.network_changed();
+                }
+            });
+        let weak = Rc::downgrade(self);
+        self.connectivity
+            .monitor
+            .connect_connectivity_notify(move |_| {
+                if let Some(g) = weak.upgrade() {
+                    g.network_changed();
+                }
+            });
+        let weak = Rc::downgrade(self);
+        gio::bus_get(gio::BusType::System, gio::Cancellable::NONE, move |bus| {
+            let (Ok(bus), Some(gui)) = (bus, weak.upgrade()) else {
+                return;
+            };
+            let subscription = bus.subscribe_to_signal(
+                Some("org.freedesktop.login1"),
+                Some("org.freedesktop.login1.Manager"),
+                Some("PrepareForSleep"),
+                Some("/org/freedesktop/login1"),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    if let Some(g) = weak.upgrade()
+                        && let Some((sleeping,)) = signal.parameters.get::<(bool,)>()
+                    {
+                        g.connectivity.sleeping.set(sleeping);
+                        g.network_changed();
+                    }
+                },
+            );
+            gui.connectivity
+                .sleep_subscription
+                .replace(Some(subscription));
+        });
+        self.network_changed();
+    }
+
+    fn network_changed(self: &Rc<Self>) {
+        let c = &self.connectivity;
+        if c.sleeping.get() || !available(&c.monitor) {
+            if let Some(timer) = c.restoring.take() {
+                timer.remove();
+            }
+            self.apply_network(false);
+        } else if !c.network.online() && c.restoring.borrow().is_none() {
+            let weak = Rc::downgrade(self);
+            c.restoring.replace(Some(glib::timeout_add_local_once(
+                Duration::from_secs(2),
+                move || {
+                    if let Some(g) = weak.upgrade() {
+                        g.connectivity.restoring.take();
+                        if !g.connectivity.sleeping.get() && available(&g.connectivity.monitor) {
+                            g.apply_network(true);
+                        }
+                    }
+                },
+            )));
+        }
+    }
+
+    fn apply_network(self: &Rc<Self>, online: bool) {
+        if !self.connectivity.network.set_online(online) {
+            return;
+        }
+        self.connectivity.indicator.set_visible(!online);
+        self.record_activity(
+            if online {
+                "Network connected"
+            } else {
+                "Network disconnected"
+            },
+            false,
+        );
+        if online {
+            self.invite_check_due.set(true);
+            self.contact_sync.request();
+            self.calendar_sync.request();
+        }
+        if let Some((id, _)) = self.shown.get()
+            && self.needs_network_body(id)
+        {
+            self.show_selected_again();
+        }
+        for window in self
+            .message_windows
+            .borrow()
+            .iter()
+            .filter_map(std::rc::Weak::upgrade)
+        {
+            if self.needs_network_body(window.id()) {
+                window.body_ready(self, window.id());
+            }
+        }
+    }
+
+    fn needs_network_body(&self, id: i64) -> bool {
+        id >= 0
+            && (self.store.file_path(id).ok().flatten().is_none()
+                || self.store.is_partial(id).unwrap_or(false))
+    }
+}
+
+/// Coalesce periodic, manual, and reconnect refreshes, including a reconnect during a sync.
+#[derive(Default)]
+pub(crate) struct Refresh {
+    running: Cell<bool>,
+    due: Cell<Option<std::time::Instant>>,
+}
+
+impl Refresh {
+    pub fn request(&self) {
+        self.due.set(Some(std::time::Instant::now()));
+    }
+    pub fn start(&self) -> bool {
+        if self.running.get()
+            || !self
+                .due
+                .get()
+                .is_some_and(|t| t <= std::time::Instant::now())
+        {
+            return false;
+        }
+        self.due.set(None);
+        self.running.set(true);
+        true
+    }
+    pub fn finish(&self, retry: bool) {
+        self.running.set(false);
+        if retry && self.due.get().is_none() {
+            self.due
+                .set(Some(std::time::Instant::now() + Duration::from_secs(30)));
+        }
+    }
+}
+
+pub(crate) fn refresh_status(lines: &[(String, bool)], retry: bool, online: bool) -> &str {
+    if let Some((error, _)) = lines.iter().find(|(_, error)| *error) {
+        return error;
+    }
+    if !online {
+        return "Offline · Sync will resume on reconnect";
+    }
+    if retry {
+        return "Waiting for a connection · Sync will retry";
+    }
+    "Up to date"
+}

@@ -118,6 +118,15 @@ CREATE INDEX IF NOT EXISTS messages_by_sender ON messages (sender_addr COLLATE N
 -- Local filters (filters.rs): spam verdict S/H/U with spamicity, virus
 -- signature, and how the message was used to train the spam filter
 -- (NULL not, 0 as ham, 1 as spam).
+CREATE TABLE IF NOT EXISTS jmap_body_retries (
+    message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    attempts INTEGER NOT NULL,
+    retry_at INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS jmap_body_received AFTER UPDATE OF body_state ON messages
+WHEN OLD.body_state = 0 AND NEW.body_state != 0 BEGIN
+    DELETE FROM jmap_body_retries WHERE message = NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS malware_scans (
     digest TEXT PRIMARY KEY,
     signature TEXT
@@ -1431,6 +1440,51 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Includes temporary download failures, which still need an offline copy.
+    pub(crate) fn pending_body_count(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<usize> {
+        let mut query = self.db.prepare_cached(
+            "SELECT count(*) FROM messages WHERE folder_id=?1 AND body_state=0 AND received>=?2 AND size<=?3"
+        )?;
+        let count: i64 = query.query_row(params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| row.get(0))?;
+        Ok(count.try_into()?)
+    }
+
+    pub(crate) fn jmap_missing_bodies(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize) -> Result<Vec<(u32, i64)>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT m.uid, m.id FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
+             WHERE m.folder_id=?1 AND m.body_state=0 AND m.received>=?2 AND m.size<=?3
+               AND (r.retry_at IS NULL OR r.retry_at<=unixepoch())
+             ORDER BY m.received DESC LIMIT ?4")?;
+        Ok(stmt.query_map(params![folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A mailbox update may remove an in-flight message and reuse its folder UID.
+    /// Check the original row inside the same transaction as the write.
+    pub(crate) fn pending_jmap_attempts(&self, id: i64, folder: i64, uid: u32) -> Result<Option<i64>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT coalesce(r.attempts, 0) FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
+             WHERE m.id=?1 AND m.folder_id=?2 AND m.uid=?3 AND m.body_state=0"
+        )?;
+        Ok(query.query_row(params![id, folder, uid], |row| row.get(0)).optional()?)
+    }
+
+    pub(crate) fn defer_jmap_body(&self, folder: i64, uid: u32) -> Result<()> {
+        self.db.execute("INSERT INTO jmap_body_retries(message, attempts, retry_at)
+            SELECT id, 1, unixepoch()+60 FROM messages WHERE folder_id=?1 AND uid=?2 AND body_state=0
+            ON CONFLICT(message) DO UPDATE SET retry_at=unixepoch()+min(3600, 60 << min(attempts, 6)), attempts=attempts+1",
+            params![folder, uid])?;
+        Ok(())
+    }
+
+    pub(crate) fn jmap_body_retry_status(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<(Option<i64>, i64)> {
+        // Start from the few deferred messages even for a very large folder.
+        Ok(self.db.query_row("SELECT min(r.retry_at), count(*) FROM jmap_body_retries r
+            CROSS JOIN messages m ON m.id=r.message
+            WHERE m.folder_id=?1 AND m.body_state=0 AND m.received>=?2 AND m.size<=?3",
+            params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }
+
     pub(crate) fn retry_deferred_bodies(&self, folder: i64) -> Result<()> {
         self.db.execute("UPDATE messages SET body_state=0 WHERE folder_id=?1 AND body_state=2", [folder])?;
         Ok(())
@@ -2556,10 +2610,10 @@ impl Store {
 
     /// Messages with a local copy but no checks yet: (id, sender, date), newest first.
     pub fn unchecked(&self, limit: usize) -> Result<Vec<(i64, String, i64)>> {
-        let mut stmt = self.db.prepare(
-            "SELECT m.id, m.sender_addr, m.date FROM messages m
-             WHERE m.body_state IN (1, 3) AND NOT EXISTS (SELECT 1 FROM checks c WHERE c.message = m.id)
-             ORDER BY m.date DESC LIMIT ?1",
+        let mut stmt = self.db.prepare_cached(
+            "SELECT q.message, m.sender_addr, q.date FROM pending_checks q
+             CROSS JOIN messages m ON m.id = q.message
+             ORDER BY q.date DESC, q.message DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -3136,6 +3190,15 @@ fn migrate_locked(db: &Connection) -> Result<()> {
          CREATE TRIGGER IF NOT EXISTS folder_revision_move AFTER UPDATE OF folder_id ON messages WHEN old.folder_id!=new.folder_id BEGIN
              INSERT INTO folder_revisions VALUES(old.folder_id,1) ON CONFLICT(folder) DO UPDATE SET revision=revision+1;
          END;",
+    )?;
+    db.execute_batch(include_str!("store/sync_work.sql"))?;
+    // Old builds could miss a local delivery or rename within one filesystem tick.
+    once("rescan-local-archives", "UPDATE folders SET scan_mtime=0 WHERE substr(dir,1,1)='/'")?;
+    once(
+        "seed-pending-checks",
+        "INSERT INTO pending_checks SELECT m.id, m.date FROM messages m
+         WHERE m.body_state IN (1, 3) AND NOT EXISTS (SELECT 1 FROM checks c WHERE c.message = m.id)
+         ON CONFLICT(message) DO NOTHING",
     )?;
     db.execute_batch(sent_actions::SCHEMA)?;
     if !has("sent_actions", "recorded")? {
@@ -4295,6 +4358,51 @@ mod tests {
         s.save_filtered(id, Some(("S", 1.0)), None).unwrap();
         assert!(s.search("is:spam", None, 10).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_checks_follow_body_state_verdicts_and_deletion() -> Result<()> {
+        let (mut s, dir) = temp_store("pending-checks");
+        let folder = s.upsert_folder("a", "INBOX", Some("/"), None, true)?;
+        let ids = |s: &Store, limit| -> Result<Vec<i64>> {
+            Ok(s.unchecked(limit)?.into_iter().map(|(id, _, _)| id).collect())
+        };
+        let mut messages = Vec::new();
+        for uid in 1..=3 {
+            let raw = msg(uid, "test");
+            s.insert_headers(folder, &[parse_header(uid, &raw, None, 10, 0)])?;
+            messages.push(s.ids_for_uids(folder, &[uid])?[0]);
+        }
+        let (one, two, three) = (messages[0], messages[1], messages[2]);
+        assert!(ids(&s, 10)?.is_empty());
+        s.store_body(folder, 1, &msg(1, "test"))?;
+        s.store_partial(folder, 2, &msg(2, "test"))?;
+        s.db.execute("UPDATE messages SET date=200 WHERE id=?1", [one])?;
+        s.db.execute("UPDATE messages SET date=300 WHERE id=?1", [two])?;
+        assert_eq!(ids(&s, 1)?, vec![two]);
+        s.save_checks(two, &Default::default())?;
+        s.store_body(folder, 2, &msg(2, "test"))?;
+        assert_eq!(ids(&s, 10)?, vec![one]);
+        // Upgrade a pre-queue index containing cached, checked, and header-only mail.
+        s.db.execute_batch("DROP TRIGGER pending_checks_insert; DROP TRIGGER pending_checks_change;
+            DROP TRIGGER pending_checks_done; DROP TRIGGER pending_checks_invalidate;
+            DROP TABLE pending_checks; DELETE FROM migrations WHERE name='seed-pending-checks'")?;
+        migrate(&s.db)?;
+        assert_eq!(ids(&s, 10)?, vec![one]);
+        s.save_filtered(two, Some(("H", 0.01)), None)?;
+        migrate(&s.db)?;
+        assert_eq!(ids(&s, 10)?, vec![two, one]);
+        s.db.execute("UPDATE messages SET body_state=0 WHERE id=?1", [two])?;
+        s.save_checks(one, &Default::default())?;
+        s.save_checks(one, &Default::default())?;
+        assert!(ids(&s, 10)?.is_empty());
+        s.store_body(folder, 3, &msg(3, "test"))?;
+        assert_eq!(ids(&s, 10)?, vec![three]);
+        s.db.execute("DELETE FROM folders WHERE id=?1", [folder])?;
+        assert_eq!(s.db.query_row("SELECT count(*) FROM pending_checks", [], |r| r.get::<_, i64>(0))?, 0);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

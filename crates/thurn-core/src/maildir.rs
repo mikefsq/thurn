@@ -109,6 +109,14 @@ pub fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
     Ok(out)
 }
 
+/// Only cache timestamps old enough that a later rename cannot share the same
+/// filesystem clock tick. A recent directory gets one more scan after it settles.
+pub(crate) fn mtime_cache_cutoff() -> i64 {
+    (chrono::Utc::now() - chrono::Duration::seconds(2))
+        .timestamp_nanos_opt()
+        .unwrap_or(0)
+}
+
 /// Use the newer directory timestamp to detect membership and flag renames between scans.
 pub fn mtime(dir: &Path) -> i64 {
     ["cur", "new"]

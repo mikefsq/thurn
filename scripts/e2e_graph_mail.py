@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -121,6 +122,9 @@ class Mailbox(BaseHTTPRequestHandler):
                 rows.extend({"id": rid, "@removed": {}} for rid in BULK_IDS)
             return self.reply(200, {"value": rows, "@odata.deltaLink": link+"saved-cursor"})
         if path == "saved-cursor":
+            if self.mode == "backfill":
+                return self.reply(200, {"value": [message(rid, rid) for rid in BULK_IDS],
+                                        "@odata.deltaLink": link+"saved-cursor"})
             if self.mode == "reset-interrupted":
                 return self.reply(410, {"error": {"code": "SyncStateNotFound"}})
             if self.mode == "quiet":
@@ -163,6 +167,8 @@ def main():
         Mailbox.requests.clear()
         progress = cli("sync","--once")
         assert "INBOX: resuming Graph header sync from saved page" in progress, progress
+        assert "INBOX: offline downloads · 0 of 2 messages processed (2 remaining)" in progress, progress
+        assert "INBOX: offline downloads · 2 of 2 messages processed (0 remaining)" in progress, progress
         assert ("second-page", {}) in Mailbox.requests
         assert not any(path == "mailFolders/F/messages/delta" for path, _ in Mailbox.requests)
         db = sqlite3.connect(Path(home)/"data/thurn.db")
@@ -215,6 +221,34 @@ def main():
         assert ("messages/new/$value", {}) in Mailbox.requests
         cli("move", "new@example.test", "INBOX/Renamed project")
         assert ("POST", "mailFolders/F/messages/new/move", {"destinationId": "C"}) in Mailbox.writes
+        # A backfill spanning two 64-message batches writes to the watched Maildir.
+        # A subsequent external flag rename must reach Graph without another delta check.
+        config.write_text(config.read_text().replace('attachments = "1K"', 'attachments = "all"'))
+        Mailbox.mode = "backfill"
+        Mailbox.requests.clear()
+        Mailbox.writes.clear()
+        worker = subprocess.Popen([CLI, "sync"], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def wait_for(check):
+            until = time.monotonic() + 20
+            while not check():
+                assert worker.poll() is None and time.monotonic() < until, Mailbox.requests[-5:]
+                time.sleep(.05)
+        try:
+            wait_for(lambda: db.execute("select count(*) from messages where subject like 'bulk-%' and body_state=1")
+                                 .fetchone()[0] == len(BULK_IDS))
+            folder, file = db.execute("select f.dir,m.file from messages m join folders f on f.id=m.folder_id "
+                                      "where subject='bulk-0'").fetchone()
+            maildir = Path(home) / "data" / "mail" / folder
+            source = maildir / file
+            source.rename(maildir / "cur" / (source.name.split(":2,")[0] + ":2,S"))
+            wait_for(lambda: any(method == "PATCH" and path.endswith("/bulk-0") and data.get("isRead")
+                                 for method, path, data in Mailbox.writes))
+            assert sum(path == "mailFolders" for path, _ in Mailbox.requests) == 1
+            assert sum(path == "saved-cursor" for path, _ in Mailbox.requests) == 1
+        finally:
+            worker.terminate()
+            worker.wait(timeout=5)
         config.unlink()
         cli("account", "add", "me@example.test", "--name", "exchange", "--provider", "microsoft",
             "--incoming", "imap", "--no-test")

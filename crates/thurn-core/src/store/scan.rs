@@ -72,11 +72,7 @@ impl Store {
         let mut snapshots = Vec::new();
         let mut recent = Vec::new();
 
-        // A rename can share a directory timestamp with this scan on coarse filesystems.
-        // Cache only timestamps old enough that a later edit cannot share the same tick.
-        let cache_before = (chrono::Utc::now() - chrono::Duration::seconds(2))
-            .timestamp_nanos_opt()
-            .unwrap_or(0);
+        let cache_before = maildir::mtime_cache_cutoff();
         for (fid, name, last) in folders {
             let dir = self.dir(fid)?;
             if !maildir::intact(&dir) {

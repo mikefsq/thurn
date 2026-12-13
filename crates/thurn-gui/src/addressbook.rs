@@ -674,22 +674,8 @@ impl AddressBook {
 
     pub fn sync(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
-        let (cfg, paths) = (g.pim_config(), g.paths.clone());
-        self.run(
-            "Syncing",
-            move || {
-                let mut errors = vec![];
-                let mut n = 0;
-                for a in ab::accounts(&cfg) {
-                    match thurn_core::send::block_on(ab::sync(&a, &paths)) {
-                        Ok(k) => n += k,
-                        Err(e) => errors.push(format!("{}: {e:#}", a.name)),
-                    }
-                }
-                if errors.is_empty() { Ok(format!("Up to date ({n} changes)")) } else { Err(errors.join("\n")) }
-            },
-            |_, _| {},
-        );
+        g.contact_sync.request();
+        self.status.set_text(if g.connectivity.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
     }
 
     /// Use the selected book for a new contact or group, falling back to the first book.
@@ -1061,58 +1047,57 @@ impl Gui {
 
     /// Refresh address books on startup and every 15 minutes. Report errors in Activity.
     pub(crate) fn start_contacts_sync(self: &Rc<Self>) {
-        let tick = {
-            let g = Rc::downgrade(self);
-            move || {
-                let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
-                if g.abook.borrow().as_ref().is_some_and(|w| w.busy.get()) {
-                    return glib::ControlFlow::Continue;
-                }
-                let (cfg, paths) = (g.pim_config(), g.paths.clone());
-                let accounts = ab::accounts(&cfg);
-                if accounts.is_empty() { return glib::ControlFlow::Continue; }
-                let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
-                std::thread::spawn(move || {
-                    let mut out = vec![];
-                    for a in accounts {
-                        match thurn_core::send::block_on(ab::sync(&a, &paths)) {
-                            Ok(n) if n > 0 => out.push(format!("{}: address book: {n} changes", a.name)),
-                            Ok(_) => {}
-                            Err(e) => out.push(format!("!{}: address book: {e:#}", a.name)),
-                        }
-                    }
-                    let _ = tx.send(out);
-                });
-                let w = Rc::downgrade(&g);
-                glib::timeout_add_local(std::time::Duration::from_millis(500), move || match rx.try_recv() {
-                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    Ok(lines) => {
-                        if let Some(g) = w.upgrade() {
-                            for l in &lines {
-                                match l.strip_prefix('!') {
-                                    Some(e) => g.record_activity(e, true),
-                                    None => g.record_activity(l, false),
-                                }
-                            }
-                            if !lines.is_empty() {
-                                g.reload_contacts();
-                                if let Some(ab) = g.abook.borrow().as_ref() {
-                                    ab.reload();
-                                }
-                            }
-                        }
-                        glib::ControlFlow::Break
-                    }
-                    Err(_) => glib::ControlFlow::Break,
-                });
-                glib::ControlFlow::Continue
-            }
-        };
-        let first = tick.clone();
+        let weak = Rc::downgrade(self);
         glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
-            first();
+            if let Some(g) = weak.upgrade() { g.contact_sync.request(); }
         });
-        glib::timeout_add_local(std::time::Duration::from_secs(15 * 60), tick);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_secs(15 * 60), move || {
+            let Some(g) = weak.upgrade() else { return glib::ControlFlow::Break };
+            g.contact_sync.request();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    pub(crate) fn refresh_contacts_if_due(self: &Rc<Self>) {
+        if self.abook.borrow().as_ref().is_some_and(|w| w.busy.get()) || !self.contact_sync.start() { return; }
+        let accounts = ab::accounts(&self.pim_config());
+        if accounts.is_empty() { self.contact_sync.finish(false); return; }
+        let network = self.connectivity.network.clone();
+        let paths = self.paths.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            let mut retry = false;
+            for a in accounts {
+                if !network.online() { retry = true; break; }
+                match thurn_core::send::block_on(network.read(ab::sync(&a, &paths))) {
+                    Ok(n) if n > 0 => lines.push((format!("{}: address book: {n} changes", a.name), false)),
+                    Ok(_) => {}
+                    Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
+                    Err(e) => lines.push((format!("{}: address book: {e:#}", a.name), true)),
+                }
+            }
+            let _ = tx.send((lines, retry));
+        });
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            let Some(g) = weak.upgrade() else { return glib::ControlFlow::Break };
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Ok((lines, retry)) => {
+                    g.contact_sync.finish(retry);
+                    for (line, error) in &lines { g.record_activity(line, *error); }
+                    if let Some(book) = g.abook.borrow().as_ref() {
+                        book.reload();
+                        book.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
+                    }
+                    if !lines.is_empty() { g.reload_contacts(); }
+                }
+                Err(_) => g.contact_sync.finish(false),
+            }
+            glib::ControlFlow::Break
+        });
     }
 }
 

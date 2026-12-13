@@ -4,6 +4,8 @@
 //! between polls.
 
 mod local;
+pub mod network;
+use network::Network;
 
 use crate::config::{Account, Config, LocalDelete, Window};
 use crate::imap::{self, Connected, uid_set};
@@ -99,6 +101,10 @@ impl Engine {
     }
 
     pub fn start_with_store(cfg: &Config, paths: &Paths, ev: mpsc::Sender<Event>, once: bool, store: &Store) -> Result<Self> {
+        Self::start_with_network(cfg, paths, ev, once, store, Network::new(true))
+    }
+
+    pub fn start_with_network(cfg: &Config, paths: &Paths, ev: mpsc::Sender<Event>, once: bool, store: &Store, network: Network) -> Result<Self> {
         crate::ensure_crypto();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let mut accounts = HashMap::new();
@@ -110,7 +116,7 @@ impl Engine {
             }
             let (cmd_tx, cmd_rx) = unbounded_channel();
             let (kick_tx, kick_rx) = unbounded_channel();
-            let ctx = Ctx { acct: acct.clone(), paths: paths.clone(), ev: ev.clone() };
+            let ctx = Ctx { acct: acct.clone(), paths: paths.clone(), ev: ev.clone(), network: network.clone() };
             if acct.receives_graph() {
                 rt.spawn(crate::graph_inbox::syncer(ctx.clone(), kick_rx, once));
                 if !once {
@@ -209,24 +215,104 @@ impl Drop for Engine {
 
 #[derive(Clone)]
 pub(crate) struct Ctx {
+    pub(crate) network: Network,
     pub(crate) acct: Account,
     pub(crate) paths: Paths,
     pub(crate) ev: mpsc::Sender<Event>,
 }
 
 impl Ctx {
+    /// User actions requiring a server response cannot be acknowledged offline.
+    pub(crate) fn offline_command(&self, store: &Store, cmd: &Cmd) -> bool {
+        if self.network.online() { return false; }
+        let message = match cmd {
+            Cmd::Act { id, .. } => {
+                if let Ok(Some(folder)) = store.folder_of(*id) {
+                    self.send(Event::Changed(folder));
+                }
+                "Offline · The change requires a connection"
+            }
+            Cmd::Folder(_) => {
+                self.send(Event::Folders);
+                "Offline · The change requires a connection"
+            }
+            Cmd::ServerSearch(_) => "Offline · Server search requires a connection",
+            Cmd::Transmit(_) => "Offline · Message was not redirected",
+            _ => return false,
+        };
+        self.status(message);
+        true
+    }
+
+    pub(crate) fn sync_failure(&self, error: &anyhow::Error, once: bool, attempt: u32) {
+        if !once && !self.network.online() { return; }
+        if !once && network::interrupted(error) {
+            if attempt == 0 {
+                log::info!(account = self.acct.name.as_str(); "Sync interrupted: {error:#}");
+                self.status("Connection interrupted. Sync will retry.");
+            }
+        } else {
+            self.error(format!("{error:#}"));
+        }
+    }
+
     pub(crate) fn status(&self, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
         log::info!(account = self.acct.name.as_str(); "{msg}");
-        let _ = self.ev.send(Event::Status(format!("{}: {msg}", self.acct.name)));
+        let _ = self.ev.send(Event::Status(format!("{}: {}", self.acct.name, crate::logging::mask_urls(&msg))));
     }
     pub(crate) fn error(&self, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
         log::error!(account = self.acct.name.as_str(); "{msg}");
-        let _ = self.ev.send(Event::Error(format!("{}: {msg}", self.acct.name)));
+        let _ = self.ev.send(Event::Error(format!("{}: {}", self.acct.name, crate::logging::mask_urls(&msg))));
     }
     pub(crate) fn send(&self, e: Event) {
         let _ = self.ev.send(e);
+    }
+}
+
+/// Progress for the active folder's offline download pass. Recount periodically to
+/// pick up interactive downloads and changes made by other clients.
+#[derive(Default)]
+pub(crate) struct OfflineProgress {
+    folder: Option<i64>,
+    processed: usize,
+    remaining: usize,
+    counted: Option<Instant>,
+    reported: Option<Instant>,
+}
+
+impl OfflineProgress {
+    pub(crate) fn begin(&mut self, ctx: &Ctx, store: &Store, fid: i64, name: &str, batch: usize, limit: usize) -> Result<()> {
+        let new_pass = self.folder != Some(fid) || self.remaining == 0;
+        // Recheck the last page too. A user may have opened or moved messages
+        // since the pass began, and JMAP can have additional downloads on hold.
+        if new_pass || batch < limit || self.remaining < batch || self.counted.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            let policy = &ctx.acct.sync;
+            self.remaining = store.pending_body_count(fid, policy.bodies.since(), policy.max_body_size)?.max(batch);
+            if new_pass {
+                self.processed = 0;
+                self.reported = None;
+            }
+            self.folder = Some(fid);
+            self.counted = Some(Instant::now());
+        }
+        self.report(ctx, name);
+        Ok(())
+    }
+
+    pub(crate) fn advance(&mut self, ctx: &Ctx, name: &str, n: usize) {
+        self.processed += n;
+        self.remaining = self.remaining.saturating_sub(n);
+        self.report(ctx, name);
+    }
+
+    fn report(&mut self, ctx: &Ctx, name: &str) {
+        if self.remaining == 0 || self.reported.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+            let total = self.processed + self.remaining;
+            ctx.status(format!("{name}: offline downloads · {} of {total} messages processed ({} remaining)", self.processed, self.remaining));
+            self.reported = Some(Instant::now());
+        }
     }
 }
 
@@ -419,6 +505,7 @@ impl Link {
 }
 
 pub(crate) trait IndexedRemote: Remote + Sized {
+    fn bearer(&self) -> Option<&str> { None }
     fn connect(acct: &Account, paths: &Paths) -> impl Future<Output = Result<Self>> + Send;
 }
 
@@ -671,19 +758,23 @@ pub(crate) fn backoff(attempt: u32) -> Duration {
 async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: bool) {
     let mut attempt = 0;
     loop {
-        match run_syncer(&ctx, &mut kicks, once, &mut attempt).await {
+        let mut connection = ctx.network.connected().await;
+        match run_syncer(&ctx, &mut kicks, once, &mut attempt, &mut connection).await {
             Ok(()) => {
                 ctx.send(Event::Done(ctx.acct.name.clone()));
                 return;
             }
             Err(e) => {
-                ctx.error(format!("{e:#}"));
+                if e.is::<crate::sync::network::NetworkChanged>() || connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
+                ctx.sync_failure(&e, once, attempt);
                 if once {
                     ctx.send(Event::Done(ctx.acct.name.clone()));
                     return;
                 }
-                sleep(backoff(attempt)).await;
-                attempt += 1;
+                tokio::select! {
+                    _ = connection.changed() => attempt = 0,
+                    _ = sleep(backoff(attempt)) => attempt += 1,
+                }
             }
         }
     }
@@ -694,13 +785,14 @@ async fn run_syncer(
     kicks: &mut UnboundedReceiver<Kick>,
     once: bool,
     attempt: &mut u32,
+    connection: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     if ctx.acct.sync.headers == Window::None {
         ctx.status("sync disabled (headers = none)");
         return if once { Ok(()) } else { std::future::pending().await };
     }
     ctx.status("connecting");
-    let mut link = Link::open(ctx).await?;
+    let mut link = ctx.network.read(Link::open(ctx)).await?;
     let mut store = Store::open(&ctx.paths)?;
 
     let mut folders = list_folders(&mut link, &mut store, &ctx.acct).await?;
@@ -713,8 +805,10 @@ async fn run_syncer(
     let mut backfill: VecDeque<_> = folders.iter().cloned().map(|(id, name)| (id, name, i64::MAX)).collect();
     let mut next_poll = Instant::now() + ctx.acct.sync.poll_interval;
 
+    let mut progress = OfflineProgress::default();
     let mut pending: Vec<Kick> = Vec::new();
     loop {
+        ctx.network.check()?;
         // Push wakeups first: new mail beats backfill.
         let mut wanted: Vec<Kick> = Vec::new();
         for k in pending.drain(..).chain(std::iter::from_fn(|| kicks.try_recv().ok())) {
@@ -758,13 +852,14 @@ async fn run_syncer(
                 match backfill_object_ids(&mut link, &mut store, id, &name, before).await {
                     Ok(next) => next,
                     Err(e) => {
+                        if !ctx.network.online() || network::interrupted(&e) { return Err(e); }
                         ctx.error(format!("{name}: IMAP object IDs: {e:#}"));
                         link.reconnect().await?;
                         0
                     }
                 }
             } else { 0 };
-            let bodies = fetch_bodies(ctx, &mut link, &mut store, id, &name).await?;
+            let bodies = fetch_bodies(ctx, &mut link, &mut store, id, &name, &mut progress).await?;
             if bodies > 0 {
                 backfill.push_front((id, name, next));
             } else if next > 0 {
@@ -782,6 +877,7 @@ async fn run_syncer(
             return Ok(());
         }
         tokio::select! {
+            _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),
             k = kicks.recv() => pending.extend(k),
             _ = sleep_until(next_poll) => {}
             _ = sleep(Duration::from_secs(600)) => { link.c.session.noop().await?; }
@@ -875,6 +971,7 @@ fn sorted(set: impl IntoIterator<Item = u32>) -> Vec<u32> {
 
 /// Continue syncing other folders after a folder error unless the connection is lost.
 async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, full: bool) -> Result<()> {
+    ctx.network.check()?;
     let started = std::time::Instant::now();
     match sync_folder(ctx, link, store, fid, name, full).await {
         Ok(()) => {
@@ -886,6 +983,7 @@ async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid
             Ok(())
         }
         Err(e) => {
+            if !ctx.network.online() || network::interrupted(&e) { return Err(e); }
             ctx.error(format!("{name}: {}", brief(&e)));
             link.c.session.noop().await.context("connection lost")?;
             Ok(())
@@ -939,7 +1037,7 @@ async fn sync_folder(
     };
     let total = new_uids.len();
     for (i, chunk) in new_uids.chunks(HEADER_CHUNK).enumerate() {
-        let fetches = link.fetch_headers(name, chunk).await?;
+        let fetches = ctx.network.read(link.fetch_headers(name, chunk)).await?;
         let headers: Vec<Header> = fetches
             .iter()
             .filter_map(|f| {
@@ -1109,6 +1207,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
     let mut held = 0;
     let mut applied = 0;
     for (fid, name, uid) in &changes.deleted {
+        ctx.network.check()?;
         if reset.contains(fid) { continue; }
         match ctx.acct.sync.local_delete {
             LocalDelete::Ignore => store.detach(*fid, *uid)?,
@@ -1130,6 +1229,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
     }
     for (fid, name, uid, to) in &changes.moved {
         if reset.contains(fid) { continue; }
+        ctx.network.check()?;
         let Some(source) = store.move_source(*fid, *uid, to)? else { continue };
         remote.move_msg(name, *uid, to).await?;
         store.finish_move(source)?;
@@ -1155,6 +1255,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
             ctx.error(format!("{} kept locally. Microsoft Graph can upload MIME as a draft only.", up.path.display()));
             continue;
         }
+        ctx.network.check()?;
         if let Err(e) = remote.append(&up.folder, &raw, up.flags, up.date).await {
             // A disconnected account should retry with backoff. Only a rejection
             // of this APPEND or Email/import counts against the file.
@@ -1350,12 +1451,14 @@ type Writer = (Vec<u32>, tokio::task::JoinHandle<Result<std::collections::HashSe
 
 /// Overlap downloading the next batch with storing the previous one. Limit work per call so push
 /// notifications can interrupt backfill.
-async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str) -> Result<usize> {
+async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, progress: &mut OfflineProgress) -> Result<usize> {
     let policy = &ctx.acct.sync;
-    let missing = store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH_MAX * BODY_BATCHES_PER_CALL)?;
+    let limit = BODY_BATCH_MAX * BODY_BATCHES_PER_CALL;
+    let missing = store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, limit)?;
     if missing.is_empty() {
         return Ok(0);
     }
+    progress.begin(ctx, store, fid, name, missing.len(), limit)?;
     let mut batches: Vec<(Vec<u32>, u64)> = vec![];
     for (uid, size) in missing {
         let start_new = match batches.last() {
@@ -1372,20 +1475,22 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
     link.ensure_selected(name).await?;
     let mut writer: Option<Writer> = None;
     let mut handled = 0;
-    let finish = |store: &mut Store, requested: Vec<u32>, got: std::collections::HashSet<u32>| -> Result<()> {
+    let mut finish = |store: &mut Store, requested: Vec<u32>, got: std::collections::HashSet<u32>| -> Result<()> {
         // Messages the server wouldn't return are skipped, not retried forever.
+        let completed = requested.len();
         let skipped: Vec<u32> = requested.into_iter().filter(|u| !got.contains(u)).collect();
-        store.mark_body_unavailable(fid, &skipped)
+        store.mark_body_unavailable(fid, &skipped)?;
+        progress.advance(ctx, name, completed);
+        Ok(())
     };
-    for (mut batch, bytes) in batches {
+    for (mut batch, _) in batches {
         batch.sort_unstable();
-        ctx.status(format!("{name}: downloading {} messages ({} KB)", batch.len(), bytes / 1024));
         let bodies = match policy.attachments {
             crate::config::Attachments::All => {
-                let fetches = link.uid_fetch(&uid_set(&batch), "(UID BODY.PEEK[])").await?;
+                let fetches = ctx.network.read(link.uid_fetch(&uid_set(&batch), "(UID BODY.PEEK[])")).await?;
                 fetches.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec(), false))).collect()
             }
-            crate::config::Attachments::UpTo(limit) => fetch_without_attachments(link, &batch, limit).await?,
+            crate::config::Attachments::UpTo(limit) => ctx.network.read(fetch_without_attachments(link, &batch, limit)).await?,
         };
         if let Some((requested, h)) = writer.take() {
             finish(store, requested, h.await??)?;
@@ -1409,7 +1514,13 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
         Err(e) => return ctx.error(e),
     };
     let mut link: Option<Link> = None;
+    let mut connection = ctx.network.subscribe();
     while let Some(cmd) = rx.recv().await {
+        if connection.has_changed().unwrap_or(false) {
+            link = None;
+            connection.borrow_and_update();
+        }
+        if ctx.offline_command(&store, &cmd) { continue; }
         // Sending is never retried blindly (it could go out twice).
         match cmd {
             Cmd::Transmit(built) => {
@@ -1481,6 +1592,10 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
                 Ok(()) => break,
                 Err(e) => {
                     link = None;
+                    if network::interrupted(&e) {
+                        ctx.sync_failure(&e, false, 0);
+                        break;
+                    }
                     if attempt == 1 {
                         ctx.error(format!("{e:#}"));
                     }
@@ -1534,6 +1649,7 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
         }
         _ => {}
     }
+    if !ctx.network.online() { return Ok(()); }
     if link.is_none() {
         *link = Some(Link::open(ctx).await?);
     }
@@ -1541,7 +1657,7 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
     l.ensure_selected(&loc.folder).await?;
     match cmd {
         Cmd::FetchBody(_) | Cmd::Complete(_) => {
-            let body = l.fetch_full(&loc.folder, loc.uid).await?;
+            let body = ctx.network.read(l.fetch_full(&loc.folder, loc.uid)).await?;
             store.store_body(fid, loc.uid, &body)?;
             store.flush()?;
             ctx.send(Event::Body(id));
@@ -1565,7 +1681,8 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
 async fn scheduler(ctx: Ctx, cfg: Config) {
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     loop {
-        match crate::store::outbox::process(&cfg, &ctx.acct, &ctx.paths).await {
+        let mut connection = ctx.network.connected().await;
+        match crate::store::outbox::process(&cfg, &ctx.acct, &ctx.paths, &ctx.network).await {
             Ok(notes) if !notes.is_empty() => {
                 for note in notes {
                     match note {
@@ -1580,7 +1697,7 @@ async fn scheduler(ctx: Ctx, cfg: Config) {
             Ok(_) => {}
             Err(e) => ctx.error(format!("Outbox: {e:#}")),
         }
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::select! { _ = connection.changed() => {}, _ = sleep(Duration::from_secs(30)) => {} }
     }
 }
 
@@ -1588,16 +1705,25 @@ async fn scheduler(ctx: Ctx, cfg: Config) {
 async fn idler(ctx: Ctx, folder: String, kick: UnboundedSender<Kick>) {
     let mut attempt = 0;
     loop {
-        match run_idle(&ctx, &folder, &kick, &mut attempt).await {
+        let mut connection = ctx.network.connected().await;
+        let result = tokio::select! {
+            biased;
+            _ = connection.changed() => { attempt = 0; continue; }
+            result = run_idle(&ctx, &folder, &kick, &mut attempt) => result,
+        };
+        match result {
             Ok(false) => {
                 ctx.status("server has no IDLE; relying on polling");
                 return;
             }
             Ok(true) => {}
+            Err(e) if network::interrupted(&e) => {},
             Err(e) => ctx.status(format!("push for {folder} interrupted: {e:#}")),
         }
-        sleep(backoff(attempt)).await;
-        attempt += 1;
+        tokio::select! {
+            _ = connection.changed() => attempt = 0,
+            _ = sleep(backoff(attempt)) => attempt += 1,
+        }
     }
 }
 
