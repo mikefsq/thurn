@@ -334,6 +334,9 @@ pub struct ViewPrefs {
     /// A desktop notification for new mail in the inboxes (default on).
     #[serde(default = "yes")]
     pub notify: bool,
+    /// Show the All Inboxes unread count on the application icon.
+    #[serde(default = "yes")]
+    pub unread_badge: bool,
     /// Message lines per wheel step. Accepts fractional values. Unset uses the default
     /// step.
     pub message_scroll_lines: Option<f64>,
@@ -345,7 +348,7 @@ fn yes() -> bool {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { default: DefaultView::Clean, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true }
+        ViewPrefs { default: DefaultView::Clean, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true }
     }
 }
 

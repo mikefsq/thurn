@@ -670,6 +670,7 @@ impl Settings {
             self.field(&g, 2, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
             self.field(&g, 3, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
             self.field(&g, 4, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
+            self.field(&g, 5, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
             let g = self.section(&t, "Mail filters");
             self.field(&g, 0, "", "ClamAV attachment scanning", &["filters", "virus"], Kind::FilterToggle, "Require a clean scan before opening or saving attachments");
             self.field(&g, 1, "", "Bogofilter spam filtering", &["filters", "spam"], Kind::FilterToggle, "Check messages for spam");

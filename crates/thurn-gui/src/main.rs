@@ -2,6 +2,7 @@
 //! Uses thurn-core for mail operations and thurn-render for message display.
 
 mod addressbook;
+mod badge;
 mod bulk;
 mod calact;
 mod calendar;
@@ -255,6 +256,7 @@ struct Gui {
     /// Notify only for messages above this inbox ID watermark.
     notified_upto: Cell<i64>,
     notification_pending: Cell<bool>,
+    badge: Rc<badge::Badge>,
     launched: i64,
     synced_inboxes: Vec<i64>,
     /// Negative IDs identify .eml files opened outside the store.
@@ -402,7 +404,8 @@ impl Gui {
             self.reload_rows();
         }
         self.plan_folder_warmup();
-        let unread: i64 = self.folder_list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox")).map(|f| f.unread).sum();
+        let unread = self.folders.inbox_unread();
+        self.badge.update(cfg.view.unread_badge, unread);
         self.window.set_title(Some(&if unread > 0 { format!("thurn — {unread} unread") } else { "thurn".to_string() }));
     }
 
@@ -2522,6 +2525,7 @@ fn build(
         calwin: RefCell::new(None),
         notified_upto: Cell::new(notified_upto),
         launched, synced_inboxes, notification_pending: Cell::new(false),
+        badge: badge::Badge::new(app),
         files: RefCell::new(Default::default()),
         seq: Cell::new(0),
         zoom: Cell::new(st.zoom),

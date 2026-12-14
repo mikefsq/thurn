@@ -123,6 +123,9 @@ impl Gui {
         let old = self.cfg.replace(cfg.clone());
         let accounts_changed = old.accounts != cfg.accounts || old.local != cfg.local;
         let workers_changed = accounts_changed && mail_changed(&old, &cfg);
+        if old.view.unread_badge != cfg.view.unread_badge {
+            self.badge.update(cfg.view.unread_badge, self.folders.inbox_unread());
+        }
         if self.default_view() != cfg.view.default {
             self.apply_default_view(cfg.view.default);
         }
@@ -344,6 +347,35 @@ password="unused"
             drop(w);
             wait(|| window.upgrade().is_none());
             wait(|| view.upgrade().is_none());
+        }
+        g.window.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn unread_badge_tracks_inboxes_and_live_settings() -> anyhow::Result<()> {
+        let (_app, g, mut db, first, second) = test_mailboxes()?;
+        let junk = db.upsert_folder("first", "Spam", None, Some("junk"), true)?;
+        let removed = db.upsert_folder("removed", "INBOX", None, Some("inbox"), true)?;
+        for folder in [first, second, junk, removed] {
+            db.insert_headers(folder, &[store::parse_header(201, b"Subject: New\r\n\r\n", Some(201), 20, 0)])?;
+        }
+        g.reload_folders();
+        wait(|| g.badge.count() == 2);
+        let mut cfg = (*g.cfg()).clone();
+        assert!(!cfg.view.notify);
+        cfg.view.unread_badge = false;
+        g.refresh_settings(cfg.clone(), false);
+        assert_eq!(g.badge.count(), 0);
+        assert_eq!(g.folders.inbox_unread(), 2);
+        cfg.view.unread_badge = true;
+        g.refresh_settings(cfg, false);
+        assert_eq!(g.badge.count(), 2);
+        for (folder, remaining) in [(second, 1), (first, 0)] {
+            db.merge_flags(folder, &[(201, store::SEEN)])?;
+            g.engine.tx.send(Event::Changed(folder))?;
+            wait(|| g.badge.count() == remaining);
         }
         g.window.close();
         Ok(())

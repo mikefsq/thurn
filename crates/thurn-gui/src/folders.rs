@@ -255,6 +255,11 @@ impl FolderPane {
         out
     }
 
+    pub fn inbox_unread(&self) -> i64 {
+        // The empty key identifies the All Inboxes row, even when off screen.
+        self.counts.borrow().get(&[] as &[String]).copied().unwrap_or(0)
+    }
+
     /// Rebuild the tree from depth-ordered nodes while preserving expansion and selection.
     pub fn set(&self, mut nodes: Vec<Node>, collapsed: &HashSet<Vec<String>>, select: Option<&Vec<String>>) {
         // Keep row widgets, keyboard focus and in-progress clicks when only badges change.
