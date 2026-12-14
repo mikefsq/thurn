@@ -293,6 +293,8 @@ struct Gui {
     checks: thurn_core::checks::Background,
     checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dirty_rows: Cell<bool>,
+    // Number of scheduled thread-cache retries and the next GTK deadline.
+    row_retry: Cell<Option<(usize, Instant)>>,
     dirty_folders: Cell<bool>,
     folder_load: Cell<bool>,
     last_folder_load: Cell<Instant>,
@@ -598,6 +600,7 @@ impl Gui {
 
     /// Omit pending moves and resolve explicit navigation on either load path.
     fn load_rows(&self, hide: &[i64], target: Option<i64>) {
+        self.row_retry.set(None);
         self.row_load.borrow_mut().take();
         if !self.pending_removals.take().is_empty() {
             // Never cache a speculative view after leaving the folder.
@@ -642,7 +645,9 @@ impl Gui {
                 if unchanged || (date_order && self.try_refresh_rows()) {
                     stamp.seq = self.seq.get();
                     stamp.count = self.list.total();
-                    stamp.revision = revision.unwrap_or(stamp.revision);
+                    if self.row_retry.get().is_none() {
+                        stamp.revision = revision.unwrap_or(stamp.revision);
+                    }
                     self.count.set_text(&format!("{} messages", stamp.count));
                     self.list_spinner.stop();
                     self.last_reload.set(Instant::now());
@@ -673,23 +678,29 @@ impl Gui {
         true
     }
 
+    fn row_refresh_due(&self) -> Instant {
+        self.row_retry.get().map_or_else(|| self.last_reload.get() + Duration::from_millis(700), |(_, due)| due)
+    }
+
     /// Apply changes since the last list refresh. Rebuild when the current view cannot incorporate
     /// them in place.
     pub(crate) fn refresh_rows(&self) {
         if self.row_load.borrow().is_some() { self.dirty_rows.set(true); return; }
+        if self.row_retry.get().is_some_and(|(_, due)| Instant::now() < due) { return; }
         self.refilling.set(true);
         let ok = self.query().is_empty() && self.try_refresh_rows();
         self.refilling.set(false);
-        if ok {
-            self.show_selected(false);
-        } else {
+        if !ok {
             self.reload_rows();
+        } else if self.row_retry.get().is_none() {
+            self.show_selected(false);
         }
     }
 
     /// Replay changes on both active and recently parked models. The caller
     /// suppresses selection callbacks until all positions are consistent.
     fn try_refresh_rows(&self) -> bool {
+        let retries = self.row_retry.take().map_or(0, |(n, _)| n);
         let pending = self.pending_removals.take();
         if !pending.is_empty() {
             // An offline or rejected move need not write a change-log entry.
@@ -712,7 +723,20 @@ impl Gui {
                     return true;
                 }
                 Ok(None) => {}
-                Err(error) => log::warn!("Refreshing message pages: {error:#}"),
+                Err(error) => {
+                    if self.list.uses_shared_order()
+                        && let Some(delay) = store::browse::thread_patch_retry(&error, retries)
+                    {
+                        // The failed transaction has rolled back. Keep the old
+                        // model and sequence until the next successful refresh.
+                        let due = Instant::now() + delay;
+                        self.row_retry.set(Some((retries + 1, due)));
+                        self.dirty_rows.set(true);
+                        self.wake_at(due);
+                        return true;
+                    }
+                    log::warn!("Refreshing message pages: {error:#}");
+                }
             }
             return false;
         }
@@ -2159,7 +2183,7 @@ impl Gui {
             && !self.folder_load.get() && self.dirty_folders.replace(false) {
             self.reload_folders();
         }
-        if self.last_reload.get().elapsed() > Duration::from_millis(700) && self.dirty_rows.get() {
+        if self.dirty_rows.get() && Instant::now() >= self.row_refresh_due() {
             self.refresh_rows();
         }
         // Sample the actual pane background after GTK draws it.
@@ -2552,6 +2576,7 @@ fn build(
         contacts_generation: Cell::new(0),
         checks, checks_dirty,
         dirty_rows: Cell::new(false),
+        row_retry: Cell::new(None),
         dirty_folders: Cell::new(false),
         folder_load: Cell::new(false),
         last_folder_load: Cell::new(Instant::now()),

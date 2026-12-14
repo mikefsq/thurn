@@ -3,6 +3,7 @@
 mod flat;
 mod membership;
 pub(super) use membership::THREAD_SCHEMA;
+pub use membership::thread_patch_retry;
 mod edits;
 use super::{Row, SEEN, Store};
 use anyhow::Result;
@@ -273,6 +274,10 @@ impl Browse {
         } else {
             view.build_order(scope, hide.is_empty(), query)?;
         }
+        if view.shared {
+            // The visible list retries on GTK's timer. Never wait for a writer here.
+            view.store.db.busy_timeout(std::time::Duration::ZERO)?;
+        }
         view.store
             .db
             .execute_batch("PRAGMA cache_size=-384; PRAGMA temp.cache_size=-128; PRAGMA shrink_memory")?;
@@ -314,13 +319,13 @@ impl Browse {
     }
 
     fn build_order(&mut self, scope: String, cacheable: bool, query: Option<crate::search::Query>) -> Result<()> {
-        let store = &self.store;
         let (folded, publish, restored) = if self.threaded && cacheable {
             self.load_membership(&scope)?
         } else {
             self.create_positions()?;
-            (if self.threaded { build_groups(store, &scope)? } else { 0 }, None, None)
+            (if self.threaded { build_groups(&self.store, &scope)? } else { 0 }, None, None)
         };
+        let store = &self.store;
         let roots = if let Some(n) = restored {
             self.shared = true;
             self.first = store.db.query_row("SELECT coalesce(min(source_pos),1) FROM roots", [], |r| r.get(0))?;

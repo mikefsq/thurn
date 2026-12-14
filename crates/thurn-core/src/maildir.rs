@@ -129,6 +129,42 @@ pub(crate) fn mtime_cache_cutoff() -> i64 {
         .unwrap_or(0)
 }
 
+/// A change to either half of a Maildir invalidates a scan, even if the
+/// other half has a newer mtime or a directory was replaced at the same path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Snapshot([Directory; 2]);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Directory {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    ctime: (i64, i64),
+}
+
+impl Snapshot {
+    pub(crate) fn read(dir: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let read = |sub: &str| {
+            let m = fs::metadata(dir.join(sub)).ok()?;
+            m.is_dir().then(|| Directory {
+                dev: m.dev(), ino: m.ino(),
+                mtime: m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()),
+                ctime: (m.ctime(), m.ctime_nsec()),
+            })
+        };
+        Some(Self([read("cur")?, read("new")?]))
+    }
+
+    pub(crate) fn mtime(self) -> i64 {
+        self.0[0].mtime.max(self.0[1].mtime)
+    }
+
+    pub(crate) fn same_dirs(self, other: Self) -> bool {
+        self.0.iter().zip(other.0).all(|(a,b)| (a.dev, a.ino) == (b.dev, b.ino))
+    }
+}
+
 /// Use the newer directory timestamp to detect membership and flag renames between scans.
 pub fn mtime(dir: &Path) -> i64 {
     ["cur", "new"]

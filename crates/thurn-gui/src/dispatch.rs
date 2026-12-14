@@ -47,7 +47,7 @@ impl Gui {
             include(self.last_folder_load.get() + debounce);
         }
         if self.dirty_rows.get() && self.row_load.borrow().is_none() {
-            include(self.last_reload.get() + debounce);
+            include(self.row_refresh_due());
         }
         if self.checks_dirty.load(Ordering::Acquire) {
             include(self.last_reload.get() + Duration::from_secs(5));

@@ -41,15 +41,49 @@ fn read_listed(path: &Path) -> Result<Vec<u8>> {
     })
 }
 
+/// Keep the WAL transaction read-only while walking the filesystem. Only
+/// differences survive the comparison, not a second copy of the folder.
+#[derive(Default)]
+pub(super) struct ScanPlan {
+    #[cfg(test)]
+    inspected: usize,
+    snapshots: Vec<(PathBuf, maildir::Snapshot)>,
+    deliveries: Vec<Delivery>,
+    partials: Vec<(i64, String)>,
+    flags: Vec<(i64, String, u8)>,
+    pending_flags: Vec<(i64, String, u8)>,
+    removed_pending: Vec<i64>,
+    stamps: Vec<(i64, i64)>,
+    missing: Vec<Missing>,
+    unknown: Vec<(i64, Entry)>,
+    changes: LocalChanges,
+}
+
+struct Delivery {
+    folder: i64,
+    entry: Entry,
+    hash: String,
+    message_id: Option<String>,
+    date: i64,
+    partial: bool,
+}
+
 impl Store {
     /// Reconcile flag renames locally, return moves and deletions for the server, and queue new
     /// deliveries for upload. Skip folders with unchanged cur/ and new/ timestamps.
     pub fn scan(&self, account: &str) -> Result<LocalChanges> {
         let _lock = maildir_lock();
         self.finish_jmap_renames(account)?;
-        for _ in 0..3 {
-            match self.transaction(|s| s.scan_locked(account)) {
+        for attempt in 0..3 {
+            match self.scan_once(account) {
                 Err(e) if e.is::<Changed>() => continue,
+                // The snapshot may have aged while we walked a large folder.
+                // Restart from both the database and filesystem in that case.
+                Err(e) if attempt < 2 && e.downcast_ref::<rusqlite::Error>().is_some_and(|e|
+                    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                ) => {
+                    log::debug!("Maildir scan: index changed during comparison, retry {}", attempt + 1);
+                }
                 result => return result,
             }
         }
@@ -58,8 +92,16 @@ impl Store {
         Ok(LocalChanges::default())
     }
 
-    fn scan_locked(&self, account: &str) -> Result<LocalChanges> {
-        let mut out = LocalChanges::default();
+    fn scan_once(&self, account: &str) -> Result<LocalChanges> {
+        let tx = self.db.unchecked_transaction()?;
+        let plan = self.prepare_scan(account)?;
+        let changes = self.apply_scan(account, plan)?;
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    fn prepare_scan(&self, account: &str) -> Result<ScanPlan> {
+        let mut plan = ScanPlan::default();
         // First sync relinks cached files by UID. Scanning earlier would queue them as uploads.
         let folders: Vec<(i64, String, i64)> = self
             .db
@@ -67,9 +109,6 @@ impl Store {
             .query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
 
-        let mut missing = Vec::new();
-        let mut unknown = Vec::new();
-        let mut snapshots = Vec::new();
         let mut recent = Vec::new();
 
         let cache_before = maildir::mtime_cache_cutoff();
@@ -83,47 +122,81 @@ impl Store {
                 );
                 continue;
             }
-            let now = maildir::mtime(&dir);
-            snapshots.push((dir.clone(), now));
+            let snapshot = maildir::Snapshot::read(&dir).ok_or(Changed)?;
+            let now = snapshot.mtime();
+            plan.snapshots.push((dir.clone(), snapshot));
             let cacheable = now > 0 && now < cache_before;
-            if cacheable && now == last {
+            if self.downloads.lock().unwrap().accounted_for(&self.db, fid, last, snapshot, cacheable) {
+                if cacheable && now != last {
+                    plan.stamps.push((fid, now));
+                }
                 continue;
             }
             let files = maildir::list(&dir)?;
             if !cacheable {
                 recent.push((dir.clone(), files.iter().map(Entry::rel).collect::<HashSet<_>>()));
             }
-            self.inspect_folder(
-                fid,
-                name,
-                files,
-                if cacheable { now } else { 0 },
-                &mut missing,
-                &mut unknown,
-                &mut out,
-            )?;
+            self.inspect_folder(fid, name, files, if cacheable { now } else { 0 }, &mut plan)?;
         }
 
-        if !out.warnings.is_empty() {
-            return Ok(out);
-        }
-
-        let unmatched = self.queue_files(unknown)?;
-        self.pair_moves(account, &mut missing)?;
-        // External clients do not take our SQLite write lock. Discard the whole
-        // snapshot if a directory changed while files were being paired.
-        if !snapshots.iter().all(|(dir, stamp)| maildir::mtime(dir) == *stamp) {
-            return Err(Changed.into());
-        }
-
-        if !missing.is_empty() {
+        if plan.changes.warnings.is_empty() && !plan.missing.is_empty() {
+            // A move into a recently modified folder can share a timestamp.
             for (dir, entries) in recent {
                 let current: HashSet<_> = maildir::list(&dir)?.iter().map(Entry::rel).collect();
                 if current != entries {
                     return Err(Changed.into());
                 }
             }
+            // Confirm missing files weren't renamed to change their flags.
+            let mut checked = HashMap::new();
+            for m in &plan.missing {
+                if let std::collections::hash_map::Entry::Vacant(slot) = checked.entry(m.folder) {
+                    let files = maildir::list(&self.dir(m.folder)?)?;
+                    slot.insert(files.into_iter().map(|e| e.base).collect::<HashSet<_>>());
+                }
+                if checked[&m.folder].contains(&base(&m.file)) {
+                    return Err(Changed.into());
+                }
+            }
         }
+        if plan.changes.warnings.is_empty() {
+            self.read_deliveries(&mut plan)?;
+        }
+        Ok(plan)
+    }
+
+    fn apply_scan(&self, account: &str, plan: ScanPlan) -> Result<LocalChanges> {
+        let stable = || plan.snapshots.iter().all(|(dir, stamp)| maildir::Snapshot::read(dir) == Some(*stamp));
+        if !stable() {
+            return Err(Changed.into());
+        }
+
+        // The first write upgrades this exact snapshot or fails with BUSY.
+        // Never apply a plan to an index modified by another connection.
+        self.apply_scan_edits(&plan)?;
+        let mut out = plan.changes;
+        if !out.warnings.is_empty() {
+            return Ok(out);
+        }
+        let mut missing = plan.missing;
+        // With nothing to reconcile, avoid upgrading a read-only scan just
+        // to run an empty UPDATE on pending. Queued moves still need replay
+        // even when neither directory has changed.
+        if missing.is_empty() && plan.deliveries.is_empty()
+            && !self.db.query_row("SELECT EXISTS(SELECT 1 FROM pending)", [], |r| r.get::<_, bool>(0))?
+        {
+            if !stable() {
+                return Err(Changed.into());
+            }
+            return Ok(out);
+        }
+        let unmatched = self.queue_files(plan.deliveries)?;
+        self.pair_moves(account, &mut missing)?;
+        if !stable() {
+            return Err(Changed.into());
+        }
+        // Relinking can itself rename or remove an orphaned download. Finish
+        // validating the original listing before making those filesystem edits.
         self.relink_or_hold(unmatched, &mut out)?;
         self.db.execute(
             "UPDATE pending SET uploaded = 1 WHERE uploaded = 4 AND folder_id IN (SELECT id FROM folders WHERE account = ?1)",
@@ -134,16 +207,36 @@ impl Store {
         Ok(out)
     }
 
+    fn apply_scan_edits(&self, plan: &ScanPlan) -> Result<()> {
+        for (id, hash) in &plan.partials {
+            self.db.execute("UPDATE messages SET partial_sha256 = ?2 WHERE id = ?1", params![id, hash])?;
+        }
+        for (id, file, flags) in &plan.flags {
+            self.db.execute("UPDATE messages SET file = ?2, flags = ?3 WHERE id = ?1", params![id, file, flags])?;
+        }
+        for (id, file, flags) in &plan.pending_flags {
+            self.db.execute("UPDATE pending SET file = ?2, flags = ?3 WHERE id = ?1", params![id, file, flags])?;
+        }
+        for pid in &plan.removed_pending {
+            self.db.execute("DELETE FROM pending WHERE id = ?1 AND uploaded NOT IN (1, 4)", [pid])?;
+        }
+        for (fid, stamp) in &plan.stamps {
+            self.db.execute("UPDATE folders SET scan_mtime = ?2 WHERE id = ?1", params![fid, stamp])?;
+        }
+        Ok(())
+    }
+
     pub(super) fn inspect_folder(
         &self,
         fid: i64,
         name: String,
         files: Vec<Entry>,
         stamp: i64,
-        missing: &mut Vec<Missing>,
-        unknown: &mut Vec<(i64, Entry)>,
-        out: &mut LocalChanges,
+        plan: &mut ScanPlan,
     ) -> Result<()> {
+        #[cfg(test)]
+        { plan.inspected += 1; }
+        let ScanPlan { missing, unknown, changes: out, .. } = plan;
         let dir = self.dir(fid)?;
         let known: HashMap<String, (i64, u32, String, u8)> = self
             .db
@@ -166,9 +259,11 @@ impl Store {
             .collect();
 
         let mut present = HashSet::new();
+        // Without this index SQLite can walk every message in date order
+        // even when there are no partial downloads anywhere in the profile.
         let legacy_partials: HashSet<i64> = self
             .db
-            .prepare("SELECT id FROM messages WHERE folder_id = ?1 AND body_state = 3 AND partial_sha256 IS NULL")?
+            .prepare("SELECT id FROM messages INDEXED BY messages_partial_bodies WHERE folder_id = ?1 AND body_state = 3 AND partial_sha256 IS NULL")?
             .query_map([fid], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut flag_changes = false;
@@ -178,23 +273,16 @@ impl Store {
             if let Some((id, _, file, flags)) = known.get(&e.base) {
                 if legacy_partials.contains(id) {
                     let hash = sha_hex(&read_listed(&dir.join(e.rel()))?);
-                    self.db
-                        .execute("UPDATE messages SET partial_sha256 = ?2 WHERE id = ?1", params![id, hash])?;
+                    plan.partials.push((*id, hash));
                 }
                 if *file != e.rel() {
                     let new_flags = e.flags() | (flags & !(SEEN | ANSWERED | FLAGGED | DELETED | DRAFT));
-                    self.db.execute(
-                        "UPDATE messages SET file = ?2, flags = ?3 WHERE id = ?1",
-                        params![id, e.rel(), new_flags],
-                    )?;
+                    plan.flags.push((*id, e.rel(), new_flags));
                     flag_changes = true;
                 }
             } else if let Some((pid, file)) = pending.get(&e.base) {
                 if *file != e.rel() {
-                    self.db.execute(
-                        "UPDATE pending SET file = ?2, flags = ?3 WHERE id = ?1",
-                        params![pid, e.rel(), e.flags()],
-                    )?;
+                    plan.pending_flags.push((*pid, e.rel(), e.flags()));
                 }
             } else {
                 unknown.push((fid, e));
@@ -219,8 +307,7 @@ impl Store {
             .collect();
         for (pid, _) in pending.iter().filter(|(b, _)| !present.contains(*b)).map(|(_, v)| v) {
             // An uploaded file still needs its server acknowledgement.
-            self.db
-                .execute("DELETE FROM pending WHERE id = ?1 AND uploaded NOT IN (1, 4)", [pid])?;
+            plan.removed_pending.push(*pid);
         }
         if gone.len() > MASS_DELETE_MIN && gone.len() * 10 > known.len() {
             out.warnings.push(format!(
@@ -233,8 +320,7 @@ impl Store {
         }
         // Mark the folder clean only after all server updates succeed.
         if gone.is_empty() && unknown.len() == unknown_before {
-            self.db
-                .execute("UPDATE folders SET scan_mtime = ?2 WHERE id = ?1", params![fid, stamp])?;
+            plan.stamps.push((fid, stamp));
         }
         for (uid, id) in gone {
             let (hash, file) = self.db.query_row(
@@ -254,15 +340,25 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn queue_files(&self, unknown: Vec<(i64, Entry)>) -> Result<Vec<NewFile>> {
-        let mut unmatched = Vec::new();
-        for (fid, e) in unknown {
+    pub(super) fn read_deliveries(&self, plan: &mut ScanPlan) -> Result<()> {
+        for (fid, e) in plan.unknown.drain(..) {
             let path = self.dir(fid)?.join(e.rel());
             let raw = read_listed(&path)?;
             let sha = sha_hex(&raw);
             let msg = MessageParser::default().parse_headers(&raw[..]);
             let msgid = msg.as_ref().and_then(|m| m.message_id());
             let date = msg.as_ref().and_then(|m| m.date().map(|d| d.to_timestamp())).unwrap_or(0);
+            plan.deliveries.push(Delivery {
+                folder: fid, entry: e, hash: sha, message_id: msgid.map(str::to_owned),
+                date, partial: crate::partial::has_placeholder(&raw),
+            });
+        }
+        Ok(())
+    }
+
+    fn queue_files(&self, deliveries: Vec<Delivery>) -> Result<Vec<NewFile>> {
+        let mut unmatched = Vec::new();
+        for Delivery { folder: fid, entry: e, hash: sha, message_id: msgid, date, partial } in deliveries {
             self.db.execute(
                 "INSERT INTO pending (folder_id, file, sha256, message_id, date, flags) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![fid, e.rel(), sha, msgid, date, e.flags()],
@@ -272,7 +368,7 @@ impl Store {
                 pending: pid,
                 folder: fid,
                 entry: e,
-                partial: crate::partial::has_placeholder(&raw),
+                partial,
             });
         }
         Ok(unmatched)
@@ -341,7 +437,7 @@ impl Store {
     }
 
     fn relink_or_hold(&self, unmatched: Vec<NewFile>, out: &mut LocalChanges) -> Result<()> {
-        let mut relink: HashMap<i64, HashSet<String>> = HashMap::new();
+        let mut relink: HashMap<i64, Vec<Entry>> = HashMap::new();
         let mut partial_files = Vec::new();
         let mut own_files = Vec::new();
         for NewFile {
@@ -378,14 +474,14 @@ impl Store {
                     self.db.execute("DELETE FROM pending WHERE id = ?1", [pid])?;
                     continue;
                 }
-                relink.entry(fid).or_default().insert(e.rel());
+                relink.entry(fid).or_default().push(e.clone());
                 own_files.push((pid, fid, e, partial));
             } else if partial {
                 partial_files.push((pid, fid, e));
             }
         }
         for (fid, files) in relink {
-            self.relink_files(fid, &files)?;
+            self.relink_files(fid, Some(files))?;
         }
         for (pid, fid, e, partial) in own_files {
             // Match downloaded UIDs against their original folder within this account. Other
@@ -439,9 +535,15 @@ impl Store {
 
     fn pending_moves(&self, account: &str, out: &mut LocalChanges) -> Result<()> {
         // Read durable moves on every pass, including when neither directory changed.
+        // Start with the partial index of pending moves. Otherwise SQLite can
+        // walk every message under the writer lock for just one queued upload.
         let mut stmt = self.db.prepare(
-            "SELECT m.folder_id, src.name, m.uid, dest.name, m.file, p.id FROM pending p JOIN messages m ON m.id = p.moved_from
-             JOIN folders src ON src.id = m.folder_id JOIN folders dest ON dest.id = p.folder_id WHERE src.account = ?1 AND m.file IS NOT NULL",
+            "SELECT m.folder_id, src.name, m.uid, dest.name, m.file, p.id
+             FROM pending p
+             CROSS JOIN messages m ON m.id = p.moved_from
+             CROSS JOIN folders src ON src.id = m.folder_id
+             CROSS JOIN folders dest ON dest.id = p.folder_id
+             WHERE p.moved_from IS NOT NULL AND src.account = ?1 AND m.file IS NOT NULL",
         )?;
         for row in stmt
             .query_map([account], |r| {
@@ -483,14 +585,10 @@ impl Store {
         {
             return Ok(()); // A newly discovered folder may contain the destination.
         }
-        let mut observed = HashMap::new();
         for m in missing {
             let dir = self.dir(m.folder)?;
             if !maildir::intact(&dir) {
                 continue;  // A file disappearing mid-scan cannot confirm a deletion.
-            }
-            if let std::collections::hash_map::Entry::Vacant(slot) = observed.entry(m.folder) {
-                slot.insert(maildir::list(&dir)?.into_iter().map(|e| e.base).collect::<HashSet<_>>());
             }
             let file: Option<String> = self
                 .db
@@ -498,12 +596,167 @@ impl Store {
                 .optional()?
                 .flatten();
             if file.as_ref() == Some(&m.file) && !dir.join(&m.file).try_exists()? {
-                let base = base(&m.file);
-                if !observed[&m.folder].contains(&base) {
-                    out.deleted.push((m.folder, m.name, m.uid));
-                }
+                out.deleted.push((m.folder, m.name, m.uid));
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, time::{Duration, SystemTime}};
+
+    const RAW: &[u8] = b"Subject: delivery\r\n\r\ntest message";
+
+    fn fixture() -> Result<(tempfile::TempDir, Paths, Store, i64, PathBuf)> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths { data_dir: tmp.path().into(), config_file: tmp.path().join("config.toml") };
+        let mut store = Store::open(&paths)?;
+        let fid = store.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        store.set_folder_state(fid, FolderState { uidvalidity: 1, ..Default::default() })?;
+        let dir = store.dir(fid)?;
+        for sub in ["new", "cur"] {
+            fs::File::open(dir.join(sub))?.set_modified(SystemTime::now() - Duration::from_secs(10))?;
+        }
+        store.scan("a")?;
+        store.insert_headers(fid, &[
+            parse_header(1, RAW, Some(1), RAW.len() as u32, 0),
+            parse_header(2, RAW, Some(2), RAW.len() as u32, SEEN),
+        ])?;
+        Ok((tmp, paths, store, fid, dir))
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn own_deliveries_skip_comparison_but_external_edits_do_not() -> Result<()> {
+        let (_tmp, _paths, store, fid, dir) = fixture()?;
+        store.store_body(fid, 1, RAW)?;
+        store.store_body(fid, 2, RAW)?; // same bytes, hard-linked into cur/
+        let plan = store.prepare_scan("a")?;
+        assert_eq!(plan.inspected, 0);
+        assert!(plan.unknown.is_empty() && plan.deliveries.is_empty());
+        store.scan("a")?;
+        assert!(store.uploads("a")?.is_empty());
+
+        let e = maildir::list(&dir)?.into_iter().find(|e| e.uid() == Some(1)).unwrap();
+        maildir::rename(&dir, &e, &e.with_flags(FLAGGED))?;
+        fs::write(dir.join("new/external"), b"Subject: External\r\n\r\nfrom elsewhere")?;
+        let changes = store.scan("a")?;
+        assert_eq!(changes.flagged, [fid]);
+        assert!(changes.deleted.is_empty());
+        assert_eq!(store.uploads("a")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn flag_changes_across_connections_skip_folder_comparison() -> Result<()> {
+        let (_tmp, paths, mut sync, fid, dir) = fixture()?;
+        let ui = Store::open(&paths)?;
+        sync.store_body(fid, 1, RAW)?;
+        let id = sync.ids_for_uids(fid, &[1])?[0];
+        ui.set_flag(id, SEEN, true)?;
+        ui.set_flag(id, FLAGGED, true)?;
+        ui.set_flag(id, FLAGGED, false)?;
+        assert_eq!(sync.prepare_scan("a")?.inspected, 0);
+        assert_eq!(sync.prepare_scan("a")?.inspected, 0);
+        assert_eq!(sync.merge_flags(fid, &[(1, 0)])?, [(1, SEEN, 0)]);
+        sync.mark_synced(fid, &[1])?;
+        sync.merge_flags(fid, &[(1, SEEN | FLAGGED)])?;
+        assert_eq!(sync.prepare_scan("a")?.inspected, 0);
+
+        // An external rename right after our own edit is still reconciled.
+        ui.set_flag(id, SEEN, false)?;
+        let e = maildir::list(&dir)?.pop().unwrap();
+        maildir::rename(&dir, &e, &e.with_flags(ANSWERED))?;
+        assert_eq!(sync.scan("a")?.flagged, [fid]);
+        assert_eq!(sync.row(id)?.unwrap().flags, ANSWERED);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn rolled_back_flag_change_forces_reconciliation() -> Result<()> {
+        let (_tmp, paths, sync, fid, _dir) = fixture()?;
+        let ui = Store::open(&paths)?;
+        sync.store_body(fid, 1, RAW)?;
+        let id = sync.ids_for_uids(fid, &[1])?[0];
+        sync.scan("a")?;
+        let tx = ui.db.unchecked_transaction()?;
+        ui.set_flag(id, SEEN, true)?;
+        tx.rollback()?;
+        assert_eq!(sync.scan("a")?.flagged, [fid]);
+        assert_eq!(sync.row(id)?.unwrap().flags, SEEN);
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_external_changes_force_a_full_scan() -> Result<()> {
+        let (_tmp, _paths, store, fid, dir) = fixture()?;
+        store.store_body(fid, 1, RAW)?;
+        let e = maildir::list(&dir)?.pop().unwrap();
+        fs::remove_file(dir.join(e.rel()))?;
+        fs::write(dir.join("new/local"), b"Subject: separate delivery\r\n\r\nother")?;
+        store.store_body(fid, 2, RAW)?;
+        let changes = store.scan("a")?;
+        assert_eq!(changes.deleted, [(fid, "INBOX".into(), 1)]);
+        assert_eq!(store.uploads("a")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn uncommitted_delivery_needs_reconciliation() -> Result<()> {
+        let (_tmp, _paths, store, fid, dir) = fixture()?;
+        let tx = store.db.unchecked_transaction()?;
+        store.store_body(fid, 1, RAW)?;
+        tx.rollback()?;
+        assert_eq!(maildir::list(&dir)?.len(), 1);
+        let plan = store.prepare_scan("a")?;
+        assert_eq!(plan.inspected, 1);
+        assert_eq!(plan.deliveries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_scan_does_not_request_the_writer() -> Result<()> {
+        let (_tmp, paths, store, _fid, _dir) = fixture()?;
+        let other = Store::open(&paths)?;
+        store.db.busy_timeout(Duration::ZERO)?;
+        other.transaction(|_| {
+            let changes = store.scan("a")?;
+            assert!(changes.deleted.is_empty() && changes.moved.is_empty() && changes.flagged.is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn planning_releases_the_writer_and_rejects_stale_results() -> Result<()> {
+        let (_tmp, paths, store, _fid, dir) = fixture()?;
+        let other = Store::open(&paths)?;
+        other.db.busy_timeout(Duration::ZERO)?;
+        fs::write(dir.join("new/external"), RAW)?;
+        let tx = store.db.unchecked_transaction()?;
+        let plan = store.prepare_scan("a")?;
+        assert_eq!(plan.deliveries.len(), 1);
+        // This write would fail immediately if comparison held the writer lock.
+        other.set_state("a", "test", Some("changed"))?;
+        let err = store.apply_scan("a", plan).err().expect("stale WAL snapshot");
+        assert_eq!(err.downcast_ref::<rusqlite::Error>().unwrap().sqlite_error_code(),
+                   Some(rusqlite::ErrorCode::DatabaseBusy));
+        tx.rollback()?;
+        assert!(store.uploads("a")?.is_empty());
+
+        let tx = store.db.unchecked_transaction()?;
+        let plan = store.prepare_scan("a")?;
+        fs::rename(dir.join("cur"), dir.join("old"))?;
+        fs::create_dir(dir.join("cur"))?;
+        let err = store.apply_scan("a", plan).err().expect("replacement directory");
+        assert!(err.is::<Changed>());
+        tx.rollback()?;
+        store.scan("a")?;
+        assert_eq!(store.uploads("a")?.len(), 1);
         Ok(())
     }
 }

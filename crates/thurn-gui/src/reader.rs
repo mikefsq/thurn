@@ -159,20 +159,16 @@ impl Request {
         let checks = if self.file.is_some() {
             Ok(checks::Report::default())
         } else {
-            store.load_checks(self.row.id).and_then(|cached| match cached {
-                Some(c) => Ok(c),
-                // Sender checks use outer headers and attachment filenames.
-                None if opened.display.is_none() && !sealed => {
+            let evaluate = || {
+                // Always check the outer message, even for decrypted previews.
+                if opened.display.is_none() && !sealed {
                     checks::evaluate_parsed(&store, &self.cfg, &self.history, self.row.id, msg.as_ref())
+                } else {
+                    checks::evaluate(&store, &self.cfg, &self.history, self.row.id, raw)
                 }
-                None => checks::evaluate(
-                    &store,
-                    &self.cfg,
-                    &self.history,
-                    self.row.id,
-                    raw,
-                ),
-            })
+            };
+            checks::cached(&store, &self.cfg, self.row.id, evaluate)
+                .and_then(|cached| cached.map_or_else(evaluate, Ok))
         };
         self.check()?;
         let special = store.folder_special(self.row.folder_id)?;

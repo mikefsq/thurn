@@ -10,6 +10,7 @@ pub mod maintenance;
 pub(crate) mod rename;
 pub(crate) mod deletion;
 mod scan;
+mod downloads;
 mod sent_actions;
 
 macro_rules! action_bits {
@@ -528,6 +529,7 @@ impl MailMove {
 }
 
 pub struct Store {
+    downloads: downloads::Shared,
     db: Connection,
     calendar_changed: std::cell::Cell<bool>,
     /// Parsed draft headers by content hash, shared by list and search refreshes.
@@ -706,7 +708,7 @@ impl Store {
         let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         check_schema(&db, false)?;
         let roots = paths.mail_roots();
-        Ok(Self { db, calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
+        Ok(Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
     }
 
     /// A list worker may publish reusable thread membership. Ordinary readers
@@ -718,7 +720,7 @@ impl Store {
         check_schema(&db, false)?;
         db.busy_timeout(std::time::Duration::from_millis(100))?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: RefCell::new(paths.mail_roots()), invites: paths.invites() })
     }
 
@@ -734,7 +736,7 @@ impl Store {
     /// Use an existing index without touching any Maildirs or starting migrations.
     fn index_only(paths: &Paths, db: Connection) -> Result<Self> {
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: Default::default(), invites: paths.invites() })
     }
 
@@ -772,7 +774,7 @@ impl Store {
         }
         initialize_schema(&mut db)?;
         let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
-        let s = Self { db, calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
+        let s = Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
         if maintain_mail {
             s.move_mail(paths)?;
             s.resume_jmap_renames()?;
@@ -1259,10 +1261,10 @@ impl Store {
     /// Relink cached files by filename UID and Message-ID after rebuild. Fall back to Message-ID
     /// when JMAP or Graph local UIDs have changed.
     pub fn relink(&self, folder: i64) -> Result<usize> {
-        self.transaction(|s| s.relink_files(folder, &HashSet::new()))
+        self.transaction(|s| s.relink_files(folder, None))
     }
 
-    fn relink_files(&self, folder: i64, candidates: &HashSet<String>) -> Result<usize> {
+    fn relink_files(&self, folder: i64, candidates: Option<Vec<Entry>>) -> Result<usize> {
         let dir = self.dir(folder)?;
         // Resends and mailing lists can produce distinct messages with identical Message-IDs.
         let mut unlinked: HashMap<String, Vec<(i64, u32, u8)>> = HashMap::new();
@@ -1279,22 +1281,26 @@ impl Store {
                 }
             }
         }
-        // Linked files and pending files awaiting a content match already have an owner.
-        let in_use: HashSet<String> = self
-            .db
-            .prepare("SELECT file FROM messages WHERE folder_id = ?1 AND file IS NOT NULL
-                      UNION ALL SELECT file FROM pending WHERE folder_id = ?1")?
-            .query_map([folder], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
-            .filter(|f| !candidates.contains(f))
-            .map(|f| Entry::parse("cur", f.split_once('/').map_or(&f[..], |(_, n)| n)).base)
-            .collect();
+        let files = if let Some(entries) = candidates {
+            // The scan already excluded files owned by a message or queued
+            // delivery. Do not walk the directory again with the writer held.
+            entries
+        } else {
+            let in_use: HashSet<String> = self
+                .db
+                .prepare("SELECT file FROM messages WHERE folder_id = ?1 AND file IS NOT NULL
+                          UNION ALL SELECT file FROM pending WHERE folder_id = ?1")?
+                .query_map([folder], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
+                .map(|f| Entry::parse("cur", f.split_once('/').map_or(&f[..], |(_, n)| n)).base)
+                .collect();
+            let mut files = maildir::list(&dir)?;
+            files.retain(|e| !in_use.contains(&e.base));
+            files
+        };
         let mut linked = 0;
-        for e in maildir::list(&dir)? {
+        for e in files {
             let Some(_) = e.uid() else { continue };  // External deliveries are indexed by the Maildir scan.
-            if in_use.contains(&e.base) {
-                continue;
-            }
             let path = dir.join(e.rel());
             let raw = match std::fs::read(&path) {
                 Ok(raw) => raw,
@@ -1370,6 +1376,7 @@ impl Store {
                 let (sub, name) = file.split_once('/').unwrap_or(("cur", file));
                 let from = Entry::parse(if sub == "new" { "new" } else { "cur" }, name);
                 let to = from.with_flags(merged);
+                self.downloads.lock().unwrap().expect_file(&tx, folder, &dir, id, Some(&from), &to);
                 if maildir::rename(&dir, &from, &to).is_ok() {
                     tx.execute("UPDATE messages SET file = ?2 WHERE id = ?1", params![id, to.rel()])?;
                 }
@@ -1489,6 +1496,7 @@ impl Store {
             let (sub, name) = f.split_once('/').unwrap_or(("cur", f));
             let from = Entry::parse(if sub == "new" { "new" } else { "cur" }, name);
             let to = from.with_flags(new);
+            self.downloads.lock().unwrap().expect_file(&self.db, folder, &dir, id, Some(&from), &to);
             if let Err(e) = maildir::rename(&dir, &from, &to) {
                 // A previous attempt may have renamed the file before its SQLite commit.
                 if e.kind() != std::io::ErrorKind::NotFound || !dir.join(to.rel()).is_file() { return Err(e.into()); }
@@ -1644,6 +1652,7 @@ impl Store {
             let sha = sha_hex(raw);
             let entry = maildir::new_entry(date, &sha, uid, flags);
             let dir = self.dir(folder)?;
+            self.downloads.lock().unwrap().expect_file(&self.db, folder, &dir, id, None, &entry);
             maildir::deliver_download(&dir, &entry, raw, None)?;
             if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
                 let _ = std::fs::remove_file(dir.join(old));
@@ -1672,6 +1681,7 @@ impl Store {
 
         let entry = maildir::new_entry(date, &sha, uid, flags);
         let twin = self.same_content(&sha)?;
+        self.downloads.lock().unwrap().expect_file(&self.db, folder, &dir, id, None, &entry);
         maildir::deliver_download(&dir, &entry, raw, twin.as_deref())?;
         if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
             let _ = std::fs::remove_file(dir.join(old));
@@ -2874,27 +2884,44 @@ impl Store {
         )? as u64)
     }
 
-    pub fn save_checks(&self, id: i64, r: &crate::checks::Report) -> Result<()> {
+    fn encode_findings(r: &crate::checks::Report) -> String {
         let findings: Vec<String> = r.findings.iter().map(|f| {
             let tag = if f.bogofilter_spam { ":bogofilter" } else { "" };
             format!("{}{tag}\t{}", f.level, f.text.replace(['\n', '\t'], " "))
         }).collect();
+        findings.join("\n")
+    }
+
+    pub fn save_checks(&self, id: i64, r: &crate::checks::Report) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO checks (message, level, findings, new_sender) VALUES (?1, ?2, ?3, ?4)",
-            params![id, r.level, findings.join("\n"), r.new_sender],
+            "INSERT OR REPLACE INTO checks (message, level, findings, new_sender, auth_version) VALUES (?1, ?2, ?3, ?4, 1)",
+            params![id, r.level, Self::encode_findings(r), r.new_sender],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_legacy_checks(&self, id: i64, r: &crate::checks::Report) -> Result<()> {
+        // Don't resurrect a cache entry invalidated by a concurrent scan or spam correction.
+        self.db.execute(
+            "UPDATE checks SET level=?2, findings=?3, new_sender=?4, auth_version=1 WHERE message=?1 AND auth_version=0",
+            params![id, r.level, Self::encode_findings(r), r.new_sender],
         )?;
         Ok(())
     }
 
     /// The stored check results of a message, if it was checked.
     pub fn load_checks(&self, id: i64) -> Result<Option<crate::checks::Report>> {
-        let row: Option<(u8, String, bool)> = self
+        Ok(self.versioned_checks(id)?.map(|(report, _)| report))
+    }
+
+    pub(crate) fn versioned_checks(&self, id: i64) -> Result<Option<(crate::checks::Report, i64)>> {
+        let row: Option<(u8, String, bool, i64)> = self
             .db
-            .query_row("SELECT level, findings, new_sender FROM checks WHERE message = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            .query_row("SELECT level, findings, new_sender, auth_version FROM checks WHERE message = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()?;
-        Ok(row.map(|(level, text, new_sender): (u8, String, bool)| crate::checks::Report {
+        Ok(row.map(|(level, text, new_sender, version)| (crate::checks::Report {
             level,
             new_sender,
             findings: text
@@ -2902,7 +2929,7 @@ impl Store {
                 .filter_map(|l| l.split_once('\t'))
                 .map(|(tag, text)| crate::checks::Finding::from_cache(tag, text))
                 .collect(),
-        }))
+        }, version)))
     }
 
     /// Messages with a local copy but no checks yet: (id, sender, date), newest first.
@@ -3496,6 +3523,9 @@ fn update_schema(db: &Connection) -> Result<()> {
     }
     if !has("calendars", "components")? {
         db.execute_batch("ALTER TABLE calendars ADD COLUMN components TEXT NOT NULL DEFAULT ''")?;
+    }
+    if !has("checks", "auth_version")? {
+        db.execute_batch("ALTER TABLE checks ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 0")?;
     }
     if !has("checks", "new_sender")? {
         db.execute_batch(
@@ -4467,12 +4497,9 @@ mod tests {
         }
         let only_new: Vec<_> = listed.iter().filter(|e| !maildir::is_own_file(e)).cloned().collect();
         for files in [listed, only_new] {
-            let err = s
-                .transaction(|s| {
-                    let (mut missing, mut unknown, mut out) = (Vec::new(), Vec::new(), LocalChanges::default());
-                    s.inspect_folder(inbox, "INBOX".into(), files, 0, &mut missing, &mut unknown, &mut out)?;
-                    s.queue_files(unknown).map(drop)
-                })
+            let mut plan = scan::ScanPlan::default();
+            let err = s.inspect_folder(inbox, "INBOX".into(), files, 0, &mut plan)
+                .and_then(|()| s.read_deliveries(&mut plan))
                 .unwrap_err();
             assert!(err.is::<scan::Changed>(), "{err:#}");
         }
@@ -5035,6 +5062,37 @@ mod tests {
         assert_eq!(ids(&s, 10)?, vec![three]);
         s.db.execute("DELETE FROM folders WHERE id=?1", [folder])?;
         assert_eq!(s.db.query_row("SELECT count(*) FROM pending_checks", [], |r| r.get::<_, i64>(0))?, 0);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn graph_refreshes_old_authentication_once_on_open() -> Result<()> {
+        use crate::checks::{self, Trust};
+        let mut cfg: crate::config::Config = toml::from_str(r#"
+            [[account]]
+            name = "a"
+            [[account.identity]]
+            address = "me@example.org"
+            [account.graph]
+            receive = true
+            [account.auth]
+            method = "oauth2"
+            provider = "microsoft"
+        "#)?;
+        let (mut s, dir) = temp_store("graph-checks");
+        let f = s.upsert_folder("a", "INBOX", Some("/"), None, true)?;
+        let raw = b"Authentication-Results: mx.microsoft.com 1; spf=pass smtp.mailfrom=ledger.example;\r\n dkim=pass header.d=ledger.example;dmarc=pass action=none header.from=ledger.example;compauth=pass reason=100\r\nFrom: Alice <a@ledger.example>\r\nSubject: test\r\n\r\nhi";
+        add(&mut s, f, 5, raw, SEEN);
+        let id = s.ids_for_uids(f, &[5])?[0];
+        s.db.execute("INSERT INTO checks(message,level,findings) VALUES (?1,0,'')", [id])?;
+        assert_eq!(checks::trust_for(&cfg.accounts[0]), Trust::Exchange);
+        let report = checks::get(&s, &cfg, &Default::default(), id, raw)?;
+        assert!(report.findings.iter().any(|f| f.text.contains("DMARC pass for ledger.example")));
+        assert_eq!(checks::cached(&s, &cfg, id, || panic!("unexpected refresh"))?, Some(report));
+        cfg.accounts[0].trusted_auth = Some("mx.example.org".into());
+        assert_eq!(checks::trust_for(&cfg.accounts[0]), Trust::Server("mx.example.org".into()));
         drop(s);
         std::fs::remove_dir_all(dir)?;
         Ok(())

@@ -1839,7 +1839,22 @@ mod tests {
             signals.borrow_mut().clear();
             let mut reply = parse_header(152, raw, Some(152), 100, 0);
             reply.refs = "older newer".into();
+            // Message 151 still precedes the thread until the patch commits.
+            let thread = list.lines().line(1).unwrap();
+            assert!(thread.open);
             writer.insert_headers(other, &[reply])?;
+            writer.transaction(|_| {
+                let err = list.refresh_paged(seq).expect_err("active writer");
+                assert!(store::browse::thread_patch_retry(&err, 0).is_some());
+                settle();
+                assert!(signals.borrow().is_empty());
+                assert_eq!(list.selected().unwrap().id, distant);
+                let retained_thread = list.lines().line(1).unwrap();
+                assert_eq!(retained_thread.row.id, thread.row.id);
+                assert!(retained_thread.open);
+                assert_eq!(adj.value(), before);
+                Ok(())
+            })?;
             let seq = list.refresh_paged(seq)?.expect("live shared order");
             settle();
             assert!(list.uses_shared_order());

@@ -23,6 +23,9 @@ pub fn trust_for(acct: &Account) -> Trust {
     if let Some(t) = &acct.trusted_auth {
         return if t.eq_ignore_ascii_case("exchange") { Trust::Exchange } else { Trust::Server(t.to_ascii_lowercase()) };
     }
+    if acct.receives_graph() {
+        return Trust::Exchange;
+    }
     let host = acct
         .imap
         .as_ref()
@@ -278,21 +281,25 @@ fn trusted_results(msg: &mail_parser::Message, trust: &Trust) -> Option<Vec<Auth
     let mut all = vec![];
     let mut found = false;
     for h in msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case("Authentication-Results")) {
-        let v = match h.value() {
-            HeaderValue::Text(t) => t.to_string(),
-            _ => continue,
+        let HeaderValue::Text(v) = h.value() else {
+            if matches!(trust, Trust::Exchange) { return None; }
+            continue;
         };
-        let (id, results) = parse_ar(&v);
+        let (id, results) = parse_ar(v);
         let ours = match (trust, &id) {
             (Trust::Server(suffix), Some(id)) => id == suffix || id.ends_with(&format!(".{suffix}")),
             (Trust::Exchange, None) => true,
+            (Trust::Exchange, Some(id)) => id == "mx.microsoft.com",
             _ => false,
         };
+        // Exchange reports all methods together, with either no authserv-id
+        // or "mx.microsoft.com 1". Never supplement it from upstream headers.
+        if matches!(trust, Trust::Exchange) {
+            return ours.then_some(results);
+        }
         if ours {
             found = true;
             all.extend(results);
-        } else if matches!(trust, Trust::Exchange) {
-            break;  // Exchange prepends its own verdict above headers received with the message.
         }
     }
     found.then_some(all)
@@ -622,10 +629,34 @@ pub fn start_background(book: crate::contacts::Book, paths: &crate::Paths, dirty
 
 /// Reuse cached findings when available and persist newly computed results.
 pub fn get(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, id: i64, raw: &[u8]) -> anyhow::Result<Report> {
-    match store.load_checks(id)? {
+    match cached(store, cfg, id, || evaluate(store, cfg, history, id, raw))? {
         Some(r) => Ok(r),
         None => run(store, cfg, history, id, raw),
     }
+}
+
+/// Older Graph and Exchange reports missed Microsoft authentication results.
+/// Refresh them on access using the already loaded message. Avoid a bulk
+/// invalidation that would queue every attachment-heavy message for backfill.
+pub fn cached(
+    store: &crate::store::Store,
+    cfg: &crate::config::Config,
+    id: i64,
+    evaluate: impl FnOnce() -> anyhow::Result<Report>,
+) -> anyhow::Result<Option<Report>> {
+    let Some((report, version)) = store.versioned_checks(id)? else { return Ok(None) };
+    if version == 0
+        && let Some(account) = store.account_of(id)?
+        && cfg.account(&account).is_ok_and(|a| trust_for(a) == Trust::Exchange)
+    {
+        let report = evaluate()?;
+        // A read-only preview or another writer must not block display.
+        if let Err(e) = store.refresh_legacy_checks(id, &report) {
+            log::debug!("could not cache refreshed sender checks: {e}");
+        }
+        return Ok(Some(report));
+    }
+    Ok(Some(report))
 }
 
 /// Check a stored message and remember the result (for the list and search).
@@ -758,6 +789,22 @@ mod tests {
         let fail = "Authentication-Results: mx2.mailhost.example; dkim=fail; dmarc=fail header.from=shop.example";
         let r = check(&msg(&format!("{fail}\r\nFrom: Studio Shop <service@shop.example>")), &trust, &History::default(), seen(3));
         assert_eq!((r.findings[0].tone, r.level), (Tone::Bad, 3));
+    }
+
+    #[test]
+    fn exchange_trusts_only_its_own_first_result() {
+        let sender = |headers: &str| {
+            let raw = msg(&format!("{headers}\r\nFrom: Alice <a@ledger.example>"));
+            verified_sender(&MessageParser::default().parse(&raw[..]).unwrap(), &Trust::Exchange)
+        };
+        let pass = "Authentication-Results: mx.microsoft.com 1;\r\n dmarc=pass action=none header.from=ledger.example";
+        assert_eq!(sender(pass).as_deref(), Some("a@ledger.example"));
+        assert_eq!(sender(&pass.replace("mx.microsoft.com 1", "MX.MICROSOFT.COM")).as_deref(), Some("a@ledger.example"));
+        assert_eq!(sender(&pass.replace("mx.microsoft.com", "other.mx.microsoft.com")), None);
+        assert_eq!(sender(&pass.replace("ledger.example", "different.example")), None);
+        assert_eq!(sender(&format!("Authentication-Results: mx.google.com; spf=none\r\n{pass}")), None);
+        assert_eq!(sender(&format!("Authentication-Results: mx.microsoft.com 1; spf=none\r\n{pass}")), None);
+        assert_eq!(sender(&format!("Authentication-Results: spf=none\r\n{pass}")), None);
     }
 
     #[test]

@@ -6,6 +6,30 @@ use super::{Browse, SortKey, build_groups, edits::Edit, ids};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
+use std::time::Duration;
+
+fn busy_reason(error: &anyhow::Error) -> Option<&'static str> {
+    let rusqlite::Error::SqliteFailure(code, _) = error.downcast_ref::<rusqlite::Error>()? else {
+        return None;
+    };
+    match code.extended_code {
+        rusqlite::ffi::SQLITE_BUSY => Some("SQLITE_BUSY (5)"),
+        rusqlite::ffi::SQLITE_BUSY_SNAPSHOT => Some("SQLITE_BUSY_SNAPSHOT (517)"),
+        _ => None,
+    }
+}
+
+/// Delay before replaying from the last committed list position. The caller
+/// must release the entire read snapshot before waiting or trying again.
+pub fn thread_patch_retry(error: &anyhow::Error, retries: usize) -> Option<Duration> {
+    let reason = busy_reason(error)?;
+    let Some(&ms) = [25, 75, 200].get(retries) else {
+        log::debug!("Thread cache: {reason} after {retries} retries, rebuilding privately");
+        return None;
+    };
+    log::debug!("Thread cache: {reason}, retry {} in {ms} ms", retries + 1);
+    Some(Duration::from_millis(ms))
+}
 
 pub(in crate::store) const THREAD_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS thread_views(
@@ -177,6 +201,10 @@ impl Browse {
         if !matches!(result, Ok(Some(_))) {
             db.execute_batch("ROLLBACK TO patch_order; RELEASE patch_order")?;
             if let Err(err) = result {
+                if busy_reason(&err).is_some() {
+                    // Retrying inside this snapshot can never fix BUSY_SNAPSHOT.
+                    return Err(err);
+                }
                 log::debug!("Falling back to a private thread order: {err}");
             }
             return Ok(None);
@@ -207,7 +235,31 @@ impl Browse {
         ).unwrap_or(false)
     }
 
-    pub(super) fn load_membership(&self, scope: &str) -> Result<(usize, Option<Publish>, Option<usize>)> {
+    pub(super) fn load_membership(&mut self, scope: &str) -> Result<(usize, Option<Publish>, Option<usize>)> {
+        // Initial opens run on the list worker. Re-read both watermarks and
+        // the published generation, including arrivals during the backoff.
+        let mut retries = 0;
+        loop {
+            let error = match self.load_membership_once(scope, true) {
+                Err(err) if busy_reason(&err).is_some() => err,
+                result => return result,
+            };
+            self.store.db.execute_batch("ROLLBACK")?;
+            let delay = thread_patch_retry(&error, retries);
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+            self.store.db.execute_batch("BEGIN")?;
+            self.seq = self.store.change_seq()?;
+            self.revision = self.store.folder_revision(&self.folders)?;
+            if delay.is_none() {
+                return self.load_membership_once(scope, false);
+            }
+            retries += 1;
+        }
+    }
+
+    fn load_membership_once(&self, scope: &str, patch: bool) -> Result<(usize, Option<Publish>, Option<usize>)> {
         let db = &self.store.db;
         let cached: Option<(i64, i64, Option<i64>)> = db.query_row(
             "SELECT v.id,v.seq,o.revision FROM thread_views v
@@ -223,7 +275,7 @@ impl Browse {
             if changed.is_empty() && let Some(n) = self.reuse_order(view, prior)? {
                 return Ok((self.store.folder_count(&self.folders)?.saturating_sub(n), None, Some(n)));
             }
-            if !changed.is_empty() && self.sort == SortKey::Date && !db.is_readonly(rusqlite::MAIN_DB)?
+            if patch && !changed.is_empty() && self.sort == SortKey::Date && !db.is_readonly(rusqlite::MAIN_DB)?
                 && let Some((n, first, _)) = self.saved_order(view, prior, "Date")?
                 && self.patch_order(view, n as usize, first, &changed, self.seq, self.revision)?.is_some()
             {
@@ -395,6 +447,71 @@ mod tests {
         Paths,
         store::{Store, browse::SortKey, parse_header},
     };
+
+    #[test]
+    fn thread_patch_replays_after_busy_and_stale_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths {
+            data_dir: dir.path().into(),
+            config_file: dir.path().join("config.toml"),
+        };
+        let mut writer = Store::open(&paths)?;
+        let folder = writer.upsert_folder("a", "INBOX", None, None, true)?;
+        let make = |uid| parse_header(uid, b"Subject: Test\r\n\r\n", Some(uid as i64), 20, 1);
+        let open = || Browse::new(Store::open_browser(&paths)?, &[folder], true, None, &[]);
+        writer.insert_headers(folder, &[make(1)])?;
+        drop(open()?);
+        let mut view = open()?;
+        assert!(view.shared);
+        let original = view.snapshot();
+        writer.insert_headers(folder, &[make(2)])?;
+
+        // A concurrent writer has the WAL write lock. The old view must
+        // still be usable while GTK waits, with no read transaction pinned.
+        writer.transaction(|_| {
+            let err = view.refresh_since(original.0, &HashSet::new()).err().expect("busy writer");
+            assert_eq!(busy_reason(&err), Some("SQLITE_BUSY (5)"));
+            assert!(thread_patch_retry(&err, 0).is_some());
+            assert!(thread_patch_retry(&err, 3).is_none());
+            assert!(view.store.db.is_autocommit());
+            assert_eq!(view.snapshot(), original);
+            assert_eq!(view.root_page(0, 1)?[0].id, 1);
+            Ok(())
+        })?;
+
+        // This time another delivery commits between reading the change log
+        // and attempting the write. The old snapshot cannot be upgraded.
+        let tx = view.store.db.unchecked_transaction()?;
+        assert!(view.order_available());
+        let seq = view.store.change_seq()?;
+        let revision = view.store.folder_revision(&[folder])?;
+        writer.insert_headers(folder, &[make(3)])?;
+        let err = view.patch_live_order(&HashSet::from([2]), seq, revision).err().expect("stale snapshot");
+        assert_eq!(busy_reason(&err), Some("SQLITE_BUSY_SNAPSHOT (517)"));
+        assert!(thread_patch_retry(&err, 1).is_some());
+        tx.rollback()?;
+        assert_eq!(view.snapshot(), original);
+        let (next, _, splice) = view.refresh_since(original.0, &HashSet::new())?.expect("live patch");
+        assert!(splice.is_some());
+        assert_eq!(next, writer.change_seq()?);
+        assert_eq!(view.root_page(0, 3)?.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 2, 1]);
+        assert_eq!(open()?.snapshot(), view.snapshot());
+        assert!(view.order_available());
+
+        // Sustained contention on an initial open must still yield a full
+        // private list, without invalidating the currently visible order.
+        writer.insert_headers(folder, &[make(4)])?;
+        writer.transaction(|_| {
+            let private = open()?;
+            assert!(!private.shared);
+            assert_eq!(private.messages, 4);
+            assert_eq!(private.root_page(0, 1)?[0].id, 4);
+            assert!(view.order_available());
+            Ok(())
+        })?;
+        assert!(open()?.shared);
+        Ok(())
+    }
 
     #[test]
     fn shared_date_repairs_keep_positions_and_rollback_distant_changes() -> Result<()> {
