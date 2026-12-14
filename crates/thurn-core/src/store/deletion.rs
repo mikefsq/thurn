@@ -1,0 +1,319 @@
+//! Keep a committed tombstone until both SQLite and config.toml agree.
+//! No database write transaction spans a recursive filesystem deletion.
+use super::{Store, local, lock_account, rename, sha_hex};
+use crate::{Paths, accounts};
+use anyhow::{Context, Result, ensure};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::ErrorKind,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+struct Plan {
+    original: String,
+    updated: String,
+    local: bool,
+    purge: bool,
+    cache: Option<Cache>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cache {
+    path: PathBuf,
+    parent_inode: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Derive the deletion target from the still-verified configuration on each
+// attempt. A saved filename alone must never authorize recursive removal.
+fn managed(paths: &Paths, key: &str) -> Result<Option<PathBuf>> {
+    let (mut locations, archives) = paths.mail_locations()?;
+    let Some(path) = locations.remove(key) else {
+        return Ok(None);
+    };
+    local::protect_archives(&path, &archives)?;
+    for other in locations.values() {
+        ensure!(
+            !local::overlaps(&path, other)?,
+            "Cannot purge a Maildir that overlaps another account."
+        );
+    }
+    Ok(Some(path))
+}
+
+impl Cache {
+    fn capture(paths: &Paths, key: &str) -> Result<Option<Self>> {
+        let Some(path) = managed(paths, key)? else {
+            return Ok(None);
+        };
+        let Some(meta) = metadata(&path)? else {
+            return Ok(None);
+        };
+        ensure!(meta.is_dir(), "Cannot purge a linked or invalid Maildir.");
+        let path = path.canonicalize()?;
+        let parent = path.parent().context("Missing Maildir parent")?;
+        let parent_inode = fs::metadata(parent)?.ino();
+        Ok(Some(Self {
+            path,
+            parent_inode,
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }))
+    }
+
+    fn remove(
+        &self,
+        store: &Store,
+        paths: &Paths,
+        key: &str,
+        id: Uuid,
+        marked: bool,
+    ) -> Result<()> {
+        let configured = paths
+            .mail_locations()?
+            .0
+            .remove(key)
+            .context("The Maildir is no longer configured.")?;
+        let parent = configured
+            .parent()
+            .context("Missing Maildir parent")?
+            .canonicalize()?;
+        let dir = fs::File::open(&parent)?;
+        ensure!(
+            parent.join(configured.file_name().context("Missing Maildir name")?) == self.path
+                && dir.metadata()?.ino() == self.parent_inode,
+            "Maildir location changed. Check the original drive."
+        );
+        // After detaching, only the unique hidden directory can be removed.
+        // In particular, never recursively delete a newly created original path.
+        let detached = parent.join(format!(".thurn-purge-{id}"));
+        if marked {
+            if metadata(&detached)?.is_none() {
+                managed(paths, key)?;
+                let m =
+                    fs::symlink_metadata(&self.path).context("Cannot find the original Maildir")?;
+                ensure!(
+                    m.is_dir()
+                        && m.ino() == self.inode
+                        && (m.ctime(), m.ctime_nsec()) == self.changed,
+                    "The Maildir changed after removal was requested. Refusing to delete it."
+                );
+                local::rename_new(&self.path, &detached)
+                    .context("Cannot detach the Maildir for deletion")?;
+            }
+            dir.sync_all()?;
+            #[cfg(test)]
+            super::checkpoint("renamed_for_deletion");
+            store.db.execute(
+                "UPDATE pending_deletions SET phase='detached' WHERE id=?1",
+                [id.to_string()],
+            )?;
+        }
+        #[cfg(test)]
+        super::checkpoint("detached");
+        if let Some(m) = metadata(&detached)? {
+            ensure!(
+                m.is_dir() && m.ino() == self.inode,
+                "The detached Maildir was replaced."
+            );
+            local::protect_archives(&detached, &paths.mail_locations()?.1)?;
+            fs::remove_dir_all(&detached).context("Cannot finish deleting the detached Maildir")?;
+        }
+        dir.sync_all()?;
+        Ok(())
+    }
+}
+
+pub(crate) fn remove(
+    paths: &Paths,
+    key: &str,
+    original: &str,
+    updated: &str,
+    local: bool,
+    purge: bool,
+) -> Result<Option<&'static str>> {
+    if purge {
+        managed(paths, key)?;
+    }
+    let store = Store::open_index(paths, purge)?;
+    store.db.pragma_update(None, "synchronous", "FULL")?;
+    let _location = rename::location_lock(paths, true)?;
+    let _account = lock_account(&paths.data_dir, key)?.context("Maildir is being indexed.")?;
+    let _outbox = store.lock_outbox_for_removal(paths, key)?;
+    let id = Uuid::new_v4();
+    let plan = Plan {
+        original: sha_hex(original.as_bytes()),
+        updated: sha_hex(updated.as_bytes()),
+        local,
+        purge,
+        cache: if purge {
+            Cache::capture(paths, key)?
+        } else {
+            None
+        },
+    };
+    // Detach has no filesystem work. Keep its index rollback and the
+    // publication record in the same transaction.
+    let phase = if purge { "marked" } else { "cleared" };
+    store.transaction(|s| {
+        ensure!(
+            s.state(key, "mail_move")?.is_none(),
+            "Finish moving the Maildir before removing this account."
+        );
+        ensure!(
+            fs::read_to_string(&paths.config_file)? == original,
+            "Settings changed. Try removing the account again."
+        );
+        if !purge {
+            s.forget_account(key)?;
+        }
+        s.db.execute(
+            "INSERT INTO pending_deletions(id, account, plan, phase) VALUES (?1,?2,?3,?4)",
+            params![id.to_string(), key, serde_json::to_string(&plan)?, phase],
+        )?;
+        #[cfg(test)]
+        super::checkpoint("before_delete_commit");
+        Ok(())
+    })?;
+    #[cfg(test)]
+    super::checkpoint("marked");
+    plan.finish(&store, paths, key, id, phase)
+        .context("Account marked for removal. Restart Thurn to finish deletion.")
+}
+
+impl Plan {
+    fn finish(
+        &self,
+        store: &Store,
+        paths: &Paths,
+        key: &str,
+        id: Uuid,
+        phase: &str,
+    ) -> Result<Option<&'static str>> {
+        let mut text = fs::read_to_string(&paths.config_file)?;
+        if phase != "published" {
+            let cleared = phase == "cleared";
+            let hash = sha_hex(text.as_bytes());
+            ensure!(
+                hash == self.original || (cleared && hash == self.updated),
+                "Settings changed during removal. Restore the matching config.toml and restart Thurn."
+            );
+            let updated = if hash == self.original {
+                accounts::without_account_text(&text, key)?
+            } else {
+                text.clone()
+            };
+            ensure!(
+                sha_hex(updated.as_bytes()) == self.updated,
+                "Removal settings no longer match."
+            );
+            accounts::validate_text(&updated)?;
+            if !cleared {
+                if self.purge && !self.local {
+                    if let Some(cache) = &self.cache {
+                        cache.remove(store, paths, key, id, phase == "marked")?;
+                    }
+                    store.purge_outbox_files(paths, key)?;
+                }
+                #[cfg(test)]
+                super::checkpoint("purged");
+                store.transaction(|s| {
+                    s.forget_account(key)?;
+                    s.db.execute(
+                        "UPDATE pending_deletions SET phase='cleared' WHERE id=?1",
+                        [id.to_string()],
+                    )?;
+                    #[cfg(test)]
+                    super::checkpoint("before_index_commit");
+                    Ok(())
+                })?;
+                #[cfg(test)]
+                super::checkpoint("index_cleared");
+            }
+            ensure!(
+                fs::read_to_string(&paths.config_file)? == text,
+                "Settings changed during account removal."
+            );
+            if updated != text {
+                accounts::write_config(&paths.config_file, &updated)?;
+                text = updated;
+            }
+            fs::File::open(
+                paths
+                    .config_file
+                    .parent()
+                    .context("Missing configuration directory")?,
+            )?
+            .sync_all()?;
+            #[cfg(test)]
+            super::checkpoint("delete_settings");
+            store.db.execute(
+                "UPDATE pending_deletions SET phase='published' WHERE id=?1",
+                [id.to_string()],
+            )?;
+        }
+        if !self.local
+            && let Some(warning) = accounts::credentials::after_removal(paths, key, &text)
+        {
+            return Ok(Some(warning));
+        }
+        #[cfg(test)]
+        super::checkpoint("delete_credentials");
+        store.db.execute(
+            "DELETE FROM pending_deletions WHERE id=?1",
+            [id.to_string()],
+        )?;
+        Ok(None)
+    }
+}
+
+/// The caller holds the exclusive profile lock. Never open the normal store
+/// here, since startup would otherwise try to relocate a deleted Maildir.
+pub(super) fn resume(store: &Store, paths: &Paths) -> Result<(bool, Option<&'static str>)> {
+    let mut query = store.db.prepare(
+        "SELECT id, account, plan, phase FROM pending_deletions ORDER BY phase='published'",
+    )?;
+    let rows = query
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut resumed = false;
+    let mut retry = None;
+    for (id, key, plan, phase) in rows {
+        let plan: Plan = serde_json::from_str(&plan)?;
+        let _locks = if phase != "published" {
+            resumed = true;
+            Some((
+                rename::location_lock(paths, true)?,
+                lock_account(&paths.data_dir, &key)?.context("Maildir is being indexed.")?,
+                store.lock_outbox_for_removal(paths, &key)?,
+            ))
+        } else {
+            None
+        };
+        retry = plan
+            .finish(store, paths, &key, Uuid::parse_str(&id)?, &phase)?
+            .or(retry);
+    }
+    Ok((resumed, retry))
+}
