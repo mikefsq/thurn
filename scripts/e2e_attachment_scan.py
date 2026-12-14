@@ -25,6 +25,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # Hold the second verdict until the parent verifies that the first file opens.
     scanner.write_text("""#!/bin/sh
 while IFS= read -r file; do
+    /bin/cat "$file" >> "$THURN_HOME/submitted"
+    echo >> "$THURN_HOME/submitted"
     case "$(/bin/cat "$file")" in
         infected) echo "$file: Test-Signature FOUND";;
         wait) while [ ! -e "$THURN_HOME/continue" ]; do /bin/sleep 0.05; done; echo "$file: OK";;
@@ -52,13 +54,15 @@ done
     folder = home / "data/mail/test/INBOX"
     folder.mkdir(parents=True, exist_ok=True)
 
-    def seed(i, payload):
+    def seed(i, payload, *siblings):
         msg = EmailMessage()
         msg["From"] = "sender@example.org"
         msg["Subject"] = f"scan-{i}"
         msg["Message-ID"] = f"<{i}@example.org>"
         msg.set_content("Attachment")
         msg.add_attachment(payload, maintype="application", subtype="octet-stream", filename=f"{i}.bin")
+        for n, part in enumerate(siblings, 2):
+            msg.add_attachment(part, maintype="application", subtype="octet-stream", filename=f"{i}-{n}.bin")
         raw = msg.as_bytes(policy=SMTP)
         (folder / str(i)).write_bytes(raw)
         db.execute("""INSERT INTO messages(id,folder_id,uid,date,received,sender,recipients,subject,
@@ -75,11 +79,31 @@ done
     def save(i, allowed):
         run("attachments", f"{i}@example.org", "--save", "1", str(home / "saved"), expect_success=allowed)
 
+    # Listing, opening and saving must never submit anything to ClamAV.
+    # An explicit scan checks every decoded attachment without the envelope.
+    seed(7, b"first", b"second")
+    log = home / "submitted"
+    run("attachments", "7@example.org")
     save(1, False)
+    save(7, False)
+    run("attachments", "7@example.org", "--open", "1", expect_success=False)
+    assert not log.exists() and not (home / "saved").exists()
+    assert db.execute("SELECT count(*) FROM malware_scans").fetchone() == (0,)
+    with config.open("a") as f:
+        f.write("batch_mib=0\n")
+    run("check", "--message", "7@example.org")
+    save(7, True)
+    assert (home / "saved/7.bin").read_bytes() == b"first"
+    run("attachments", "7@example.org", "--save", "2", str(home / "saved"))
+    assert (home / "saved/7-2.bin").read_bytes() == b"second"
+    assert log.read_bytes() == b"first\nsecond\n"
+    assert db.execute("SELECT count(*) FROM malware_scans").fetchone() == (1,)
+
+    config.write_text(config.read_text().replace("batch_mib=0", "batch_mib=500"))
     with subprocess.Popen([CLI, "check", "--message", "1@example.org"], env=env) as worker:
         try:
             for _ in range(100):
-                if db.execute("SELECT count(*) FROM malware_scans").fetchone()[0]:
+                if log.read_bytes().endswith(b"wait\n"):
                     break
                 time.sleep(.05)
             save(1, True)
@@ -91,9 +115,21 @@ done
     assert db.execute("SELECT virus FROM filters WHERE message=2").fetchone() == ("Test-Signature",)
     seed(4, b"fail")
     seed(5, b"separate")
-    with config.open("a") as f:
-        f.write("batch_mib=0\n")
+    config.write_text(config.read_text().replace("batch_mib=500", "batch_mib=0"))
     run("check", "--message", "5@example.org")
+    assert log.read_bytes() == b"first\nsecond\nclean\nwait\ninfected\nseparate\n"
+    # An infected sibling blocks even a clean first file, with one cached verdict.
+    seed(6, b"benign", b"infected", b"third")
+    run("check", "--message", "6@example.org")
+    save(6, False)
+    assert not (home / "saved/6.bin").exists()
+    assert db.execute("SELECT virus FROM filters WHERE message=6").fetchone() == ("Test-Signature",)
+    assert log.read_bytes().endswith(b"benign\ninfected\nthird\n")
+    seed(8, b"one", b"fail")
+    run("check", "--message", "8@example.org", expect_success=False)
+    save(8, False)
+    assert not (home / "saved/8.bin").exists()
+    assert not db.execute("SELECT 1 FROM malware_scans WHERE digest=(SELECT sha256 FROM messages WHERE id=8)").fetchone()
     # Changing message bytes invalidates the previous clean verdict.
     body = folder / "5"
     changed = body.read_bytes().replace(b"scan-5", b"changed-5")
@@ -101,6 +137,10 @@ done
     db.execute("UPDATE messages SET sha256=? WHERE id=5", (hashlib.sha256(changed).hexdigest(),))
     db.commit()
     save(5, False)
+    assert log.read_bytes().endswith(b"one\nfail\n")
+    run("check", "--message", "5@example.org")
+    save(5, True)
+    assert log.read_bytes().endswith(b"one\nfail\nseparate\n")
     save(4, False)
     run("check", "--message", "4@example.org", expect_success=False)
     save(4, False)
@@ -148,4 +188,4 @@ done
     with config.open("a") as f:
         f.write('virus="off"\n')
     save(4, True)
-    print("Attachment scan gates and early release passed.")
+    print("Explicit attachment scans, manual batches and access checks passed.")

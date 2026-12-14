@@ -142,11 +142,7 @@ pub fn mark_folder_read(store: &Store, paths: &Paths, cfg: &Config, account: &st
     let local = cfg.local.iter().find(|l| l.name == account);
     let _lock = local.map(|l| lock_local(paths, l)).transpose()?;
     let folder = store.folder_named(account, name)?.with_context(|| format!("no folder {name} in {account}"))?;
-    let ids = store.unread_in(folder)?;
-    for id in &ids {
-        store.set_flag(*id, crate::store::SEEN, true)?;
-    }
-    Ok(ids.len())
+    store.mark_folder_read(folder)
 }
 
 pub(crate) async fn apply<R: Remote>(remote: &mut R, store: &mut Store, account: &str, id: i64, target: &Target) -> Result<String> {

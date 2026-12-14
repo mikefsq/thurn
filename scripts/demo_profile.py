@@ -140,7 +140,8 @@ url = "http://127.0.0.1:1/"
                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)""", (fid,uid,stamp,stamp,sender,msg["From"].addresses[0].addr_spec,
                         str(msg["To"]),subject,msgid," ".join(refs),len(raw),seen,seen,file,hashlib.sha256(raw).hexdigest())).lastrowid
                     fields = (mid,subject,sender,str(msg["To"]),"")
-                    db.execute("INSERT INTO fts(rowid,subject,sender,recipients,attachments,body) VALUES(?,?,?,?,?,?)", fields+(body,))
+                    db.execute("INSERT INTO fts(rowid,subject,sender,recipients,attachments) VALUES(?,?,?,?,?)", fields)
+                    db.execute("INSERT INTO fts_body(rowid,body) VALUES(?,?)", (mid,body))
                     db.execute("INSERT INTO fts_sub(rowid,subject,sender,recipients,attachments) VALUES(?,?,?,?,?)", fields)
             base = f"http://127.0.0.1:1/{account}/"
             book = db.execute("INSERT INTO books(account,url,name) VALUES(?,?,?)",

@@ -733,7 +733,7 @@ password="unused"
     }
 
     #[tokio::test]
-    async fn accepted_copy_survives_rebuild_and_cleanup_retries_without_submission() {
+    async fn accepted_copy_survives_restart_and_cleanup_retries_without_submission() {
         let (_dir, paths, cfg, store, _) = fixture();
         let draft = draft(&cfg);
         let saved = draft.build_unchecked().unwrap();
@@ -749,10 +749,6 @@ password="unused"
                 "UPDATE outbox SET state='accepted', file_sent=1, route='Smtp', sent_id=?1",
                 [&outgoing.message_id],
             )
-            .unwrap();
-        store
-            .db
-            .pragma_update(None, "user_version", super::super::SCHEMA_VERSION - 2)
             .unwrap();
         drop(store);
         let store = Store::open(&paths).unwrap();

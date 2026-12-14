@@ -458,8 +458,13 @@ pub struct Seen {
 
 /// Run the offline checks on a message.
 pub fn check(raw: &[u8], trust: &Trust, history: &History, seen: Seen) -> Report {
+    let mime = crate::attachments::PreviewMime::for_checks(raw);
+    let Some(msg) = MessageParser::default().parse(mime.raw()) else { return Report::default() };
+    check_parsed(&msg, trust, history, seen)
+}
+
+fn check_parsed(msg: &mail_parser::Message, trust: &Trust, history: &History, seen: Seen) -> Report {
     let seen_before = seen.address;
-    let Some(msg) = MessageParser::default().parse(raw) else { return Report::default() };
     let Some((name, from)) = msg.header("From").and_then(addr_of) else { return Report::default() };
     let from_l = from.to_ascii_lowercase();
     let from_domain = from_l.rsplit_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
@@ -467,7 +472,7 @@ pub fn check(raw: &[u8], trust: &Trust, history: &History, seen: Seen) -> Report
     let from_site = site(&from_domain);
     let mut f = vec![];
 
-    authentication(&msg, trust, &from_site, &mut f);
+    authentication(msg, trust, &from_site, &mut f);
 
     if let Some(n) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         let nl = n.to_lowercase();
@@ -525,7 +530,7 @@ pub fn check(raw: &[u8], trust: &Trust, history: &History, seen: Seen) -> Report
         f.push(found(1, format!("Replies to this email go to {rt}, a webmail address, not to {from_site}")));
     }
 
-    attachments(&msg, &mut f);
+    attachments(msg, &mut f);
 
     // Distinguish a new address from an entirely unfamiliar domain.
     let mut new_sender = false;
@@ -559,40 +564,24 @@ impl Background {
 }
 
 /// Check previously unexamined messages in the background, newest first.
-pub fn start_background(cfg: &crate::config::Config, paths: &crate::Paths, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Background {
-    let (mut cfg, paths) = (cfg.clone(), paths.clone());
+pub fn start_background(book: crate::contacts::Book, paths: &crate::Paths, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Background {
+    let paths = paths.clone();
     let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reload = changed.clone();
     let worker = std::thread::spawn(move || {
-        let startup_id = crate::store::Store::open(&paths).and_then(|s| s.latest_message_id()).unwrap_or(i64::MAX);
         std::thread::park_timeout(std::time::Duration::from_secs(5));  // Give startup and initial sync priority over background checks.
-        let mut history = None;
-        let mut built = std::time::Instant::now();
         loop {
             reload.store(false, std::sync::atomic::Ordering::Release);
             let pass = (|| -> anyhow::Result<usize> {
-                let current = crate::config::Config::load_for_setup(&paths.config_file)?;
-                if current.accounts != cfg.accounts || current.dav != cfg.dav { history = None; }
-                cfg = current;
                 let store = crate::store::Store::open(&paths)?;
-                if history.is_none() || built.elapsed() > std::time::Duration::from_secs(3600) {
-                    history = Some(crate::checks::History::from_contacts(&crate::contacts::load(&store, &cfg)?));
-                    built = std::time::Instant::now();
-                }
-                // local spam / virus filters first: their verdicts go into the checks
-                let filters = crate::filters::Filters::detect(&cfg, &paths);
-                if filters.autoscan(&cfg) {
-                    match filters.scan_batch(&store, None, startup_id, cfg.filters.batch_mib.unwrap_or(500)) {
-                        Ok(n) if n > 0 => dirty.store(true, std::sync::atomic::Ordering::Relaxed),
-                        Err(e) => log::warn!("attachment scan: {e:#}"),
-                        _ => {}
-                    }
-                }
+                let (cfg, history) = book.refresh(&store, &paths)?;
+                // Only spam classification runs on arrival. Attachment scans require a user action.
+                let filters = crate::filters::Filters::spam_only(&cfg, &paths);
                 while !reload.load(std::sync::atomic::Ordering::Acquire) && crate::filters::pass(&store, &filters, 200)? == 200 {}
                 let mut done = 0;
                 loop {
                     if reload.load(std::sync::atomic::Ordering::Acquire) { return Ok(done); }
-                    let n = crate::checks::backfill(&store, &cfg, history.as_ref().unwrap(), 300)?;
+                    let n = crate::checks::backfill(&store, &cfg, &history, 300)?;
                     done += n;
                     if n > 0 {
                         dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -634,11 +623,18 @@ pub fn run(store: &crate::store::Store, cfg: &crate::config::Config, history: &H
 /// Compute the report without waiting for a database writer. The desktop can
 /// display an unchecked message immediately; background backfill caches it.
 pub fn evaluate(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, id: i64, raw: &[u8]) -> anyhow::Result<Report> {
+    let mime = crate::attachments::PreviewMime::for_checks(raw);
+    let msg = MessageParser::default().parse(mime.raw());
+    evaluate_parsed(store, cfg, history, id, msg.as_ref())
+}
+
+/// Use the outer message for authentication, even when the preview is decrypted.
+pub fn evaluate_parsed(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, id: i64,
+                       msg: Option<&mail_parser::Message>) -> anyhow::Result<Report> {
     let account = store.account_of(id)?.unwrap_or_default();
     let trust = cfg.account(&account).map(trust_for).unwrap_or(Trust::Unknown);
-    let msg = MessageParser::default().parse_headers(raw);
-    let from = msg.as_ref().and_then(|m| m.header("From")).and_then(addr_of).map(|(_, a)| a);
-    let date = msg.as_ref().and_then(|m| m.date()).map(|d| d.to_timestamp()).unwrap_or(i64::MAX);
+    let from = msg.and_then(|m| m.header("From")).and_then(addr_of).map(|(_, a)| a);
+    let date = msg.and_then(|m| m.date()).map(|d| d.to_timestamp()).unwrap_or(i64::MAX);
     let seen = match &from {
         Some(a) => Seen {
             address: Some(store.count_from(a, date)?),
@@ -649,7 +645,7 @@ pub fn evaluate(store: &crate::store::Store, cfg: &crate::config::Config, histor
         },
         None => Seen::default(),
     };
-    let mut report = check(raw, &trust, history, seen);
+    let mut report = msg.map(|msg| check_parsed(msg, &trust, history, seen)).unwrap_or_default();
     for f in crate::filters::findings(store, id)? {
         report.level = report.level.max(f.level);
         report.findings.push(f);

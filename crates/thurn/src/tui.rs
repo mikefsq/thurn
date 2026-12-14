@@ -341,10 +341,7 @@ struct App {
     /// Calendar / Contacts actions still running after their screen closed;
     /// their results go to the status line.
     background: Vec<crate::calendar_tui::Jobs>,
-    /// Address book for completion and when it was built.
-    contacts_cache: Option<(Instant, crate::compose_tui::Book)>,
-    /// Sender history for message checks, built from the address book.
-    history: Option<(usize, std::rc::Rc<thurn_core::checks::History>)>,
+    contacts: thurn_core::contacts::Book,
     /// Set by the background checker when it stored new results.
     checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Text width of the preview pane (set when drawn).
@@ -409,8 +406,7 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
         background: vec![],
         send_after_unlock: None,
         preview_w: 80,
-        contacts_cache: None,
-        history: None,
+        contacts: Default::default(),
         checks_dirty: Default::default(),
         unlock: None,
         fetch_keys: None,
@@ -433,8 +429,8 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
     };
     app.reload_folders()?;
     app.load_ui_state();
-    let _ = app.contacts();
-    thurn_core::checks::start_background(&app.cfg, &app.paths, app.checks_dirty.clone());
+    app.contacts.reload(&app.paths);
+    thurn_core::checks::start_background(app.contacts.clone(), &app.paths, app.checks_dirty.clone());
     app.reload_rows()?;
     app.select(0)?;
 
@@ -1188,7 +1184,7 @@ impl App {
         // Use outer headers for checks even when the displayed body was decrypted.
         let mut verified = None;
         if let Some(r) = raw.as_deref() {
-            let history = self.history();
+            let history = self.contacts.history();
             match thurn_core::checks::get(&self.store, &self.cfg, &history, row.id, r) {
                 Ok(c) => {
                     for f in c.findings {
@@ -1212,11 +1208,12 @@ impl App {
             Some(p) if same => p.choice,
             _ => self.cfg.view.default.choice().0,
         };
-        let body = match shown {
-            Some(raw) if !sealed => thurn_render::render_message(raw, width as usize, choice),
+        let mime = shown.map(thurn_core::attachments::PreviewMime::for_index);
+        let body = match &mime {
+            Some(mime) if !sealed => thurn_render::render_message(mime.raw(), width as usize, choice),
             _ => thurn_render::Shown::default(),
         };
-        let (lines, switch_line) = render_message(&row, shown, &report, sealed, &self.folder_label(row.folder_id), &body, verified.as_deref());
+        let (lines, switch_line) = render_message(&row, mime.as_ref(), &report, sealed, &self.folder_label(row.folder_id), &body, verified.as_deref());
         let (scroll, shown_at) = match (&self.preview, same) {
             (Some(p), true) => (p.scroll, p.shown_at),
             _ => (0, Instant::now()),
@@ -1464,7 +1461,7 @@ impl App {
             KeyCode::Char('z') if on_message => self.toggle_fold(),
             KeyCode::Char('A') => self.accounts = Some(0),
             KeyCode::Char('C') => self.calendar = Some(crate::calendar_tui::CalendarView::new(&self.cfg, &self.paths)),
-            KeyCode::Char('P') => self.people = Some(crate::contacts_tui::ContactsView::new(&self.cfg, &self.paths)),
+            KeyCode::Char('P') => self.people = Some(crate::contacts_tui::ContactsView::new(&self.cfg, &self.paths, self.contacts.clone())),
             KeyCode::Char('q') | KeyCode::Char('c') if (k.code == KeyCode::Char('q') || ctrl) && !self.detached.is_empty() && !self.quit_armed => {
                 self.quit_armed = true;
                 (self.status, self.error) = ("A send or save is still running; quitting now could lose it. Press q again to quit anyway.".into(), true);
@@ -1504,7 +1501,7 @@ impl App {
 
     fn act_on(&mut self, row: &Row, target: thurn_core::actions::Target) {
         let Some(acct) = self.account_of(row.folder_id) else { return };
-        self.engine.send(&acct, Cmd::Act { id: row.id, target });
+        self.engine.send(&acct, Cmd::Act { id: row.id, source: row.folder_id, target });
         if let Some(i) = self.rows.iter().position(|r| r.id == row.id) {
             self.rows.remove(i);
         }
@@ -1637,7 +1634,8 @@ impl App {
                 Some(Overlay::Links { items, sel })
             }
             Overlay::Attach { id, items, mut sel } => {
-                if matches!(k.code, KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('o')) && items[sel].on_server {
+                if matches!(k.code, KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('o')) && (items[sel].on_server
+                    || (self.cfg.filters.virus != thurn_core::config::FilterMode::Off && items.iter().any(|a| a.on_server))) {
                     if let Some(loc) = self.store.location(id)? {
                         self.engine.send(&loc.account, Cmd::Complete(id));
                     }
@@ -1690,7 +1688,7 @@ impl App {
         };
         let mut d = thurn_core::compose::Draft::new(&self.cfg, &account)?;
         d.to = vec![to];
-        let contacts = self.contacts();
+        let contacts = self.contacts.clone();
         self.composer = Some(crate::compose_tui::ComposeView::new(&self.cfg, d, None, None, contacts));
         Ok(())
     }
@@ -1703,7 +1701,7 @@ impl App {
             return Ok(());
         };
         let Some(mode) = mode else {
-            let contacts = self.contacts();
+            let contacts = self.contacts.clone();
             self.composer = Some(crate::compose_tui::ComposeView::new(&self.cfg, Draft::new(&self.cfg, &account)?, None, None, contacts));
             return Ok(());
         };
@@ -1740,46 +1738,12 @@ impl App {
         };
         match draft {
             Ok(d) => {
-                let contacts = self.contacts();
+                let contacts = self.contacts.clone();
                 self.composer = Some(crate::compose_tui::ComposeView::new(&self.cfg, d, Some(OriginalMessage { account, folder_role, raw }), kind, contacts));
             }
             Err(e) => (self.status, self.error) = (format!("{e:#}"), true),
         }
         Ok(())
-    }
-
-    /// Rebuild stale completion data in the background so opening the editor never waits for an
-    /// index scan.
-    fn contacts(&mut self) -> crate::compose_tui::Book {
-        let fresh = self.contacts_cache.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(600));
-        if !fresh {
-            let book: crate::compose_tui::Book = Default::default();
-            let (fill, paths, cfg) = (book.clone(), self.paths.clone(), self.cfg.clone());
-            std::thread::spawn(move || {
-                let list = Store::open(&paths).and_then(|s| thurn_core::contacts::load(&s, &cfg)).unwrap_or_else(|e| {
-                    log::warn!("address book: {e:#}");
-                    vec![]
-                });
-                let _ = fill.set(list);
-            });
-            self.contacts_cache = Some((Instant::now(), book));
-        }
-        self.contacts_cache.as_ref().unwrap().1.clone()
-    }
-
-    /// Sender history for the checks (empty until the address book is ready).
-    fn history(&mut self) -> std::rc::Rc<thurn_core::checks::History> {
-        let book = self.contacts();
-        let key = std::sync::Arc::as_ptr(&book) as usize;
-        match (&self.history, book.get()) {
-            (Some((k, h)), _) if *k == key => h.clone(),
-            (_, Some(list)) => {
-                let h = std::rc::Rc::new(thurn_core::checks::History::from_contacts(list));
-                self.history = Some((key, h.clone()));
-                h
-            }
-            _ => std::rc::Rc::new(Default::default()),
-        }
     }
 
     fn compose_outcome(&mut self, o: crate::compose_tui::Outcome) {
@@ -1882,8 +1846,7 @@ impl App {
         self.engine = Engine::start(&cfg, &self.paths, tx, false)?;
         self.rx = rx;
         self.cfg = cfg;
-        self.history = None;
-        self.contacts_cache = None;
+        self.contacts.reload(&self.paths);
         self.preview = None;
         self.accounts = self.accounts.map(|s| s.min(self.account_count().saturating_sub(1)));
         self.status = "config reloaded".into();
@@ -2404,7 +2367,7 @@ impl App {
 #[allow(clippy::too_many_arguments)]
 fn render_message(
     row: &Row,
-    raw: Option<&[u8]>,
+    mime: Option<&thurn_core::attachments::PreviewMime<'_>>,
     security: &[(Tone, String)],
     locked: bool,
     mailbox: &str,
@@ -2413,7 +2376,7 @@ fn render_message(
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let (body, html, both) = (&shown.rendered, shown.html, shown.both);
     let label = |k: &str| Span::styled(format!("{k:<9}"), Style::new().fg(Color::DarkGray));
-    let Some(raw) = raw else {
+    let Some(mime) = mime else {
         return (vec![
             Line::from(vec![label("From:"), Span::raw(row.sender.clone())]),
             Line::from(vec![label("Subject:"), Span::styled(row.subject.clone(), Style::new().add_modifier(Modifier::BOLD))]),
@@ -2421,6 +2384,7 @@ fn render_message(
             Line::styled("fetching message…", Style::new().fg(Color::DarkGray)),
         ], None);
     };
+    let raw = mime.raw();
     let Some(msg) = MessageParser::default().parse(raw) else {
         return (vec![Line::raw("(unreadable message)")], None);
     };
@@ -2474,12 +2438,12 @@ fn render_message(
         ));
     }
     // Ciphertext cannot supply attachment metadata before decryption.
-    for a in msg.attachments().filter(|a| !locked && !a.is_content_type("message", "external-body")) {
+    for (a, item) in msg.attachments().filter(|a| !locked && !a.is_content_type("message", "external-body")).zip(mime.attachments(&msg)) {
         let name = a.attachment_name().unwrap_or("(unnamed)");
         let is_invite = a.is_content_type("text", "calendar") || name.to_ascii_lowercase().ends_with(".ics");
         let note = if is_invite { "  — calendar invite, queued for your calendar (not answered)" } else { "" };
         lines.push(Line::styled(
-            format!("📎 {name} ({} KB){note}", a.len().div_ceil(1024)),
+            format!("📎 {name} ({} KB){note}", item.size.div_ceil(1024)),
             Style::new().fg(if is_invite { Color::Magenta } else { Color::Blue }),
         ));
     }

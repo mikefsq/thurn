@@ -83,8 +83,6 @@ pub struct MessageList {
     pub context: ContextFn,
     pub drag: DragFn,
     pub selection: gtk::MultiSelection,
-    /// Store visible rows as plain data and create GTK objects only when requested.
-    lines: model::RowModel,
     /// The column sorted by, and ascending.
     sort: Rc<std::cell::Cell<Option<(SortKey, bool)>>>,
     /// (key, column) in display order.
@@ -125,12 +123,8 @@ fn human_size(n: i64) -> String {
     }
 }
 
-/// The tags a line has, in the configured order: (index, color).
-fn tags_of(item: &Item, tags: &[(String, String, String)]) -> Vec<(usize, String)> {
-    let mine: Vec<&str> = item.row.keywords.split_whitespace().collect();
-    tags.iter().enumerate().filter(|(_, (k, _, _))| mine.contains(&k.as_str())).map(|(i, (_, c, _))| (i, c.clone())).collect()
-}
-
+mod cells;
+use cells::{Style, dim, label_column, mailbox_column, status_column, subject_column, unread};
 mod row_object;
 use row_object::{RowObject, bind_cell};
 mod paged;
@@ -179,7 +173,7 @@ fn summarize(root: &mut Item, kids: &[Item]) {
 /// Materialize GTK objects on demand for visible rows. Replies occupy positions only while their
 /// thread is expanded.
 mod model {
-    use super::{Item, Paged, PreparedRows, RowObject};
+    use super::{Item, Paged, PreparedRows, RowObject, paged::{Load, PAGE}};
     use gtk::glib::subclass::prelude::*;
     use gtk::prelude::*;
     use gtk::{gio, glib};
@@ -208,7 +202,14 @@ mod model {
             type Interfaces = (gio::ListModel,);
         }
 
-        impl ObjectImpl for RowModel {}
+        impl ObjectImpl for RowModel {
+            fn dispose(&self) {
+                // Closing an evicted view can remove a large temporary SQLite file.
+                if let Some(page) = self.paged.take() {
+                    gio::spawn_blocking(move || drop(page));
+                }
+            }
+        }
 
         impl ListModelImpl for RowModel {
             fn item_type(&self) -> glib::Type {
@@ -226,8 +227,11 @@ mod model {
                     if let Some(obj) = objects.get(&position).and_then(glib::WeakRef::upgrade) {
                         return Some(obj.upcast());
                     }
-                    let obj = RowObject::new(page.line(position as usize));
-                    page.read_ahead(position as usize);
+                    let pos = position as usize;
+                    let item = page.cached(pos);
+                    let load = if item.is_none() { page.request(pos / PAGE * PAGE) } else { page.read_ahead(pos) };
+                    if let Some(load) = load { self.obj().schedule(load, item.is_none()); }
+                    let obj = RowObject::new(item);
                     if objects.len() >= 512 {
                         objects.retain(|_, r| r.upgrade().is_some());
                     }
@@ -271,6 +275,145 @@ mod model {
         pub(super) fn paged(&self) -> std::cell::Ref<'_, Option<Paged>> {
             self.imp().paged.borrow()
         }
+        fn selected_in(&self, base: usize) -> Option<std::rc::Rc<crate::Gui>> {
+            let g = crate::GUI.with(|gui| gui.borrow().clone())?;
+            if super::current_model(&g.list.selection) != *self {
+                return None;
+            }
+            let selected = g.list.selection.selection();
+            ((1..=2).contains(&selected.size())
+                && !g.refilling.get()
+                && [selected.minimum(), selected.maximum()]
+                    .into_iter()
+                    .any(|p| p as usize / PAGE * PAGE == base))
+            .then_some(g)
+        }
+
+        // Keep the same object throughout a cache miss. Rebinding a range with
+        // items_changed would also change GTK selection and scroll anchoring.
+        fn schedule(&self, load: Load, demand: bool) {
+            use std::sync::atomic::Ordering;
+            let weak = self.downgrade();
+            let base = load.base;
+            let flag = load.cancel.clone();
+            glib::spawn_future_local(async move {
+                let active = || !flag.load(Ordering::Acquire);
+                if demand && active() {
+                    let Some(model) = weak.upgrade() else { return };
+                    // A scrollbar drag can jump across many pages in a frame.
+                    let visible = model
+                        .imp()
+                        .objects
+                        .borrow()
+                        .iter()
+                        .any(|(&pos, r)| pos as usize / PAGE * PAGE == base && r.upgrade().is_some());
+                    if !visible && model.selected_in(base).is_none() {
+                        if let Some(p) = model.imp().paged.borrow_mut().as_mut() {
+                            p.abandon(base, &flag);
+                        }
+                        return;
+                    }
+                }
+                let result = if active() {
+                    gio::spawn_blocking(move || load.run())
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Header reader stopped")))
+                } else {
+                    return Self::retry_missing(&weak);
+                };
+                let Some(model) = weak.upgrade() else { return };
+                if !active() {
+                    return Self::retry_missing(&weak);
+                }
+                let (updates, next) = {
+                    let mut slot = model.imp().paged.borrow_mut();
+                    let Some(p) = slot.as_mut() else { return };
+                    if !p.finish(base, &flag, result) {
+                        return;
+                    }
+                    let updates = model
+                        .imp()
+                        .objects
+                        .borrow()
+                        .iter()
+                        .filter_map(|(&pos, weak)| {
+                            if pos as usize / PAGE * PAGE != base {
+                                return None;
+                            }
+                            let obj = weak.upgrade()?;
+                            if obj.message_id().is_some() {
+                                return None;
+                            }
+                            Some((obj, p.cached(pos as usize)?))
+                        })
+                        .collect::<Vec<_>>();
+                    let next = if demand && !updates.is_empty() {
+                        p.read_ahead(base)
+                    } else {
+                        None
+                    };
+                    (updates, next)
+                };
+                for (obj, item) in updates {
+                    obj.update(item);
+                }
+                if let Some(next) = next {
+                    model.schedule(next, false);
+                }
+                if let Some(g) = model.selected_in(base) {
+                    g.show_selected(false);
+                }
+            });
+        }
+
+        // A move, flag update or expansion can invalidate outstanding reads
+        // while GTK still holds placeholders, possibly at shifted positions.
+        fn retry_missing(weak: &glib::WeakRef<Self>) {
+            let Some(model) = weak.upgrade() else { return };
+            let gui = crate::GUI.with(|g| g.borrow().clone());
+            if gui
+                .as_ref()
+                .is_some_and(|g| super::current_model(&g.list.selection) != model)
+            {
+                return;
+            }
+            let mut updates = Vec::new();
+            let mut missing = std::collections::HashSet::new();
+            {
+                let mut pages = model.imp().paged.borrow_mut();
+                let Some(p) = pages.as_mut() else { return };
+                for (&pos, r) in model.imp().objects.borrow().iter() {
+                    let Some(obj) = r.upgrade().filter(|o| o.message_id().is_none()) else {
+                        continue;
+                    };
+                    if let Some(item) = p.cached(pos as usize) {
+                        updates.push((obj, item));
+                    } else {
+                        missing.insert(pos as usize / PAGE * PAGE);
+                    }
+                }
+                for base in missing {
+                    if let Some(load) = p.request(base) {
+                        model.schedule(load, true);
+                    }
+                }
+            }
+            for (obj, item) in updates {
+                obj.update(item);
+            }
+            if let Some(g) = gui
+                && !g.refilling.get()
+                && g.shown.get().is_none()
+                && (1..=2).contains(&g.list.selection.selection().size())
+            {
+                g.show_selected(false);
+            }
+        }
+        pub(super) fn park(&self) {
+            if let Some(page) = self.imp().paged.borrow_mut().as_mut() {
+                page.park();
+            }
+        }
         pub(super) fn refresh_paged(&self, seq: i64) -> anyhow::Result<Option<i64>> {
             let delta = {
                 let mut pages = self.imp().paged.borrow_mut();
@@ -280,9 +423,29 @@ mod model {
                 let live = objects.values().filter_map(|weak| weak.upgrade()?.message_id());
                 page.refresh_since(seq, live)?
             };
-            let Some((next, rows)) = delta else { return Ok(None) };
+            let Some((next, rows, splice)) = delta else { return Ok(None) };
+            if let Some(span) = splice { self.splice(span); }
             for row in rows { self.update_paged(&row); }
             Ok(Some(next))
+        }
+
+        pub(super) fn hide(&self, ids: &[i64]) -> anyhow::Result<bool> {
+            let span = self.imp().paged.borrow_mut().as_mut().unwrap().hide(ids)?;
+            let Some(span) = span else { return Ok(false) };
+            self.splice(span);
+            Ok(true)
+        }
+
+        // Retain materialized objects outside the changed range. GTK may
+        // synchronously ask for the new positions from items_changed.
+        fn splice(&self, (start, removed, added): (u32, u32, u32)) {
+            let old = self.imp().objects.take();
+            *self.imp().objects.borrow_mut() = old.into_iter().filter_map(|(pos, obj)| {
+                if pos < start { Some((pos, obj)) }
+                else if pos >= start + removed { Some((pos - removed + added, obj)) }
+                else { None }
+            }).collect();
+            self.items_changed(start, removed, added);
         }
 
         pub(super) fn update_paged(&self, row: &thurn_core::store::Row) -> bool {
@@ -311,6 +474,11 @@ mod model {
             self.imp().kids.borrow()
         }
         pub fn line(&self, pos: usize) -> Option<Item> {
+            // Explicit actions (for example a bulk selection) need every row.
+            // GTK binding and preview selection use the asynchronous item path.
+            if let Some(item)=self.imp().objects.borrow().get(&(pos as u32)).and_then(glib::WeakRef::upgrade).and_then(|o|o.item()) {
+                return Some((*item).clone());
+            }
             if let Some(p) = self.imp().paged.borrow_mut().as_mut() {
                 return p.line(pos);
             }
@@ -341,6 +509,58 @@ mod model {
                 return Some(Place::Reply(root, idx, if open { root_line.map(|p| p + 1 + idx) } else { None }));
             }
             None
+        }
+
+        // Promote the opening list on the existing model. All of these
+        // headers are in the two prepared pages. Folding conversations can
+        // remove some preview rows or change their unread summaries.
+        pub(super) fn promote(&self, mut page: Paged) -> PreparedRows {
+            let start = std::time::Instant::now();
+            let len = page.len();
+            let positions: HashMap<_, _> = self.lines().iter().enumerate()
+                .map(|(i, item)| (item.row.id, i)).collect();
+            let mut headers = Vec::new();
+            let mut edits = Vec::new();
+            let (mut before, mut prefix) = (0, 0);
+            // Date ordering of surviving messages is stable. Splice out folded
+            // replies (or splice in new arrivals) while the model is still
+            // small, so GTK never has to reconcile the entire mailbox.
+            for pos in 0..positions.len().min(len) {
+                let Some(item) = page.cached(pos) else { break };
+                if let Some(&i) = positions.get(&item.row.id).filter(|&&i| i >= before) {
+                    if before != i || prefix != pos {
+                        edits.push((before..i, prefix..pos));
+                    }
+                    before = i + 1;
+                    prefix = pos + 1;
+                }
+                headers.push(item);
+            }
+            for (removed, added) in edits.into_iter().rev() {
+                let change = (removed.start as u32, removed.len() as u32, added.len() as u32);
+                self.imp().lines.borrow_mut().splice(removed, headers[added].iter().cloned());
+                self.items_changed(change.0, change.1, change.2);
+            }
+            let old = self.imp().lines.take();
+            let made = self.imp().made.take();
+            let mut objects = HashMap::new();
+            let mut updates = Vec::new();
+            for (pos, item) in headers.into_iter().enumerate() {
+                if let Some(obj) = made.get(&(item.row.id, true)) {
+                    objects.insert(pos as u32, obj.downgrade());
+                    if obj.item().as_deref() != Some(&item) {
+                        updates.push((obj.clone(), item));
+                    }
+                }
+            }
+            self.imp().objects.replace(objects);
+            self.imp().paged.replace(Some(page));
+            if old.len() != prefix || len != prefix {
+                self.items_changed(prefix as u32, (old.len()-prefix) as u32, (len-prefix) as u32);
+            }
+            for (obj, item) in updates { obj.update(item); }
+            log::debug!("Promoted {prefix} opening rows in place to {len} rows in {:?}", start.elapsed());
+            PreparedRows { roots: old, ..Default::default() }
         }
 
         /// Replacing the model collapses all threads.
@@ -468,7 +688,7 @@ mod model {
     }
 }
 
-fn item_of(obj: &glib::Object) -> Option<Item> {
+fn item_of(obj: &glib::Object) -> Option<Rc<Item>> {
     obj.downcast_ref::<RowObject>()?.item()
 }
 
@@ -487,111 +707,6 @@ pub fn short_date(ts: i64) -> String {
     }
 }
 
-const CLASSES: [&str; 6] = ["unread", "warn", "bad", "newsender", "flagged", "dim"];
-
-fn set_classes(l: &gtk::Label, want: &[&str]) {
-    for c in CLASSES {
-        if want.contains(&c) {
-            l.add_css_class(c);
-        } else {
-            l.remove_css_class(c);
-        }
-    }
-}
-
-fn unread_classes(i: &Item) -> Vec<&'static str> {
-    let mut v = vec![];
-    let folded_unread = i.count > 1 && i.thread_unread;
-    if i.row.flags & store::SEEN == 0 || folded_unread {
-        v.push("unread");
-    }
-    if i.row.flags & store::FLAGGED != 0 {
-        v.push("flagged");
-    }
-    v
-}
-
-/// A label cell; `text` and `classes` decide what it shows for an item.
-fn label_column(
-    ctx: &ContextFn,
-    title: &str,
-    xalign: f32,
-    text: impl Fn(&Item) -> String + 'static,
-    classes: impl Fn(&Item) -> Vec<&'static str> + 'static,
-) -> gtk::ColumnViewColumn {
-    let factory = gtk::SignalListItemFactory::new();
-    let ctx = ctx.clone();
-    factory.connect_setup(move |_, li| {
-        let li = li.downcast_ref::<gtk::ListItem>().unwrap();
-        let l = gtk::Label::builder().xalign(xalign).ellipsize(gtk::pango::EllipsizeMode::End).build();
-        with_context(&l, li, &ctx);
-        li.set_child(Some(&l));
-    });
-    bind_cell(&factory, move |li| {
-        let (Some(obj), Some(l)) = (li.item(), li.child().and_downcast::<gtk::Label>()) else { return };
-        let Some(i) = item_of(&obj) else {
-            l.set_text("");
-            return;
-        };
-        l.set_text(&text(&i));
-        set_classes(&l, &classes(&i));
-    });
-    gtk::ColumnViewColumn::new(Some(title), Some(factory))
-}
-
-fn status_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
-    use thurn_core::compose::SentAction;
-    let factory = gtk::SignalListItemFactory::new();
-    let ctx = ctx.clone();
-    factory.connect_setup(move |_, li| {
-        let li = li.downcast_ref::<gtk::ListItem>().unwrap();
-        let cell = gtk::Box::new(gtk::Orientation::Horizontal, 1);
-        cell.set_halign(gtk::Align::Center);
-        with_context(&cell, li, &ctx);
-        cell.append(&gtk::Label::new(None));
-        for (action, glyph, tip) in [(SentAction::Reply, "↩", "Show sent replies"), (SentAction::Forward, "↪", "Show sent forwards")] {
-            let button = gtk::Button::builder().label(glyph).tooltip_text(tip).css_classes(["flat", "sent-arrow"]).build();
-            button.update_property(&[gtk::accessible::Property::Label(tip)]);
-            let item = li.downgrade();
-            button.connect_clicked(move |b| {
-                let Some(i) = item.upgrade().and_then(|li| li.item()).and_then(|o| item_of(&o)) else { return };
-                if let Some(gui) = crate::GUI.with(|g| g.borrow().clone()) {
-                    gui.show_sent_copies(i.row.id, action, b);
-                }
-            });
-            cell.append(&button);
-        }
-        li.set_child(Some(&cell));
-    });
-    bind_cell(&factory, |li| {
-        let cell = li.child().unwrap();
-        let status = cell.first_child().unwrap().downcast::<gtk::Label>().unwrap();
-        let reply = status.next_sibling().unwrap();
-        let forward = reply.next_sibling().unwrap();
-        let item = li.item().and_then(|o| item_of(&o));
-        let row = item.as_ref().map(|i| &i.row);
-        for (button, action, flag) in [(&reply, SentAction::Reply, store::ANSWERED), (&forward, SentAction::Forward, store::FORWARDED)] {
-            let linked = row.is_some_and(|r| r.sent_actions & action as u8 != 0);
-            let marked = row.is_some_and(|r| r.flags & flag != 0 || (action == SentAction::Forward
-                && r.keywords.split_whitespace().any(|k| k.eq_ignore_ascii_case("$forwarded"))));
-            button.set_visible(linked || marked);
-            button.set_tooltip_text(Some(match (action, linked) {
-                (SentAction::Reply, true) => "Show sent replies",
-                (SentAction::Reply, false) => "Replied · sent copy unavailable",
-                (SentAction::Forward, true) => "Show sent forwards",
-                (SentAction::Forward, false) => "Forwarded · sent copy unavailable",
-            }));
-        }
-        let flags = row.map_or(0, |r| r.flags);
-        let glyph = if row.is_none() { "" } else if flags & store::FLAGGED != 0 { "⚑" }
-            else if flags & store::SEEN == 0 { "●" } else if reply.is_visible() || forward.is_visible() { "" } else { "·" };
-        status.set_text(glyph);
-        status.set_visible(!glyph.is_empty());
-        set_classes(&status, if flags & store::FLAGGED != 0 { &["flagged"] } else { &["dim"] });
-    });
-    gtk::ColumnViewColumn::new(Some("●"), Some(factory))
-}
-
 fn sorter(key: impl Fn(&Item, &Item) -> std::cmp::Ordering + 'static) -> gtk::CustomSorter {
     gtk::CustomSorter::new(move |a, b| match (item_of(a), item_of(b)) {
         (Some(a), Some(b)) => key(&a, &b).into(),
@@ -599,66 +714,77 @@ fn sorter(key: impl Fn(&Item, &Item) -> std::cmp::Ordering + 'static) -> gtk::Cu
     })
 }
 
+/// The GTK selection controller and cell callbacks outlive individual folders.
+/// Always resolve their current model, including after a cached folder swap.
+fn current_model(selection: &gtk::MultiSelection) -> model::RowModel {
+    selection.model().unwrap().downcast().unwrap()
+}
+
+pub(super) struct SavedView {
+    model: model::RowModel,
+    selected: gtk::Bitset,
+    scroll: f64,
+}
+
+impl SavedView {
+    pub(super) fn available(&self) -> bool {
+        self.model.paged().as_ref().is_none_or(|page| page.index.order_available())
+    }
+}
+
 impl MessageList {
+    fn lines(&self) -> model::RowModel {
+        current_model(&self.selection)
+    }
+
+    pub(super) fn save_view(&self) -> SavedView {
+        let model = self.lines();
+        model.park();
+        SavedView {
+            model,
+            selected: self.selection.selection().copy(),
+            scroll: self.view.vadjustment().map_or(0.0, |a| a.value()),
+        }
+    }
+
+    pub(super) fn switch_view(&self, saved: Option<SavedView>, restore_position: bool) {
+        // Replacing two nonempty models in one signal makes GTK look for
+        // relocated objects across the entire new folder. Detaching first
+        // keeps materialization limited to the visible rows.
+        self.selection.set_model(Some(&model::RowModel::new()));
+        let Some(saved) = saved else { return };
+        self.selection.set_model(Some(&saved.model));
+        if !restore_position { return; }
+        self.selection.set_selection(&saved.selected, &saved.selected);
+        // Wait for the new adjustment bounds and ignore superseded switches.
+        let view = self.view.downgrade();
+        let selection = self.selection.downgrade();
+        let model = saved.model.downgrade();
+        let offset = saved.scroll;
+        // Tick callbacks run before layout. Wait for one allocation with
+        // this model so the new upper bound doesn't clamp the value to zero.
+        let allocated = std::cell::Cell::new(false);
+        self.view.add_tick_callback(move |_, _| {
+            if !allocated.replace(true) { return glib::ControlFlow::Continue; }
+            if let (Some(v), Some(sel), Some(m)) = (view.upgrade(), selection.upgrade(), model.upgrade())
+                && current_model(&sel) == m
+                && let Some(a) = v.vadjustment()
+            {
+                a.set_value(offset);
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
     pub fn new() -> Self {
         let mailboxes: Rc<RefCell<HashMap<i64, (String, String)>>> = Default::default();
         let ctx: ContextFn = Default::default();
-        let attach = label_column(&ctx, "📎", 0.5, |i| if i.row.attachment { "📎".into() } else { String::new() }, |_| vec!["dim"]);
+        let attach = label_column(&ctx, "📎", 0.5, |i| if i.row.attachment { "📎".into() } else { "".into() }, dim);
         attach.set_sorter(Some(&sorter(|a, b| a.row.attachment.cmp(&b.row.attachment))));
 
-        let lines = model::RowModel::new();
+        let selection = gtk::MultiSelection::new(Some(model::RowModel::new()));
         let tags: Tags = Default::default();
-        let tags2 = tags.clone();
-        let factory = gtk::SignalListItemFactory::new();
-        let c2 = ctx.clone();
-        let m2 = lines.clone();
-        factory.connect_setup(move |_, li| {
-            let li = li.downcast_ref::<gtk::ListItem>().unwrap();
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-            let arrow = gtk::Label::builder().width_chars(2).css_classes(["thread-arrow"]).build();
-            let click = gtk::GestureClick::new();
-            let m = m2.clone();
-            click.connect_pressed(move |g, _, _, _| {
-                if let Some(arrow) = g.widget()
-                    && let Ok(id) = arrow.widget_name().parse::<i64>() {
-                    g.set_state(gtk::EventSequenceState::Claimed);  // Expanding a thread should preserve the current message selection.
-                    m.toggle(id);
-                }
-            });
-            arrow.add_controller(click);
-            row.append(&arrow);
-            row.append(&gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build());
-            with_context(&row, li, &c2);
-            li.set_child(Some(&row));
-        });
-        bind_cell(&factory, move |li| {
-            let (Some(obj), Some(row)) = (li.item(), li.child().and_downcast::<gtk::Box>()) else { return };
-            let arrow = row.first_child().and_downcast::<gtk::Label>().unwrap();
-            let l = arrow.next_sibling().and_downcast::<gtk::Label>().unwrap();
-            let Some(i) = item_of(&obj) else {
-                arrow.set_text("");
-                arrow.set_widget_name("");
-                l.set_text("");
-                return;
-            };
-            let thread = i.depth == 0 && i.count > 1;
-            arrow.set_text(if !thread { "" } else if i.open { "▾" } else { "▸" });
-            arrow.set_widget_name(&if thread { i.row.id.to_string() } else { String::new() });
-            arrow.set_margin_start(if i.depth > 0 { 14 + 10 * (i.depth.min(6) as i32 - 1) } else { 0 });
-            let count = if i.count > 1 { format!("  ({})", i.count) } else { String::new() };
-            let t = tags_of(&i, &tags2.borrow());
-            let subject = format!("{}{count}", i.row.display_subject());
-            match t.first() {
-                None => l.set_text(&subject),
-                Some((_, first)) => {
-                    let esc = glib::markup_escape_text(&subject);
-                    let dots: String = t.iter().map(|(_, c)| format!("<span foreground=\"{c}\">●</span>")).collect();
-                    l.set_markup(&format!("<span foreground=\"{first}\">{esc}</span>  {dots}"));
-                }
-            }
-            set_classes(&l, &unread_classes(&i));
-        });
-        let subject = gtk::ColumnViewColumn::new(Some("Subject"), Some(factory));
+        let subject = subject_column(&ctx, &selection, &tags);
         subject.set_sorter(Some(&sorter(|a, b| {
             thurn_core::threads::base_subject(&a.row.subject).cmp(&thurn_core::threads::base_subject(&b.row.subject))
         })));
@@ -674,31 +800,30 @@ impl MessageList {
                 let r = &i.row;
                 // Show recipients in outgoing folders so the correspondent remains identifiable.
                 if sf.borrow().contains(&r.folder_id) {
-                    return format!("→ {}", names_only(&r.recipients));
+                    return format!("→ {}", names_only(&r.recipients)).into();
                 }
                 if r.check >= 2 {
-                    format!("⚠ {}", r.sender)
+                    format!("⚠ {}", r.sender).into()
                 } else if r.new_sender {
-                    format!("✱ {}", r.sender)
+                    format!("✱ {}", r.sender).into()
                 } else {
-                    r.sender.clone()
+                    r.sender.as_str().into()
                 }
             },
-            |i| {
-                let mut v = unread_classes(i);
-                v.push(match (i.row.check, i.row.new_sender) {
-                    (3, _) => "bad",
-                    (2, _) => "warn",
-                    (_, true) => "newsender",
-                    _ => "",
-                });
-                v
+            |i| Style {
+                accent: match (i.row.check, i.row.new_sender) {
+                    (3, _) => Some("bad"),
+                    (2, _) => Some("warn"),
+                    (_, true) => Some("newsender"),
+                    _ => None,
+                },
+                ..unread(i)
             },
         );
         from.set_sorter(Some(&sorter(|a, b| a.row.sender.to_lowercase().cmp(&b.row.sender.to_lowercase()))));
-        let to = label_column(&ctx, "Recipients", 0.0, |i| names_only(&i.row.recipients), unread_classes);
+        let to = label_column(&ctx, "Recipients", 0.0, |i| names_only(&i.row.recipients).into(), unread);
         to.set_sorter(Some(&sorter(|a, b| a.row.recipients.to_lowercase().cmp(&b.row.recipients.to_lowercase()))));
-        let size = label_column(&ctx, "Size", 1.0, |i| human_size(i.row.size), |_| vec!["dim"]);
+        let size = label_column(&ctx, "Size", 1.0, |i| human_size(i.row.size).into(), dim);
         size.set_sorter(Some(&sorter(|a, b| a.row.size.cmp(&b.row.size))));
         let tag_names = tags.clone();
         let tagcol = label_column(
@@ -706,10 +831,11 @@ impl MessageList {
             "Tags",
             0.0,
             move |i| {
-                let mine: Vec<&str> = i.row.keywords.split_whitespace().collect();
-                tag_names.borrow().iter().filter(|(k, _, _)| mine.contains(&k.as_str())).map(|(_, _, n)| n.clone()).collect::<Vec<_>>().join(", ")
+                tag_names.borrow().iter()
+                    .filter(|(key, _, _)| i.row.keywords.split_whitespace().any(|k| k == key))
+                    .map(|(_, _, name)| name.as_str()).collect::<Vec<_>>().join(", ").into()
             },
-            |_| vec![],
+            |_| Style::default(),
         );
         tagcol.set_sorter(Some(&sorter(|a, b| a.row.keywords.cmp(&b.row.keywords))));
         let acct_names = mailboxes.clone();
@@ -717,37 +843,15 @@ impl MessageList {
             &ctx,
             "Account",
             0.0,
-            move |i| acct_names.borrow().get(&i.row.folder_id).map(|(n, _)| n.split('/').next().unwrap_or("").to_string()).unwrap_or_default(),
-            |_| vec!["dim"],
+            move |i| acct_names.borrow().get(&i.row.folder_id).map(|(n, _)| n.split('/').next().unwrap_or("").to_string()).unwrap_or_default().into(),
+            dim,
         );
         account.set_sorter(Some(&sorter(|a, b| a.row.folder_id.cmp(&b.row.folder_id))));
-        let date = label_column(&ctx, "Date", 1.0, |i| short_date(i.date), unread_classes);
+        let date = label_column(&ctx, "Date", 1.0, |i| short_date(i.date).into(), unread);
         date.set_sorter(Some(&sorter(|a, b| a.date.cmp(&b.date).then(a.row.id.cmp(&b.row.id)))));
 
-        let names = mailboxes.clone();
         let names2 = mailboxes.clone();
-        let factory = gtk::SignalListItemFactory::new();
-        let c3 = ctx.clone();
-        factory.connect_setup(move |_, li| {
-            let li = li.downcast_ref::<gtk::ListItem>().unwrap();
-            let l = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
-            with_context(&l, li, &c3);
-            li.set_child(Some(&l));
-        });
-        bind_cell(&factory, move |li| {
-            let (Some(obj), Some(l)) = (li.item(), li.child().and_downcast::<gtk::Label>()) else { return };
-            let Some(i) = item_of(&obj) else {
-                l.set_text("");
-                return;
-            };
-            match names.borrow().get(&i.row.folder_id) {
-                Some((name, color)) => {
-                    l.set_markup(&format!("<span foreground=\"{color}\">●</span> {}", glib::markup_escape_text(name)))
-                }
-                None => l.set_text(""),
-            }
-        });
-        let mailbox = gtk::ColumnViewColumn::new(Some("Mailbox"), Some(factory));
+        let mailbox = mailbox_column(&ctx, &mailboxes);
         mailbox.set_sorter(Some(&sorter(move |a, b| {
             let n = names2.borrow();
             n.get(&a.row.folder_id).map(|x| &x.0).cmp(&n.get(&b.row.folder_id).map(|x| &x.0))
@@ -807,20 +911,20 @@ impl MessageList {
 
         // Build thread rows on demand. GTK sorting and tree models would materialize the entire
         // folder.
-        let selection = gtk::MultiSelection::new(Some(lines.clone()));
         view.set_model(Some(&selection));
         view.add_css_class("messages");
         let drag: DragFn = Default::default();
         DRAG.with(|d| *d.borrow_mut() = Some(drag.clone()));
-        let list = Self { view, context: ctx, drag, selection, lines, sort: Default::default(), columns, mailboxes, tags, sent_folders };
+        let list = Self { view, context: ctx, drag, selection, sort: Default::default(), columns, mailboxes, tags, sent_folders };
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let (m, sel) = (list.lines.clone(), list.selection.clone());
+        let sel = list.selection.clone();
         keys.connect_key_pressed(move |_, k, _, mods| {
             if !mods.is_empty() && mods != gtk::gdk::ModifierType::SHIFT_MASK {
                 return glib::Propagation::Proceed;
             }
             let Some((_, p)) = gtk::BitsetIter::init_first(&sel.selection()) else { return glib::Propagation::Proceed };
+            let m = current_model(&sel);
             let Some(i) = m.line(p as usize) else { return glib::Propagation::Proceed };
             match k {
                 gtk::gdk::Key::Right | gtk::gdk::Key::plus | gtk::gdk::Key::KP_Add if i.depth == 0 && i.count > 1 => {
@@ -858,7 +962,7 @@ impl MessageList {
         if self.is_paged() {
             return;
         }
-        let keep: Vec<i64> = self.selected_all().iter().map(|r| r.id).collect();
+        let keep = self.selection_ids(false).unwrap_or_default();
         self.sort_roots();
         self.select_ids(&keep);
     }
@@ -866,7 +970,7 @@ impl MessageList {
     fn sort_roots(&self) {
         let names = self.mailboxes.borrow();
         let sort = self.sort.get();
-        self.lines.reorder(|v| match sort {
+        self.lines().reorder(|v| match sort {
             Some((key, asc)) => v.sort_by(|a, b| {
                 let o = compare(key, a, b, &names);
                 if asc { o } else { o.reverse() }
@@ -879,7 +983,8 @@ impl MessageList {
         let names = self.mailboxes.borrow();
         let (key, asc) = self.sort.get().unwrap_or((SortKey::Date, false));
         // Keep replies attached to their parent when reordering thread summaries.
-        let lines = self.lines.lines();
+        let model = self.lines();
+        let lines = model.lines();
         let mut p = lines.partition_point(|x| {
             let o = compare(key, x, item, &names);
             x.depth > 0 || (if asc { o } else { o.reverse() }) != std::cmp::Ordering::Greater
@@ -898,34 +1003,50 @@ impl MessageList {
         self.sort.get()
     }
 
+    pub(super) fn finish_opening(&self, mut rows: PreparedRows, keep: &[i64]) -> PreparedRows {
+        let model = self.lines();
+        if !self.is_paged() && model.kids().is_empty()
+            && model.len() <= thurn_core::store::browse::OPENING_SIZE
+            && let Some(page) = rows.page.take()
+        {
+            let old = model.promote(page);
+            if !self.selected_all().iter().map(|row| row.id).eq(keep.iter().copied()) {
+                self.select_ids(keep);
+            }
+            return old;
+        }
+        self.install(rows, keep)
+    }
+
     pub(super) fn install(&self, rows: PreparedRows, keep: &[i64]) -> PreparedRows {
         // Searches are re-evaluated against SQLite. A flag change often leaves the
         // exact same result set, so keep the live GTK rows and scroll adjustment.
-        if rows.page.is_none() && rows.kids.is_empty() && !self.is_paged() && self.lines.kids().is_empty() {
-            let old = self.lines.lines();
+        if rows.page.is_none() && rows.kids.is_empty() && !self.is_paged() && self.lines().kids().is_empty() {
+            let model = self.lines();
+            let old = model.lines();
             if old.len() == rows.roots.len() && old.iter().zip(&rows.roots).all(|(a, b)| a.row.id == b.row.id) {
                 let changed: Vec<_> = old.iter().zip(rows.roots).enumerate()
                     .filter_map(|(pos, (a, b))| (a != &b).then_some((pos, b))).collect();
                 drop(old);
-                for (pos, item) in changed { self.lines.replace(pos, item); }
+                for (pos, item) in changed { self.lines().replace(pos, item); }
                 return PreparedRows::default();
             }
         }
         let mut page = rows.page;
         if let Some(next) = page.as_mut()
-            && let Some(previous) = self.lines.paged().as_ref()
+            && let Some(previous) = self.lines().paged().as_ref()
         {
             next.restore_open(previous);
         }
         // The opening list can already be scrolled when the full index arrives.
         let anchor = self.view.vadjustment()
             .filter(|a| a.value() > 0.0 && a.upper() > 0.0)
-            .and_then(|a| self.lines.line((a.value() / a.upper() * self.len() as f64) as usize))
+            .and_then(|a| self.lines().line((a.value() / a.upper() * self.len() as f64) as usize))
             .map(|item| item.row.id);
-        let old = self.lines.set_all(rows.roots, rows.kids, page);
+        let old = self.lines().set_all(rows.roots, rows.kids, page);
         self.select_ids(keep);
-        if let Some(pos) = anchor.and_then(|id| match self.lines.place(id)? {
-            model::Place::Reply(root, _, None) => self.lines.line_of(root).map(|p| p as u32),
+        if let Some(pos) = anchor.and_then(|id| match self.lines().place(id)? {
+            model::Place::Reply(root, _, None) => self.lines().line_of(root).map(|p| p as u32),
             _ => self.line_for(id, false),
         }) {
             self.view.scroll_to(pos, None, gtk::ListScrollFlags::empty(), None);
@@ -935,15 +1056,15 @@ impl MessageList {
 
     /// The line a message is on now (its thread opened if `open`).
     fn line_for(&self, id: i64, open: bool) -> Option<u32> {
-        match self.lines.place(id)? {
+        match self.lines().place(id)? {
             model::Place::Root(p) => Some(p as u32),
             model::Place::Reply(_, _, Some(p)) => Some(p as u32),
             model::Place::Reply(root, idx, None) => {
                 if !open {
                     return None;
                 }
-                let rp = self.lines.line_of(root)?;
-                self.lines.set_open(rp, true);
+                let rp = self.lines().line_of(root)?;
+                self.lines().set_open(rp, true);
                 Some((rp + 1 + idx) as u32)
             }
         }
@@ -961,12 +1082,12 @@ impl MessageList {
 
     /// Refresh the thread summary after a member changes.
     fn refresh_root(&self, root: i64, row: Option<Row>) {
-        let Some(p) = self.lines.line_of(root) else { return };
-        let Some(mut item) = self.lines.line(p) else { return };
+        let Some(p) = self.lines().line_of(root) else { return };
+        let Some(mut item) = self.lines().line(p) else { return };
         if let Some(r) = row {
             item.row = r;
         }
-        let kids = self.lines.kids().get(&root).cloned().unwrap_or_default();
+        let kids = self.lines().kids().get(&root).cloned().unwrap_or_default();
         if kids.is_empty() {
             item.count = 1;
             item.date = item.row.date;
@@ -975,17 +1096,18 @@ impl MessageList {
         } else {
             summarize(&mut item, &kids);
         }
-        self.lines.replace(p, item);
+        self.lines().replace(p, item);
     }
 
     /// Update or remove a reply and its visible row if the thread is expanded.
     fn set_reply(&self, root: i64, idx: usize, row: Option<Row>) {
-        let line = match self.lines.place(root) {
-            Some(model::Place::Root(p)) if self.lines.line(p).is_some_and(|i| i.open) => Some(p + 1 + idx),
+        let line = match self.lines().place(root) {
+            Some(model::Place::Root(p)) if self.lines().line(p).is_some_and(|i| i.open) => Some(p + 1 + idx),
             _ => None,
         };
         let changed = {
-            let mut kids = self.lines.kids_mut();
+            let model = self.lines();
+            let mut kids = model.kids_mut();
             let Some(v) = kids.get_mut(&root) else { return };
             match row {
                 Some(r) => {
@@ -1003,25 +1125,37 @@ impl MessageList {
         };
         if let Some(l) = line {
             match changed {
-                Some(it) => self.lines.replace(l, it),
-                None => self.lines.remove(l),
+                Some(it) => self.lines().replace(l, it),
+                None => self.lines().remove(l),
             }
         }
     }
 
     pub(super) fn refresh_paged(&self, seq: i64) -> anyhow::Result<Option<i64>> {
-        self.lines.refresh_paged(seq)
+        // GTK shifts selections outside the splice automatically. A thread
+        // that gained a reply can have a new representative inside the splice.
+        let keep = (self.selection.selection().size() <= 128).then(|| self.selected_items());
+        let next = self.lines().refresh_paged(seq)?;
+        if let Some(keep) = keep && self.selection.selection().size() < keep.len() as u64 {
+            for item in keep {
+                if let Some(pos) = self.line_for(item.row.id, true) {
+                    self.selection.select_item(pos, false);
+                }
+            }
+        }
+        Ok(next)
     }
 
     /// Apply small-list updates or an optimistic removal before a move completes.
     pub fn apply(&self, rows: Vec<Row>, gone: &[i64], threaded: bool) -> bool {
         if self.is_paged() {
-            return rows.is_empty() && !gone.iter().any(|&id| self.contains_id(id));
+            return rows.is_empty() && (gone.is_empty() || self.lines().hide(gone)
+                .inspect_err(|e| log::warn!("Updating message positions: {e:#}")).unwrap_or(false));
         }
-        let in_thread = |id: i64| self.lines.kids().values().any(|v| v.iter().any(|k| k.row.id == id));
+        let in_thread = |id: i64| self.lines().kids().values().any(|v| v.iter().any(|k| k.row.id == id));
         let mut new = vec![];
         for row in rows {
-            if self.lines.place(row.id).is_none() {
+            if self.lines().place(row.id).is_none() {
                 new.push(row);
                 continue;
             }
@@ -1035,8 +1169,8 @@ impl MessageList {
             if threaded && in_thread(id) {
                 return false;  // Removing a member can change the representative row.
             }
-            if let Some(model::Place::Root(p)) = self.lines.place(id) {
-                self.lines.remove(p);
+            if let Some(model::Place::Root(p)) = self.lines().place(id) {
+                self.lines().remove(p);
             }
         }
         if new.is_empty() {
@@ -1046,7 +1180,7 @@ impl MessageList {
             for row in new {
                 let item = Item::new(row, 0);
                 let p = self.sorted_position(&item);
-                self.lines.insert(p, item);
+                self.lines().insert(p, item);
             }
             return true;
         }
@@ -1065,10 +1199,10 @@ impl MessageList {
                     by_ref.insert(r.to_string(), root);
                 }
             };
-            for it in self.lines.lines().iter().filter(|i| i.depth == 0) {
+            for it in self.lines().lines().iter().filter(|i| i.depth == 0) {
                 index(it.row.id, it);
             }
-            for (root, v) in self.lines.kids().iter() {
+            for (root, v) in self.lines().kids().iter() {
                 v.iter().for_each(|it| index(*root, it));
             }
         }
@@ -1091,7 +1225,7 @@ impl MessageList {
                 None => {
                     let item = Item::new(row, 0);
                     let p = self.sorted_position(&item);
-                    self.lines.insert(p, item);
+                    self.lines().insert(p, item);
                     id
                 }
                 Some(_) => return false,
@@ -1106,28 +1240,83 @@ impl MessageList {
         true
     }
 
+    pub(super) fn uses_shared_order(&self) -> bool {
+        self.lines().paged().as_ref().is_some_and(|p| p.index.uses_shared_order())
+    }
+
     pub(super) fn is_paged(&self) -> bool {
-        self.lines.paged().is_some()
+        self.lines().paged().is_some()
     }
     pub(super) fn contains_id(&self, id: i64) -> bool {
-        self.lines.place(id).is_some()
+        self.lines().place(id).is_some()
     }
+    /// Take an immutable ID snapshot before any work can move a row. Walk
+    /// compact slots a page at a time, without populating the header cache.
+    pub(super) fn selection_ids(&self, threads: bool) -> anyhow::Result<Vec<i64>> {
+        let set = self.selection.selection();
+        let Some((rest, first)) = gtk::BitsetIter::init_first(&set) else { return Ok(vec![]) };
+        let model = self.lines();
+        let pages = model.paged();
+        let Some(page) = pages.as_ref() else {
+            let lines = model.lines();
+            let kids = model.kids();
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for pos in std::iter::once(first).chain(rest) {
+                let item = &lines[pos as usize];
+                if threads && item.count > 1 && let Some(children) = kids.get(&item.row.id) {
+                    ids.extend(children.iter().map(|i| i.row.id).filter(|id| seen.insert(*id)));
+                } else if seen.insert(item.row.id) {
+                    ids.push(item.row.id);
+                }
+            }
+            return Ok(ids);
+        };
+        if set.size() as usize == page.len() && (threads || page.index.roots == page.index.messages) {
+            return page.index.message_ids();
+        }
+        let mut ids = Vec::with_capacity(set.size() as usize);
+        let mut seen = HashSet::new();
+        let mut base = usize::MAX;
+        let mut slots = Vec::new();
+        for pos in std::iter::once(first).chain(rest) {
+            let pos = pos as usize;
+            let start = pos / paged::PAGE * paged::PAGE;
+            if start != base {
+                slots = page.slots(start)?;
+                base = start;
+            }
+            let slot = slots.get(pos-base).ok_or_else(|| anyhow::anyhow!("The selection changed. Try again."))?;
+            if threads && slot.count > 1 {
+                for offset in (0..slot.count).step_by(128) {
+                    let children = page.index.replies(slot.id, offset, 128)?;
+                    anyhow::ensure!(children.len() == (slot.count-offset).min(128), "Conversation changed during selection");
+                    ids.extend(children.into_iter().map(|s| s.id).filter(|id| seen.insert(*id)));
+                }
+            } else if seen.insert(slot.id) {
+                ids.push(slot.id);
+            }
+        }
+        Ok(ids)
+    }
+
     pub(super) fn all_ids(&self) -> Vec<i64> {
-        if let Some(p) = self.lines.paged().as_ref() {
+        if let Some(p) = self.lines().paged().as_ref() {
             return p.index.message_ids().unwrap_or_default();
         }
         self.ordered().into_iter().map(|r| r.id).collect()
     }
     pub(super) fn paged_neighbor(&self, id: Option<i64>, forward: bool, unread: bool, thread: bool) -> Option<Option<i64>> {
-        self.lines.paged().as_ref().map(|p| p.index.neighbor(id, forward, unread, thread).ok().flatten())
+        self.lines().paged().as_ref().map(|p| p.index.neighbor(id, forward, unread, thread).ok().flatten())
     }
 
     /// Every message in list order, including those in folded threads.
     pub fn ordered(&self) -> Vec<Row> {
-        let kids = self.lines.kids();
+        let model = self.lines();
+        let kids = model.kids();
         let mut out = Vec::with_capacity(self.total());
         // Include the newest message inside the thread as well as in its summary.
-        for it in self.lines.lines().iter().filter(|i| i.depth == 0) {
+        for it in self.lines().lines().iter().filter(|i| i.depth == 0) {
             match kids.get(&it.row.id) {
                 Some(k) => out.extend(k.iter().map(|i| i.row.clone())),
                 None => out.push(it.row.clone()),
@@ -1149,7 +1338,7 @@ impl MessageList {
         let mut out = vec![];
         if let Some((it, first)) = gtk::BitsetIter::init_first(&set) {
             for pos in std::iter::once(first).chain(it) {
-                if let Some(item) = self.lines.line(pos as usize) { out.push(item); }
+                if let Some(item) = self.lines().line(pos as usize) { out.push(item); }
             }
         }
         out
@@ -1162,10 +1351,20 @@ impl MessageList {
     }
 
     pub fn read_menu_action(&self) -> (&'static str, bool) {
-        let items = self.selected_items();
-        let read = items.iter().any(|i| i.row.flags & store::SEEN == 0 || i.thread_unread);
-        let thread = items.iter().any(|i| i.count > 1);
-        let label = match (thread, items.len(), read) {
+        let set = self.selection.selection();
+        let mut read = false;
+        let mut thread = false;
+        if let Some((rest, first)) = gtk::BitsetIter::init_first(&set) {
+            let model = self.lines();
+            for pos in std::iter::once(first).chain(rest) {
+                if let Some(i) = model.line(pos as usize) {
+                    read |= i.row.flags & store::SEEN == 0 || i.thread_unread;
+                    thread |= i.count > 1;
+                    if read && (thread || set.size() > 1) { break; }
+                }
+            }
+        }
+        let label = match (thread, set.size(), read) {
             (true, 1, true) => "Mark Thread Read",
             (true, 1, false) => "Mark Thread Unread",
             (_, 1, true) => "Mark Read",
@@ -1176,6 +1375,10 @@ impl MessageList {
         (label, read)
     }
 
+    pub(super) fn large_thread_selected(&self) -> bool {
+        self.selected_items().iter().map(|i| i.count).sum::<usize>() > crate::bulk::BATCH
+    }
+
     pub fn selected_read_targets(&self) -> Vec<Row> {
         let mut seen = HashSet::new();
         self.selected_items().into_iter().flat_map(|item| {
@@ -1183,11 +1386,22 @@ impl MessageList {
         }).filter(|r| seen.insert(r.id)).collect()
     }
 
+    /// Request missing headers without blocking GTK. Completion rechecks the
+    /// active selection before it asks the preview to display the message.
+    pub(super) fn preview_selection(&self) -> Option<Row> {
+        let selected = self.selection.selection();
+        if !(1..=2).contains(&selected.size()) { return None; }
+        let model = self.lines();
+        let item = item_of(&model.item(selected.minimum())?)?;
+        if selected.size()==2 && item_of(&model.item(selected.maximum())?)?.row.id != item.row.id {return None;}
+        Some(item.row.clone())
+    }
+
     /// Return a message only for a single-row selection.
     pub fn selected(&self) -> Option<Row> {
         let set = self.selection.selection();
         if set.size() == 1 {
-            return self.lines.line(set.minimum() as usize).map(|i| i.row);
+            return self.lines().line(set.minimum() as usize).map(|i| i.row);
         }
         if set.size() != 2 {
             return None;
@@ -1204,50 +1418,52 @@ impl MessageList {
     pub fn neighbor_after_removal(&self, gone: &HashSet<i64>) -> Option<i64> {
         if self.is_paged() {
             let p = self.first_selected_pos()? as usize;
-            return (p..self.lines.len()).chain((0..p).rev()).filter_map(|i| self.lines.line(i)).map(|i| i.row.id).find(|id| !gone.contains(id));
+            return (p..self.lines().len()).chain((0..p).rev()).filter_map(|i| self.lines().line(i)).map(|i| i.row.id).find(|id| !gone.contains(id));
         }
-        let lines = self.lines.lines();
+        let model = self.lines();
+        let lines = model.lines();
         let pos = (self.first_selected_pos()? as usize).min(lines.len());
         lines[pos..].iter().chain(lines[..pos].iter().rev()).map(|item| item.row.id).find(|id| !gone.contains(id))
     }
 
     /// Messages in the list, in folded threads too.
     pub fn total(&self) -> usize {
-        if let Some(p) = self.lines.paged().as_ref() {
+        if let Some(p) = self.lines().paged().as_ref() {
             return p.index.messages;
         }
-        let kids = self.lines.kids();
-        let alone = self.lines.lines().iter().filter(|i| i.depth == 0 && !kids.contains_key(&i.row.id)).count();
+        let model = self.lines();
+        let kids = model.kids();
+        let alone = self.lines().lines().iter().filter(|i| i.depth == 0 && !kids.contains_key(&i.row.id)).count();
         alone + kids.values().map(Vec::len).sum::<usize>()
     }
 
     /// Lines showing (open threads' replies included).
     pub fn len(&self) -> u32 {
-        self.lines.len() as u32
+        self.lines().len() as u32
     }
 
     /// Expand or collapse all threads in the current view.
     pub fn set_all_open(&self, open: bool) {
-        if self.lines.expand_paged(open) {
+        if self.lines().expand_paged(open) {
             return;
         }
-        for pos in (0..self.lines.len()).rev() {
-            self.lines.set_open(pos, open);
+        for pos in (0..self.lines().len()).rev() {
+            self.lines().set_open(pos, open);
         }
     }
 
     pub fn thread_of(&self, id: i64) -> Vec<Row> {
-        if let Some(p) = self.lines.paged().as_ref() {
+        if let Some(p) = self.lines().paged().as_ref() {
             return p.thread(id);
         }
-        let root = match self.lines.place(id) {
+        let root = match self.lines().place(id) {
             Some(model::Place::Root(_)) => id,
             Some(model::Place::Reply(r, _, _)) => r,
             None => return vec![],
         };
-        let mut out: Vec<Row> = match self.lines.kids().get(&root) {
+        let mut out: Vec<Row> = match self.lines().kids().get(&root) {
             Some(k) => k.iter().map(|i| i.row.clone()).collect(),
-            None => self.lines.line_of(root).and_then(|p| self.lines.line(p)).map(|i| vec![i.row]).unwrap_or_default(),
+            None => self.lines().line_of(root).and_then(|p| self.lines().line(p)).map(|i| vec![i.row]).unwrap_or_default(),
         };
         out.sort_by_key(|r| (r.date, r.id));
         out
@@ -1256,9 +1472,9 @@ impl MessageList {
     /// Update both appearances of a thread's newest message when its summary and reply are
     /// visible.
     pub fn update(&self, row: Row) {
-        if self.lines.update_paged(&row) { return; }
+        if self.lines().update_paged(&row) { return; }
         let id = row.id;
-        let spot = self.lines.kids().iter().find_map(|(root, kids)|
+        let spot = self.lines().kids().iter().find_map(|(root, kids)|
             kids.iter().position(|k| k.row.id == id).map(|idx| (*root, idx)));
         if let Some((root, idx)) = spot {
             self.set_reply(root, idx, Some(row.clone()));
@@ -1270,10 +1486,10 @@ impl MessageList {
 
     /// The listed row of a message (wherever it is).
     fn find_row(&self, id: i64) -> Option<Row> {
-        if let Some(p) = self.lines.line_of(id) {
-            return self.lines.line(p).map(|i| i.row);
+        if let Some(p) = self.lines().line_of(id) {
+            return self.lines().line(p).map(|i| i.row);
         }
-        self.lines.kids().values().flat_map(|v| v.iter()).find(|k| k.row.id == id).map(|k| k.row.clone())
+        self.lines().kids().values().flat_map(|v| v.iter()).find(|k| k.row.id == id).map(|k| k.row.clone())
     }
 
 }
@@ -1304,12 +1520,66 @@ mod tests {
         }
     }
 
+    fn init_list_test() {
+        gtk::init().unwrap();
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(), &crate::application_style(), gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn scroll_recycled_rows() {
+        init_list_test();
+        let list = MessageList::new();
+        for (key, column) in &list.columns {
+            column.set_visible(!crate::OPTIONAL_COLUMNS.contains(key));
+        }
+        list.tags.borrow_mut().push(("work".into(), "#3070cc".into(), "Work".into()));
+        list.mailboxes.borrow_mut().insert(1, ("Example/INBOX".into(), "#118855".into()));
+        let rows = (1..=4096).rev().map(|id| {
+            let mut r = row(id);
+            r.date = 1_800_000_000 + id * 60;
+            r.subject = format!("Project {id} — schedule, budget & notes for the weekly meeting");
+            r.sender = format!("Sender {}", id % 11);
+            r.recipients = "Example <reader@example.org>".into();
+            r.flags = if id % 5 == 0 { 0 } else { store::SEEN };
+            if id % 13 == 0 { r.flags |= store::ANSWERED; }
+            if id % 19 == 0 { r.flags |= store::FORWARDED; }
+            if id % 7 == 0 { r.keywords = "work".into(); }
+            r.attachment = id % 3 == 0;
+            r
+        }).collect();
+        list.install(PreparedRows::build(rows, false, None, &HashMap::new()), &[]).discard();
+        let scroll = gtk::ScrolledWindow::builder().child(&list.view).build();
+        let window = gtk::Window::builder().child(&scroll).default_width(1120).default_height(500)
+            .focusable(false).opacity(0.0).build();
+        window.present();
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let adj = scroll.vadjustment();
+        while adj.upper() < 4096.0 && std::time::Instant::now() < deadline {
+            ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(adj.upper() >= 4096.0);
+        let step = adj.upper() / 4096.0 * 5.0;
+        let start = std::time::Instant::now();
+        for i in 1..=400 {
+            adj.set_value(step * i as f64);
+            scroll.allocate(scroll.width(), scroll.height(), -1, None);
+        }
+        eprintln!("400 scroll steps: {:?}", start.elapsed());
+        assert!(adj.value() > adj.upper() * 0.4);
+        window.close();
+    }
+
     #[test]
     #[ignore = "requires a GTK display"]
     fn read_updates_preserve_scroll_selection_and_thread_scope() {
-        gtk::init().unwrap();
-        fn label_with_text(widget: &gtk::Widget, text: &str) -> Option<gtk::Label> {
-            if let Some(label) = widget.downcast_ref::<gtk::Label>() && label.text() == text {
+        init_list_test();
+        fn label_with_text(widget: &gtk::Widget, text: &str) -> Option<gtk::Inscription> {
+            if let Some(label) = widget.downcast_ref::<gtk::Inscription>() && label.text().as_deref() == Some(text) {
                 return Some(label.clone());
             }
             let mut child = widget.first_child();
@@ -1340,8 +1610,8 @@ mod tests {
         };
         window.present();
         settle();
-        let pos = list.lines.line_of(201).unwrap();
-        list.lines.set_open(pos, true);
+        let pos = list.lines().line_of(201).unwrap();
+        list.lines().set_open(pos, true);
         list.go_to(201);
         settle();
         // The newest message also appears as the last child in the expanded conversation.
@@ -1353,16 +1623,27 @@ mod tests {
         assert!(before > 0.0);
         let label = label_with_text(list.view.upcast_ref(), "Message 201").unwrap();
         assert!(label.has_css_class("unread"));
-        let unchanged = list.lines.item(child).unwrap();
+        let unchanged = list.lines().item(child).unwrap();
         let mut newest = list.selected().unwrap();
         newest.flags |= store::SEEN;
         list.update(newest);
         settle();
         assert!(!label.has_css_class("unread"));
-        assert_eq!(list.lines.item(child).unwrap(), unchanged);
+        assert_eq!(list.lines().item(child).unwrap(), unchanged);
         assert!(list.selection.is_selected(child));
         assert_eq!(scroll.vadjustment().value(), before);
 
+        let saved = list.save_view();
+        let previous = list.lines();
+        list.switch_view(None, false);
+        assert_eq!(list.len(), 0);
+        settle();
+        list.switch_view(Some(saved), true);
+        settle();
+        assert_eq!(list.lines(), previous);
+        assert_eq!(list.lines().item(child).unwrap(), unchanged);
+        assert!(list.selection.is_selected(child));
+        assert_eq!(scroll.vadjustment().value(), before);
         list.selection.select_item(pos as u32, true);
         assert_eq!(list.read_menu_action(), ("Mark Thread Read", true));
         for mut member in list.selected_read_targets() {
@@ -1370,10 +1651,145 @@ mod tests {
             list.update(member);
         }
         assert_eq!(list.read_menu_action(), ("Mark Thread Unread", false));
-        list.lines.set_open(pos, false);
+        list.lines().set_open(pos, false);
         assert_eq!(list.selected_read_targets().len(), 2);
         assert!(list.selected_read_targets().iter().all(|r| r.flags & store::SEEN != 0));
         window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn paged_swaps_and_deltas_keep_live_rows() -> anyhow::Result<()> {
+        init_list_test();
+        for threaded in [true, false] {
+            check_paged_swaps(threaded)?;
+        }
+        Ok(())
+    }
+
+    fn check_paged_swaps(threaded: bool) -> anyhow::Result<()> {
+        use thurn_core::{Paths, store::{Store, parse_header, browse::Browse}};
+        let dir = std::env::temp_dir().join(format!("thurn-swap-test-{}", std::process::id()));
+        let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
+        let mut writer = Store::open(&paths)?;
+        let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        let raw = b"Subject: Test\r\n\r\n";
+        writer.insert_headers(folder, &(1..=1024).map(|uid| {
+            parse_header(uid, raw, Some(uid as i64), 100, 0)
+        }).collect::<Vec<_>>())?;
+        let mut seq = writer.change_seq()?;
+        let index = Browse::new(Store::open_browser(&paths)?, &[folder], threaded, None, &[])?;
+        let list = MessageList::new();
+        let opening = store::browse::OpeningCache::default().read(&writer, &[folder], false)?.rows;
+        let headers = PreparedRows::build(opening.clone(), false, None, &HashMap::new());
+        list.install(headers, &[]).discard();
+        let scroll = gtk::ScrolledWindow::builder().child(&list.view).build();
+        let win = gtk::Window::builder().child(&scroll).default_width(600).default_height(320)
+            .focusable(false).opacity(0.0).build();
+        let settle = || {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(180);
+            while std::time::Instant::now() < end {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        win.present();
+        settle();
+        let first = list.lines().item(0).unwrap();
+        list.selection.select_item(2, true);
+        let additions = Rc::new(RefCell::new(Vec::new()));
+        let capture = additions.clone();
+        let signal = list.lines().connect_items_changed(move |_, pos, removed, added| {
+            capture.borrow_mut().push((pos, removed, added));
+        });
+        list.finish_opening(PreparedRows::paged(index, paths.clone(), &opening)?, &[1022]).discard();
+        settle();
+        list.lines().disconnect(signal);
+        assert_eq!(*additions.borrow(), [(100, 0, 924)]);
+        assert_eq!(list.lines().item(0).unwrap(), first);
+        assert_eq!(list.selected().unwrap().id, 1022);
+        list.selection.select_all();
+        let ids = list.selection_ids(false)?;
+        assert_eq!(ids.len(), 1024);
+        assert_eq!((ids[0], ids[1023]), (1024, 1));
+        list.selection.unselect_all();
+        // A distant GTK row is delivered immediately and filled in place.
+        let placeholder = list.lines().item(640).unwrap();
+        assert!(item_of(&placeholder).is_none());
+        assert_eq!(list.lines().item(640).unwrap(), placeholder);
+        settle();
+        assert_eq!(item_of(&placeholder).unwrap().row.id, 384);
+        drop(placeholder);
+        list.go_to(824);
+        settle();
+        let before = scroll.vadjustment().value();
+        assert!(before > 0.0);
+        let live = list.lines().item(200).unwrap();
+        let parked = list.save_view();
+        list.switch_view(None, false);
+        settle();
+        writer.set_flag(824, store::SEEN, true)?;
+        list.switch_view(Some(parked), true);
+        seq = list.refresh_paged(seq)?.unwrap();
+        settle();
+        assert_eq!(list.lines().item(200).unwrap(), live);
+        assert_eq!(scroll.vadjustment().value(), before);
+        assert!(list.selected().unwrap().flags & store::SEEN != 0);
+        assert_eq!(item_of(&live).unwrap().row.flags & store::SEEN, store::SEEN);
+
+        let signals = Rc::new(RefCell::new(Vec::new()));
+        let record = signals.clone();
+        list.lines().connect_items_changed(move |_, at, removed, added| record.borrow_mut().push((at, removed, added)));
+        // A new arrival moves this unfilled row before its worker starts.
+        let shifted = list.lines().item(896).unwrap();
+        assert!(item_of(&shifted).is_none());
+        writer.insert_headers(folder, &[parse_header(1025, raw, Some(1025), 100, 0)])?;
+        seq = list.refresh_paged(seq)?.unwrap();
+        settle();
+        assert_eq!(list.selected().unwrap().id, 824);
+        assert_eq!(list.lines().item(897).unwrap(), shifted);
+        assert_eq!(item_of(&shifted).unwrap().row.id, 128);
+        assert_eq!(list.lines().item(201).unwrap(), live);
+        assert!(scroll.vadjustment().value() > 0.0);
+        assert!(list.apply(vec![], &[1025], true));
+        writer.discard(1025)?;
+        assert!(list.refresh_paged(seq)?.is_some());
+        settle();
+        assert_eq!(list.selected().unwrap().id, 824);
+        assert_eq!(list.lines().item(200).unwrap(), live);
+        assert_eq!(list.total(), 1024);
+        assert_eq!(*signals.borrow(), [(0,0,1), (0,1,0)]);
+        if threaded {
+            // A reply near the top folds into the first row. A new message
+            // arrives after the opening rows were read. Keep the row below
+            // both changes and open the folded selection.
+            let other = writer.upsert_folder("a", "Threaded", None, None, true)?;
+            let mut rows: Vec<_> = (1..=150).map(|uid| {
+                parse_header(uid, raw, Some(uid as i64), 100, 0)
+            }).collect();
+            rows[148].message_id = Some("older".into());
+            rows[149].message_id = Some("newer".into());
+            rows[149].refs = "older".into();
+            writer.insert_headers(other, &rows)?;
+            let sample = store::browse::OpeningCache::default().read(&writer, &[other], false)?.rows;
+            let selected = sample[1].id;
+            let below = sample[4].id;
+            list.install(PreparedRows::build(sample, false, None, &HashMap::new()), &[]).discard();
+            let retained = list.lines().item(4).unwrap();
+            list.selection.select_item(1, true);
+            writer.insert_headers(other, &[parse_header(151, raw, Some(151), 100, 0)])?;
+            let index = Browse::new(Store::open_browser(&paths)?, &[other], true, None, &[])?;
+            assert_eq!(index.roots, 150);
+            list.finish_opening(PreparedRows::paged(index, paths.clone(), &[])?, &[selected]).discard();
+            settle();
+            assert_eq!(list.selected().unwrap().id, selected);
+            assert_eq!(list.lines().item(6).unwrap(), retained);
+            assert_eq!(item_of(&retained).unwrap().row.id, below);
+        }
+        win.close();
+        drop((writer, list));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -1404,13 +1820,6 @@ impl PreparedRows {
         let mut page = Paged::new(index);
         page.prepare(paths, known)?;
         Ok(Self { page: Some(page), ..Default::default() })
-    }
-
-    pub(super) fn park(&mut self) {
-        // Small models include the children of expanded threads in both vectors.
-        self.roots.retain(|r| r.depth == 0);
-        for root in &mut self.roots { root.open = false; }
-        if let Some(page) = &mut self.page { page.park(); }
     }
 
     pub(super) fn discard(self) {

@@ -84,19 +84,24 @@ pub fn for_print(raw: &[u8]) -> String {
 
 /// Start each printed message on a fresh page.
 pub fn for_print_many(raws: &[&[u8]]) -> String {
-    let pages: Vec<String> = raws.iter().map(|r| print_page(r)).collect();
+    let pages = raws.iter().map(|r| print_page(r)).collect::<String>();
+    print_document(&pages)
+}
+
+/// Wrap pages produced by print_page in one printable document.
+pub fn print_document(pages: &str) -> String {
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">\
          <style>{CLEAN_CSS}body{{color:#000;background:#fff;font:11pt sans-serif;margin:0}}a{{color:#000}}\
          table.head{{margin-bottom:12px;border-bottom:1px solid #999;width:100%}}table.head th{{text-align:right;color:#555;font-weight:normal;width:5em;padding-right:8px}}\
          pre{{font:10pt monospace}}.page+.page{{break-before:page}}</style></head><body>{}</body></html>\n",
-        pages.join("\n")
+        pages
     )
 }
 
 /// Headers and body alternatives for one printed message.
-fn print_page(raw: &[u8]) -> String {
+pub fn print_page(raw: &[u8]) -> String {
     let msg = mail_parser::MessageParser::default().parse_headers(raw);
     let addr = |a: Option<&mail_parser::Address>| {
         a.map(|a| {

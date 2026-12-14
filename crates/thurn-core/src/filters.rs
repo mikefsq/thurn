@@ -30,8 +30,12 @@ pub struct Filters {
 }
 
 impl Filters {
-    pub fn detect(cfg: &Config, paths: &Paths) -> Self {
+    pub(crate) fn spam_only(cfg: &Config, paths: &Paths) -> Self {
         let bogofilter = (cfg.filters.spam == FilterMode::Auto).then(|| which("bogofilter")).flatten();
+        Self { bogofilter, clam: None, wordlist: paths.data_dir.join("bogofilter") }
+    }
+
+    pub fn detect(cfg: &Config, paths: &Paths) -> Self {
         let clam = if cfg.filters.virus == FilterMode::Off {
             None
         } else {
@@ -48,11 +52,7 @@ impl Filters {
             });
             daemon.map(|p| (p, true)).or_else(|| which("clamscan").map(|p| (p, false)))
         };
-        Self {
-            bogofilter,
-            clam,
-            wordlist: paths.data_dir.join("bogofilter"),
-        }
+        Self { clam, ..Self::spam_only(cfg, paths) }
     }
 
     pub fn has_scanner(&self) -> bool {
@@ -206,16 +206,15 @@ pub enum AttachmentAccess {
 
 pub const UNSCANNED_WARNING: &str = "ClamAV is unavailable. This attachment has not been checked for malware.";
 
-/// Check the same immutable bytes that the caller is about to expose.
+/// Only an explicit scan may submit attachments to ClamAV. Check the
+/// verdict for the exact bytes the caller will expose, including after a prompt.
 pub fn attachment_access(cfg: &Config, paths: &Paths, store: &Store, raw: &[u8]) -> Result<AttachmentAccess> {
-    if cfg.filters.virus == FilterMode::Off {
-        return Ok(AttachmentAccess::Allowed);
-    }
+    if cfg.filters.virus == FilterMode::Off { return Ok(AttachmentAccess::Allowed); }
     match store.malware_scan(&crate::store::digest(raw))? {
         Some(None) => Ok(AttachmentAccess::Allowed),
-        None if !Filters::detect(cfg, paths).has_scanner() => Ok(AttachmentAccess::ConfirmUnscanned),
         Some(Some(signature)) => anyhow::bail!("Attachment blocked: {signature}"),
-        None => anyhow::bail!("Attachment has not been scanned. Scan this message first."),
+        None if !Filters::detect(cfg, paths).has_scanner() => Ok(AttachmentAccess::ConfirmUnscanned),
+        None => anyhow::bail!("Attachments have not been scanned. Scan this message first."),
     }
 }
 
@@ -245,18 +244,34 @@ impl Filters {
         Ok(())
     }
 
-    pub fn autoscan(&self, cfg: &Config) -> bool {
-        use crate::config::AutoScan;
-        self.clam.as_ref().is_some_and(|(_, daemon)| match cfg.filters.autoscan {
-            AutoScan::Always => true,
-            AutoScan::Daemon => *daemon,
-            AutoScan::Manual => false,
-        })
-    }
-
-    pub fn scan_batch(&self, store: &Store, first: Option<(i64, Vec<u8>)>, min_id: i64, batch_mib: u32) -> Result<usize> {
+    /// The input to ClamAV is decoded attachment data, never the enclosing email.
+    fn scan_parts(&self, store: &Store, id: i64, raw: &[u8], hash: &str,
+                  session: &mut Option<ScannerSession>, budget: u64) -> Result<Option<u64>> {
         use std::io::Write;
         let (exe, daemon) = self.clam.as_ref().context("ClamAV is unavailable")?;
+        anyhow::ensure!(crate::partial::omitted(raw).is_empty(), "Download the complete message before scanning");
+        let msg = mail_parser::MessageParser::default().parse(raw).context("invalid message")?;
+        let size = msg.attachments().map(|part| part.contents().len() as u64).sum::<u64>();
+        if size > budget { return Ok(None); }
+
+        // Publish a detection immediately, but only publish clean after the
+        // last file passes. A later scanner failure must not erase a detection.
+        let mut blocked = false;
+        for part in msg.attachments() {
+            let mut file = tempfile::NamedTempFile::new()?;
+            file.write_all(part.contents())?;
+            if let Some(signature) = scan_file(exe, *daemon, file.path(), session)? && !blocked {
+                store.record_malware_scan(id, hash, Some(&signature))?;
+                blocked = true;
+            }
+        }
+        if !blocked {
+            store.record_malware_scan(id, hash, None)?;
+        }
+        Ok(Some(size))
+    }
+
+    pub fn scan_batch(&self, store: &Store, first: Option<(i64, Vec<u8>)>, batch_mib: u32) -> Result<usize> {
         let since = chrono::Utc::now().timestamp() - RECENT_DAYS * 86_400;
         let first_id = first.as_ref().map(|(id, _)| *id);
         let mut session = None;
@@ -264,40 +279,25 @@ impl Filters {
         let mut done = 0;
         let mut automatic_first = first_id.is_none();
         // Commit the requested verdict before querying or preparing other mail.
-        let mut scan = |id, raw: Vec<u8>, budget: u64| -> Result<u64> {
-            let hash = crate::store::digest(&raw);
+        let mut scan = |id, raw: Vec<u8>, hash: String, budget: u64| -> Result<u64> {
             if store.malware_scan(&hash)?.is_some() {
                 return Ok(0);
             }
-            let msg = mail_parser::MessageParser::default().parse(&raw).context("invalid message")?;
-            let size = msg.attachments().map(|p| p.contents().len() as u64).sum::<u64>();
-            if size > budget {
-                return Ok(0);
+            if let Some(size) = self.scan_parts(store, id, &raw, &hash, &mut session, budget)? {
+                done += 1;
+                Ok(size)
+            } else {
+                Ok(0)
             }
-            anyhow::ensure!(
-                crate::partial::omitted(&raw).is_empty(),
-                "Download the complete message before scanning"
-            );
-            let mut found = None;
-            for part in msg.attachments() {
-                let mut file = tempfile::NamedTempFile::new()?;
-                file.write_all(part.contents())?;
-                let signature = scan_file(exe, *daemon, file.path(), &mut session)?;
-                if signature.is_some() {
-                    found = signature;
-                    break;
-                }
-            }
-            store.record_malware_scan(id, &hash, found.as_deref())?;
-            done += 1;
-            Ok(size)
         };
         if let Some((id, raw)) = first {
-            scan(id, raw, u64::MAX)?;
+            // A manually supplied message may have been decrypted.
+            let hash = crate::store::digest(&raw);
+            scan(id, raw, hash, u64::MAX)?;
         }
         if batch_mib > 0 || first_id.is_none() {
             let started = std::time::Instant::now();
-            for (id, estimate) in store.pending_malware(since, min_id)? {
+            for (id, estimate) in store.pending_malware(since)? {
                 if started.elapsed().as_secs() >= 55 || (!automatic_first && remaining == 0) {
                     break;
                 }
@@ -307,10 +307,10 @@ impl Filters {
                 if Some(id) == first_id {
                     continue;
                 }
-                if let Some(raw) = store.load_body(id)? {
+                if let Some((raw, hash)) = store.load_for_scan(id)? {
                     let first_auto = std::mem::take(&mut automatic_first);
                     let budget = if first_auto { u64::MAX } else { remaining };
-                    let used = scan(id, raw, budget)?;
+                    let used = scan(id, raw, hash, budget)?;
                     if !first_auto {
                         remaining -= used;
                     }

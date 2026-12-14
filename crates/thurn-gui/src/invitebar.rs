@@ -28,17 +28,18 @@ fn when(inv: &Invite) -> String {
 
 impl Gui {
     /// Hide the bar for messages without an actionable calendar part.
-    pub(crate) fn set_invite(self: &Rc<Self>, p: &Preview, msg_account: Option<String>, raw: &[u8]) {
+    pub(crate) fn set_invite(self: &Rc<Self>, p: &Preview, msg_account: Option<String>, prepared: Option<(invite::InvitationPreview, Vec<u8>)>) {
         let account = msg_account.unwrap_or_default();
-        self.show_invitation(&p.invite, &account, raw, None);
-    }
-
-    fn show_invitation(self: &Rc<Self>, b: &gtk::Box, account: &str, raw: &[u8], selected: Option<i64>) {
-        while let Some(c) = b.first_child() { b.remove(&c); }
-        let Some(preview) = invite::preview(raw, account) else {
-            b.set_visible(false);
+        let Some((preview, headers)) = prepared else {
+            while let Some(c) = p.invite.first_child() { p.invite.remove(&c); }
+            p.invite.set_visible(false);
             return;
         };
+        self.show_invitation(&p.invite, &account, &headers, preview, None);
+    }
+
+    fn show_invitation(self: &Rc<Self>, b: &gtk::Box, account: &str, raw: &[u8], preview: invite::InvitationPreview, selected: Option<i64>) {
+        while let Some(c) = b.first_child() { b.remove(&c); }
         b.set_visible(true);
         let inv = match preview {
             invite::InvitationPreview::Complete(inv) => inv,
@@ -65,9 +66,12 @@ impl Gui {
             for a in &self.cfg().accounts {
                 let button = gtk::Button::with_label(&self.account_label(&a.name));
                 let (gui, bar, name, raw) = (Rc::downgrade(self), b.downgrade(), a.name.clone(), raw.clone());
+                let inv = inv.clone();
                 button.connect_clicked(move |_| {
                     if let (Some(gui), Some(bar)) = (gui.upgrade(), bar.upgrade()) {
-                        gui.show_invitation(&bar, &name, &raw, None);
+                        let mut selected = inv.clone();
+                        selected.receiving_account = name.clone();
+                        gui.show_invitation(&bar, &name, &raw, invite::InvitationPreview::Complete(selected), None);
                     }
                 });
                 row.append(&button);
@@ -85,9 +89,10 @@ impl Gui {
             for (_, cal) in &matches {
                 let button = gtk::Button::with_label(&format!("{} ({})", cal.name, cal.url));
                 let (gui, bar, account, raw, id) = (Rc::downgrade(self), b.downgrade(), account.to_owned(), raw.clone(), cal.id);
+                let inv = inv.clone();
                 button.connect_clicked(move |_| {
                     if let (Some(gui), Some(bar)) = (gui.upgrade(), bar.upgrade()) {
-                        gui.show_invitation(&bar, &account, &raw, Some(id));
+                        gui.show_invitation(&bar, &account, &raw, invite::InvitationPreview::Complete(inv.clone()), Some(id));
                     }
                 });
                 b.append(&button);

@@ -19,6 +19,7 @@ pub const ROLE_CSS: &str = "
 
 const ROLES: [&str; 6] = ["inbox", "drafts", "sent", "archive", "junk", "trash"];
 
+type HoverFn = Rc<RefCell<Option<Rc<dyn Fn(i64)>>>>;
 pub type FolderMenuFn = Rc<RefCell<Option<Rc<dyn Fn(Option<i64>, &gtk::Widget, f64, f64)>>>>;
 /// The negotiated drag action distinguishes Copy from Move.
 pub type DropFn = Rc<RefCell<Option<Rc<dyn Fn(i64, Vec<i64>, bool)>>>>;
@@ -42,6 +43,7 @@ fn set_count(name: &gtk::Label, count: &gtk::Label, unread: i64) {
 pub struct FolderPane {
     pub view: gtk::ListView,
     pub on_drop: DropFn,
+    pub on_hover: HoverFn,
     /// Report widget-relative click coordinates and the folder ID. All Inboxes has no ID.
     pub context: FolderMenuFn,
     pub selection: gtk::SingleSelection,
@@ -113,6 +115,8 @@ impl FolderPane {
         let cx = context.clone();
         let factory = gtk::SignalListItemFactory::new();
         let od = on_drop.clone();
+        let on_hover: HoverFn = Default::default();
+        let hover = on_hover.clone();
         let labels = Rc::new(RefCell::new(Vec::new()));
         let setup_labels = labels.clone();
         factory.connect_setup(move |_, item| {
@@ -154,6 +158,30 @@ impl FolderPane {
                 true
             });
             row.add_controller(target);
+            // Ignore motion across rows and ListItems rebound while scrolling.
+            let motion = gtk::EventControllerMotion::new();
+            let hover = hover.clone();
+            let timer = Rc::new(RefCell::new(None::<glib::SourceId>));
+            let pending = timer.clone();
+            motion.connect_enter(move |motion, _, _| {
+                if let Some(timer) = pending.take() { timer.remove(); }
+                let Some(row) = motion.widget() else { return };
+                let Ok(folder) = row.widget_name().parse::<i64>() else { return };
+                let (weak, hover, handle) = (row.downgrade(), hover.clone(), pending.clone());
+                pending.replace(Some(glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+                    handle.take();
+                    if let Some(row) = weak.upgrade() && row.is_mapped()
+                        && row.widget_name().parse::<i64>() == Ok(folder)
+                        && let Some(callback) = hover.borrow().clone()
+                    {
+                        callback(folder);
+                    }
+                })));
+            });
+            motion.connect_leave(move |_| {
+                if let Some(timer) = timer.take() { timer.remove(); }
+            });
+            row.add_controller(motion);
             let click = gtk::GestureClick::new();
             click.set_button(3);
             let cx = cx.clone();
@@ -209,7 +237,7 @@ impl FolderPane {
         });
         let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
         view.add_css_class("folders");
-        Self { view, on_drop, context, selection, tree, root, children, structure: RefCell::default(), counts, labels }
+        Self { view, on_drop, on_hover, context, selection, tree, root, children, structure: RefCell::default(), counts, labels }
     }
 
     /// Keys of folded nodes, to remember them.
@@ -277,6 +305,18 @@ impl FolderPane {
                 }
             }
         }
+    }
+
+    /// Reveal the actual sidebar row, including account rows that act as inboxes.
+    pub fn select_folder(&self, id: i64) -> bool {
+        let key = self.structure.borrow().iter().find(|n| n.folder == Some(id)).map(|n| n.key.clone());
+        let Some(key) = key else { return false };
+        self.select_key(&key);
+        if !self.selected().is_some_and(|node| node.folder == Some(id)) {
+            return false;
+        }
+        self.view.scroll_to(self.selection.selected(), gtk::ListScrollFlags::empty(), None);
+        true
     }
 
     /// Expand ancestor nodes before selecting the target folder.

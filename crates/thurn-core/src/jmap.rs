@@ -4,6 +4,7 @@
 //! numbering.
 
 pub(crate) mod collections;
+mod metadata;
 
 use crate::config::{Account, Auth, Window};
 use crate::store::{self, Header, Store};
@@ -21,6 +22,7 @@ use jmap_client::mailbox::Role;
 use jmap_client::{DataType, Get};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -66,6 +68,7 @@ fn unauthorized(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<jmap_client::Error>() {
         Some(jmap_client::Error::Server(status)) => status.split_whitespace().next() == Some("401"),
         Some(jmap_client::Error::Problem(problem)) => problem.status() == Some(401),
+        Some(jmap_client::Error::Transport(e)) => e.status() == Some(reqwest::StatusCode::UNAUTHORIZED),
         _ => error.downcast_ref::<reqwest::Error>().and_then(|e| e.status()) == Some(reqwest::StatusCode::UNAUTHORIZED),
     }
 }
@@ -158,25 +161,6 @@ async fn email_destroy(client: &Client, id: &str) -> Result<()> {
     let mut r = req(client);
     r.set_email().destroy([id]);
     Ok(r.send_single::<EmailSetResponse>().await?.destroyed(id)?)
-}
-
-/// Servers rate-limit (HTTP 429). Wait and retry instead of failing the sync.
-async fn patiently<T, F, Fut>(mut f: F) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = jmap_client::Result<T>>,
-{
-    let mut wait = Duration::from_secs(1);
-    for _ in 0..8 {
-        match f().await {
-            Err(e) if e.to_string().contains("429") || e.to_string().contains("Too Many Requests") => {
-                sleep(wait).await;
-                wait = (wait * 2).min(Duration::from_secs(60));
-            }
-            r => return Ok(r?),
-        }
-    }
-    Ok(f().await?)
 }
 
 fn flags_of(keywords: &[&str]) -> u8 {
@@ -287,7 +271,7 @@ impl EmailReader for Client {
     }
 
     async fn get_page(&self, ids: &[String], props: &[Property]) -> Result<EmailGetResponse> {
-        patiently(|| {
+        metadata::read("Email/get", || {
             let mut r = req(self);
             r.get_email().ids(ids.iter().cloned()).properties(props.iter().cloned());
             r.send_single::<EmailGetResponse>()
@@ -296,7 +280,7 @@ impl EmailReader for Client {
 
     /// All message ids in a mailbox (inside the window), newest first.
     async fn mailbox_ids(&self, mailbox: &str, since: Option<i64>) -> Result<Vec<String>> {
-        consistent_listing(|position| {
+        consistent_listing(|position| metadata::read("Email/query", move || {
             let mut r = req(self);
             let q = r.query_email();
             match since {
@@ -309,8 +293,8 @@ impl EmailReader for Client {
             q.sort([jmap_client::email::query::Comparator::received_at().descending()])
                 .position(position as i32)
                 .limit(QUERY_PAGE);
-            async move { Ok(r.send_single::<QueryResponse>().await?) }
-        }).await
+            r.send_single::<QueryResponse>()
+        })).await
     }
 
 }
@@ -380,10 +364,12 @@ pub(crate) async fn set_subscribed(acct: &Account, paths: &Paths, changes: &[(St
 
 /// Mirror the mailbox list into folders. Returns (folder id, name, mailbox id), INBOX first.
 async fn sync_mailboxes(ctx: &Ctx, client: &Client, store: &mut Store) -> Result<Vec<(i64, String, String)>> {
-    let mut r = req(client);
-    r.get_mailbox();
-    let boxes = r.send_single::<MailboxGetResponse>().await?.take_list();
-    mirror_mailboxes(ctx, store, boxes)
+    let mut boxes = metadata::read("Mailbox/get", || {
+        let mut r = req(client);
+        r.get_mailbox();
+        r.send_single::<MailboxGetResponse>()
+    }).await?;
+    mirror_mailboxes(ctx, store, boxes.take_list())
 }
 
 fn mirror_mailboxes(ctx: &Ctx, store: &Store, boxes: Vec<jmap_client::mailbox::Mailbox<Get>>) -> Result<Vec<(i64, String, String)>> {
@@ -498,13 +484,15 @@ async fn sync_emails<R: Remote>(
     let mut state = state;
     loop {
         ctx.network.check()?;
-        let ch = match client.changes(&state).await {
+        let changes = metadata::read("Email/changes", || client.changes(&state));
+        let ch = match ctx.network.read(changes).await {
             Ok(ch) => ch,
-            Err(jmap_client::Error::Method(e)) if *e.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges => {
+            Err(e) if matches!(e.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Method(m))
+                if *m.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges) => {
                 ctx.status("server can't list changes since last sync; full resync");
                 return full_sync(ctx, client, remote, store, folders).await;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         };
         let mut updates = EmailUpdates::default();
         for rid in ch.destroyed() {
@@ -908,17 +896,18 @@ async fn without_attachments(
                 "bodyProperties": ["partId", "blobId", "size", "headers", "type", "disposition", "subParts"],
             }, "0"]],
         });
-        let bytes = dl
-            .http
-            .post(&api_url)
-            .timeout(Duration::from_secs(300))
-            .header("Content-Type", "application/json")
-            .body(serde_json::to_vec(&body)?)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let payload = serde_json::to_vec(&body)?;
+        let bytes = metadata::read("Email/get", || async {
+            let response = dl.http.post(&api_url)
+                .timeout(Duration::from_secs(300))
+                .header("Content-Type", "application/json")
+                .body(payload.clone())
+                .send().await?;
+            if !response.status().is_success() {
+                return Err(jmap_client::Error::Server(response.status().to_string()));
+            }
+            Ok(response.bytes().await?)
+        }).await?;
         let resp: Value = serde_json::from_slice(&bytes)?;
         let call = &resp["methodResponses"][0];
         if call[0] != "Email/get" {
@@ -998,6 +987,7 @@ struct Backfill {
     progress: OfflineProgress,
     folder: Option<i64>,
     active: HashSet<i64>,
+    previous_session: HashSet<i64>,
     downloads: tokio::task::JoinSet<DownloadedBody>,
 }
 
@@ -1015,6 +1005,11 @@ impl Backfill {
         let body = self.ready.wait(self.downloads.join_next(), ctx, store, fid, name, &mut self.progress)
             .await?.context("No active JMAP download")??;
         self.active.remove(&body.message);
+        // Keep successful in-flight transfers across token renewal. A 401 from
+        // an old request leaves its row pending for the new session to fetch.
+        if self.previous_session.remove(&body.message) && body.result.as_ref().is_err_and(unauthorized) {
+            return Ok(());
+        }
         self.save(ctx, store, fid, name, body, false)
     }
 
@@ -1049,6 +1044,7 @@ impl Backfill {
                     let reference = crate::logging::request_ref(&blob);
                     log::info!(account = ctx.acct.name.as_str(); "JMAP body download {reference} recovered after {attempts} failures ({} bytes)", raw.len());
                 }
+                ctx.downloaded(1, raw.len());
                 self.progress.advance(ctx, name, 1);
             }
             Err(error) => {
@@ -1132,7 +1128,7 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
 /// Server writes for local changes. Keeps its own index connection for
 /// folder → mailbox and uid → email id lookups.
 pub(crate) struct JmapRemote {
-    client: Client,
+    client: Arc<Client>,
     api: collections::CollectionApi,
     store: Store,
     account: String,
@@ -1149,7 +1145,21 @@ impl JmapRemote {
     pub(crate) async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
         let client = connect(acct, paths).await?;
         let api = collections::CollectionApi::from_session(acct, &client, "urn:ietf:params:jmap:mail")?;
-        Ok(Self { client, api, store: Store::open(paths)?, account: acct.name.clone() })
+        Ok(Self { client: Arc::new(client), api, store: Store::open(paths)?, account: acct.name.clone() })
+    }
+
+    async fn renew(&mut self, ctx: &Ctx, queue: &mut Backfill) -> Result<Downloader> {
+        ctx.network.check()?;
+        log::info!(account = ctx.acct.name.as_str(); "JMAP read returned HTTP 401, renewing session and retrying once");
+        if matches!(ctx.acct.auth, Auth::Oauth2 { .. }) {
+            oauth::access_token_except(&ctx.acct, &ctx.paths, bearer(&self.client)).await?;
+        }
+        let client = connect(&ctx.acct, &ctx.paths).await?;
+        anyhow::ensure!(client.default_account_id() == self.client.default_account_id(), "JMAP account changed during session renewal");
+        self.api = collections::CollectionApi::from_session(&ctx.acct, &client, "urn:ietf:params:jmap:mail")?;
+        self.client = Arc::new(client);
+        queue.previous_session.clone_from(&queue.active);
+        Downloader::new(&self.client)
     }
 
     async fn patch_emails(&mut self, ids: &[String], patch: Value) -> Result<()> {
@@ -1326,19 +1336,30 @@ async fn wait_for_check(
 
 async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, attempt: &mut u32, connection: &mut tokio::sync::watch::Receiver<bool>) -> Result<()> {
     ctx.status("connecting (JMAP)");
-    let mut client = connect(&ctx.acct, &ctx.paths).await?;
     ctx.network.check()?;
     let mut remote = JmapRemote::connect(&ctx.acct, &ctx.paths).await?;
     let mut store = Store::open(&ctx.paths)?;
-    let mut downloader = Downloader::new(&client)?;
+    let mut downloader = Downloader::new(&remote.client)?;
     let mut queue = Backfill::default();
     'sync: loop {
         ctx.network.check()?;
         while kicks.try_recv().is_ok() {}
-        let mut folders = ctx.network.read(sync_mailboxes(ctx, &client, &mut store)).await?;
+        let mut folders = match ctx.network.read(sync_mailboxes(ctx, &remote.client, &mut store)).await {
+            Err(e) if e.is::<metadata::RejectedRead>() => {
+                downloader = remote.renew(ctx, &mut queue).await?;
+                ctx.network.read(sync_mailboxes(ctx, &remote.client, &mut store)).await.map_err(sign_in_error)?
+            }
+            result => result?,
+        };
         ctx.send(Event::Folders);
         push_local(ctx, &mut remote, &mut store).await?;
-        sync_emails(ctx, &client, &mut remote, &mut store, &folders).await?;
+        match sync_emails(ctx, &*remote.client.clone(), &mut remote, &mut store, &folders).await {
+            Err(e) if e.is::<metadata::RejectedRead>() => {
+                downloader = remote.renew(ctx, &mut queue).await?;
+                sync_emails(ctx, &*remote.client.clone(), &mut remote, &mut store, &folders).await.map_err(sign_in_error)?;
+            }
+            result => result?,
+        }
         ctx.network.check()?;
         crate::actions::apply_blocked(&mut remote, &mut store, &ctx.acct.name).await;
         crate::rules::apply_new(&mut remote, &mut store, &ctx.paths, &ctx.acct.name).await;
@@ -1370,7 +1391,7 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
                         ctx.send(Event::Changed(*fid));
                         continue 'sync;
                     }
-                    result = ctx.network.read(fetch_bodies(ctx, &client, &downloader, &mut store, *fid, name, &mut queue)) => result,
+                    result = ctx.network.read(fetch_bodies(ctx, &remote.client, &downloader, &mut store, *fid, name, &mut queue)) => result,
                 };
                 if batch.as_ref().is_err_and(|e| e.is::<crate::sync::network::NetworkChanged>()) {
                     queue.ready.commit(ctx, &store, *fid, name, &mut queue.progress)?;
@@ -1385,13 +1406,7 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
                         }
                     }
                     Err(error) if unauthorized(&error) && !refreshed => {
-                        ctx.network.check()?;
-                        queue = Backfill::default();
-                        if matches!(ctx.acct.auth, Auth::Oauth2 { .. }) {
-                            oauth::access_token_except(&ctx.acct, &ctx.paths, bearer(&client)).await?;
-                        }
-                        client = connect(&ctx.acct, &ctx.paths).await?;
-                        downloader = Downloader::new(&client)?;
+                        downloader = remote.renew(ctx, &mut queue).await?;
                         refreshed = true;
                     }
                     Err(error) => return Err(sign_in_error(error).context("JMAP download message bodies")),
@@ -1469,8 +1484,15 @@ async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32) 
         match n {
             // jmap-client 0.4.5 decodes a comment-only SSE heartbeat as empty JSON.
             Err(jmap_client::Error::Parse(e)) if e.is_eof() && e.line() == 1 && e.column() == 0 => {}
-            // Only transport errors while reading an established stream are
-            // routine disconnects. Keep auth, TLS and event parsing errors visible.
+            // Some servers end the stream with an untyped empty object. The
+            // library discards the event name. Reconnect and reconcile rather
+            // than skipping a possible change. Surface repeated bad streams.
+            Err(jmap_client::Error::Parse(e)) if (*attempt == 0 || started.elapsed() >= Duration::from_secs(60))
+                && e.is_data() && e.line() == 1 && e.column() == 2
+                && e.to_string().starts_with("missing field `@type`") => {
+                log::info!(account = ctx.acct.name.as_str(); "JMAP push received an untyped event, reconnecting");
+                break;
+            }
             Err(jmap_client::Error::Transport(_)) => break,
             Err(error) => return Err(error.into()),
             Ok(PushNotification::StateChange(_)) => {
@@ -1492,6 +1514,7 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
     let mut remote: Option<R> = None;
     let mut connection = ctx.network.subscribe();
     while let Some(cmd) = rx.recv().await {
+        if let Cmd::BatchEnd(done) = cmd { let _ = done.send(()); continue; }
         if connection.has_changed().unwrap_or(false) {
             remote = None;
             connection.borrow_and_update();
@@ -1517,12 +1540,13 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
                     Err(e) => Err(e.context("server search")),
                 }
             }
-            Cmd::Act { id, target } => {
+            Cmd::Act { id, source, target } => {
                 let fid = store.folder_of(id).ok().flatten();
                 let r = async {
                     if remote.is_none() {
                         remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
                     }
+                    anyhow::ensure!(store.folder_of(id)? == Some(source), "Message changed folders before move");
                     crate::actions::apply(remote.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target).await
                 }
                 .await;
@@ -1902,7 +1926,7 @@ mod submission_tests {
         assert!(crate::send::not_sent(&e), "{e:#}");
     }
     /// Serve a loopback JMAP session and dispatch its method calls to the test.
-    async fn fake_jmap(answer: impl Fn(&str, &Value) -> std::result::Result<Value, &'static str> + Send + 'static) -> u16 {
+    async fn fake_jmap(mut answer: impl FnMut(&str, &Value) -> std::result::Result<Value, &'static str> + Send + 'static) -> u16 {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1953,8 +1977,10 @@ mod submission_tests {
                     let (method, id) = (call["methodCalls"][0][0].as_str().unwrap(), call["methodCalls"][0][2].clone());
                     let response = match answer(method, &call["methodCalls"][0][1]) {
                         Ok(args) => serde_json::json!([method, args, id]),
-                        Err("401 Unauthorized") => {
-                            let _ = sock.get_mut().write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        Err("drop connection") => continue,
+                        Err(status @ ("401 Unauthorized" | "503 Service Unavailable")) => {
+                            let http = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            let _ = sock.get_mut().write_all(http.as_bytes()).await;
                             continue;
                         }
                         Err(kind) => serde_json::json!(["error", {"type": kind}, id]),
@@ -1967,6 +1993,169 @@ mod submission_tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn metadata_retries_the_same_read_and_preserves_auth_errors() -> Result<()> {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let port = fake_jmap(move |method, args| {
+            assert_eq!(method, "Email/get");
+            assert_eq!(args["ids"], json!(["test-id"]));
+            match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("drop connection"),
+                1 => Ok(json!({"accountId":"a","state":"s","list":[{"id":"test-id","blobId":"b"}],"notFound":[]})),
+                _ => Err("401 Unauthorized"),
+            }
+        }).await;
+        let (_dir, ctx, ..) = crate::sync::maildir_tests::fixture();
+        let client = connect(&account(port), &ctx.paths).await?;
+        let props = [Property::Id, Property::BlobId];
+        let email = email_one(&client, "test-id", &props).await?.unwrap();
+        assert_eq!(email.blob_id(), Some("b"));
+        let denied = email_one(&client, "test-id", &props).await.unwrap_err();
+        assert!(unauthorized(&denied));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_download_retries_body_structure_lookup() -> Result<()> {
+        let mut first = true;
+        let port = fake_jmap(move |method, args| {
+            assert_eq!(method, "Email/get");
+            assert!(args["properties"].as_array().unwrap().contains(&json!("bodyStructure")));
+            if std::mem::take(&mut first) {
+                return Err("503 Service Unavailable");
+            }
+            Ok(json!({"list":[{"id":"test-id","blobId":"b"}]}))
+        }).await;
+        let (_dir, ctx, ..) = crate::sync::maildir_tests::fixture();
+        let client = connect(&account(port), &ctx.paths).await?;
+        let dl = Downloader::new(&client)?;
+        let whole = without_attachments(
+            &client, &dl, &["test-id".into()], &HashMap::from([("test-id".into(), 42)]), 0,
+            |_, _, _| panic!("missing body structure must fall back to a whole message"),
+        ).await?;
+        assert_eq!(whole, vec![(42, "b".into())]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_stops_after_three_failures_and_reports_a_private_reason() {
+        let url = format!("http://127.0.0.1:{}/private?token=secret", closed_port());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut attempts = 0;
+        let result = metadata::read("Email/get", || {
+            attempts += 1;
+            let request = http.get(&url);
+            async move { Ok(request.send().await?) }
+        }).await;
+        assert_eq!(attempts, 3);
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("Email/get") && message.contains("connection refused"), "{message}");
+        assert!(message.contains("[request ") && !message.contains("127.0.0.1") && !message.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_metadata_backoff() {
+        let network = crate::sync::network::Network::new(true);
+        let mut calls = 0;
+        {
+            let request = network.read(metadata::read::<(), _>("Email/get", || {
+                calls += 1;
+                std::future::ready(Err(E::Server("503 Service Unavailable".into())))
+            }));
+            tokio::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            network.set_online(false);
+            assert!(request.await.unwrap_err().is::<crate::sync::network::NetworkChanged>());
+        }
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn scheduled_check_renews_once_and_surfaces_persistent_unauthorized() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for persistent in [false, true] {
+            let (_dir, mut ctx, _store, _, _, _) = crate::sync::maildir_tests::fixture();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let port = fake_jmap(move |method, _| match method {
+                "Mailbox/get" => {
+                    if seen.fetch_add(1, Ordering::Relaxed) == 0 || persistent {
+                        return Err("401 Unauthorized");
+                    }
+                    Ok(json!({"accountId":"a","state":"s","list":[],"notFound":[]}))
+                }
+                "Email/get" => Ok(json!({"accountId":"a","state":"s","list":[],"notFound":[]})),
+                _ => panic!("unexpected method {method}"),
+            }).await;
+            ctx.acct = account(port);
+            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut connection = ctx.network.subscribe();
+            let result = run_syncer(&ctx, &mut rx, true, &mut 0, &mut connection).await;
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+            if persistent {
+                assert!(unauthorized(&result.unwrap_err()));
+            } else {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renewal_preserves_progress_and_successful_in_flight_bodies() -> Result<()> {
+        let (_dir, mut ctx, mut store, inbox, _, events) = crate::sync::maildir_tests::fixture();
+        let port = fake_jmap(|method, _| panic!("unexpected method {method}")).await;
+        ctx.acct = account(port);
+        let mut remote = JmapRemote::connect(&ctx.acct, &ctx.paths).await?;
+        let headers: Vec<_> = (1..=3).map(|uid| store::parse_header(uid, b"Subject: test\r\n\r\n", None, 8, 0)).collect();
+        store.insert_headers(inbox, &headers)?;
+        let mut queue = Backfill::default();
+        queue.progress.begin(&ctx, &store, inbox, "INBOX", 3, BODY_BATCH)?;
+        let body = |uid, result| DownloadedBody {
+            message: store.ids_for_uids(inbox, &[uid]).unwrap()[0], uid, blob: uid.to_string(), result
+        };
+        let first = body(1, Ok(b"first".to_vec()));
+        let second = body(2, Ok(b"second".to_vec()));
+        let rejected = body(3, Err(E::Server("401 Unauthorized".into()).into()));
+        let retry = body(3, Ok(b"third".to_vec()));
+        queue.save(&ctx, &mut store, inbox, "INBOX", first, false)?;
+        queue.ready.commit(&ctx, &store, inbox, "INBOX", &mut queue.progress)?;
+        for download in [second, rejected] {
+            queue.active.insert(download.message);
+            queue.downloads.spawn(async move { download });
+        }
+        remote.renew(&ctx, &mut queue).await?;
+        while !queue.active.is_empty() {
+            queue.finish_one(&ctx, &mut store, inbox, "INBOX").await?;
+        }
+        queue.ready.commit(&ctx, &store, inbox, "INBOX", &mut queue.progress)?;
+        assert_eq!(store.missing_bodies(inbox, None, 8, 3)?, [(3, 8)]);
+        queue.progress.begin(&ctx, &store, inbox, "INBOX", 1, BODY_BATCH)?;
+        queue.save(&ctx, &mut store, inbox, "INBOX", retry, false)?;
+        queue.ready.commit(&ctx, &store, inbox, "INBOX", &mut queue.progress)?;
+        assert!(events.try_iter().any(|e| matches!(e, Event::Status(s) if s.contains("3 of 3 messages processed"))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_push_reconnects_and_rechecks_but_repeated_errors_surface() -> Result<()> {
+        let (_dir, mut ctx, _store, _, _, _) = crate::sync::maildir_tests::fixture();
+        ctx.acct = account(fake_jmap(|method, _| {
+            assert_eq!(method, "EventSource");
+            Ok(json!("event: close\ndata: {}\n\n"))
+        }).await);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pusher(&ctx, &tx, &mut 0).await?;
+        assert!(rx.try_recv().is_err());
+        let error = run_pusher(&ctx, &tx, &mut 1).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<E>(), Some(E::Parse(_))));
+        assert_eq!(rx.try_recv()?, Kick::All);
+        Ok(())
     }
 
     #[tokio::test]

@@ -21,6 +21,10 @@ pub(super) async fn worker(
         let mut cmd = None;
         let mut last_error = String::new();
         loop {
+            if let Some(Cmd::BatchEnd(done)) = &cmd {
+                let _ = done.send(());
+                cmd = None;
+            }
             let lock = loop {
                 if let Some(lock) = crate::store::lock_account(&paths.data_dir, &local.name)? {
                     break lock;
@@ -44,7 +48,10 @@ pub(super) async fn worker(
                             );
                             store.set_keyword(id, &keyword, on)?;
                         }
-                        Cmd::Act { id, target } => { store.local_move(&local, id, &target)?; }
+                        Cmd::Act { id, source, target } => {
+                            ensure!(store.folder_of(id)? == Some(source), "Message changed folders before move");
+                            store.local_move(&local, id, &target)?;
+                        }
                         Cmd::Folder(op) => store.local_folder_action(&local, &op)?,
                         Cmd::Complete(_) | Cmd::FetchBody(_) => {}
                         Cmd::Compose { reply, .. } => {
@@ -54,7 +61,9 @@ pub(super) async fn worker(
                     }
                     changed = true;
                 }
-                if store.scan_local(&local)? || changed {
+                // Local commands already update the index. Reconcile the
+                // filesystem once when the queue drains, not per message.
+                if (commands.is_empty() && store.scan_local(&local)?) || changed {
                     let _ = events.send(Event::Folders);
                 }
                 Ok(true)

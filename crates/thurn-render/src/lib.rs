@@ -160,6 +160,10 @@ pub struct Bodies {
 
 pub fn bodies(raw: &[u8]) -> Bodies {
     let Some(msg) = MessageParser::default().parse(raw) else { return Bodies { text: None, html: None } };
+    parsed_bodies(&msg)
+}
+
+pub fn parsed_bodies(msg: &mail_parser::Message) -> Bodies {
     let real = |ids: &[u32], sub: &str| {
         ids.iter().find_map(|&i| {
             let p = msg.parts.get(i as usize)?;
@@ -228,18 +232,21 @@ fn placeholder(text: &str, html_text: &str) -> Option<&'static str> {
 
 /// Choose a MIME body and wrap HTML to the requested column count.
 pub fn render_message(raw: &[u8], width: usize, choice: Choice) -> Shown {
-    let b = bodies(raw);
+    render_bodies(&bodies(raw), width, choice)
+}
+
+pub fn render_bodies(b: &Bodies, width: usize, choice: Choice) -> Shown {
     let both = b.text.is_some() && b.html.is_some();
-    match (b.text, b.html, choice) {
+    match (&b.text, &b.html, choice) {
         (Some(t), Some(h), Choice::Auto) => {
-            let html = html_to_text(&h, width);
-            match placeholder(&t, &html.plain_text()) {
+            let html = html_to_text(h, width);
+            match placeholder(t, &html.plain_text()) {
                 Some(why) => Shown { rendered: html, html: true, both, auto_reason: Some(why) },
-                None => Shown { rendered: text_to_rendered(&t), html: false, both, auto_reason: None },
+                None => Shown { rendered: text_to_rendered(t), html: false, both, auto_reason: None },
             }
         }
-        (_, Some(h), Choice::Html) | (None, Some(h), _) => Shown { rendered: html_to_text(&h, width), html: true, both, auto_reason: None },
-        (Some(t), _, _) => Shown { rendered: text_to_rendered(&t), html: false, both, auto_reason: None },
+        (_, Some(h), Choice::Html) | (None, Some(h), _) => Shown { rendered: html_to_text(h, width), html: true, both, auto_reason: None },
+        (Some(t), _, _) => Shown { rendered: text_to_rendered(t), html: false, both, auto_reason: None },
         (None, None, _) => Shown::default(),
     }
 }
@@ -259,6 +266,10 @@ pub fn quotable_text(raw: &[u8]) -> String {
 /// Return the Content-ID, media type, and bytes of each part with a Content-ID.
 pub fn inline_parts(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
     let Some(msg) = MessageParser::default().parse(raw) else { return vec![] };
+    parsed_inline_parts(&msg)
+}
+
+pub fn parsed_inline_parts(msg: &mail_parser::Message) -> Vec<(String, String, Vec<u8>)> {
     msg.parts
         .iter()
         .filter_map(|p| {

@@ -46,12 +46,13 @@ pub struct ContactsView {
     /// e: this contact goes to $EDITOR (the screen is suspended for it)
     editor: Option<Entry>,
     jobs: Jobs,
+    completion: thurn_core::contacts::Book,
     status: String,
     error: bool,
 }
 
 impl ContactsView {
-    pub fn new(cfg: &Config, paths: &Paths) -> Self {
+    pub fn new(cfg: &Config, paths: &Paths, completion: thurn_core::contacts::Book) -> Self {
         let mut v = ContactsView {
             paths: paths.clone(),
             books: vec![],
@@ -65,6 +66,7 @@ impl ContactsView {
             confirm_delete: None,
             editor: None,
             jobs: Jobs::new(cfg, paths),
+            completion,
             status: String::new(),
             error: false,
         };
@@ -124,7 +126,12 @@ impl ContactsView {
 
     /// Run after earlier queued actions finish.
     fn run(&mut self, what: &str, f: impl FnOnce(Config, Paths) -> anyhow::Result<String> + Send + 'static) {
-        let text = self.jobs.run(what, f);
+        let completion = self.completion.clone();
+        let text = self.jobs.run(what, move |cfg, paths| {
+            let result = f(cfg, paths.clone())?;
+            completion.reload(&paths);
+            Ok(result)
+        });
         self.say(text, false);
     }
 

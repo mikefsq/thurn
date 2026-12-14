@@ -60,6 +60,11 @@ impl LiveSync {
     pub(super) fn available(&self) -> bool {
         self.current.borrow().is_some()
     }
+    pub(super) fn browsed(&self) {
+        if let Some(e) = self.current.borrow().as_ref() {
+            e.browsed();
+        }
+    }
     pub(super) fn sync_now(&self) {
         if let Some(e) = self.current.borrow().as_ref() {
             e.sync_now();
@@ -250,5 +255,177 @@ impl Gui {
             }
             g.reload_folders();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn wait(ready: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(10), "GTK update timed out");
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn test_mailboxes() -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
+        let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+        assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+        let paths = Paths::discover()?;
+        assert_eq!(paths.config_file, home.join("config.toml"));
+        let mut config = String::from("[view]\nnotify=false\n[filters]\nspam='off'\n");
+        for name in ["first", "second"] {
+            config.push_str(&format!(
+                r#"
+[[account]]
+name="{name}"
+[[account.identity]]
+address="{name}@example.org"
+[account.imap]
+host="127.0.0.1"
+port=1
+user="{name}"
+[account.auth]
+method="password"
+password="unused"
+"#
+            ));
+        }
+        std::fs::write(&paths.config_file, config)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.config_file, std::fs::Permissions::from_mode(0o600))?;
+        let mut db = Store::open(&paths)?;
+        let first = db.upsert_folder("first", "INBOX", None, Some("inbox"), true)?;
+        let second = db.upsert_folder("second", "INBOX", None, Some("inbox"), true)?;
+        let raw = b"Subject: Test\r\n\r\nHello";
+        for folder in [first, second] {
+            let headers = (1..=200)
+                .map(|uid| store::parse_header(uid, raw, Some(uid as i64), 50, store::SEEN))
+                .collect::<Vec<_>>();
+            db.insert_headers(folder, &headers)?;
+        }
+        // Start with an existing thread order, as on a normal relaunch.
+        drop(store::browse::Browse::new(Store::open_browser(&paths)?, &[first], true, None, &[])?);
+        gtk::init()?;
+        let app = gtk::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE)?;
+        crate::build(&app, None, None, None, None)?;
+        let g = GUI.with(|g| g.borrow().clone()).unwrap();
+        g.connectivity.network.set_online(false);
+        g.window.set_focusable(false);
+        g.window.set_opacity(0.0);
+        Ok((app, g, db, first, second))
+    }
+
+    #[cfg(feature = "webkit")]
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn closing_message_window_releases_webview() -> anyhow::Result<()> {
+        use webkit6::prelude::*;
+        let (_app, g, db, folder, _) = test_mailboxes()?;
+        let raw = b"Subject: Test\r\nContent-Type: text/html\r\n\r\n<p>Test message</p>";
+        db.store_body(folder, 1, raw)?;
+        let row = db.row(1)?.unwrap();
+        for _ in 0..3 {
+            msgwin::MessageWindow::open_related(&g, row.clone());
+            let w = g.message_windows.borrow().last().unwrap().upgrade().unwrap();
+            w.window.set_opacity(0.0);
+            let window = w.window.downgrade();
+            let view = w.pane().html.view().downgrade();
+            w.pane().html.load_clean("<p>Message</p>", gdk::RGBA::WHITE);
+            wait(|| !w.pane().html.view().is_loading());
+            w.window.close();
+            drop(w);
+            wait(|| window.upgrade().is_none());
+            wait(|| view.upgrade().is_none());
+        }
+        g.window.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn delivery_preserves_mailbox_and_notification_opens_destination() -> anyhow::Result<()> {
+        let (app, g, mut db, first, second) = test_mailboxes()?;
+        let raw = b"Subject: Test\r\n\r\nHello";
+        let settle = || {
+            let start = Instant::now();
+            wait(|| start.elapsed() > Duration::from_millis(200));
+        };
+        let loaded = |n| g.row_load.borrow().is_none() && g.list.total() == n;
+        wait(|| loaded(400));
+        let scroll = g.list.view.vadjustment().unwrap();
+        let visit = |folder, message| {
+            assert!(g.folders.select_folder(folder));
+            wait(|| loaded(200));
+            settle();
+            g.list.go_to(message);
+            settle();
+            assert!(scroll.value() > 0.0);
+        };
+        // Park both All Inboxes and the receiving account.
+        visit(second, 210);
+        visit(first, 100);
+        let offset = scroll.value();
+        let model = g.list.selection.model().unwrap();
+        let deliver = |db: &mut Store, folder, uid| -> anyhow::Result<i64> {
+            db.insert_headers(folder, &[store::parse_header(uid, raw, Some(uid as i64), 50, 0)])?;
+            db.store_body(folder, uid, raw)?;
+            g.engine.tx.send(Event::Changed(folder))?;
+            g.engine.tx.send(Event::Folders)?;
+            db.max_message_id()
+        };
+        let arrival = deliver(&mut db, second, 201)?;
+        wait(|| g.folder_list.borrow().iter().any(|f| f.id == second && f.unread == 1) && !g.dirty_rows.get());
+        assert_eq!(g.folders.selected().unwrap().folder, Some(first));
+        assert_eq!(g.view.get(), View::Folder(first));
+        assert_eq!(g.list.selection.model().unwrap(), model);
+        assert_eq!(scroll.value(), offset);
+        assert_eq!(g.list.selected().unwrap().id, 100);
+        assert!(!g.list.contains_id(arrival));
+        assert!(loaded(200));
+
+        // Updating a shared order must not invalidate the old selection
+        // before GTK has captured the IDs to carry over.
+        let local = deliver(&mut db, first, 201)?;
+        wait(|| loaded(201));
+        assert!(g.list.contains_id(local));
+        assert_eq!(g.list.selected().map(|r| r.id), Some(100));
+
+        g.folders.select_key(&[]);
+        wait(|| loaded(402));
+        assert!(g.list.contains_id(arrival));
+        let next = deliver(&mut db, second, 202)?;
+        wait(|| loaded(403));
+        assert!(g.list.contains_id(next));
+        assert_eq!(g.view.get(), View::AllInboxes);
+
+        gio::prelude::ActionGroupExt::activate_action(&app, "show-message", Some(&next.to_variant()));
+        wait(|| g.list.selected().is_some_and(|r| r.id == next));
+        assert_eq!(g.view.get(), View::Folder(second));
+        assert_eq!(g.folders.selected().unwrap().folder, Some(second));
+        assert!(loaded(202));
+        settle();
+        assert_eq!(scroll.value(), 0.0);
+
+        // A notification can also arrive with a filter active and no parked model.
+        g.search.set_text("no-match");
+        g.toggles[0].0.set_active(true);
+        wait(|| loaded(0));
+        g.folder_cache.take();
+        let other = deliver(&mut db, first, 202)?;
+        gio::prelude::ActionGroupExt::activate_action(&app, "show-message", Some(&other.to_variant()));
+        wait(|| loaded(202) && g.list.selected().is_some_and(|r| r.id == other));
+        assert!(g.query().is_empty());
+        assert_eq!(g.view.get(), View::Folder(first));
+        assert_eq!(g.folders.selected().unwrap().folder, Some(first));
+        g.window.close();
+        Ok(())
     }
 }

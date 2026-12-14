@@ -367,7 +367,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         match last {
             Some((acct, folder)) => {
                 let destination = g.folder_list.borrow().iter().find(|f| f.selectable && f.account == acct && f.name == folder).cloned();
-                if let Some(f) = destination { g.transfer_to(g.list.selected_all(), f, true); }
+                if let Some(f) = destination { g.transfer_to(g.selected_ids(false), f, true); }
                 else { g.set_status("The previous destination folder is unavailable", true); }
             }
             None => g.set_status("nothing moved yet (Move To… first)", false),
@@ -375,7 +375,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     }));
     add("rule-from-message", Box::new(|g| g.rule_from_message()));
     add("apply-rules", Box::new(|g| {
-        let ids: Vec<i64> = g.list.selected_all().iter().map(|r| r.id).collect();
+        let ids = g.selected_ids(false);
         g.apply_rules(ids, "the selected messages");
     }));
     add("tasks", Box::new(|g| g.calendar_window().show_tasks(false)));
@@ -630,10 +630,7 @@ impl Gui {
 
     fn go_folder_dialog(self: &Rc<Self>) {
         self.pick_folder("Go to Folder", "Go", |_| true, |g, f| {
-            let nodes = thurn_core::folder_tree::build(&g.cfg(), &g.folder_list.borrow());
-            if let Some(n) = nodes.iter().find(|n| n.folder == Some(f.id)) {
-                g.folders.select_key(&n.key);
-            }
+            g.folders.select_folder(f.id);
         });
     }
 
@@ -642,30 +639,46 @@ impl Gui {
     fn copy_dialog(self: &Rc<Self>) { self.transfer_dialog(false); }
 
     fn transfer_dialog(self: &Rc<Self>, moving: bool) {
-        let rows = self.list.selected_all();
-        if rows.is_empty() { return; }
-        let verb = if moving { "Move" } else { "Copy" };
-        let title = format!("{verb} {} message{}", rows.len(), if rows.len() == 1 { "" } else { "s" });
-        let folders: std::collections::HashSet<_> = rows.iter().map(|r| r.folder_id).collect();
-        let sources: std::collections::HashSet<_> = folders.iter().map(|id| self.account_of(*id)).collect();
-        let include = |f: &store::Folder| {
-            (self.cfg().local.iter().any(|l| l.name == f.account) || (sources.len() == 1 && sources.contains(&Some(f.account.clone()))))
-                && !(moving && folders.len() == 1 && folders.contains(&f.id))
-        };
-        self.pick_folder(&title, verb, include, move |g, f| g.transfer_to(rows.clone(), f, moving));
+        self.with_selection(self.selected_ids(false), None, move |g, selection| {
+            let verb = if moving { "Move" } else { "Copy" };
+            let n = selection.messages.len();
+            let title = format!("{verb} {n} message{}", if n == 1 { "" } else { "s" });
+            let folders: std::collections::HashSet<_> = selection.messages.iter().map(|m| m.1).collect();
+            let sources: std::collections::HashSet<_> = folders.iter().map(|id| g.account_of(*id)).collect();
+            let include = |f: &store::Folder| {
+                (g.cfg().local.iter().any(|l| l.name == f.account) || (sources.len() == 1 && sources.contains(&Some(f.account.clone()))))
+                    && !(moving && folders.len() == 1 && folders.contains(&f.id))
+            };
+            let selection = RefCell::new(Some(selection));
+            g.pick_folder(&title, verb, include, move |g, f| {
+                if let Some(selection) = selection.take() { g.transfer_selection(selection, f, moving); }
+            });
+        });
     }
 
-    pub(super) fn transfer_to(self: &Rc<Self>, mut rows: Vec<store::Row>, f: store::Folder, moving: bool) {
+    pub(super) fn transfer_to(self: &Rc<Self>, ids: Vec<i64>, f: store::Folder, moving: bool) {
+        self.with_selection(ids, None, move |g, selection| g.transfer_selection(selection, f, moving));
+    }
+
+    fn transfer_selection(self: &Rc<Self>, mut selection: crate::bulk::Selection, f: store::Folder, moving: bool) {
         let archive = self.cfg().local.iter().find(|l| l.name == f.account).cloned();
-        if moving { rows.retain(|r| r.folder_id != f.id); }
+        if moving { selection.messages.retain(|m| m.1 != f.id); }
+        let rows = &selection.messages;
         if rows.is_empty() { return; }
-        let within_account = rows.iter().all(|r| self.account_of(r.folder_id).as_deref() == Some(&f.account));
+        let within_account = rows.iter().all(|m| self.account_of(m.1).as_deref() == Some(&f.account));
         if !within_account && archive.is_none() {
             return self.set_status("Choose a folder in the source account or a local Maildir", true);
         }
         if moving && within_account {
             moved(self, &f.account, &f.name);
-            return self.act_on(rows, thurn_core::actions::Target::Folder(f.name));
+            let target = thurn_core::actions::Target::Folder(f.name);
+            if rows.len() > crate::bulk::BATCH {
+                return self.start_batches(selection, crate::bulk::Change::Move(target));
+            }
+            return match crate::bulk::checked_rows(&self.store, rows) {
+                Ok(rows) => self.act_on(rows, target),
+                Err(e) => self.set_status(&format!("{e:#}"), true),
+            };
         }
 
         let (verb, past) = if moving { ("Moving", "Moved") } else { ("Copying", "Copied") };
@@ -678,18 +691,20 @@ impl Gui {
             let mut count = 0;
             let result = thurn_core::send::block_on(async {
                 let store = store::Store::open(&paths)?;
-                for row in rows {
-                    if let Some(archive) = &archive {
-                        thurn_core::actions::archive::ArchiveTransfer {
-                            paths: &paths, store: &store, destination: &dest, archive, moving,
-                        }.transfer(&row).await?;
-                    } else {
-                        let account = source.as_ref().ok_or_else(|| anyhow::anyhow!("Source account unavailable"))?;
-                        thurn_core::actions::complete(account, &paths, row.id).await?;
-                        let raw = store.load_body(row.id)?.ok_or_else(|| anyhow::anyhow!("Message content is unavailable"))?;
-                        store.copy_local(&dest.account, &dest.name, &raw, row.flags)?;
+                for batch in selection.messages.chunks(crate::bulk::BATCH) {
+                    for row in crate::bulk::checked_rows(&store, batch)? {
+                        if let Some(archive) = &archive {
+                            thurn_core::actions::archive::ArchiveTransfer {
+                                paths: &paths, store: &store, destination: &dest, archive, moving,
+                            }.transfer(&row).await?;
+                        } else {
+                            let account = source.as_ref().ok_or_else(|| anyhow::anyhow!("Source account unavailable"))?;
+                            thurn_core::actions::complete(account, &paths, row.id).await?;
+                            let raw = store.load_body(row.id)?.ok_or_else(|| anyhow::anyhow!("Message content is unavailable"))?;
+                            store.copy_local(&dest.account, &dest.name, &raw, row.flags)?;
+                        }
+                        count += 1;
                     }
-                    count += 1;
                 }
                 Ok::<(), anyhow::Error>(())
             });
@@ -754,7 +769,7 @@ impl Gui {
             let Ok(dir) = dialog.select_folder_future(Some(&g.window)).await else { return };
             let Some(dir) = dir.path() else { return };
             let selection = format!("all {} attachments from this message", items.len());
-            if !g.confirm_attachment_access(&raw, g.window.upcast_ref(), &selection, "Save").await { return; }
+            let Some(raw) = g.confirm_attachment_access(raw, g.window.upcast_ref(), &selection, "Save").await else { return };
             let mut saved = 0;
             for a in &items {
                 let Some(bytes) = thurn_core::attachments::bytes(&raw, a.index) else { continue };
@@ -842,7 +857,7 @@ impl Gui {
     /// Open a disabled sender rule in Settings for review.
     fn rule_from_message(self: &Rc<Self>) {
         let Some(row) = self.list.selected() else { return };
-        let raw = self.store.load_body(row.id).ok().flatten().or_else(|| self.files.borrow().get(&row.id).cloned());
+        let raw = self.store.load_body(row.id).ok().flatten().or_else(|| self.files.borrow().get(&row.id).map(|bytes|bytes.as_ref().clone()));
         let from = raw
             .as_deref()
             .and_then(|r| mail_parser::MessageParser::default().parse_headers(r))
@@ -862,47 +877,58 @@ impl Gui {
         if ids.is_empty() {
             return;
         }
-        // Group by account because each account has its own rule set.
-        let mut by: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
-        for id in ids {
-            if let Some(a) = self.store.account_of(id).ok().flatten() {
-                by.entry(a).or_default().push(id);
-            }
-        }
-        self.set_status(&format!("running the rules on {what}…"), false);
+        self.set_status(&format!("Running rules on {what}…"), false);
         let paths = self.paths.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+        // Limit the result queue as well as the inputs, even if every rule matches.
+        enum Progress { Lines(Vec<String>), Done(anyhow::Result<()>) }
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
         std::thread::spawn(move || {
-            let r = (|| {
-                let cfg = thurn_core::config::Config::load(&paths.config_file).map_err(|e| format!("{e:#}"))?;
-                let mut out = vec![];
-                for (name, ids) in by {
-                    let Some(acct) = cfg.accounts.iter().find(|a| a.name == name) else { continue };
-                    let lines = thurn_core::send::block_on(thurn_core::rules::run_on(&cfg, acct, &paths, ids)).map_err(|e| format!("{}: {e:#}", acct.label()))?;
-                    out.extend(lines.into_iter().map(|l| format!("{}: {l}", acct.label())));
-                }
-                Ok(out)
-            })();
-            let _ = tx.send(r);
-        });
-        let w = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            r => {
-                if let (Some(g), Ok(r)) = (w.upgrade(), r) {
-                    match r {
-                        Ok(lines) => {
-                            for l in &lines {
-                                g.record_activity(&format!("rule {l}"), false);
-                            }
-                            g.reload_rows();
-                            g.set_status(&if lines.is_empty() { "no rule matched".to_string() } else { format!("rules: {} action{} (details in Activity)", lines.len(), if lines.len() == 1 { "" } else { "s" }) }, false);
+            let result = (|| -> anyhow::Result<()> {
+                let cfg = thurn_core::config::Config::load(&paths.config_file)?;
+                let store = store::Store::open_reader(&paths)?;
+                let folders: std::collections::HashMap<_, _> = store.folders()?.into_iter().map(|f| (f.id, f.account)).collect();
+                let mut by = std::collections::BTreeMap::new();
+                for batch in ids.chunks(crate::bulk::BATCH) {
+                    for (&id, meta) in batch.iter().zip(store.selection_meta(batch, None)?) {
+                        if let Some(name) = folders.get(&meta.folder) {
+                            by.entry(name).or_insert_with(Vec::new).push(id);
                         }
-                        Err(e) => g.set_status(&e, true),
                     }
                 }
-                glib::ControlFlow::Break
+                drop(ids);
+                for (name, ids) in by {
+                    let Some(acct) = cfg.accounts.iter().find(|a| a.name == *name) else { continue };
+                    thurn_core::send::block_on(thurn_core::rules::run_batches(&cfg, acct, &paths, ids, |lines| {
+                        let mut lines = lines.into_iter().map(|line| format!("{}: {line}", acct.label()));
+                        while lines.len() > 0 {
+                            let batch = lines.by_ref().take(crate::bulk::BATCH).collect();
+                            anyhow::ensure!(tx.send(Progress::Lines(batch)).is_ok(), "Activity window closed");
+                        }
+                        Ok(())
+                    }))?;
+                }
+                Ok(())
+            })();
+            let _ = tx.send(Progress::Done(result));
+        });
+        let w = Rc::downgrade(self);
+        let mut n = 0;
+        glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+            let Some(g) = w.upgrade() else { return glib::ControlFlow::Break };
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(_) => g.set_status("The rules worker stopped", true),
+                Ok(Progress::Lines(lines)) => {
+                    n += lines.len();
+                    for line in lines { g.record_activity(&format!("rule {line}"), false); }
+                    return glib::ControlFlow::Continue;
+                }
+                Ok(Progress::Done(Ok(()))) if n == 0 => g.set_status("No rule matched", false),
+                Ok(Progress::Done(Ok(()))) => g.set_status(&format!("Rules ran {n} actions. See Activity for details."), false),
+                Ok(Progress::Done(Err(e))) => g.set_status(&format!("{e:#}"), true),
             }
+            g.reload_rows();
+            glib::ControlFlow::Break
         });
     }
 

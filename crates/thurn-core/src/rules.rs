@@ -34,8 +34,10 @@ pub(crate) async fn apply_new<R: Remote>(remote: &mut R, store: &mut Store, path
             Err(e) => return log::warn!(account; "rules: {e:#}"),
         };
         let rules = rules_for(&cfg, account);
-        for line in run(remote, store, &cfg, account, &rules, ids).await {
-            log::info!(account; "rule {line}");
+        for batch in ids.chunks(128) {
+            for line in run(remote, store, &cfg, account, &rules, batch.to_vec()).await {
+                log::info!(account; "rule {line}");
+            }
         }
     }
     if let Err(e) = store.set_state(account, MARK, Some(&last.to_string())) {
@@ -66,18 +68,21 @@ async fn run<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account
                 continue;
             }
         };
+        let mut finished = std::collections::HashSet::new();
         for id in hits {
             let subject = store.row(id).ok().flatten().map(|r| r.subject).unwrap_or_default();
             match act(remote, store, cfg, account, rule, id).await {
                 Ok(gone) => {
                     out.push(format!("{}: “{subject}”: {}", rule.name, rule.actions()));
                     if gone || rule.stop {
-                        ids.retain(|x| *x != id);
+                        finished.insert(id);
                     }
                 }
                 Err(e) => out.push(format!("{}: “{subject}”: {e:#}", rule.name)),
             }
         }
+        if !finished.is_empty() { ids.retain(|id| !finished.contains(id)); }
+        if ids.is_empty() { break; }
     }
     out
 }
@@ -163,38 +168,47 @@ pub async fn run_now(cfg: &Config, acct: &Account, paths: &Paths, only: Option<&
     if rules.is_empty() {
         return Ok(vec![]);
     }
-    let mut store = Store::open(paths)?;
-    let ids = store.inbox_ids_after(&acct.name, 0)?;
-    Ok(if acct.receives_graph() {
-        let mut r = crate::graph_inbox::GraphRemote::connect(acct, paths).await?;
-        run(&mut r, &mut store, cfg, &acct.name, &rules, ids).await
-    } else if acct.is_jmap() {
-        let mut r = crate::jmap::JmapRemote::connect(acct, paths).await?;
-        run(&mut r, &mut store, cfg, &acct.name, &rules, ids).await
-    } else {
-        let mut r = crate::sync::Link::connect(acct, paths).await?;
-        run(&mut r, &mut store, cfg, &acct.name, &rules, ids).await
-    })
+    let ids = Store::open_reader(paths)?.inbox_ids_after(&acct.name, 0)?;
+    let mut out = Vec::new();
+    run_filtered(cfg, acct, paths, ids, &rules, |lines| { out.extend(lines); Ok(()) }).await?;
+    Ok(out)
 }
 
 /// Runs the account's rules on these messages (Apply Rules, Run Rules on
 /// Folder), wherever they are.
 pub async fn run_on(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>) -> Result<Vec<String>> {
-    let rules = rules_for(cfg, &acct.name);
-    if rules.is_empty() || ids.is_empty() {
-        return Ok(vec![]);
-    }
+    let mut out = Vec::new();
+    run_batches(cfg, acct, paths, ids, |lines| { out.extend(lines); Ok(()) }).await?;
+    Ok(out)
+}
+
+/// Keep one connection per account and deliver results before starting
+/// another batch. Rules still run in order on every individual message.
+pub async fn run_batches(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>,
+    emit: impl FnMut(Vec<String>) -> Result<()>) -> Result<()> {
+    run_filtered(cfg, acct, paths, ids, &rules_for(cfg, &acct.name), emit).await
+}
+
+async fn run_filtered(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>, rules: &[Rule],
+    mut emit: impl FnMut(Vec<String>) -> Result<()>) -> Result<()> {
+    if rules.is_empty() || ids.is_empty() { return Ok(()); }
     let mut store = Store::open(paths)?;
-    Ok(if acct.receives_graph() {
-        let mut r = crate::graph_inbox::GraphRemote::connect(acct, paths).await?;
-        run(&mut r, &mut store, cfg, &acct.name, &rules, ids).await
+    macro_rules! batches {
+        ($connection:expr) => {{
+            let mut remote = $connection;
+            for batch in ids.chunks(128) {
+                emit(run(&mut remote, &mut store, cfg, &acct.name, rules, batch.to_vec()).await)?;
+            }
+        }}
+    }
+    if acct.receives_graph() {
+        batches!(crate::graph_inbox::GraphRemote::connect(acct, paths).await?);
     } else if acct.is_jmap() {
-        let mut r = crate::jmap::JmapRemote::connect(acct, paths).await?;
-        run(&mut r, &mut store, cfg, &acct.name, &rules, ids).await
+        batches!(crate::jmap::JmapRemote::connect(acct, paths).await?);
     } else {
-        let mut r = crate::sync::Link::connect(acct, paths).await?;
-        run(&mut r, &mut store, cfg, &acct.name, &rules, ids).await
-    })
+        batches!(crate::sync::Link::connect(acct, paths).await?);
+    }
+    Ok(())
 }
 
 /// How many messages in the account's inbox a search matches (to try a

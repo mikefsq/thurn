@@ -153,17 +153,28 @@ impl Gui {
         });
     }
 
-    pub(crate) fn folder_mark_read(&self) {
+    pub(crate) fn folder_mark_read(self: &Rc<Self>) {
         let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
-        match thurn_core::actions::mark_folder_read(&self.store, &self.paths, &self.cfg(), &f.account, &f.name) {
-            Ok(n) => {
-                self.set_status(&format!("{}: {n} marked read", f.name), false);
-                self.engine.sync_now();
-                self.reload_folders();
-                self.refresh_rows();
+        let (weak, paths, cfg) = (Rc::downgrade(self), self.paths.clone(), self.cfg());
+        self.set_status("Marking folder read…", false);
+        glib::spawn_future_local(async move {
+            let name = f.name.clone();
+            let result = gio::spawn_blocking(move || {
+                let store = store::Store::open(&paths)?;
+                thurn_core::actions::mark_folder_read(&store, &paths, &cfg, &f.account, &name)
+            }).await;
+            let Some(g) = weak.upgrade() else { return };
+            match result {
+                Ok(Ok(n)) => {
+                    g.set_status(&format!("{}: {n} marked read", f.name), false);
+                    g.engine.sync_now();
+                }
+                Ok(Err(e)) => g.set_status(&format!("{e:#}"), true),
+                Err(_) => g.set_status("Could not mark the folder read", true),
             }
-            Err(e) => self.set_status(&format!("{e:#}"), true),
-        }
+            g.reload_folders();
+            g.refresh_rows();
+        });
     }
 
     /// Request a missing message asynchronously. Use its in-memory plaintext for display after
@@ -390,68 +401,94 @@ impl Gui {
         });
     }
 
-    /// Request missing bodies before returning bytes for a multi-message operation.
-    fn selected_raws(&self) -> Option<Vec<(store::Row, Vec<u8>)>> {
-        let rows = self.list.selected_all();
-        if rows.is_empty() {
-            self.set_status("select a message first", false);
-            return None;
-        }
-        let mut out = vec![];
-        let mut missing = 0;
-        for r in rows {
-            match self.store.load_body(r.id).ok().flatten() {
-                Some(raw) => out.push((r, raw)),
-                None => {
-                    missing += 1;
-                    if let Some(a) = self.account_of(r.folder_id) {
-                        self.engine.send(&a, Cmd::FetchBody(r.id));
+    // Finish pending downloads before opening a file dialog. Hold only IDs
+    // until the user has selected the destination.
+    fn with_complete_messages(&self, done: impl FnOnce(&Gui, Vec<i64>) + 'static) {
+        let ids = self.selected_ids(false);
+        if ids.is_empty() { return self.set_status("Select a message first", false); }
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let Some(g) = weak.upgrade() else { return };
+            let result = async {
+                for batch in ids.chunks(crate::bulk::BATCH) {
+                    let mut accounts = std::collections::HashSet::new();
+                    for (&id, meta) in batch.iter().zip(g.store.selection_meta(batch,None)?) {
+                        if !meta.complete {
+                            let acct = g.account_of(meta.folder).ok_or_else(|| anyhow::anyhow!("Account unavailable"))?;
+                            g.engine.send(&acct, Cmd::Complete(id));
+                            accounts.insert(acct);
+                        }
                     }
+                    if !accounts.is_empty() {
+                        g.set_status("Downloading complete messages…", false);
+                        g.wait_for_batch(accounts).await?;
+                        anyhow::ensure!(g.store.selection_meta(batch,None)?.iter().all(|m| m.complete),
+                            "Some messages could not be downloaded. Try again when connected.");
+                    }
+                    if ids.len() > crate::bulk::BATCH { glib::timeout_future(std::time::Duration::from_millis(1)).await; }
                 }
+                Ok::<_,anyhow::Error>(())
+            }.await;
+            match result {
+                Ok(()) => done(&g,ids),
+                Err(e) => g.set_status(&format!("{e:#}"),true),
             }
-        }
-        if missing > 0 {
-            self.set_status(&format!("Still downloading {missing} messages. Try again when the download finishes."), false);
-            return None;
-        }
-        Some(out)
+        });
     }
 
-    /// Print each selected message on a separate page.
     pub(crate) fn print(&self, to_file: Option<std::path::PathBuf>) {
-        let Some(msgs) = self.selected_raws() else { return };
-        let shown: Vec<Vec<u8>> = msgs
-            .iter()
-            .filter_map(|(_, raw)| {
-                let o = thurn_core::crypto::open_quiet(raw);
-                (!o.report.locked && o.report.decrypt_error.is_none()).then(|| o.display.unwrap_or_else(|| raw.clone()))
-            })
-            .collect();
-        if shown.len() < msgs.len() {
-            self.set_status("encrypted messages that can't be read are left out", true);
-        }
-        if shown.is_empty() {
-            return;
-        }
-        #[cfg(feature = "webkit")]
-        {
-            let refs: Vec<&[u8]> = shown.iter().map(Vec::as_slice).collect();
-            crate::htmlview::HtmlView::print(&thurn_render::browser::for_print_many(&refs), self.window.upcast_ref(), to_file);
-        }
-        #[cfg(not(feature = "webkit"))]
-        print_text(&shown, self.window.upcast_ref(), to_file);
+        self.with_complete_messages(move |g,ids| {
+            let (weak,paths) = (g.weak.clone(), g.paths.clone());
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || -> anyhow::Result<_> {
+                    let store = store::Store::open_reader(&paths)?;
+                    let mut pages = String::new();
+                    let mut skipped = false;
+                    for id in ids {
+                        let raw = store.load_complete_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?;
+                        let o = thurn_core::crypto::open_quiet(&raw);
+                        if o.report.locked || o.report.decrypt_error.is_some() {
+                            skipped = true;
+                            continue;
+                        }
+                        let display = o.display.as_deref().unwrap_or(&raw);
+                        #[cfg(feature = "webkit")]
+                        pages.push_str(&thurn_render::browser::print_page(display));
+                        #[cfg(not(feature = "webkit"))]
+                        append_print_text(&mut pages,display);
+                    }
+                    Ok((pages,skipped))
+                }).await;
+                let Some(g) = weak.upgrade() else { return };
+                let (pages,skipped) = match result {
+                    Ok(Ok(output)) => output,
+                    Ok(Err(e)) => return g.set_status(&format!("{e:#}"),true),
+                    Err(_) => return g.set_status("Could not prepare messages for printing",true),
+                };
+                if skipped { g.set_status("Encrypted messages that can't be read were left out", true); }
+                if pages.is_empty() { return; }
+                #[cfg(feature = "webkit")]
+                crate::htmlview::HtmlView::print(&thurn_render::browser::print_document(&pages),g.window.upcast_ref(),to_file);
+                #[cfg(not(feature = "webkit"))]
+                print_text(pages,g.window.upcast_ref(),to_file);
+            });
+        });
     }
 
-    /// For one message, prompt for an .eml filename. For several, prompt for a directory.
     pub(crate) fn save_messages(&self) {
-        let Some(msgs) = self.selected_raws() else { return };
+        self.with_complete_messages(Self::save_complete_messages);
+    }
+
+    fn save_complete_messages(&self, ids: Vec<i64>) {
         let name = |subject: &str| {
             let n: String = subject.chars().map(|c| if c.is_alphanumeric() || " -_.,()".contains(c) { c } else { '_' }).take(60).collect();
             if n.trim().is_empty() { "message".to_string() } else { n.trim().to_string() }
         };
         let status = self.status.clone();
-        if msgs.len() == 1 {
-            let (row, raw) = msgs.into_iter().next().unwrap();
+        if ids.len() == 1 {
+            let (Ok(Some(row)),Ok(Some(raw))) = (self.store.row(ids[0]),self.store.load_complete_body(ids[0])) else {
+                return self.set_status("Message unavailable",true);
+            };
             let d = gtk::FileDialog::builder().title("Save Message").initial_name(format!("{}.eml", name(&row.subject))).build();
             d.set_initial_folder(Some(&gio::File::for_path(thurn_core::attachments::download_dir())));
             d.save(Some(&self.window), None::<&gio::Cancellable>, move |f| {
@@ -466,24 +503,43 @@ impl Gui {
             });
             return;
         }
-        let d = gtk::FileDialog::builder().title(format!("Save {} Messages In", msgs.len())).build();
+        let d = gtk::FileDialog::builder().title(format!("Save {} Messages In", ids.len())).build();
         d.set_initial_folder(Some(&gio::File::for_path(thurn_core::attachments::download_dir())));
+        let paths = self.paths.clone();
         d.select_folder(Some(&self.window), None::<&gio::Cancellable>, move |f| {
             let Some(dir) = f.ok().and_then(|f| f.path()) else { return };
-            let mut saved = 0;
-            for (row, raw) in &msgs {
-                let base = name(&row.subject);
-                let mut p = dir.join(format!("{base}.eml"));
-                let mut n = 2;
-                while p.exists() {
-                    p = dir.join(format!("{base} ({n}).eml"));
-                    n += 1;
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
+                    use std::io::Write;
+                    let store = store::Store::open_reader(&paths)?;
+                    for batch in ids.chunks(crate::bulk::BATCH) {
+                        for row in store.selected_rows(batch)? {
+                            let raw = store.load_complete_body(row.id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?;
+                            let base = name(&row.subject);
+                            for n in 1.. {
+                                let path = dir.join(if n == 1 { format!("{base}.eml") } else { format!("{base} ({n}).eml") });
+                                match std::fs::File::create_new(&path) {
+                                    Ok(mut file) => {
+                                        if let Err(e) = file.write_all(&raw) {
+                                            let _ = std::fs::remove_file(path);
+                                            return Err(e.into());
+                                        }
+                                        break;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }).await;
+                match result {
+                    Ok(Ok(())) => status.set_text("Messages saved"),
+                    Ok(Err(e)) => status.set_text(&format!("Save interrupted: {e:#}")),
+                    Err(_) => status.set_text("Save interrupted"),
                 }
-                if std::fs::write(&p, raw).is_ok() {
-                    saved += 1;
-                }
-            }
-            status.set_text(&format!("saved {saved} messages in {}", dir.display()));
+            });
         });
     }
 
@@ -688,21 +744,22 @@ impl Gui {
 /// Printing without WebKit: each message's headers and text, paginated
 /// (to the printer, or straight to a PDF file).
 #[cfg(not(feature = "webkit"))]
-fn print_text(msgs: &[Vec<u8>], parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
-    let mut text = String::new();
-    for raw in msgs {
-        let m = mail_parser::MessageParser::default().parse_headers(raw);
-        let h = |name: &str| m.as_ref().and_then(|m| m.header_raw(name)).map(|v| v.trim().to_string()).unwrap_or_default();
-        for name in ["From", "To", "Cc", "Date", "Subject"] {
-            let v = h(name);
-            if !v.is_empty() {
-                text.push_str(&format!("{name}: {v}\n"));
-            }
+fn append_print_text(text: &mut String, raw: &[u8]) {
+    let m = mail_parser::MessageParser::default().parse_headers(raw);
+    let h = |name: &str| m.as_ref().and_then(|m| m.header_raw(name)).map(|v| v.trim().to_string()).unwrap_or_default();
+    for name in ["From", "To", "Cc", "Date", "Subject"] {
+        let v = h(name);
+        if !v.is_empty() {
+            text.push_str(&format!("{name}: {v}\n"));
         }
-        text.push('\n');
-        text.push_str(&thurn_render::render_message(raw, 90, thurn_render::Choice::Auto).rendered.plain_text());
-        text.push_str("\n\n\u{c}");
     }
+    text.push('\n');
+    text.push_str(&thurn_render::render_message(raw, 90, thurn_render::Choice::Auto).rendered.plain_text());
+    text.push_str("\n\n\u{c}");
+}
+
+#[cfg(not(feature = "webkit"))]
+fn print_text(text: String, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
     let pages: Rc<RefCell<Vec<(usize, usize)>>> = Default::default();
     let op = gtk::PrintOperation::new();
     let (t1, p1) = (text.clone(), pages.clone());

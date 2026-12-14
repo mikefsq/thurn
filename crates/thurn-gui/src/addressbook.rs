@@ -1156,24 +1156,16 @@ impl Gui {
     pub(crate) fn reload_contacts(self: &Rc<Self>) {
         let generation = self.contacts_generation.get() + 1;
         self.contacts_generation.set(generation);
-        let (paths, cfg) = (self.paths.clone(), self.pim_config());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = thurn_core::store::Store::open(&paths).and_then(|s| thurn_core::contacts::load(&s, &cfg));
-            let _ = tx.send(result);
-        });
+        let rx = self.contacts.reload(&self.paths);
         let g = Rc::downgrade(self);
         glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
             let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
             if g.contacts_generation.get() != generation { return glib::ControlFlow::Break; }
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Ok(Ok(list)) => {
-                    g.contacts.set(list);
-                    *g.history.borrow_mut() = None;
+                Ok(()) => {
                     if let Some(w) = g.abook.borrow().as_ref() { w.reload(); }
                 }
-                Ok(Err(e)) => log::warn!("address completion: {e:#}"),
                 Err(_) => {}
             }
             glib::ControlFlow::Break
@@ -1227,7 +1219,7 @@ impl Gui {
                         book.reload();
                         book.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
                     }
-                    if !lines.is_empty() { g.reload_contacts(); }
+                    if lines.iter().any(|(_, error)| !error) { g.reload_contacts(); }
                 }
                 Err(_) => g.contact_sync.finish(false),
             }

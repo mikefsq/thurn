@@ -90,6 +90,9 @@ impl BodyBatch {
         for (reference, attempts, bytes) in recovered {
             log::info!(account = ctx.acct.name.as_str(); "JMAP body download {reference} recovered after {attempts} failures ({bytes} bytes)");
         }
+        if self.bytes > 0 {
+            ctx.downloaded(self.bodies.iter().filter(|b| b.raw.is_some()).count(), self.bytes);
+        }
         self.bodies.clear();
         self.bytes = 0;
         self.deadline = None;

@@ -42,10 +42,11 @@ impl MessageWindow {
         #[cfg(feature = "webkit")]
         let html = {
             let g = Rc::downgrade(gui);
-            let view_cell: Rc<std::cell::RefCell<Option<gtk::Widget>>> = Default::default();
+            // The container owns the WebView which holds this link callback.
+            let view_cell = Rc::new(glib::WeakRef::<gtk::Widget>::new());
             let vc = view_cell.clone();
             let on_link: crate::htmlview::OnLink = Rc::new(move |uri, label, x, y| {
-                if let (Some(g), Some(v)) = (g.upgrade(), vc.borrow().clone()) {
+                if let (Some(g), Some(v)) = (g.upgrade(), vc.upgrade()) {
                     g.show_link(&v, uri, label, x, y);
                 }
             });
@@ -57,7 +58,7 @@ impl MessageWindow {
             });
             let h = crate::htmlview::HtmlView::new(on_link, on_hover);
             h.set_zoom(gui.zoom.get());
-            *view_cell.borrow_mut() = Some(h.widget.clone().upcast());
+            view_cell.set(Some(h.widget.upcast_ref()));
             preview.stack.add_named(&h.widget, Some("html"));
             h
         };
@@ -101,10 +102,11 @@ impl MessageWindow {
             }
         });
         let keys = gtk::EventControllerKey::new();
-        let win2 = window.clone();
-        keys.connect_key_pressed(move |_, k, _, _| {
-            if k == gtk::gdk::Key::Escape {
-                win2.close();
+        keys.connect_key_pressed(|controller, k, _, _| {
+            if k == gtk::gdk::Key::Escape
+                && let Some(window) = controller.widget().and_downcast::<gtk::Window>()
+            {
+                window.close();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -124,7 +126,7 @@ impl MessageWindow {
         w.window.present();
     }
 
-    pub fn body_ready(&self, gui: &Gui, id: i64) {
+    pub fn body_ready(self: &Rc<Self>, gui: &Gui, id: i64) {
         if self.row.id == id || (self.conversation && gui.list.thread_of(self.row.id).iter().any(|r| r.id == id)) {
             self.render(gui);
         }
@@ -134,7 +136,7 @@ impl MessageWindow {
         self.row.id
     }
 
-    fn pane(&self) -> Pane<'_> {
+    pub(crate) fn pane(&self) -> Pane<'_> {
         Pane {
             p: &self.preview,
             #[cfg(feature = "webkit")]
@@ -197,7 +199,7 @@ impl MessageWindow {
         self.window.insert_action_group("win", Some(&group));
     }
 
-    fn render(&self, gui: &Gui) {
-        gui.render_in(&self.pane(), &self.row, self.choice.get());
+    fn render(self: &Rc<Self>, gui: &Gui) {
+        gui.render_in(&self.pane(), &self.row, self.choice.get(), Some(Rc::downgrade(self)), std::time::Duration::ZERO);
     }
 }

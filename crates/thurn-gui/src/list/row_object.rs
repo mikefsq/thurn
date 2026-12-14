@@ -2,12 +2,13 @@
 use super::Item;
 use gtk::{glib, prelude::*, subclass::prelude::*};
 use std::cell::RefCell;
+use std::rc::Rc;
 
 mod imp {
     use super::*;
     #[derive(Default)]
     pub struct RowObject {
-        pub item: RefCell<Option<Item>>,
+        pub item: RefCell<Option<Rc<Item>>>,
     }
 
     #[glib::object_subclass]
@@ -32,7 +33,7 @@ glib::wrapper! {
 impl RowObject {
     pub fn new(item: Option<Item>) -> Self {
         let obj: Self = glib::Object::new();
-        obj.imp().item.replace(item);
+        obj.imp().item.replace(item.map(Rc::new));
         obj
     }
 
@@ -40,38 +41,48 @@ impl RowObject {
         self.imp().item.borrow().as_ref().map(|item| item.row.id)
     }
 
-    pub fn item(&self) -> Option<Item> {
+    // A render can reenter GTK. Share the snapshot across columns without
+    // holding a RefCell borrow while labels and buttons notify listeners.
+    pub fn item(&self) -> Option<Rc<Item>> {
         self.imp().item.borrow().clone()
     }
 
     pub fn apply_header(&self, row: &thurn_core::store::Row, summary: Option<(i64, bool)>) {
-        let changed = self.imp().item.borrow_mut().as_mut().is_some_and(|i| i.apply_header(row, summary));
-        if changed { self.emit_by_name::<()>("updated", &[]); }
+        let changed = self
+            .imp()
+            .item
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|i| Rc::make_mut(i).apply_header(row, summary));
+        if changed {
+            self.emit_by_name::<()>("updated", &[]);
+        }
     }
 
     pub fn update(&self, item: Item) {
-        self.imp().item.replace(Some(item));
+        if self.imp().item.borrow().as_deref() == Some(&item) {
+            return;
+        }
+        self.imp().item.replace(Some(Rc::new(item)));
         self.emit_by_name::<()>("updated", &[]);
     }
 }
 
 // Each recycled cell listens only to the object currently bound to it.
-pub(super) fn bind_cell(factory: &gtk::SignalListItemFactory, render: impl Fn(&gtk::ListItem) + 'static) {
-    let render = std::rc::Rc::new(render);
-    factory.connect_setup(move |_, li| {
-        let li = li.downcast_ref::<gtk::ListItem>().unwrap();
-        let group = glib::SignalGroup::new::<RowObject>();
-        let weak = li.downgrade();
-        let refresh = render.clone();
-        group.connect_local("updated", false, move |_| {
-            if let Some(li) = weak.upgrade() { refresh(&li); }
-            None
-        });
-        let render = render.clone();
-        li.connect_item_notify(move |li| {
-            let obj = li.item();
-            group.set_target(obj.as_ref());
-            if obj.is_some() { render(li); }
-        });
+pub(super) fn bind_cell(li: &gtk::ListItem, render: impl Fn(Option<&Item>) + 'static) {
+    let render = Rc::new(render);
+    let group = glib::SignalGroup::new::<RowObject>();
+    let refresh = render.clone();
+    group.connect_local("updated", false, move |args| {
+        let row = args[0].get::<&RowObject>().unwrap();
+        refresh(row.item().as_deref());
+        None
+    });
+    li.connect_item_notify(move |li| {
+        let obj = li.item().and_downcast::<RowObject>();
+        group.set_target(obj.as_ref());
+        if let Some(row) = obj {
+            render(row.item().as_deref());
+        }
     });
 }

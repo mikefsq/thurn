@@ -18,6 +18,8 @@ macro_rules! action_bits {
 }
 mod jmap_folders;
 mod imap_ids;
+mod history;
+pub(crate) use history::MailHistory;
 
 use crate::Paths;
 use crate::compose::{DraftSchedule, draft_schedule};
@@ -38,7 +40,7 @@ pub const DELETED: u8 = 8;
 pub const DRAFT: u8 = 16;
 pub const FORWARDED: u8 = 32;
 
-/// Version 7 preserves the version 6 index and its pending Maildir operations.
+/// The first supported database format. Only empty databases start at version zero.
 const SCHEMA_VERSION: i64 = 7;
 
 /// Cap indexed body text per message to bound storage for very large messages.
@@ -133,11 +135,15 @@ CREATE TABLE IF NOT EXISTS messages (
     body_state INTEGER NOT NULL DEFAULT 0,   -- 0 not local, 1 local, 2 server won't give it, 3 local without attachments
     UNIQUE (folder_id, uid)
 );
-CREATE INDEX IF NOT EXISTS messages_by_date ON messages (folder_id, date DESC);
+CREATE INDEX IF NOT EXISTS messages_by_date ON messages (folder_id, date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS messages_by_sha ON messages (sha256);
 CREATE INDEX IF NOT EXISTS messages_by_msgid ON messages (message_id);
 CREATE INDEX IF NOT EXISTS messages_with_refs ON messages(folder_id) WHERE refs != '';
 CREATE INDEX IF NOT EXISTS messages_by_sender ON messages (sender_addr COLLATE NOCASE, date);
+-- The sender history groups by lower(sender_addr). Cover its aggregates
+-- in group order so SQLite can stream the result without a temporary sort.
+CREATE INDEX IF NOT EXISTS messages_sender_history
+    ON messages (lower(sender_addr), sender, sender_addr, date) WHERE sender_addr != '';
 -- Message checks (see checks.rs): worst level and the findings, one per line
 -- as level, tab, text. Recomputed whenever the message is shown.
 -- Local filters (filters.rs): spam verdict S/H/U with spamicity, virus
@@ -261,12 +267,20 @@ CREATE TABLE IF NOT EXISTS attachments (
     on_server INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS attachments_by_message ON attachments (message);
--- Word index (all text) and substring index (header fields, attachment names).
+-- Keep existing combined rows searchable. New bodies have their own word
+-- index so downloading mail doesn't tombstone every previously indexed header.
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5 (
     subject, sender, recipients, attachments, body,
     content = '', contentless_delete = 1,
     tokenize = 'unicode61 remove_diacritics 2'
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_body USING fts5 (
+    body, content = '', contentless_delete = 1,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_body_delete AFTER DELETE ON messages BEGIN
+    DELETE FROM fts_body WHERE rowid = old.id;
+END;
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_sub USING fts5 (
     subject, sender, recipients, attachments,
     content = '', contentless_delete = 1,
@@ -468,8 +482,7 @@ fn move_marker(dir: &Path) -> Option<String> {
 }
 
 /// A move of an account's mail to another drive, remembered from before the
-/// first file is copied until the original is gone (`account_state`
-/// "mail_move"; an index rebuild keeps it).
+/// first file is copied until the original is gone (the `mail_move` entry in `account_state`).
 #[derive(Clone, Debug, PartialEq)]
 struct MailMove {
     /// Names this move: its staging folder and its completion marker carry it.
@@ -542,6 +555,13 @@ pub struct FolderState {
     pub uidvalidity: u32,
     pub highestmodseq: u64,
     pub server_exists: u32,
+}
+
+pub struct SelectionMeta {
+    pub folder: i64,
+    pub flags: u8,
+    pub complete: bool,
+    pub tagged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -650,7 +670,17 @@ fn checkpoint(step: &str) {
 }
 
 fn sha_hex(raw: &[u8]) -> String {
-    Sha256::digest(raw).iter().map(|b| format!("{b:02x}")).collect()
+    hash_string(&Sha256::digest(raw))
+}
+
+fn hash_string(hash: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(hash.len() * 2);
+    for byte in hash {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
 }
 
 pub(crate) fn lock_account(dir: &Path, account: &str) -> Result<Option<std::fs::File>> {
@@ -673,8 +703,22 @@ impl Store {
     /// Read an initialized index on a worker without rerunning migrations or taking a writer lock.
     pub fn open_reader(paths: &Paths) -> Result<Self> {
         let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        check_schema(&db, false)?;
         let roots = paths.mail_roots();
         Ok(Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
+    }
+
+    /// A list worker may publish reusable thread membership. Ordinary readers
+    /// remain read-only, and a read-only index can still display mail.
+    pub fn open_browser(paths: &Paths) -> Result<Self> {
+        let Ok(db) = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) else {
+            return Self::open_reader(paths);
+        };
+        check_schema(&db, false)?;
+        db.busy_timeout(std::time::Duration::from_millis(100))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        Ok(Self { db, draft_schedules: Default::default(), mail: paths.mail(),
+            roots: RefCell::new(paths.mail_roots()), invites: paths.invites() })
     }
 
     pub fn cancel_reads_when(&mut self, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
@@ -708,6 +752,11 @@ impl Store {
         let _one = SETUP.lock().unwrap_or_else(|e| e.into_inner());
         let mut db = Connection::open(paths.db())?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
+        // Reject unsupported files before changing their journal mode. Keep
+        // version and emptiness checks on the same snapshot during first launch.
+        let tx = db.transaction()?;
+        check_schema(&tx, true)?;
+        tx.commit()?;
         // Another process may still be initializing the database.
         let mut tries = 0;
         loop {
@@ -720,40 +769,7 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != SCHEMA_VERSION {
-            anyhow::ensure!(version < SCHEMA_VERSION, "This index requires a newer version of thurn");
-            // Disable FK actions only for the table replacement. Otherwise
-            // dropping the old messages table would cascade into its children.
-            if version == 6 {
-                db.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON")?;
-            }
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-            match current {
-                SCHEMA_VERSION => {} // Another process finished the upgrade.
-                6 if version == 6 => migrate_message_ids(&tx)?,
-                6 => anyhow::bail!("Index version changed during upgrade. Reopen the index to continue."),
-                0..6 => {
-                    tx.execute_batch(
-                        "DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS fts_sub; DROP TABLE IF EXISTS attachments;
-                         DROP TABLE IF EXISTS pending; DROP TABLE IF EXISTS messages;
-                         DROP TABLE IF EXISTS remote_ids; DROP TABLE IF EXISTS folders; DROP TABLE IF EXISTS meta;",
-                    )?;
-                    tx.execute_batch(SCHEMA)?;
-                    tx.execute("DELETE FROM account_state WHERE key NOT IN ('subscribed_only', 'mail_root', 'mail_move')", [])?;
-                }
-                _ => anyhow::bail!("Unsupported index version {current}"),
-            }
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-            db.execute_batch("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON")?;
-            let _ = std::fs::remove_dir_all(paths.data_dir.join("blobs"));
-        }
-        db.execute_batch(SCHEMA)?;
-        verify::ensure_published(&db)?;
-        migrate(&db)?;
-        db.execute_batch(outbox::SCHEMA)?;
+        initialize_schema(&mut db)?;
         let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
         let s = Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
         if maintain_mail {
@@ -1026,11 +1042,8 @@ impl Store {
 
     pub fn folders(&self) -> Result<Vec<Folder>> {
         let mut stmt = self.db.prepare(
-            // Per-folder indexes keep counts cheap even for large mailboxes.
-            "SELECT f.id, f.account, f.name, f.delim, f.special, f.selectable,
-                    (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id),
-                    (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.flags & 1 = 0)
-             FROM folders f ORDER BY f.account, f.name",
+            "SELECT f.id, f.account, f.name, f.delim, f.special, f.selectable, c.total, c.unread
+             FROM folders f JOIN folder_counts c ON c.folder=f.id ORDER BY f.account, f.name",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Folder {
@@ -1145,7 +1158,7 @@ impl Store {
                     if let Some(raw) = s.load_body(id)? {
                         s.index_body(id, &raw)?;
                     } else {
-                        write_index(&s.db, id, "")?;
+                        reset_text_index(&s.db, id)?;
                     }
                 }
             }
@@ -1187,7 +1200,7 @@ impl Store {
                     for a in h.attachments.iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
                         att.execute(params![id, a.name, a.content_type, a.size as i64])?;
                     }
-                    write_index(&tx, id, "")?;
+                    index_headers(&tx, id, &attachment_names(&tx, id)?, true)?;
                     added.push((id, h.uid, h.message_id.clone()));
                 }
             }
@@ -1612,17 +1625,20 @@ impl Store {
         if self.db.is_autocommit() {
             return self.transaction(|s| s.store_message(folder, uid, raw, partial));
         }
-        let Some((id, date, flags, old_file)) = self
+        let Some((id, date, flags, old_file, first_download)) = self
             .db
             .query_row(
-                "SELECT id, date, flags, file FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                "SELECT id, date, flags, file,
+                        body_state IN (0, 2) AND file IS NULL AND sha256 IS NULL AND partial_sha256 IS NULL
+                 FROM messages WHERE folder_id = ?1 AND uid = ?2",
                 params![folder, uid],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?, r.get::<_, Option<String>>(3)?)),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)),
             )
             .optional()?
         else {
             return Ok(());
         };
+        let index = if first_download { TextIndex::Headers } else { TextIndex::ReplaceBody };
         if partial {
             let sha = sha_hex(raw);
             let entry = maildir::new_entry(date, &sha, uid, flags);
@@ -1635,7 +1651,7 @@ impl Store {
                 "UPDATE messages SET file = ?2, sha256 = NULL, partial_sha256 = ?3, body_state = 3 WHERE id = ?1",
                 params![id, entry.rel(), sha],
             )?;
-            return self.index_download(id, raw, true);
+            return self.index_download(id, raw, index);
         }
         let sha = sha_hex(raw);
         let dir = self.dir(folder)?;
@@ -1663,7 +1679,7 @@ impl Store {
             "UPDATE messages SET file = ?2, sha256 = ?3, partial_sha256 = NULL, body_state = 1 WHERE id = ?1",
             params![id, entry.rel(), sha],
         )?;
-        self.index_download(id, raw, true)
+        self.index_download(id, raw, index)
     }
 
     /// Path of an existing local file with this content (for hard links).
@@ -1685,23 +1701,24 @@ impl Store {
     }
 
     fn index_body(&self, id: i64, raw: &[u8]) -> Result<()> {
-        self.index_download(id, raw, false)
+        self.index_download(id, raw, TextIndex::Rebuild)
     }
 
-    fn index_download(&self, id: i64, raw: &[u8], headers_indexed: bool) -> Result<()> {
-        // The trigram index contains headers and attachment names, never body text.
-        // On a normal download the headers were indexed at insertion.
-        let previous = headers_indexed.then(|| attachment_names(&self.db, id)).transpose()?;
+    fn index_download(&self, id: i64, raw: &[u8], index: TextIndex) -> Result<()> {
+        let previous = (index != TextIndex::Rebuild).then(|| attachment_names(&self.db, id)).transpose()?;
         // Count deferred attachment markers separately from locally available parts.
         self.db.execute("DELETE FROM attachments WHERE message = ?1", [id])?;
-        for a in crate::attachments::list(raw).into_iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
+        let mime = crate::attachments::PreviewMime::for_index(raw);
+        let msg = MessageParser::default().parse(mime.raw());
+        let attachments = msg.as_ref().map(|m| mime.attachments(m)).unwrap_or_default();
+        for a in attachments.into_iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
             self.db.execute(
                 "INSERT INTO attachments (message, name, type, size, on_server) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![id, a.name, a.content_type, a.size as i64, a.on_server],
             )?;
         }
         let mut body = String::new();
-        if let Some(msg) = MessageParser::default().parse(raw) {
+        if let Some(msg) = msg {
             for i in 0..msg.text_body_count() {
                 if let Some(t) = msg.body_text(i) {
                     body.push_str(&t);
@@ -1716,7 +1733,18 @@ impl Store {
             }
             self.queue_invites(id, &msg)?;
         }
-        write_text_index(&self.db, id, &body, previous.as_deref())
+        let names = attachment_names(&self.db, id)?;
+        let changed = previous.as_deref() != Some(names.as_str());
+        // A previous download may still have its body in the original word
+        // index. Remove those terms once when replacing a legacy message.
+        if changed || (index == TextIndex::ReplaceBody && !self.db.prepare_cached(
+            "SELECT 1 FROM fts_body WHERE rowid = ?1"
+        )?.exists([id])?) {
+            index_headers(&self.db, id, &names, changed)?;
+        }
+        self.db.prepare_cached("INSERT OR REPLACE INTO fts_body(rowid, body) VALUES (?1, ?2)")?
+            .execute(params![id, body])?;
+        Ok(())
     }
 
     /// Queue each calendar MIME part separately by receiving account and message. Record its
@@ -1730,7 +1758,7 @@ impl Store {
             .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
             .take(100)
             .collect();
-        let account = self.account_of(id)?;
+        let mut account = None;
         for (i, part) in msg.parts.iter().enumerate() {
             let is_cal = part.is_content_type("text", "calendar")
                 || part.is_content_type("application", "ics")
@@ -1738,6 +1766,7 @@ impl Store {
             if !is_cal {
                 continue;
             }
+            if account.is_none() { account = self.account_of(id)?; }
             std::fs::create_dir_all(&self.invites)?;
             let legacy = self.invites.join(format!("{key}-{i}.ics"));
             // Keep legacy queue entries in place. A second file would trigger a duplicate new-mail
@@ -1820,15 +1849,30 @@ impl Store {
     }
 
     pub fn load_body(&self, id: i64) -> Result<Option<Vec<u8>>> {
-        self.read_cached_body(id, true)
+        Ok(self.read_cached_body(id, true, None)?.map(|(raw, _)| raw))
+    }
+
+    /// Return the digest computed over the exact bytes read. Some local
+    /// messages have no expected hash, so calculate it on demand for those.
+    pub(crate) fn load_for_scan(&self, id: i64) -> Result<Option<(Vec<u8>, String)>> {
+        Ok(self.read_cached_body(id, false, None)?.map(|(raw, hash)| {
+            let hash = if hash.is_empty() { sha_hex(&raw) } else { hash };
+            (raw, hash)
+        }))
     }
 
     /// Only full MIME is suitable for exporting outside the managed cache.
     pub fn load_complete_body(&self, id: i64) -> Result<Option<Vec<u8>>> {
-        Ok(self.read_cached_body(id, false)?.filter(|raw| !crate::partial::has_placeholder(raw)))
+        Ok(self.read_cached_body(id, false, None)?.map(|(raw,_)| raw).filter(|raw| !crate::partial::has_placeholder(raw)))
     }
 
-    fn read_cached_body(&self, id: i64, include_partial: bool) -> Result<Option<Vec<u8>>> {
+    /// Read incrementally for the preview. The digest returned here covers
+    /// the complete bytes read, before any decryption or MIME projection.
+    pub fn load_preview_body(&self, id: i64, cancelled: &std::sync::atomic::AtomicBool) -> Result<Option<(Vec<u8>, String)>> {
+        self.read_cached_body(id, true, Some(cancelled))
+    }
+
+    fn read_cached_body(&self, id: i64, include_partial: bool, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Option<(Vec<u8>, String)>> {
         let hit: Option<(String, String, Option<String>)> = self
             .db
             .query_row(
@@ -1840,14 +1884,40 @@ impl Store {
             .optional()?;
         let Some((ad, file, sha)) = hit else { return Ok(None) };
         let (account, dir) = ad.split_once('/').unwrap_or(("", ad.as_str()));
-        match std::fs::read(self.root(account).join(dir).join(file)) {
-            // Refetch a damaged cache file after a digest mismatch.
-            Ok(raw) if sha.as_deref().is_some_and(|s| s != sha_hex(&raw)) => {
-                self.db.execute("UPDATE messages SET body_state = 0 WHERE id = ?1", [id])?;
+        let path = self.root(account).join(dir).join(&file);
+        let read = || -> std::io::Result<(Vec<u8>, String)> {
+            use std::io::Read;
+            let Some(cancel) = cancel else {
+                let raw = std::fs::read(path)?;
+                let hash = if sha.is_some() { sha_hex(&raw) } else { String::new() };
+                return Ok((raw,hash));
+            };
+            let mut input = std::fs::File::open(path)?;
+            let mut raw = Vec::with_capacity(input.metadata()?.len().min(64 << 20) as usize);
+            let mut hash = Sha256::new();
+            let mut buf = [0; 64 * 1024];
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(std::io::Error::other("preview cancelled"));
+                }
+                let n = match input.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                hash.update(&buf[..n]);
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Ok((raw, hash_string(&hash.finalize())))
+        };
+        match read() {
+            // Don't invalidate a replacement that arrived while reading.
+            Ok((_, hash)) if sha.as_ref().is_some_and(|s| s != &hash) => {
+                self.db.execute("UPDATE messages SET body_state=0 WHERE id=?1 AND file=?2 AND sha256=?3", params![id,file,sha])?;
                 Ok(None)
             }
-            Ok(raw) => Ok(Some(raw)),
-            // Let the next scan reconcile concurrent Maildir changes.
+            Ok(result) => Ok(Some(result)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -1933,6 +2003,61 @@ impl Store {
     }
 
     /// The unread messages in a folder.
+    /// Snapshot just the IDs. Message movement during a long operation must
+    /// not make it target new arrivals or skip the next page.
+    pub fn mark_folder_read(&self, folder: i64) -> Result<usize> {
+        self.db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS mark_read_ids(id INTEGER PRIMARY KEY);
+                               DELETE FROM temp.mark_read_ids")?;
+        self.db.execute("INSERT INTO temp.mark_read_ids SELECT id FROM messages WHERE folder_id=?1 AND flags&1=0", [folder])?;
+        let result = (|| {
+            let mut after = 0;
+            let mut count = 0;
+            let mut page = self.db.prepare(
+                "SELECT id FROM temp.mark_read_ids WHERE id>?1 ORDER BY id LIMIT 128")?;
+            loop {
+                let ids = page.query_map([after], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                if ids.is_empty() { break; }
+                for id in ids {
+                    // Retain the per-file transaction for Maildir renames.
+                    count += self.transaction(|s| {
+                        if s.folder_of(id)? != Some(folder) { return Ok(0); }
+                        s.set_flag(id, SEEN, true)?;
+                        Ok(1)
+                    })?;
+                    after = id;
+                }
+            }
+            Ok(count)
+        })();
+        self.db.execute_batch("DROP TABLE temp.mark_read_ids")?;
+        result
+    }
+
+    /// Snapshot only the attributes needed to plan an action, without loading
+    /// subjects, recipients, draft data or attachment metadata.
+    pub fn selection_meta(&self, ids: &[i64], keyword: Option<&str>) -> Result<Vec<SelectionMeta>> {
+        anyhow::ensure!(ids.len() <= 128, "Selection batch too large");
+        let marks = std::iter::repeat_n("?", ids.len()).collect::<Vec<_>>().join(",");
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT id,folder_id,flags,body_state,keywords FROM messages WHERE id IN ({marks})"))?;
+        let mut by_id = stmt.query_map(rusqlite::params_from_iter(ids), |r| {
+            let tagged = match keyword {
+                Some(k) => r.get::<_,String>(4)?.split_whitespace().any(|x| x == k),
+                None => false,
+            };
+            Ok((r.get::<_,i64>(0)?, SelectionMeta {folder: r.get(1)?, flags: r.get(2)?, complete: r.get::<_,i64>(3)? == 1, tagged}))
+        })?.collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?;
+        ids.iter().map(|id| by_id.remove(id).context("A selected message is no longer available")).collect()
+    }
+
+    /// A bounded header lookup preserving the caller's selection order.
+    pub fn selected_rows(&self, ids: &[i64]) -> Result<Vec<Row>> {
+        anyhow::ensure!(ids.len() <= 256, "Selection batch too large");
+        let slots: Vec<_> = ids.iter().map(|&id| browse::Slot { id, depth: 0, count: 1, unread: false }).collect();
+        let mut by_id = self.browse_rows(&slots)?;
+        ids.iter().map(|id| by_id.remove(id).context("A selected message is no longer available")).collect()
+    }
+
     pub fn unread_in(&self, folder: i64) -> Result<Vec<i64>> {
         let mut st = self.db.prepare("SELECT id FROM messages WHERE folder_id = ?1 AND flags & 1 = 0")?;
         Ok(st.query_map([folder], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
@@ -2071,7 +2196,7 @@ impl Store {
             for id in &ids {
                 match s.load_body(*id)? {
                     Some(raw) => s.index_body(*id, &raw)?,
-                    None => write_index(&s.db, *id, "")?,
+                    None => reset_text_index(&s.db, *id)?,
                 }
             }
             Ok(())
@@ -2436,16 +2561,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn pending_malware(&self, since: i64, min_id: i64) -> Result<Vec<(i64, u64)>> {
-        let mut q = self.db.prepare("SELECT m.id,(SELECT coalesce(sum(a.size),0) FROM attachments a WHERE a.message=m.id) FROM messages m WHERE m.body_state=1 AND m.received>=?1 AND m.id>?2
+    pub fn pending_malware(&self, since: i64) -> Result<Vec<(i64, u64)>> {
+        let mut q = self.db.prepare("SELECT m.id,(SELECT coalesce(sum(a.size),0) FROM attachments a WHERE a.message=m.id) FROM messages m WHERE m.body_state=1 AND m.received>=?1
             AND EXISTS(SELECT 1 FROM attachments a WHERE a.message=m.id)
             AND NOT EXISTS(SELECT 1 FROM malware_scans s WHERE s.digest=m.sha256)
             ORDER BY m.id DESC LIMIT 200")?;
-        Ok(q.query_map(params![since,min_id], |r| Ok((r.get(0)?,r.get::<_, i64>(1)?.max(0) as u64)))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn latest_message_id(&self) -> Result<i64> {
-        Ok(self.db.query_row("SELECT coalesce(max(id),0) FROM messages", [], |r| r.get(0))?)
+        Ok(q.query_map([since], |r| Ok((r.get(0)?,r.get::<_, i64>(1)?.max(0) as u64)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn save_filtered(&self, id: i64, spam: Option<(&str, f64)>, virus: Option<&str>) -> Result<()> {
@@ -2655,6 +2776,11 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // Read-only clients can open a v7 index before a writer adds fts_body.
+    fn has_body_index(&self, q: &crate::search::Query) -> Result<bool> {
+        Ok(!q.words.is_empty() && self.db.table_exists(Some(rusqlite::MAIN_DB), c"fts_body")?)
+    }
+
     /// Which of these messages match a search (oldest first).
     pub fn matching(&self, query: &str, ids: &[i64]) -> Result<Vec<i64>> {
         if ids.is_empty() {
@@ -2665,8 +2791,9 @@ impl Store {
             return Ok(vec![]);
         }
         let mut out = vec![];
+        let split_bodies = self.has_body_index(&q)?;
         for chunk in ids.chunks(500) {
-            let (sql, mut params) = q.sql("SELECT m.id", Some(chunk.len()));
+            let (sql, mut params) = q.sql("SELECT m.id", Some(chunk.len()), split_bodies);
             params.extend(chunk.iter().map(i64::to_string));
             let mut stmt = self.db.prepare(&sql)?;
             for r in stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, i64>(0))? {
@@ -3004,12 +3131,12 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    const SENDERS_SQL: &'static str = "SELECT max(sender), sender_addr, count(*), max(date) FROM messages
+             WHERE sender_addr != '' GROUP BY lower(sender_addr)";
+
     /// Everyone who sent mail: (name, address, messages, latest date).
     pub fn senders(&self) -> Result<Vec<(String, String, u32, i64)>> {
-        let mut stmt = self.db.prepare(
-            "SELECT max(sender), sender_addr, count(*), max(date) FROM messages
-             WHERE sender_addr != '' GROUP BY lower(sender_addr)",
-        )?;
+        let mut stmt = self.db.prepare(Self::SENDERS_SQL)?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -3052,7 +3179,7 @@ impl Store {
     pub fn search_in(&self, query: &str, folders: Option<&[i64]>, ids: Option<&[i64]>, limit: usize) -> Result<Vec<Row>> {
         let mut q = crate::search::parse(query)?;
         if ids.is_some() {
-            q.words = None;
+            q.words.clear();
         }
         if q.is_empty() && ids.is_none() {
             return Ok(vec![]);
@@ -3068,6 +3195,7 @@ impl Store {
                     EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
                     CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!()),
             ids.map(<[i64]>::len),
+            self.has_body_index(&q)?,
         );
         params.extend(ids.into_iter().flatten().map(i64::to_string));
         let mut stmt = self.db.prepare(&sql)?;
@@ -3103,30 +3231,33 @@ fn attachment_names(db: &Connection, id: i64) -> Result<String> {
     Ok(names.join(" "))
 }
 
-/// (Re)write a message's rows in both search indexes.
-fn write_index(db: &Connection, id: i64, body: &str) -> Result<()> {
-    write_text_index(db, id, body, None)
+#[derive(PartialEq)]
+enum TextIndex {
+    Headers,
+    ReplaceBody,
+    Rebuild,
 }
 
-fn write_text_index(db: &Connection, id: i64, body: &str, indexed_names: Option<&str>) -> Result<()> {
-    let (subject, sender, addr, recipients): (String, String, String, String) = db.query_row(
-        "SELECT subject, sender, sender_addr, recipients FROM messages WHERE id = ?1",
-        [id],
+fn reset_text_index(db: &Connection, id: i64) -> Result<()> {
+    db.execute("DELETE FROM fts_body WHERE rowid = ?1", [id])?;
+    index_headers(db, id, &attachment_names(db, id)?, true)
+}
+
+fn index_headers(db: &Connection, id: i64, names: &str, update_substrings: bool) -> Result<()> {
+    let (subject, sender, addr, recipients): (String, String, String, String) = db.prepare_cached(
+        "SELECT subject, sender, sender_addr, recipients FROM messages WHERE id = ?1"
+    )?.query_row([id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let sender = if addr.is_empty() || sender == addr { sender } else { format!("{sender} {addr}") };
-    let names = attachment_names(db, id)?;
-    db.execute("DELETE FROM fts WHERE rowid = ?1", [id])?;
-    db.execute(
-        "INSERT INTO fts (rowid, subject, sender, recipients, attachments, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, subject, sender, recipients, names, body],
-    )?;
-    if indexed_names != Some(names.as_str()) {
-        db.execute("DELETE FROM fts_sub WHERE rowid = ?1", [id])?;
-        db.execute(
-            "INSERT INTO fts_sub (rowid, subject, sender, recipients, attachments) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, subject, sender, recipients, names],
-        )?;
+    let fields = params![id, subject, sender, recipients, names];
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO fts (rowid, subject, sender, recipients, attachments) VALUES (?1, ?2, ?3, ?4, ?5)"
+    )?.execute(fields)?;
+    if update_substrings {
+        db.prepare_cached(
+            "INSERT OR REPLACE INTO fts_sub (rowid, subject, sender, recipients, attachments) VALUES (?1, ?2, ?3, ?4, ?5)"
+        )?.execute(fields)?;
     }
     Ok(())
 }
@@ -3146,41 +3277,37 @@ pub(crate) fn protection_part(name: &str, content_type: &str) -> bool {
     TYPES.contains(&content_type.to_ascii_lowercase().as_str()) || NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
 
-/// Keep row IDs, search indexes, child records and unsynced Maildir work.
-fn migrate_message_ids(db: &Connection) -> Result<()> {
-    let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name = 'messages' AND type = 'table'", [], |r| r.get(0))?;
-    let (_, definition) = sql.split_once('(').context("Invalid messages schema")?;
-    anyhow::ensure!(definition.contains("id INTEGER PRIMARY KEY,"), "Unrecognized version 6 message ID");
-    let definition = definition.replacen("id INTEGER PRIMARY KEY,", "id INTEGER PRIMARY KEY AUTOINCREMENT,", 1);
-    db.execute_batch(&format!("CREATE TABLE messages_v7 ({definition}"))?;
-    // table_info omits generated columns, which SQLite calculates on insertion.
-    let columns: String = db.query_row("SELECT group_concat(name, ',') FROM pragma_table_info('messages')", [], |r| r.get(0))?;
-    db.execute_batch(&format!(
-        "INSERT INTO messages_v7 ({columns}) SELECT {columns} FROM messages;
-         DROP TABLE messages;
-         ALTER TABLE messages_v7 RENAME TO messages;"
-    ))?;
-    db.execute_batch(SCHEMA)?;
-    migrate_locked(db)?;
-    db.execute_batch(
-        "UPDATE sqlite_sequence SET seq = max(seq,
-            coalesce((SELECT max(message) FROM changes), 0),
-            coalesce((SELECT max(CAST(value AS INTEGER)) FROM account_state WHERE key = 'rules_mark'), 0)
-         ) WHERE name = 'messages'",
-    )?;
+fn check_schema(db: &Connection, allow_empty: bool) -> Result<i64> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == 0 && allow_empty {
+        let populated: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| r.get(0))?;
+        anyhow::ensure!(!populated, "Cannot initialize a nonempty database without a Thurn schema version");
+    } else {
+        anyhow::ensure!(version <= SCHEMA_VERSION, "This index requires a newer version of thurn");
+        anyhow::ensure!(version == SCHEMA_VERSION,
+            "Unsupported Thurn database version {version}. The minimum supported version is {SCHEMA_VERSION}.");
+    }
+    Ok(version)
+}
+
+/// A concurrent process may have initialized the database since the first
+/// check. Publish a new version only after all tables and indexes are ready.
+fn initialize_schema(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version = check_schema(&tx, true)?;
+    tx.execute_batch(SCHEMA)?;
+    verify::ensure_published(&tx)?;
+    update_schema(&tx)?;
+    tx.execute_batch(outbox::SCHEMA)?;
+    if version == 0 {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
-/// Add missing columns under a write lock so concurrent startup connections cannot race the
-/// migration.
-fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let r = migrate_locked(db);
-    db.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-    r
-}
-
-fn migrate_locked(db: &Connection) -> Result<()> {
+/// Apply additions and data fixes for earlier builds of schema 7.
+fn update_schema(db: &Connection) -> Result<()> {
     let has = |table: &str, column: &str| -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo(?1) WHERE name = ?2)",
@@ -3188,6 +3315,43 @@ fn migrate_locked(db: &Connection) -> Result<()> {
             |r| r.get(0),
         )?)
     };
+    // Keep tied dates in row-id order in either scan direction.
+    if db.query_row("SELECT count(*) FROM pragma_index_info('messages_by_date')", [], |r| r.get::<_, i64>(0))? == 2 {
+        db.execute_batch("DROP INDEX messages_by_date;
+                          CREATE INDEX messages_by_date ON messages(folder_id,date DESC,id DESC)")?;
+    }
+    // Seed only missing folders on upgrade. Every subsequent change, including
+    // a UID reset or cross-folder move, commits or rolls back with its counts.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS folder_counts (
+             folder INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+             total INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0
+         );
+         INSERT INTO folder_counts(folder,total,unread)
+            SELECT f.id,
+                (SELECT count(*) FROM messages WHERE folder_id=f.id),
+                (SELECT count(*) FROM messages WHERE folder_id=f.id AND flags & 1=0)
+            FROM folders f WHERE NOT EXISTS(SELECT 1 FROM folder_counts WHERE folder=f.id);
+         CREATE TRIGGER IF NOT EXISTS count_folder AFTER INSERT ON folders BEGIN
+             INSERT INTO folder_counts(folder) VALUES(new.id);
+         END;
+         CREATE TRIGGER IF NOT EXISTS count_message AFTER INSERT ON messages BEGIN
+             UPDATE folder_counts SET total=total+1, unread=unread+((new.flags & 1)=0) WHERE folder=new.folder_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS uncount_message AFTER DELETE ON messages BEGIN
+             UPDATE folder_counts SET total=total-1, unread=unread-((old.flags & 1)=0) WHERE folder=old.folder_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS count_move AFTER UPDATE OF folder_id ON messages
+         WHEN old.folder_id!=new.folder_id BEGIN
+             UPDATE folder_counts SET total=total-1, unread=unread-((old.flags & 1)=0) WHERE folder=old.folder_id;
+             UPDATE folder_counts SET total=total+1, unread=unread+((new.flags & 1)=0) WHERE folder=new.folder_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS count_seen AFTER UPDATE OF flags ON messages
+         WHEN old.folder_id=new.folder_id AND (old.flags & 1)!=(new.flags & 1) BEGIN
+             UPDATE folder_counts SET unread=unread+(old.flags & 1)-(new.flags & 1) WHERE folder=new.folder_id;
+         END;",
+    )?;
+    db.execute_batch(browse::THREAD_SCHEMA)?;
     if !has("folders", "imap_mailbox_id")? {
         db.execute_batch("ALTER TABLE folders ADD COLUMN imap_mailbox_id TEXT")?;
     }
@@ -3297,7 +3461,8 @@ fn migrate_locked(db: &Connection) -> Result<()> {
     // Existing cursors predate classification. Treat their entries as structural
     // changes. Unclassified writers (sent actions and draft schedules) only repaint.
     db.execute_batch("CREATE TABLE IF NOT EXISTS changes (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'row'
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, message INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'row',
+        old_folder INTEGER, old_date INTEGER
     )")?;
     if !has("changes", "kind")? {
         db.execute_batch(
@@ -3311,21 +3476,50 @@ fn migrate_locked(db: &Connection) -> Result<()> {
              DROP TRIGGER IF EXISTS changes_attachment_delete;",
         )?;
     }
+    // A live date view can reconstruct positions until its next refresh
+    // without holding a read transaction open while the user scrolls.
+    if !has("changes", "old_folder")? {
+        db.execute_batch(
+            "ALTER TABLE changes ADD COLUMN old_folder INTEGER;
+             ALTER TABLE changes ADD COLUMN old_date INTEGER;
+             DROP TRIGGER IF EXISTS changes_insert;
+             DROP TRIGGER IF EXISTS changes_update;
+             DROP TRIGGER IF EXISTS changes_delete;",
+        )?;
+    }
+    // Only deletes and address corrections need the previous sender key.
+    // Forget these keys with the bounded change log or the removed folder.
+    if !has("changes", "old_sender")? {
+        db.execute_batch(
+            "ALTER TABLE changes ADD COLUMN old_sender TEXT;
+             DROP TRIGGER IF EXISTS changes_update;
+             DROP TRIGGER IF EXISTS changes_delete;"
+        )?;
+    }
     db.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS changes_insert AFTER INSERT ON messages
-           BEGIN INSERT INTO changes (message,kind) VALUES (new.id,'layout'); END;
+           BEGIN INSERT INTO changes (message,kind) VALUES (new.id,'position'); END;
          CREATE TRIGGER IF NOT EXISTS changes_update AFTER UPDATE ON messages
            WHEN old.flags IS NOT new.flags OR old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date
-             OR old.sender IS NOT new.sender OR old.subject IS NOT new.subject OR old.body_state IS NOT new.body_state
+             OR old.sender IS NOT new.sender OR old.sender_addr IS NOT new.sender_addr OR old.subject IS NOT new.subject OR old.body_state IS NOT new.body_state
              OR old.refs IS NOT new.refs OR old.message_id IS NOT new.message_id OR old.keywords IS NOT new.keywords
-           BEGIN INSERT INTO changes (message,kind) VALUES (new.id,
-             CASE WHEN old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date OR old.refs IS NOT new.refs
-                    OR old.message_id IS NOT new.message_id OR old.sender IS NOT new.sender OR old.subject IS NOT new.subject
+           BEGIN INSERT INTO changes (message,old_sender,old_folder,old_date,kind) VALUES (new.id,
+             CASE WHEN old.sender_addr IS NOT new.sender_addr THEN lower(old.sender_addr) END,
+             CASE WHEN old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date THEN old.folder_id END,
+             CASE WHEN old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date THEN old.date END,
+             CASE WHEN old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date THEN 'position'
+                  WHEN old.refs IS NOT new.refs OR old.message_id IS NOT new.message_id THEN 'thread'
+                  WHEN old.sender IS NOT new.sender OR old.sender_addr IS NOT new.sender_addr OR old.subject IS NOT new.subject
                   THEN 'layout'
                   WHEN (old.flags & 1) != (new.flags & 1) OR old.keywords IS NOT new.keywords THEN 'flags'
                   ELSE 'row' END); END;
          CREATE TRIGGER IF NOT EXISTS changes_delete AFTER DELETE ON messages
-           BEGIN INSERT INTO changes (message,kind) VALUES (old.id,'layout'); END;
+           BEGIN INSERT INTO changes (message,kind,old_folder,old_date,old_sender)
+               VALUES (old.id,'position',old.folder_id,old.date,lower(old.sender_addr)); END;
+         CREATE TRIGGER IF NOT EXISTS clear_history_keys AFTER DELETE ON folders BEGIN
+             UPDATE changes SET old_sender=NULL WHERE old_sender IS NOT NULL;
+             INSERT INTO changes(message,kind) VALUES(0,'history');
+         END;
          CREATE TRIGGER IF NOT EXISTS changes_check AFTER INSERT ON checks
            BEGIN INSERT INTO changes (message) VALUES (new.message); END;
          CREATE TRIGGER IF NOT EXISTS changes_check_update AFTER UPDATE ON checks
@@ -3494,6 +3688,84 @@ mod tests {
     }
 
     #[test]
+    fn bounded_selection_and_folder_read() -> Result<()> {
+        let (mut store, dir) = temp_store("bulk-read");
+        let a = store.upsert_folder("test", "a", None, None, true)?;
+        let b = store.upsert_folder("test", "b", None, None, true)?;
+        store.insert_headers(a, &(1..=301).map(|uid| parse_header(uid, b"Subject: bulk\n\n", None, 1, 0)).collect::<Vec<_>>())?;
+        store.insert_headers(b, &[parse_header(1, b"Subject: other\n\n", None, 1, 0)])?;
+        let ids = store.unread_in(a)?;
+        let order = [ids[300],ids[0],ids[150]];
+        store.set_keyword(order[1], "work", true)?;
+        let meta = store.selection_meta(&order,Some("work"))?;
+        assert!(!meta[0].tagged && meta[1].tagged && !meta[2].tagged);
+        assert_eq!(store.selected_rows(&order)?.iter().map(|r| r.id).collect::<Vec<_>>(), order);
+        assert!(store.selected_rows(&ids).is_err());
+        assert!(store.selection_meta(&[-1],None).is_err());
+        assert_eq!(store.mark_folder_read(a)?,301);
+        assert_eq!(store.mark_folder_read(a)?,0);
+        assert_eq!(store.unread_in(b)?.len(),1);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn counts_follow_moves_flags_rollback_and_upgrade() -> Result<()> {
+        let (mut store, dir) = temp_store("counts");
+        let a = store.upsert_folder("test", "a", None, None, true)?;
+        let b = store.upsert_folder("test", "b", None, None, true)?;
+        store.insert_headers(a, &[parse_header(1, b"Subject: A\n\n", None, 1, 0),
+                                  parse_header(2, b"Subject: B\n\n", None, 1, SEEN)])?;
+        let counts = |s: &Store| -> Result<Vec<_>> {
+            Ok(s.folders()?.iter().map(|f| (f.total,f.unread)).collect())
+        };
+        assert_eq!(counts(&store)?, [(2,1),(0,0)]);
+        store.db.execute("DELETE FROM folder_counts", [])?;
+        initialize_schema(&mut store.db)?;
+        assert_eq!(counts(&store)?, [(2,1),(0,0)]);
+        store.db.execute("UPDATE messages SET flags=1,folder_id=?1 WHERE uid=1", [b])?;
+        assert_eq!(counts(&store)?, [(1,0),(1,0)]);
+        store.db.execute("UPDATE messages SET flags=0", [])?;
+        assert_eq!(counts(&store)?, [(1,1),(1,1)]);
+        store.db.execute_batch("BEGIN; DELETE FROM messages; ROLLBACK;")?;
+        assert_eq!(store.folder_count(&[a,b])?, 2);
+        store.db.execute("DELETE FROM messages WHERE folder_id=?1", [a])?;
+        store.db.execute("DELETE FROM folders WHERE id=?1", [b])?;
+        assert_eq!(counts(&store)?, [(0,0)]);
+        assert_eq!(store.folder_count(&[a,b])?, 0);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sender_history_index_upgrades_existing_stores_without_a_sort() -> Result<()> {
+        let (mut store, dir) = temp_store("sender-history");
+        let inbox = store.upsert_folder("home", "INBOX", None, Some("inbox"), true)?;
+        store.db.execute("DROP INDEX messages_sender_history", [])?;
+        for uid in 1..=3 {
+            add(&mut store, inbox, uid, &msg(uid, "Test"), SEEN);
+        }
+        store.db.execute("UPDATE messages SET sender_addr='ALICE@example.com' WHERE uid=2", [])?;
+        store.db.execute("UPDATE messages SET sender_addr='' WHERE uid=3", [])?;
+        drop(store);
+
+        let store = Store::open(&Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() })?;
+        let rows = store.senders()?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.to_ascii_lowercase(), "alice@example.com");
+        assert_eq!(rows[0].2, 2);
+        let plan = store.db.prepare(&format!("EXPLAIN QUERY PLAN {}", Store::SENDERS_SQL))?
+            .query_map([], |r| r.get::<_, String>(3))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|s| s.contains("messages_sender_history")), "{plan:?}");
+        assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn sent_actions_follow_moves_separate_accounts_and_only_index_direct_replies() -> Result<()> {
         use crate::compose::{MessageOrigin, SentAction};
         let (mut store, dir) = temp_store("sent-action-index");
@@ -3567,7 +3839,7 @@ mod tests {
         verify(&store)?;
         // Upgrade an existing index whose importer labeled every direct parent a reply.
         store.db.execute_batch("ALTER TABLE sent_actions DROP COLUMN recorded; UPDATE sent_actions SET kind=1;")?;
-        migrate(&store.db)?;
+        initialize_schema(&mut store.db)?;
         verify(&store)?;
         store.backfill_sent_headers(sent)?;
         verify(&store)?;
@@ -3653,6 +3925,7 @@ mod tests {
         writer.db.execute_batch(
             "DROP TRIGGER changes_insert; DROP TRIGGER changes_update; DROP TRIGGER changes_delete;
              DROP TRIGGER changes_attachment; DROP TRIGGER changes_attachment_delete; DROP TRIGGER changes_list_fields;
+             ALTER TABLE changes DROP COLUMN old_date; ALTER TABLE changes DROP COLUMN old_folder;
              ALTER TABLE changes DROP COLUMN kind;
              CREATE TRIGGER changes_update AFTER UPDATE ON messages
                BEGIN INSERT INTO changes(message) VALUES(new.id); END;"
@@ -3661,11 +3934,13 @@ mod tests {
         let writer = Store::open(&paths)?;
         assert_eq!(writer.change_seq()?, seq);
         let build = |folder, sort| Browse::new(Store::open_reader(&paths)?, &[folder], false, sort, &[]);
-        let inbox = build(a, None)?;
-        let attachments = build(a, Some((SortKey::Attach, false)))?;
-        let archive = build(b, None)?;
+        let mut inbox = build(a, None)?;
+        let mut attachments = build(a, Some((SortKey::Attach, false)))?;
+        let mut archive = build(b, None)?;
         let empty = Default::default();
-        assert!(inbox.refresh_since(0, &empty)?.is_none());
+        // The date view already includes the pre-upgrade change in its snapshot.
+        assert!(inbox.refresh_since(0, &empty)?.unwrap().2.is_none());
+        assert_eq!(inbox.message_ids()?, [1]);
         writer.store_body(a, 1, &raw)?;
         assert!(inbox.refresh_since(seq, &empty)?.unwrap().1.is_empty());
         let seq = writer.change_seq()?;
@@ -3674,8 +3949,10 @@ mod tests {
         assert!(attachments.refresh_since(seq, &empty)?.is_none());
         let seq = writer.change_seq()?;
         writer.db.execute("UPDATE messages SET folder_id=?1 WHERE folder_id=?2", params![b,a])?;
-        assert!(inbox.refresh_since(seq, &empty)?.is_none());
-        assert!(archive.refresh_since(seq, &empty)?.is_none());
+        assert!(inbox.refresh_since(seq, &empty)?.unwrap().2.is_some());
+        assert!(archive.refresh_since(seq, &empty)?.unwrap().2.is_some());
+        assert!(inbox.message_ids()?.is_empty());
+        assert_eq!(archive.message_ids()?, [1]);
         drop((inbox, attachments, archive, writer));
         std::fs::remove_dir_all(dir)?;
         Ok(())
@@ -3783,6 +4060,63 @@ mod tests {
     }
 
     #[test]
+    fn downloads_preserve_header_indexes_and_match_across_fields() -> Result<()> {
+        let (mut s, dir) = temp_store("fts-download");
+        let f = s.upsert_folder("test", "INBOX", None, None, true)?;
+        let raw = msg(1, "Café minutes");
+        s.insert_headers(f, &[parse_header(1, &raw, None, raw.len() as u32, 0)])?;
+        let id = s.ids_for_uids(f, &[1])?[0];
+        // A delete + reinsert would move the row to a new FTS5 segment.
+        let origins = || s.db.query_row(
+            "SELECT a.origin, b.origin FROM fts_docsize a JOIN fts_sub_docsize b USING(id) WHERE id=?1",
+            [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        );
+        let initial = origins()?;
+        assert_eq!(s.search("cafe", None, 10)?.len(), 1);
+        s.store_partial(f, 1, b"Subject: minutes\r\n\r\nplaceholder")?;
+        assert!(s.load_for_scan(id)?.is_none());
+        assert_eq!(s.matching("minutes body:placeholder", &[id])?, [id]);
+        s.store_body(f, 1, &raw)?;
+        assert_eq!(s.load_for_scan(id)?, Some((raw.clone(), digest(&raw))));
+        assert_eq!(digest(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(origins()?, initial);
+        for q in ["cafe quarterly widg", "from:al body:widgets", "subject:min \"quarterly widgets\"", "widgets minutes"] {
+            assert_eq!(s.search(q, None, 10)?.len(), 1, "{q}");
+            assert_eq!(s.matching(q, &[id])?, [id], "{q}");
+        }
+        for q in ["body:minutes", "placeholder", "subject:widgets", "\"minutes body\""] {
+            assert!(s.search(q, None, 10)?.is_empty(), "{q}");
+        }
+        s.forget(f, 1)?;
+        assert_eq!(s.db.query_row("SELECT count(*) FROM fts_body", [], |r| r.get::<_, i64>(0))?, 0);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn combined_word_index_remains_searchable_until_replacement() -> Result<()> {
+        let (mut s, dir) = temp_store("fts-existing");
+        let f = s.upsert_folder("test", "INBOX", None, None, true)?;
+        let raw = msg(1, "notes");
+        add(&mut s, f, 1, &raw, 0);
+        let id = s.ids_for_uids(f, &[1])?[0];
+        s.db.execute_batch("DROP TRIGGER messages_fts_body_delete; DROP TABLE fts_body;")?;
+        s.db.execute("INSERT OR REPLACE INTO fts(rowid, subject, body) VALUES (?1, 'notes', 'legacy')", [id])?;
+        assert_eq!(s.matching("notes body:legacy", &[id])?, [id]);
+        initialize_schema(&mut s.db)?;
+        assert_eq!(s.matching("notes body:legacy", &[id])?, [id]);
+        // A missing file can be scheduled for backfill despite an existing index.
+        s.db.execute("UPDATE messages SET body_state = 0 WHERE id = ?1", [id])?;
+        s.store_body(f, 1, &raw)?;
+        assert!(s.search("legacy", None, 10)?.is_empty());
+        assert_eq!(s.matching("notes body:widgets", &[id])?, [id]);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn copy_and_reindex() {
         let (mut s, dir) = temp_store("copy");
         let f = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
@@ -3796,6 +4130,33 @@ mod tests {
         assert!(s.copy_local("a", "Nowhere", &raw, 0).is_err());
         assert_eq!(s.reindex_folder(f).unwrap(), 1);
         assert_eq!(s.search("quarterly", None, 10).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn indexing_preserves_files_and_searches_only_the_body_and_filenames() {
+        let (mut s, dir) = temp_store("metadata-only");
+        let f = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
+        let raw = concat!("From: Test <sender@example.org>\r\nMessage-ID: <test@example.org>\r\n",
+            "Content-Type: multipart/mixed; boundary=X\r\n\r\n",
+            "--X\r\nContent-Type: text/plain\r\n\r\nquarterly review\r\n",
+            "--X\r\nContent-Type: application/pdf; name=itinerary.pdf\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\nY29uZmlkZW50aWFs\r\n",
+            "--X\r\nContent-Type: text/calendar\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+            "QkVHSU46VkNBTEVOREFSDQpFTkQ6VkNBTEVOREFSDQo=\r\n--X--\r\n").as_bytes();
+        add(&mut s, f, 1, raw, SEEN);
+        let id = s.ids_for_uids(f, &[1]).unwrap()[0];
+        assert_eq!(s.search("quarterly", None, 10).unwrap().len(), 1);
+        assert_eq!(s.search("itinerary", None, 10).unwrap().len(), 1);
+        assert!(s.search("confidential", None, 10).unwrap().is_empty());
+        let size: i64 = s.db.query_row("SELECT size FROM attachments WHERE message=?1 AND name='itinerary.pdf' AND type='application/pdf'",
+            [id], |r| r.get(0)).unwrap();
+        assert_eq!(size, 12);
+        let saved = s.load_complete_body(id).unwrap().unwrap();
+        assert_eq!(saved, raw);
+        assert_eq!(crate::attachments::bytes(&saved, 0).unwrap(), b"confidential");
+        let invite = std::fs::read_dir(dir.join("invites")).unwrap().next().unwrap().unwrap();
+        assert_eq!(std::fs::read(invite.path()).unwrap(), b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4295,11 +4656,9 @@ mod tests {
     }
 
     #[test]
-    fn the_record_of_a_mail_move_survives_an_index_rebuild() {
-        let (s, dir, m) = interrupted_move("move-rebuild");
+    fn interrupted_mail_move_resumes_on_reopen() {
+        let (s, dir, m) = interrupted_move("move-reopen");
         assert_eq!(MailMove::parse(&m.text()).unwrap(), m);
-        // Opening the rebuilt index must recover the interrupted move.
-        s.db.pragma_update(None, "user_version", SCHEMA_VERSION - 2).unwrap();
         drop(s);
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
         let s = Store::open(&paths).unwrap();
@@ -4334,104 +4693,64 @@ mod tests {
     }
 
     #[test]
-    fn v6_upgrade_preserves_pending_moves_and_advances_message_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
-        let db = Connection::open(paths.db()).unwrap();
-        db.execute_batch(&SCHEMA.replace("id INTEGER PRIMARY KEY AUTOINCREMENT,", "id INTEGER PRIMARY KEY,")).unwrap();
-        migrate(&db).unwrap();
-        db.execute_batch(outbox::SCHEMA).unwrap();
-        db.execute_batch(
-            "DROP INDEX pending_move_source;
-             ALTER TABLE pending DROP COLUMN moved_from;
-             ALTER TABLE pending DROP COLUMN upload_failures;
-             DROP INDEX messages_by_partial_sha;
-             DROP INDEX messages_local_received;
-             ALTER TABLE messages DROP COLUMN partial_sha256;
-             PRAGMA user_version = 6;
-             INSERT INTO folders (id, account, name, dir, uidvalidity) VALUES (1,'a','INBOX','a/INBOX',1), (2,'a','Archive','a/Archive',1);
-             INSERT INTO account_state VALUES ('a','rules_mark','90');
-             INSERT INTO messages (id, folder_id, uid, date, sender, recipients, subject, size, message_id, body_state)
-                 VALUES (41,1,7,1,'sender','recipient','migration',100,'m7@example.com',3);
-             INSERT INTO checks (message, level, findings) VALUES (41,1,'check');
-             INSERT INTO outbox (account,draft_id,digest,send_at,state) VALUES ('a','schedule','digest',1,'scheduled');
-             INSERT INTO fts (rowid,subject) VALUES (41,'migration');",
-        ).unwrap();
-        let raw = msg(7, "migration");
-        let digest = sha_hex(&raw);
-        let old = maildir::new_entry(1, &digest, 7, 0);
-        db.execute("UPDATE messages SET file = ?1 WHERE id = 41", [old.rel()]).unwrap();
-        // Version 6 marked this move uploaded before its server request succeeded.
-        db.execute("INSERT INTO pending(folder_id,file,sha256,message_id,date,flags,uploaded)
-                    VALUES (2,'new/external',?1,'m7@example.com',1,0,1)", [&digest]).unwrap();
-        for folder in ["INBOX", "Archive"] { maildir::create(&paths.mail().join("a").join(folder)).unwrap(); }
-        std::fs::write(paths.mail().join("a/Archive/new/external"), &raw).unwrap();
-        drop(db);
+    fn unsupported_indexes_are_left_untouched() -> Result<()> {
+        for version in [0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION + 1] {
+            let dir = tempfile::tempdir()?;
+            let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
+            let db = Connection::open(paths.db())?;
+            db.pragma_update(None, "user_version", version)?;
+            db.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, subject TEXT);
+                              INSERT INTO messages VALUES (1, 'keep me')")?;
+            drop(db);
+            let before = std::fs::read(paths.db())?;
+            let blobs = dir.path().join("blobs");
+            std::fs::create_dir(&blobs)?;
+            std::fs::write(blobs.join("example"), b"keep")?;
 
-        let mut store = Store::open(&paths).unwrap();
-        let changes = store.scan("a").unwrap();
-        assert!(changes.deleted.is_empty() && store.uploads("a").unwrap().is_empty());
-        assert_eq!(changes.moved, [(1, "INBOX".into(), 7, "Archive".into())]);
-        assert_eq!(store.ids_for_uids(1, &[7]).unwrap(), [41]);
-        for sql in [
-            "SELECT count(*) FROM checks WHERE message = 41",
-            "SELECT count(*) FROM outbox WHERE state = 'scheduled'",
-            "SELECT count(*) FROM fts WHERE fts MATCH 'migration' AND rowid = 41",
-        ] {
-            assert_eq!(store.db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap(), 1);
+            let error = Store::open(&paths).err().expect("unsupported database opened").to_string();
+            match version {
+                0 => assert!(error.contains("nonempty"), "{error}"),
+                SCHEMA_VERSION.. => assert!(error.contains("newer version"), "{error}"),
+                _ => assert!(error.contains(&format!("version {version}.")), "{error}"),
+            }
+            assert!(Store::open_reader(&paths).is_err());
+            assert_eq!(std::fs::read(paths.db())?, before);
+            assert_eq!(std::fs::read(blobs.join("example"))?, b"keep");
         }
-        assert_eq!(store.db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
-        store.finish_move(41).unwrap();
-        add(&mut store, 2, 8, &raw, 0);
-        let first = store.ids_for_uids(2, &[8]).unwrap()[0];
-        assert!(first > 90);
-        store.discard(first).unwrap();
-        add(&mut store, 2, 9, &msg(9, "next"), 0);
-        assert!(store.ids_for_uids(2, &[9]).unwrap()[0] > first);
+        Ok(())
     }
 
     #[test]
-    fn v6_upgrade_of_an_empty_messages_table_skips_used_ids() {
-        let dir = tempfile::tempdir().unwrap();
+    fn failed_schema_setup_rolls_back_earlier_changes() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        // The last setup step cannot index this incomplete outbox.
+        db.execute_batch("CREATE TABLE outbox (id INTEGER PRIMARY KEY); INSERT INTO outbox VALUES (1)")?;
+        assert!(initialize_schema(&mut db).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name='messages'", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT id FROM outbox", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_index_initializes_once_and_keeps_sync_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
-        let db = Connection::open(paths.db()).unwrap();
-        db.execute_batch(&SCHEMA.replace("id INTEGER PRIMARY KEY AUTOINCREMENT,", "id INTEGER PRIMARY KEY,")).unwrap();
-        migrate(&db).unwrap();
-        db.execute_batch(outbox::SCHEMA).unwrap();
-        db.execute_batch(
-            "DROP INDEX pending_move_source;
-             ALTER TABLE pending DROP COLUMN moved_from;
-             ALTER TABLE pending DROP COLUMN upload_failures;
-             DROP INDEX messages_by_partial_sha;
-             DROP INDEX messages_local_received;
-             ALTER TABLE messages DROP COLUMN partial_sha256;
-             PRAGMA user_version = 6;
-             INSERT INTO folders (id, account, name, dir, uidvalidity) VALUES (1,'a','INBOX','a/INBOX',1);
-             INSERT INTO account_state VALUES ('a','rules_mark','90');
-             INSERT INTO changes (message) VALUES (120);",
-        ).unwrap();
-        maildir::create(&paths.mail().join("a/INBOX")).unwrap();
-        drop(db);
+        drop(Connection::open(paths.db())?);
+        let mut store = Store::open(&paths)?;
+        assert_eq!(store.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, SCHEMA_VERSION);
+        let folder = store.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        add(&mut store, folder, 1, &msg(1, "first"), 0);
+        let first = store.ids_for_uids(folder, &[1])?[0];
+        store.discard(first)?;
+        store.set_state("a", "rules_mark", Some(&first.to_string()))?;
+        drop(store);
 
-        let mut store = Store::open(&paths).unwrap();
-        add(&mut store, 1, 1, &msg(1, "first after the upgrade"), 0);
-        assert_eq!(store.ids_for_uids(1, &[1]).unwrap(), [121]);
-    }
-
-    #[test]
-    fn schema_rebuild_retains_folder_preferences_and_discards_sync_progress() {
-        let (s, dir) = temp_store("rebuild-preferences");
-        s.set_state("a", "subscribed_only", Some("1")).unwrap();
-        s.set_state("a", "mail_root", Some("/custom")).unwrap();
-        s.set_state("a", "rules_mark", Some("123")).unwrap();
-        s.db.pragma_update(None, "user_version", SCHEMA_VERSION - 2).unwrap();
-        drop(s);
-        let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let s = Store::open(&paths).unwrap();
-        assert_eq!(s.state("a", "subscribed_only").unwrap().as_deref(), Some("1"));
-        assert_eq!(s.state("a", "mail_root").unwrap().as_deref(), Some("/custom"));
-        assert_eq!(s.state("a", "rules_mark").unwrap(), None);
-        let _ = std::fs::remove_dir_all(dir);
+        let mut store = Store::open(&paths)?;
+        assert_eq!(store.state("a", "rules_mark")?, Some(first.to_string()));
+        add(&mut store, folder, 2, &msg(2, "next"), 0);
+        assert!(store.ids_for_uids(folder, &[2])?[0] > first);
+        Ok(())
     }
 
     #[test]
@@ -4647,10 +4966,10 @@ mod tests {
         s.db.execute_batch("DROP TRIGGER pending_checks_insert; DROP TRIGGER pending_checks_change;
             DROP TRIGGER pending_checks_done; DROP TRIGGER pending_checks_invalidate;
             DROP TABLE pending_checks; DELETE FROM migrations WHERE name='seed-pending-checks'")?;
-        migrate(&s.db)?;
+        initialize_schema(&mut s.db)?;
         assert_eq!(ids(&s, 10)?, vec![one]);
         s.save_filtered(two, Some(("H", 0.01)), None)?;
-        migrate(&s.db)?;
+        initialize_schema(&mut s.db)?;
         assert_eq!(ids(&s, 10)?, vec![two, one]);
         s.db.execute("UPDATE messages SET body_state=0 WHERE id=?1", [two])?;
         s.save_checks(one, &Default::default())?;

@@ -16,7 +16,15 @@ pub struct Attachment {
 
 /// Deferred parts follow locally available attachments in the displayed numbering.
 pub fn list(raw: &[u8]) -> Vec<Attachment> {
-    let Some(msg) = MessageParser::default().parse(raw) else { return vec![] };
+    let mime = PreviewMime::for_index(raw);
+    let Some(msg) = MessageParser::default().parse(mime.raw()) else { return vec![] };
+    mime.attachments(&msg)
+}
+
+mod preview;
+pub use preview::PreviewMime;
+
+pub(crate) fn list_parsed(msg: &mail_parser::Message, raw: &[u8]) -> Vec<Attachment> {
     let mut out: Vec<Attachment> = msg
         .attachments()
         .enumerate()

@@ -22,3 +22,9 @@ debug = false
 strip = true
 lto = "thin"
 codegen-units = 4
+
+# Optimized binaries with source locations for sampled profiles.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

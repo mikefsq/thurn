@@ -24,8 +24,8 @@ use chrono::{NaiveDate, TimeZone, Utc};
 /// Parsed filters and full-text expressions for SQL generation.
 #[derive(Debug, Default, PartialEq)]
 pub struct Query {
-    /// FTS5 expression for the word index (None = no words).
-    pub words: Option<String>,
+    /// Each word or phrase can match a different field of one message.
+    pub words: Vec<String>,
     /// FTS5 expression for the substring index.
     pub substrings: Option<String>,
     /// Extra SQL conditions with their parameters (m = messages, f = folders).
@@ -188,23 +188,41 @@ pub fn parse(q: &str) -> Result<Query> {
             }
         }
     }
-    q_out.words = (!words.is_empty()).then(|| words.join(" AND "));
+    q_out.words = words;
     q_out.substrings = (!subs.is_empty()).then(|| subs.join(" AND "));
     Ok(q_out)
 }
 
 impl Query {
     pub(crate) fn is_empty(&self) -> bool {
-        self.words.is_none() && self.substrings.is_none() && self.conditions.is_empty()
+        self.words.is_empty() && self.substrings.is_none() && self.conditions.is_empty()
     }
 
     /// SQL selecting matching message ids (and their columns) newest first.
-    pub fn sql(&self, select: &str, ids: Option<usize>) -> (String, Vec<String>) {
+    pub fn sql(&self, select: &str, ids: Option<usize>, split_bodies: bool) -> (String, Vec<String>) {
+        let (mut sql, params) = self.matching_sql(select, ids, split_bodies);
+        sql.push_str(" ORDER BY m.date DESC");
+        (sql, params)
+    }
+
+    pub(crate) fn matching_sql(&self, select: &str, ids: Option<usize>, split_bodies: bool) -> (String, Vec<String>) {
         let mut sql = format!("{select} FROM messages m JOIN folders f ON f.id = m.folder_id WHERE 1 = 1");
         let mut params = vec![];
-        if let Some(w) = &self.words {
+        if !split_bodies && !self.words.is_empty() {
             sql.push_str(" AND m.id IN (SELECT rowid FROM fts WHERE fts MATCH ?)");
-            params.push(w.clone());
+            params.push(self.words.join(" AND "));
+        } else {
+            // Intersect by message, not by FTS row. A phrase stays intact, but
+            // different words can match the subject and the body respectively.
+            for word in &self.words {
+                sql.push_str(" AND m.id IN (SELECT rowid FROM fts WHERE fts MATCH ?");
+                params.push(word.clone());
+                if word.starts_with('"') || word.starts_with("body:") {
+                    sql.push_str(" UNION ALL SELECT rowid FROM fts_body WHERE fts_body MATCH ?");
+                    params.push(word.clone());
+                }
+                sql.push(')');
+            }
         }
         if let Some(s) = &self.substrings {
             sql.push_str(" AND m.id IN (SELECT rowid FROM fts_sub WHERE fts_sub MATCH ?)");
@@ -218,7 +236,6 @@ impl Query {
         if let Some(n) = ids {
             sql.push_str(&format!(" AND m.id IN ({})", vec!["?"; n].join(",")));
         }
-        sql.push_str(" ORDER BY m.date DESC");
         (sql, params)
     }
 }
@@ -272,14 +289,14 @@ mod tests {
     #[test]
     fn parses() {
         let q = parse("budget \"quarterly report\" from:alice is:unread has:attachment filename:pdf in:inbox after:2026-01 larger:1M re").unwrap();
-        assert_eq!(q.words.as_deref(), Some("\"budget\" AND \"quarterly report\" AND \"re\"*"));
+        assert_eq!(q.words, ["\"budget\"", "\"quarterly report\"", "\"re\"*"]);
         assert_eq!(q.substrings.as_deref(), Some("sender:\"alice\" AND attachments:\"pdf\""));
-        assert_eq!(parse("to:jo").unwrap().words.as_deref(), Some("recipients:\"jo\"*"));
+        assert_eq!(parse("to:jo").unwrap().words, ["recipients:\"jo\"*"]);
         assert_eq!(q.text, ["budget", "quarterly report", "re"]);
         assert_eq!(q.conditions.len(), 5);
         assert!(parse("is:bogus").is_err());
         assert!(parse("after:2026-13").is_err());
-        assert_eq!(parse("meeting 10:30").unwrap().words.as_deref(), Some("\"meeting\"* AND \"10:30\""));
+        assert_eq!(parse("meeting 10:30").unwrap().words, ["\"meeting\"*", "\"10:30\""]);
         assert_eq!(date_end("2026-12").unwrap(), date("2027-01").unwrap());
     }
 }

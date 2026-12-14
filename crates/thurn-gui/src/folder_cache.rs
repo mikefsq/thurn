@@ -1,6 +1,6 @@
 //! Shared first-screen headers for date-ordered folders and All Inboxes.
 //! Keep complete views only for recently visited folders.
-use super::{Gui, RowLoad, SEARCH_LIMIT, list::PreparedRows};
+use super::{Gui, RowLoad, list::{PreparedRows, SavedView}};
 use gtk::{gio, glib};
 use std::collections::VecDeque;
 use std::{
@@ -40,39 +40,24 @@ pub(super) struct Stamp {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    views: VecDeque<(Key, Loaded)>,
+    views: VecDeque<(Key, SavedView, Stamp)>,
 }
 
 impl Cache {
-    pub fn take(&mut self, key: &Key, store: &Store) -> Option<Loaded> {
-        let i = self.views.iter().position(|(k, _)| k == key)?;
-        let (_, data) = self.views.remove(i)?;
-        if store.folder_revision(&key.folders).ok() == Some(data.stamp.revision) {
-            return Some(data);
-        }
-        data.rows.discard();
-        None
+    pub fn take(&mut self, key: &Key) -> Option<(SavedView, Stamp)> {
+        let i = self.views.iter().position(|(k, _, _)| k == key)?;
+        let (_, view, stamp) = self.views.remove(i)?;
+        view.available().then_some((view, stamp))
     }
 
-    pub fn put(&mut self, key: Key, data: Loaded) {
+    pub fn put(&mut self, key: Key, view: SavedView, stamp: Stamp) {
         self.remove_if(|k| k == &key);
-        self.views.push_front((key, data));
-        if self.views.len() > MAX_VIEWS
-            && let Some((_, old)) = self.views.pop_back()
-        {
-            old.rows.discard();
-        }
+        self.views.push_front((key, view, stamp));
+        self.views.truncate(MAX_VIEWS);
     }
 
     pub fn remove_if(&mut self, predicate: impl Fn(&Key) -> bool) {
-        let mut i = 0;
-        while i < self.views.len() {
-            if predicate(&self.views[i].0) {
-                self.views.remove(i).unwrap().1.rows.discard();
-            } else {
-                i += 1;
-            }
-        }
+        self.views.retain(|(key, _, _)| !predicate(key));
     }
 }
 
@@ -86,16 +71,28 @@ impl Key {
         names: &HashMap<i64, (String, String)>,
         cancelled: Arc<AtomicBool>,
         opening: Option<(i64, Vec<thurn_core::store::Row>)>,
+        publish: bool,
     ) -> anyhow::Result<Loaded> {
-        let mut store = Store::open_reader(&paths)?;
+        let mut store = if publish && self.threaded && q.is_empty() { Store::open_browser(&paths)? } else { Store::open_reader(&paths)? };
         store.cancel_reads_when(cancelled.clone())?;
-        let seq = store.change_seq()?;
-        let revision = store.folder_revision(&self.folders)?;
-        if q.is_empty() && (opening.is_some() || store.folder_count(&self.folders)? > 128) {
-            let index = Browse::new(store, &self.folders, self.threaded, self.sort, hide)?;
+        if !q.is_empty() || opening.is_some() || store.folder_count(&self.folders)? > 128 {
+            let index = if q.is_empty() {
+                Browse::new(store, &self.folders, self.threaded, self.sort, hide)?
+            } else {
+                // Only enabled accounts appear in the mailbox map.
+                let all;
+                let folders = if everywhere {
+                    all = names.keys().copied().collect::<Vec<_>>();
+                    &all
+                } else {
+                    &self.folders
+                };
+                Browse::search(store, folders, q, self.sort, hide)?
+            };
             let count = index.messages;
+            let (seq,revision) = index.snapshot();
             let known = match opening {
-                Some((version, rows)) if version == revision && index.folder_revision(&self.folders)? == version => rows,
+                Some((version, rows)) if version == revision => rows,
                 _ => Vec::new(),
             };
             return Ok(Loaded {
@@ -103,19 +100,9 @@ impl Key {
                 stamp: Stamp { count, seq, revision },
             });
         }
-        let mut rows = if q.is_empty() {
-            store.list(&self.folders)?
-        } else {
-            // The mailbox map contains only enabled accounts in this profile.
-            let all: Vec<i64>;
-            let folders = if everywhere {
-                all = names.keys().copied().collect();
-                &all
-            } else {
-                &self.folders
-            };
-            store.search(q, Some(folders), SEARCH_LIMIT)?
-        };
+        let seq = store.change_seq()?;
+        let revision = store.folder_revision(&self.folders)?;
+        let mut rows = store.list(&self.folders)?;
         anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "list load cancelled");
         if !hide.is_empty() {
             rows.retain(|r| !hide.contains(&r.id));
@@ -125,6 +112,41 @@ impl Key {
             rows: PreparedRows::build(rows, self.threaded && q.is_empty(), self.sort, names),
             stamp: Stamp { count, seq, revision },
         })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Warmup {
+    planned: Option<(bool, Vec<i64>)>,
+    inboxes: VecDeque<i64>,
+    hovered: Option<i64>,
+}
+
+impl Warmup {
+    fn plan(&mut self, ascending: bool, mut inboxes: Vec<i64>) {
+        inboxes.sort_unstable();
+        // Folder counters can change many times during a sync. Do not
+        // schedule more work unless the set of inboxes or order changed.
+        if self.planned.as_ref().is_some_and(|(a,ids)| *a == ascending && *ids == inboxes) { return; }
+        self.inboxes = inboxes.iter().take(thurn_core::store::browse::OPENING_FOLDERS).copied().collect();
+        self.planned = Some((ascending, inboxes));
+        self.hovered = None;
+    }
+
+    fn next(&mut self) -> Vec<i64> {
+        if let Some(folder) = self.hovered.take() {
+            self.inboxes.retain(|id| *id != folder);
+            return vec![folder];
+        }
+        self.inboxes.drain(..self.inboxes.len().min(4)).collect()
+    }
+}
+
+fn date_order(sort: Option<(SortKey, bool)>) -> Option<bool> {
+    match sort {
+        None => Some(false),
+        Some((SortKey::Date, ascending)) => Some(ascending),
+        _ => None,
     }
 }
 
@@ -139,40 +161,42 @@ impl Gui {
     }
 
     pub(super) fn plan_folder_warmup(&self) {
-        let folders = self.folder_list.borrow();
+        let sort = self.list.sort_order();
+        self.folder_cache.borrow_mut().remove_if(|k| k.sort != sort || k.threaded != self.threaded.get());
+        let Some(ascending) = date_order(sort) else {
+            self.warm_queue.take();
+            return;
+        };
         let cfg = self.cfg();
         let enabled: HashSet<_> = cfg.mailbox_names().collect();
-        let mut eligible: Vec<_> = folders
-            .iter()
-            .filter(|f| f.selectable && f.total > 0 && enabled.contains(f.account.as_str()))
-            .collect();
-        eligible.sort_by_key(|f| (f.special.as_deref() != Some("inbox"), f.special.is_none(), f.total));
-        *self.warm_queue.borrow_mut() = eligible
-            .into_iter()
-            .take(thurn_core::store::browse::OPENING_FOLDERS)
-            .map(|f| f.id)
-            .collect();
-        self.folder_cache
-            .borrow_mut()
-            .remove_if(|k| k.sort != self.list.sort_order() || k.threaded != self.threaded.get());
+        let inboxes = self.folder_list.borrow().iter()
+            .filter(|f| f.special.as_deref() == Some("inbox") && f.selectable && f.total > 0 && enabled.contains(f.account.as_str()))
+            .map(|f| f.id).collect();
+        self.warm_queue.borrow_mut().plan(ascending, inboxes);
         self.warm_next();
     }
 
+    pub(super) fn prefetch_folder(&self, id: i64) {
+        if date_order(self.list.sort_order()).is_none() || self.view_folders().contains(&id) { return; }
+        let cfg = self.cfg();
+        if self.folder_list.borrow().iter().any(|f| f.id == id && f.selectable && f.total > 0
+            && cfg.mailbox_names().any(|name| name == f.account)) {
+            self.warm_queue.borrow_mut().hovered = Some(id);
+            self.warm_next();
+        }
+    }
+
     pub(super) fn warm_next(&self) {
-        if self.warm_load.get() || (self.row_load.borrow().is_some() && !self.opening_visible.get()) {
-            return;
-        }
-        let ascending = match self.list.sort_order() {
-            None => false,
-            Some((SortKey::Date, ascending)) => ascending,
-            _ => return,
+        if self.warm_load.get() || self.row_load.borrow().is_some() { return; }
+        let Some(ascending) = date_order(self.list.sort_order()) else { return };
+        // A foreground opening already read these folders into the same cache.
+        let active = self.view_folders();
+        let folders = loop {
+            let mut queued = self.warm_queue.borrow_mut().next();
+            if queued.is_empty() { return; }
+            queued.retain(|id| !active.contains(id));
+            if !queued.is_empty() { break queued; }
         };
-        let mut queue = self.warm_queue.borrow_mut();
-        let n = queue.len().min(8);
-        if n == 0 {
-            return;
-        }
-        let folders: Vec<_> = queue.drain(..n).collect();
         let cache = self.opening_cache.clone();
         let paths = self.paths.clone();
         let weak = self.weak.clone();
@@ -180,9 +204,12 @@ impl Gui {
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
                 let store = Store::open_reader(&paths)?;
+                let timer = crate::profile::Timer::start();
+                let count = folders.len();
                 for id in folders {
                     cache.warm(&store, id, ascending)?;
                 }
+                timer.record("folder_prefetch",count);
                 Ok(())
             })
             .await;
@@ -197,19 +224,20 @@ impl Gui {
     }
 
     pub(super) fn start_load(&self, spec: Key, key: Option<Key>, q: String, everywhere: bool, hide: Vec<i64>, opening: bool) -> RowLoad {
+        let timer = crate::profile::Timer::start();
         let cancelled = Arc::new(AtomicBool::new(false));
         let token = cancelled.clone();
         let weak = self.weak.clone();
         let paths = self.paths.clone();
+        // A same-folder refresh must leave the displayed order intact until
+        // GTK restores selection, open threads and the scroll anchor. Use
+        // private positions for that refresh and republish on a later open.
+        let publish = !self.list.uses_shared_order();
         let names = self.list.mailboxes.borrow().clone();
         let cache = self.opening_cache.clone();
         glib::spawn_future_local(async move {
             let mut seed = None;
-            let date_order = match spec.sort {
-                None => Some(false),
-                Some((SortKey::Date, ascending)) => Some(ascending),
-                _ => None,
-            };
+            let date_order = date_order(spec.sort);
             if opening
                 && key.is_some()
                 && let Some(ascending) = date_order
@@ -248,6 +276,7 @@ impl Gui {
                             },
                             key,
                         );
+                        timer.record("folder_complete",count);
                         g.warm_next();
                         return;
                     }
@@ -255,13 +284,14 @@ impl Gui {
                     g.list.install(prepared, &[]).discard();
                     g.refilling.set(false);
                     g.opening_visible.set(true);
+                    timer.record("folder_opening",count);
                     g.count.set_text(&format!("Showing {count} messages · loading full list…"));
                     log::debug!("Opening headers displayed for {} folders", spec.folders.len());
                     g.warm_next();
                 }
             }
             let flag = token.clone();
-            let result = gio::spawn_blocking(move || spec.load(paths, &q, everywhere, &hide, &names, flag, seed))
+            let result = gio::spawn_blocking(move || spec.load(paths, &q, everywhere, &hide, &names, flag, seed, publish))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Message loader stopped")));
             let Some(g) = weak.upgrade() else { return };
@@ -270,8 +300,13 @@ impl Gui {
             }
             g.row_load.take();
             match result {
-                Ok(data) => g.install_loaded(data, key),
+                Ok(data) => {
+                    let count = data.stamp.count;
+                    g.install_loaded(data, key);
+                    timer.record("folder_complete", count);
+                }
                 Err(e) => {
+                    g.select_after_load.set(None);
                     g.list_spinner.stop();
                     g.count.set_text(if g.opening_visible.get() { "Full list unavailable" } else { "" });
                     g.set_status(&format!("Message list: {e:#}"), true);
@@ -283,12 +318,17 @@ impl Gui {
     }
 
     pub(super) fn install_loaded(&self, data: Loaded, key: Option<Key>) {
+        let timer = crate::profile::Timer::start();
         let Loaded { rows, stamp } = data;
         let Stamp { count, seq, .. } = stamp;
         self.last_reload.set(Instant::now());
-        let keep = self.list.selected_all().iter().map(|r| r.id).collect::<Vec<_>>();
+        let keep = self.list.selection_ids(false).unwrap_or_default();
         self.refilling.set(true);
-        self.list.install(rows, &keep).discard();
+        if self.opening_visible.get() {
+            self.list.finish_opening(rows, &keep).discard();
+        } else {
+            self.list.install(rows, &keep).discard();
+        }
         if let Some(id) = self.select_after_load.take() {
             self.list.go_to(id);
         }
@@ -308,10 +348,32 @@ impl Gui {
                 }
             }
         }
+        timer.record("list_install",count);
         self.seq.set(seq);
-        let limited = !self.query().is_empty() && count >= SEARCH_LIMIT;
         self.list_spinner.stop();
-        self.count
-            .set_text(&format!("{count} messages{}", if limited { " (first)" } else { "" }));
+        self.count.set_text(&format!("{count} messages"));
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warmup_coalesces_updates_and_prioritizes_latest_hover() {
+        let mut queue = Warmup::default();
+        queue.plan(false, vec![2,1]);
+        queue.hovered = Some(4);
+        queue.hovered = Some(3);
+        assert_eq!(queue.next(), [3]);
+        assert_eq!(queue.next(), [1,2]);
+        queue.plan(false, vec![1,2]);
+        assert!(queue.next().is_empty());
+        queue.plan(true, vec![1,2]);
+        queue.hovered = Some(2);
+        assert_eq!(queue.next(), [2]);
+        assert_eq!(queue.next(), [1]);
+        assert_eq!(date_order(Some((SortKey::From, false))), None);
     }
 }

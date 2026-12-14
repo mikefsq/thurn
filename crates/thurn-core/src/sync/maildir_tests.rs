@@ -96,6 +96,8 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Ctx, Store, i64, i64, mpsc::Recei
     folder("Trash", Some("trash"));
     let (ev, rx) = mpsc::channel();
     let ctx = Ctx {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        activity: None,
         network: super::Network::new(true),
         acct: config.accounts.into_iter().next().unwrap(),
         paths,

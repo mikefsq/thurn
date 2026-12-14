@@ -414,7 +414,7 @@ fn run() -> Result<()> {
                 Some((id, store.load_body(id)?.context("message is not downloaded")?))
             } else { None };
             let mut filtered = if filters.has_scanner() {
-                filters.scan_batch(&store, requested, 0, cfg.filters.batch_mib.unwrap_or(500))?
+                filters.scan_batch(&store, requested, cfg.filters.batch_mib.unwrap_or(500))?
             } else { 0 };
             loop {
                 let n = thurn_core::filters::pass(&store, &filters, 200)?;
@@ -904,7 +904,8 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
         }
     }
     let shown = opened.display.as_deref().unwrap_or(&raw);
-    let msg = mail_parser::MessageParser::default().parse(shown).ok_or_else(|| anyhow::anyhow!("cannot parse message"))?;
+    let mime = thurn_core::attachments::PreviewMime::for_index(shown);
+    let msg = mail_parser::MessageParser::default().parse(mime.raw()).ok_or_else(|| anyhow::anyhow!("cannot parse message"))?;
     let list = |a: Option<&mail_parser::Address>| a.map(|a| a.iter().filter_map(|x| x.address()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
     println!("From:    {}", list(msg.from()));
     println!("To:      {}", list(msg.to()));
@@ -915,7 +916,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     if let Some(mid) = msg.message_id() { println!("Message-ID: {mid}"); }
     println!("Subject: {}", msg.subject().unwrap_or(""));
     println!();
-    let s = thurn_render::render_message(shown, 100, choice);
+    let s = thurn_render::render_bodies(&thurn_render::parsed_bodies(&msg), 100, choice);
     if let Some(why) = s.auto_reason {
         println!("[{why}: showing the HTML version; --text for the text]");
         println!();
@@ -934,7 +935,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
         }
     }
     // An undecrypted MIME wrapper exposes ciphertext rather than the original attachments.
-    let parts = if opened.report.decrypt_error.is_some() { vec![] } else { thurn_core::attachments::list(shown) };
+    let parts = if opened.report.decrypt_error.is_some() { vec![] } else { mime.attachments(&msg) };
     for a in parts {
         println!("[attachment] {} ({}, {} KB)", a.name, a.content_type, a.size.div_ceil(1024));
     }

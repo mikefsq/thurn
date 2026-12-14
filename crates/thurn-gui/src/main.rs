@@ -2,6 +2,7 @@
 //! Uses thurn-core for mail operations and thurn-render for message display.
 
 mod addressbook;
+mod bulk;
 mod calact;
 mod calendar;
 mod vcalendar;
@@ -15,7 +16,7 @@ mod compare;
 mod extra;
 mod folders;
 mod folder_cache;
-use folder_cache::{Key as FolderKey, Loaded, Stamp};
+use folder_cache::{Key as FolderKey, Stamp};
 #[cfg(feature = "webkit")]
 mod htmlview;
 mod list;
@@ -23,6 +24,8 @@ mod live;
 mod menus;
 mod msgwin;
 mod preview;
+mod profile;
+mod reader;
 mod richtext;
 mod settings;
 mod spell;
@@ -42,7 +45,6 @@ use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const SEARCH_LIMIT: usize = 5000;
 const MARK_READ_AFTER: Duration = Duration::from_secs(2);
 /// Sending waits this long, with Undo in the status bar.
 const UNDO_SEND: Duration = Duration::from_secs(10);
@@ -64,7 +66,6 @@ button, entry, menubutton > button, togglebutton { border-radius: 2px; min-heigh
 .folders .count { font-size: smaller; opacity: 0.85; }
 .folders .account { font-weight: bold; }
 columnview.messages row { min-height: 0; }
-columnview.messages button.sent-arrow { min-width: 0; min-height: 0; padding: 0 2px; margin: 0; }
 .folders row:hover:not(:selected), columnview.messages row:hover:not(:selected) { background-color: alpha(#808080, 0.18); }
 columnview.messages row cell { padding: 2px 6px; }
 columnview.messages > header > button { padding: 2px 6px; border-radius: 0; }
@@ -257,7 +258,7 @@ struct Gui {
     launched: i64,
     synced_inboxes: Vec<i64>,
     /// Negative IDs identify .eml files opened outside the store.
-    pub(crate) files: RefCell<std::collections::HashMap<i64, Vec<u8>>>,
+    pub(crate) files: RefCell<std::collections::HashMap<i64, Arc<Vec<u8>>>>,
     /// what thurn has done, for Tools → Activity (and the window while open)
     pub(crate) activity: RefCell<std::collections::VecDeque<tools::Entry>>,
     pub(crate) activity_win: RefCell<Option<tools::ActivityWindow>>,
@@ -282,9 +283,8 @@ struct Gui {
     /// message text size (View → Zoom), and the style that applies it
     zoom: Cell<f64>,
     zoom_css: gtk::CssProvider,
-    contacts: thurn_core_book::Book,
+    contacts: thurn_core::contacts::Book,
     contacts_generation: Cell<u64>,
-    pub(crate) history: RefCell<Option<Rc<thurn_core::checks::History>>>,
     checks: thurn_core::checks::Background,
     checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dirty_rows: Cell<bool>,
@@ -296,9 +296,11 @@ struct Gui {
     weak: std::rc::Weak<Gui>,
     folder_cache: RefCell<folder_cache::Cache>,
     active_folder: RefCell<Option<(FolderKey, Stamp)>>,
+    // Rows hidden before the server or Maildir confirms a move.
+    pending_removals: RefCell<Vec<i64>>,
     opening_cache: Arc<store::browse::OpeningCache>,
     opening_visible: Cell<bool>,
-    warm_queue: RefCell<std::collections::VecDeque<i64>>,
+    warm_queue: RefCell<folder_cache::Warmup>,
     warm_load: Cell<bool>,
     row_context: RefCell<Option<(View, String)>>,
     select_after_load: Cell<Option<i64>>,
@@ -317,25 +319,6 @@ struct Gui {
     /// The message's own HTML, rendered (cleaned, nothing can load).
     #[cfg(feature = "webkit")]
     html: htmlview::HtmlView,
-}
-
-/// Background-built address book shared with sender checks.
-mod thurn_core_book {
-    use thurn_core::contacts::Contact;
-    use std::sync::{Arc, Mutex};
-
-    /// Filled on a thread, replaced when the address books change.
-    #[derive(Clone, Default)]
-    pub struct Book(Arc<Mutex<Option<Arc<Vec<Contact>>>>>);
-
-    impl Book {
-        pub fn get(&self) -> Option<Arc<Vec<Contact>>> {
-            self.0.lock().unwrap().clone()
-        }
-        pub fn set(&self, v: Vec<Contact>) {
-            *self.0.lock().unwrap() = Some(Arc::new(v));
-        }
-    }
 }
 
 impl Gui {
@@ -458,18 +441,33 @@ impl Gui {
         app.send_notification(Some(&format!("mail-{id}")), &n);
     }
 
-    /// Open a message from a notification: the main window, the message selected.
+    /// Only activating a notification navigates. Use the message's current
+    /// folder in case a rule moved it after the notification was sent.
     pub(crate) fn show_message(&self, id: i64) {
         self.window.present();
-        if self.list.selected().is_some_and(|r| r.id == id) {
+        let Ok(Some(fid)) = self.store.folder_of(id) else {
+            return self.set_status("This message is no longer available.", false);
+        };
+        // Apply the sidebar selection and clear any filters as one navigation.
+        self.restoring_folder.set(true);
+        if !self.folders.select_folder(fid) {
+            self.restoring_folder.set(false);
+            return self.set_status("This mailbox is no longer available.", false);
+        }
+        self.search.set_text("");
+        for (toggle, _) in &self.toggles {
+            toggle.set_active(false);
+        }
+        self.restoring_folder.set(false);
+        self.view.set(View::Folder(fid));
+        if self.row_load.borrow().is_none()
+            && self.row_context.borrow().as_ref().is_some_and(|(view, q)| *view == self.view.get() && q.is_empty())
+            && self.list.contains_id(id)
+        {
+            self.list.go_to(id);
             return;
         }
-        if self.store.row(id).ok().flatten().is_some() {
-            self.view.set(View::AllInboxes);
-            self.search.set_text("");
-            self.reload_rows();
-            self.select_after_load.set(Some(id));
-        }
+        self.load_rows(&[], Some(id));
     }
 
     pub(crate) fn open_mailto(self: &Rc<Self>, uri: &str) {
@@ -493,7 +491,7 @@ impl Gui {
         compose::Compose::open(self, d, None, None);
     }
 
-    fn show_sent_copies(self: &Rc<Self>, id: i64, action: thurn_core::compose::SentAction, button: &gtk::Button) {
+    fn show_sent_copies(self: &Rc<Self>, id: i64, action: thurn_core::compose::SentAction, anchor: &gtk::Widget, rect: &gdk::Rectangle) {
         let copies = match self.store.sent_copies(id, action) {
             Ok(rows) => rows.into_iter().filter(|r| self.account_of(r.folder_id)
                 .is_some_and(|account| self.cfg().mail_accounts().any(|a| a.name == account))).collect::<Vec<_>>(),
@@ -501,7 +499,8 @@ impl Gui {
         };
         let popover = gtk::Popover::new();
         // Return focus to this row when the picker closes so GTK keeps its scroll position.
-        popover.set_parent(button);
+        popover.set_parent(anchor);
+        popover.set_pointing_to(Some(rect));
         let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
         if copies.is_empty() {
             choices.append(&gtk::Label::new(Some("No matching sent copy is available.")));
@@ -525,9 +524,20 @@ impl Gui {
 
     /// Display external .eml files without importing them.
     pub(crate) fn open_eml(self: &Rc<Self>, path: &std::path::Path) {
-        let Ok(raw) = std::fs::read(path) else {
-            return self.set_status(&format!("can't read {}", path.display()), true);
-        };
+        let path = path.to_owned();
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let file = path.clone();
+            let result = gio::spawn_blocking(move || std::fs::read(file)).await;
+            let Some(g) = weak.upgrade() else {return};
+            match result {
+                Ok(Ok(raw)) => g.show_eml(raw),
+                _ => g.set_status(&format!("can't read {}", path.display()), true),
+            }
+        });
+    }
+
+    fn show_eml(self: &Rc<Self>, raw: Vec<u8>) {
         let id = -(self.files.borrow().len() as i64) - 1;
         let msg = mail_parser::MessageParser::default().parse_headers(&raw);
         let row = Row {
@@ -549,7 +559,7 @@ impl Gui {
             recipients: msg.as_ref().and_then(|m| m.to()).and_then(|a| a.first()).and_then(|a| a.address()).unwrap_or("").to_string(),
             size: 0,
         };
-        self.files.borrow_mut().insert(id, raw);
+        self.files.borrow_mut().insert(id, Arc::new(raw));
         msgwin::MessageWindow::open(self, row);
     }
 
@@ -575,29 +585,26 @@ impl Gui {
     }
 
     fn reload_rows(&self) {
-        self.reload_rows_hiding(&[]);
+        self.load_rows(&[], None);
     }
 
-    /// Omit pending moves until the mail engine updates the store.
-    fn reload_rows_hiding(&self, hide: &[i64]) {
+    /// Omit pending moves and resolve explicit navigation on either load path.
+    fn load_rows(&self, hide: &[i64], target: Option<i64>) {
         self.row_load.borrow_mut().take();
+        if !self.pending_removals.take().is_empty() {
+            // Never cache a speculative view after leaving the folder.
+            self.active_folder.take();
+        }
+        self.pending_removals.borrow_mut().extend_from_slice(hide);
         let q = self.query();
         let context = (self.view.get(), q.clone());
         let switched = self.row_context.borrow().as_ref() != Some(&context);
         if switched {
             self.opening_visible.set(false);
             *self.row_context.borrow_mut() = Some(context);
-            self.refilling.set(true);
-            let mut old = self.list.install(Default::default(), &[]);
-            self.refilling.set(false);
-            if let Some((key, stamp)) = self.active_folder.take() {
-                old.park();
-                self.folder_cache.borrow_mut().put(key, Loaded { rows: old, stamp });
-            } else {
-                old.discard();
-            }
-            self.show_selected(false);
-            self.select_after_load.set(None);
+        }
+        if switched || target.is_some() {
+            self.select_after_load.set(target);
         }
         let everywhere = q.split_whitespace().any(|w| w.starts_with("in:") || w.starts_with("account:"));
         if let Some(c) = self.list.column("mailbox") {
@@ -606,15 +613,44 @@ impl Gui {
         let spec = self.folder_key(self.view_folders());
         let key = (q.is_empty() && hide.is_empty()).then(|| spec.clone());
         self.dirty_rows.set(false);
-        if let Some(key) = &key
-            && switched
-        {
-            let cached = self.folder_cache.borrow_mut().take(key, &self.store);
-            if let Some(data) = cached {
-                self.install_loaded(data, Some(key.clone()));
-                self.warm_next();
-                return;
+        if switched {
+            let cached = key.as_ref().and_then(|k| self.folder_cache.borrow_mut().take(k));
+            if let Some((previous, mut stamp)) = self.active_folder.take() {
+                stamp.seq = self.seq.get();
+                self.folder_cache.borrow_mut().put(previous, self.list.save_view(), stamp);
             }
+            self.refilling.set(true);
+            if let Some((view, mut stamp)) = cached {
+                self.list.switch_view(Some(view), target.is_none());
+                self.seq.set(stamp.seq);
+                let latest = self.store.change_seq().ok();
+                let revision = self.store.folder_revision(&spec.folders).ok();
+                let unchanged = revision == Some(stamp.revision);
+                if unchanged && let Some(seq) = latest {
+                    self.seq.set(seq);
+                }
+                // Folder labels can change without a message log entry.
+                let date_order = matches!(spec.sort, None | Some((thurn_core::store::browse::SortKey::Date, _)));
+                if unchanged || (date_order && self.try_refresh_rows()) {
+                    stamp.seq = self.seq.get();
+                    stamp.count = self.list.total();
+                    stamp.revision = revision.unwrap_or(stamp.revision);
+                    self.count.set_text(&format!("{} messages", stamp.count));
+                    self.list_spinner.stop();
+                    self.last_reload.set(Instant::now());
+                    *self.active_folder.borrow_mut() = Some((spec, stamp));
+                    if let Some(id) = self.select_after_load.take() {
+                        self.list.go_to(id);
+                    }
+                    self.refilling.set(false);
+                    self.show_selected(false);
+                    self.warm_next();
+                    return;
+                }
+            }
+            self.list.switch_view(None, false);
+            self.refilling.set(false);
+            self.show_selected(false);
         }
         self.count.set_text("Loading messages…");
         self.list_spinner.start();
@@ -633,34 +669,57 @@ impl Gui {
     /// them in place.
     pub(crate) fn refresh_rows(&self) {
         if self.row_load.borrow().is_some() { self.dirty_rows.set(true); return; }
-        if !self.query().is_empty() {
-            return self.reload_rows();
+        self.refilling.set(true);
+        let ok = self.query().is_empty() && self.try_refresh_rows();
+        self.refilling.set(false);
+        if ok {
+            self.show_selected(false);
+        } else {
+            self.reload_rows();
+        }
+    }
+
+    /// Replay changes on both active and recently parked models. The caller
+    /// suppresses selection callbacks until all positions are consistent.
+    fn try_refresh_rows(&self) -> bool {
+        let pending = self.pending_removals.take();
+        if !pending.is_empty() {
+            // An offline or rejected move need not write a change-log entry.
+            let folders = self.view_folders();
+            if pending.iter().any(|id| match self.store.folder_of(*id) {
+                Ok(Some(folder)) => folders.contains(&folder),
+                Ok(None) => false,
+                Err(_) => true,
+            }) {
+                return false;
+            }
         }
         if self.list.is_paged() {
             match self.list.refresh_paged(self.seq.get()) {
                 Ok(Some(seq)) => {
+                    self.count.set_text(&format!("{} messages", self.list.total()));
                     self.seq.set(seq);
                     self.dirty_rows.set(false);
                     self.last_reload.set(Instant::now());
-                    return;
+                    return true;
                 }
                 Ok(None) => {}
                 Err(error) => log::warn!("Refreshing message pages: {error:#}"),
             }
-            return self.reload_rows();
+            return false;
         }
         let t0 = Instant::now();
-        let Ok(Some((seq, ids))) = self.store.changes_since(self.seq.get(), 500) else { return self.reload_rows() };
+        let Ok(Some((seq, ids))) = self.store.changes_since(self.seq.get(), 500) else { return false };
         self.dirty_rows.set(false);
         self.last_reload.set(Instant::now());
         if ids.is_empty() {
             self.seq.set(seq);
-            return;
+            return true;
         }
         // In-place updates locate each changed id in the displayed model. A
         // large burst is cheaper to rebuild off-thread than to scan it per id.
         if ids.len().saturating_mul(self.list.len() as usize) > 2_000_000 {
-            return self.reload_rows();
+            return false;
         }
         let folders: HashSet<i64> = self.view_folders().into_iter().collect();
         let (mut rows, mut gone) = (vec![], vec![]);
@@ -668,28 +727,26 @@ impl Gui {
             match self.store.row(id) {
                 Ok(Some(r)) if folders.contains(&r.folder_id) => rows.push(r),
                 Ok(_) => gone.push(id),
-                Err(_) => return self.reload_rows(),
+                Err(_) => return false,
             }
         }
         let n = (rows.len(), gone.len());
-        let keep: Vec<i64> = self.list.selected_all().into_iter().map(|r| r.id).collect();
-        self.refilling.set(true);
+        let keep = self.list.selection_ids(false).unwrap_or_default();
         let ok = self.list.apply(rows, &gone, self.threaded.get());
         if ok {
-            let now: Vec<i64> = self.list.selected_all().into_iter().map(|r| r.id).collect();
+            let now = self.list.selection_ids(false).unwrap_or_default();
             if now != keep {
                 let still: Vec<i64> = keep.iter().copied().filter(|id| !gone.contains(id)).collect();
                 self.list.select_ids(&still);
             }
         }
-        self.refilling.set(false);
         if !ok {
-            return self.reload_rows();
+            return false;
         }
         self.seq.set(seq);
         self.count.set_text(&format!("{} messages", self.list.total()));
         log::debug!("refresh: {} changed, {} gone, in {:?}", n.0, n.1, t0.elapsed());
-        self.show_selected(false);
+        true
     }
 
     /// Multiply the current zoom by the requested factor. Zero restores the theme size.
@@ -711,6 +768,10 @@ impl Gui {
     /// Toggle the selected tag as a group. Clear it only when all selected messages already carry
     /// it.
     pub(crate) fn toggle_tag(&self, n: Option<usize>) {
+        if self.large_selection() {
+            self.bulk_selected(bulk::Change::Tag(n), false);
+            return;
+        }
         let rows = self.list.selected_all();
         if rows.is_empty() {
             return;
@@ -726,6 +787,12 @@ impl Gui {
             }
             None => tags.iter().map(|t| (t.keyword(), false)).collect(),
         };
+        self.apply_tags(rows, &changes);
+    }
+
+    fn apply_tags(&self, rows: Vec<Row>, changes: &[(String, bool)]) {
+        let tags = self.cfg().tags();
+        let has = |r: &Row, k: &str| r.keywords.split_whitespace().any(|x| x == k);
         for r in &rows {
             let Some(acct) = self.account_of(r.folder_id) else { continue };
             if let Ok(account) = self.cfg().account(&acct)
@@ -733,16 +800,15 @@ impl Gui {
                 self.set_status(&e.to_string(), true);
                 continue;
             }
-            for (k, on) in &changes {
+            for (k, on) in changes {
                 if has(r, k) != *on {
                     self.engine.send(&acct, Cmd::SetKeyword { id: r.id, keyword: k.clone(), on: *on });
                 }
             }
             // Show flag edits immediately while the engine persists them.
-            let changes = changes.clone();
             self.update_row(r.clone(), move |row| {
                 let mut set: Vec<String> = row.keywords.split_whitespace().map(str::to_string).collect();
-                for (k, on) in &changes {
+                for (k, on) in changes {
                     set.retain(|x| x != k);
                     if *on {
                         set.push(k.clone());
@@ -870,53 +936,46 @@ impl Gui {
         let n = moves.len();
         self.set_status(&format!("putting {n} message{} back…", if n == 1 { "" } else { "s" }), false);
         self.engine.sync_now();
-        let waiting = Rc::new(RefCell::new(moves));
-        let tries = Rc::new(Cell::new(0));
-        let g = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(500), move || {
-            let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
-            waiting.borrow_mut().retain(|m| {
-                let Ok(Some(fid)) = g.store.folder_named(&m.account, &m.to) else { return false };
-                match g.store.find_in_folder(fid, &m.message_id) {
-                    Ok(Some(id)) => {
-                        g.engine.send(&m.account, Cmd::Act { id, target: thurn_core::actions::Target::Folder(m.from.clone()) });
-                        false
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let mut waiting = moves;
+            for attempt in 1..=60 {
+                glib::timeout_future(Duration::from_millis(500)).await;
+                let Some(g) = weak.upgrade() else { return };
+                let mut retry = Vec::new();
+                let mut pending = std::collections::VecDeque::from(waiting);
+                while !pending.is_empty() {
+                    let mut accounts = HashSet::new();
+                    for m in pending.drain(..pending.len().min(bulk::BATCH)) {
+                        let Ok(Some(fid)) = g.store.folder_named(&m.account, &m.to) else { continue };
+                        let found = match &m.key {
+                            UndoKey::Local(id) => g.store.folder_of(*id).map(|f| (f == Some(fid)).then_some(*id)),
+                            UndoKey::Remote(mid) => g.store.find_in_folder(fid, mid),
+                        };
+                        match found {
+                            Ok(Some(id)) => {
+                                g.engine.send(&m.account, Cmd::Act { id, source: fid, target: thurn_core::actions::Target::Folder(m.from) });
+                                accounts.insert(m.account);
+                            }
+                            _ => retry.push(m),
+                        }
                     }
-                    _ => true,
+                    if let Err(e) = g.wait_for_batch(accounts).await { return g.set_status(&e.to_string(), true); }
+                    if !pending.is_empty() { glib::timeout_future(Duration::from_millis(1)).await; }
                 }
-            });
-            tries.set(tries.get() + 1);
-            if waiting.borrow().is_empty() {
-                return glib::ControlFlow::Break;
+                if retry.is_empty() { return; }
+                waiting = retry;
+                if attempt % 6 == 0 { g.engine.sync_now(); }
             }
-            if tries.get() % 6 == 0 {
-                g.engine.sync_now();
+            if let Some(g) = weak.upgrade() {
+                g.set_status(&format!("{} message(s) couldn't be found to put back", waiting.len()), true);
             }
-            if tries.get() > 60 {
-                g.set_status(&format!("{} message(s) couldn't be found to put back", waiting.borrow().len()), true);
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
         });
     }
 
     fn update_row(&self, mut row: Row, f: impl FnOnce(&mut Row)) {
         f(&mut row);
         self.list.update(row);
-    }
-
-    fn history(&self) -> Rc<thurn_core::checks::History> {
-        if let Some(h) = self.history.borrow().as_ref() {
-            return h.clone();
-        }
-        match self.contacts.get() {
-            Some(list) => {
-                let h = Rc::new(thurn_core::checks::History::from_contacts(&list));
-                *self.history.borrow_mut() = Some(h.clone());
-                h
-            }
-            None => Rc::new(Default::default()),
-        }
     }
 
     fn default_view(&self) -> DefaultView {
@@ -938,80 +997,64 @@ impl Gui {
     }
 
     fn show_selected(&self, refresh: bool) {
-        let Some(row) = self.list.selected() else {
+        let Some(row) = self.list.preview_selection() else {
             if std::env::var_os("THURN_TRACE_SELECTION").is_some() {
                 eprintln!("show_selected: nothing ({} selected)\n{}", self.list.selection.selection().size(), std::backtrace::Backtrace::force_capture());
             }
             log::debug!("show_selected: nothing selected");
             self.shown.set(None);
+            self.shown_at.set(None);
             let n = self.list.selection.selection().size();
-            self.preview.show_status(&if n > 1 { format!("{n} messages selected") } else { "No message selected".to_string() });
+            self.preview.show_status(&if n > 1 { format!("{n} messages selected") } else if n == 1 { "Loading message…".into() } else { "No message selected".to_string() });
             return;
         };
-        let choice = match self.shown.get() {
+        let (choice, delay) = match self.shown.get() {
             Some((id, c)) if id == row.id => {
                 if !refresh {
                     return;
                 }
-                c
+                (c, Duration::ZERO)
             }
             _ => {
+                self.preview.show_status("Loading message…");
                 self.preview.scroll_to_top();
-                self.shown_at.set(Some(Instant::now()));
+                self.preview.arm_read.set(true);
+                self.shown_at.set(None);
                 let (choice, original) = self.default_view().choice();
                 self.original.set(original);
-                choice
+                (choice, self.preview.job.selection_delay(Instant::now()))
             }
         };
         self.shown.set(Some((row.id, choice)));
-        self.render(&row, choice);
+        self.render_in(&self.main_pane(), &row, choice, None, delay);
     }
 
-    fn render(&self, row: &Row, choice: thurn_render::Choice) {
-        let pane = Pane {
+    fn main_pane(&self) -> Pane<'_> {
+        Pane {
             p: &self.preview,
             #[cfg(feature = "webkit")]
             html: &self.html,
             original: self.original.get(),
             conversation: true,
-        };
-        self.render_in(&pane, row, choice);
+        }
     }
 
-    pub(crate) fn render_in(&self, pane: &Pane, row: &Row, choice: thurn_render::Choice) {
-        log::debug!("render message {} ({choice:?}, original {})", row.id, pane.original);
+    fn display_ready(self: &Rc<Self>, pane: &Pane, row: &Row, ready: reader::Ready) {
+        self.engine.browsed();
         let p = pane.p;
-        let raw = self.files.borrow().get(&row.id).cloned().or_else(|| self.store.load_body(row.id).ok().flatten());
-        let Some(raw) = raw else {
-            if !self.connectivity.network.online() {
-                p.show_status("Offline · This message hasn’t been downloaded");
-                return;
-            }
-            p.show_status("Loading message…");
-            if let Some(acct) = self.account_of(row.folder_id) {
-                self.engine.send(&acct, Cmd::FetchBody(row.id));
-            }
-            return;
-        };
-        let opened = thurn_core::crypto::open_quiet(&raw);
-        if opened.report.partial && self.connectivity.network.online()
+        let report = ready.report;
+        if report.partial && self.connectivity.network.online()
             && let Some(acct) = self.account_of(row.folder_id)
         {
             self.engine.send(&acct, Cmd::Complete(row.id));  // Verify signatures against the complete message bytes.
         }
-        let mut lines = opened.report.lines();
+        let mut lines = report.lines();
         let mut verified = String::new();
         let mut spam_warning = None;
-        let checks = if row.id < 0 {
+        if row.id < 0 {
             lines.push((thurn_core::crypto::Tone::Warn, "Opened from a file: not checked like your mail".into()));
-            Err(anyhow::anyhow!("from a file"))
-        } else {
-            self.store.load_checks(row.id).and_then(|cached| match cached {
-                Some(report) => Ok(report),
-                None => thurn_core::checks::evaluate(&self.store, &self.cfg(), &self.history(), row.id, &raw),
-            })
-        };
-        match checks {
+        }
+        match ready.checks {
             Ok(c) => {
                 for f in c.findings {
                     if f.bogofilter_spam {
@@ -1025,9 +1068,9 @@ impl Gui {
             }
             Err(e) => log::warn!("checks: {e:#}"),
         }
-        if self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("drafts") {
+        if ready.special.as_deref() == Some("drafts") {
             use thurn_core::compose::DraftSchedule;
-            match self.store.row(row.id).ok().flatten().and_then(|r| r.draft_schedule) {
+            match ready.schedule {
                 Some(DraftSchedule::Scheduled(at)) => {
                     let message = format!("Scheduled for {}. Double-click to change the time or send now.", compose::fmt_when(at));
                     lines.insert(0, (thurn_core::crypto::Tone::Good, message));
@@ -1036,7 +1079,7 @@ impl Gui {
                 None => {}
             }
         }
-        let junk = self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("junk");
+        let junk = ready.special.as_deref() == Some("junk");
         p.set_banners(&lines);
         if junk || spam_warning.is_some() {
             let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1073,48 +1116,16 @@ impl Gui {
             });
         }
         p.verified.set_text(&verified);
-        let sealed = opened.report.decrypt_error.is_some() || opened.report.locked;
-        let shown: &[u8] = opened.display.as_deref().unwrap_or(&raw);
-        match GUI.with(|g| g.borrow().clone()) {
-            Some(g) if !sealed => g.set_invite(p, self.account_of(row.folder_id), shown),
-            _ => p.invite.set_visible(false),
-        }
-        let msg = mail_parser::MessageParser::default().parse_headers(shown);
-        let addr = |a: Option<&mail_parser::Address>| {
-            a.map(|a| {
-                a.iter()
-                    .map(|x| match (x.name(), x.address()) {
-                        (Some(n), Some(e)) => format!("{n} <{e}>"),
-                        (n, e) => n.or(e).unwrap_or("").to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default()
-        };
-        let (name, email) = msg
-            .as_ref()
-            .and_then(|m| m.from())
-            .and_then(|a| a.first())
-            .map(|a| (a.name().unwrap_or(a.address().unwrap_or("")).to_string(), a.address().unwrap_or("").to_string()))
-            .unwrap_or((row.sender.clone(), String::new()));
-        p.sender.set_text(&name);
-        p.address.set_text(&email);
-        let mut to = addr(msg.as_ref().and_then(|m| m.to()));
-        let cc = addr(msg.as_ref().and_then(|m| m.cc()));
-        if !cc.is_empty() {
-            to.push_str(&format!("   Cc {cc}"));
-        }
-        p.to.set_text(&to);
+        self.set_invite(p, self.account_of(row.folder_id), ready.invite);
+        p.sender.set_text(&ready.name);
+        p.sender.set_tooltip_text(Some(&ready.name));
+        p.address.set_text(&ready.email);
+        p.address.set_tooltip_text(Some(&ready.email));
+        p.to.set_text(&ready.to);
         p.date.set_text(&chrono_full(row.date));
-        p.subject.set_text(msg.as_ref().and_then(|m| m.subject()).unwrap_or(&row.subject));
-
-        let s = if sealed {
-            thurn_render::Shown { rendered: thurn_render::text_to_rendered("(encrypted)"), ..Default::default() }
-        } else {
-            thurn_render::render_message(shown, 110, choice)
-        };
-        let webkit_html = cfg!(feature = "webkit") && !sealed && thurn_render::bodies(shown).html.is_some();
+        p.subject.set_text(&ready.subject);
+        let s = ready.body;
+        let webkit_html = cfg!(feature = "webkit") && ready.has_html;
         p.text_btn.set_visible(s.both);
         p.html_btn.set_visible(s.both || webkit_html);
         p.original_btn.set_visible(webkit_html);
@@ -1125,32 +1136,40 @@ impl Gui {
         } else {
             p.text_btn.set_active(true);
         }
-        p.browser_btn.set_sensitive(!sealed && opened.report.encrypted.is_none() && thurn_render::bodies(shown).html.is_some());
+        p.browser_btn.set_sensitive(report.encrypted.is_none() && ready.has_html);
         let note = s.auto_reason.map(|r| format!("({r}: showing the HTML version)"));
-        p.set_links(&s.rendered.links);
-        self.set_unsubscribe(p, row.folder_id, if sealed { None } else { thurn_core::compose::list_info(shown) });
+        self.set_unsubscribe(p, row.folder_id, ready.list);
         let mine: Vec<&str> = row.keywords.split_whitespace().collect();
         p.set_tags(&self.cfg().tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
-        let rendered = self.show_html(pane, shown, s.html && !sealed);
-        if !rendered {
+        #[cfg(feature = "webkit")]
+        let page = ready.page;
+        #[cfg(not(feature = "webkit"))]
+        let page: Option<String> = None;
+        if let Some(_page) = page {
+            #[cfg(feature = "webkit")]
+            if pane.original {
+                pane.html.load_original(&_page);
+            } else {
+                pane.html.load_clean(&_page, self.pane_color(p));
+            }
+            p.stack.set_visible_child_name("html");
+        } else {
+            p.stack.set_visible_child_name("text");
             p.set_text(&s.rendered, note.as_deref());
         }
-
-        let items = if sealed { vec![] } else { thurn_core::attachments::list(shown) };
-        let images: Vec<(String, Vec<u8>)> = items
-            .iter()
-            .filter(|a| a.content_type.starts_with("image/") && !a.on_server && a.size < 20 << 20)
-            .filter_map(|a| Some((a.name.clone(), thurn_core::attachments::bytes(shown, a.index)?)))
-            .collect();
-        p.set_images(&images);
-        self.set_attachments(p, row.id, &items, opened.report.encrypted.map(|_| ()));
-        if !items.is_empty() {
-            self.scan_banner(p, row.id, shown, items.iter().any(|a| a.on_server));
+        p.set_links(s.rendered.links);
+        p.set_images(&ready.images);
+        self.set_attachments(p, row.id, &ready.items, report.encrypted.map(|_| ()));
+        if let Some((hash, banner)) = ready.scan {
+            self.scan_banner(p, row.id, hash, banner, &ready.items);
         }
         if pane.conversation {
             self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
         }
         p.show_content();
+        if std::ptr::eq(p, &self.preview) && p.arm_read.replace(false) && row.flags & store::SEEN == 0 {
+            self.shown_at.set(Some(Instant::now()));
+        }
     }
 
     /// Lines of the message per wheel step, in the text and HTML views.
@@ -1265,25 +1284,6 @@ impl Gui {
         p.unsub_btn.set_popover(Some(&gtk::Popover::builder().child(&b).build()));
     }
 
-    /// Return false when the caller should fall back to the text renderer.
-    #[allow(unused_variables)]
-    fn show_html(&self, pane: &Pane, raw: &[u8], wanted: bool) -> bool {
-        #[cfg(feature = "webkit")]
-        if wanted && let Some(html) = thurn_render::bodies(raw).html {
-            let inline = thurn_render::inline_parts(raw);
-            if pane.original {
-                pane.html.load_original(&thurn_render::browser::for_viewer(&html, &inline));
-            } else {
-                let bg = self.pane_color(pane.p);
-                pane.html.load_clean(&thurn_render::browser::for_clean(&html, &inline, &pane.html.theme_css(bg)), bg);
-            }
-            pane.p.stack.set_visible_child_name("html");
-            return true;
-        }
-        pane.p.stack.set_visible_child_name("text");
-        false
-    }
-
     #[cfg(feature = "webkit")]
     fn hover_link(&self, uri: Option<&str>, label: &str) {
         if let Some(uri) = uri {
@@ -1353,18 +1353,10 @@ impl Gui {
             vec![]
         };
         let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
-        let (g1, g2) = (Rc::downgrade(&gui), Rc::downgrade(&gui));
+        let g2 = Rc::downgrade(&gui);
         p.set_conversation(
             &others,
-            Rc::new(move |id| {
-                let g = g1.upgrade()?;
-                let raw = g.store.load_body(id).ok().flatten()?;
-                let opened = thurn_core::crypto::open_quiet(&raw);
-                if opened.report.decrypt_error.is_some() || opened.report.locked {
-                    return Some(thurn_render::text_to_rendered("(encrypted)"));
-                }
-                Some(thurn_render::render_message(opened.display.as_deref().unwrap_or(&raw), 110, thurn_render::Choice::Auto).rendered)
-            }),
+            self.paths.clone(),
             Rc::new(move |id| {
                 if let Some(g) = g2.upgrade() {
                     if window {
@@ -1392,7 +1384,7 @@ impl Gui {
             bar.set_visible(!items.is_empty());
             bar.set_expanded(false);
             let total: usize = items.iter().map(|a| a.size).sum();
-            // Give non-image attachments priority because images are already visible inline.
+            // List documents before images, which often include signature graphics.
             let mut files: Vec<_> = items.iter().filter(|a| !a.content_type.to_ascii_lowercase().starts_with("image/")).collect();
             files.sort_by_key(|a| std::cmp::Reverse(a.size));
             let names: Vec<&str> = files.iter().take(3).map(|a| a.name.as_str()).collect();
@@ -1412,7 +1404,6 @@ impl Gui {
         for a in items {
             let (g1, g2, g3) = (Rc::downgrade(&gui), Rc::downgrade(&gui), Rc::downgrade(&gui));
             let (index, name, on_server) = (a.index, a.name.clone(), a.on_server);
-            let name2 = name.clone();
             let open_name = name.clone();
             let parent = fb.root().and_downcast::<gtk::Window>().unwrap_or_else(|| self.window.clone().upcast());
             let parent = parent.downgrade();
@@ -1438,38 +1429,46 @@ impl Gui {
                         g.set_status("decrypted attachments aren't written to disk for dragging; use Save As", true);
                         return None;
                     }
-                    g.drag_file(id, index, &name2, on_server)
+                    g.drag_file(id, index, on_server)
                 },
             );
             fb.append(&tile);
         }
     }
 
-    fn scan_banner(&self, p: &preview::Preview, id: i64, shown: &[u8], partial: bool) {
-        use thurn_core::filters::{AttachmentAccess, Filters, attachment_access};
-        let cfg = Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg().as_ref().clone());
-        let access = attachment_access(&cfg, &self.paths, &self.store, shown);
-        if matches!(access, Ok(AttachmentAccess::Allowed)) { return; }
-        let unavailable = matches!(access, Ok(AttachmentAccess::ConfirmUnscanned));
-        let hash = store::digest(shown);
+    fn scan_banner(&self, p: &preview::Preview, id: i64, hash: String, banner: reader::ScanBanner, items: &[thurn_core::attachments::Attachment]) {
+        let partial = items.iter().any(|a| a.on_server);
+        let has_images = items.iter().any(|a| a.content_type.starts_with("image/"));
+        use thurn_core::filters::Filters;
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         bar.add_css_class("banner");
         bar.add_css_class("warn");
-        let label = gtk::Label::new(Some(if unavailable { "ClamAV is unavailable. Choose an attachment to open or save it." } else { "Attachments haven’t been scanned." }));
+        let label = gtk::Label::new(Some("Attachments haven’t been scanned."));
+        label.set_wrap(true);
+        label.set_xalign(0.0);
         bar.append(&label);
         let button = gtk::Button::with_label(if partial { "Fetch and scan" } else { "Scan" });
         bar.append(&button);
         p.banners.append(&bar);
         p.banners.set_visible(true);
         let tiles = p.attachments.clone();
-        tiles.set_sensitive(unavailable);
+        match banner {
+            reader::ScanBanner::Pending => tiles.set_sensitive(false),
+            reader::ScanBanner::Unavailable => {
+                label.set_text("ClamAV is unavailable. Opening or saving an unscanned attachment requires confirmation.");
+            }
+            reader::ScanBanner::Blocked(signature) => {
+                tiles.set_sensitive(false);
+                label.set_text(&format!("Attachment blocked: {signature}"));
+                button.set_visible(false);
+                return;
+            }
+        }
         let weak_gui = GUI.with(|g| Rc::downgrade(g.borrow().as_ref().unwrap()));
         let weak = weak_gui.clone();
         let progress = label.clone();
-        let retry_tiles = tiles.downgrade();
         button.connect_clicked(move |button| {
             let Some(g) = weak.upgrade() else { return };
-            let retry_tiles = retry_tiles.clone();
             let raw = if partial { None } else {
                 let Some(raw) = g.message_bytes(id, false) else { return };
                 Some(raw)
@@ -1493,7 +1492,7 @@ impl Gui {
                             thurn_core::crypto::open_quiet(&raw).display.unwrap_or(raw)
                         }
                     };
-                    filters.scan_batch(&store, Some((id, raw)), 0, cfg.filters.batch_mib.unwrap_or(500))?;
+                    filters.scan_batch(&store, Some((id, raw)), cfg.filters.batch_mib.unwrap_or(500))?;
                     Ok(())
                 })();
                 let _ = send.send(result.map(|()| true));
@@ -1514,10 +1513,6 @@ impl Gui {
                     Ok(Err(e)) => {
                         if let Some(g) = gui.upgrade() {
                             g.set_status(&format!("Scan failed: {e:#}"), true);
-                            if let Some(tiles) = retry_tiles.upgrade() {
-                                let cfg = Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
-                                tiles.set_sensitive(!Filters::detect(&cfg, &g.paths).has_scanner());
-                            }
                         }
                         if let (Some(b), Some(l)) = (button.upgrade(), label.upgrade()) {
                             l.set_text(&format!("Scan failed: {e:#}"));
@@ -1534,7 +1529,14 @@ impl Gui {
             let (Some(bar), Some(g)) = (bar.upgrade(), weak_gui.upgrade()) else { return glib::ControlFlow::Break };
             if bar.parent().is_none() { return glib::ControlFlow::Break; }
             match g.store.malware_scan(&hash) {
-                Ok(Some(None)) => { tiles.set_sensitive(true); bar.set_visible(false); }
+                Ok(Some(None)) => {
+                    tiles.set_sensitive(true);
+                    bar.set_visible(false);
+                    if has_images {
+                        if g.shown.get().is_some_and(|(s, _)| s == id) { g.show_selected_again(); }
+                        for w in g.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) { w.body_ready(&g, id); }
+                    }
+                }
                 Ok(Some(Some(sig))) => { label.set_text(&format!("Attachment blocked: {sig}")); tiles.set_sensitive(false); button.set_visible(false); }
                 _ => return glib::ControlFlow::Continue,
             }
@@ -1542,16 +1544,23 @@ impl Gui {
         });
     }
 
-    fn attachment_access(&self, raw: &[u8]) -> anyhow::Result<thurn_core::filters::AttachmentAccess> {
-        let cfg = Config::load(&self.paths.config_file)?;
-        thurn_core::filters::attachment_access(&cfg, &self.paths, &self.store, raw)
+    // Move the original bytes to the worker and back. Never re-read the
+    // message between checking it and exporting an attachment.
+    async fn check_attachment_verdict(&self, raw: Vec<u8>) -> anyhow::Result<(Vec<u8>, thurn_core::filters::AttachmentAccess)> {
+        let paths = self.paths.clone();
+        gio::spawn_blocking(move || {
+            let cfg = Config::load(&paths.config_file)?;
+            let store = Store::open_reader(&paths)?;
+            let access = thurn_core::filters::attachment_access(&cfg, &paths, &store, &raw)?;
+            Ok((raw, access))
+        }).await.map_err(|_| anyhow::anyhow!("Attachment check interrupted"))?
     }
 
     fn message_bytes(&self, id: i64, on_server: bool) -> Option<Vec<u8>> {
         if let Some(raw) = self.files.borrow().get(&id) {
-            return Some(raw.clone());
+            return Some(raw.as_ref().clone());
         }
-        if on_server {
+        if on_server || (self.cfg().filters.virus != thurn_core::config::FilterMode::Off && self.store.is_partial(id).unwrap_or(false)) {
             if let Some(acct) = self.store.account_of(id).ok().flatten() {
                 self.engine.send(&acct, Cmd::Complete(id));
             }
@@ -1564,21 +1573,24 @@ impl Gui {
         Some(opened.display.unwrap_or(raw))
     }
 
-    async fn confirm_attachment_access(&self, raw: &[u8], parent: &gtk::Window, name: &str, action: &str) -> bool {
+    async fn confirm_attachment_access(&self, mut raw: Vec<u8>, parent: &gtk::Window, name: &str, action: &str) -> Option<Vec<u8>> {
         use thurn_core::filters::AttachmentAccess;
-        let result = match self.attachment_access(raw) {
-            Ok(AttachmentAccess::Allowed) => return true,
-            Ok(AttachmentAccess::ConfirmUnscanned) => {
-                if !extra::confirm_unscanned(parent, name, action).await { return false; }
-                self.attachment_access(raw)
+        let mut confirmed = false;
+        loop {
+            match self.check_attachment_verdict(raw).await {
+                Ok((bytes, access)) => {
+                    if access == AttachmentAccess::Allowed || confirmed { return Some(bytes); }
+                    if !extra::confirm_unscanned(parent, name, action).await { return None; }
+                    // Check again for a detection or a scanner that came online during the prompt.
+                    confirmed = true;
+                    raw = bytes;
+                }
+                Err(e) => {
+                    self.set_status(&format!("{e:#}"), true);
+                    return None;
+                }
             }
-            err => err,
-        };
-        if let Err(e) = result {
-            self.set_status(&format!("{e:#}"), true);
-            return false;
         }
-        true
     }
 
     fn access_attachment(self: &Rc<Self>, parent: &gtk::Window, id: i64, index: usize, name: &str, on_server: bool, save: bool) {
@@ -1591,11 +1603,11 @@ impl Gui {
                     dialog.set_initial_folder(Some(&gio::File::for_path(thurn_core::attachments::download_dir())));
                     let Ok(file) = dialog.save_future(Some(&parent)).await else { return Ok(()) };
                     let path = file.path().ok_or_else(|| anyhow::anyhow!("Choose a local destination for this file."))?;
-                    if !gui.confirm_attachment_access(&raw, &parent, &name, "Save").await { return Ok(()); }
+                    let Some(raw) = gui.confirm_attachment_access(raw, &parent, &name, "Save").await else { return Ok(()) };
                     thurn_core::attachments::save_as(&raw, index, &path)?;
                     gui.set_status(&format!("saved {}", path.display()), false);
                 } else {
-                    if !gui.confirm_attachment_access(&raw, &parent, &name, "Open").await { return Ok(()); }
+                    let Some(raw) = gui.confirm_attachment_access(raw, &parent, &name, "Open").await else { return Ok(()) };
                     let path = thurn_core::attachments::open(&raw, index, &gui.paths.tmp())?;
                     gui.set_status(&format!("opened {}", path.display()), false);
                 }
@@ -1605,11 +1617,15 @@ impl Gui {
         });
     }
 
-    fn drag_file(&self, id: i64, index: usize, _name: &str, on_server: bool) -> Option<gio::File> {
+    fn drag_file(&self, id: i64, index: usize, on_server: bool) -> Option<gio::File> {
         let raw = self.message_bytes(id, on_server)?;
-        match self.attachment_access(&raw) {
-            Ok(thurn_core::filters::AttachmentAccess::Allowed) => {}
-            Ok(_) => { self.set_status("Choose Open or Save to confirm access to this unscanned attachment.", true); return None; }
+        use thurn_core::filters::{attachment_access, AttachmentAccess};
+        match Config::load(&self.paths.config_file).and_then(|cfg| attachment_access(&cfg, &self.paths, &self.store, &raw)) {
+            Ok(AttachmentAccess::Allowed) => {}
+            Ok(AttachmentAccess::ConfirmUnscanned) => {
+                self.set_status("Choose Open or Save to confirm access to this unscanned attachment.", true);
+                return None;
+            }
             Err(e) => { self.set_status(&format!("{e:#}"), true); return None; }
         }
         let dir = self.paths.tmp().join(format!("drag-{}", thurn_core::compose::random_hex(6).ok()?));
@@ -1775,7 +1791,11 @@ impl Gui {
     }
 
     fn act(&self, target: thurn_core::actions::Target) {
-        self.act_rows(self.list.selected_all(), target);
+        if self.large_selection() {
+            self.bulk_selected(bulk::Change::Move(target), false);
+        } else {
+            self.act_rows(self.list.selected_all(), target);
+        }
     }
 
     fn act_rows(&self, rows: Vec<Row>, target: thurn_core::actions::Target) {
@@ -1802,14 +1822,7 @@ impl Gui {
 
     fn drop_on_folder(self: &Rc<Self>, folder: i64, ids: Vec<i64>, moving: bool) {
         let Some(f) = self.folder_list.borrow().iter().find(|f| f.id == folder && f.selectable).cloned() else { return };
-        let mut rows = Vec::new();
-        for id in ids {
-            match self.store.row(id) {
-                Ok(Some(row)) => rows.push(row),
-                _ => return self.set_status("A dragged message is no longer available", true),
-            }
-        }
-        self.transfer_to(rows, f, moving);
+        self.transfer_to(ids, f, moving);
     }
 
     fn act_on(&self, rows: Vec<Row>, target: thurn_core::actions::Target) {
@@ -1837,28 +1850,7 @@ impl Gui {
                 w.window.close();
             }
         }
-        let mut undo = vec![];
-        for row in &rows {
-            if let Some(acct) = self.account_of(row.folder_id) {
-                // A permanent Trash deletion has no undo record.
-                let gone_for_good = target == thurn_core::actions::Target::Trash
-                    && self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("trash");
-                let to = match &target {
-                    thurn_core::actions::Target::Trash => self.store.special_folder(&acct, "trash").ok().flatten().map(|(_, n)| n),
-                    thurn_core::actions::Target::Junk => self.store.special_folder(&acct, "junk").ok().flatten().map(|(_, n)| n),
-                    thurn_core::actions::Target::Archive => self.store.special_folder(&acct, "archive").ok().flatten().map(|(_, n)| n),
-                    thurn_core::actions::Target::Folder(n) => Some(n.clone()),
-                    thurn_core::actions::Target::Delete => None,
-                };
-                if !gone_for_good
-                    && let (Some(to), Some(mid)) = (to, row.message_id.clone())
-                    && let Some(f) = self.folder_list.borrow().iter().find(|f| f.id == row.folder_id)
-                {
-                    undo.push(UndoMove { account: acct.clone(), message_id: mid, to, from: f.name.clone() });
-                }
-                self.engine.send(&acct, Cmd::Act { id: row.id, target: target.clone() });
-            }
-        }
+        let undo = self.enqueue_moves(&rows, target);
         self.undo_act.set_visible(!undo.is_empty());
         *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));
         // When the last row goes away, GTK would move focus into the preview while
@@ -1871,25 +1863,55 @@ impl Gui {
         let ok = self.list.apply(vec![], &ids, self.threaded.get());
         self.refilling.set(false);
         if ok && self.row_load.borrow().is_none() {
+            self.pending_removals.borrow_mut().extend_from_slice(&ids);
             self.count.set_text(&format!("{} messages", self.list.total()));
         } else {
-            self.reload_rows_hiding(&ids);
+            self.load_rows(&ids, None);
         }
         self.list.select_ids(next.as_slice());
         self.set_status(&format!("working on {} message{}…", ids.len(), if ids.len() == 1 { "" } else { "s" }), false);
     }
 
+    fn enqueue_moves(&self, rows: &[Row], target: thurn_core::actions::Target) -> Vec<UndoMove> {
+        use thurn_core::actions::Target;
+        let cfg = self.cfg();
+        let mut undo = vec![];
+        let mut destinations = std::collections::HashMap::new();
+        let folders = self.folder_list.borrow();
+        for row in rows {
+            let Some(f) = folders.iter().find(|f| f.id == row.folder_id) else { continue };
+            let acct = &f.account;
+            let local = cfg.local.iter().any(|l| &l.name == acct);
+            let to = destinations.entry(row.folder_id).or_insert_with(|| {
+                // The local worker creates special folders on first use.
+                let special = |role, default: &str| self.store.special_folder(acct,role).ok().flatten()
+                    .map(|(_,name)|name).or_else(||local.then(||default.to_owned()));
+                match &target {
+                    Target::Trash if f.special.as_deref() == Some("trash") => None,
+                    Target::Trash => special("trash","Trash"),
+                    Target::Junk => special("junk","Junk"),
+                    Target::Archive => special("archive","Archive"),
+                    Target::Folder(n) => Some(n.clone()),
+                    Target::Delete => None,
+                }
+            });
+            if let Some(to) = to && to != &f.name {
+                let key = if local { Some(UndoKey::Local(row.id)) } else { row.message_id.clone().map(UndoKey::Remote) };
+                if let Some(key) = key {
+                    undo.push(UndoMove { account: acct.clone(), key, to: to.clone(), from: f.name.clone() });
+                }
+            }
+            self.engine.send(acct, Cmd::Act { id: row.id, source: row.folder_id, target: target.clone() });
+        }
+        undo
+    }
+
     /// Provide local message IDs for internal drops and .eml files for external drops.
     fn drag_content(&self, pos: u32) -> Option<gdk::ContentProvider> {
-        let mut rows = if self.list.selection.is_selected(pos) { self.list.selected_all() } else { vec![] };
-        if rows.is_empty() {
-            self.list.selection.select_item(pos, true);
-            rows = self.list.selected_all();
-        }
-        if rows.is_empty() {
-            return None;
-        }
-        let ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
+        if !self.list.selection.is_selected(pos) { self.list.selection.select_item(pos, true); }
+        let selected = self.selected_ids(false);
+        if selected.is_empty() { return None; }
+        let ids: Vec<String> = selected.iter().map(i64::to_string).collect();
         let text = gdk::ContentProvider::for_value(&format!("{}{}", folders::DRAG_PREFIX, ids.join(",")).to_value());
         let Ok(nonce) = thurn_core::compose::random_hex(6) else { return Some(text) };
         let dir = self.paths.tmp().join(format!("drag-{}", nonce));
@@ -1900,7 +1922,8 @@ impl Gui {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         let mut files = vec![];
-        for r in &rows {
+        for id in selected {
+            let Ok(Some(r)) = self.store.row(id) else { return Some(text) };
             // Export the stored message bytes, including the original encryption.
             let Some(raw) = self.store.load_complete_body(r.id).ok().flatten() else { return Some(text) };
             let base = thurn_core::attachments::safe_name(if r.subject.trim().is_empty() { "message" } else { r.subject.trim() });
@@ -1979,12 +2002,17 @@ impl Gui {
 
     /// Read / flag on all selected messages: set if any lacks it, else clear.
     fn toggle_flag(&self, flag: u8) {
+        if self.large_selection() {
+            self.bulk_selected(bulk::Change::Flag(flag, None), false);
+            return;
+        }
         let rows = self.list.selected_all();
         let on = rows.iter().any(|r| r.flags & flag == 0);
         self.set_flags(rows, flag, on);
     }
 
     fn set_flags(&self, rows: Vec<Row>, flag: u8, on: bool) {
+        let affects_preview = self.shown.get().is_some_and(|(id, _)| rows.iter().any(|r| r.id == id));
         for row in rows {
             if (row.flags & flag != 0) == on {
                 continue;
@@ -1994,7 +2022,8 @@ impl Gui {
             }
             self.update_row(row, |r| if on { r.flags |= flag } else { r.flags &= !flag });
         }
-        if flag == store::SEEN {
+        if flag == store::SEEN && affects_preview {
+            self.preview.arm_read.set(false);
             self.shown_at.set(None);  // Suppress the preview's automatic read after an explicit mark-unread action.
         }
     }
@@ -2096,7 +2125,6 @@ impl Gui {
                     if self.store.change_seq().is_ok_and(|seq| seq != self.seq.get()) { self.dirty_rows.set(true); }
                 }
                 Event::Changed(fid) => {
-                    self.folder_cache.borrow_mut().remove_if(|k|k.folders.contains(&fid));
                     self.dirty_folders.set(true);
                     if self.view_folders().contains(&fid) || self.list.sent_folders.borrow().contains(&fid) || !self.query().is_empty() {
                         self.dirty_rows.set(true);
@@ -2146,8 +2174,9 @@ impl Gui {
             self.undo_act.set_visible(false);
         }
         // Delay marking a message read until it has been displayed briefly.
-        if let (Some(at), Some(row)) = (self.shown_at.get(), self.list.selected())
-            && at.elapsed() > MARK_READ_AFTER
+        if let Some(at) = self.shown_at.get()
+            && at.elapsed() > MARK_READ_AFTER && let Some(row) = self.list.preview_selection()
+            && self.shown.get().is_some_and(|(id,_)| id==row.id)
         {
             self.shown_at.set(None);
             if row.flags & store::SEEN == 0 {
@@ -2183,11 +2212,14 @@ pub(crate) fn text_wheel(gui: &Rc<Gui>, text: &gtk::TextView) {
     sw.add_controller(wheel);
 }
 
-/// Use Message-ID to find the destination copy because a move assigns a new local row ID.
+/// Maildir moves preserve the row ID. Server moves can assign a new one.
+#[derive(Clone)]
+enum UndoKey { Local(i64), Remote(String) }
+
 #[derive(Clone)]
 pub(crate) struct UndoMove {
     account: String,
-    message_id: String,
+    key: UndoKey,
     to: String,
     from: String,
 }
@@ -2255,6 +2287,18 @@ fn menus(app: &gtk::Application) {
     menus::build(app);
 }
 
+fn application_style() -> gtk::CssProvider {
+    let provider = gtk::CssProvider::new();
+    // Breeze's scrollbar thumb has 18px of negative cross-axis margins and
+    // 10px of border. Its 6px minimum therefore measures as -2px in GTK.
+    let breeze_scrollbars = if gtk::Settings::default().and_then(|s| s.gtk_theme_name())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with("breeze")) {
+        "scrollbar.vertical slider { min-width: 8px; } scrollbar.horizontal slider { min-height: 8px; }"
+    } else { "" };
+    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{}", folders::ROLE_CSS));
+    provider
+}
+
 fn build(
     app: &gtk::Application,
     screenshot: Option<std::path::PathBuf>,
@@ -2264,14 +2308,7 @@ fn build(
 ) -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     let cfg = Config::load_for_setup(&paths.config_file)?;
-    let provider = gtk::CssProvider::new();
-    // Breeze's scrollbar thumb has 18px of negative cross-axis margins and
-    // 10px of border. Its 6px minimum therefore measures as -2px in GTK.
-    let breeze_scrollbars = if gtk::Settings::default().and_then(|s| s.gtk_theme_name())
-        .is_some_and(|name| name.to_ascii_lowercase().starts_with("breeze")) {
-        "scrollbar.vertical slider { min-width: 8px; } scrollbar.horizontal slider { min-height: 8px; }"
-    } else { "" };
-    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{}", folders::ROLE_CSS));
+    let provider = application_style();
     let account_style = gtk::CssProvider::new();
     account_style.load_from_string(&folders::account_css(&cfg));
     gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &account_style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -2427,7 +2464,8 @@ fn build(
 
     let checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
     Store::start_sent_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), checks_dirty.clone());
-    let checks = thurn_core::checks::start_background(&cfg, &paths, checks_dirty.clone());
+    let contacts = thurn_core::contacts::Book::default();
+    let checks = thurn_core::checks::start_background(contacts.clone(), &paths, checks_dirty.clone());
 
     let default_view_action = gio::SimpleAction::new_stateful(
         "default-body-view", Some(glib::VariantTy::STRING), &cfg.view.default.as_str().to_variant(),
@@ -2438,6 +2476,7 @@ fn build(
         weak: weak.clone(),
         folder_cache: Default::default(),
         active_folder: Default::default(),
+        pending_removals: Default::default(),
         opening_cache: Default::default(),
         opening_visible: Cell::new(false),
         warm_queue: Default::default(),
@@ -2487,9 +2526,8 @@ fn build(
         seq: Cell::new(0),
         zoom: Cell::new(st.zoom),
         zoom_css: gtk::CssProvider::new(),
-        contacts: Default::default(),
+        contacts,
         contacts_generation: Cell::new(0),
-        history: RefCell::new(None),
         checks, checks_dirty,
         dirty_rows: Cell::new(false),
         dirty_folders: Cell::new(false),
@@ -2572,6 +2610,11 @@ fn build(
     gui.set_message_lines(gui.cfg().view.message_scroll_lines.unwrap_or(0.0));
     text_wheel(&gui, &gui.preview.text);
     if let Some(sw) = gui.list.view.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {
+        // Include keyboard, scrollbar and touchpad navigation.
+        let weak = Rc::downgrade(&gui);
+        sw.vadjustment().connect_value_changed(move |_| {
+            if let Some(g) = weak.upgrade() { g.engine.browsed(); }
+        });
         let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
         let (g, adj) = (Rc::downgrade(&gui), sw.vadjustment());
@@ -2654,14 +2697,16 @@ fn build(
     });
     let g = Rc::downgrade(&gui);
     gui.search.connect_search_changed(move |_| {
-        if let Some(g) = g.upgrade() {
+        if let Some(g) = g.upgrade() && !g.restoring_folder.get()
+            && g.row_context.borrow().as_ref().is_none_or(|(_, q)| *q != g.query())
+        {
             g.reload_rows();
         }
     });
     for (t, _) in &gui.toggles {
         let g = Rc::downgrade(&gui);
         t.connect_toggled(move |_| {
-            if let Some(g) = g.upgrade() {
+            if let Some(g) = g.upgrade() && !g.restoring_folder.get() {
                 g.reload_rows();
             }
         });
@@ -2781,8 +2826,12 @@ fn build(
     add("toggle-flag", Box::new(|g| g.toggle_flag(store::FLAGGED)));
     for (name, read) in [("mark-selection-read", true), ("mark-selection-unread", false)] {
         add(name, Box::new(move |g| {
-            let rows = g.list.selected_read_targets();
-            g.set_flags(rows, store::SEEN, read);
+            if g.large_selection() || g.list.large_thread_selected() {
+                g.bulk_selected(bulk::Change::Flag(store::SEEN, Some(read)), true);
+            } else {
+                let rows = g.list.selected_read_targets();
+                g.set_flags(rows, store::SEEN, read);
+            }
         }));
     }
     add("browser", Box::new(|g| g.view_in_browser()));
@@ -2909,9 +2958,14 @@ fn build(
         if !g.list.selection.is_selected(pos) {
             g.list.selection.select_item(pos, true);
         }
-        let (label, read) = g.list.read_menu_action();
-        if flags.n_items() > 1 { flags.remove(0); }
-        flags.prepend(Some(label), Some(if read { "win.mark-selection-read" } else { "win.mark-selection-unread" }));
+        while flags.n_items() > 1 { flags.remove(0); }
+        if g.large_selection() {
+            flags.prepend(Some("Mark Selection Unread"), Some("win.mark-selection-unread"));
+            flags.prepend(Some("Mark Selection Read"), Some("win.mark-selection-read"));
+        } else {
+            let (label, read) = g.list.read_menu_action();
+            flags.prepend(Some(label), Some(if read { "win.mark-selection-read" } else { "win.mark-selection-unread" }));
+        }
         let at = w.compute_point(&g.list.view, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
         popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
         popover.popup();
@@ -3060,6 +3114,10 @@ fn build(
     let g = Rc::downgrade(&gui);
     *gui.list.drag.borrow_mut() = Some(Rc::new(move |pos| g.upgrade()?.drag_content(pos)));
     let g = Rc::downgrade(&gui);
+    *gui.folders.on_hover.borrow_mut() = Some(Rc::new(move |folder| {
+        if let Some(g) = g.upgrade() { g.prefetch_folder(folder); }
+    }));
+    let g = Rc::downgrade(&gui);
     *gui.folders.on_drop.borrow_mut() = Some(Rc::new(move |folder, ids, moving| {
         if let Some(g) = g.upgrade() {
             g.drop_on_folder(folder, ids, moving);
@@ -3136,6 +3194,7 @@ fn build(
     });
 
     window.present();
+    profile::startup();
     if let Some(result) = archive {
         let (title, detail) = match result {
             Ok(detail) => ("Account update", format!("{detail} Server data was left in place.")),
@@ -3692,6 +3751,7 @@ fn finish_archive(requested: bool) -> anyhow::Result<Option<anyhow::Result<Strin
 }
 
 fn main() -> glib::ExitCode {
+    profile::enable();
     thurn_core::configure_allocator();
     // Prefer shared memory because DMA-BUF can leave WebKit pages blank on NVIDIA X11 and remote
     // desktops. Set WEBKIT_DISABLE_DMABUF_RENDERER=0 to test GPU rendering.

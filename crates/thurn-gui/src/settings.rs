@@ -671,10 +671,9 @@ impl Settings {
             self.field(&g, 3, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
             self.field(&g, 4, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
             let g = self.section(&t, "Mail filters");
-            self.field(&g, 0, "", "ClamAV attachment scanning", &["filters", "virus"], Kind::FilterToggle, "Require a clean scan to open or save attachments");
+            self.field(&g, 0, "", "ClamAV attachment scanning", &["filters", "virus"], Kind::FilterToggle, "Require a clean scan before opening or saving attachments");
             self.field(&g, 1, "", "Bogofilter spam filtering", &["filters", "spam"], Kind::FilterToggle, "Check messages for spam");
-            self.field(&g, 2, "", "Scan new attachments", &["filters", "autoscan"], Kind::LabeledChoice(&["daemon", "always", "manual"], &["When clamd is running", "Always scan new attachments", "Scan manually"]), "For a manual scan, select Scan in the message.");
-            self.field(&g, 3, "", "Additional batch size (MiB)", &["filters", "batch_mib"], Kind::Int, "Default 500; zero scans only the selected message.");
+            self.field(&g, 2, "", "Manual scan batch (MiB)", &["filters", "batch_mib"], Kind::Int, "Extra mail to check when you click Scan. Default 500. Use 0 for this message only.");
             let g = self.section(&t, "Writing");
             self.field(&g, 0, "", "New messages in", &["compose", "format"], Kind::Choice(&["plain", "rich"]), "Replies use the original message format");
             self.field(&g, 1, "", "Spelling", &["compose", "spell"], Kind::Text, "Use a language code such as en_US, or off to disable. Defaults to your language.");

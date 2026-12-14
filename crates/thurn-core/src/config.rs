@@ -418,20 +418,12 @@ pub struct Filters {
     /// ClamAV (clamdscan if the daemon runs, else clamscan).
     #[serde(default)]
     pub virus: FilterMode,
-    #[serde(default)]
-    pub autoscan: AutoScan,
-    /// Additional decoded bytes to scan per process launch. Zero limits scanning to the requested
+    /// Older profiles may still specify when to scan incoming mail.
+    #[serde(default, rename = "autoscan")]
+    _legacy_autoscan: Option<String>,
+    /// Additional decoded bytes for an explicit batch scan. Zero limits scanning to the requested
     /// message.
     pub batch_mib: Option<u32>,
-}
-
-#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum AutoScan {
-    #[default]
-    Daemon,
-    Always,
-    Manual,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]

@@ -56,16 +56,23 @@ use std::path::PathBuf;
 pub fn configure_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_some()
-            || std::env::var("GLIBC_TUNABLES").is_ok_and(|s| {
-                s.split(':').any(|v| v.starts_with("glibc.malloc."))
-            })
-        {
+        if std::env::var("GLIBC_TUNABLES").is_ok_and(|s| {
+            s.split(':').any(|v| v.starts_with("glibc.malloc."))
+        }) {
             return;
         }
         // SAFETY: mallopt takes two integers and is called before threading.
         // Failure leaves the allocator's existing policy in effect.
-        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 512 * 1024) };
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 512 * 1024) };
+        }
+        // Reuse heaps across short-lived workers instead of retaining a
+        // separate high-water mark for each concurrent download or query.
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+            && std::env::var_os("MALLOC_ARENA_TEST").is_none()
+        {
+            unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+        }
     }
 }
 

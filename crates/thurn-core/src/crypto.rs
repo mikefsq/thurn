@@ -289,7 +289,7 @@ pub fn open_quiet(raw: &[u8]) -> Opened {
 
 fn open_with(raw: &[u8], quiet: bool) -> Opened {
     let mut report = Report { quiet, ..Default::default() };
-    if !crate::partial::omitted(raw).is_empty() && looks_protected(raw) {
+    if looks_protected(raw) && !crate::partial::omitted(raw).is_empty() {
         report.partial = true;
         return Opened { report, display: None };
     }
@@ -314,7 +314,8 @@ fn unwrap(outer: &[u8], entity: &[u8], report: &mut Report, depth: u8) -> Option
     if depth > 4 {
         return None;
     }
-    let msg = MessageParser::default().parse(entity)?;
+    // Inspect the envelope without decoding ordinary multipart attachments.
+    let msg = MessageParser::default().parse_headers(entity)?;
     let ct = msg.content_type()?;
     let (ty, sub) = (ct.ctype().to_ascii_lowercase(), ct.subtype().unwrap_or("").to_ascii_lowercase());
     let attr = |k: &str| ct.attribute(k).map(str::to_ascii_lowercase);
@@ -383,7 +384,7 @@ fn unwrap(outer: &[u8], entity: &[u8], report: &mut Report, depth: u8) -> Option
             }
         }
         ("text", "plain") if depth == 0 => {
-            let text = msg.body_text(0)?.into_owned();
+            let text = MessageParser::default().parse(entity)?.body_text(0)?.into_owned();
             let (sigs, plain, encrypted) = if text.contains("-----BEGIN PGP MESSAGE-----") {
                 report.inline = true;
                 report.encrypted = Some(Protocol::Pgp);

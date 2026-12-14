@@ -3,11 +3,7 @@
 
 use thurn_core::compose::{Addr, Draft, OriginalMessage, ReplyKind, parse_addrs};
 use thurn_core::config::Config;
-use thurn_core::contacts::Contact;
-use std::sync::{Arc, OnceLock};
-
-/// The address book, filled in by a background thread (empty until then).
-pub type Book = Arc<OnceLock<Vec<Contact>>>;
+use thurn_core::contacts::{Book, Contact};
 use thurn_core::crypto::Protocol;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -214,7 +210,8 @@ impl ComposeView {
     fn update_suggestions(&mut self) {
         self.suggest = match self.typed() {
             Some(t) => {
-                let found: Vec<Contact> = thurn_core::contacts::complete(self.contacts.get().map_or(&[][..], |c| &c[..]), &t, 8).into_iter().cloned().collect();
+                let contacts = self.contacts.get();
+                let found: Vec<Contact> = thurn_core::contacts::complete(contacts.as_deref().map_or(&[][..], Vec::as_slice), &t, 8).into_iter().cloned().collect();
                 if found.len() == 1 && found[0].email.eq_ignore_ascii_case(&t) { vec![] } else { found }
             }
             None => vec![],

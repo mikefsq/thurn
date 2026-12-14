@@ -155,13 +155,16 @@ impl HtmlView {
         // Override discrete wheel steps while preserving continuous touchpad scrolling.
         let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let v2 = view.clone();
-        wheel.connect_scroll(move |c, _, dy| {
+        wheel.connect_scroll(|c, _, dy| {
             let lines = WHEEL_LINES.with(Cell::get);
             if lines <= 0.0 || c.unit() != gtk::gdk::ScrollUnit::Wheel {
                 return gtk::glib::Propagation::Proceed;
             }
-            scroll_by_lines(&v2, dy * lines);
+            // The view owns the controller. Capturing it would keep the renderer alive.
+            let Some(view) = c.widget().and_downcast::<webkit6::WebView>() else {
+                return gtk::glib::Propagation::Proceed;
+            };
+            scroll_by_lines(&view, dy * lines);
             gtk::glib::Propagation::Stop
         });
         view.add_controller(wheel);
@@ -312,6 +315,10 @@ fn scroll_by_lines(view: &webkit6::WebView, n: f64) {
 
 /// Create an ephemeral session with an unreachable proxy and page scripts disabled.
 fn locked_parts() -> (webkit6::Settings, webkit6::NetworkSession) {
+    // Each message is self-contained. Avoid caching images from previous messages.
+    if let Some(ctx) = webkit6::WebContext::default() {
+        ctx.set_cache_model(webkit6::CacheModel::DocumentViewer);
+    }
     let settings = webkit6::Settings::new();
     // Disable page scripts while allowing application scripts to read selections, inspect links
     // and scroll.

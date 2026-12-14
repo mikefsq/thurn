@@ -86,6 +86,7 @@ pub struct Invite {
 }
 
 /// The reader may display closed event records from an incomplete attachment.
+#[derive(Clone)]
 pub enum InvitationPreview {
     Complete(Invite),
     Incomplete(Invite),
@@ -103,9 +104,14 @@ pub fn preview(raw: &[u8], receiving_account: &str) -> Option<InvitationPreview>
 }
 
 fn find_calendar_part(raw: &[u8], receiving_account: &str, allow_preview: bool) -> Option<InvitationPreview> {
-    let msg = mail_parser::MessageParser::default().parse(raw)?;
+    let mime = crate::attachments::PreviewMime::for_index(raw);
+    let msg = mail_parser::MessageParser::default().parse(mime.raw())?;
+    parsed_calendar_part(&msg, receiving_account, allow_preview)
+}
+
+pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str, allow_preview: bool) -> Option<InvitationPreview> {
     let identify = |mut inv: Invite| {
-        inv.sender = crate::checks::message_sender(&msg);
+        inv.sender = crate::checks::message_sender(msg);
         inv.receiving_account = receiving_account.to_owned();
         inv
     };

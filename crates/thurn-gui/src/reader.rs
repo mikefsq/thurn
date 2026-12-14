@@ -1,0 +1,514 @@
+//! Worker-side preparation for the main preview and standalone message windows.
+//! Only plain data crosses the GTK boundary. Each pane owns one cancellable job.
+use crate::{Config, Gui, Pane, Paths, Row, Store, msgwin};
+use gtk::{gio, glib};
+use mail_parser::{MessageParser, MimeHeaders};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Weak,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use thurn_core::{
+    attachments::{Attachment, PreviewMime},
+    checks, compose, crypto, invite, store,
+};
+use thurn_render::{Choice, Shown};
+
+#[derive(Default)]
+pub(crate) struct Job {
+    current: RefCell<Option<Arc<AtomicBool>>>,
+    last_selection: Cell<Option<Instant>>,
+}
+
+impl Job {
+    pub fn cancel(&self) {
+        if let Some(flag) = self.current.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn start(&self) -> Arc<AtomicBool> {
+        self.cancel();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.current.replace(Some(flag.clone()));
+        flag
+    }
+
+    /// Keep single selections responsive. During a run of selection changes,
+    /// wait for a pause longer than the key repeat interval before reading mail.
+    pub(crate) fn selection_delay(&self, now: Instant) -> Duration {
+        const QUIET: Duration = Duration::from_millis(135);
+        match self.last_selection.replace(Some(now)) {
+            Some(last) if now.duration_since(last) < QUIET => QUIET,
+            _ => Duration::from_millis(35),
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+struct Request {
+    paths: Paths,
+    cfg: Arc<Config>,
+    history: Arc<checks::History>,
+    file: Option<Arc<Vec<u8>>>,
+    row: Row,
+    account: String,
+    choice: Choice,
+    #[cfg(feature = "webkit")]
+    css: Option<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+pub(super) enum ScanBanner {
+    Pending,
+    Unavailable,
+    Blocked(String),
+}
+
+pub(super) struct Ready {
+    pub report: crypto::Report,
+    pub checks: anyhow::Result<checks::Report>,
+    pub special: Option<String>,
+    pub schedule: Option<compose::DraftSchedule>,
+    pub name: String,
+    pub email: String,
+    pub to: String,
+    pub subject: String,
+    pub invite: Option<(invite::InvitationPreview, Vec<u8>)>,
+    pub list: Option<compose::ListInfo>,
+    pub body: Shown,
+    pub has_html: bool,
+    #[cfg(feature = "webkit")]
+    pub page: Option<String>,
+    pub items: Vec<Attachment>,
+    pub images: Vec<(String, Vec<u8>)>,
+    pub scan: Option<(String, ScanBanner)>,
+}
+
+impl Request {
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.cancelled.load(Ordering::Acquire), "preview cancelled");
+        Ok(())
+    }
+
+    fn prepare(&self) -> anyhow::Result<Option<Ready>> {
+        let timer = crate::profile::Timer::start();
+        let result = self.prepare_message();
+        let stage = match &result {
+            Ok(Some(_)) => "preview_ready",
+            Ok(None) => "preview_missing",
+            Err(_) if self.cancelled.load(Ordering::Acquire) => "preview_cancelled",
+            Err(_) => "preview_failed",
+        };
+        timer.record(stage, 1);
+        result
+    }
+
+    fn prepare_message(&self) -> anyhow::Result<Option<Ready>> {
+        self.check()?;
+        let mut store = Store::open_browser(&self.paths)?;
+        store.cancel_reads_when(self.cancelled.clone())?;
+        let data;
+        let (raw, digest) = match &self.file {
+            Some(file) => (file.as_slice(), None),
+            None => {
+                let Some((body, hash)) = store.load_preview_body(self.row.id, &self.cancelled)? else {
+                    return Ok(None);
+                };
+                data = body;
+                (data.as_slice(), Some(hash))
+            }
+        };
+        self.check()?;
+        let opened = crypto::open_quiet(raw);
+        let report = opened.report;
+        let sealed = report.decrypt_error.is_some() || report.locked;
+        self.check()?;
+        let shown = opened.display.as_deref().unwrap_or(raw);
+        let hash = digest.filter(|_| opened.display.is_none()).unwrap_or_else(|| store::digest(shown));
+        // An inline image is still an attachment. Don't pass it to either
+        // WebKit or GTK's image decoder until this exact message is cleared.
+        let verdict = if sealed || self.cfg.filters.virus == thurn_core::config::FilterMode::Off {
+            Some(None)
+        } else {
+            store.malware_scan(&hash)?
+        };
+        let allow_images = !sealed && verdict == Some(None);
+        let mime = if allow_images {
+            PreviewMime::new(shown)
+        } else {
+            PreviewMime::for_index(if sealed { &[] } else { shown })
+        };
+        self.check()?;
+        let parser = MessageParser::default();
+        let msg = if sealed {
+            parser.parse_headers(shown)
+        } else {
+            parser.parse(mime.raw())
+        };
+        self.check()?;
+        let checks = if self.file.is_some() {
+            Ok(checks::Report::default())
+        } else {
+            store.load_checks(self.row.id).and_then(|cached| match cached {
+                Some(c) => Ok(c),
+                // Sender checks use outer headers and attachment filenames.
+                None if opened.display.is_none() && !sealed => {
+                    checks::evaluate_parsed(&store, &self.cfg, &self.history, self.row.id, msg.as_ref())
+                }
+                None => checks::evaluate(
+                    &store,
+                    &self.cfg,
+                    &self.history,
+                    self.row.id,
+                    raw,
+                ),
+            })
+        };
+        self.check()?;
+        let special = store.folder_special(self.row.folder_id)?;
+        let schedule = if special.as_deref() == Some("drafts") {
+            store.row(self.row.id)?.and_then(|r| r.draft_schedule)
+        } else {
+            None
+        };
+        let (name, email) = msg
+            .as_ref()
+            .and_then(|m| m.from())
+            .and_then(|a| a.first())
+            .map(|a| {
+                (
+                    a.name().or(a.address()).unwrap_or("").to_owned(),
+                    a.address().unwrap_or("").to_owned(),
+                )
+            })
+            .unwrap_or_else(|| (self.row.sender.clone(), String::new()));
+        let address = |a: Option<&mail_parser::Address>| {
+            a.map(|a| {
+                a.iter()
+                    .map(|x| match (x.name(), x.address()) {
+                        (Some(n), Some(e)) => format!("{n} <{e}>"),
+                        (n, e) => n.or(e).unwrap_or_default().to_owned(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+        };
+        let mut to = address(msg.as_ref().and_then(|m| m.to()));
+        let cc = address(msg.as_ref().and_then(|m| m.cc()));
+        if !cc.is_empty() {
+            to.push_str(&format!("   Cc {cc}"));
+        }
+        let subject = msg
+            .as_ref()
+            .and_then(|m| m.subject())
+            .unwrap_or(&self.row.subject)
+            .to_owned();
+        let visible = msg.as_ref().filter(|_| !sealed);
+        self.check()?;
+        let invite = visible.and_then(|m| {
+            let invite = invite::parsed_calendar_part(m, &self.account, true)?;
+            let end = m.parts.first()?.raw_body_offset() as usize;
+            Some((invite, mime.raw().get(..end)?.to_vec()))
+        });
+        let list = visible.and_then(|_| compose::list_info(mime.raw()));
+        let bodies = visible.map(thurn_render::parsed_bodies);
+        let has_html = bodies.as_ref().is_some_and(|b| b.html.is_some());
+        let body = if sealed {
+            Shown {
+                rendered: thurn_render::text_to_rendered("(encrypted)"),
+                ..Default::default()
+            }
+        } else {
+            bodies
+                .as_ref()
+                .map(|b| thurn_render::render_bodies(b, 110, self.choice))
+                .unwrap_or_default()
+        };
+        self.check()?;
+        #[cfg(feature = "webkit")]
+        let page = if body.html
+            && let Some(html) = bodies.and_then(|b| b.html)
+            && let Some(m) = visible
+        {
+            let inline = if allow_images { thurn_render::parsed_inline_parts(m) } else { Vec::new() };
+            Some(match &self.css {
+                Some(css) => thurn_render::browser::for_clean(&html, &inline, css),
+                None => thurn_render::browser::for_viewer(&html, &inline),
+            })
+        } else {
+            None
+        };
+        self.check()?;
+        let items = visible.map(|m| mime.attachments(m)).unwrap_or_default();
+        let mut images = Vec::new();
+        if let Some(m) = visible.filter(|_| allow_images) {
+            let mut parts = m.attachments();
+            for item in items.iter().filter(|a| !a.on_server) {
+                let Some(part) = parts.find(|p| !p.is_content_type("message", "external-body")) else {
+                    break;
+                };
+                if item.content_type.starts_with("image/")
+                    && item.size < 20 << 20
+                    && (part.content_id().is_some() || !part.content_disposition().is_some_and(|d| d.is_attachment()))
+                {
+                    images.push((item.name.clone(), part.contents().to_vec()));
+                }
+            }
+        }
+        self.check()?;
+        let scan = (!items.is_empty() && !allow_images).then(|| {
+            let banner = match verdict.flatten() {
+                Some(signature) => ScanBanner::Blocked(signature),
+                None if thurn_core::filters::Filters::detect(&self.cfg, &self.paths).has_scanner() => ScanBanner::Pending,
+                None => ScanBanner::Unavailable,
+            };
+            (hash, banner)
+        });
+        Ok(Some(Ready {
+            report,
+            checks,
+            special,
+            schedule,
+            name,
+            email,
+            to,
+            subject,
+            invite,
+            list,
+            body,
+            has_html,
+            #[cfg(feature = "webkit")]
+            page,
+            items,
+            images,
+            scan,
+        }))
+    }
+}
+
+impl Gui {
+    pub(crate) fn render_in(
+        &self,
+        pane: &Pane,
+        row: &Row,
+        choice: Choice,
+        window: Option<Weak<msgwin::MessageWindow>>,
+        delay: Duration,
+    ) {
+        let weak = self.weak.clone();
+        let cancelled = pane.p.job.start();
+        let req = Request {
+            paths: self.paths.clone(),
+            cfg: self.cfg(),
+            history: self.contacts.history(),
+            row: row.clone(),
+            account: self.account_of(row.folder_id).unwrap_or_default(),
+            choice,
+            file: self.files.borrow().get(&row.id).cloned(),
+            cancelled: cancelled.clone(),
+            #[cfg(feature = "webkit")]
+            css: (!pane.original).then(|| pane.html.theme_css(self.pane_color(pane.p))),
+        };
+        let row = row.clone();
+        glib::spawn_future_local(async move {
+            if !delay.is_zero() {
+                glib::timeout_future(delay).await;
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let result = gio::spawn_blocking(move || req.prepare()).await;
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(g) = weak.upgrade() else { return };
+            let win = window.as_ref().and_then(Weak::upgrade);
+            let pane = match win.as_ref() {
+                Some(w) => w.pane(),
+                None if window.is_none() && g.shown.get() == Some((row.id, choice)) => g.main_pane(),
+                None => return,
+            };
+            match result {
+                Ok(Ok(Some(ready))) => g.display_ready(&pane, &row, ready),
+                Ok(Ok(None)) => {
+                    if !g.connectivity.network.online() {
+                        pane.p.show_status("Offline · This message hasn’t been downloaded");
+                    } else {
+                        pane.p.show_status("Loading message…");
+                        if let Some(acct) = g.account_of(row.folder_id) {
+                            g.engine.send(&acct, thurn_core::sync::Cmd::FetchBody(row.id));
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    log::warn!("Preparing message: {e:#}");
+                    pane.p.show_status("Couldn’t read this message");
+                }
+                Err(_) => pane.p.show_status("Message reader stopped"),
+            }
+        });
+    }
+}
+
+pub(crate) fn conversation(
+    paths: &Paths,
+    id: i64,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<thurn_render::Rendered>> {
+    let store = Store::open_browser(paths)?;
+    let Some((raw, _)) = store.load_preview_body(id, cancel)? else {
+        return Ok(None);
+    };
+    let opened = crypto::open_quiet(&raw);
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if opened.report.locked || opened.report.decrypt_error.is_some() {
+        return Ok(Some(thurn_render::text_to_rendered("(encrypted)")));
+    }
+    let mime = PreviewMime::for_index(opened.display.as_deref().unwrap_or(&raw));
+    Ok(Some(
+        thurn_render::render_message(mime.raw(), 110, Choice::Auto).rendered,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gtk::prelude::*;
+
+    #[test]
+    fn selection_bursts_wait_for_a_pause_then_reset() {
+        let job = Job::default();
+        let start = Instant::now();
+        let delay = |ms| job.selection_delay(start + Duration::from_millis(ms));
+        assert_eq!(delay(0), Duration::from_millis(35));
+        for ms in [25, 75, 175, 275, 375] {
+            job.cancel();
+            assert_eq!(delay(ms), Duration::from_millis(135));
+        }
+        assert_eq!(delay(555), Duration::from_millis(35));
+    }
+
+    #[test]
+    fn cancellation_is_scoped_to_one_pane() {
+        let main = Job::default();
+        let window = Job::default();
+        let first = main.start();
+        let independent = window.start();
+        let next = main.start();
+        assert!(first.load(Ordering::Acquire));
+        assert!(!next.load(Ordering::Acquire));
+        main.cancel();
+        assert!(next.load(Ordering::Acquire));
+        assert!(!independent.load(Ordering::Acquire));
+        drop(window);
+        assert!(independent.load(Ordering::Acquire));
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn rapid_preview_changes_keep_latest_body_and_scan_gate() -> anyhow::Result<()> {
+        fn wait(ready: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < Duration::from_secs(10), "preview timed out");
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+        assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+        let paths = Paths::discover()?;
+        assert_eq!(paths.config_file, home.join("config.toml"));
+        std::fs::write(
+            &paths.config_file,
+            r#"
+[[account]]
+name="test"
+[[account.identity]]
+address="test@example.org"
+[account.imap]
+host="127.0.0.1"
+port=1
+user="test"
+[account.auth]
+method="password"
+password="unused"
+[filters]
+spam="off"
+"#,
+        )?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&paths.config_file, std::fs::Permissions::from_mode(0o600))?;
+        let mut db = Store::open(&paths)?;
+        let folder = db.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
+        let headers = (1..=600)
+            .map(|id| store::parse_header(id, b"Subject: Test\r\n\r\n", Some(id as i64), 50, store::SEEN))
+            .collect::<Vec<_>>();
+        db.insert_headers(folder, &headers)?;
+        let raw=concat!("From: Test <test@example.org>\r\nSubject: Files\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
+            "--b\r\nContent-Type: text/plain\r\n\r\nBody of the latest message\r\n",
+            "--b\r\nContent-Type: application/pdf; name=test.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJjZA==\r\n--b--\r\n").as_bytes();
+        db.store_body(folder, 600, b"Subject: Previous\r\n\r\nPrevious message")?;
+        db.store_body(folder, 200, raw)?;
+        let pending = String::from_utf8(raw.to_vec())?.replace("Subject: Files", "Subject: Pending files");
+        db.store_body(folder, 201, pending.as_bytes())?;
+        let hash = store::digest(raw);
+        db.record_malware_scan(200, &hash, Some("Test verdict"))?;
+        gtk::init()?;
+        let app = gtk::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE)?;
+        crate::build(&app, None, None, None, None)?;
+        let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
+        g.connectivity.network.set_online(false);
+        wait(|| g.list.is_paged() && g.list.len() == 600);
+        g.list.go_to(201);
+        wait(|| !g.preview.empty.is_visible() && g.preview.subject.text() == "Pending files");
+        let has_scanner = thurn_core::filters::Filters::detect(&g.cfg(), &paths).has_scanner();
+        assert_eq!(g.preview.attachments.is_sensitive(), !has_scanner);
+        let banner = g.preview.banners.last_child().expect("scan banner");
+        let button = banner.last_child().and_downcast::<gtk::Button>().expect("Scan button");
+        assert!(banner.is_visible() && button.is_sensitive());
+        assert_eq!(button.label().as_deref(), Some("Scan"));
+        assert!(g.drag_file(201, 0, false).is_none());
+        let pending_hash = store::digest(pending.as_bytes());
+        assert_eq!(db.malware_scan(&pending_hash)?, None);
+        db.record_malware_scan(201, &pending_hash, None)?;
+        wait(|| !banner.is_visible() && g.preview.attachments.is_sensitive());
+        assert!(g.drag_file(201, 0, false).is_some());
+        g.list.go_to(600);
+        g.list.go_to(200);
+        wait(|| !g.preview.empty.is_visible() && g.preview.subject.text() == "Files");
+        let buf = g.preview.text.buffer();
+        assert!(
+            buf.text(&buf.start_iter(), &buf.end_iter(), false)
+                .contains("latest message")
+        );
+        assert!(!g.preview.attachments.is_sensitive());
+        db.record_malware_scan(200, &hash, None)?;
+        g.show_selected(true);
+        wait(|| g.preview.attachments.is_sensitive());
+        g.list.go_to(600);
+        wait(|| g.preview.subject.text() == "Previous");
+        g.list.go_to(599);
+        assert!(g.preview.empty.is_visible());
+        wait(|| g.preview.empty.text().contains("Offline"));
+        assert!(g.preview.empty.is_visible());
+        g.window.close();
+        Ok(())
+    }
+}

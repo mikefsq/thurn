@@ -5,6 +5,8 @@
 
 pub(crate) mod body_batch;
 mod local;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod trim;
 pub mod network;
 use network::Network;
 
@@ -56,6 +58,8 @@ pub enum Event {
 
 #[derive(Debug)]
 pub enum Cmd {
+    /// Acknowledge consumption of earlier commands, including reported failures.
+    BatchEnd(mpsc::Sender<()>),
     FetchBody(i64),
     Complete(i64),
     SetFlag { id: i64, flag: u8, on: bool },
@@ -68,7 +72,7 @@ pub enum Cmd {
         reply: mpsc::Sender<Result<String, String>>,
     },
     /// Delete / archive / move a message (server first, then locally).
-    Act { id: i64, target: crate::actions::Target },
+    Act { id: i64, source: i64, target: crate::actions::Target },
     /// Ask the server to search text; answered with Event::Found.
     ServerSearch(Vec<String>),
     Folder(crate::actions::FolderOp),
@@ -92,6 +96,8 @@ struct Handles {
 
 pub struct Engine {
     rt: Option<tokio::runtime::Runtime>,
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    activity: Option<trim::Activity>,
     profile: Option<std::fs::File>,
     rewatch: tokio::sync::watch::Sender<()>,
     stop: tokio::sync::watch::Sender<()>,
@@ -116,6 +122,8 @@ impl Engine {
         let mut accounts = HashMap::new();
         let (stop, _) = tokio::sync::watch::channel(());
         let mut drain = Vec::new();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let activity = (!once).then(|| trim::Activity::new(rt.handle()));
         for acct in cfg.mail_accounts() {
             if let Err(e) = store.check_graph_cache(acct) {
                 let _ = ev.send(Event::Error(format!("{e:#}")));
@@ -124,7 +132,11 @@ impl Engine {
             }
             let (cmd_tx, cmd_rx) = unbounded_channel();
             let (kick_tx, kick_rx) = unbounded_channel();
-            let ctx = Ctx { acct: acct.clone(), paths: paths.clone(), ev: ev.clone(), network: network.clone() };
+            let ctx = Ctx {
+                acct: acct.clone(), paths: paths.clone(), ev: ev.clone(), network: network.clone(),
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                activity: activity.clone(),
+            };
             if acct.receives_graph() {
                 rt.spawn(crate::graph_inbox::syncer(ctx.clone(), kick_rx, once));
                 if !once {
@@ -185,7 +197,11 @@ impl Engine {
             drain.push(rt.spawn(local::worker(mailbox.clone(), paths.clone(), ev.clone(), commands, kicks, once)));
             accounts.insert(mailbox.name.clone(), Handles { cmd, kick });
         }
-        Ok(Self { rt: Some(rt), accounts, rewatch, stop, drain, profile: Some(profile) })
+        Ok(Self {
+            rt: Some(rt), accounts, rewatch, stop, drain, profile: Some(profile),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            activity,
+        })
     }
 
     /// Called on a blocking worker before replacing a running engine. Stop
@@ -221,6 +237,14 @@ impl Engine {
         let _ = self.rewatch.send(());
     }
 
+    /// Defer returning unused heap pages until message browsing goes quiet.
+    pub fn browsed(&self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(activity) = &self.activity {
+            activity.browsed();
+        }
+    }
+
     pub fn sync_now(&self) {
         for h in self.accounts.values() {
             let _ = h.kick.send(Kick::All);
@@ -252,6 +276,8 @@ impl Drop for Engine {
 
 #[derive(Clone)]
 pub(crate) struct Ctx {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    activity: Option<trim::Activity>,
     pub(crate) network: Network,
     pub(crate) acct: Account,
     pub(crate) paths: Paths,
@@ -259,6 +285,15 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    pub(crate) fn downloaded(&self, messages: usize, bytes: usize) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(activity) = &self.activity {
+            activity.downloaded(messages, bytes);
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = (messages, bytes);
+    }
+
     /// User actions requiring a server response cannot be acknowledged offline.
     pub(crate) fn offline_command(&self, store: &Store, cmd: &Cmd) -> bool {
         if self.network.online() { return false; }
@@ -1571,6 +1606,7 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
             finish(store, requested, h.await??)?;
             ctx.send(Event::Changed(fid));
         }
+        ctx.downloaded(bodies.len(), bodies.iter().map(|(_, raw, _)| raw.len()).sum());
         handled += batch.len();
         let paths = ctx.paths.clone();
         writer = Some((batch, tokio::task::spawn_blocking(move || store_batch(&paths, fid, bodies))));
@@ -1591,6 +1627,7 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
     let mut link: Option<Link> = None;
     let mut connection = ctx.network.subscribe();
     while let Some(cmd) = rx.recv().await {
+        if let Cmd::BatchEnd(done) = cmd { let _ = done.send(()); continue; }
         if connection.has_changed().unwrap_or(false) {
             link = None;
             connection.borrow_and_update();
@@ -1639,12 +1676,13 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
                 let _ = kick.send(Kick::All);
                 continue;
             }
-            Cmd::Act { id, target } => {
+            Cmd::Act { id, source, target } => {
                 let fid = store.folder_of(id).ok().flatten();
                 let r = async {
                     if link.is_none() {
                         link = Some(Link::open(&ctx).await?);
                     }
+                    anyhow::ensure!(store.folder_of(id)? == Some(source), "Message changed folders before move");
                     crate::actions::apply(link.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target).await
                 }
                 .await;
@@ -1701,7 +1739,7 @@ pub(crate) async fn finish_compose(
 async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd) -> Result<()> {
     let id = match cmd {
         Cmd::FetchBody(id) | Cmd::Complete(id) | Cmd::SetFlag { id, .. } | Cmd::SetKeyword { id, .. } => *id,
-        Cmd::Compose { .. } | Cmd::Act { .. } | Cmd::ServerSearch(_) | Cmd::Folder(_) | Cmd::Transmit(_) => return Ok(()),
+        Cmd::BatchEnd(_) | Cmd::Compose { .. } | Cmd::Act { .. } | Cmd::ServerSearch(_) | Cmd::Folder(_) | Cmd::Transmit(_) => return Ok(()),
     };
     let Some(loc) = store.location(id)? else { return Ok(()) };
     let fid = store.folder_of(id)?.unwrap_or_default();
@@ -1747,7 +1785,7 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
             l.store_keywords(&loc.folder, &[loc.uid], add, rem).await?;
             store.mark_keywords_synced(fid, &[loc.uid])?;
         }
-        Cmd::Compose { .. } | Cmd::Act { .. } | Cmd::ServerSearch(_) | Cmd::Folder(_) | Cmd::Transmit(_) => {}
+        Cmd::BatchEnd(_) | Cmd::Compose { .. } | Cmd::Act { .. } | Cmd::ServerSearch(_) | Cmd::Folder(_) | Cmd::Transmit(_) => {}
     }
     Ok(())
 }
