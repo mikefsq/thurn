@@ -1,6 +1,8 @@
 //! Account configuration, connection tests, local data removal, and encrypted import and
 //! export. Configuration edits preserve comments.
 
+pub mod credentials;
+
 use crate::Paths;
 use crate::config::{Account, Config, Security};
 use anyhow::{Context, Result, bail};
@@ -37,8 +39,10 @@ pub struct PresetServices {
 
 #[derive(Clone, Debug, Default)]
 pub struct Spec {
+    /// User-visible account label. Creation generates the storage key separately.
     pub name: String,
     pub email: String,
+    /// Sender name for the first identity (the CLI --display-name option).
     pub display_name: Option<String>,
     /// JMAP discovery base; mutually exclusive with IMAP.
     pub jmap_url: Option<String>,
@@ -142,7 +146,8 @@ impl Spec {
             Security::Starttls => "starttls",
             Security::Plain => "plain",
         };
-        let mut t = format!("\n[[account]]\nname = {}\n", q(&self.name));
+        let key = uuid::Uuid::new_v4().to_string();
+        let mut t = format!("\n[[account]]\nid = \"{}\"\ndisplay_name = {}\n", key, q(self.name.trim()));
         if let Some(services) = self.preset_services {
             anyhow::ensure!(matches!(self.oauth, Some((crate::config::Provider::Microsoft | crate::config::Provider::Google, _))), "Sign in with the provider to use its contacts or calendars.");
             anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars, "Choose Mail, Contacts, or Calendars.");
@@ -197,7 +202,8 @@ impl Spec {
                 t += "enabled = false\n";
             }
             if section == "cal" && !self.calendar_mail_accounts.is_empty() {
-                let accounts: toml_edit::Array = self.calendar_mail_accounts.iter().map(String::as_str).collect();
+                let accounts: toml_edit::Array = self.calendar_mail_accounts.iter()
+                    .map(|n| if n == &self.name { key.as_str() } else { n.as_str() }).collect();
                 t += &format!("mail_accounts = {accounts}\n");
             }
         }
@@ -251,13 +257,13 @@ fn read_config_text(path: &Path) -> Result<String> {
     }
 }
 
-fn validate_text(text: &str) -> Result<Config> {
+pub(crate) fn validate_text(text: &str) -> Result<Config> {
     let cfg: Config = toml::from_str(text).context("the resulting config would be invalid")?;
     Config::validate(&cfg)?;
     Ok(cfg)
 }
 
-fn write_config(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
     stage(path, text.as_bytes())?.persist(path)?;
     Ok(())
 }
@@ -293,18 +299,22 @@ pub enum Value {
     Remove,
 }
 
+pub(crate) fn account_key(table: &toml_edit::Table) -> Option<&str> {
+    table.get("id").or_else(|| table.get("name"))?.as_str()
+}
+
 /// An empty account name selects top-level preferences.
-fn find_account<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> Result<&'a mut toml_edit::Table> {
+pub(crate) fn find_account<'a>(doc: &'a mut toml_edit::DocumentMut, name: &str) -> Result<&'a mut toml_edit::Table> {
     if name.is_empty() {
         return Ok(doc.as_table_mut());
     }
     let list = ["account", "dav", "local"]
         .into_iter()
-        .find(|k| doc.get(k).and_then(|a| a.as_array_of_tables()).is_some_and(|a| a.iter().any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))))
+        .find(|k| doc.get(k).and_then(|a| a.as_array_of_tables()).is_some_and(|a| a.iter().any(|t| account_key(t) == Some(name))))
         .with_context(|| format!("no account named {name:?}"))?;
     doc.get_mut(list)
         .and_then(|a| a.as_array_of_tables_mut())
-        .and_then(|a| a.iter_mut().find(|t| t.get("name").and_then(|n| n.as_str()) == Some(name)))
+        .and_then(|a| a.iter_mut().find(|t| account_key(t) == Some(name)))
         .with_context(|| format!("no account named {name:?}"))
 }
 
@@ -346,7 +356,8 @@ pub fn create_local(paths: &Paths, name: &str, directory: &Path) -> Result<Confi
 fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Result<Config> {
     let mut doc: toml_edit::DocumentMut = read_config_text(&paths.config_file)?.parse()?;
     let mut table = toml_edit::Table::new();
-    table["name"] = toml_edit::value(name.trim());
+    table["id"] = toml_edit::value(uuid::Uuid::new_v4().to_string());
+    table["display_name"] = toml_edit::value(name.trim());
     table["path"] = toml_edit::value(path.to_str().context("Maildir path must be UTF-8")?);
     doc.entry("local").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()))
         .as_array_of_tables_mut().context("expected [[local]]")?.push(table);
@@ -387,7 +398,8 @@ pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
     let text = read_config_text(config_file)?;
     let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
     let mut t = toml_edit::Table::new();
-    t["name"] = toml_edit::value(spec.name.trim());
+    t["id"] = toml_edit::value(uuid::Uuid::new_v4().to_string());
+    t["display_name"] = toml_edit::value(spec.name.trim());
     t["kind"] = toml_edit::value(spec.kind.as_str());
     t["url"] = toml_edit::value(spec.url.trim());
     t["user"] = toml_edit::value(spec.user.trim());
@@ -410,7 +422,10 @@ pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
     }
     let cfg = check_and_write(config_file, &doc.to_string())?;
     match spec.password.as_deref().filter(|p| !p.is_empty() && spec.password_cmd.as_deref().is_none_or(str::is_empty)) {
-        Some(pw) => into_keyring(config_file, spec.name.trim(), pw, &["password"], cfg),
+        Some(pw) => {
+            let key = cfg.dav.last().unwrap().name.clone();
+            into_keyring(config_file, &key, pw, &["password"], cfg)
+        }
         None => Ok(cfg),
     }
 }
@@ -422,6 +437,12 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
     let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
     let acct = find_account(&mut doc, account)?;
     for (path, value) in edits {
+        if !account.is_empty() {
+            anyhow::ensure!(!matches!(path.as_slice(), ["name"] | ["id"] | ["maildir_name"]), "Use the Maildir rename action to change storage");
+            if path.as_slice() == ["display_name"] {
+                anyhow::ensure!(matches!(value, Value::Str(v) if !v.trim().is_empty()), "Enter an account display name");
+            }
+        }
         let (last, parents) = path.split_last().context("empty setting path")?;
         // A numeric path segment selects an entry in a TOML array of tables.
         let mut table: &mut toml_edit::Table = acct;
@@ -823,7 +844,7 @@ pub fn remove_identity(config_file: &Path, account: &str, index: usize) -> Resul
 fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
     let text = read_config_text(config_file)?;
     let existing: Config = toml::from_str(&text).context("the current config doesn't parse; fix it first")?;
-    if existing.accounts.iter().any(|a| a.name == spec.name) {
+    if existing.account_key(spec.name.trim()).is_ok() {
         bail!("an account named {:?} already exists", spec.name);
     }
     let mut text = text;
@@ -839,7 +860,7 @@ fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
 /// Keep any new OAuth grant in memory until the user finishes adding the account.
 pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crate::oauth::Token>> {
     let cfg = validate_text(&with_new_account(&paths.config_file, spec)?)?;
-    let acct = cfg.account(&spec.name)?;
+    let acct = cfg.accounts.last().context("Missing new account")?;
     if matches!(&acct.auth, crate::config::Auth::Oauth2 { .. }) {
         let signin = crate::oauth::begin(acct, false, &cfg)?;
         anyhow::ensure!(!signin.paste, "Calendar setup requires a loopback sign-in");
@@ -858,7 +879,10 @@ pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
     let text = with_new_account(config_file, spec)?;
     let cfg = check_and_write(config_file, &text)?;
     match spec.password.as_deref().filter(|_| spec.oauth.is_none() && spec.password_cmd.is_none()) {
-        Some(pw) => into_keyring(config_file, &spec.name, pw, &["auth", if spec.api_token { "token" } else { "password" }], cfg),
+        Some(pw) => {
+            let key = cfg.accounts.last().unwrap().name.clone();
+            into_keyring(config_file, &key, pw, &["auth", if spec.api_token { "token" } else { "password" }], cfg)
+        }
         None => Ok(cfg),
     }
 }
@@ -899,21 +923,23 @@ fn into_keyring(config_file: &Path, name: &str, pw: &str, path: &[&str], written
     Ok(written)
 }
 
-/// Preserve comments outside the removed account.
-pub fn remove(config_file: &Path, name: &str) -> Result<Config> {
-    check_and_write(config_file, &without_account(config_file, name)?)
+// Configuration-only helper for TOML editing tests. Actual removal must also
+// clear the index and saved sign-ins through remove_account.
+#[cfg(test)]
+fn remove(config_file: &Path, name: &str) -> Result<Config> {
+    let cfg = Config::load_for_setup(config_file)?;
+    check_and_write(config_file, &without_account_text(&read_config_text(config_file)?, cfg.account_key(name)?)?)
 }
 
-fn without_account(config_file: &Path, name: &str) -> Result<String> {
-    let text = read_config_text(config_file)?;
+pub(crate) fn without_account_text(text: &str, name: &str) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
     let list = ["account", "dav", "local"].into_iter().find(|key| doc.get(key).and_then(|a| a.as_array_of_tables())
-        .is_some_and(|a| a.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))))
+        .is_some_and(|a| a.iter().any(|t| account_key(t) == Some(name))))
         .context("account not found")?;
     let accounts = doc.get_mut(list).and_then(|i| i.as_array_of_tables_mut()).context("no accounts in the config")?;
     let idx = accounts
         .iter()
-        .position(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        .position(|t| account_key(t) == Some(name))
         .with_context(|| format!("no account named {name:?}"))?;
     // Comments above a [[account]] header belong to that table in toml_edit;
     // keep them by handing them to the next block (or the end of the file).
@@ -1217,73 +1243,22 @@ pub fn move_passwords_to_keyring(config_file: &Path) -> Result<Vec<String>> {
     Ok(moved)
 }
 
-/// Remove an account and optionally purge its data. Mail accounts return their configured Maildir path.
-pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config, Option<std::path::PathBuf>)> {
-    let text = without_account(&paths.config_file, name)?;
+/// Remove the account, its index and saved credentials. Purge additionally
+/// deletes the managed Maildir. Attached archives always stay on disk.
+pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config, Option<std::path::PathBuf>, Option<&'static str>)> {
+    let profile = crate::store::verify::profile_lock(paths)?;
+    profile.try_lock().context("Another Thurn process is using this profile. Stop syncing there before removing an account.")?;
+    let original = read_config_text(&paths.config_file)?;
+    let cfg = validate_text(&original)?;
+    let local = cfg.local.iter().any(|l| l.name == name);
+    let purge = purge && !local;
+    let text = without_account_text(&original, name)?;
     let remaining = validate_text(&text)?;
-    if Config::load_for_setup(&paths.config_file)?.local.iter().any(|l| l.name == name) {
-        let store = crate::store::Store::open_index(paths, false)?;
-        let _lock = crate::store::lock_account(&paths.data_dir, name)?.context("Maildir is being indexed. Try removing the account again when it finishes.")?;
-        store.transaction(|s| {
-            s.forget_account(name)?;
-            write_config(&paths.config_file, &text)
-        })?;
-        return Ok((remaining, None));
-    }
-    let roots = paths.read_mail_roots()?;
-    let account_dir = |name: &str| {
-        roots.get(name).map(|root| root.join(crate::maildir::folder_dir(name, "INBOX", None).parent().unwrap()))
-    };
-    let dir = account_dir(name);
-    if purge {
-        let names = token_names_to_remove(name, &remaining);
-        if names.iter().any(|n| Path::new(n).file_name() != Some(std::ffi::OsStr::new(n))) {
-            bail!("invalid token filename for {name:?}");
-        }
-        if let Some(dir) = &dir {
-            crate::store::local::protect_archives(dir, &remaining.local)?;
-            for account in &remaining.accounts {
-                let Some(other) = account_dir(&account.name) else { continue };
-                if crate::store::local::overlaps(dir, &other)? {
-                    bail!("cannot purge {} because it overlaps the Maildir for {:?}", dir.display(), account.name);
-                }
-            }
-        }
-        // Opening the store can relocate a Maildir. Check the deletion boundary first.
-        let store = crate::store::Store::open(paths)?;
-        store.purge_outbox(paths, name)?;
-        if let Some(dir) = &dir {
-            match std::fs::remove_dir_all(dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        store.drop_books(name, &[])?;
-        store.drop_calendars(name, &[])?;
-        store.forget_account(name)?;
-        for filename in &names {
-            match std::fs::remove_file(paths.tokens().join(filename)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        if let Err(e) = crate::secrets::delete_account(name, &names) {
-            log::warn!("{name}: keyring: {e:#}");
-        }
-    } else {
-        // Cancel pending sends before an account name can be reused.
-        crate::store::Store::open_index(paths, false)?.cancel_schedules(name)?;
-    }
-    write_config(&paths.config_file, &text)?;
-    Ok((remaining, dir))
-}
-
-fn token_names_to_remove(account: &str, remaining: &Config) -> Vec<String> {
-    let keep: std::collections::HashSet<_> = remaining.accounts.iter().map(|a| &a.name)
-        .chain(remaining.dav.iter().map(|d| &d.name))
-        .flat_map(|n| token_stems(n))
-        .collect();
-    token_stems(account).into_iter().filter(|n| !keep.contains(n)).map(|n| format!("{n}.json")).collect()
+    // Check configuration writability before committing the removal.
+    drop(stage(&paths.config_file, text.as_bytes())?);
+    let dir = paths.mail_locations()?.0.remove(name);
+    let warning = crate::store::deletion::remove(paths, name, &original, &text, local, purge)?;
+    Ok((remaining, dir, warning))
 }
 
 fn token_stems(account: &str) -> [String; 8] {
@@ -1423,6 +1398,9 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
         };
         tokens.push((path, incoming, backup));
     }
+    // Check for archive conflicts and initialize fresh named roots before
+    // installing credentials or publishing the new configuration.
+    crate::store::rename::restore_maildirs(paths, &cfg)?;
     let mut installed = Vec::new();
     let mut keyring = Vec::new();
     let install = || -> Result<(Config, Vec<String>)> {
@@ -1748,7 +1726,7 @@ mod tests {
             spec.set_jmap_services(native, contacts, calendars).unwrap();
             add(&paths.config_file, &spec).unwrap();
             let cfg = Config::load(&paths.config_file).unwrap();
-            let account = cfg.account("work").unwrap();
+            let account = cfg.account(cfg.account_key("work").unwrap()).unwrap();
             assert_eq!(cfg.mail_accounts().count(), usize::from(!spec.mail_disabled));
             assert_eq!(account.jmap_base(), Some("https://mail.example.org"));
             assert_eq!(account.jmap_contacts(), native);
@@ -1756,7 +1734,7 @@ mod tests {
             assert_eq!(!crate::addressbook::accounts(&cfg).is_empty(), contacts);
             assert_eq!(!crate::calendar::accounts(&cfg).is_empty(), calendars);
             assert_eq!(account.cal.as_ref().and_then(|c| c.url.as_deref()), calendars.then_some("https://calendar.example.org/"));
-            assert_eq!(account.cal.as_ref().is_some_and(|c| c.mail_accounts == ["work"]), calendars);
+            assert_eq!(account.cal.as_ref().is_some_and(|c| c.mail_accounts == [account.name.as_str()]), calendars);
             std::fs::remove_dir_all(paths.config_file.parent().unwrap()).unwrap();
         }
     }
@@ -1842,7 +1820,7 @@ mod tests {
             carddav_url: Some("https://carddav.fastmail.com".into()), ..Default::default() };
         s.apply_preset(Preset::Fastmail, None).unwrap();
         let cfg = validate_text(&s.to_toml().unwrap()).unwrap();
-        let a = cfg.account("fm").unwrap();
+        let a = cfg.account(cfg.account_key("fm").unwrap()).unwrap();
         assert!(a.fastmail_server() && a.is_jmap() && a.smtp.is_none());
         assert!(a.cal.is_some() && a.dav.is_some() && !a.jmap_contacts());
         assert!(matches!(a.auth, crate::config::Auth::Oauth2 { provider: crate::config::Provider::Fastmail, .. }));
@@ -1910,13 +1888,14 @@ mod tests {
         assert!(add(&p.config_file, &s).is_err(), "duplicate name refused");
 
         let before = std::fs::read_to_string(&p.config_file).unwrap();
-        let with_rule = format!("{before}\n[[rule]]\nname = 'home only'\nwhen = 'is:unread'\naccount = 'home'\nmark_read = true\n");
+        let home = cfg.account_key("home").unwrap();
+        let with_rule = format!("{before}\n[[rule]]\nname = 'home only'\nwhen = 'is:unread'\naccount = '{home}'\nmark_read = true\n");
         std::fs::write(&p.config_file, &with_rule).unwrap();
         assert!(remove(&p.config_file, "home").unwrap_err().to_string().contains("home only"));
         assert_eq!(std::fs::read_to_string(&p.config_file).unwrap(), with_rule);
         std::fs::write(&p.config_file, &before).unwrap();
         let cfg = remove(&p.config_file, "home").unwrap();
-        assert_eq!(cfg.accounts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["work"]);
+        assert_eq!(cfg.accounts.iter().map(|a| a.label()).collect::<Vec<_>>(), ["work"]);
         let text = std::fs::read_to_string(&p.config_file).unwrap();
         assert!(text.contains("# thurn configuration"), "comments kept");
         let comments = |t: &str| t.lines().filter(|l| l.trim_start().starts_with('#')).count();
@@ -1955,10 +1934,75 @@ mod tests {
     }
 
     #[test]
+    fn display_names_do_not_control_cache_identity() -> Result<()> {
+        let p = tmp("account-id");
+        let mut spec = Spec { name: "Personal".into(), email: "me@example.org".into(),
+            display_name: Some("Sender".into()), imap_host: "imap.example.org".into(),
+            password_cmd: Some("dummy".into()), ..Default::default() };
+        let cfg = add(&p.config_file, &spec)?;
+        let key = cfg.account_key("Personal")?;
+        assert_eq!(uuid::Uuid::parse_str(key)?.get_version_num(), 4);
+        let store = crate::store::Store::open(&p)?;
+        let inbox = store.upsert_folder(key, "INBOX", None, Some("inbox"), true)?;
+        store.set_state(key, "sync", Some("first"))?;
+        let rename = |key: &str| update(&p.config_file, key, &[(vec!["display_name"], Value::Str("Private".into()))]);
+        let renamed = rename(key)?;
+        assert_eq!(renamed.resolve_search("account:Private"), format!("account:\"{key}\""));
+        assert_eq!(renamed.account_key("Private")?, key);
+        assert_eq!(renamed.account(key)?.identities[0].name.as_deref(), Some("Sender"));
+        assert_eq!(store.folder_named(renamed.account_key("Private")?, "INBOX")?, Some(inbox));
+        for field in ["name", "id"] {
+            assert!(update(&p.config_file, key, &[(vec![field], Value::Str("change".into()))]).is_err());
+        }
+        remove_account(&p, key, false)?;
+        spec.name = "Private".into();
+        let fresh = add(&p.config_file, &spec)?;
+        let new_key = fresh.account_key("Private")?;
+        assert_ne!(new_key, key);
+        assert!(fresh.account(key).is_err());
+        assert!(store.folder_named(new_key, "INBOX")?.is_none());
+        assert!(store.state(new_key, "sync")?.is_none());
+        assert!(store.state(key, "sync")?.is_none());
+        assert!(store.folder_named(key, "INBOX")?.is_none());
+        let legacy = legacy_account(&spec);
+        check_and_write(&p.config_file, &legacy)?;
+        let legacy_id = crate::config::account_id("Private").to_string();
+        update(&p.config_file, "Private", &[(vec!["display_name"], Value::Str("Home".into()))])?;
+        let cfg = Config::load(&p.config_file)?;
+        assert_eq!(cfg.account_key(&legacy_id)?, "Private");
+        assert_eq!(cfg.account_key("Home")?, "Private");
+        update(&p.config_file, "Private", &[(vec!["display_name"], Value::Str("New label".into()))])?;
+        let cfg = Config::load(&p.config_file)?;
+        assert_eq!(cfg.resolve_search("account:\"New label\""), "account:\"Private\"");
+        // Removing a pre-UUID profile must not make its storage key available to a new account.
+        store.set_state("Private", "sync", Some("legacy"))?;
+        write_private(&p.tokens().join("Private.json"), b"legacy-token")?;
+        remove_account(&p, "Private", false)?;
+        assert!(store.state("Private", "sync")?.is_none());
+        let recreated = add(&p.config_file, &spec)?;
+        let key = recreated.account_key("Private")?;
+        assert_ne!(key, "Private");
+        assert!(store.state(key, "sync")?.is_none());
+        assert!(!p.tokens().join(format!("{key}.json")).exists());
+        assert!(!p.tokens().join("Private.json").exists());
+        Ok(())
+    }
+
+    fn legacy_account(spec: &Spec) -> String {
+        let text = spec.to_toml().unwrap();
+        let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let table = doc["account"][0].as_table_mut().unwrap();
+        table.remove("id");
+        table.remove("display_name");
+        table["name"] = toml_edit::value(&spec.name);
+        doc.to_string()
+    }
+
+    #[test]
     fn restore_skips_tokens_the_backup_has_no_account_for() {
         let p = tmp("restore-stale-token");
         let spec = Spec { name: "home".into(), email: "a@x.example".into(), imap_host: "h".into(), password: Some("test".into()), ..Default::default() };
-        add(&p.config_file, &spec).unwrap();
+        check_and_write(&p.config_file, &legacy_account(&spec)).unwrap();
         let config = std::fs::read_to_string(&p.config_file).unwrap();
         // Legacy exports may include tokens for accounts already removed.
         let bundle = Bundle {
@@ -1979,7 +2023,7 @@ mod tests {
     fn restore_validates_the_bundle_before_replacing_live_files() {
         let p = tmp("restore-validation");
         let spec = Spec { name: "home".into(), email: "a@x.example".into(), imap_host: "h".into(), password: Some("test".into()), ..Default::default() };
-        add(&p.config_file, &spec).unwrap();
+        check_and_write(&p.config_file, &legacy_account(&spec)).unwrap();
         let original = std::fs::read_to_string(&p.config_file).unwrap();
         write_private(&p.tokens().join("home.json"), b"existing").unwrap();
         let bundle = || Bundle {
@@ -1996,7 +2040,7 @@ mod tests {
         invalid.config = "account = 'invalid'".into();
         assert!(restore_bundle(&p, invalid, true).is_err());
         let mut ambiguous = bundle();
-        ambiguous.config += &Spec { name: "home.graph-s".into(), ..spec }.to_toml().unwrap();
+        ambiguous.config += &legacy_account(&Spec { name: "home.graph-s".into(), ..spec });
         ambiguous.tokens.insert("home.graph-s".into(), String::new());
         assert!(restore_bundle(&p, ambiguous, true).is_err());
         let mut blocked = bundle();
@@ -2013,8 +2057,8 @@ mod tests {
         // Use a long sentinel to avoid accidental matches in ciphertext.
         let secret = "plaintext-password-must-not-appear-0f3a9c";
         let s = Spec { name: "a".into(), email: "a@x.example".into(), imap_host: "h".into(), password: Some(secret.into()), ..Default::default() };
-        add(&p.config_file, &s).unwrap();
-        write_private(&p.tokens().join("a.json"), b"{\"t\":1}").unwrap();
+        let key = add(&p.config_file, &s).unwrap().accounts[0].name.clone();
+        write_private(&p.tokens().join(format!("{key}.json")), b"{\"t\":1}").unwrap();
         let file = p.data_dir.join("bundle.age");
         assert_eq!(export(&p, &file, "correct horse").unwrap(), 1);
         assert!(!std::fs::read(&file).unwrap().windows(secret.len()).any(|w| w == secret.as_bytes()), "encrypted");
@@ -2022,8 +2066,9 @@ mod tests {
         let q = tmp("import");
         assert!(import(&q, &file, "wrong", false).is_err());
         let (cfg, _) = import(&q, &file, "correct horse", false).unwrap();
-        assert_eq!(cfg.accounts[0].name, "a");
-        assert_eq!(std::fs::read_to_string(q.tokens().join("a.json")).unwrap(), "{\"t\":1}");
+        assert_eq!(cfg.accounts[0].name, key);
+        assert_eq!(cfg.accounts[0].label(), "a");
+        assert_eq!(std::fs::read_to_string(q.tokens().join(format!("{key}.json"))).unwrap(), "{\"t\":1}");
         assert!(import(&q, &file, "correct horse", false).is_err(), "no silent overwrite");
         import(&q, &file, "correct horse", true).unwrap();
         assert!(q.config_file.with_extension("toml.bak").exists());

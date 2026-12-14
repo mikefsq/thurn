@@ -49,7 +49,11 @@ pub struct Config {
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalMailbox {
+    /// Immutable storage key. Old profiles retain their original name as a
+    /// storage alias so their Maildir, tokens and sync state stay in place.
+    #[serde(alias = "id")]
     pub name: String,
+    pub display_name: Option<String>,
     pub path: std::path::PathBuf,
 }
 
@@ -240,26 +244,78 @@ pub fn default_tags() -> Vec<Tag> {
         .collect()
 }
 
+/// Internal owner of calendars and address books stored only on this device.
+/// It must never be used as a sync account or a credential key.
+pub const LOCAL_PIM: &str = "#local-pim";
+
+/// New storage keys are random UUIDs. Give legacy keys a stable UUID without
+/// renaming files or moving credentials. Display labels never enter this mapping.
+pub fn account_id(key: &str) -> uuid::Uuid {
+    uuid::Uuid::try_parse(key).ok().filter(|id| id.to_string() == key)
+        .unwrap_or_else(|| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, format!("thurn:account:{key}").as_bytes()))
+}
+
+impl Config {
+    fn account_labels(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.accounts.iter().map(|a| (a.name.as_str(), a.label()))
+            .chain(self.dav.iter().map(|d| (d.name.as_str(), d.display_name.as_deref().unwrap_or(&d.name))))
+            .chain(self.local.iter().map(|l| (l.name.as_str(), l.display_name.as_deref().unwrap_or(&l.name))))
+    }
+
+    pub fn account_label<'a>(&'a self, key: &'a str) -> &'a str {
+        if key == LOCAL_PIM { return "On this computer"; }
+        self.account_labels().find(|(k, _)| *k == key).map_or(key, |(_, label)| label)
+    }
+
+    /// Resolve a user selection only at the UI/CLI boundary. Stored references
+    /// must always use exact keys, including references to removed accounts.
+    pub fn account_key<'a>(&'a self, input: &str) -> Result<&'a str> {
+        let id = uuid::Uuid::try_parse(input).ok().filter(|id| id.to_string() == input);
+        self.account_labels().find(|(key, label)| *label == input || *key == input
+            || id.is_some_and(|id| account_id(key) == id)).map(|(key, _)| key)
+            .with_context(|| format!("no account named {input:?}"))
+    }
+}
+
+impl Account {
+    pub fn maildir_leaf(&self) -> std::path::PathBuf {
+        self.maildir_name.as_deref().map(std::path::PathBuf::from)
+            .unwrap_or_else(|| crate::maildir::account_dir(&self.name))
+    }
+
+    pub fn label(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.name)
+    }
+}
+
 impl Config {
     /// The tags in use (configured, or the defaults).
     pub fn tags(&self) -> Vec<Tag> {
         if self.tags.is_empty() { default_tags() } else { self.tags.clone() }
     }
 
-    /// Resolve tag names to server keywords, such as tag:Work to tag:$label2.
-    pub fn resolve_tags(&self, query: &str) -> String {
+    /// Resolve user-entered filters before handing a query to SQLite.
+    pub fn resolve_search(&self, query: &str) -> String {
+        self.resolve_search_with(query, |_| None)
+    }
+
+    pub fn resolve_search_with<'a>(&'a self, query: &str, renamed: impl Fn(&str) -> Option<&'a str>) -> String {
         let tags = self.tags();
-        query
-            .split(' ')
-            .map(|w| match w.strip_prefix("tag:") {
-                Some(n) => match tags.iter().find(|t| t.name.replace(' ', "").eq_ignore_ascii_case(&n.replace('"', ""))) {
-                    Some(t) => format!("tag:{}", t.keyword()),
-                    None => w.to_string(),
-                },
-                None => w.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+        crate::search::tokens(query).into_iter().map(|word| {
+            if let Some((kind, value)) = word.split_once(':') {
+                let name = value.trim_matches('"');
+                if kind.eq_ignore_ascii_case("account") {
+                    if let Some(key) = renamed(name).or_else(|| self.account_key(name).ok()) {
+                        return format!("account:\"{key}\"");
+                    }
+                } else if kind.eq_ignore_ascii_case("tag")
+                    && let Some(t) = tags.iter().find(|t| t.name.eq_ignore_ascii_case(name) || t.name.replace(' ', "").eq_ignore_ascii_case(name))
+                {
+                    return format!("tag:{}", t.keyword());
+                }
+            }
+            word
+        }).collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -405,12 +461,19 @@ impl Config {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Account {
+    /// Immutable storage key. Old profiles retain their original name as a
+    /// storage alias so their Maildir, tokens and sync state stay in place.
+    #[serde(alias = "id")]
     pub name: String,
+    pub display_name: Option<String>,
     #[serde(default = "yes")]
     pub mail_enabled: bool,
+    /// Maildir ownership passed to a separate local archive. Keep PIM credentials.
+    #[serde(default)]
+    pub mail_archived: bool,
     /// The addresses this account sends and receives as. The first one is
     /// the default From address.
     #[serde(rename = "identity")]
@@ -440,13 +503,15 @@ pub struct Account {
     pub cal: Option<Dav>,
     /// Parent directory for the account's Maildir. Each account has a named subdirectory.
     /// Defaults to ~/.local/share/thurn/mail under the standard data path. Changing this
-    /// setting moves the mail on the next startup.
+    /// setting moves the mail when the store reopens.
     pub mail_dir: Option<String>,
+    /// A renamed directory on disk. The account and credential keys stay fixed.
+    pub maildir_name: Option<String>,
     /// `[account.graph]`: Microsoft 365 mail through Microsoft Graph.
     pub graph: Option<GraphMail>,
 }
 
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GraphMail {
     /// Receive Microsoft 365 mail through Graph. Older accounts default to IMAP.
@@ -462,7 +527,7 @@ pub struct GraphMail {
 /// `[account.dav]`. With nothing set: Fastmail and Google are known, other
 /// servers are found from the mail server's /.well-known/carddav; signs in
 /// with the account's own password or OAuth token.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Dav {
     /// Sync this address book using the mail account’s JMAP Contacts capability.
@@ -489,14 +554,18 @@ pub struct Dav {
 }
 
 /// Configure a standalone CardDAV or CalDAV service independently of mail accounts.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct DavAccount {
     /// Additional destinations for this service's credentials, for example
     /// `allowed_origins = ["https://dav-storage.example.org:8443"]`.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// Immutable storage key. Old profiles retain their original name as a
+    /// storage alias so their Maildir, tokens and sync state stay in place.
+    #[serde(alias = "id")]
     pub name: String,
+    pub display_name: Option<String>,
     /// "carddav" or "caldav"
     pub kind: DavKind,
     /// Server URL (any URL on the server: the rest is found from there).
@@ -549,7 +618,7 @@ impl DavAccount {
 
 /// `[account.folders]`: server folder names for the standard roles, when
 /// the server doesn't mark them (or marks the wrong ones). Unset = detected.
-#[derive(Deserialize, Clone, Debug, Default)]
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FolderRoles {
     pub inbox: Option<String>,
@@ -589,7 +658,7 @@ impl FolderRoles {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     /// `me@example.com`, or a pattern like `*@me.anonaddy.me` for alias
@@ -751,7 +820,7 @@ impl Account {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Jmap {
     /// Server base URL; the session is found at <url>/.well-known/jmap
@@ -760,7 +829,7 @@ pub struct Jmap {
     pub user: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Imap {
     pub host: String,
@@ -770,7 +839,7 @@ pub struct Imap {
     pub user: String,
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Smtp {
     pub host: String,
@@ -833,7 +902,7 @@ impl Imap {
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "method", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Auth {
     Password {
@@ -873,7 +942,7 @@ pub enum Provider {
 }
 
 /// Limit remote queries to the configured retention window.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct SyncPolicy {
     /// Age range for listing message headers.
@@ -1021,7 +1090,11 @@ fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
 pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per mailbox.
 
 # [[account]]
-# name = "home"                       # Account label in the folder pane
+# Use Add Account or thurn-cli account add to generate a fresh ID.
+# Keep the id (or legacy name) unchanged. It identifies local mail and credentials.
+# To rename an account, edit display_name. The sender's name is under account.identity.
+# name = "home"                       # Legacy storage key
+# display_name = "Home"
 # mail_dir = "/mnt/data/mail"          # Maildir location (default: mail/ in the data directory)
 #
 # [[account.identity]]                # One block per address. The first is the default sender.
@@ -1063,7 +1136,8 @@ pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per ma
 
 # Microsoft 365 with IMAP and SMTP:
 # [[account]]
-# name = "work"
+# name = "work"                       # Legacy storage key
+# display_name = "Work"
 # [[account.identity]]
 # address = "me@company.com"
 # [account.imap]
@@ -1122,6 +1196,9 @@ impl Config {
     /// Validate cross-field configuration constraints.
     pub fn validate(cfg: &Config) -> Result<()> {
         for a in &cfg.accounts {
+            if let Some(leaf) = &a.maildir_name { crate::maildir::validate_name(leaf)?; }
+            anyhow::ensure!(!a.mail_archived || !a.mail_enabled,
+                "Mail was archived for {}. Add a new account to sync mail again.", a.label());
             for (section, dav) in [("dav", &a.dav), ("cal", &a.cal)] {
                 if let Some(dav) = dav {
                     for origin in &dav.allowed_origins {
@@ -1183,10 +1260,19 @@ impl Config {
                 bail!("rule {:?}: move or trash, not both", r.name);
             }
         }
-        let mut names = std::collections::HashSet::new();
-        for n in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)).chain(cfg.local.iter().map(|l| &l.name)) {
-            if !names.insert(n) {
-                bail!("two accounts are named {n:?}");
+        let mut names = std::collections::HashMap::new();
+        let mut ids = std::collections::HashSet::new();
+        for (key, label) in cfg.account_labels() {
+            anyhow::ensure!(key != LOCAL_PIM, "Reserved local storage key");
+            anyhow::ensure!(!key.trim().is_empty() && !key.chars().any(char::is_control), "Invalid account key");
+            anyhow::ensure!(!label.trim().is_empty() && !label.chars().any(char::is_control), "Enter an account display name");
+            let id = account_id(key);
+            anyhow::ensure!(ids.insert(id), "Duplicate account ID {id}");
+            let id_text = id.to_string();
+            for n in [key, label, id_text.as_str()] {
+                if let Some(other) = names.insert(n.to_owned(), key) && other != key {
+                    bail!("two accounts are named {n:?}");
+                }
             }
         }
         for (i, local) in cfg.local.iter().enumerate() {
@@ -1221,6 +1307,7 @@ impl Config {
     /// Whether invitations received by mail account `mail_account` may go
     /// into its own calendars or a calendar account that lists it as an invitation source.
     pub fn calendar_usable_for(&self, mail_account: &str, cal_account: &str) -> bool {
+        if cal_account == LOCAL_PIM && self.account(mail_account).is_ok_and(|a| a.mail_enabled) { return true; }
         if cal_account == mail_account {
             return true;
         }
@@ -1249,28 +1336,31 @@ impl Config {
         (!text.trim().is_empty()).then_some((text, html))
     }
 
-    /// Resolve a calendar or address book to its mail account or standalone DAV account.
+    /// Resolve a collection owner without making local collections sync accounts.
     pub fn pim_account(&self, name: &str) -> Result<Account> {
         if let Ok(a) = self.account(name) {
             return Ok(a.clone());
         }
-        let d = self.dav.iter().find(|d| d.name == name).with_context(|| format!("no account named {name:?}"))?;
-        let settings = d.settings();
+        let d = self.dav.iter().find(|d| d.name == name);
+        anyhow::ensure!(name == LOCAL_PIM || d.is_some(), "no account named {name:?}");
         Ok(Account {
-            name: d.name.clone(),
+            name: name.to_owned(),
+            display_name: Some(self.account_label(name).to_owned()),
             mail_enabled: false,
+            mail_archived: false,
             identities: vec![],
             imap: None,
             jmap: None,
             smtp: None,
-            auth: Auth::Password { password_cmd: d.password_cmd.clone(), password: d.password.clone() },
+            auth: Auth::Password { password_cmd: d.and_then(|d| d.password_cmd.clone()), password: d.and_then(|d| d.password.clone()) },
             sync: Default::default(),
             trusted_auth: None,
             color: None,
             folders: Default::default(),
-            dav: (d.kind == DavKind::Carddav).then(|| settings.clone()),
-            cal: (d.kind == DavKind::Caldav).then_some(settings),
+            dav: d.filter(|d| d.kind == DavKind::Carddav).map(DavAccount::settings),
+            cal: d.filter(|d| d.kind == DavKind::Caldav).map(DavAccount::settings),
             mail_dir: None,
+            maildir_name: None,
             graph: None,
         })
     }

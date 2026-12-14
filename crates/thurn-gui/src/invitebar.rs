@@ -62,8 +62,8 @@ impl Gui {
             b.append(&head);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let raw: Rc<[u8]> = raw.into();
-            for a in &self.cfg.accounts {
-                let button = gtk::Button::with_label(&a.name);
+            for a in &self.cfg().accounts {
+                let button = gtk::Button::with_label(&self.account_label(&a.name));
                 let (gui, bar, name, raw) = (Rc::downgrade(self), b.downgrade(), a.name.clone(), raw.clone());
                 button.connect_clicked(move |_| {
                     if let (Some(gui), Some(bar)) = (gui.upgrade(), bar.upgrade()) {
@@ -195,17 +195,17 @@ impl Gui {
                 let from = if org.is_empty() { String::new() } else { format!(" from <b>{}</b>", glib::markup_escape_text(&org)) };
                 let kind = if inv.method == "REQUEST" { "Invitation" } else { "Event" };
                 head.set_markup(&format!("{kind}{from}: <b>{what}</b> — {}{place}{}", when(&inv), if inv.recurring { " (repeats)" } else { "" }));
-                let me = invite::recipient(&self.cfg, &account, raw, &inv).ok();
+                let me = invite::recipient(&self.cfg(), &account, raw, &inv).ok();
                 // Only writable event calendars can receive an invitation.
-                let cals: Vec<Calendar> = cal::visible_calendars(&self.store, &self.pim_config()).unwrap_or_default().into_iter().filter(|c| invite::eligible(&self.cfg, c, &account)).collect();
+                let cals: Vec<Calendar> = cal::visible_calendars(&self.store, &self.pim_config()).unwrap_or_default().into_iter().filter(|c| invite::eligible(&self.cfg(), c, &account)).collect();
                 if cals.is_empty() {
                     note.set_text("Turn on calendars (Account Settings → Calendar) to add it.");
                 } else {
-                    let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, c.account)).collect();
+                    let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, self.account_label(&c.account))).collect();
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let which = gtk::DropDown::from_strings(&refs);
                     // Prefer the event’s current calendar, then the recipient identity’s calendar, then the last selection.
-                    let for_me = me.as_ref().and_then(|(a, m)| self.cfg.account(a).ok()?.identity(&m.email)?.calendar.clone()).and_then(|want| {
+                    let for_me = me.as_ref().and_then(|(a, m)| self.cfg().account(a).ok()?.identity(&m.email)?.calendar.clone()).and_then(|want| {
                         cals.iter().find(|c| format!("{}/{}", c.account, c.name) == want).or_else(|| cals.iter().find(|c| c.name == want)).map(|c| c.id)
                     });
                     let pick = existing.as_ref().map(|(_, c)| c.id).or(for_me).unwrap_or(LAST_CAL.with(Cell::get));
@@ -243,7 +243,7 @@ impl Gui {
                     if let Some((a, m)) = &me
                         && inv.method == "REQUEST" && inv.attendees.iter().any(|p| p.email.eq_ignore_ascii_case(&m.email))
                     {
-                        lines.push(format!("Adding sends no response. RSVP in the calendar to reply to {} from {} ({a}).", org, m.email));
+                        lines.push(format!("Adding sends no response. RSVP in the calendar to reply to {} from {} ({}).", org, m.email, self.account_label(a)));
                     }
                     if inv.attendees.len() > 1 {
                         lines.push(format!("Invited: {}", inv.attendees.iter().map(|x| format!("{} ({})", x.name.clone().unwrap_or(x.email.clone()), x.status())).collect::<Vec<_>>().join(", ")));

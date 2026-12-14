@@ -43,6 +43,15 @@ impl Entry {
         LETTERS.iter().filter(|(c, _)| self.info.contains(*c)).fold(0, |a, (_, f)| a | f)
     }
 
+    /// The original digest prefix survives an index rebuild, unlike the
+    /// full checksum recomputed when relinking an existing file.
+    pub(crate) fn download_checksum(&self) -> Option<&str> {
+        let (prefix, _) = self.base.split_once(OWN_MARKER)?;
+        let (date, hash) = prefix.split_once('.')?;
+        date.parse::<i64>().ok()?;
+        (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+    }
+
     /// Read the server UID embedded at download time.
     pub fn uid(&self) -> Option<u32> {
         let rest = &self.base[self.base.find(",U=")? + 3..];
@@ -207,16 +216,32 @@ pub fn rename(dir: &Path, from: &Entry, to: &Entry) -> std::io::Result<()> {
 }
 
 /// Escape reserved Maildir names and leading dots so clients recognize the path as a folder.
+fn clean(s: &str) -> String {
+    let s: String = s.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
+    match s.as_str() {
+        "" | "." | ".." | "cur" | "new" | "tmp" => format!("{s}_"),
+        _ if s.starts_with('.') => format!("_{s}"),
+        _ => s,
+    }
+}
+
+pub(crate) fn validate_name(leaf: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !leaf.is_empty() && leaf.trim() == leaf && leaf.len() <= 255
+            && !leaf.contains(['/', '\\']) && !leaf.chars().any(char::is_control)
+            && !matches!(leaf, "." | ".."),
+        "Enter one folder name without slashes or leading or trailing spaces."
+    );
+    Ok(())
+}
+
+/// Directory relative to the mail root, containing one Maildir per server folder.
+pub fn account_dir(account: &str) -> PathBuf {
+    PathBuf::from(clean(account))
+}
+
 pub fn folder_dir(account: &str, name: &str, delim: Option<&str>) -> PathBuf {
-    let clean = |s: &str| {
-        let s: String = s.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
-        match s.as_str() {
-            "" | "." | ".." | "cur" | "new" | "tmp" => format!("{s}_"),
-            _ if s.starts_with('.') => format!("_{s}"),
-            _ => s,
-        }
-    };
-    let mut p = PathBuf::from(clean(account));
+    let mut p = account_dir(account);
     match delim.filter(|d| !d.is_empty()) {
         Some(d) => name.split(d).for_each(|part| p.push(clean(part))),
         None => p.push(clean(name)),
@@ -246,6 +271,10 @@ mod tests {
 
     #[test]
     fn folder_dirs_are_safe() {
+        for key in ["older/account", ".hidden", "cur", "17489138-70dd-4920-99e1-ffcc97759950"] {
+            assert_eq!(account_dir(key).join("INBOX"), folder_dir(key, "INBOX", None));
+        }
+        assert_eq!(account_dir("older/account"), PathBuf::from("older_account"));
         assert_eq!(folder_dir("a", "lists/proofs", Some("/")), PathBuf::from("a/lists/proofs"));
         assert_eq!(folder_dir("a", "x.cur", Some(".")), PathBuf::from("a/x/cur_"));
         assert_eq!(folder_dir("a", "../evil", None), PathBuf::from("a/_.._evil"));

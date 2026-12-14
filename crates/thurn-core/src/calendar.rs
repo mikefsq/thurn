@@ -2,7 +2,8 @@
 //! the display zone. Local edits suppress server scheduling mail.
 
 use crate::config::{Account, Config, Dav, Subscription};
-use crate::store::Store;
+use crate::store::{Store, local_pim};
+use crate::config::LOCAL_PIM;
 use crate::Paths;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -30,6 +31,7 @@ pub struct Calendar {
 }
 
 impl Calendar {
+    pub fn is_local(&self) -> bool { self.account == LOCAL_PIM }
     pub fn is_subscription(&self) -> bool {
         self.account == SUBSCRIPTIONS
     }
@@ -95,16 +97,19 @@ pub fn calendars(store: &Store) -> Result<Vec<Calendar>> {
     Ok(store
         .calendars()?
         .into_iter()
-        .map(|r| Calendar { id: r.id, account: r.account, url: r.url, name: display_name(&r.name), color: r.color, readonly: r.readonly, delegated: r.delegated,
+        .map(|r| Calendar { id: r.id, name: if r.account == LOCAL_PIM { r.name } else { display_name(&r.name) }, account: r.account, url: r.url, color: r.color, readonly: r.readonly, delegated: r.delegated,
             components: r.components.split(',').filter(|x| !x.is_empty()).map(str::to_owned).collect() })
         .collect())
 }
 
 pub fn visible_calendars(store: &Store, cfg: &Config) -> Result<Vec<Calendar>> {
     let enabled = accounts(cfg);
-    Ok(calendars(store)?.into_iter().filter(|c| {
-        if c.is_subscription() { subscription(cfg, c).is_some() } else { enabled.iter().any(|a| a.name == c.account) }
-    }).collect())
+    let mut visible: Vec<_> = calendars(store)?.into_iter().filter(|c| {
+        c.is_local() || if c.is_subscription() { subscription(cfg, c).is_some() } else { enabled.iter().any(|a| a.name == c.account) }
+    }).collect();
+    // Adding local storage must not change the default destination.
+    visible.sort_by_key(Calendar::is_local);
+    Ok(visible)
 }
 
 pub fn calendar_objects(store: &Store, calendars: &[Calendar]) -> Result<Vec<Object>> {
@@ -161,6 +166,14 @@ pub(crate) async fn client(acct: &Account, paths: &Paths) -> Result<Client> {
 
 /// Return the number of changed calendar objects.
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
+    sync_collections(acct, paths, false).await
+}
+
+pub(crate) async fn sync_for_archive(acct: &Account, paths: &Paths) -> Result<usize> {
+    sync_collections(acct, paths, true).await
+}
+
+async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Result<usize> {
     if acct.jmap_calendars() { return crate::jmap_calendar::sync(acct, paths).await; }
     if crate::graph_calendar::uses_graph(acct) {
         return crate::graph_calendar::sync(acct, paths).await;
@@ -186,6 +199,9 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     }
     let store = Store::open(paths)?;
     let mut keep = if delegated.is_err() { keep_delegated(&store.calendars()?, &acct.name, &mut found) } else { vec![] };
+    if archiving && !keep.is_empty() {
+        anyhow::bail!("Could not refresh shared calendars. Try again when they are available.");
+    }
     let mut changed = 0;
     for col in found {
         if !col.components.is_empty() && !col.components.iter().any(|x| x.eq_ignore_ascii_case("VEVENT") || x.eq_ignore_ascii_case("VTODO")) {
@@ -216,6 +232,7 @@ fn keep_delegated(cached: &[crate::store::CalendarRow], account: &str, found: &m
 
 
 pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str, color: &str) -> Result<()> {
+    if acct.name == LOCAL_PIM { return local_pim::create_calendar(paths, name, color); }
     if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, None, name, color, false).await; }
     if crate::graph_calendar::uses_graph(acct) {
         return crate::graph_calendar::create_calendar(acct, paths, name).await;
@@ -227,6 +244,7 @@ pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str, color: &
 
 /// Empty fields leave the existing name or color unchanged.
 pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
+    if cal.is_local() { return local_pim::set_calendar(paths, cal, name, color); }
     if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), name, color, false).await; }
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::rename_calendar(acct, paths, cal, name, color).await;
@@ -240,6 +258,7 @@ pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &
 
 /// Deletion removes the collection and its contents on the server.
 pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
+    if cal.is_local() { return local_pim::delete_calendar(paths, cal); }
     if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), "", "", true).await; }
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::delete_calendar(acct, paths, cal).await;
@@ -1277,7 +1296,7 @@ pub(crate) fn advance_if_organizer(event: &mut Component, account: &Account, pat
         return Ok(());
     }
     let owns = account.is_me(&organizer.email) || (paths.config_file.is_file() &&
-        Config::load(&paths.config_file)?.accounts.iter().any(|a| a.is_me(&organizer.email)));
+        Config::load_for_setup(&paths.config_file)?.accounts.iter().any(|a| a.is_me(&organizer.email)));
     if owns {
         crate::invite::advance_sequence(event)?;
     }
@@ -1312,6 +1331,7 @@ pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> 
     root.set_raw("VERSION", &[], "2.0");
     root.set_raw("PRODID", &[], "-//thurn//calendar//EN");
     root.children.push(ev);
+    if cal.is_local() { return local_pim::save_event(paths, cal, None, &root); }
     if acct.jmap_calendars() { return crate::jmap_calendar::put(acct, paths, cal, &root, None, None).await; }
     let c = client(acct, paths).await?;
     let url = c.new_url(Kind::Calendars, &cal.url, &uid)?;
@@ -1330,6 +1350,7 @@ pub(crate) async fn put_back(acct: &Account, paths: &Paths, cal: &Calendar, o: &
     if cal.readonly {
         bail!("{} is read only", cal.name);
     }
+    if cal.is_local() { return local_pim::save_event(paths, cal, Some(o), &root).map(drop); }
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::put_ical(acct, paths, cal, &root, Some(o)).await.map(|_| ());
     }
@@ -1442,7 +1463,10 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
     if from_acct.jmap_calendars() && to_acct.jmap_calendars() && from.account == to.account {
         return crate::jmap_calendar::put(to_acct, paths, to, &root, Some(o), Some(from)).await;
     }
-    let url = if to_acct.jmap_calendars() {
+    let url = if to.is_local() {
+        if from.is_local() { return local_pim::move_event(paths, from, to, o, &root); }
+        local_pim::save_event(paths, to, None, &root)?
+    } else if to_acct.jmap_calendars() {
         crate::jmap_calendar::put(to_acct, paths, to, &root, None, None).await?
     } else if crate::graph_calendar::is_graph(to) {
         crate::graph_calendar::put_ical(to_acct, paths, to, &root, None).await.with_context(|| format!("adding it to {}", to.name))?
@@ -1634,12 +1658,17 @@ fn successor_root(o: &Object, uid: &str, instance: i64, new_uid: &str, e: &Edit,
     Ok(root)
 }
 
-async fn shorten_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, instance: i64, rule: &str) -> Result<()> {
+fn shortened(acct: &Account, paths: &Paths, o: &Object, uid: &str, instance: i64, rule: &str) -> Result<Component> {
     let mut root = o.ical.clone();
     split_exceptions(&mut root, uid, instance, false)?;
     let m = master_mut(&mut root, uid).context("no event")?;
     m.set_raw("RRULE", &[], rule);
     advance_if_organizer(m, acct, paths)?;
+    Ok(root)
+}
+
+async fn shorten_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, instance: i64, rule: &str) -> Result<()> {
+    let root = shortened(acct, paths, o, uid, instance, rule)?;
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::set_rule(acct, paths, o, rule, &root, instance).await;
     }
@@ -1680,6 +1709,10 @@ pub async fn update_following(acct: &Account, paths: &Paths, cal: &Calendar, o: 
     let edit = Edit { repeat: rules.successor, ..e.clone() };
     let uid = crate::store::digest(format!("{}\0{}\0{instance}", o.url, occ.uid).as_bytes());
     let root = successor_root(o, &occ.uid, instance, &uid, &edit, e.repeat == Repeat::Never, rules.next_slot)?;
+    if cal.is_local() {
+        let prefix = shortened(acct, paths, o, &occ.uid, instance, &rules.prefix)?;
+        return local_pim::split_series(paths, cal, o, &prefix, &root);
+    }
     if acct.jmap_calendars() {
         crate::jmap_calendar::create_successor(acct, paths, cal, o, &root).await?;
     } else if graph {
@@ -1780,6 +1813,7 @@ pub async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -
     if cal.readonly {
         bail!("{} is read only", cal.name);
     }
+    if cal.is_local() { return local_pim::delete_event(paths, cal, o); }
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::delete(acct, paths, o).await;
     }
@@ -1871,6 +1905,7 @@ pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary:
     root.set_raw("VERSION", &[], "2.0");
     root.set_raw("PRODID", &[], "-//thurn//calendar//EN");
     root.children.push(t);
+    if cal.is_local() { return local_pim::save_event(paths, cal, None, &root); }
     let c = client(acct, paths).await?;
     let url = c.new_url(Kind::Calendars, &cal.url, &uid)?;
     let data = root.to_string();
@@ -1903,6 +1938,7 @@ pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str)
     }
     let acct = cfg.pim_account(&cal.account)?;
     let mut root = parse_ical(text).context("that isn't an iCalendar file")?;
+    if cal.is_local() { return local_pim::import_calendar(paths, cal, root); }
     let mut n = 0;
     for uid in import_uids(&mut root) {
         let mut one = Component::new("VCALENDAR");
@@ -1957,7 +1993,7 @@ pub fn export_ics(store: &Store, cal: &Calendar) -> Result<String> {
     out.set_raw("PRODID", &[], "-//thurn//calendar//EN");
     out.set_text("X-WR-CALNAME", &cal.name);
     let mut zones: Vec<String> = vec![];
-    for o in objects(store)?.into_iter().filter(|o| o.calendar == cal.id) {
+    for o in objects_in(store, Some(cal.id))? {
         for z in o.ical.children_named("VTIMEZONE") {
             let id = z.text("TZID");
             if !zones.contains(&id) {
@@ -1965,7 +2001,7 @@ pub fn export_ics(store: &Store, cal: &Calendar) -> Result<String> {
                 out.children.push(z.clone());
             }
         }
-        for e in o.ical.children_named("VEVENT") {
+        for e in o.ical.children.iter().filter(|c| matches!(c.name.as_str(), "VEVENT" | "VTODO")) {
             let mut e = e.clone();
             e.props.retain(|p| !p.name.starts_with("X-THURN-"));
             out.children.push(e);

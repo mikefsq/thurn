@@ -197,30 +197,23 @@ impl Store {
                 FROM outbox o WHERE account=?1 AND draft_id=?2",params![account,key],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.unwrap_or_default())
     }
 
-    /// Prevent a future account with the same name from inheriting pending sends.
-    pub(crate) fn cancel_schedules(&self, account: &str) -> Result<()> {
-        self.db.execute(
-            "DELETE FROM outbox WHERE account=?1 AND state IN ('scheduled','review')",
-            [account],
-        )?;
-        Ok(())
+    /// Taking this lock must not discard anything before the deletion commits.
+    pub(super) fn lock_outbox_for_removal(&self, paths: &Paths, account: &str) -> Result<File> {
+        lock_account(&private_dir(paths)?, account)?.context("An outbox operation is in progress. Try again after it finishes.")
     }
 
-    /// Purging an account also erases private copies retained after an uncertain send.
-    pub(crate) fn purge_outbox(&self, paths: &Paths, account: &str) -> Result<()> {
+    /// Only explicit purge may erase private copies retained after an uncertain send.
+    pub(super) fn purge_outbox_files(&self, paths: &Paths, account: &str) -> Result<()> {
         let dir = private_dir(paths)?;
-        let _lock = lock_account(&dir, account)?.context("An outbox operation is in progress. Try again after it finishes.")?;
-        self.transaction(|s| {
-            let mut q = s.db.prepare("SELECT draft_id FROM outbox WHERE account=?1")?;
-            for key in q.query_map([account], |r| r.get::<_, String>(0))? {
-                let files = staged(&dir, account, &key?);
-                if files.try_exists()? {
-                    fs::remove_dir_all(files)?;
-                }
+        let mut q = self.db.prepare("SELECT draft_id FROM outbox WHERE account=?1")?;
+        for key in q.query_map([account], |r| r.get::<_, String>(0))? {
+            let files = staged(&dir, account, &key?);
+            if files.try_exists()? {
+                fs::remove_dir_all(files)?;
             }
-            s.db.execute("DELETE FROM outbox WHERE account=?1", [account])?;
-            Ok(())
-        })
+        }
+        File::open(dir)?.sync_all()?;
+        Ok(())
     }
 
     pub(crate) fn save_scheduled(&self, draft: &Draft, built: &Built) -> Result<Option<PathBuf>> {
@@ -1095,7 +1088,7 @@ password="unused"
         assert!(err.to_string().contains("being sent now"), "{err:#}");
         assert_eq!(keys(), vec![second.message_id.clone()]);
         store.db.execute("UPDATE outbox SET state='scheduled'", []).unwrap();
-        store.cancel_schedules("a").unwrap();
+        store.forget_account("a").unwrap();
         assert!(keys().is_empty());
         drop(paths);
     }

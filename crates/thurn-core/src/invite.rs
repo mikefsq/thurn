@@ -327,7 +327,9 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
             }
             calendar::no_scheduling(&mut root);
             let acct = &cfg.pim_account(&target.account)?;
-            if acct.jmap_calendars() {
+            if target.is_local() {
+                crate::store::local_pim::save_event(paths, target, None, &root)?;
+            } else if acct.jmap_calendars() {
                 crate::jmap_calendar::put(acct, paths, target, &root, None, None).await?;
             } else if crate::graph_calendar::is_graph(target) {
                 crate::graph_calendar::put_ical(acct, paths, target, &root, None).await?;
@@ -1119,6 +1121,7 @@ pub async fn delegate(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, t
 /// Return availability by address from the calendar's scheduling server. An unknown recipient has
 /// no result.
 pub async fn availability(cfg: &Config, paths: &Paths, cal: &Calendar, me: &str, who: &[String], from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, Option<Vec<Busy>>)>> {
+    anyhow::ensure!(!cal.is_local(), "Local calendars have no scheduling server for availability checks.");
     let acct = cfg.pim_account(&cal.account)?;
     if crate::graph_calendar::is_graph(cal) {
         let got = crate::graph_calendar::schedule(&acct, paths, who, from, to).await?;
@@ -1421,7 +1424,7 @@ async fn apply_one(cfg: &Config, paths: &Paths, inv: &Invite, file: &str, source
     let matches = existing(cfg, &store, &source.account, &inv.uid)?;
     let [(o, c)] = matches.as_slice() else { return Ok(None) };
     validate_events(inv, o)?;
-    if c.readonly || (crate::graph_calendar::is_graph(&c) && crate::graph_calendar::exchange_meeting(&o)) {
+    if c.is_local() || c.readonly || (crate::graph_calendar::is_graph(&c) && crate::graph_calendar::exchange_meeting(&o)) {
         return Ok(None);
     }
     let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| o.ical.children_named("VEVENT").next()).context("no event")?;

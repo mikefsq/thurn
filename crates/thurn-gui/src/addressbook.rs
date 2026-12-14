@@ -1,7 +1,8 @@
-//! Manage CardDAV contacts, groups, and collected addresses. Read from the local cache
+//! Manage local and synced contacts, groups, and collected addresses. Read from the local cache
 //! and perform server requests on a worker thread.
 
 use crate::Gui;
+use thurn_core::{config::LOCAL_PIM, store::local_pim};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use thurn_core::addressbook::{self as ab, Book, Entry};
@@ -143,7 +144,7 @@ impl AddressBook {
         for p in &picks {
             match p {
                 Pick::All => self.books_list.append(&row("All Address Books", "")),
-                Pick::Book(bk) => self.books_list.append(&row(&bk.name, &bk.account)),
+                Pick::Book(bk) => self.books_list.append(&row(&bk.name, &g.account_label(&bk.account))),
                 Pick::Collected => self.books_list.append(&row("Collected Addresses", "people you've written to")),
             }
         }
@@ -466,6 +467,33 @@ impl AddressBook {
         });
     }
 
+    fn export_book(self: &Rc<Self>) {
+        let Some(book) = self.book() else {
+            self.status.set_text("Select an address book on the left to export its contacts.");
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        gtk::FileDialog::builder().title("Export Address Book").initial_name("contacts.vcf").modal(true).build()
+            .save(Some(&self.window), gio::Cancellable::NONE, move |res| {
+                let (Some(me), Ok(file)) = (weak.upgrade(), res) else { return };
+                let Some(gui) = me.gui() else { return };
+                match ab::export_vcards(&gui.store, &book) {
+                    Err(e) => me.status.set_text(&format!("Export failed: {e}")),
+                    Ok((data, count)) => {
+                        file.replace_contents_async(data.into_bytes(), None, false, gio::FileCreateFlags::PRIVATE,
+                            gio::Cancellable::NONE, move |result| {
+                                if let Some(me) = weak.upgrade() {
+                                    match result {
+                                        Ok(_) => me.status.set_text(&format!("Exported {count} vCards from {}", book.name)),
+                                        Err((_, e)) => me.status.set_text(&format!("Export failed: {e}")),
+                                    }
+                                }
+                            });
+                    }
+                }
+            });
+    }
+
     fn choose_contact_file(self: &Rc<Self>) {
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("vCard contact files"));
@@ -513,10 +541,11 @@ impl AddressBook {
             area.append(&gtk::ScrolledWindow::builder().child(&preview).max_content_height(260)
                 .propagate_natural_height(true).build());
             let books = me.books.borrow().clone();
-            let names: Vec<_> = books.iter().map(|b| format!("{} ({})", b.name, b.account)).collect();
+            let Some(g) = me.gui() else { return };
+            let names: Vec<_> = books.iter().map(|b| format!("{} ({})", b.name, g.account_label(&b.account))).collect();
             let picker = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
             if books.is_empty() {
-                area.append(&gtk::Label::new(Some("No address book available")));
+                area.append(&gtk::Label::new(Some("Create a local address book in the sidebar first.")));
             } else {
                 area.append(&gtk::Label::builder().label("Import into address book").xalign(0.0).build());
                 area.append(&picker);
@@ -537,10 +566,14 @@ impl AddressBook {
                 if let Some(window) = window.upgrade() { window.close(); }
                 let (Some(me), Some(book)) = (weak.upgrade(), books.get(picker.selected() as usize).cloned()) else { return };
                 let Some(g) = me.gui() else { return };
-                let (cfg, paths, cards) = (g.cfg.clone(), g.paths.clone(), cards.clone());
+                let (cfg, paths, cards) = (g.cfg().as_ref().clone(), g.paths.clone(), cards.clone());
                 me.run("Importing contacts", move || thurn_core::send::block_on(async {
                     let acct = cfg.pim_account(&book.account).map_err(|e| e.to_string())?;
                     let total = cards.len();
+                    if book.account == LOCAL_PIM {
+                        local_pim::import_cards(&paths, &book, cards).map_err(|e| format!("{e:#}"))?;
+                        return Ok(format!("Imported {total} into {}", book.name));
+                    }
                     for (i, card) in cards.into_iter().enumerate() {
                         let name = card.name();
                         ab::import_card(&acct, &paths, &book, card).await
@@ -566,7 +599,7 @@ impl AddressBook {
             return;
         }
         let Some(g) = self.gui() else { return };
-        let Ok(acct) = g.cfg.pim_account(&book.account) else { return };
+        let Ok(acct) = g.cfg().pim_account(&book.account) else { return };
         let paths = g.paths.clone();
         let name = card.name();
         let book_id = book.id;
@@ -623,7 +656,11 @@ impl AddressBook {
         let Some(book) = self.books.borrow().iter().find(|b| b.id == e.book).cloned() else { return };
         let ask = gtk::AlertDialog::builder()
             .message(format!("Delete {}?", e.card.name()))
-            .detail(format!("It is deleted from {} on the server, and so from every device using it.", book.name))
+            .detail(if book.account == LOCAL_PIM {
+                format!("This permanently deletes the contact from {} on this computer.", book.name)
+            } else {
+                format!("It is deleted from {} on the server, and so from every device using it.", book.name)
+            })
             .buttons(["Cancel", "Delete"])
             .cancel_button(0)
             .default_button(0)
@@ -672,15 +709,89 @@ impl AddressBook {
         });
     }
 
+    fn local_book_dialog(self: &Rc<Self>, book: Option<Book>) {
+        let rename = book.is_some();
+        let dialog = gtk::Window::builder()
+            .title(if rename { "Rename Local Address Book" } else { "New Local Address Book" })
+            .modal(true).transient_for(&self.window).destroy_with_parent(true).default_width(360).build();
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        panel.set_margin_top(16);
+        panel.set_margin_bottom(16);
+        panel.set_margin_start(16);
+        panel.set_margin_end(16);
+        dialog.set_child(Some(&panel));
+        let name = gtk::Entry::builder().placeholder_text("Address book name").activates_default(true).build();
+        if let Some(b) = &book { name.set_text(&b.name); }
+        panel.append(&name);
+        panel.append(&gtk::Label::builder().label("Contacts stay on this computer.").xalign(0.0).css_classes(["dim"]).build());
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_label("Cancel");
+        let ok = gtk::Button::with_label(if rename { "Rename" } else { "Create" });
+        ok.add_css_class("suggested-action");
+        ok.set_sensitive(rename);
+        let button = ok.clone();
+        name.connect_changed(move |e| button.set_sensitive(!e.text().trim().is_empty()));
+        actions.append(&cancel);
+        actions.append(&ok);
+        panel.append(&actions);
+        dialog.set_default_widget(Some(&ok));
+        let win = dialog.downgrade();
+        cancel.connect_clicked(move |_| { if let Some(w) = win.upgrade() { w.close(); } });
+        let (weak, win) = (Rc::downgrade(self), dialog.downgrade());
+        ok.connect_clicked(move |_| {
+            let Some(me) = weak.upgrade() else { return };
+            let Some(g) = me.gui() else { return };
+            let title = name.text().trim().to_owned();
+            let (paths, book, selected) = (g.paths.clone(), book.clone(), title.clone());
+            if let Some(w) = win.upgrade() { w.close(); }
+            me.run("Saving address book", move || {
+                match book {
+                    Some(b) => local_pim::rename_book(&paths, &b, &title),
+                    None => local_pim::create_book(&paths, &title).map(drop),
+                }.map_err(|e| format!("{e:#}"))?;
+                Ok(format!("Saved {title} on this computer"))
+            }, move |me, _| {
+                let index = me.picks.borrow().iter().position(|p| matches!(p, Pick::Book(b) if b.account == LOCAL_PIM && b.name == selected));
+                if let Some(i) = index && let Some(r) = me.books_list.row_at_index(i as i32) {
+                    me.books_list.select_row(Some(&r));
+                }
+            });
+        });
+        dialog.present();
+    }
+
+    fn delete_local_book(self: &Rc<Self>) {
+        let Some(book) = self.book().filter(|b| b.account == LOCAL_PIM) else { return };
+        let ask = gtk::AlertDialog::builder().message(format!("Delete the local address book {}?", book.name))
+            .detail("This permanently deletes all its contacts and lists from this computer. Export the address book first to keep a copy.")
+            .buttons(["Cancel", "Delete"]).default_button(0).cancel_button(0).build();
+        let weak = Rc::downgrade(self);
+        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |answer| {
+            let (Ok(1), Some(me)) = (answer, weak.upgrade()) else { return };
+            let Some(g) = me.gui() else { return };
+            let paths = g.paths.clone();
+            me.run("Deleting address book", move || {
+                local_pim::delete_book(&paths, &book).map_err(|e| format!("{e:#}"))?;
+                Ok(format!("Deleted {}", book.name))
+            }, |_, _| {});
+        });
+    }
+
     pub fn sync(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
+        if ab::accounts(&g.pim_config()).is_empty() {
+            self.reload();
+            self.status.set_text("Local address books are saved on this computer.");
+            return;
+        }
         g.contact_sync.request();
         self.status.set_text(if g.connectivity.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
     }
 
     /// Use the selected book for a new contact or group, falling back to the first book.
     fn supports_lists(&self, book: &Book) -> bool {
-        self.gui().and_then(|g| g.cfg.pim_account(&book.account).ok()).is_some_and(|a| !ab::uses_graph(&a))
+        self.gui().and_then(|g| g.cfg().pim_account(&book.account).ok()).is_some_and(|a| !ab::uses_graph(&a))
     }
 
     fn new_card(self: &Rc<Self>, group: bool, name: &str, email: &str, account: Option<&str>) {
@@ -691,7 +802,7 @@ impl AddressBook {
         let Some(book) = book else {
             gtk::AlertDialog::builder()
                 .message("No address book")
-                .detail("Turn on address books in Account Settings → Address Book, then Sync.")
+                .detail("Choose + Local Address Book in the sidebar, or enable an address book in Account Settings.")
                 .build()
                 .show(Some(&self.window));
             return;
@@ -773,13 +884,15 @@ impl Gui {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let new_contact = gtk::Button::with_label("New Contact");
         let import = gtk::Button::with_label("Import…");
+        let export = gtk::Button::with_label("Export…");
+        export.set_tooltip_text(Some("Save all cached contacts in the selected address book as a vCard file"));
         let new_list = gtk::Button::with_label("New List");
         let write = gtk::Button::with_label("Write");
         let delete = gtk::Button::with_label("Delete");
         delete.set_tooltip_text(Some("Delete the contact, or remove collected addresses from the list (Delete key)"));
         let sync = gtk::Button::with_label("Sync");
         let search = gtk::SearchEntry::builder().placeholder_text("Search names, addresses, organizations").hexpand(true).build();
-        for b in [&new_contact, &new_list, &import, &write, &delete] {
+        for b in [&new_contact, &new_list, &import, &export, &write, &delete] {
             bar.append(b);
         }
         bar.append(&search);
@@ -829,7 +942,20 @@ impl Gui {
         mid.set_end_child(Some(&right));
         mid.set_position(300);
         let outer = gtk::Paned::new(gtk::Orientation::Horizontal);
-        outer.set_start_child(Some(&gtk::ScrolledWindow::builder().child(&books_list).width_request(170).build()));
+        let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        sidebar.append(&gtk::ScrolledWindow::builder().child(&books_list).width_request(170).vexpand(true).build());
+        let book_actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let new_book = gtk::Button::with_label("+ Local Address Book");
+        new_book.add_css_class("flat");
+        let rename_book = gtk::Button::from_icon_name("document-edit-symbolic");
+        let remove_book = gtk::Button::from_icon_name("user-trash-symbolic");
+        rename_book.set_tooltip_text(Some("Rename local address book"));
+        remove_book.set_tooltip_text(Some("Delete local address book"));
+        book_actions.append(&rename_book);
+        book_actions.append(&remove_book);
+        sidebar.append(&book_actions);
+        sidebar.append(&new_book);
+        outer.set_start_child(Some(&sidebar));
         outer.set_end_child(Some(&mid));
         outer.set_position(190);
         outer.set_vexpand(true);
@@ -875,7 +1001,10 @@ impl Gui {
             status,
         });
         let w = Rc::downgrade(&me);
+        let actions = book_actions.clone();
+        actions.set_visible(false);
         books_list.connect_row_selected(move |_, _| {
+            actions.set_visible(w.upgrade().and_then(|me| me.book()).is_some_and(|b| b.account == LOCAL_PIM));
             if let Some(me) = w.upgrade() && !me.rebuilding_lists.get() {
                 me.fill_people();
             }
@@ -923,7 +1052,13 @@ impl Gui {
                 }
             });
         };
+        on(&new_book, |me| me.local_book_dialog(None));
+        on(&rename_book, |me| {
+            if let Some(b) = me.book().filter(|b| b.account == LOCAL_PIM) { me.local_book_dialog(Some(b)); }
+        });
+        on(&remove_book, AddressBook::delete_local_book);
         on(&import, AddressBook::choose_contact_file);
+        on(&export, AddressBook::export_book);
         on(&new_contact, |me| me.new_card(false, "", "", None));
         on(&new_list, |me| me.new_card(true, "New List", "", None));
         on(&write, |me| me.write_to());
@@ -978,7 +1113,7 @@ impl Gui {
         me.reload();
         me.show(Editing::Nothing);
         window.present();
-        if !me.books.borrow().is_empty() || !ab::accounts(&self.pim_config()).is_empty() {
+        if !ab::accounts(&self.pim_config()).is_empty() {
             me.sync();  // Refresh remote entries without blocking the window.
         }
         me
@@ -1012,7 +1147,7 @@ impl Gui {
 
     pub(crate) fn compose_to(self: &Rc<Self>, to: Vec<Addr>) {
         let Some(account) = self.mail_account(self.list.selected()) else { return };
-        let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg, &account) else { return };
+        let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg(), &account) else { return };
         d.to = to;
         crate::compose::Compose::open(self, d, None, None);
     }
@@ -1072,10 +1207,10 @@ impl Gui {
             for a in accounts {
                 if !network.online() { retry = true; break; }
                 match thurn_core::send::block_on(network.read(ab::sync(&a, &paths))) {
-                    Ok(n) if n > 0 => lines.push((format!("{}: address book: {n} changes", a.name), false)),
+                    Ok(n) if n > 0 => lines.push((format!("{}: address book: {n} changes", a.label()), false)),
                     Ok(_) => {}
                     Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
-                    Err(e) => lines.push((format!("{}: address book: {e:#}", a.name), true)),
+                    Err(e) => lines.push((format!("{}: address book: {e:#}", a.label()), true)),
                 }
             }
             let _ = tx.send((lines, retry));

@@ -555,13 +555,17 @@ impl App {
             }
             if let Some(action) = self.account_action.take() {
                 term_restore();
+                // Removal needs exclusive use of the profile. Resume sync on
+                // cancellation and errors as well as after successful removal.
+                let stopped = matches!(action, AccountAction::Remove(_));
+                if stopped { self.engine.stop(); }
                 let changed = self.run_account_action(action);
                 println!();
                 print!("Press Enter to return to thurn ");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 let _ = std::io::stdin().read_line(&mut String::new());
                 *term = term_init();
-                if changed
+                if (changed || stopped)
                     && let Err(e) = self.restart() {
                         (self.status, self.error) = (format!("{e:#}"), true);
                     }
@@ -651,7 +655,7 @@ impl App {
                             let extra: Vec<i64> = ids.into_iter().filter(|i| !known.contains(i)).collect();
                             if !extra.is_empty() {
                                 let keep = self.cur().map(|r| r.id);
-                                let more = self.store.search_in(&q, None, Some(&extra), SEARCH_LIMIT)?;
+                                let more = self.store.search_in(&self.cfg.resolve_search(&q), Some(&self.search_folders()), Some(&extra), SEARCH_LIMIT)?;
                                 self.rows.extend(more);
                                 self.rows.sort_by(|a, b| b.date.cmp(&a.date));
                                 self.rebuild_lines(keep);
@@ -680,6 +684,10 @@ impl App {
     }
 
 
+    fn search_folders(&self) -> Vec<i64> {
+        self.folders.iter().map(|f| f.id).collect()
+    }
+
     fn view_folders(&self) -> Vec<i64> {
         match self.view {
             View::AllInboxes => {
@@ -690,7 +698,7 @@ impl App {
     }
 
     fn reload_folders(&mut self) -> Result<()> {
-        self.folders = self.store.folders()?;
+        self.folders = self.store.configured_folders(&self.cfg)?;
         self.build_tree();
         Ok(())
     }
@@ -706,7 +714,7 @@ impl App {
         let keep = self.cur().map(|r| r.id);
         self.rows = match &self.query {
             // Keep the previous view usable after an invalid search.
-            Some(q) => match self.store.search(q, None, SEARCH_LIMIT) {
+            Some(q) => match self.store.search(&self.cfg.resolve_search(q), Some(&self.search_folders()), SEARCH_LIMIT) {
                 Ok(rows) => rows,
                 Err(e) => {
                     (self.status, self.error) = (format!("search: {e:#}"), true);
@@ -1131,7 +1139,8 @@ impl App {
             .iter()
             .find(|f| f.id == fid)
             .map(|f| {
-                if f.special.as_deref() == Some("inbox") { f.account.clone() } else { format!("{}/{}", f.account, f.name) }
+                let label = self.cfg.account_label(&f.account);
+                if f.special.as_deref() == Some("inbox") { label.to_owned() } else { format!("{label}/{}", f.name) }
             })
             .unwrap_or_default()
     }
@@ -2067,7 +2076,7 @@ impl App {
                     lines.push(Line::styled(format!(" {n}"), style));
                 }
                 lines.push(Line::styled(" type to filter  ↑↓ choose  Enter move  Esc cancel", Style::new().fg(Color::DarkGray)));
-                (format!(" Move to ({account}) "), lines)
+                (format!(" Move to ({}) ", self.cfg.account_label(account)), lines)
             }
             Overlay::Links { items, sel } => {
                 let area = f.area();
@@ -2167,17 +2176,17 @@ impl App {
                 None => "receive only".into(),
             };
             let style = if i == sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            lines.push(Line::styled(format!(" {:<14} {}", a.name, ids), style.add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(format!(" {:<14} {}", a.label(), ids), style.add_modifier(Modifier::BOLD)));
             lines.push(Line::styled(format!("   {}   {sending}", a.server()), style));
         }
         for (i, d) in self.cfg.dav.iter().enumerate() {
             let style = if self.cfg.accounts.len() + i == sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            lines.push(Line::styled(format!(" {}   {}", d.name, d.kind.label()), style.add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(format!(" {}   {}", self.cfg.account_label(&d.name), d.kind.label()), style.add_modifier(Modifier::BOLD)));
             lines.push(Line::styled(format!("   {}   {}", d.user, d.url), style));
         }
         for local in &self.cfg.local {
             let style = if lines.len() / 2 == sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
-            lines.push(Line::styled(format!(" {}   Local Maildir", local.name), style.add_modifier(Modifier::BOLD)));
+            lines.push(Line::styled(format!(" {}   Local Maildir", self.cfg.account_label(&local.name)), style.add_modifier(Modifier::BOLD)));
             lines.push(Line::styled(format!("   {}", local.path.display()), style));
         }
         let visible = usize::from(h.saturating_sub(3)) / 2;

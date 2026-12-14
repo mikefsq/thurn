@@ -25,8 +25,13 @@ fn parse_time(s: &str) -> Result<NaiveDateTime> {
 fn pick(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<Calendar> {
     let cals: Vec<Calendar> = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().filter(|c| !c.readonly || name.is_some()).collect();
     match name {
-        Some(n) => cals.into_iter().find(|c| c.name.eq_ignore_ascii_case(n) || c.url == n).ok_or_else(|| anyhow!("no calendar {n:?}")),
-        None => cals.into_iter().next().ok_or_else(|| anyhow!("no calendars yet: run thurn-cli calendar sync")),
+        Some(n) => {
+            let mut found = cals.into_iter().filter(|c| c.name.eq_ignore_ascii_case(n) || c.url == n);
+            let cal = found.next().ok_or_else(|| anyhow!("no calendar {n:?}"))?;
+            anyhow::ensure!(found.next().is_none(), "Multiple calendars match {n:?}. Use the URL from calendar list.");
+            Ok(cal)
+        }
+        None => cals.into_iter().next().ok_or_else(|| anyhow!("Create a calendar with thurn-cli calendar new-local NAME or sync a calendar account.")),
     }
 }
 
@@ -43,6 +48,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         Some("export") => parse_args(tail, &[], &[], 2)?,
         Some("subscribe") => parse_args(tail, &["color", "refresh"], &[], 2)?,
         Some("unsubscribe" | "delete-calendar") => parse_args(tail, &[], &[], 1)?,
+        Some("new-local") => parse_args(tail, &["color"], &[], 1)?,
         Some("new-calendar") => parse_args(tail, &["color"], &[], 2)?,
         Some("agenda") => parse_args(tail, &["tz"], &["alerts"], 2)?,
         Some("add") => parse_args(tail, &["alert", "calendar", "location", "repeat", "tz"], &["all-day"], 3)?,
@@ -56,7 +62,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     match command {
         None | Some("sync") => {
             let accts = calendar::accounts(cfg);
-            if accts.is_empty() && cfg.subscriptions.is_empty() {
+            if accts.is_empty() && cfg.subscriptions.is_empty() && calendar::visible_calendars(&Store::open(paths)?, cfg)?.is_empty() {
                 bail!("no account has calendars turned on (Account Settings → Calendar, or [account.cal]), and no subscriptions");
             }
             let mut failed = false;
@@ -71,10 +77,10 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             }
             for a in accts {
                 match block_on(calendar::sync(&a, paths)) {
-                    Ok(n) => println!("{}: {n} changes", a.name),
+                    Ok(n) => println!("{}: {n} changes", a.label()),
                     Err(e) => {
                         failed = true;
-                        eprintln!("{}: {e:#}", a.name);
+                        eprintln!("{}: {e:#}", a.label());
                     }
                 }
             }
@@ -86,7 +92,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         Some("list") => {
             for c in calendar::visible_calendars(&Store::open(paths)?, cfg)? {
                 let ro = if c.readonly { " (read only)" } else { "" };
-                let acct = if c.is_subscription() { "subscription" } else { c.account.as_str() };
+                let acct = if c.is_subscription() { "subscription" } else { cfg.account_label(&c.account) };
                 println!("{} [{acct}]{ro} {}", c.name, c.url);
             }
             Ok(())
@@ -96,7 +102,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let store = Store::open(paths)?;
             let mut cals = calendar::visible_calendars(&store, cfg)?;
             if let Some(name) = opts.get("calendar") {
-                cals.retain(|c| c.name.eq_ignore_ascii_case(&name) || c.url == name || format!("{}/{}", c.account, c.name) == name);
+                cals.retain(|c| c.name.eq_ignore_ascii_case(&name) || c.url == name || format!("{}/{}", c.account, c.name) == name || format!("{}/{}", cfg.account_label(&c.account), c.name) == name);
                 anyhow::ensure!(!cals.is_empty(), "no calendar {name:?}");
             }
             let mut matches = calendar::calendar_objects(&store, &cals)?.into_iter().filter(|o| {
@@ -154,7 +160,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let text = std::fs::read_to_string(file)?;
             let cal = pick(cfg, paths, opts.get("calendar").or(cfg.calendar.default_calendar.clone()).as_deref())?;
             let n = block_on(calendar::import_ics(cfg, paths, &cal, &text))?;
-            println!("imported {n} events into {}", cal.name);
+            println!("imported {n} {} into {}", if cal.is_local() { "items" } else { "events" }, cal.name);
             Ok(())
         }
         Some("export") => {
@@ -184,9 +190,16 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             println!("unsubscribed from {name}");
             Ok(())
         }
+        Some("new-local") => {
+            let name = p.first().context("calendar new-local requires a name")?;
+            let acct = cfg.pim_account(thurn_core::config::LOCAL_PIM)?;
+            block_on(calendar::create_calendar(&acct, paths, name, opts.get("color").as_deref().unwrap_or("")))?;
+            println!("Created local calendar {name}");
+            Ok(())
+        }
         Some("new-calendar") => {
             let (Some(acct), Some(name)) = (p.first(), p.get(1)) else { bail!("{}", crate::USAGE) };
-            block_on(calendar::create_calendar(cfg.account(acct)?, paths, name, opts.get("color").as_deref().unwrap_or("")))?;
+            block_on(calendar::create_calendar(&cfg.pim_account(cfg.account_key(acct)?)?, paths, name, opts.get("color").as_deref().unwrap_or("")))?;
             println!("made calendar {name}");
             Ok(())
         }

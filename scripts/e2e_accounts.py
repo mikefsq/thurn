@@ -2,7 +2,7 @@
 
 Usage: python3 -I -u scripts/e2e_accounts.py
 """
-import os, shutil, subprocess, sys, tempfile
+import os, shutil, sqlite3, subprocess, sys, tempfile, tomllib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -18,7 +18,7 @@ def check(cond, what):
 
 
 def run(home, *args, **env):
-    e = dict(os.environ, THURN_HOME=home, **env)
+    e = dict(os.environ, THURN_HOME=home, THURN_KEYRING="0", **env)
     p = subprocess.run([THURN, *args], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
     return p.returncode, p.stdout + p.stderr
 
@@ -87,21 +87,37 @@ try:
     print("4. remove")
     config_file = Path(home) / "config.toml"
     custom = Path(home) / "custom-mail"
-    config_file.write_text(config_file.read_text().replace('name = "t"', f'name = "t"\nmail_dir = "{custom}"', 1))
+    key = tomllib.loads(config_file.read_text())["account"][0]["id"]
+    config_file.write_text(config_file.read_text().replace('display_name = "t"', f'display_name = "t"\nmail_dir = "{custom}"', 1))
+    # A legacy account may own a token matching the first account's Graph suffix.
+    other_key = key + ".graph-c"
     code, out = run(home, "account", "add", "other@example.com", "--name", "t.graph-c", "--password", "pass", "--no-test", *TEST_SERVER)
-    check(code == 0, "added account with an overlapping token filename")
+    check(code == 0, "added another account")
+    second_account = tomllib.loads(config_file.read_text())["account"][1]
+    check("password" in second_account["auth"], "isolated test credentials stayed out of the desktop keyring")
+    second = second_account["id"]
+    config_file.write_text(config_file.read_text().replace(f'id = "{second}"', f'name = "{other_key}"', 1))
     code, out = run(home, "sync", "--once")
-    check((custom / "t" / "INBOX").is_dir(), "mail moved to the configured root")
+    check(code == 0, "both test accounts synced before removal")
+    check((custom / key / "INBOX").is_dir(), "mail moved to the configured root")
     tokens = Path(home) / "data" / "tokens"
     tokens.mkdir(exist_ok=True)
-    for name in ("t.json", "t.graph-k.json", "t.graph-kc.json", "t.graph-s.json", "t.graph-c.json", "t.graph-other.json"):
-        (tokens / name).touch()
+    purge = [tokens / f"{key}{suffix}.json" for suffix in ("", ".graph-k", ".graph-kc", ".graph-s")]
+    keep = [tokens / f"{other_key}.json", tokens / f"{key}.graph-other.json"]
+    for path in purge + keep:
+        path.touch()
     code, out = run(home, "account", "remove", "t", "--purge", "--force")
-    check(not (custom / "t").exists(), "purged the custom Maildir")
-    check(all(not (tokens / n).exists() for n in ("t.json", "t.graph-k.json", "t.graph-kc.json", "t.graph-s.json")), "purged account tokens")
-    check(all((tokens / n).exists() for n in ("t.graph-c.json", "t.graph-other.json")), "kept other accounts' tokens")
-    run(home, "account", "remove", "t.graph-c", "--force")
-    check(code == 0 and not os.path.exists(os.path.join(home, "data/mail/t")), "removed with local data (--purge)")
+    check(not (custom / key).exists(), "purged the custom Maildir")
+    check(all(not path.exists() for path in purge), "purged account tokens")
+    check(all(path.exists() for path in keep), "kept other accounts' tokens")
+    check(code == 0 and not (Path(home) / "data/mail" / key).exists(), "removed with local data (--purge)")
+    with sqlite3.connect(Path(home) / "data/thurn.db", isolation_level=None) as db:
+        def indexed(owner):
+            return db.execute("SELECT count(*) FROM folders WHERE account=?", (owner,)).fetchone()[0]
+        check(not indexed(key) and indexed(other_key), "purge cleared only the selected account's folders")
+        code, out = run(home, "account", "remove", "t.graph-c", "--force")
+        check(code == 0 and not indexed(other_key), "ordinary removal cleared the second account's folders")
+        check((Path(home) / "data/mail" / other_key / "INBOX").is_dir(), "ordinary removal kept the Maildir")
     cfg = open(os.path.join(home, "config.toml")).read()
     live = [l for l in cfg.splitlines() if l.strip().startswith("[[account]]")]
     check(not live and "# thurn configuration" in cfg, "config has no accounts left, comments kept")

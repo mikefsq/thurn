@@ -2,7 +2,7 @@
 //! exporting accounts. The TUI suspends its screen for interactive prompts.
 
 use anyhow::{Context, Result, bail};
-use crate::terminal::{print, println};
+use crate::terminal::{eprintln, print, println};
 use thurn_core::Paths;
 use thurn_core::accounts::{self, Preset, Spec};
 use thurn_core::config::{Config, Security};
@@ -115,7 +115,9 @@ fn add_dav(paths: &Paths, args: &Args) -> Result<()> {
         user: user.clone(),
         password: args.get("password"),
         password_cmd: args.get("password-cmd"),
-        oauth_account: args.get("oauth-account"),
+        oauth_account: args.get("oauth-account").map(|n| {
+            Config::load_for_setup(&paths.config_file)?.account_key(&n).map(str::to_owned)
+        }).transpose()?,
     };
     accounts::add_dav(&paths.config_file, &spec)?;
     println!("Added {} account {name:?}.", if kind == "carddav" { "contacts" } else { "calendars" });
@@ -125,7 +127,8 @@ fn add_dav(paths: &Paths, args: &Args) -> Result<()> {
 pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
     if let Some(c) = cfg {
         for d in &c.dav {
-            println!("{}  {} — {} ({})", d.name, d.kind.label(), d.url, d.user);
+            println!("{}  {} — {} ({})", c.account_label(&d.name), d.kind.label(), d.url, d.user);
+            println!("    ID        {}", thurn_core::config::account_id(&d.name));
         }
     }
     let Some(cfg) = cfg.filter(|c| !c.accounts.is_empty() || !c.dav.is_empty() || !c.local.is_empty()) else {
@@ -140,7 +143,8 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
     }
     for archive in &cfg.local {
         let (total, unread) = counts.get(&archive.name).copied().unwrap_or_default();
-        println!("{}  Local Maildir — {} ({total} messages, {unread} unread)", archive.name, archive.path.display());
+        println!("{}  Local Maildir — {} ({total} messages, {unread} unread)", cfg.account_label(&archive.name), archive.path.display());
+        println!("    ID        {}", thurn_core::config::account_id(&archive.name));
     }
     for a in &cfg.accounts {
         let auth = match &a.auth {
@@ -155,12 +159,13 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
                 if thurn_core::oauth::signed_in(a, paths) {
                     format!("oauth2 {provider:?}, signed in")
                 } else {
-                    format!("oauth2 {provider:?}, NOT signed in (run: thurn-cli auth {})", a.name)
+                    format!("oauth2 {provider:?}, NOT signed in (run: thurn-cli auth {})", a.label())
                 }
             }
         };
         let (total, unread) = counts.get(&a.name).copied().unwrap_or_default();
-        println!("{}", a.name);
+        println!("{}", a.label());
+        println!("    ID        {}", thurn_core::config::account_id(&a.name));
         for id in &a.identities {
             println!("    identity  {}{}", id.address, id.name.as_deref().map(|n| format!("  ({n})")).unwrap_or_default());
         }
@@ -194,7 +199,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).context("not an email address")?;
     let default_name = domain.split('.').next().unwrap_or("mail").to_string();
     let mut spec = Spec {
-        name: ask_or("name", "Short account name", &default_name)?,
+        name: ask_or("name", "Account display name", &default_name)?.trim().to_owned(),
         email: email.clone(),
         display_name: args.get("display-name").or_else(|| interactive().then(|| ask("Your name (optional)", "")).filter(|s| !s.is_empty())),
         user: args.get("user"),
@@ -294,7 +299,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     let grant = if checked { accounts::check_new_jmap_calendar(paths, &spec)? } else { None };
     let cfg = accounts::add(&paths.config_file, &spec)?;
     println!("Added account {:?} to {}", spec.name, paths.config_file.display());
-    let acct = cfg.account(&spec.name)?;
+    let acct = cfg.account(cfg.account_key(&spec.name)?)?;
     if let Some(grant) = grant {
         grant.store(acct, paths)?;
     } else if spec.oauth.is_some() {
@@ -314,38 +319,47 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
 pub fn remove(paths: &Paths, args: &Args) -> Result<Config> {
     let name = args.positional.first().context("which account? thurn-cli account remove NAME [--purge]")?;
     let cfg = Config::load_for_setup(&paths.config_file)?;
-    let local = cfg.local.iter().find(|l| l.name == *name);
-    let purge = local.is_none() && (args.has("purge") || (interactive() && !args.has("force") && yes("Also delete its local mail, index and sign-in token? (the server is not touched)", false)));
-    if interactive() && !args.has("force") && !yes(&format!("Remove account {name:?} from the config?"), false) {
+    let key = cfg.account_key(name)?;
+    let local = cfg.local.iter().find(|l| l.name == key);
+    let prompt = interactive() && !args.has("force");
+    let purge = cfg.account(key).is_ok_and(|a| !a.mail_archived) && (args.has("purge")
+        || (prompt && yes("Also delete its managed Maildir? Server data stays intact.", false)));
+    let question = if local.is_some() {
+        format!("Detach {name:?} and clear its index? Maildir files stay on disk.")
+    } else {
+        format!("Remove {name:?} and delete its saved sign-ins, database records and scheduled sends?")
+    };
+    if prompt && !yes(&question, false) {
         bail!("canceled");
     }
-    let (cfg, dir) = accounts::remove_account(paths, name, purge)?;
+    let (cfg, dir, warning) = accounts::remove_account(paths, key, purge)?;
+    if let Some(warning) = warning {
+        eprintln!("Warning: {warning}");
+    }
     if let Some(local) = local {
         println!("Detached {name:?}. Mail is retained in {}.", local.path.display());
     } else if purge {
         println!("Removed {name:?} and its local data.");
     } else if let Some(dir) = dir {
-        println!("Removed {name:?}. Local mail retained. Configured Maildir: {}", dir.display());
+        println!("Removed {name:?}. Index cleared. Maildir kept at {}", dir.display());
     } else {
-        println!("Removed {name:?} from the config.");
+        println!("Removed {name:?} and cleared its cached data.");
     }
     Ok(cfg)
 }
 
 /// Check every selected account and return an error if any probe fails.
 pub fn test(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<()> {
-    if let Some(n) = name {
-        anyhow::ensure!(cfg.accounts.iter().any(|a| a.name == n) || cfg.dav.iter().any(|a| a.name == n) || cfg.local.iter().any(|a| a.name == n), "no account named {n:?}");
-    }
+    let name = name.map(|n| cfg.account_key(n)).transpose()?;
     let mut failed = 0;
     let mut checked = 0;
     for archive in cfg.local.iter().filter(|l| name.is_none_or(|n| n == l.name)) {
         checked += 1;
         match thurn_core::store::local::validate_root(paths, &archive.path) {
-            Ok(()) => println!("{}: ok    Maildir {}", archive.name, archive.path.display()),
+            Ok(()) => println!("{}: ok    Maildir {}", cfg.account_label(&archive.name), archive.path.display()),
             Err(error) => {
                 failed += 1;
-                println!("{}: FAIL  Maildir: {error}", archive.name);
+                println!("{}: FAIL  Maildir: {error}", cfg.account_label(&archive.name));
             }
         }
     }
@@ -353,10 +367,10 @@ pub fn test(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<()> {
         let check = thurn_core::send::block_on(step.run(paths));
         checked += 1;
         match check.result {
-            Ok(message) => println!("{}: ok    {}: {message}", check.account, check.what),
+            Ok(message) => println!("{}: ok    {}: {message}", cfg.account_label(&check.account), check.what),
             Err(error) => {
                 failed += 1;
-                println!("{}: FAIL  {}: {error}", check.account, check.what);
+                println!("{}: FAIL  {}: {error}", cfg.account_label(&check.account), check.what);
             }
         }
     }

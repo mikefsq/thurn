@@ -151,7 +151,7 @@ pub fn load(store: &Store, cfg: &Config) -> Result<Vec<Contact>> {
             .card
             .members()
             .iter()
-            .filter_map(|uid| entries.iter().find(|e| e.card.uid() == *uid))
+            .filter_map(|uid| entries.iter().find(|e| e.book == g.book && e.card.uid() == *uid))
             .filter_map(|m| {
                 let email = m.card.emails().first()?.1.clone();
                 let name = m.card.name();

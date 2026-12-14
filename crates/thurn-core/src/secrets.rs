@@ -17,7 +17,7 @@ pub fn enabled() -> bool {
     if cfg!(test) {
         return false;
     }
-    crate::env("HOME").is_none() || crate::env("KEYRING").is_some()
+    crate::env("HOME").is_none() || crate::env("KEYRING").is_some_and(|v| v == "1")
 }
 
 /// Run each blocking Secret Service call on a dedicated thread outside the async runtime.
@@ -108,13 +108,66 @@ pub fn delete(kind: &str, name: &str) -> Result<()> {
     })
 }
 
-/// Remove mail and DAV credentials along with the account’s OAuth tokens.
-pub fn delete_account(account: &str, token_names: &[String]) -> Result<()> {
-    for kind in ["password", "dav", "cal"] {
-        delete(kind, account)?;
+/// Identity and modification time let a confirmed cleanup skip replaced items.
+/// Inspect attributes only, without unlocking the keyring or fetching secrets.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Entry {
+    pub kind: String,
+    pub name: String,
+    path: String,
+    modified: u64,
+}
+
+fn metadata(item: &secret_service::blocking::Item<'_>) -> Result<Option<Entry>> {
+    let mut attrs = item.get_attributes()?;
+    let (Some(kind), Some(name)) = (attrs.remove("kind"), attrs.remove("name")) else {
+        return Ok(None);
+    };
+    if attrs.get("application").map(String::as_str) != Some(APP)
+        || !matches!(kind.as_str(), "password" | "dav" | "cal" | "oauth")
+        || name.is_empty()
+    {
+        return Ok(None);
     }
-    for name in token_names {
-        delete("oauth", name)?;
-    }
-    Ok(())
+    Ok(Some(Entry {
+        kind,
+        name,
+        path: item.item_path.to_string(),
+        modified: item.get_modified()?,
+    }))
+}
+
+pub(crate) fn entries() -> Result<Vec<Entry>> {
+    if !enabled() { return Ok(Vec::new()); }
+    apart(|| {
+        let ss = SecretService::connect(EncryptionType::Plain)?;
+        let found = ss.search_items(HashMap::from([("application", APP)]))?;
+        let mut entries = Vec::new();
+        for item in found.unlocked.iter().chain(&found.locked) {
+            if let Some(entry) = metadata(item)? {
+                entries.push(entry);
+            }
+        }
+        entries.sort();
+        Ok(entries)
+    })
+}
+
+pub(crate) fn delete_entries(entries: &[Entry]) -> Result<()> {
+    if entries.is_empty() { return Ok(()); }
+    anyhow::ensure!(enabled(), "Keyring access disabled");
+    let entries = entries.to_vec();
+    apart(move || {
+        let ss = SecretService::connect(EncryptionType::Plain)?;
+        let found = ss.search_items(HashMap::from([("application", APP)]))?;
+        let mut failures = 0;
+        for item in found.unlocked.iter().chain(&found.locked) {
+            let Some(entry) = entries.iter().find(|e| e.path == item.item_path.as_str()) else { continue };
+            if metadata(item)?.as_ref() != Some(entry) || item.delete().is_err() {
+                failures += 1;
+            }
+        }
+        anyhow::ensure!(failures == 0, "Some keyring items changed or could not be removed");
+        Ok(())
+    })
 }

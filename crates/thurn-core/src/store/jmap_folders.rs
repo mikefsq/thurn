@@ -40,7 +40,7 @@ impl Store {
                 moves.push(Rename {
                     id,
                     from: from.into(),
-                    to: maildir::folder_dir(account, name, Some("/")),
+                    to: s.folder_path(account, name, Some("/"))?,
                     name: name.into(),
                 });
             }
@@ -82,7 +82,7 @@ impl Store {
                 }
             }
             let staging =
-                maildir::folder_dir(account, "", None).with_file_name(format!(".thurn-jmap-{}", crate::compose::random_hex(12)?));
+                s.folder_path(account, "", None)?.with_file_name(format!(".thurn-jmap-{}", crate::compose::random_hex(12)?));
             ensure!(!root.join(&staging).try_exists()?, "Mailbox staging directory already exists");
             let plan = Plan {
                 staging,
@@ -144,7 +144,7 @@ impl Store {
                         )?;
                     }
                 }
-                maildir::flush(root)?;
+                maildir::flush(&root)?;
                 if plan.staged {
                     // Remove only empty containers. Children and files owned by other clients stay in place.
                     let mut old: Vec<_> = plan.moves.iter().map(|m| &m.from).collect();

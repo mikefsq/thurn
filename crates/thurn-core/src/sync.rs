@@ -92,6 +92,10 @@ struct Handles {
 
 pub struct Engine {
     rt: Option<tokio::runtime::Runtime>,
+    profile: Option<std::fs::File>,
+    rewatch: tokio::sync::watch::Sender<()>,
+    stop: tokio::sync::watch::Sender<()>,
+    drain: Vec<tokio::task::JoinHandle<()>>,
     accounts: HashMap<String, Handles>,
 }
 
@@ -106,9 +110,12 @@ impl Engine {
     }
 
     pub fn start_with_network(cfg: &Config, paths: &Paths, ev: mpsc::Sender<Event>, once: bool, store: &Store, network: Network) -> Result<Self> {
+        let profile = store::verify::sync_guard(paths, cfg)?;
         crate::ensure_crypto();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let mut accounts = HashMap::new();
+        let (stop, _) = tokio::sync::watch::channel(());
+        let mut drain = Vec::new();
         for acct in cfg.mail_accounts() {
             if let Err(e) = store.check_graph_cache(acct) {
                 let _ = ev.send(Event::Error(format!("{e:#}")));
@@ -121,8 +128,8 @@ impl Engine {
             if acct.receives_graph() {
                 rt.spawn(crate::graph_inbox::syncer(ctx.clone(), kick_rx, once));
                 if !once {
-                    rt.spawn(crate::jmap::interactive::<crate::graph_inbox::GraphRemote>(ctx.clone(), cmd_rx, kick_tx.clone()));
-                    rt.spawn(scheduler(ctx.clone(), cfg.clone()));
+                    drain.push(rt.spawn(crate::jmap::interactive::<crate::graph_inbox::GraphRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
+                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe())));
                 }
                 accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
                 continue;
@@ -130,8 +137,8 @@ impl Engine {
             if acct.is_jmap() {
                 rt.spawn(crate::jmap::syncer(ctx.clone(), kick_rx, once));
                 if !once {
-                    rt.spawn(crate::jmap::interactive::<crate::jmap::JmapRemote>(ctx.clone(), cmd_rx, kick_tx.clone()));
-                    rt.spawn(scheduler(ctx.clone(), cfg.clone()));
+                    drain.push(rt.spawn(crate::jmap::interactive::<crate::jmap::JmapRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
+                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe())));
                     rt.spawn(crate::jmap::pusher(ctx.clone(), kick_tx.clone()));
                 }
                 accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
@@ -139,42 +146,67 @@ impl Engine {
             }
             rt.spawn(syncer(ctx.clone(), kick_rx, once));
             if !once {
-                rt.spawn(interactive(ctx.clone(), cmd_rx, kick_tx.clone()));
-                rt.spawn(scheduler(ctx.clone(), cfg.clone()));
+                drain.push(rt.spawn(interactive(ctx.clone(), cmd_rx, kick_tx.clone())));
+                drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe())));
                 for folder in &acct.sync.watch {
                     rt.spawn(idler(ctx.clone(), folder.clone(), kick_tx.clone()));
                 }
             }
             accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
         }
+        let (rewatch, mut changes) = tokio::sync::watch::channel(());
         if !once && !accounts.is_empty() {
             let (cfg, paths, watched, ev) = (cfg.clone(), paths.clone(), accounts.clone(), ev.clone());
-            rt.spawn(async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    let watcher = watch_maildir(&cfg, &paths, &watched)?;
-                    // Catch local changes made before recursive watch registration finished.
-                    for h in watched.values() { let _ = h.kick.send(Kick::Local); }
-                    Ok::<_, anyhow::Error>(watcher)
-                }).await;
-                match result {
-                    Ok(Ok(_watcher)) => std::future::pending::<()>().await,
-                    Ok(Err(e)) => { let _ = ev.send(Event::Error(format!("Maildir watcher: {e:#}"))); }
-                    Err(e) => { let _ = ev.send(Event::Error(format!("Maildir watcher: {e}"))); }
+            let mut shutdown = stop.subscribe();
+            drain.push(rt.spawn(async move {
+                loop {
+                    let (cfg, paths, watched) = (cfg.clone(), paths.clone(), watched.clone());
+                    let result = tokio::task::spawn_blocking(move || {
+                        let watcher = watch_maildir(&cfg, &paths, &watched)?;
+                        // Catch changes during registration, including after a rename.
+                        for h in watched.values() { let _ = h.kick.send(Kick::Local); }
+                        Ok::<_, anyhow::Error>(watcher)
+                    }).await;
+                    let _watcher = match result {
+                        Ok(Ok(watcher)) => Some(watcher),
+                        Ok(Err(e)) => { let _ = ev.send(Event::Error(format!("Maildir watcher: {e:#}"))); None }
+                        Err(e) => { let _ = ev.send(Event::Error(format!("Maildir watcher: {e}"))); None }
+                    };
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        changed = changes.changed() => if changed.is_err() { break; },
+                    }
                 }
-            });
+            }));
         }
         for mailbox in &cfg.local {
             let (cmd, commands) = unbounded_channel();
             let (kick, kicks) = unbounded_channel();
-            rt.spawn(local::worker(mailbox.clone(), paths.clone(), ev.clone(), commands, kicks, once));
+            drain.push(rt.spawn(local::worker(mailbox.clone(), paths.clone(), ev.clone(), commands, kicks, once)));
             accounts.insert(mailbox.name.clone(), Handles { cmd, kick });
         }
-        Ok(Self { rt: Some(rt), accounts })
+        Ok(Self { rt: Some(rt), accounts, rewatch, stop, drain, profile: Some(profile) })
+    }
+
+    /// Called on a blocking worker before replacing a running engine. Stop
+    /// scheduling new sends, finish active sends and drain queued commands.
+    pub fn stop(&mut self) {
+        let _ = self.stop.send(());
+        let _kicks: Vec<_> = self.accounts.drain().map(|(_, h)| h.kick).collect();
+        if let Some(rt) = self.rt.take() {
+            rt.block_on(async {
+                for task in self.drain.drain(..) { let _ = task.await; }
+            });
+            drop(rt);
+        }
+        self.profile.take();
     }
 
     pub fn send(&self, account: &str, cmd: Cmd) {
         if let Some(h) = self.accounts.get(account) {
             let _ = h.cmd.send(cmd);
+        } else if let Cmd::Compose { reply, .. } = cmd {
+            let _ = reply.send(Err("Choose an enabled sending account.".into()));
         }
     }
 
@@ -183,6 +215,10 @@ impl Engine {
         let account = draft.account.clone();
         self.send(&account, Cmd::Compose { draft: Box::new(draft), action, reply });
         result
+    }
+
+    pub fn refresh_maildir_watches(&self) {
+        let _ = self.rewatch.send(());
     }
 
     pub fn sync_now(&self) {
@@ -260,12 +296,12 @@ impl Ctx {
     pub(crate) fn status(&self, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
         log::info!(account = self.acct.name.as_str(); "{msg}");
-        let _ = self.ev.send(Event::Status(format!("{}: {}", self.acct.name, crate::logging::mask_urls(&msg))));
+        let _ = self.ev.send(Event::Status(format!("{}: {}", self.acct.label(), crate::logging::mask_urls(&msg))));
     }
     pub(crate) fn error(&self, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
         log::error!(account = self.acct.name.as_str(); "{msg}");
-        let _ = self.ev.send(Event::Error(format!("{}: {}", self.acct.name, crate::logging::mask_urls(&msg))));
+        let _ = self.ev.send(Event::Error(format!("{}: {}", self.acct.label(), crate::logging::mask_urls(&msg))));
     }
     pub(crate) fn send(&self, e: Event) {
         let _ = self.ev.send(e);
@@ -290,7 +326,11 @@ impl OfflineProgress {
         // since the pass began, and JMAP can have additional downloads on hold.
         if new_pass || batch < limit || self.remaining < batch || self.counted.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             let policy = &ctx.acct.sync;
-            self.remaining = store.pending_body_count(fid, policy.bodies.since(), policy.max_body_size)?.max(batch);
+            let mut remaining = store.pending_body_count(fid, policy.bodies.since(), policy.max_body_size)?;
+            if policy.attachments == crate::config::Attachments::All {
+                remaining += store.partial_body_count(fid, policy.bodies.since(), policy.max_body_size)?;
+            }
+            self.remaining = remaining.max(batch);
             if new_pass {
                 self.processed = 0;
                 self.reported = None;
@@ -701,16 +741,18 @@ fn flag_names(flags: u8) -> String {
 /// account's mail folder, wherever its `mail_dir` puts it).
 fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles>) -> Result<notify::RecommendedWatcher> {
     use notify::{EventKind, Watcher, event::{CreateKind, ModifyKind, RenameMode}};
-    let roots = paths.mail_roots();
+    let _location = store::rename::location_lock(paths, false)?;
+    let dirs = if paths.config_file.try_exists()? { Some(paths.mail_locations()?.0) } else { None };
     // Route each filesystem event to the account owning the first path component.
     let own: Vec<(std::path::PathBuf, UnboundedSender<Kick>)> = cfg
         .accounts
         .iter()
         .filter_map(|a| {
-            let dir = crate::maildir::folder_dir(&a.name, "x", None);
-            let first = dir.components().next()?.as_os_str().to_os_string();
-            let root = roots.get(&a.name).cloned().unwrap_or_else(|| paths.mail());
-            Some((root.join(first), accounts.get(&a.name)?.kick.clone()))
+            let dir = match &dirs {
+                Some(dirs) => dirs.get(&a.name)?.clone(),
+                None => paths.mail().join(a.maildir_leaf()),
+            };
+            Some((dir, accounts.get(&a.name)?.kick.clone()))
         })
         .collect();
     let watched: Vec<std::path::PathBuf> = own.iter().map(|(d, _)| d.clone()).collect();
@@ -803,12 +845,13 @@ async fn run_syncer(
     let mut link = ctx.network.read(Link::open(ctx)).await?;
     let mut store = Store::open(&ctx.paths)?;
 
-    let mut folders = list_folders(&mut link, &mut store, &ctx.acct).await?;
+    let (mut folders, mut complete) = list_folders(&mut link, &mut store, &ctx.acct).await?;
     ctx.send(Event::Folders);
     push_local(ctx, &mut link, &mut store).await?;
     for (id, name) in &folders {
-        sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
+        complete &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
     }
+    store.record_inventory(&ctx.acct, complete, folders.iter().map(|(id, _)| *id))?;
     // The cursor bounds each pass even if a requested UID has just been expunged.
     let mut backfill: VecDeque<_> = folders.iter().cloned().map(|(id, name)| (id, name, i64::MAX)).collect();
     let mut next_poll = Instant::now() + ctx.acct.sync.poll_interval;
@@ -835,14 +878,15 @@ async fn run_syncer(
             }
         }
         if full {
-            folders = list_folders(&mut link, &mut store, &ctx.acct).await?;
+            (folders, complete) = list_folders(&mut link, &mut store, &ctx.acct).await?;
             ctx.send(Event::Folders);
             for (id, name) in &folders {
-                sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
+                complete &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
                 if !backfill.iter().any(|(i, _, _)| i == id) {
                     backfill.push_back((*id, name.clone(), i64::MAX));
                 }
             }
+            store.record_inventory(&ctx.acct, complete, folders.iter().map(|(id, _)| *id))?;
             next_poll = Instant::now() + ctx.acct.sync.poll_interval;
         } else {
             for name in wanted.into_iter().filter_map(|k| if let Kick::Folder(n) = k { Some(n) } else { None }) {
@@ -893,7 +937,7 @@ async fn run_syncer(
     }
 }
 
-async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Result<Vec<(i64, String)>> {
+async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Result<(Vec<(i64, String)>, bool)> {
     let names: Vec<_> = link.c.session.list(Some(""), Some("*")).await?.try_collect().await?;
     let roles: Vec<(String, Option<&str>)> = names
         .iter()
@@ -941,7 +985,7 @@ async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Res
     }
     store.retain_folders(&acct.name, &keep, &skip)?;  // Preserve local mail when its folder is unsubscribed.
     out.sort_by_key(|(_, n)| !n.eq_ignore_ascii_case("INBOX"));
-    Ok(out)
+    Ok((out, skip.is_empty()))
 }
 
 /// The keywords (tags) of a fetched message, space separated, sorted.
@@ -978,7 +1022,7 @@ fn sorted(set: impl IntoIterator<Item = u32>) -> Vec<u32> {
 }
 
 /// Continue syncing other folders after a folder error unless the connection is lost.
-async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, full: bool) -> Result<()> {
+async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, full: bool) -> Result<bool> {
     ctx.network.check()?;
     let started = std::time::Instant::now();
     match sync_folder(ctx, link, store, fid, name, full).await {
@@ -988,13 +1032,14 @@ async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid
                 crate::actions::apply_blocked(link, store, &ctx.acct.name).await;
                 crate::rules::apply_new(link, store, &ctx.paths, &ctx.acct.name).await;
             }
-            Ok(())
+            Ok(true)
         }
         Err(e) => {
+            store.set_state(&ctx.acct.name, "archive.inventory", None)?;
             if !ctx.network.online() || network::interrupted(&e) { return Err(e); }
             ctx.error(format!("{name}: {}", brief(&e)));
             link.c.session.noop().await.context("connection lost")?;
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -1029,7 +1074,16 @@ async fn sync_folder(
     }
     let max_uid = store.max_uid(fid)?;
 
-    let new_uids: Vec<u32> = if mb.exists == 0 {
+    // A wider header window can introduce older UIDs. Reuse the full
+    // expunge check, including when the high-water mark hasn't changed.
+    let mut expunged = None;
+    let new_uids: Vec<u32> = if full && max_uid > 0 && ctx.acct.sync.headers == Window::All {
+        let mut server = link.c.session.uid_search("ALL").await?;
+        let mut cached = store.uids(fid)?;
+        cached.retain(|uid| !server.remove(uid));
+        expunged = Some(cached);
+        sorted(server)
+    } else if mb.exists == 0 {
         vec![]
     } else if max_uid == 0 {
         let q = match ctx.acct.sync.headers.since() {
@@ -1111,8 +1165,12 @@ async fn sync_folder(
     // Check for expunges when the server count disagrees with the index.
     let expected = st.server_exists as usize + total;
     if max_uid > 0 && (mb.exists as usize != expected || full) {
-        let server: std::collections::HashSet<u32> = link.c.session.uid_search("ALL").await?;
-        let gone: Vec<u32> = store.uids(fid)?.into_iter().filter(|u| !server.contains(u)).collect();
+        let gone = if let Some(gone) = expunged {
+            gone
+        } else {
+            let server = link.c.session.uid_search("ALL").await?;
+            store.uids(fid)?.into_iter().filter(|u| !server.contains(u)).collect()
+        };
         if !gone.is_empty() {
             store.delete_uids(fid, &gone)?;
             changed = true;
@@ -1462,7 +1520,12 @@ type Writer = (Vec<u32>, tokio::task::JoinHandle<Result<std::collections::HashSe
 async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, progress: &mut OfflineProgress) -> Result<usize> {
     let policy = &ctx.acct.sync;
     let limit = BODY_BATCH_MAX * BODY_BATCHES_PER_CALL;
-    let missing = store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, limit)?;
+    let mut missing = store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, limit)?;
+    let upgrading = missing.is_empty() && policy.attachments == crate::config::Attachments::All;
+    if upgrading {
+        missing.extend(store.partial_downloads(fid, policy.bodies.since(), policy.max_body_size, limit)?
+            .into_iter().map(|(uid, _, size)| (uid, size)));
+    }
     if missing.is_empty() {
         return Ok(0);
     }
@@ -1487,7 +1550,11 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
         // Messages the server wouldn't return are skipped, not retried forever.
         let completed = requested.len();
         let skipped: Vec<u32> = requested.into_iter().filter(|u| !got.contains(u)).collect();
-        store.mark_body_unavailable(fid, &skipped)?;
+        if upgrading {
+            for uid in skipped { store.defer_jmap_body(fid, uid)?; }
+        } else {
+            store.mark_body_unavailable(fid, &skipped)?;
+        }
         progress.advance(ctx, name, completed);
         Ok(())
     };
@@ -1686,10 +1753,14 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
 }
 
 
-async fn scheduler(ctx: Ctx, cfg: Config) {
-    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+async fn scheduler(ctx: Ctx, cfg: Config, mut stop: tokio::sync::watch::Receiver<()>) {
+    tokio::select! { _ = stop.changed() => return, _ = sleep(Duration::from_secs(5)) => {} }
     loop {
-        let mut connection = ctx.network.connected().await;
+        let mut connection = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            connection = ctx.network.connected() => connection,
+        };
         match crate::store::outbox::process(&cfg, &ctx.acct, &ctx.paths, &ctx.network).await {
             Ok(notes) if !notes.is_empty() => {
                 for note in notes {
@@ -1705,7 +1776,7 @@ async fn scheduler(ctx: Ctx, cfg: Config) {
             Ok(_) => {}
             Err(e) => ctx.error(format!("Outbox: {e:#}")),
         }
-        tokio::select! { _ = connection.changed() => {}, _ = sleep(Duration::from_secs(30)) => {} }
+        tokio::select! { _ = stop.changed() => return, _ = connection.changed() => {}, _ = sleep(Duration::from_secs(30)) => {} }
     }
 }
 

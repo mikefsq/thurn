@@ -31,7 +31,7 @@ pub(crate) fn check_dir(dir: &Path) -> Result<()> {
 }
 
 pub fn validate_root(paths: &Paths, dir: &Path) -> Result<()> {
-    check_dir(dir)?;
+    check_root(dir)?;
     validate_location(paths, dir)
 }
 
@@ -53,7 +53,12 @@ pub(crate) fn overlaps(a: &Path, b: &Path) -> Result<bool> {
     Ok(nested(a, b) || nested(&resolved_location(&std::path::absolute(a)?)?, &resolved_location(&std::path::absolute(b)?)?))
 }
 
+// Retain ownership even when an older configuration omits the local account.
+pub(super) const ARCHIVE_MARKER: &str = ".thurn-local-archive";
+
 pub(crate) fn protect_archives(dir: &Path, archives: &[LocalMailbox]) -> Result<()> {
+    ensure!(!dir.join(ARCHIVE_MARKER).try_exists()?,
+        "{} is a converted local archive. Add a new mail account to sync again.", dir.display());
     for archive in archives {
         ensure!(!overlaps(dir, &archive.path)?, "{} overlaps the local Maildir for {:?}", dir.display(), archive.name);
     }
@@ -64,8 +69,7 @@ pub(crate) fn validate_location(paths: &Paths, dir: &Path) -> Result<()> {
     if !paths.config_file.try_exists()? {
         return Ok(());
     }
-    for (name, parent) in paths.read_mail_roots()? {
-        let managed = parent.join(maildir::folder_dir(&name, "INBOX", None).parent().unwrap());
+    for managed in paths.mail_locations()?.0.into_values() {
         ensure!(
             !overlaps(dir, &managed)?,
             "This directory overlaps a synced account's mail"
@@ -74,10 +78,26 @@ pub(crate) fn validate_location(paths: &Paths, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn folders(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    check_dir(root)?;
+// Synced accounts have a peer INBOX alongside Sent etc. Traditional
+// Maildirs put the inbox directly at the root. Never silently switch a
+// damaged root to the other layout.
+fn check_root(root: &Path) -> Result<bool> {
+    if ["cur", "new", "tmp"].iter().any(|s| root.join(s).exists()) {
+        check_dir(root)?;
+        Ok(false)
+    } else {
+        let inbox = root.join("INBOX");
+        ensure!(fs::symlink_metadata(&inbox).is_ok_and(|m| m.is_dir()), "Missing Maildir inbox");
+        check_dir(&inbox)?;
+        Ok(true)
+    }
+}
+
+pub(super) fn folders(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let split = check_root(root)?;
     ensure!(root.canonicalize()? == root, "Maildir location changed");
-    let mut found = BTreeMap::from([("INBOX".to_string(), root.to_owned())]);
+    let mut found = BTreeMap::new();
+    if !split { found.insert("INBOX".to_string(), root.to_owned()); }
     let mut pending = vec![(String::new(), root.to_owned())];
     while let Some((parent, path)) = pending.pop() {
         for child in fs::read_dir(path)? {
@@ -87,10 +107,10 @@ fn folders(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
             }
             let name = child.file_name();
             let Some(name) = name.to_str() else { continue };
-            if matches!(name, "cur" | "new" | "tmp") || !maildir::intact(&child.path()) {
-                continue;
-            }
-            check_dir(&child.path())?;
+            if matches!(name, "cur" | "new" | "tmp") { continue; }
+            let selectable = maildir::intact(&child.path());
+            // A server can list nested mailboxes with a non-selectable parent.
+            if !selectable && (!split || name.starts_with('.')) { continue; }
             let part = name
                 .strip_prefix('.')
                 .map(|n| n.replace('.', "/"))
@@ -100,10 +120,14 @@ fn folders(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
             } else {
                 format!("{parent}/{part}")
             };
-            ensure!(
-                found.insert(display.clone(), child.path()).is_none(),
-                "Multiple local folders map to {display}"
-            );
+            if selectable {
+                check_dir(&child.path())?;
+                ensure!(found.insert(display.clone(), child.path()).is_none(),
+                    "Multiple local folders map to {display}");
+            } else {
+                ensure!(!["cur","new","tmp"].iter().any(|d| child.path().join(d).exists()),
+                    "Incomplete Maildir for {display}");
+            }
             pending.push((display, child.path()));
         }
     }
@@ -379,7 +403,7 @@ impl Store {
 }
 
 // Moves within a Maildir must never replace a file delivered by another program.
-fn rename_new(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn rename_new(from: &Path, to: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let a = CString::new(from.as_os_str().as_bytes())?;
     let b = CString::new(to.as_os_str().as_bytes())?;
@@ -583,11 +607,11 @@ mod tests {
         let s = Store::open(&paths)?;
         assert!(s.scan_local(local)?);
         assert!(!s.scan_local(local)?);
-        let fid = s.folder_named("Local", "INBOX")?.unwrap();
+        let fid = s.folder_named(&local.name, "INBOX")?.unwrap();
         let id = s.uids_in(fid)?[0].0;
         assert_eq!(s.load_body(id)?.as_deref(), Some(raw.as_slice()));
         assert_eq!(s.search("Searchable", Some(&[fid]), 10)?.len(), 1);
-        assert!(s.uploads("Local")?.is_empty());
+        assert!(s.uploads(&local.name)?.is_empty());
         s.local_flag(local, id, SEEN, true)?;
         assert!(root.join("cur/one:2,S").exists());
         fs::rename(root.join("cur/one:2,S"), root.join("cur/one:2,FS"))?;
@@ -604,11 +628,11 @@ mod tests {
         let offline = home.path().join("offline");
         fs::rename(&root, &offline)?;
         assert!(s.scan_local(local).is_err());
-        assert_eq!(s.selectable_folder_names("Local")?.len(), 3);
+        assert_eq!(s.selectable_folder_names(&local.name)?.len(), 3);
         fs::rename(&offline, &root)?;
-        accounts::remove_account(&paths, "Local", true)?;
+        accounts::remove_account(&paths, &local.name, true)?;
         assert!(Config::load_for_setup(&paths.config_file)?.local.is_empty());
-        assert!(s.selectable_folder_names("Local")?.is_empty());
+        assert!(s.selectable_folder_names(&local.name)?.is_empty());
         assert_eq!(fs::read(root.join(".Saved/cur/keep:2,S"))?, raw);
         Ok(())
     }

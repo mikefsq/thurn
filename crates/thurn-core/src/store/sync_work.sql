@@ -3,6 +3,13 @@ CREATE INDEX IF NOT EXISTS messages_dirty_keywords ON messages(folder_id) WHERE 
 CREATE INDEX IF NOT EXISTS messages_missing_bodies ON messages(folder_id, received DESC, uid, size)
     WHERE body_state = 0;
 
+CREATE INDEX IF NOT EXISTS messages_partial_bodies ON messages(folder_id, received DESC, uid, size)
+    WHERE body_state = 3;
+CREATE TRIGGER IF NOT EXISTS jmap_partial_received AFTER UPDATE OF body_state ON messages
+WHEN OLD.body_state = 3 AND NEW.body_state != 3 BEGIN
+    DELETE FROM jmap_body_retries WHERE message = NEW.id;
+END;
+
 -- Both Bogofilter passes look for recent local mail across all folders.
 -- Explicit feedback also applies to old mail, by full or partial digest.
 CREATE INDEX IF NOT EXISTS messages_local_received ON messages(received DESC, folder_id, flags)

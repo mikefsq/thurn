@@ -209,7 +209,7 @@ impl KeyPage {
         let (p, w, g) = (page.clone(), window.clone(), Rc::downgrade(gui));
         lookup.connect_clicked(move |_| {
             let Some(g) = g.upgrade() else { return };
-            let (p2, server) = (p.clone(), g.cfg.keyserver().to_string());
+            let (p2, server) = (p.clone(), g.cfg().keyserver().to_string());
             crate::extra::ask_text(&w, "Look Up a Key", "An address (or a fingerprint):", "", "Look Up", move |what| {
                 p2.say(&format!("asking for {what}…"), false);
                 let (tx, rx) = std::sync::mpsc::channel();

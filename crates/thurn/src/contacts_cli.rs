@@ -10,8 +10,8 @@ use thurn_core::store::Store;
 use thurn_dav::vcard::{self, Card};
 
 pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let arg = |i: usize| args.get(i).cloned().ok_or_else(|| anyhow!("{}", crate::USAGE));
-    let book_flag = args.iter().position(|a| a == "--book").and_then(|i| args.get(i + 1)).cloned();
+    let book_flag = args.iter().position(|a| a == "--book")
+        .map(|i| args.get(i + 1).cloned().ok_or_else(|| anyhow!("--book requires a name"))).transpose()?;
     let plain: Vec<&String> = {
         let mut skip = false;
         args.iter()
@@ -22,11 +22,18 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             })
             .collect()
     };
+    let arg = |i: usize| plain.get(i).copied().cloned().ok_or_else(|| anyhow!("{}", crate::USAGE));
+    let selected_books = |store: &Store| -> Result<Vec<Book>> {
+        match book_flag.as_deref() {
+            Some(name) => Ok(vec![pick_book(cfg, paths, Some(name))?]),
+            None => addressbook::books(store, cfg),
+        }
+    };
     match args.first().map(String::as_str) {
         None | Some("sync") => sync(cfg, paths),
         Some("list") => {
             let store = Store::open(paths)?;
-            let books = addressbook::books(&store, cfg)?;
+            let books = selected_books(&store)?;
             let q = plain.get(1).map(|s| s.to_lowercase()).unwrap_or_default();
             let mut all = addressbook::entries(&store, &books)?;
             all.sort_by_key(|e| e.card.name().to_lowercase());
@@ -65,14 +72,21 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             println!("removed {} from Collected Addresses (back when you write to them again)", list.join(", "));
             Ok(())
         }
+        Some("new-local") => {
+            anyhow::ensure!(args.len() == 2, "contacts new-local requires one name");
+            thurn_core::store::local_pim::create_book(paths, &args[1])?;
+            println!("Created local address book {}", args[1]);
+            Ok(())
+        }
         Some("books") => {
             for b in addressbook::books(&Store::open(paths)?, cfg)? {
-                println!("{} [{}] {}", b.name, b.account, b.url);
+                println!("{} [{}] {}", b.name, cfg.account_label(&b.account), b.url);
             }
             Ok(())
         }
         Some("show") => {
-            let e = find(cfg, paths, &arg(1)?)?;
+            let store = Store::open(paths)?;
+            let e = find(&store, &selected_books(&store)?, &arg(1)?)?;
             if args.iter().any(|a| a == "--raw") {
                 crate::terminal::export(&e.card.to_string().replace("\r\n", "\n"));
             } else {
@@ -92,19 +106,21 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         }
         Some("group") => {
             let name = plain.get(1).ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let book = pick_book(cfg, paths, book_flag.as_deref())?;
+            let store = Store::open(paths)?;
             let mut uids = vec![];
             for m in &plain[2..] {
-                uids.push(find(cfg, paths, m)?.card.uid());
+                uids.push(find(&store, std::slice::from_ref(&book), m)?.card.uid());
             }
             let mut card = Card::new_group(&addressbook::new_uid(), name);
             card.set_members(&uids);
-            let book = pick_book(cfg, paths, book_flag.as_deref())?;
             block_on(addressbook::save(&cfg.pim_account(&book.account)?, paths, &book, None, &card))?;
             println!("added group {name} ({} members) to {}", uids.len(), book.name);
             Ok(())
         }
         Some("edit") => {
-            let e = find(cfg, paths, &arg(1)?)?;
+            let store = Store::open(paths)?;
+            let e = find(&store, &selected_books(&store)?, &arg(1)?)?;
             let book = book_of(cfg, paths, &e)?;
             let dir = std::env::temp_dir().join(format!("thurn-card-{}", std::process::id()));
             std::fs::create_dir_all(&dir)?;
@@ -123,7 +139,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("delete") => {
-            let e = find(cfg, paths, &arg(1)?)?;
+            let store = Store::open(paths)?;
+            let e = find(&store, &selected_books(&store)?, &arg(1)?)?;
             let book = book_of(cfg, paths, &e)?;
             block_on(addressbook::delete(&cfg.pim_account(&book.account)?, paths, &e))?;
             println!("deleted {}", e.card.name());
@@ -133,8 +150,14 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let text = std::fs::read_to_string(arg(1)?)?;
             let book = pick_book(cfg, paths, book_flag.as_deref())?;
             let acct = &cfg.pim_account(&book.account)?;
+            let cards = vcard::parse_all(text.trim_start_matches('\u{feff}'));
+            if book.account == thurn_core::config::LOCAL_PIM {
+                let n = thurn_core::store::local_pim::import_cards(paths, &book, cards)?;
+                println!("imported {n} into {}", book.name);
+                return Ok(());
+            }
             let mut n = 0;
-            for card in vcard::parse_all(text.trim_start_matches('\u{feff}')) {
+            for card in cards {
                 let name = card.name();
                 match block_on(addressbook::import_card(acct, paths, &book, card)) {
                     Ok(_) => n += 1,
@@ -146,7 +169,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         }
         Some("export") => {
             let store = Store::open(paths)?;
-            for e in addressbook::entries(&store, &addressbook::books(&store, cfg)?)? {
+            let books = selected_books(&store)?;
+            for e in addressbook::entries(&store, &books)? {
                 crate::terminal::export(&e.card.to_string());
             }
             Ok(())
@@ -157,16 +181,16 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 
 pub fn sync(cfg: &Config, paths: &Paths) -> Result<()> {
     let accts = addressbook::accounts(cfg);
-    if accts.is_empty() {
+    if accts.is_empty() && addressbook::books(&Store::open(paths)?, cfg)?.is_empty() {
         bail!("no account has address books: add [account.dav] to an account in the config");
     }
     let mut failed = false;
     for a in accts {
         match block_on(addressbook::sync(&a, paths)) {
-            Ok(n) => println!("{}: {n} changes", a.name),
+            Ok(n) => println!("{}: {n} changes", a.label()),
             Err(e) => {
                 failed = true;
-                eprintln!("{}: {e:#}", a.name);
+                eprintln!("{}: {e:#}", a.label());
             }
         }
     }
@@ -191,7 +215,7 @@ pub fn calendars(cfg: &Config, paths: &Paths, account: Option<&str>) -> Result<(
                     println!("{} [{}] {} {}", c.name, a.name, c.components.join(","), c.url);
                 }
             }
-            Err(e) => eprintln!("{}: {e:#}", a.name),
+            Err(e) => eprintln!("{}: {e:#}", a.label()),
         }
     }
     Ok(())
@@ -202,10 +226,9 @@ fn matches(e: &Entry, q: &str) -> bool {
 }
 
 /// The one contact matching a name or address.
-fn find(cfg: &Config, paths: &Paths, what: &str) -> Result<Entry> {
+fn find(store: &Store, books: &[Book], what: &str) -> Result<Entry> {
     let q = what.to_lowercase();
-    let store = Store::open(paths)?;
-    let all = addressbook::entries(&store, &addressbook::books(&store, cfg)?)?;
+    let all = addressbook::entries(store, books)?;
     let exact: Vec<&Entry> = all
         .iter()
         .filter(|e| e.card.name().to_lowercase() == q || e.card.emails().iter().any(|x| x.1.to_lowercase() == q))
@@ -228,8 +251,13 @@ fn book_of(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Book> {
 fn pick_book(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<Book> {
     let books = addressbook::books(&Store::open(paths)?, cfg)?;
     match name {
-        Some(n) => books.into_iter().find(|b| b.name.eq_ignore_ascii_case(n) || b.url == n).ok_or_else(|| anyhow!("no address book {n:?}")),
-        None => books.into_iter().next().ok_or_else(|| anyhow!("no address books yet: run thurn-cli contacts sync")),
+        Some(n) => {
+            let mut found = books.into_iter().filter(|b| b.name.eq_ignore_ascii_case(n) || b.url == n);
+            let book = found.next().ok_or_else(|| anyhow!("no address book {n:?}"))?;
+            anyhow::ensure!(found.next().is_none(), "Multiple address books match {n:?}. Use the URL from contacts books.");
+            Ok(book)
+        }
+        None => books.into_iter().next().ok_or_else(|| anyhow!("Create an address book with thurn-cli contacts new-local NAME or sync an address book account.")),
     }
 }
 

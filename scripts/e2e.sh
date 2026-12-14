@@ -15,8 +15,14 @@ if [ "$profile" = release ] || [ -z "${THURN_TEST_CLI:-}" ]; then
 fi
 python3 -I -u scripts/e2e_attachment_scan.py
 python3 -I -u scripts/e2e_local_archive.py
+python3 -I -u scripts/e2e_local_pim.py
+python3 -I -u scripts/e2e_db.py
+if command -v dbus-run-session >/dev/null && command -v gnome-keyring-daemon >/dev/null && command -v secret-tool >/dev/null; then
+    sh scripts/e2e_credentials.sh
+fi
 scripts/testserver.sh seed 5000 >/dev/null
 cargo test --locked -p thurn-dav --test radicale -- --ignored
+cargo test --locked -p thurn-core final_sync_from_radicale_before_conversion -- --ignored
 python3 -I -u scripts/e2e_maildir.py
 scripts/testserver.sh seed 2000 >/dev/null
 python3 -I -u scripts/e2e_send.py

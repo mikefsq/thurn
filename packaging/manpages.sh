@@ -50,7 +50,40 @@ MAN
         { sub(/^ +/, ""); print }
     '
     cat <<'MAN'
+.SH DATABASE MAINTENANCE
+\fBthurn-cli db check\fR opens the existing SQLite database read-only.
+It checks integrity and foreign keys, reports reusable space, and lists
+accounts and saved sign-ins eligible for cleanup. Orphaned accounts alone do not indicate corruption.
+.PP
+Close Thurn and stop syncing before running \fBdb clean\fR or \fBdb vacuum\fR.
+Back up the database before removing records.
+\fBdb clean\fR compares stored account IDs with the current configuration.
+Review the counts and type \fByes\fR to permanently remove the listed accounts'
+index entries, sync state, outbox records, cached calendars and contacts.
+Configured accounts (including disabled ones), local archives, local calendars,
+local address books and calendar subscriptions are preserved.
+Cleanup also lists orphaned OAuth token files and Thurn keyring entries, even
+when their account no longer has database records. Confirming deletes the
+listed sign-ins. Unlock the keyring and run \fBdb clean\fR again if needed.
+Removing an account or converting it to a local archive also clears its
+saved sign-ins. Credentials needed by remaining accounts stay in place.
+Database maintenance leaves Maildir files and server data untouched.
+.PP
+With \fBaccount remove NAME \-\-purge\fR, Thurn records the removal before
+deleting the managed mail cache. If interrupted, Thurn completes removal
+before starting sync again. Local archives stay on disk.
+.PP
+SQLite reuses freed pages automatically. Run \fBdb vacuum\fR separately to
+return unused space to the filesystem. Compaction can require temporary disk
+space up to twice the database size.
 .SH EXAMPLES
+Create a calendar and address book without a server.
+.PP
+.nf
+thurn-cli calendar new-local Plans
+thurn-cli contacts new-local Friends
+.fi
+.PP
 Create a local archive in your home directory and copy a message into it.
 The original stays in its mailbox.
 .PP
@@ -79,6 +112,15 @@ thurn \\- mail, calendars, and contacts for the Linux desktop
 Read mail through IMAP, JMAP, or Microsoft Graph. Create or attach a local
 Maildir to archive messages and their attachments. Moving a message to a local
 archive verifies the complete copy before removing it from the source folder.
+.PP
+If account conversion is interrupted, Thurn finishes committed changes on
+the next startup before syncing. Keep the original drive connected and leave
+the Maildir and config.toml unchanged until conversion finishes.
+.PP
+Choose + Calendar and select On this computer to create a local calendar.
+Choose + Local Address Book in the address book sidebar for local contacts.
+These collections live in the SQLite database. Export them as iCalendar
+and vCard files before replacing the database.
 .PP
 Manage contacts through CardDAV, JMAP, or Microsoft Graph. Sync and edit
 calendars through CalDAV, Microsoft Graph, or experimental JMAP calendar support.

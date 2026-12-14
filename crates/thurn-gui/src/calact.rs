@@ -230,7 +230,7 @@ impl CalActivity {
                 d.append(&line("Waiting", &format!("{} from {}", act::method_name(&i.inv.method, ""), act::from_of(&i.inv))));
                 d.append(&line("Arrived", &when(i.at)));
                 if let Some((_, account, folder)) = &i.message {
-                    d.append(&line("Message", &format!("{account} · {folder}")));
+                    d.append(&line("Message", &format!("{} · {folder}", g.account_label(&account))));
                 }
                 changes_box(d, &i.changes);
                 if !i.warnings.is_empty() {
@@ -307,7 +307,7 @@ impl CalActivity {
         match matches.as_slice() {
             [(o, c)] => {
                 let Some(inv) = invite::parse(&o.ical.to_string()) else { return };
-                let mut t = vec![format!("Calendar: {} ({})", c.name, c.account)];
+                let mut t = vec![format!("Calendar: {} ({})", c.name, g.account_label(&c.account))];
                 if let (Some(s), Some(e)) = (inv.start, inv.end) {
                     t.push(format!("When: {} – {}{}", s.format("%a %-d %b %Y %H:%M"), e.format("%H:%M"), if inv.recurring { " (repeats)" } else { "" }));
                 }

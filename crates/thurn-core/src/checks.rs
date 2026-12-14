@@ -545,34 +545,53 @@ pub fn check(raw: &[u8], trust: &Trust, history: &History, seen: Seen) -> Report
     Report { findings: f, level, new_sender }
 }
 
+/// Wake the existing checker between batches, without starting another scanner.
+pub struct Background {
+    changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::Thread,
+}
+
+impl Background {
+    pub fn reload(&self) {
+        self.changed.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
 /// Check previously unexamined messages in the background, newest first.
-pub fn start_background(cfg: &crate::config::Config, paths: &crate::Paths, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) {
-    let (cfg, paths) = (cfg.clone(), paths.clone());
-    std::thread::spawn(move || {
+pub fn start_background(cfg: &crate::config::Config, paths: &crate::Paths, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Background {
+    let (mut cfg, paths) = (cfg.clone(), paths.clone());
+    let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reload = changed.clone();
+    let worker = std::thread::spawn(move || {
         let startup_id = crate::store::Store::open(&paths).and_then(|s| s.latest_message_id()).unwrap_or(i64::MAX);
-        std::thread::sleep(std::time::Duration::from_secs(5));  // Give startup and initial sync priority over background checks.
+        std::thread::park_timeout(std::time::Duration::from_secs(5));  // Give startup and initial sync priority over background checks.
         let mut history = None;
         let mut built = std::time::Instant::now();
         loop {
+            reload.store(false, std::sync::atomic::Ordering::Release);
             let pass = (|| -> anyhow::Result<usize> {
+                let current = crate::config::Config::load_for_setup(&paths.config_file)?;
+                if current.accounts != cfg.accounts || current.dav != cfg.dav { history = None; }
+                cfg = current;
                 let store = crate::store::Store::open(&paths)?;
                 if history.is_none() || built.elapsed() > std::time::Duration::from_secs(3600) {
                     history = Some(crate::checks::History::from_contacts(&crate::contacts::load(&store, &cfg)?));
                     built = std::time::Instant::now();
                 }
                 // local spam / virus filters first: their verdicts go into the checks
-                let current = crate::config::Config::load(&paths.config_file)?;
-                let filters = crate::filters::Filters::detect(&current, &paths);
-                if filters.autoscan(&current) {
-                    match filters.scan_batch(&store, None, startup_id, current.filters.batch_mib.unwrap_or(500)) {
+                let filters = crate::filters::Filters::detect(&cfg, &paths);
+                if filters.autoscan(&cfg) {
+                    match filters.scan_batch(&store, None, startup_id, cfg.filters.batch_mib.unwrap_or(500)) {
                         Ok(n) if n > 0 => dirty.store(true, std::sync::atomic::Ordering::Relaxed),
                         Err(e) => log::warn!("attachment scan: {e:#}"),
                         _ => {}
                     }
                 }
-                while crate::filters::pass(&store, &filters, 200)? == 200 {}
+                while !reload.load(std::sync::atomic::Ordering::Acquire) && crate::filters::pass(&store, &filters, 200)? == 200 {}
                 let mut done = 0;
                 loop {
+                    if reload.load(std::sync::atomic::Ordering::Acquire) { return Ok(done); }
                     let n = crate::checks::backfill(&store, &cfg, history.as_ref().unwrap(), 300)?;
                     done += n;
                     if n > 0 {
@@ -589,9 +608,12 @@ pub fn start_background(cfg: &crate::config::Config, paths: &crate::Paths, dirty
                 Ok(_) => {}
                 Err(e) => log::warn!("message checks: {e:#}"),
             }
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            if !reload.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::park_timeout(std::time::Duration::from_secs(30));
+            }
         }
     });
+    Background { changed, thread: worker.thread().clone() }
 }
 
 /// Reuse cached findings when available and persist newly computed results.

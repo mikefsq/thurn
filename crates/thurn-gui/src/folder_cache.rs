@@ -106,7 +106,15 @@ impl Key {
         let mut rows = if q.is_empty() {
             store.list(&self.folders)?
         } else {
-            store.search(q, if everywhere { None } else { Some(&self.folders) }, SEARCH_LIMIT)?
+            // The mailbox map contains only enabled accounts in this profile.
+            let all: Vec<i64>;
+            let folders = if everywhere {
+                all = names.keys().copied().collect();
+                &all
+            } else {
+                &self.folders
+            };
+            store.search(q, Some(folders), SEARCH_LIMIT)?
         };
         anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "list load cancelled");
         if !hide.is_empty() {
@@ -132,7 +140,8 @@ impl Gui {
 
     pub(super) fn plan_folder_warmup(&self) {
         let folders = self.folder_list.borrow();
-        let enabled: HashSet<_> = self.cfg.mailbox_names().collect();
+        let cfg = self.cfg();
+        let enabled: HashSet<_> = cfg.mailbox_names().collect();
         let mut eligible: Vec<_> = folders
             .iter()
             .filter(|f| f.selectable && f.total > 0 && enabled.contains(f.account.as_str()))

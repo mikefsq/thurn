@@ -258,6 +258,17 @@ fn activate(g: &Gui, name: &str) {
     gio::prelude::ActionGroupExt::activate_action(&g.window, name, None);
 }
 
+pub(crate) fn refresh_accounts(gui: &Gui) {
+    ACCOUNTS.with(|m| {
+        m.remove_all();
+        for name in gui.cfg().mailbox_names() {
+            let i = gio::MenuItem::new(Some(&gui.account_label(name)), None);
+            i.set_action_and_target_value(Some("win.sync-account"), Some(&name.to_variant()));
+            m.append_item(&i);
+        }
+    });
+}
+
 /// Register menu-only commands after the window's shared actions.
 pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     let window = gui.window.clone();
@@ -344,7 +355,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
             .as_deref()
             .and_then(|b| mail_parser::MessageParser::default().parse_headers(b))
             .and_then(|m| m.from().and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_string))
-            .is_some_and(|a| g.cfg.accounts.iter().any(|x| x.is_me(&a)));
+            .is_some_and(|a| g.cfg().accounts.iter().any(|x| x.is_me(&a)));
         if sent || from_me {
             g.compose_from_message("edit");
         } else {
@@ -445,20 +456,13 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         glib::ControlFlow::Continue
     });
 
-    ACCOUNTS.with(|m| {
-        m.remove_all();
-        for name in gui.cfg.mailbox_names() {
-            let i = gio::MenuItem::new(Some(name), None);
-            i.set_action_and_target_value(Some("win.sync-account"), Some(&name.to_variant()));
-            m.append_item(&i);
-        }
-    });
+    refresh_accounts(gui);
     let a = gio::SimpleAction::new("sync-account", Some(glib::VariantTy::STRING));
     let w = Rc::downgrade(gui);
     a.connect_activate(move |_, v| {
         let (Some(g), Some(name)) = (w.upgrade(), v.and_then(|v| v.get::<String>())) else { return };
         g.engine.sync_account(&name);
-        g.set_status(&format!("{name}: checking for new mail…"), false);
+        g.set_status(&format!("{}: checking for new mail…", g.account_label(&name)), false);
     });
     window.add_action(&a);
 
@@ -564,7 +568,7 @@ impl Gui {
         let filter = gtk::SearchEntry::builder().placeholder_text("Type to filter folders").build();
         let list = gtk::ListBox::new();
         for (i, f) in folders.iter().enumerate() {
-            let text = format!("{} — {}", f.name, f.account);
+            let text = format!("{} — {}", f.name, self.account_label(&f.account));
             let l = gtk::Label::builder().label(&text).xalign(0.0).margin_start(6).margin_top(2).margin_bottom(2).build();
             let r = gtk::ListBoxRow::new();
             r.set_child(Some(&l));
@@ -626,7 +630,7 @@ impl Gui {
 
     fn go_folder_dialog(self: &Rc<Self>) {
         self.pick_folder("Go to Folder", "Go", |_| true, |g, f| {
-            let nodes = thurn_core::folder_tree::build(&g.cfg, &g.folder_list.borrow());
+            let nodes = thurn_core::folder_tree::build(&g.cfg(), &g.folder_list.borrow());
             if let Some(n) = nodes.iter().find(|n| n.folder == Some(f.id)) {
                 g.folders.select_key(&n.key);
             }
@@ -645,14 +649,14 @@ impl Gui {
         let folders: std::collections::HashSet<_> = rows.iter().map(|r| r.folder_id).collect();
         let sources: std::collections::HashSet<_> = folders.iter().map(|id| self.account_of(*id)).collect();
         let include = |f: &store::Folder| {
-            (self.cfg.local.iter().any(|l| l.name == f.account) || (sources.len() == 1 && sources.contains(&Some(f.account.clone()))))
+            (self.cfg().local.iter().any(|l| l.name == f.account) || (sources.len() == 1 && sources.contains(&Some(f.account.clone()))))
                 && !(moving && folders.len() == 1 && folders.contains(&f.id))
         };
         self.pick_folder(&title, verb, include, move |g, f| g.transfer_to(rows.clone(), f, moving));
     }
 
     pub(super) fn transfer_to(self: &Rc<Self>, mut rows: Vec<store::Row>, f: store::Folder, moving: bool) {
-        let archive = self.cfg.local.iter().find(|l| l.name == f.account).cloned();
+        let archive = self.cfg().local.iter().find(|l| l.name == f.account).cloned();
         if moving { rows.retain(|r| r.folder_id != f.id); }
         if rows.is_empty() { return; }
         let within_account = rows.iter().all(|r| self.account_of(r.folder_id).as_deref() == Some(&f.account));
@@ -665,9 +669,9 @@ impl Gui {
         }
 
         let (verb, past) = if moving { ("Moving", "Moved") } else { ("Copying", "Copied") };
-        self.set_status(&format!("{verb} {} to {} — {}…", rows.len(), f.name, f.account), false);
+        self.set_status(&format!("{verb} {} to {} — {}…", rows.len(), f.name, self.account_label(&f.account)), false);
         let (paths, dest) = (self.paths.clone(), f.clone());
-        let source = self.cfg.account(&f.account).ok().cloned();
+        let source = self.cfg().account(&f.account).ok().cloned();
         let total = rows.len();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -700,7 +704,7 @@ impl Gui {
                 Ok((count, result)) => {
                     g.engine.sync_account(&f.account);
                     g.refresh_rows();
-                    let status = format!("{past} {count} of {total} to {} — {}", f.name, f.account);
+                    let status = format!("{past} {count} of {total} to {} — {}", f.name, g.account_label(&f.account));
                     match result {
                         Ok(()) => {
                             if moving { moved(&g, &f.account, &f.name); }
@@ -874,8 +878,8 @@ impl Gui {
                 let mut out = vec![];
                 for (name, ids) in by {
                     let Some(acct) = cfg.accounts.iter().find(|a| a.name == name) else { continue };
-                    let lines = thurn_core::send::block_on(thurn_core::rules::run_on(&cfg, acct, &paths, ids)).map_err(|e| format!("{name}: {e:#}"))?;
-                    out.extend(lines.into_iter().map(|l| format!("{name}: {l}")));
+                    let lines = thurn_core::send::block_on(thurn_core::rules::run_on(&cfg, acct, &paths, ids)).map_err(|e| format!("{}: {e:#}", acct.label()))?;
+                    out.extend(lines.into_iter().map(|l| format!("{}: {l}", acct.label())));
                 }
                 Ok(out)
             })();
@@ -961,7 +965,7 @@ impl Gui {
 
     /// Warn at startup about credentials stored unencrypted unless the warning is disabled.
     pub(crate) fn warn_plain_passwords(self: &Rc<Self>) {
-        let cfg = thurn_core::config::Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg.clone());
+        let cfg = thurn_core::config::Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg().as_ref().clone());
         let plain = cfg.plain_passwords();
         if plain.is_empty() || !cfg.security.warn_plain_passwords() || (!thurn_core::secrets::enabled() && std::env::var_os("THURN_SHOT_PLAIN").is_none()) {
             return;
@@ -1021,7 +1025,7 @@ impl Gui {
                 while let Some(c) = list.first_child() {
                     list.remove(&c);
                 }
-                let cfg = thurn_core::config::Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg.clone());
+                let cfg = thurn_core::config::Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
                 let plan = thurn_core::accounts::doctor_plan(&cfg);
                 let mut v = vec![];
                 for step in &plan {
@@ -1030,7 +1034,7 @@ impl Gui {
                     row.set_margin_bottom(4);
                     let mark = gtk::Label::builder().label("·").width_chars(2).valign(gtk::Align::Start).css_classes(["dim"]).build();
                     row.append(&mark);
-                    row.append(&gtk::Label::builder().label(&step.account).width_chars(14).xalign(0.0).valign(gtk::Align::Start).ellipsize(gtk::pango::EllipsizeMode::End).build());
+                    row.append(&gtk::Label::builder().label(cfg.account_label(&step.account)).width_chars(14).xalign(0.0).valign(gtk::Align::Start).ellipsize(gtk::pango::EllipsizeMode::End).build());
                     let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
                     text.set_hexpand(true);
                     let what = gtk::Label::builder().label(&step.what).xalign(0.0).wrap(true).build();
@@ -1061,7 +1065,7 @@ impl Gui {
             start2.set_sensitive(false);
             start2.set_label("Checking…");
             let paths = g.paths.clone();
-            let cfg = thurn_core::config::Config::load(&paths.config_file).unwrap_or_else(|_| g.cfg.clone());
+            let cfg = thurn_core::config::Config::load(&paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
             let (tx, rx) = std::sync::mpsc::channel::<Ev>();
             std::thread::spawn(move || {
                 for (i, step) in thurn_core::accounts::doctor_plan(&cfg).iter().enumerate() {

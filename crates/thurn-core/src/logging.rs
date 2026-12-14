@@ -257,6 +257,7 @@ pub fn init(paths: &Paths) -> std::io::Result<PathBuf> {
     // Read existing preferences directly because loading the config normally creates a starter file.
     #[derive(serde::Deserialize)]
     struct NamedAccount {
+        #[serde(alias = "id")]
         name: String,
     }
     #[derive(serde::Deserialize, Default)]

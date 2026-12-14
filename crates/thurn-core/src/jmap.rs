@@ -449,10 +449,17 @@ fn mirror_mailboxes(ctx: &Ctx, store: &Store, boxes: Vec<jmap_client::mailbox::M
         }
         let fid = store.upsert_folder(&ctx.acct.name, name, Some("/"), *special, true)?;
         store.set_folder_remote(fid, id)?;
+        let mut state = store.folder_state(fid)?;
+        let total = m.total_emails().try_into()?;
+        if state.server_exists != total {
+            state.server_exists = total;
+            store.set_folder_state(fid, state)?;
+        }
         keep.push(fid);
         out.push((fid, name.clone(), id.to_string()));
     }
     store.retain_folders(&ctx.acct.name, &keep, &skip)?;  // Unsubscribing preserves locally cached mail.
+    store.record_inventory(&ctx.acct, skip.is_empty(), keep.iter().copied())?;
     out.sort_by_key(|(_, n, _)| n != "INBOX");
     Ok(out)
 }
@@ -467,6 +474,22 @@ async fn sync_emails<R: Remote>(
     folders: &[(i64, String, String)],
 ) -> Result<()> {
     let acct = &ctx.acct.name;
+    // Email/changes cannot supply the unchanged history outside a previous window.
+    let window = format!("{:?}", ctx.acct.sync.headers);
+    if store.state(acct, "jmap.window")?.as_deref() != Some(&window) {
+        let previous = store.state(acct, "jmap.window")?;
+        let mut relist = previous.is_some();
+        if previous.is_none() && ctx.acct.sync.headers == Window::All {
+            for (fid, _, _) in folders {
+                if store.folder_state(*fid)?.server_exists as usize > store.indexed_count(*fid)? {
+                    relist = true;
+                    break;
+                }
+            }
+        }
+        if relist { store.set_state(acct, VERIFIED_KEY, None)?; }
+        store.set_state(acct, "jmap.window", Some(&window))?;
+    }
     let state = match store.state(acct, STATE_KEY)? {
         Some(s) if store.state(acct, VERIFIED_KEY)?.is_some() => s,
         _ => return full_sync(ctx, client, remote, store, folders).await,
@@ -1053,6 +1076,10 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
         ctx.send(Event::Changed(fid));
     }
     let mut missing = store.pending_downloads(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH + queue.active.len())?;
+    if missing.is_empty() && policy.attachments == crate::config::Attachments::All {
+        missing.extend(store.partial_downloads(fid, policy.bodies.since(), policy.max_body_size, BODY_BATCH + queue.active.len())?
+            .into_iter().map(|(uid, id, _)| (uid, id)));
+    }
     missing.retain(|(_, id)| !queue.active.contains(id));
     missing.truncate(BODY_BATCH);
     let count = missing.len() + queue.active.len();
@@ -2113,6 +2140,31 @@ mod submission_tests {
         queue.save(&ctx, &mut store, inbox, "INBOX", late(), false)?;
         queue.ready.commit(&ctx, &store, inbox, "INBOX", &mut queue.progress)?;
         assert_eq!(store.missing_bodies(inbox, None, 8, 1)?, [(1, 8)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_retention_replaces_a_partial_message_in_place() -> Result<()> {
+        let (_dir, mut ctx, mut store, inbox, _, _events) = crate::sync::maildir_tests::fixture();
+        let port = fake_jmap(|method, _| match method {
+            "Email/get" => Ok(json!({"accountId":"a","state":"s","list":[{"id":"one","blobId":"whole"}],"notFound":[]})),
+            "Blob/get" => Ok(json!("Subject: cached\r\n\r\nwhole message")),
+            _ => Err("unknownMethod"),
+        }).await;
+        ctx.acct = account(port);
+        ctx.acct.sync.bodies = Window::All;
+        ctx.acct.sync.attachments = crate::config::Attachments::All;
+        store.set_folder_remote(inbox, "inbox")?;
+        let uid = store.uid_for(inbox, "one")?;
+        store.insert_headers(inbox, &[store::parse_header(uid, b"Subject: cached\r\n\r\n", None, 42, 0)])?;
+        store.store_partial(inbox, uid, b"Subject: cached\r\n\r\npartial")?;
+        let message = store.ids_for_uids(inbox, &[uid])?[0];
+        let client = connect(&ctx.acct, &ctx.paths).await?;
+        let dl = Downloader::new(&client)?;
+        let mut queue = Backfill::default();
+        assert_eq!(fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?, 1);
+        assert!(store.load_complete_body(message)?.unwrap().ends_with(b"whole message"));
+        assert_eq!(crate::maildir::list(&store.dir(inbox)?)?.len(), 1);
         Ok(())
     }
 

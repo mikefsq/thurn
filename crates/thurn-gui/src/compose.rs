@@ -148,8 +148,8 @@ impl Compose {
         bar.append(&attach);
         bar.append(&toggle);
 
-        let identities = identities(&gui.cfg, &draft);
-        let mut names: Vec<String> = identities.iter().map(|(acct, a)| format!("{a}   ({acct})")).collect();
+        let identities = identities(&gui.cfg(), &draft);
+        let mut names: Vec<String> = identities.iter().map(|(acct, a)| format!("{a}   ({})", gui.account_label(acct))).collect();
         names.push("Other address…".into());
         let from = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
         from.set_hexpand(true);
@@ -197,10 +197,10 @@ impl Compose {
         let attach_box = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).max_children_per_line(6).css_classes(["attachments"]).build();
         // Replies start in plain text because their quoted body is plain text.
         let editor = crate::richtext::RichEditor::new();
-        crate::spell::attach(&editor.view, &gui.paths.data_dir, gui.cfg.compose.spell.as_deref());
+        crate::spell::attach(&editor.view, &gui.paths.data_dir, gui.cfg().compose.spell.as_deref());
         // Reopened HTML drafts retain inline images and rich formatting.
         let rich = draft.html.is_some()
-            || if kind.is_some() || original.is_some() { false } else { gui.cfg.compose.format == thurn_core::config::Format::Rich };
+            || if kind.is_some() || original.is_some() { false } else { gui.cfg().compose.format == thurn_core::config::Format::Rich };
         editor.bar.set_visible(false);
         editor.view.add_css_class("body");
         editor.set_rich(rich);
@@ -517,8 +517,8 @@ impl Compose {
         let Some(g) = self.gui.upgrade() else { return };
         let mut d = self.draft.borrow_mut();
         // Replace the previous identity's signature when switching senders.
-        let old = thurn_core::compose::signature_block(&g.cfg, &d.account, &d.from.email);
-        let new = thurn_core::compose::signature_block(&g.cfg, &acct, &addr.email);
+        let old = thurn_core::compose::signature_block(&g.cfg(), &d.account, &d.from.email);
+        let new = thurn_core::compose::signature_block(&g.cfg(), &acct, &addr.email);
         if old != new {
             swap_signature(&self.editor.view.buffer(), &old, &new);
         }
@@ -536,8 +536,9 @@ impl Compose {
         }
         let Some(g) = self.gui.upgrade() else { return };
         let d = self.draft.borrow();
-        let Some(id) = g.cfg.account(&d.account).ok().and_then(|a| a.identity(&d.from.email)) else { return };
-        let Some((plain, Some(html))) = g.cfg.signature_for(id) else { return };
+        let cfg = g.cfg();
+        let Some(id) = cfg.account(&d.account).ok().and_then(|a| a.identity(&d.from.email)) else { return };
+        let Some((plain, Some(html))) = g.cfg().signature_for(id) else { return };
         let html = html.as_str();
         let buf = self.editor.view.buffer();
         let plain = plain.trim_end();
@@ -562,7 +563,8 @@ impl Compose {
         let Some(gui) = self.gui.upgrade() else { return };
         let addr = self.sender();
         let draft = self.draft.borrow();
-        let id = gui.cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
+        let cfg = gui.cfg();
+        let id = cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
         let configured = id.is_some_and(|i| i.sign || i.encrypt != thurn_core::crypto::EncryptPolicy::Never
             || i.pgp_key.is_some() || i.smime_key.is_some());
         let policy = &draft.security;
@@ -574,7 +576,8 @@ impl Compose {
         let Some(gui) = self.gui.upgrade() else { return };
         let addr = self.sender();
         let mut draft = self.draft.borrow_mut();
-        let id = gui.cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
+        let cfg = gui.cfg();
+        let id = cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
         if draft.message_security {
             draft.security.key = id.and_then(|i| i.key_for(draft.security.protocol));
         } else {
@@ -589,7 +592,8 @@ impl Compose {
         let Some(gui) = self.gui.upgrade() else { return };
         let addr = self.sender();
         let mut draft = self.draft.borrow_mut();
-        let id = gui.cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
+        let cfg = gui.cfg();
+        let id = cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
         draft.message_security = true;
         let sec = &mut draft.security;
         sec.protocol = if self.protocol.selected() == 1 { Protocol::Smime } else { Protocol::Pgp };
@@ -613,7 +617,7 @@ impl Compose {
     fn toggle_reply_all(&self) {
         let (Some(kind), Some(original), Some(g)) = (self.kind.get(), &self.original, self.gui.upgrade()) else { return };
         let other = if kind == ReplyKind::All { ReplyKind::Sender } else { ReplyKind::All };
-        match Draft::reply(&g.cfg, &original.account, original.folder_role.as_deref(), &original.raw, other) {
+        match Draft::reply(&g.cfg(), &original.account, original.folder_role.as_deref(), &original.raw, other) {
             Ok(d) => {
                 self.to.set_text(&list(&d.to));
                 self.cc.set_text(&list(&d.cc));

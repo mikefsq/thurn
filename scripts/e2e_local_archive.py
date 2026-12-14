@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_paths import CLI
@@ -30,6 +31,10 @@ with tempfile.TemporaryDirectory() as tmp:
     run("account", "add-local", "Disk", str(archive), "--create")
     assert str(archive) in run("account", "list")
     run("account", "test", "Disk")
+    local = tomllib.loads((home / "config.toml").read_text())["local"]
+    first, disk = (a["id"] for a in local)
+    assert first != disk
+    run("account", "test", disk)
     mid = "one@example.org"
     one = b"Message-ID: <one@example.org>\r\nSubject: Archive fixture\r\n\r\nFirst message"
     two = b"Message-ID: <two@example.org>\r\nSubject: Different fixture\r\n\r\nSecond message"
@@ -55,7 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert len(records("two@example.org")) == 1
         run("folder", "read", "First", "INBOX", error="File exists")
         assert unread.read_bytes() == one and seen.read_bytes() == two
-        assert records(mid) == [(original, "First", "INBOX", 0, 0)]
+        assert records(mid) == [(original, first, "INBOX", 0, 0)]
     other = source / "cur/other:2,S"
     seen.rename(other)
     run("sync", "--once")
@@ -78,13 +83,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not seen.exists() and other.read_bytes() == two
     assert [p.read_bytes() for p in (archive / ".Saved/cur").iterdir()] == [one]
     [(saved, account, folder, _, _)] = records(mid)
-    assert (account, folder) == ("Disk", "Saved")
+    assert (account, folder) == (disk, "Saved")
     run("archive", mid, "--to-local", "Disk", "--folder", "Saved", error="already in the destination")
     assert "already complete" in run("complete", mid)
     run("move", mid, "INBOX")
     assert records(mid)[0][2] == "INBOX"
     run("archive", mid)
-    assert records(mid)[0][:3] == (saved, "Disk", "Archive")
+    assert records(mid)[0][:3] == (saved, disk, "Archive")
     run("delete", mid)
     assert records(mid)[0][2] == "Trash"
     assert [p.read_bytes() for p in (archive / ".Trash/cur").iterdir()] == [one]

@@ -37,6 +37,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 toml = "1.2.3"
 toml_edit = "0.25.21"
 ureq = { version = "3.5.2", features = ["json"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 webpki-roots = "1.0.12"
 zstd = "0.14.5"
 rrule = "0.14.0"

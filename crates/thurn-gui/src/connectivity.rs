@@ -160,6 +160,7 @@ pub(crate) struct Refresh {
 }
 
 impl Refresh {
+    pub fn running(&self) -> bool { self.running.get() }
     pub fn request(&self) {
         self.due.set(Some(std::time::Instant::now()));
     }

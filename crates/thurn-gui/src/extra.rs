@@ -94,7 +94,8 @@ impl Gui {
             Some(f) => (f.account.clone(), Some(f.name.clone())),
             None => { let Some(account) = self.mail_account(None) else { return }; (account, None) },
         };
-        let inside = parent_name.as_deref().map(|p| format!("A new folder inside {p} ({account}):")).unwrap_or_else(|| format!("A new folder in {account}:"));
+        let label = self.account_label(&account);
+        let inside = parent_name.as_deref().map(|p| format!("A new folder inside {p} ({label}):")).unwrap_or_else(|| format!("A new folder in {label}:"));
         let g = Rc::downgrade(self);
         ask_text(self.window.upcast_ref(), "New Folder", &inside, "", "Create", move |name| {
             if let Some(g) = g.upgrade() {
@@ -108,7 +109,7 @@ impl Gui {
         let delim = f.delim.clone().unwrap_or_else(|| "/".into());
         let leaf = f.name.rsplit(delim.as_str()).next().unwrap_or(&f.name).to_string();
         let g = Rc::downgrade(self);
-        ask_text(self.window.upcast_ref(), "Rename Folder", &format!("New name for {} ({}):", f.name, f.account), &leaf, "Rename", move |name| {
+        ask_text(self.window.upcast_ref(), "Rename Folder", &format!("New name for {} ({}):", f.name, self.account_label(&f.account)), &leaf, "Rename", move |name| {
             if let Some(g) = g.upgrade() {
                 g.folder_cmd(&f.account, FolderOp::Rename { folder: f.name.clone(), name });
             }
@@ -118,7 +119,7 @@ impl Gui {
     pub(crate) fn folder_delete(self: &Rc<Self>) {
         let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
         let g = Rc::downgrade(self);
-        let detail = if self.cfg.local.iter().any(|l| l.name == f.account) {
+        let detail = if self.cfg().local.iter().any(|l| l.name == f.account) {
             "The local folder must be empty before it can be removed.".to_owned()
         } else { format!("{} and the {} messages in it are deleted on the server. This can't be undone.", f.name, f.total) };
         confirm(self.window.upcast_ref(), &format!("Delete the folder {}?", f.name), &detail, "Delete Folder", move || {
@@ -144,7 +145,7 @@ impl Gui {
             return self.set_status("only Trash and Spam can be emptied", false);
         }
         let g = Rc::downgrade(self);
-        let detail = format!("Permanently delete {} messages from {} ({})?", f.total, f.name, f.account);
+        let detail = format!("Permanently delete {} messages from {} ({})?", f.total, f.name, self.account_label(&f.account));
         confirm(self.window.upcast_ref(), &format!("Empty {}?", f.name), &detail, "Empty", move || {
             if let Some(g) = g.upgrade() {
                 g.folder_cmd(&f.account, FolderOp::Empty { folder: f.name.clone() });
@@ -154,7 +155,7 @@ impl Gui {
 
     pub(crate) fn folder_mark_read(&self) {
         let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
-        match thurn_core::actions::mark_folder_read(&self.store, &self.paths, &self.cfg, &f.account, &f.name) {
+        match thurn_core::actions::mark_folder_read(&self.store, &self.paths, &self.cfg(), &f.account, &f.name) {
             Ok(n) => {
                 self.set_status(&format!("{}: {n} marked read", f.name), false);
                 self.engine.sync_now();
@@ -341,7 +342,7 @@ impl Gui {
         if is_draft && mode != "forward-attached" {
             let g = self.clone();
             let edit = move |reviewed| {
-                match g.store.open_draft(&g.cfg, &g.paths, &account, row.id, &raw, reviewed) {
+                match g.store.open_draft(&g.cfg(), &g.paths, &account, row.id, &raw, reviewed) {
                     Ok(draft) => {
                         let editor = compose::Compose::open(&g, draft, None, None);
                         if row.draft_schedule.is_some() {
@@ -362,8 +363,8 @@ impl Gui {
             return;
         }
         let draft = match mode {
-            "forward-attached" => Draft::forward_attached(&self.cfg, &account, &raw),
-            _ => Draft::edit_as_new(&self.cfg, &account, &raw, false),
+            "forward-attached" => Draft::forward_attached(&self.cfg(), &account, &raw),
+            _ => Draft::edit_as_new(&self.cfg(), &account, &raw, false),
         };
         match draft {
             Ok(d) => { compose::Compose::open(self, d, None, None); }
@@ -379,7 +380,7 @@ impl Gui {
         ask_text(self.window.upcast_ref(), "Redirect", &label, "", "Redirect", move |to| {
             let Some(g) = g.upgrade() else { return };
             let addrs = thurn_core::compose::parse_addrs(&to);
-            match thurn_core::compose::redirect(&g.cfg, &account, &raw, addrs) {
+            match thurn_core::compose::redirect(&g.cfg(), &account, &raw, addrs) {
                 Ok((acct, built)) => {
                     g.engine.send(&acct, Cmd::Transmit(Box::new(built)));
                     g.set_status("redirecting…", false);
@@ -547,7 +548,7 @@ impl Gui {
             self.engine.send(&account, Cmd::FetchBody(id));
             return self.set_status("the template is still downloading — try again in a moment", false);
         };
-        match thurn_core::compose::Draft::edit_as_new(&self.cfg, &account, &raw, false) {
+        match thurn_core::compose::Draft::edit_as_new(&self.cfg(), &account, &raw, false) {
             Ok(d) => {
                 compose::Compose::open(self, d, None, None);
             }
@@ -564,9 +565,9 @@ impl Gui {
                 None => return self.set_status("choose an account (or one of its folders) first", false),
             },
         };
-        let Ok(acct) = self.cfg.account(&account).cloned() else { return };
+        let Ok(acct) = self.cfg().account(&account).cloned() else { return };
         let dlg = gtk::Window::builder()
-            .title(format!("Subscriptions — {account}"))
+            .title(format!("Subscriptions — {}", self.account_label(&account)))
             .transient_for(&self.window)
             .modal(true)
             .default_width(460)

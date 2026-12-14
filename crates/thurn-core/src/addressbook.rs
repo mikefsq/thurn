@@ -2,7 +2,8 @@
 //! contact edits back to the server.
 
 use crate::config::{Account, Auth};
-use crate::store::Store;
+use crate::store::{Store, local_pim};
+use crate::config::LOCAL_PIM;
 use crate::Paths;
 use anyhow::{Context, Result, bail};
 use thurn_dav::vcard::Card;
@@ -27,7 +28,23 @@ pub struct Entry {
 
 pub fn books(store: &Store, cfg: &crate::config::Config) -> Result<Vec<Book>> {
     let enabled = accounts(cfg);
-    Ok(store.books()?.into_iter().filter(|b| enabled.iter().any(|a| a.name == b.account)).map(|b| Book { id: b.id, account: b.account, url: b.url, name: b.name }).collect())
+    let mut books: Vec<_> = store.books()?.into_iter().filter(|b| b.account == LOCAL_PIM || enabled.iter().any(|a| a.name == b.account)).map(|b| Book { id: b.id, account: b.account, url: b.url, name: b.name }).collect();
+    books.sort_by_key(|b| b.account == LOCAL_PIM);
+    Ok(books)
+}
+
+/// Preserve photos, groups and provider-specific properties the editor doesn't expose.
+pub fn export_vcards(store: &Store, book: &Book) -> Result<(String, usize)> {
+    let cards = store.cards(Some(book.id))?;
+    anyhow::ensure!(!cards.is_empty(), "No contacts are cached for this address book.");
+    let mut output = String::new();
+    for card in &cards {
+        let raw = card.data.trim_end_matches(['\r', '\n']);
+        anyhow::ensure!(thurn_dav::vcard::parse(raw).is_some(), "Invalid vCard in the selected address book.");
+        output.push_str(raw);
+        output.push_str("\r\n");
+    }
+    Ok((output, cards.len()))
 }
 
 pub fn entries(store: &Store, books: &[Book]) -> Result<Vec<Entry>> {
@@ -272,6 +289,7 @@ pub async fn import_card(acct: &Account, paths: &Paths, book: &Book, mut card: C
 
 /// Create a card in the specified book or replace the supplied entry. Return its stored URL.
 pub async fn save(acct: &Account, paths: &Paths, book: &Book, entry: Option<&Entry>, card: &Card) -> Result<String> {
+    if book.account == LOCAL_PIM { return local_pim::save_card(paths, book, entry, card); }
     if acct.jmap_contacts() { return crate::jmap_contacts::save(acct, paths, book, entry, card).await; }
     if uses_graph(acct) {
         let g = graph(acct, paths).await?;
@@ -310,6 +328,7 @@ pub async fn save(acct: &Account, paths: &Paths, book: &Book, entry: Option<&Ent
 }
 
 pub async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Result<()> {
+    if acct.name == LOCAL_PIM { return local_pim::delete_card(paths, entry); }
     if acct.jmap_contacts() { return crate::jmap_contacts::delete(acct, paths, entry).await; }
     if uses_graph(acct) {
         graph(acct, paths).await?.delete(&entry.url, &entry.etag).await?;
@@ -363,6 +382,27 @@ pub async fn calendars(acct: &Account, paths: &Paths) -> Result<Vec<thurn_dav::C
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn export_keeps_raw_cards_and_only_the_selected_book() -> anyhow::Result<()> {
+        use super::*;
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") };
+        let store = Store::open(&paths)?;
+        let id = store.upsert_book("a", "one", "Friends")?;
+        let other = store.upsert_book("a", "two", "Work")?;
+        let book = Book { id, account: "a".into(), url: "one".into(), name: "Friends".into() };
+        assert!(export_vcards(&store, &book).is_err());
+        for (target, name) in [(id,"One"),(id,"Two"),(other,"Three")] {
+            store.put_card(target, name, "etag", &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:{name}\r\nX-CUSTOM:extra\r\nEND:VCARD"))?;
+        }
+        let (data, count) = export_vcards(&store, &book)?;
+        assert_eq!(count, 2);
+        assert_eq!(thurn_dav::vcard::parse_all(&data).len(), 2);
+        assert_eq!(data.matches("X-CUSTOM:extra").count(), 2);
+        assert!(!data.contains("Three"));
+        Ok(())
+    }
+
     #[test]
     fn google_dav_hosts() {
         use super::google_dav;

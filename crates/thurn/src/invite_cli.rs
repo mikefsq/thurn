@@ -17,6 +17,7 @@ use crate::accounts_ui::parse_args;
 fn load(cfg: &Config, paths: &Paths, msgid: &str, selected: Option<String>) -> Result<(String, Vec<u8>, Invite)> {
     let store = Store::open(paths)?;
     let mid = msgid.trim().trim_start_matches('<').trim_end_matches('>');
+    let selected = selected.map(|n| cfg.account_key(&n)).transpose()?;
     let mut copies = Vec::new();
     for account in cfg.accounts.iter().filter(|a| selected.as_ref().is_none_or(|n| *n == a.name)) {
         let messages = store.messages_with_id(&account.name, mid)?;
@@ -49,7 +50,7 @@ fn destination(cfg: &Config, paths: &Paths, inv: &Invite, choice: Option<String>
         }
     }
     if let Some(name) = choice {
-        calendars.retain(|c| c.name.eq_ignore_ascii_case(&name) || format!("{}/{}", c.account, c.name).eq_ignore_ascii_case(&name) || c.url == name);
+        calendars.retain(|c| c.name.eq_ignore_ascii_case(&name) || format!("{}/{}", c.account, c.name).eq_ignore_ascii_case(&name) || format!("{}/{}", cfg.account_label(&c.account), c.name).eq_ignore_ascii_case(&name) || c.url == name);
     }
     anyhow::ensure!(calendars.len() <= 1, "Multiple calendars match. Select one with --calendar NAME or --calendar URL.");
     calendars.pop().ok_or_else(|| anyhow!("No matching writable calendar in {}", inv.receiving_account))

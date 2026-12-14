@@ -73,7 +73,7 @@ fn ago(s: &str) -> Result<i64> {
 }
 
 /// Split into tokens, keeping "quoted phrases" (also after a prefix: subject:"a b").
-fn tokens(q: &str) -> Vec<String> {
+pub(crate) fn tokens(q: &str) -> Vec<String> {
     let mut out = vec![];
     let mut cur = String::new();
     let mut quoted = false;

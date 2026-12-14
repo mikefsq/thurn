@@ -5,6 +5,7 @@ mod calendar_cli;
 mod calendar_tui;
 mod contacts_tui;
 mod contacts_cli;
+mod db_cli;
 mod invite_cli;
 mod terminal;
 mod tui;
@@ -27,6 +28,12 @@ General
   thurn-cli doctor                 Test mail, contact, and calendar connections
   thurn-cli sync [--once]          Sync continuously or stop when up to date with --once
   thurn-cli check [--message MESSAGE-ID]   Check recent mail or scan one message first
+
+Database
+  thurn-cli db check               Check SQLite and list orphaned accounts and saved sign-ins
+  thurn-cli db clean               Review and remove orphaned records and saved sign-ins
+  thurn-cli db vacuum              Compact SQLite to reclaim disk space
+    Close Thurn and stop syncing before clean or vacuum. All three commands leave Maildir files alone.
 
 Messages
   thurn-cli search [--server] [--ids] QUERY        Search local mail. Include server results with --server.
@@ -69,9 +76,10 @@ Folders and rules
   thurn-cli rules run [NAME] [--account A]        Apply one or all rules to existing inbox mail
 
 Accounts and keys
-  thurn-cli account [list]                 Show accounts, servers, and sign-in status
+  thurn-cli account [list]                 Show account names, IDs, servers, and sign-in status
+    Select an account by its display name or ID. Adding it again creates a new ID and cache.
   thurn-cli account add [EMAIL] [OPTIONS]  Prompt for missing account details in a terminal
-    --name NAME  --display-name NAME  --user USER  --provider microsoft|google|fastmail|other
+    --name ACCOUNT_LABEL  --display-name SENDER_NAME  --user USER  --provider microsoft|google|fastmail|other
     --incoming imap|jmap|graph  --jmap-url HTTPS_BASE_URL  --auth password|token|oauth
     --carddav-url URL  --caldav-url URL | --jmap-calendars (experimental)
     --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
@@ -81,7 +89,8 @@ Accounts and keys
   thurn-cli account add-local NAME PATH [--create]  Attach a Maildir or create one in a new or empty directory
   thurn-cli account add-dav NAME carddav|caldav URL USER
     [--password-cmd C | --password P | --oauth-account MAILACCOUNT]
-  thurn-cli account remove NAME [--purge]  Remove an account and optionally delete its cached mail.
+  thurn-cli account remove NAME [--purge]  Remove an account, its saved sign-ins, database records and scheduled sends.
+    --purge also deletes its managed Maildir. Server data stays intact.
     Removing a local Maildir detaches it and clears its index. Its files stay on disk, including with --purge.
   thurn-cli account keyring                Move passwords from config.toml to the keyring
   thurn-cli account test [NAME]            Test the configured mail, contact, and calendar services
@@ -94,11 +103,13 @@ Accounts and keys
 Contacts
   thurn-cli contacts collected [TEXT]      List previously used recipient addresses
   thurn-cli contacts forget ADDRESS...     Remove collected addresses until used again
+  thurn-cli contacts new-local NAME       Create an address book on this computer
   thurn-cli contacts [sync]                Sync address books
-  thurn-cli contacts list [TEXT] | books | show WHO [--raw] | export
+  thurn-cli contacts books | list [TEXT] [--book BOOK] | show WHO [--raw] [--book BOOK]
+  thurn-cli contacts export [--book BOOK]
   thurn-cli contacts add NAME EMAIL... [--book BOOK]
   thurn-cli contacts group NAME WHO... [--book BOOK]
-  thurn-cli contacts edit WHO | delete WHO
+  thurn-cli contacts edit WHO [--book BOOK] | delete WHO [--book BOOK]
   thurn-cli contacts import FILE.vcf [--book BOOK]
     WHO identifies a contact by name or address. Editing opens the vCard in $EDITOR.
 
@@ -110,6 +121,7 @@ Calendars and tasks
   thurn-cli calendar subscribe NAME URL [--color #rrggbb] [--refresh 1d]
     Subscribe to a read-only webcal:// or https:// feed.
   thurn-cli calendar unsubscribe NAME
+  thurn-cli calendar new-local NAME [--color C]   Create a calendar on this computer
   thurn-cli calendar new-calendar ACCOUNT NAME [--color C] | delete-calendar NAME
   thurn-cli calendar import FILE.ics [--calendar NAME] | export NAME [FILE.ics]
   thurn-cli calendar tasks [--all] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--undo]
@@ -171,6 +183,13 @@ fn run() -> Result<()> {
         eprintln!("thurn: no log file ({e})");
     }
     log::info!("thurn-cli {} started: {}", thurn_core::build::describe(), args.first().map(String::as_str).unwrap_or("tui"));
+    // Recover before anything can read the previous account or start syncing.
+    // Diagnostics and database maintenance must never publish filesystem changes.
+    if !matches!(args.first().map(String::as_str), Some("db" | "version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h"))
+        && let Some(message) = thurn_core::store::verify::recover(&paths)?
+    {
+        eprintln!("{message}");
+    }
     // Warn about plaintext passwords unless warnings are disabled in the account configuration.
     if !matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h"))
         && let Ok(text) = std::fs::read_to_string(&paths.config_file)
@@ -189,6 +208,7 @@ fn run() -> Result<()> {
     }
     match args.first().map(String::as_str) {
         None => tui::run(Config::load_for_setup(&paths.config_file)?, paths),
+        Some("db") => db_cli::run(&paths, &args[1..]),
         Some("config") => match args.get(1..).unwrap_or_default() {
             [cmd] if cmd == "check" => {
                 Config::load_for_setup(&paths.config_file)?;
@@ -219,8 +239,8 @@ fn run() -> Result<()> {
             invite_cli::auto_apply(&Config::load(&paths.config_file)?, &paths)
         }
         Some("calendar") if args.get(1).map(String::as_str) == Some("cancel") => invite_cli::cancel(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") => calendar_cli::run(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("contacts") => contacts_cli::run(&Config::load(&paths.config_file)?, &paths, &args[1..]),
+        Some("calendar") => calendar_cli::run(&Config::load_for_setup(&paths.config_file)?, &paths, &args[1..]),
+        Some("contacts") => contacts_cli::run(&Config::load_for_setup(&paths.config_file)?, &paths, &args[1..]),
         Some("dav") => match args.get(1).map(String::as_str) {
             Some("calendars") => contacts_cli::calendars(&Config::load(&paths.config_file)?, &paths, args.get(2).map(String::as_str)),
             _ => bail!("{USAGE}"),
@@ -298,7 +318,8 @@ fn run() -> Result<()> {
                 store.message_for_action(msgid)?
             };
             if let Some(name) = opts.get("to-local") {
-                let local = cfg.local.iter().find(|l| l.name == name)
+                let key = cfg.account_key(&name)?;
+                let local = cfg.local.iter().find(|l| l.name == key)
                     .with_context(|| format!("No local Maildir account named {name}"))?;
                 let folder = opts.get("folder").unwrap_or_else(|| "INBOX".into());
                 let moving = !opts.has("copy");
@@ -314,9 +335,10 @@ fn run() -> Result<()> {
         }
         Some("folder") if args.get(1).is_some_and(|cmd| cmd == "list") => {
             let opts = accounts_ui::parse_args(&args[2..], &[], &[], 1)?;
-            let account = opts.positional.first();
-            for f in Store::open(&paths)?.folders()?.into_iter().filter(|f| account.is_none_or(|a| a == &f.account)) {
-                println!("{}/{}  {} unread / {} total", f.account, f.name, f.unread, f.total);
+            let cfg = Config::load_for_setup(&paths.config_file)?;
+            let account = opts.positional.first().map(|n| cfg.account_key(n)).transpose()?;
+            for f in Store::open(&paths)?.configured_folders(&cfg)?.into_iter().filter(|f| account.is_none_or(|a| a == f.account)) {
+                println!("{}/{}  {} unread / {} total", cfg.account_label(&f.account), f.name, f.unread, f.total);
             }
             Ok(())
         }
@@ -324,7 +346,7 @@ fn run() -> Result<()> {
             use thurn_core::actions::{self, FolderOp};
             let cfg = Config::load(&paths.config_file)?;
             let arg = |i: usize| args.get(i).cloned().ok_or_else(|| anyhow::anyhow!("{USAGE}"));
-            let account = arg(2)?;
+            let account = cfg.account_key(&arg(2)?)?.to_owned();
             let local = cfg.local.iter().any(|l| l.name == account);
             let op = match args.get(1).map(String::as_str) {
                 Some("new") => FolderOp::Create {
@@ -363,7 +385,7 @@ fn run() -> Result<()> {
                     let acct = cfg.account(&account)?;
                     let on = arg(3)? == "on";
                     actions::set_subscribed_only(&Store::open(&paths)?, &acct.name, on)?;
-                    println!("{}: {}", acct.name, if on { "only subscribed folders" } else { "all folders" });
+                    println!("{}: {}", acct.label(), if on { "only subscribed folders" } else { "all folders" });
                     return Ok(());
                 }
                 Some("read") => {
@@ -577,7 +599,8 @@ fn run() -> Result<()> {
         Some("auth") => {
             let Some(name) = args.get(1) else { bail!("{USAGE}") };
             let paste = args.iter().any(|a| a == "--paste");
-            oauth::authorize(Config::load(&paths.config_file)?.account(name)?, &paths, paste)
+            let cfg = Config::load(&paths.config_file)?;
+            oauth::authorize(cfg.account(cfg.account_key(name)?)?, &paths, paste)
         }
         Some("doctor") => {
             let cfg = Config::load(&paths.config_file)?;
@@ -591,7 +614,7 @@ fn run() -> Result<()> {
                         ("FAIL", e.clone())
                     }
                 };
-                println!("{mark} {:<14} {} ({} ms): {text}", c.account, c.what, c.millis);
+                println!("{mark} {:<14} {} ({} ms): {text}", cfg.account_label(&c.account), c.what, c.millis);
             }
             if bad > 0 {
                 std::process::exit(1);
@@ -601,12 +624,12 @@ fn run() -> Result<()> {
         Some("rules") => {
             let cfg = Config::load(&paths.config_file)?;
             let options = accounts_ui::parse_args(args.get(2..).unwrap_or_default(), &["account"], &[], 1)?;
-            let account = options.get("account");
-            let accts: Vec<_> = cfg.accounts.iter().filter(|a| account.as_ref().is_none_or(|n| &a.name == n)).collect();
+            let account = options.get("account").map(|n| cfg.account_key(&n)).transpose()?;
+            let accts: Vec<_> = cfg.accounts.iter().filter(|a| account.is_none_or(|n| a.name == n)).collect();
             match args.get(1).map(String::as_str) {
                 None => {
                     for r in &cfg.rules {
-                        println!("{}{}: {} → {}{}", r.name, if r.enabled() { "" } else { " (off)" }, r.when, r.actions(), r.account.as_ref().map(|a| format!(" [{a}]")).unwrap_or_default());
+                        println!("{}{}: {} → {}{}", r.name, if r.enabled() { "" } else { " (off)" }, r.when, r.actions(), r.account.as_ref().map(|a| format!(" [{}]", cfg.account_label(a))).unwrap_or_default());
                     }
                     Ok(())
                 }
@@ -614,7 +637,7 @@ fn run() -> Result<()> {
                     let q = options.positional.first().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
                     let store = thurn_core::store::Store::open(&paths)?;
                     for a in accts {
-                        println!("{}: {} in the inbox", a.name, thurn_core::rules::try_rule(&store, &a.name, q)?);
+                        println!("{}: {} in the inbox", a.label(), thurn_core::rules::try_rule(&store, &a.name, q)?);
                     }
                     Ok(())
                 }
@@ -622,7 +645,7 @@ fn run() -> Result<()> {
                     let only = options.positional.first().map(String::as_str);
                     for a in accts {
                         for line in thurn_core::send::block_on(thurn_core::rules::run_now(&cfg, a, &paths, only))? {
-                            println!("{}: {line}", a.name);
+                            println!("{}: {line}", a.label());
                         }
                     }
                     Ok(())
@@ -687,26 +710,30 @@ fn sync(cfg: Config, paths: Paths, once: bool) -> Result<()> {
 
 fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
     let store = Store::open(paths)?;
-    let mut rows = store.search(query, None, 200)?;
+    let cfg = Config::load_for_setup(&paths.config_file)?;
+    let resolved = cfg.resolve_search(query);
+    let query = resolved.as_str();
+    let folders = store.configured_folders(&cfg)?;
+    let scope: Vec<_> = folders.iter().map(|f| f.id).collect();
+    let mut rows = store.search(query, Some(&scope), 200)?;
     if server {
-        let cfg = Config::load(&paths.config_file)?;
         let words = thurn_core::search::parse(query)?.text;
         let mut ids = vec![];
         for acct in cfg.mail_accounts() {
             match thurn_core::send::block_on(thurn_core::search::server(acct, paths, &words)) {
                 Ok(found) => ids.extend(found),
-                Err(e) => eprintln!("{}: server search failed: {e:#}", acct.name),
+                Err(e) => eprintln!("{}: server search failed: {e:#}", acct.label()),
             }
         }
         let known: std::collections::HashSet<i64> = rows.iter().map(|r| r.id).collect();
         let extra: Vec<i64> = ids.into_iter().filter(|i| !known.contains(i)).collect();
         if !extra.is_empty() {
-            rows.extend(store.search_in(query, None, Some(&extra), 200)?);
+            rows.extend(store.search_in(query, Some(&scope), Some(&extra), 200)?);
             rows.sort_by(|a, b| b.date.cmp(&a.date));
         }
     }
     let names: std::collections::HashMap<i64, String> =
-        store.folders()?.into_iter().map(|f| (f.id, format!("{}/{}", f.account, f.name))).collect();
+        folders.into_iter().map(|f| (f.id, format!("{}/{}", cfg.account_label(&f.account), f.name))).collect();
     for r in rows {
         println!(
             "{}{}  {:<24.24}  {:<60.60}  {}",
@@ -731,7 +758,7 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, rest: &[&str]) -> Result<
     let all = rest.contains(&"--all");
     let arg = rest.iter().find(|a| !a.starts_with("--")).copied();
     let draft = match cmd {
-        "compose" => Draft::new(cfg, arg.unwrap_or(&account.name))?,
+        "compose" => Draft::new(cfg, arg.map(|n| cfg.account_key(n)).transpose()?.unwrap_or(&account.name))?,
         _ => {
             let Some(msgid) = arg else { bail!("{USAGE}") };
             let (id, account) = store.find_message_id(msgid)?.ok_or_else(|| anyhow::anyhow!("no message with Message-ID {msgid}"))?;
@@ -813,7 +840,8 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
         let r = store.row(id)?.context("message is no longer in the index")?;
         let folder = store.folders()?.into_iter().find(|f| f.id == r.folder_id).context("message folder is no longer in the index")?;
         println!("Local ID: {id}");
-        println!("Folder: {account}/{}", folder.name);
+        let cfg = Config::load_for_setup(&paths.config_file)?;
+        println!("Folder: {}/{}", cfg.account_label(&account), folder.name);
         println!("Message-ID: {}", r.message_id.as_deref().unwrap_or(""));
         println!("From: {}", r.sender);
         println!("Recipients: {}", r.recipients);

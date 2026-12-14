@@ -4,6 +4,11 @@
 pub mod outbox;
 pub mod browse;
 pub mod local;
+pub mod local_pim;
+pub mod verify;
+pub mod maintenance;
+pub(crate) mod rename;
+pub(crate) mod deletion;
 mod scan;
 mod sent_actions;
 
@@ -45,6 +50,26 @@ const MASS_DELETE_MIN: usize = 50;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+-- One row per committed archive waiting for local publication or credential cleanup.
+CREATE TABLE IF NOT EXISTS pending_conversions (
+    archive_id TEXT PRIMARY KEY,
+    old_account TEXT NOT NULL,
+    source TEXT NOT NULL,
+    target TEXT NOT NULL,
+    root_inode INTEGER NOT NULL,
+    parent_inode INTEGER NOT NULL,
+    original_hash TEXT NOT NULL,
+    updated_hash TEXT NOT NULL,
+    published INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+-- An unpublished row is a durable tombstone, even while config.toml still lists the account.
+CREATE TABLE IF NOT EXISTS pending_deletions (
+    id TEXT PRIMARY KEY,
+    account TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'marked'
+        CHECK(phase IN ('marked','detached','cleared','published'))
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS folders (
     id INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -148,7 +173,7 @@ CREATE TABLE IF NOT EXISTS filters (
 CREATE TABLE IF NOT EXISTS muted (message_id TEXT PRIMARY KEY);
 -- addresses removed from Collected Addresses (back when you write to them again)
 CREATE TABLE IF NOT EXISTS forgotten (address TEXT PRIMARY KEY COLLATE NOCASE, at INTEGER NOT NULL);
--- CardDAV address books and their cards (a cache of the server's)
+-- CardDAV address books and their cards (including device-only data)
 CREATE TABLE IF NOT EXISTS books (
     id INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -158,7 +183,7 @@ CREATE TABLE IF NOT EXISTS books (
     token TEXT NOT NULL DEFAULT '',
     UNIQUE (account, url)
 );
--- CalDAV calendars and their objects (a cache of the server's)
+-- CalDAV calendars and their objects (including device-only data)
 CREATE TABLE IF NOT EXISTS calendars (
     id INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -496,7 +521,7 @@ pub struct Store {
     /// Default mail root under the data directory.
     mail: PathBuf,
     /// Per-account mail roots that override the default.
-    roots: HashMap<String, PathBuf>,
+    roots: RefCell<HashMap<String, PathBuf>>,
     invites: PathBuf,
 }
 
@@ -615,6 +640,15 @@ pub struct Upload {
     pub date: i64,
 }
 
+// Only the unit test subprocess sets this variable. Exit without running
+// destructors, including SQLite rollback or any error-handling code.
+#[cfg(test)]
+fn checkpoint(step: &str) {
+    if std::env::var("THURN_TEST_CRASH_AT").as_deref() == Ok(step) {
+        std::process::exit(86);
+    }
+}
+
 fn sha_hex(raw: &[u8]) -> String {
     Sha256::digest(raw).iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -640,7 +674,7 @@ impl Store {
     pub fn open_reader(paths: &Paths) -> Result<Self> {
         let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let roots = paths.mail_roots();
-        Ok(Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots, invites: paths.invites() })
+        Ok(Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
     }
 
     pub fn cancel_reads_when(&mut self, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
@@ -650,6 +684,13 @@ impl Store {
 
     pub fn open(paths: &Paths) -> Result<Self> {
         Self::open_index(paths, true)
+    }
+
+    /// Use an existing index without touching any Maildirs or starting migrations.
+    fn index_only(paths: &Paths, db: Connection) -> Result<Self> {
+        db.pragma_update(None, "foreign_keys", true)?;
+        Ok(Self { db, draft_schedules: Default::default(), mail: paths.mail(),
+            roots: Default::default(), invites: paths.invites() })
     }
 
     /// Detaching an account needs only its index, even if its mail paths conflict.
@@ -710,10 +751,11 @@ impl Store {
             let _ = std::fs::remove_dir_all(paths.data_dir.join("blobs"));
         }
         db.execute_batch(SCHEMA)?;
+        verify::ensure_published(&db)?;
         migrate(&db)?;
         db.execute_batch(outbox::SCHEMA)?;
-        let roots = paths.mail_roots().into_iter().filter(|(_, r)| *r != paths.mail()).collect();
-        let s = Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots, invites: paths.invites() };
+        let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
+        let s = Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
         if maintain_mail {
             s.move_mail(paths)?;
             s.resume_jmap_renames()?;
@@ -730,7 +772,10 @@ impl Store {
         special: Option<&str>,
         selectable: bool,
     ) -> Result<i64> {
-        let dir = maildir::folder_dir(account, name, delim);
+        if self.db.is_autocommit() {
+            return self.transaction(|s| s.upsert_folder(account, name, delim, special, selectable));
+        }
+        let dir = self.folder_path(account, name, delim)?;
         let dir_s = dir.to_string_lossy();
         self.db.execute(
             "INSERT INTO folders (account, name, delim, special, selectable, dir) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -769,32 +814,55 @@ impl Store {
     }
 
     /// Parent directory containing the account's Maildir.
-    pub fn root(&self, account: &str) -> &Path {
-        self.roots.get(account).map(PathBuf::as_path).unwrap_or(&self.mail)
+    pub fn root(&self, account: &str) -> PathBuf {
+        self.roots.borrow().get(account).unwrap_or(&self.mail).clone()
+    }
+
+    pub fn refresh_roots(&self, paths: &Paths) -> Result<()> {
+        self.roots.replace(paths.read_mail_roots()?.into_iter().filter(|(_, root)| *root != self.mail).collect());
+        Ok(())
     }
 
     /// Relocate the Maildir before opening it when the account's configured root changes. Use a
     /// rename on the same filesystem and resumable copying across filesystems.
     fn move_mail(&self, paths: &Paths) -> Result<()> {
         // Resume an interrupted cross-device move before starting another one.
+        // More than one background job can open the store after a settings
+        // change. Serialize relocation and snapshot paths under the same lock.
+        let _guard = rename::location_lock(paths, true)?;
+        // Another process may have marked an account while we waited for this lock.
+        verify::ensure_published(&self.db)?;
         let pending = self.mail_moves()?;
         let (accounts, archives) = if paths.config_file.try_exists()? {
             paths.mail_locations()?
         } else {
             Default::default()
         };
+        self.roots.replace(accounts.iter().filter_map(|(key, path)| {
+            let parent = path.parent()?;
+            (parent != self.mail).then(|| (key.clone(), parent.to_owned()))
+        }).collect());
         for (account, m) in pending {
             local::protect_archives(&m.from, &archives)?;
             local::protect_archives(&m.to, &archives)?;
             self.finish_mail_move(&account, m)?;
         }
-        for account in accounts.into_keys() {
+        for (account, location) in accounts {
             let now = self.root(&account).to_path_buf();
-            let was = self.state(&account, "mail_root")?.map(PathBuf::from).unwrap_or_else(|| self.mail.clone());
-            let Some(own) = maildir::folder_dir(&account, "x", None).components().next().map(|c| c.as_os_str().to_os_string()) else { continue };
-            let (from, to) = (was.join(&own), now.join(&own));
+            let own = location.file_name().context("Missing Maildir name")?;
+            let was = self.state(&account, "mail_root")?.map(PathBuf::from).unwrap_or_else(|| {
+                // On an index rebuild a custom directory already lives under its configured parent.
+                if own != maildir::account_dir(&account).as_os_str() && location.is_dir() { now.clone() } else { self.mail.clone() }
+            });
+            self.check_maildir_name(&account, &was, own, &archives)?;
+            let (from, to) = (was.join(own), now.join(own));
             local::protect_archives(&to, &archives)?;
-            if was == now { continue; }
+            if was == now {
+                if now != self.mail && self.state(&account, "mail_root")?.is_none() {
+                    self.set_state(&account, "mail_root", Some(&now.to_string_lossy()))?;
+                }
+                continue;
+            }
             if from.is_dir() {
                 local::protect_archives(&from, &archives)?;
                 if !absent_or_empty(&to)? {
@@ -945,6 +1013,15 @@ impl Store {
     pub fn selectable_folder_names(&self, account: &str) -> Result<Vec<String>> {
         let mut stmt = self.db.prepare_cached("SELECT name FROM folders WHERE account = ?1 AND selectable = 1 ORDER BY name")?;
         Ok(stmt.query_map([account], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Old profiles may contain indexes for accounts removed by earlier builds.
+    /// Scope client views without deleting data on startup or when mail is disabled.
+    pub fn configured_folders(&self, cfg: &crate::config::Config) -> Result<Vec<Folder>> {
+        let enabled: std::collections::HashSet<_> = cfg.mailbox_names().collect();
+        let mut folders = self.folders()?;
+        folders.retain(|f| enabled.contains(f.account.as_str()));
+        Ok(folders)
     }
 
     pub fn folders(&self) -> Result<Vec<Folder>> {
@@ -1388,7 +1465,7 @@ impl Store {
         )?;
         if Path::new(&folder_dir).is_absolute() {
             let root = self.state(&account, "local.path")?.context("Local mailbox is no longer attached")?;
-            let local = crate::config::LocalMailbox { name: account, path: root.into() };
+            let local = crate::config::LocalMailbox { name: account, display_name: None, path: root.into() };
             return self.local_flag(&local, id, flag, on);
         }
         let new = if on { flags | flag } else { flags & !flag };
@@ -1440,12 +1517,31 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // Retain the readable partial file and its state until a whole message
+    // replaces it. Keep these queries separate to use the partial indexes.
+    pub(crate) fn partial_downloads(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize) -> Result<Vec<(u32, i64, u32)>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT m.uid, m.id, m.size FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
+             WHERE m.folder_id=?1 AND m.body_state=3 AND m.received>=?2 AND m.size<=?3
+               AND (r.retry_at IS NULL OR r.retry_at<=unixepoch())
+             ORDER BY m.received DESC LIMIT ?4")?;
+        Ok(stmt.query_map(params![folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Includes temporary download failures, which still need an offline copy.
     pub(crate) fn pending_body_count(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<usize> {
         let mut query = self.db.prepare_cached(
             "SELECT count(*) FROM messages WHERE folder_id=?1 AND body_state=0 AND received>=?2 AND size<=?3"
         )?;
         let count: i64 = query.query_row(params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| row.get(0))?;
+        Ok(count.try_into()?)
+    }
+
+    pub(crate) fn partial_body_count(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<usize> {
+        let count: i64 = self.db.query_row(
+            "SELECT count(*) FROM messages WHERE folder_id=?1 AND body_state=3 AND received>=?2 AND size<=?3",
+            params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| row.get(0))?;
         Ok(count.try_into()?)
     }
 
@@ -1464,14 +1560,14 @@ impl Store {
     pub(crate) fn pending_body_attempts(&self, id: i64, folder: i64, uid: u32) -> Result<Option<i64>> {
         let mut query = self.db.prepare_cached(
             "SELECT coalesce(r.attempts, 0) FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
-             WHERE m.id=?1 AND m.folder_id=?2 AND m.uid=?3 AND m.body_state=0"
+             WHERE m.id=?1 AND m.folder_id=?2 AND m.uid=?3 AND m.body_state IN (0,3)"
         )?;
         Ok(query.query_row(params![id, folder, uid], |row| row.get(0)).optional()?)
     }
 
     pub(crate) fn defer_jmap_body(&self, folder: i64, uid: u32) -> Result<()> {
         self.db.execute("INSERT INTO jmap_body_retries(message, attempts, retry_at)
-            SELECT id, 1, unixepoch()+60 FROM messages WHERE folder_id=?1 AND uid=?2 AND body_state=0
+            SELECT id, 1, unixepoch()+60 FROM messages WHERE folder_id=?1 AND uid=?2 AND body_state IN (0,3)
             ON CONFLICT(message) DO UPDATE SET retry_at=unixepoch()+min(3600, 60 << min(attempts, 6)), attempts=attempts+1",
             params![folder, uid])?;
         Ok(())
@@ -1481,7 +1577,7 @@ impl Store {
         // Start from the few deferred messages even for a very large folder.
         Ok(self.db.query_row("SELECT min(r.retry_at), count(*) FROM jmap_body_retries r
             CROSS JOIN messages m ON m.id=r.message
-            WHERE m.folder_id=?1 AND m.body_state=0 AND m.received>=?2 AND m.size<=?3",
+            WHERE m.folder_id=?1 AND m.body_state IN (0,3) AND m.received>=?2 AND m.size<=?3",
             params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
 
@@ -1715,7 +1811,7 @@ impl Store {
     /// Make all Maildir writes so far durable (call once per batch).
     pub fn flush(&self) -> Result<()> {
         // A syncfs call covers the entire filesystem containing the mail root.
-        for root in std::iter::once(&self.mail).chain(self.roots.values()) {
+        for root in std::iter::once(&self.mail).chain(self.roots.borrow().values()) {
             if root.is_dir() {
                 maildir::flush(root)?;
             }
@@ -1983,14 +2079,31 @@ impl Store {
         Ok(ids.len())
     }
 
-    /// Drop an account's folders, messages and pending files from the index.
-    pub fn forget_account(&self, account: &str) -> Result<()> {
+    /// Forget the exact storage key. A display name can be reused, and a
+    /// disabled account still owns its data. Never infer removal from absence.
+    pub(crate) fn forget_account(&self, account: &str) -> Result<()> {
+        if self.db.is_autocommit() {
+            return self.transaction(|s| s.forget_account(account));
+        }
+        anyhow::ensure!(!matches!(account, crate::config::LOCAL_PIM | crate::calendar::SUBSCRIPTIONS),
+            "Cannot remove shared local collections as an account");
+        // Preserve other accounts' drafts, even when replying to this account.
+        self.db.execute("DELETE FROM outbox WHERE account=?1", [account])?;
+        self.db.execute("UPDATE outbox SET parent_account=NULL,parent_digest=NULL WHERE parent_account=?1", [account])?;
+        self.db.execute("UPDATE outbox SET answer_account=NULL,answer_folder=NULL,answer_id=NULL WHERE answer_account=?1", [account])?;
         self.db.execute("DELETE FROM sent_actions WHERE source_account=?1 OR sent_account=?1", [account])?;
-        self.db.execute("DELETE FROM folders WHERE account = ?1", [account])?;
-        self.db.execute("DELETE FROM account_state WHERE account = ?1", [account])?;
+        self.db.execute("DELETE FROM spam_feedback WHERE account=?1", [account])?;
+        self.db.execute("DELETE FROM applied WHERE file IN (SELECT file FROM invite_sources WHERE account=?1)", [account])?;
+        self.db.execute("DELETE FROM invite_sources WHERE account=?1", [account])?;
+        self.db.execute("DELETE FROM calendar_log WHERE account=?1", [account])?;
+        self.drop_books(account, &[])?;
+        self.drop_calendars(account, &[])?;
+        // Foreign keys remove messages, checks, attachments, pending work and
+        // remote IDs. The messages_fts_delete trigger clears both search indexes.
+        self.db.execute("DELETE FROM folders WHERE account=?1", [account])?;
+        self.db.execute("DELETE FROM account_state WHERE account=?1", [account])?;
         Ok(())
     }
-
 
     /// A Graph cursor and its local UIDs belong to one mailbox transport.
     pub(crate) fn check_graph_cache(&self, acct: &crate::config::Account) -> Result<()> {
@@ -2944,6 +3057,10 @@ impl Store {
         if q.is_empty() && ids.is_none() {
             return Ok(vec![]);
         }
+        if let Some(folders) = folders {
+            if folders.is_empty() { return Ok(vec![]); }
+            q.conditions.push(("m.folder_id IN (SELECT value FROM json_each(?))".into(), vec![serde_json::to_string(folders)?]));
+        }
         let (sql, mut params) = q.sql(
             concat!("SELECT m.id, m.folder_id, m.date, m.sender, m.subject, m.flags, m.body_state IN (1, 3), m.message_id, m.refs,
                     (SELECT level FROM checks c WHERE c.message = m.id),
@@ -2956,12 +3073,9 @@ impl Store {
         let mut stmt = self.db.prepare(&sql)?;
         let mut out = Vec::new();
         for r in stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| self.read_row(r))? {
-            let r = r?;
-            if folders.is_none_or(|f| f.contains(&r.folder_id)) {
-                out.push(r);
-                if out.len() >= limit {
-                    break;
-                }
+            out.push(r?);
+            if out.len() >= limit {
+                break;
             }
         }
         Ok(out)
@@ -3239,6 +3353,9 @@ fn migrate_locked(db: &Connection) -> Result<()> {
            BEGIN INSERT INTO folder_revisions VALUES(new.id,1) ON CONFLICT(folder) DO UPDATE SET revision=revision+1; END;
          CREATE TRIGGER IF NOT EXISTS folder_revision_delete AFTER DELETE ON messages BEGIN
              INSERT INTO folder_revisions VALUES(old.folder_id,1) ON CONFLICT(folder) DO UPDATE SET revision=revision+1;
+         END;
+         CREATE TRIGGER IF NOT EXISTS folder_revision_removed AFTER DELETE ON folders BEGIN
+             DELETE FROM folder_revisions WHERE folder=old.id;
          END;
          CREATE TRIGGER IF NOT EXISTS folder_revision_move AFTER UPDATE OF folder_id ON messages WHEN old.folder_id!=new.folder_id BEGIN
              INSERT INTO folder_revisions VALUES(old.folder_id,1) ON CONFLICT(folder) DO UPDATE SET revision=revision+1;

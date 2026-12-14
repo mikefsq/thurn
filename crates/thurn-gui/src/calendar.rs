@@ -65,12 +65,12 @@ impl EditorCalendars {
         self.ids.borrow().get(self.which.selected() as usize).copied()
     }
 
-    fn update(&self, calendars: &[Calendar], preferred: Option<i64>) {
+    fn update(&self, g: &Gui, calendars: &[Calendar], preferred: Option<i64>) {
         let choices: Vec<_> = calendars.iter().filter(|c| Some(c.id) == self.original || (!c.readonly && c.has_events())).collect();
         let ids: Vec<_> = choices.iter().map(|c| c.id).collect();
         if ids == *self.ids.borrow() { return; }
         let selected = preferred.and_then(|id| ids.iter().position(|i| *i == id)).unwrap_or(0);
-        let names: Vec<_> = choices.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.name, c.account) }).collect();
+        let names: Vec<_> = choices.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.name, g.account_label(&c.account)) }).collect();
         self.which.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
         self.which.set_selected(selected as u32);
         *self.ids.borrow_mut() = ids;
@@ -84,7 +84,8 @@ pub struct CalendarWin {
     anchor: Cell<NaiveDate>,
     tz: Cell<Tz>,
     /// [calendar] settings (week start, working hours, defaults).
-    prefs: thurn_core::config::CalendarPrefs,
+    prefs: RefCell<thurn_core::config::CalendarPrefs>,
+    zone_selector: gtk::DropDown,
     cals: RefCell<Vec<Calendar>>,
     hidden: RefCell<HashSet<i64>>,
     objects: RefCell<Vec<Object>>,
@@ -273,6 +274,10 @@ fn zone_menu(first: Option<&str>) -> (gtk::DropDown, Vec<String>) {
 }
 
 impl CalendarWin {
+    fn account_label(&self, key: &str) -> String {
+        self.gui().map_or_else(|| key.to_owned(), |g| g.account_label(key))
+    }
+
     fn gui(&self) -> Option<Rc<Gui>> {
         self.gui.upgrade()
     }
@@ -288,7 +293,7 @@ impl CalendarWin {
 
     /// The first day of the week holding `d` (Monday, or Sunday by setting).
     fn week_start(&self, d: NaiveDate) -> NaiveDate {
-        if self.prefs.sunday_first() {
+        if self.prefs.borrow().sunday_first() {
             d - Duration::days(d.weekday().num_days_from_sunday() as i64)
         } else {
             cal::week_start(d)
@@ -297,14 +302,14 @@ impl CalendarWin {
 
     fn weekday_names(&self, short: bool) -> Vec<&'static str> {
         let mut v = if short { vec!["M", "T", "W", "T", "F", "S", "S"] } else { vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] };
-        if self.prefs.sunday_first() {
+        if self.prefs.borrow().sunday_first() {
             v.rotate_right(1);
         }
         v
     }
 
     fn default_len(&self) -> Duration {
-        Duration::minutes(self.prefs.default_minutes.unwrap_or(60).max(5))
+        Duration::minutes(self.prefs.borrow().default_minutes.unwrap_or(60).max(5))
     }
 
     fn today(&self) -> NaiveDate {
@@ -317,7 +322,7 @@ impl CalendarWin {
 
     /// Read current subscriptions because Settings can change while the calendar is open.
     fn config(&self) -> Option<Config> {
-        self.gui().and_then(|g| Config::load(&g.paths.config_file).ok())
+        self.gui().and_then(|g| Config::load_for_setup(&g.paths.config_file).ok())
     }
 
     /// Start a new event at the next whole hour today.
@@ -359,12 +364,20 @@ impl CalendarWin {
     fn reload(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
         let cfg = g.pim_config();
+        if *self.prefs.borrow() != cfg.calendar {
+            self.prefs.replace(cfg.calendar.clone());
+            TWELVE.with(|t| t.set(cfg.calendar.twelve_hour()));
+            self.zone_selector.set_visible(cfg.calendar.timezone_support);
+            if !cfg.calendar.timezone_support {
+                self.zone_selector.set_selected(0);
+            }
+        }
         let cals = cal::visible_calendars(&g.store, &cfg).unwrap_or_default();
         if self.editor.is_visible() && let Some(picker) = self.editor_calendars.borrow().as_ref() {
             if picker.original.is_some_and(|id| !cals.iter().any(|c| c.id == id)) {
                 dismiss_editor(&self.editor);
             } else {
-                picker.update(&cals, picker.selected());
+                picker.update(&g, &cals, picker.selected());
                 if picker.ids.borrow().is_empty() { dismiss_editor(&self.editor); }
             }
         }
@@ -375,7 +388,7 @@ impl CalendarWin {
         self.fill_tasks();
         if self.cals.borrow().is_empty() && !self.busy.get() {
             self.status.set_text(if cal::accounts(&cfg).is_empty() {
-                "No calendars: turn them on in Account Settings → Calendar, or add a subscription."
+                "Choose + Calendar and select On this computer, or add a calendar account."
             } else {
                 "No calendars yet — Sync to fetch them."
             });
@@ -398,7 +411,7 @@ impl CalendarWin {
             groups.push(cal::SUBSCRIPTIONS.into());
         }
         for group in groups {
-            let title = if group == cal::SUBSCRIPTIONS { "Subscriptions".to_string() } else { group.clone() };
+            let title = if group == cal::SUBSCRIPTIONS { "Subscriptions".to_string() } else { self.account_label(&group) };
             b.append(&gtk::Label::builder().label(&title).xalign(0.0).css_classes(["group"]).margin_top(8).build());
             // Task-only collections appear in the separate Tasks panel.
             for (i, c) in cals.iter().enumerate().filter(|(_, c)| c.account == group && c.has_events()) {
@@ -681,7 +694,7 @@ impl CalendarWin {
         if *self.task_list_ids.borrow() != ids {
             let was = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
             let several_accounts = lists.iter().any(|c| c.account != lists[0].account);
-            let names: Vec<String> = lists.iter().map(|c| if several_accounts { format!("{} ({})", c.name, c.account) } else { c.name.clone() }).collect();
+            let names: Vec<String> = lists.iter().map(|c| if several_accounts { format!("{} ({})", c.name, self.account_label(&c.account)) } else { c.name.clone() }).collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             self.task_lists.set_model(Some(&gtk::StringList::new(&refs)));
             self.task_lists.set_selected(was.and_then(|w| ids.iter().position(|i| *i == w)).unwrap_or(0) as u32);
@@ -719,7 +732,7 @@ impl CalendarWin {
                 let done = c.is_active();
                 let Some(o) = me.objects.borrow().iter().find(|o| o.url == t2.url).cloned() else { return };
                 let (Some(g), Some(calendar)) = (me.gui(), me.calendar(t2.calendar)) else { return };
-                let Ok(acct) = g.cfg.pim_account(&calendar.account) else { return };
+                let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
                 let (paths, uid, name) = (g.paths.clone(), t2.uid.clone(), t2.summary.clone());
                 me.run("Saving", move || {
                     thurn_core::send::block_on(cal::set_task_done(&acct, &paths, &calendar, &o, &uid, done)).map(|_| format!("{} {name}", if done { "Done:" } else { "Reopened" })).map_err(|e| format!("{e:#}"))
@@ -737,7 +750,7 @@ impl CalendarWin {
                 me.menu(r2.upcast_ref(), x, y, vec![("Delete Task", Box::new(move |me: &Rc<CalendarWin>| {
                     let Some(o) = me.objects.borrow().iter().find(|o| o.url == t3.url).cloned() else { return };
                     let (Some(g), Some(calendar)) = (me.gui(), me.calendar(t3.calendar)) else { return };
-                    let Ok(acct) = g.cfg.pim_account(&calendar.account) else { return };
+                    let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
                     let (paths, name) = (g.paths.clone(), t3.summary.clone());
                     me.run("Deleting", move || thurn_core::send::block_on(cal::delete(&acct, &paths, &calendar, &o)).map(|_| format!("Deleted {name}")).map_err(|e| format!("{e:#}")));
                 }) as Box<dyn Fn(&Rc<CalendarWin>)>)]);
@@ -764,7 +777,7 @@ impl CalendarWin {
             self.status.set_text("None of your calendars takes tasks.");
             return;
         };
-        let Ok(acct) = g.cfg.pim_account(&calendar.account) else { return };
+        let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
         let paths = g.paths.clone();
         self.run("Adding the task", move || {
             thurn_core::send::block_on(cal::create_task(&acct, &paths, &calendar, &title, None)).map(|_| format!("Added {title}")).map_err(|e| format!("{e:#}"))
@@ -828,18 +841,21 @@ impl CalendarWin {
                 });
                 events.push(match start { Some(start) => format!("{title} — {start}"), None => title.to_owned() });
             }
-            if events.is_empty() { return error("The calendar file contains no events to import.") }
+            let events_only = events.len();
+            let tasks = root.children_named("VTODO").count();
+            events.extend(root.children_named("VTODO").map(|t| format!("Task — {}", t.text("SUMMARY"))));
+            if events.is_empty() { return error("The calendar file contains no events or tasks to import.") }
             let preview = gtk::Label::builder().label(events.join("\n")).selectable(true).xalign(0.0).wrap(true).max_width_chars(60).build();
             let scroll = gtk::ScrolledWindow::builder().child(&preview).max_content_height(240).propagate_natural_height(true).build();
-            let cals: Vec<Calendar> = me.cals.borrow().iter().filter(|c| !c.readonly && c.has_events()).cloned().collect();
-            let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, c.account)).collect();
+            let cals: Vec<Calendar> = me.cals.borrow().iter().filter(|c| !c.readonly && c.has_events() && (events_only > 0 || c.is_local())).cloned().collect();
+            let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, me.account_label(&c.account))).collect();
             let which = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
             let target: gtk::Widget = if cals.is_empty() {
-                gtk::Label::builder().label("No writable calendar available").xalign(0.0).build().upcast()
+                gtk::Label::builder().label(if tasks > 0 { "Create a local calendar to import tasks." } else { "Create a calendar first." }).xalign(0.0).build().upcast()
             } else { which.clone().upcast() };
-            let (dlg, ok) = me.dialog("Import Events", &[
+            let (dlg, ok) = me.dialog("Import Calendar", &[
                 ("File", gtk::Label::builder().label(&name).xalign(0.0).wrap(true).build().upcast()),
-                ("Events", scroll.upcast()), ("Into", target),
+                (if tasks > 0 { "Items (tasks import locally only)" } else { "Events" }, scroll.upcast()), ("Into", target),
             ], "Import");
             ok.set_sensitive(!cals.is_empty());
             let text = text.to_owned();
@@ -848,11 +864,11 @@ impl CalendarWin {
                 let Some(me) = w2.upgrade() else { return };
                 let Some(cal) = cals.get(which.selected() as usize).cloned() else { return };
                 let Some(g) = me.gui() else { return };
-                let cfg = g.cfg.clone();
+                let cfg = g.cfg().as_ref().clone();
                 let (paths, text) = (g.paths.clone(), text.clone());
                 d2.close();
                 me.run("Importing", move || {
-                    thurn_core::send::block_on(cal::import_ics(&cfg, &paths, &cal, &text)).map(|n| format!("Imported {n} events into {}", cal.name)).map_err(|e| format!("{e:#}"))
+                    thurn_core::send::block_on(cal::import_ics(&cfg, &paths, &cal, &text)).map(|n| format!("Imported {n} items into {}", cal.name)).map_err(|e| format!("{e:#}"))
                 });
             });
             dlg.present();
@@ -864,7 +880,7 @@ impl CalendarWin {
         if cals.is_empty() {
             return;
         }
-        let names: Vec<String> = cals.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.name, c.account) }).collect();
+        let names: Vec<String> = cals.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.name, self.account_label(&c.account)) }).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let which = gtk::DropDown::from_strings(&refs);
         let (dlg, ok) = self.dialog("Export a Calendar", &[("Calendar", which.clone().upcast())], "Export…");
@@ -973,7 +989,7 @@ impl CalendarWin {
                 return;
             };
             let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
-            let (cfg, paths, obj, occ, text) = (g.cfg.clone(), g.paths.clone(), obj.clone(), occ.clone(), say.text().to_string());
+            let (cfg, paths, obj, occ, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), occ.clone(), say.text().to_string());
             d2.close();
             let instance = if occ.recurring { occ.instance } else { None };
             me.run("Proposing", move || {
@@ -1004,7 +1020,7 @@ impl CalendarWin {
                 return;
             };
             let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
-            let (cfg, paths, obj, text) = (g.cfg.clone(), g.paths.clone(), obj.clone(), say.text().to_string());
+            let (cfg, paths, obj, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), say.text().to_string());
             d2.close();
             me.run("Delegating", move || thurn_core::send::block_on(invite::delegate(&cfg, &paths, &obj, &c, &addr, &text)).map_err(|e| format!("{e:#}")));
         });
@@ -1023,8 +1039,8 @@ impl CalendarWin {
         let name = gtk::Entry::builder().text(&c.name).build();
         let color = Self::color_button(&hex(&rgba_of(c, i)));
         let mut rows: Vec<(&str, gtk::Widget)> = vec![("Name", name.clone().upcast()), ("Color", color.clone().upcast())];
-        let where_ = gtk::Label::builder().label(&c.url).xalign(0.0).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).css_classes(["dim"]).build();
-        rows.push((if c.is_subscription() { "Subscribed to" } else { "On the server" }, where_.upcast()));
+        let where_ = gtk::Label::builder().label(if c.is_local() { "On this computer" } else { &c.url }).xalign(0.0).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).css_classes(["dim"]).build();
+        rows.push((if c.is_subscription() { "Subscribed to" } else { "Location" }, where_.upcast()));
         if c.readonly && !c.is_subscription() {
             rows.push(("", gtk::Label::builder().label("Read-only calendar.").xalign(0.0).css_classes(["dim"]).build().upcast()));
         }
@@ -1055,7 +1071,7 @@ impl CalendarWin {
                     Ok("Saved".into())
                 });
             } else {
-                let Ok(acct) = g.cfg.pim_account(&c3.account) else { return };
+                let Ok(acct) = g.cfg().pim_account(&c3.account) else { return };
                 me.run("Saving", move || {
                     thurn_core::send::block_on(cal::set_calendar(&acct, &paths, &c3, &name_change, &color_change)).map(|_| "Saved".into()).map_err(|e| format!("{e:#}"))
                 });
@@ -1067,8 +1083,10 @@ impl CalendarWin {
     fn calendar_delete(self: &Rc<Self>, c: &Calendar) {
         let (msg, detail, button) = if c.is_subscription() {
             (format!("Unsubscribe from {}?", c.name), "Remove this feed's events from thurn.".to_string(), "Unsubscribe")
+        } else if c.is_local() {
+            (format!("Delete the local calendar {}?", c.name), "This permanently deletes its events and tasks from this computer. Export the calendar first to keep a copy.".to_owned(), "Delete")
         } else {
-            (format!("Delete the calendar {}?", c.name), format!("It and all its events are deleted from the server ({}), for every device using it.", c.account), "Delete")
+            (format!("Delete the calendar {}?", c.name), format!("It and all its events are deleted from the server ({}), for every device using it.", self.account_label(&c.account)), "Delete")
         };
         let ask = gtk::AlertDialog::builder().message(msg).detail(detail).buttons(["Cancel", button]).cancel_button(0).default_button(0).build();
         let (w, c2) = (Rc::downgrade(self), c.clone());
@@ -1085,7 +1103,7 @@ impl CalendarWin {
                     Ok(format!("Unsubscribed from {}", s.name))
                 });
             } else {
-                let Ok(acct) = g.cfg.pim_account(&c2.account) else { return };
+                let Ok(acct) = g.cfg().pim_account(&c2.account) else { return };
                 me.run("Deleting", move || {
                     thurn_core::send::block_on(cal::delete_calendar(&acct, &paths, &c2)).map(|_| format!("Deleted {}", c2.name)).map_err(|e| format!("{e:#}"))
                 });
@@ -1095,24 +1113,23 @@ impl CalendarWin {
 
     fn new_calendar(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
-        let accts: Vec<String> = cal::accounts(&g.pim_config()).iter().map(|a| a.name.clone()).collect();
-        if accts.is_empty() {
-            gtk::AlertDialog::builder().message("No calendar account").detail("Turn on calendars for an account in Account Settings → Calendar first.").build().show(Some(&self.window));
-            return;
-        }
-        let refs: Vec<&str> = accts.iter().map(String::as_str).collect();
+        let cfg = g.pim_config();
+        let mut accts: Vec<String> = cal::accounts(&cfg).into_iter().map(|a| a.name).collect();
+        accts.push(thurn_core::config::LOCAL_PIM.to_owned());
+        let labels: Vec<_> = accts.iter().map(|key| g.account_label(key)).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let which = gtk::DropDown::from_strings(&refs);
         let name = gtk::Entry::builder().placeholder_text("Name").build();
         let color = Self::color_button(palette(self.cals.borrow().len()));
-        let (dlg, ok) = self.dialog("New Calendar", &[("Account", which.clone().upcast()), ("Name", name.clone().upcast()), ("Color", color.clone().upcast())], "Create Calendar");
-        let (w, d2, paths, cfg) = (Rc::downgrade(self), dlg.clone(), g.paths.clone(), g.cfg.clone());
+        let (dlg, ok) = self.dialog("New Calendar", &[("Location", which.clone().upcast()), ("Name", name.clone().upcast()), ("Color", color.clone().upcast())], "Create Calendar");
+        let (w, d2, paths) = (Rc::downgrade(self), dlg.clone(), g.paths.clone());
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };
             let n = name.text().trim().to_string();
             if n.is_empty() {
                 return;
             }
-            let Ok(acct) = cfg.account(&accts[which.selected() as usize]).cloned() else { return };
+            let Ok(acct) = cfg.pim_account(&accts[which.selected() as usize]) else { return };
             let (paths, c) = (paths.clone(), hex(&color.rgba()));
             d2.close();
             me.run("Making the calendar", move || {
@@ -1490,7 +1507,7 @@ impl CalendarWin {
                 None => return,
             },
         };
-        let Ok(acct) = g.cfg.pim_account(&calendar.account) else { return };
+        let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
         let tzv = o.tzid.as_deref().map(cal::zone).unwrap_or(self.tz.get());
         let len = o.end - o.start;
         let (start, end) = if o.all_day {
@@ -1701,7 +1718,7 @@ impl CalendarWin {
         self.body.append(&scroll);
         // Wait for layout before scrolling to working hours so the range is known.
         let adj = scroll.vadjustment();
-        let start_hour = self.prefs.day_start.unwrap_or(8) as f64;
+        let start_hour = self.prefs.borrow().day_start.unwrap_or(8) as f64;
         area.add_tick_callback(move |_, _| {
             if adj.upper() > adj.page_size() && adj.page_size() > 0.0 {
                 adj.set_value((start_hour - 0.5).max(0.0) * HOUR);
@@ -1896,7 +1913,7 @@ impl CalendarWin {
         if c.readonly {
             return None;
         }
-        let acct = g.cfg.pim_account(&c.account).ok()?;
+        let acct = g.cfg().pim_account(&c.account).ok()?;
         Some((obj, c, acct))
     }
 
@@ -1912,7 +1929,7 @@ impl CalendarWin {
                 let _ = cr.fill();
             }
         }
-        let (ws, we) = (self.prefs.day_start.unwrap_or(8).min(23) as f64, self.prefs.day_end.unwrap_or(18).min(24) as f64);
+        let (ws, we) = (self.prefs.borrow().day_start.unwrap_or(8).min(23) as f64, self.prefs.borrow().day_end.unwrap_or(18).min(24) as f64);
         cr.set_source_rgba(r, g, b, 0.05);
         cr.rectangle(GUTTER, 0.0, width - GUTTER, ws * HOUR);
         cr.rectangle(GUTTER, we * HOUR, width - GUTTER, (24.0 - we) * HOUR);
@@ -2157,6 +2174,12 @@ impl CalendarWin {
 
     pub fn sync(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
+        let cfg = g.pim_config();
+        if cal::accounts(&cfg).is_empty() && cfg.subscriptions.is_empty() {
+            self.reload();
+            self.status.set_text("Local calendars are saved on this computer.");
+            return;
+        }
         g.calendar_sync.request();
         self.status.set_text(if g.connectivity.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
     }
@@ -2164,10 +2187,10 @@ impl CalendarWin {
 
     fn new_event(self: &Rc<Self>, start: NaiveDateTime, end: NaiveDateTime, all_day: bool, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
         if !self.cals.borrow().iter().any(|c| !c.readonly && c.has_events()) {
-            gtk::AlertDialog::builder().message("No calendar to add to").detail("Turn on calendars in Account Settings → Calendar, then Sync.").build().show(Some(&self.window));
+            gtk::AlertDialog::builder().message("No calendar to add to").detail("Choose + Calendar and select On this computer, or enable a calendar account.").build().show(Some(&self.window));
             return;
         }
-        let alert = self.prefs.default_alert.map(Alert::Before).unwrap_or(Alert::None);
+        let alert = self.prefs.borrow().default_alert.map(Alert::Before).unwrap_or(Alert::None);
         let e = Edit { summary: String::new(), location: String::new(), description: String::new(), all_day, start, end, repeat: Repeat::Never, tz: self.tz_name(), alert, busy: Some(true), private: Some(false), url: Some(String::new()), ..Default::default() };
         self.inspector(None, e, at, rect);
     }
@@ -2488,8 +2511,8 @@ impl CalendarWin {
         let original = existing.as_ref().map(|(_, o)| o.calendar);
         let picker = Rc::new(EditorCalendars { which: which.clone(), original, ids: RefCell::default() });
         let cals = self.cals.borrow();
-        let preferred = original.or_else(|| self.prefs.default_calendar.as_ref().and_then(|d| cals.iter().find(|c| c.name.eq_ignore_ascii_case(d)).map(|c| c.id)));
-        picker.update(&cals, preferred);
+        let preferred = original.or_else(|| self.prefs.borrow().default_calendar.as_ref().and_then(|d| cals.iter().find(|c| c.name.eq_ignore_ascii_case(d)).map(|c| c.id)));
+        picker.update(&g, &cals, preferred);
         drop(cals);
         *self.editor_calendars.borrow_mut() = Some(picker.clone());
         which.set_tooltip_text(Some("Move the event to another calendar, including all occurrences"));
@@ -2533,19 +2556,19 @@ impl CalendarWin {
         });
         let (organizer, attendees) = this_time.as_ref().or(master.as_ref()).map(invite::people).unwrap_or((None, vec![]));
         let organizer = organizer.or_else(|| master.as_ref().and_then(|m| invite::people(m).0));
-        let invited_me = organizer.as_ref().is_some_and(|o| !g.cfg.accounts.iter().any(|a| a.is_me(&o.email)));
-        let ids = identities(&g.cfg);
+        let invited_me = organizer.as_ref().is_some_and(|o| !g.cfg().accounts.iter().any(|a| a.is_me(&o.email)));
+        let ids = identities(&g.cfg());
         let people_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let invitees = gtk::Entry::builder().placeholder_text("Add Invitees (addresses, comma separated)").build();
         // Show suggestions in a separate popup to keep the editor's dimensions stable.
         let completion = crate::complete::AddressCompletion::new(&g);
         completion.attach(&invitees);
-        let id_labels: Vec<String> = ids.iter().map(|(a, x)| format!("{x} ({a})")).collect();
+        let id_labels: Vec<String> = ids.iter().map(|(a, x)| format!("{x} ({})", g.account_label(a))).collect();
         let id_refs: Vec<&str> = id_labels.iter().map(String::as_str).collect();
         let from_dd = gtk::DropDown::from_strings(&id_refs);
         if invited_me && !is_new {
             let o = organizer.clone().unwrap();
-            let mine = master.as_ref().and_then(|v| invite::attendee_identity(&g.cfg, v, &self.calendar(existing.as_ref()?.0.calendar)?.account));
+            let mine = master.as_ref().and_then(|v| invite::attendee_identity(&g.cfg(), v, &self.calendar(existing.as_ref()?.0.calendar)?.account));
             let my_status = mine.as_ref().and_then(|(_, m)| attendees.iter().find(|p| p.email.eq_ignore_ascii_case(&m.email))).map(|p| p.status()).unwrap_or("no answer yet");
             people_box.append(&gtk::Label::builder().label(format!("Invitation from {}. Your answer: {my_status}.", o.addr())).xalign(0.0).wrap(true).build());
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -2617,7 +2640,7 @@ impl CalendarWin {
                 dismiss_editor(&p3);
                 me.delegate_dialog(obj);
             });
-            let from = if graph_reply { "Replies are sent through Microsoft 365.".into() } else { mine.map(|(a, m)| format!("Replies use the invitation address {} ({a}).", m.email)).unwrap_or_else(|| "Configure a matching mail identity to reply to this invitation.".into()) };
+            let from = if graph_reply { "Replies are sent through Microsoft 365.".into() } else { mine.map(|(a, m)| format!("Replies use the invitation address {} ({}).", m.email, g.account_label(&a))).unwrap_or_else(|| "Configure a matching mail identity to reply to this invitation.".into()) };
             people_box.append(&gtk::Label::builder().label(from).xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build());
         } else {
             let org_email = organizer.as_ref().map(|o| o.email.clone()).unwrap_or_default();
@@ -2757,7 +2780,7 @@ impl CalendarWin {
             }
         };
         let (w, p2, ex, paths) = (Rc::downgrade(self), panel.clone(), existing.clone(), g.paths.clone());
-        let cfg = g.cfg.clone();
+        let cfg = g.cfg().as_ref().clone();
         let (inv_e, from_e, ids2) = (invitees.clone(), from_dd.clone(), ids.clone());
         let save_it = Rc::new(move || {
             let Some(me) = w.upgrade() else { return };
@@ -2821,6 +2844,8 @@ impl CalendarWin {
                     "It repeats: delete only this time, this and the following times, or every time?"
                 } else if notify {
                     "It is deleted from the calendar. Notify sends the invitees a cancellation."
+                } else if calendar.is_local() {
+                    "This deletes the event from this computer."
                 } else {
                     "It is deleted from the calendar on the server."
                 })
@@ -3128,7 +3153,7 @@ impl Gui {
             css.load_from_string(CSS);
             gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
-        let prefs = Config::load(&self.paths.config_file).map(|c| c.calendar).unwrap_or_default();
+        let prefs = Config::load_for_setup(&self.paths.config_file).map(|c| c.calendar).unwrap_or_default();
         let tz_support = prefs.timezone_support;
         TWELVE.with(|t| t.set(prefs.twelve_hour()));
         let window = gtk::Window::builder().title("Calendar — thurn").default_width(1180).default_height(800).transient_for(&self.window).build();
@@ -3250,7 +3275,8 @@ impl Gui {
             view: Cell::new(View::Week),
             anchor: Cell::new(Utc::now().with_timezone(&Tz::LOCAL).date_naive()),
             tz: Cell::new(Tz::LOCAL),
-            prefs: prefs.clone(),
+            prefs: RefCell::new(prefs),
+            zone_selector: zone_dd.clone(),
             cals: Default::default(),
             hidden: Default::default(),
             objects: Default::default(),
@@ -3496,10 +3522,6 @@ impl Gui {
     /// window closed. Checks every 30 s; each alert once; none for the time
     /// before thurn started.
     pub(crate) fn start_reminders(self: &Rc<Self>) {
-        let on = Config::load(&self.paths.config_file).ok().and_then(|c| c.calendar.reminders).unwrap_or(true);
-        if !on {
-            return;
-        }
         struct State {
             objects: Vec<Object>,
             loaded: i64,
@@ -3517,12 +3539,16 @@ impl Gui {
             let mut s = st.borrow_mut();
             // Refresh periodically to pick up background calendar sync.
             let cfg = g.pim_config();
+            if cfg.calendar.reminders == Some(false) {
+                s.checked = now;
+                return glib::ControlFlow::Continue;
+            }
+            s.notify = cfg.calendar.notify_minutes.filter(|m| *m >= 0);
             let calendars = cal::visible_calendars(&g.store, &cfg).unwrap_or_default();
             if now.timestamp() - s.loaded > 300 || !calendars.iter().map(|c| c.id).eq(s.calendars.iter().map(|c| c.id)) {
                 s.objects = cal::calendar_objects(&g.store, &calendars).unwrap_or_default();
                 s.calendars = calendars;
                 s.loaded = now.timestamp();
-                s.notify = cfg.calendar.notify_minutes.filter(|m| *m >= 0);
             }
             if s.objects.is_empty() {
                 s.checked = now;
@@ -3533,7 +3559,7 @@ impl Gui {
             let mut due = Vec::new();
             for object in &s.objects {
                 if let Some(calendar) = s.calendars.iter().find(|c| c.id == object.calendar && !c.is_subscription()) {
-                    due.extend(cal::due_reminders(object, &calendar.account, &g.cfg, s.notify, since, end));
+                    due.extend(cal::due_reminders(object, &calendar.account, &g.cfg(), s.notify, since, end));
                 }
             }
             s.checked = now;
@@ -3568,13 +3594,15 @@ impl Gui {
     /// Sync calendar data and subscribed feeds in the background. Report failures in Activity.
     pub(crate) fn start_calendar_sync(self: &Rc<Self>) {
         let g = Rc::downgrade(self);
-        let minutes = Config::load(&self.paths.config_file).ok().and_then(|c| c.calendar.sync_minutes).unwrap_or(15).max(1);
-        glib::timeout_add_local(std::time::Duration::from_secs(minutes * 60), move || {
+        if let Some(timer) = self.calendar_timer.take() { timer.remove(); }
+        let minutes = self.cfg().calendar.sync_minutes.unwrap_or(15).max(1);
+        let timer = glib::timeout_add_local(std::time::Duration::from_secs(minutes * 60), move || {
             let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
             g.invite_check_due.set(true);
             g.calendar_sync.request();
             glib::ControlFlow::Continue
         });
+        self.calendar_timer.replace(Some(timer));
     }
 
     /// One calendar sync (and, after it, invitations applied if that's
@@ -3597,10 +3625,10 @@ impl Gui {
                 for a in cal::accounts(&cfg) {
                     if !network.online() { retry = true; break; }
                     match thurn_core::send::block_on(network.read(cal::sync(&a, &paths))) {
-                        Ok(n) if n > 0 => out.push((format!("{}: calendar: {n} changes", a.name), false)),
+                        Ok(n) if n > 0 => out.push((format!("{}: calendar: {n} changes", a.label()), false)),
                         Ok(_) => {}
                         Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
-                        Err(e) => out.push((format!("{}: calendar: {e:#}", a.name), true)),
+                        Err(e) => out.push((format!("{}: calendar: {e:#}", a.label()), true)),
                     }
                 }
                 if network.online() && let Ok(now) = Config::load(&paths.config_file)

@@ -79,7 +79,7 @@ pub fn build(cfg: &Config, folders: &[Folder]) -> Vec<Node> {
         let acct_key = vec![account.to_owned()];
         tree.push(Node {
             key: acct_key.clone(),
-            label: account.to_owned(),
+            label: cfg.account_label(account).to_owned(),
             depth: 0,
             folder: inbox.filter(|f| f.selectable).map(|f| f.id),
             has_children: !entries.is_empty(),

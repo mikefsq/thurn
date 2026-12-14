@@ -881,6 +881,7 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: b
         ctx.network.check()?;
         sync_folder(ctx, &mut remote, &mut store, f, fid).await?;
     }
+    store.record_inventory(&ctx.acct, true, keep.iter().copied())?;
     ctx.network.check()?;
     crate::actions::apply_blocked(&mut remote, &mut store, account).await;
     crate::rules::apply_new(&mut remote, &mut store, &ctx.paths, account).await;

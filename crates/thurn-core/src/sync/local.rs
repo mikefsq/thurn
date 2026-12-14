@@ -29,7 +29,7 @@ pub(super) async fn worker(
             };
             let result: Result<bool> = tokio::task::block_in_place(|| {
                 let cfg = Config::load_for_setup(&paths.config_file)?;
-                if !cfg.local.contains(&local) {
+                if !cfg.local.iter().any(|a| a.name == local.name && a.path == local.path) {
                     return Ok(false);
                 }
                 crate::store::local::validate_root(&paths, &local.path)?;
@@ -62,7 +62,7 @@ pub(super) async fn worker(
             drop(lock);
             match result {
                 Err(e) => {
-                    let message = format!("{}: {e:#}", local.name);
+                    let message = format!("{}: {e:#}", local.display_name.as_deref().unwrap_or(&local.name));
                     if message != last_error {
                         let _ = events.send(Event::Error(message.clone()));
                     }
@@ -84,7 +84,7 @@ pub(super) async fn worker(
     }
     .await;
     if let Err(e) = run {
-        let _ = events.send(Event::Error(format!("{}: {e:#}", local.name)));
+        let _ = events.send(Event::Error(format!("{}: {e:#}", local.display_name.as_deref().unwrap_or(&local.name))));
     }
     let _ = events.send(Event::Done(local.name));
 }

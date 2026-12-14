@@ -155,14 +155,22 @@ impl Paths {
     }
 
     pub(crate) fn read_mail_roots(&self) -> anyhow::Result<std::collections::HashMap<String, PathBuf>> {
-        Ok(self.mail_locations()?.0)
+        Ok(self.mail_locations()?.0.into_iter().map(|(name, mut path)| {
+            path.pop();
+            (name, path)
+        }).collect())
     }
 
+    /// Full paths to the managed account directories, and separate local archives.
     pub(crate) fn mail_locations(&self) -> anyhow::Result<(std::collections::HashMap<String, PathBuf>, Vec<config::LocalMailbox>)> {
         #[derive(serde::Deserialize)]
         struct A {
+            #[serde(alias = "id")]
             name: String,
             mail_dir: Option<String>,
+            maildir_name: Option<String>,
+            #[serde(default)]
+            mail_archived: bool,
         }
         #[derive(serde::Deserialize, Default)]
         struct Only {
@@ -174,11 +182,16 @@ impl Paths {
         let cfg: Only = toml::from_str(&std::fs::read_to_string(&self.config_file)?)?;
         Ok((cfg.accounts
             .into_iter()
+            .filter(|a| !a.mail_archived)
             .map(|a| {
                 let root = a.mail_dir.filter(|d| !d.trim().is_empty()).map(|d| expand_home(d.trim())).unwrap_or_else(|| self.mail());
-                (a.name, root)
+                let leaf = match a.maildir_name {
+                    Some(leaf) => { maildir::validate_name(&leaf)?; PathBuf::from(leaf) }
+                    None => maildir::account_dir(&a.name),
+                };
+                Ok((a.name, root.join(leaf)))
             })
-            .collect(), cfg.local))
+            .collect::<anyhow::Result<_>>()?, cfg.local))
     }
     /// Calendar invites land here as plain .ics files for a calendar app to pick up.
     pub fn invites(&self) -> PathBuf {

@@ -452,7 +452,7 @@ impl CalendarView {
     fn sync(&mut self) {
         self.run("Syncing the calendars", |cfg, paths| {
             // Continue refreshing other accounts after one fails.
-            let (mut n, mut failed) = sync_each(cal::accounts(&cfg), |a| a.name.clone(), |a| block_on(cal::sync(a, &paths)));
+            let (mut n, mut failed) = sync_each(cal::accounts(&cfg), |a| a.label().to_owned(), |a| block_on(cal::sync(a, &paths)));
             match block_on(cal::sync_subscriptions(&cfg, &paths, false)) {
                 Ok(k) => n += k,
                 Err(e) => failed.push(format!("subscriptions: {e:#}")),
@@ -895,7 +895,7 @@ impl CalendarView {
             kv("Repeats", o.rrule.as_deref().map(cal::describe_rule).unwrap_or_else(|| "yes".into()));
         }
         kv("Where", o.location.clone());
-        kv("Calendar", self.calendar_of(o).map(|c| format!("{} ({})", c.name, c.account)).unwrap_or_default());
+        kv("Calendar", self.calendar_of(o).map(|c| format!("{} ({})", c.name, self.cfg.account_label(&c.account))).unwrap_or_default());
         kv("Link", o.link.clone());
         if let Some(obj) = self.object_of(o)
             && let Some(master) = obj.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none())
@@ -982,7 +982,7 @@ impl CalendarView {
         let mark = |on: bool| if on { "[x]" } else { "[ ]" };
         let st = |i: usize| if form.at == i { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
         lines.push(Line::from(vec![Span::styled(format!("{:>10}  ", "All day"), Style::new().fg(Color::DarkGray)), Span::styled(mark(form.all_day), st(5))]));
-        let cal_name = w.get(form.cal).map(|&i| format!("{} ({})", self.cals[i].name, self.cals[i].account)).unwrap_or_default();
+        let cal_name = w.get(form.cal).map(|&i| format!("{} ({})", self.cals[i].name, self.cfg.account_label(&self.cals[i].account))).unwrap_or_default();
         let cal_text = if form.editing.is_some() { cal_name } else { format!("◂ {cal_name} ▸") };
         lines.push(Line::from(vec![Span::styled(format!("{:>10}  ", "Calendar"), Style::new().fg(Color::DarkGray)), Span::styled(cal_text, st(6))]));
         lines.push(Line::raw(""));

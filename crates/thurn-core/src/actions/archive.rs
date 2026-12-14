@@ -321,7 +321,7 @@ mod tests {
         let folder = store
             .folders()?
             .into_iter()
-            .find(|f| f.account == "Disk")
+            .find(|f| f.account == archive.name)
             .unwrap();
         let raw = b"Subject: Archive test\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=agenda.pdf\r\n\r\n%PDF-1.4\x00\xff";
         let header = store::parse_header(7, raw, None, raw.len() as u32, store::SEEN);

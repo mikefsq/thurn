@@ -19,6 +19,7 @@ use folder_cache::{Key as FolderKey, Loaded, Stamp};
 #[cfg(feature = "webkit")]
 mod htmlview;
 mod list;
+mod live;
 mod menus;
 mod msgwin;
 mod preview;
@@ -214,10 +215,12 @@ impl Drop for RowLoad {
 }
 
 struct Gui {
-    cfg: Config,
+    cfg: RefCell<Arc<Config>>,
+    account_style: gtk::CssProvider,
+    calendar_timer: RefCell<Option<glib::SourceId>>,
     paths: Paths,
     store: Store,
-    engine: Engine,
+    engine: live::LiveSync,
     connectivity: connectivity::Connectivity,
     contact_sync: connectivity::Refresh,
     invite_check_due: Cell<bool>,
@@ -282,6 +285,7 @@ struct Gui {
     contacts: thurn_core_book::Book,
     contacts_generation: Cell<u64>,
     pub(crate) history: RefCell<Option<Rc<thurn_core::checks::History>>>,
+    checks: thurn_core::checks::Background,
     checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     dirty_rows: Cell<bool>,
     dirty_folders: Cell<bool>,
@@ -307,6 +311,7 @@ struct Gui {
     undo: gtk::Button,
     settings: RefCell<Option<Rc<settings::Settings>>>,
     restart_requested: Cell<bool>,
+    archive_request: RefCell<Option<thurn_core::store::verify::Request>>,
     quit_after_compose: Cell<bool>,
     message_windows: RefCell<Vec<std::rc::Weak<msgwin::MessageWindow>>>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
@@ -334,8 +339,10 @@ mod thurn_core_book {
 }
 
 impl Gui {
+    fn cfg(&self) -> Arc<Config> { self.cfg.borrow().clone() }
+
     fn pim_config(&self) -> Config {
-        Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg.clone())
+        Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg().as_ref().clone())
     }
 
     fn account_of(&self, fid: i64) -> Option<String> {
@@ -344,7 +351,7 @@ impl Gui {
 
     fn view_folders(&self) -> Vec<i64> {
         match self.view.get() {
-            View::AllInboxes => self.folder_list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox") && self.cfg.mailbox_names().any(|a| a == f.account)).map(|f| f.id).collect(),
+            View::AllInboxes => self.folder_list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox") && self.cfg().mailbox_names().any(|a| a == f.account)).map(|f| f.id).collect(),
             View::Folder(id) => vec![id],
         }
     }
@@ -382,14 +389,17 @@ impl Gui {
         });
     }
 
-    fn apply_folders(&self, folders: Vec<Folder>) {
+    fn apply_folders(&self, mut folders: Vec<Folder>) {
+        let cfg = self.cfg();
+        let enabled: std::collections::HashSet<_> = cfg.mailbox_names().collect();
+        folders.retain(|f| enabled.contains(f.account.as_str()));
         let previous = self.view_folders();
         *self.list.mailboxes.borrow_mut() =
-            folders.iter().map(|f| (f.id, (self.short_mailbox(f), self.cfg.account_color(&f.account)))).collect();
+            folders.iter().map(|f| (f.id, (self.short_mailbox(f), self.cfg().account_color(&f.account)))).collect();
         *self.list.sent_folders.borrow_mut() =
             folders.iter().filter(|f| matches!(f.special.as_deref(), Some("sent" | "drafts"))).map(|f| f.id).collect();
         *self.folder_list.borrow_mut() = folders;
-        let nodes = thurn_core::folder_tree::build(&self.cfg, &self.folder_list.borrow());
+        let nodes = thurn_core::folder_tree::build(&self.cfg(), &self.folder_list.borrow());
         // Restore expansion from the currently displayed tree.
         let now_collapsed = self.folders.collapsed();
         if !now_collapsed.is_empty() || self.folders.selected().is_some() {
@@ -414,7 +424,7 @@ impl Gui {
     }
 
     fn notify_new_mail(&self) {
-        if !self.cfg.view.notify || self.notification_pending.replace(true) { return; }
+        if !self.cfg().view.notify || self.notification_pending.replace(true) { return; }
         let weak = self.weak.clone();
         glib::timeout_add_local_once(std::time::Duration::from_secs(3), move || {
             if let Some(gui) = weak.upgrade() {
@@ -465,7 +475,7 @@ impl Gui {
     pub(crate) fn open_mailto(self: &Rc<Self>, uri: &str) {
         let Some((to, subject, body)) = thurn_core::compose::parse_mailto(uri) else { return };
         let Some(account) = self.mail_account(self.list.selected()) else { return };
-        let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg, &account) else { return };
+        let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg(), &account) else { return };
         let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
         for kv in query.split('&') {
             if let Some((k, v)) = kv.split_once('=')
@@ -486,7 +496,7 @@ impl Gui {
     fn show_sent_copies(self: &Rc<Self>, id: i64, action: thurn_core::compose::SentAction, button: &gtk::Button) {
         let copies = match self.store.sent_copies(id, action) {
             Ok(rows) => rows.into_iter().filter(|r| self.account_of(r.folder_id)
-                .is_some_and(|account| self.cfg.mail_accounts().any(|a| a.name == account))).collect::<Vec<_>>(),
+                .is_some_and(|account| self.cfg().mail_accounts().any(|a| a.name == account))).collect::<Vec<_>>(),
             Err(e) => return self.set_status(&format!("Could not look up sent messages: {e}"), true),
         };
         let popover = gtk::Popover::new();
@@ -543,13 +553,18 @@ impl Gui {
         msgwin::MessageWindow::open(self, row);
     }
 
+    fn account_label(&self, key: &str) -> String {
+        self.cfg().account_label(key).to_owned()
+    }
+
     fn short_mailbox(&self, f: &Folder) -> String {
-        if f.special.as_deref() == Some("inbox") { f.account.clone() } else { format!("{}/{}", f.account, f.name) }
+        let label = self.account_label(&f.account);
+        if f.special.as_deref() == Some("inbox") { label } else { format!("{label}/{}", f.name) }
     }
 
     /// The query from the search box and the toggles.
     fn query(&self) -> String {
-        let mut q = self.cfg.resolve_tags(self.search.text().trim());
+        let mut q = self.cfg().resolve_search(self.search.text().trim());
         for (t, term) in &self.toggles {
             if t.is_active() {
                 q.push(' ');
@@ -700,7 +715,7 @@ impl Gui {
         if rows.is_empty() {
             return;
         }
-        let tags = self.cfg.tags();
+        let tags = self.cfg().tags();
         let has = |r: &Row, k: &str| r.keywords.split_whitespace().any(|x| x == k);
         let changes: Vec<(String, bool)> = match n {
             Some(i) => {
@@ -713,7 +728,7 @@ impl Gui {
         };
         for r in &rows {
             let Some(acct) = self.account_of(r.folder_id) else { continue };
-            if let Ok(account) = self.cfg.account(&acct)
+            if let Ok(account) = self.cfg().account(&acct)
                 && let Some(e) = changes.iter().filter(|(k, on)| *on && !has(r, k)).find_map(|(k, _)| account.validate_keyword(k).err()) {
                 self.set_status(&e.to_string(), true);
                 continue;
@@ -993,7 +1008,7 @@ impl Gui {
         } else {
             self.store.load_checks(row.id).and_then(|cached| match cached {
                 Some(report) => Ok(report),
-                None => thurn_core::checks::evaluate(&self.store, &self.cfg, &self.history(), row.id, &raw),
+                None => thurn_core::checks::evaluate(&self.store, &self.cfg(), &self.history(), row.id, &raw),
             })
         };
         match checks {
@@ -1045,7 +1060,7 @@ impl Gui {
                             .context("this account has no Inbox")?;
                         Some(folder)
                     } else { None };
-                    let filters = thurn_core::filters::Filters::detect(&g.cfg, &g.paths);
+                    let filters = thurn_core::filters::Filters::detect(&g.cfg(), &g.paths);
                     g.store.mark_spam_verdict(row.id, false, &filters)?;
                     if let Some(folder) = destination {
                         g.act_rows(vec![row.clone()], thurn_core::actions::Target::Folder(folder));
@@ -1115,7 +1130,7 @@ impl Gui {
         p.set_links(&s.rendered.links);
         self.set_unsubscribe(p, row.folder_id, if sealed { None } else { thurn_core::compose::list_info(shown) });
         let mine: Vec<&str> = row.keywords.split_whitespace().collect();
-        p.set_tags(&self.cfg.tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
+        p.set_tags(&self.cfg().tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
         let rendered = self.show_html(pane, shown, s.html && !sealed);
         if !rendered {
             p.set_text(&s.rendered, note.as_deref());
@@ -1216,8 +1231,8 @@ impl Gui {
                 write.connect_clicked(move |_| {
                     let Some(g) = g.upgrade() else { return };
                     mb.popdown();
-                    let Some(account) = g.account_of(folder_id).filter(|n| g.cfg.mail_accounts().any(|a| a.name == *n)).or_else(|| g.cfg.mail_accounts().next().map(|a| a.name.clone())) else { return };
-                    match thurn_core::compose::Draft::new(&g.cfg, &account) {
+                    let Some(account) = g.account_of(folder_id).filter(|n| g.cfg().mail_accounts().any(|a| a.name == *n)).or_else(|| g.cfg().mail_accounts().next().map(|a| a.name.clone())) else { return };
+                    match thurn_core::compose::Draft::new(&g.cfg(), &account) {
                         Ok(mut d) => {
                             d.to = thurn_core::compose::parse_addrs(&addr);
                             d.subject = if subject.is_empty() { "unsubscribe".into() } else { subject.clone() };
@@ -1432,7 +1447,7 @@ impl Gui {
 
     fn scan_banner(&self, p: &preview::Preview, id: i64, shown: &[u8], partial: bool) {
         use thurn_core::filters::{AttachmentAccess, Filters, attachment_access};
-        let cfg = Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg.clone());
+        let cfg = Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg().as_ref().clone());
         let access = attachment_access(&cfg, &self.paths, &self.store, shown);
         if matches!(access, Ok(AttachmentAccess::Allowed)) { return; }
         let unavailable = matches!(access, Ok(AttachmentAccess::ConfirmUnscanned));
@@ -1500,7 +1515,7 @@ impl Gui {
                         if let Some(g) = gui.upgrade() {
                             g.set_status(&format!("Scan failed: {e:#}"), true);
                             if let Some(tiles) = retry_tiles.upgrade() {
-                                let cfg = Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg.clone());
+                                let cfg = Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
                                 tiles.set_sensitive(!Filters::detect(&cfg, &g.paths).has_scanner());
                             }
                         }
@@ -1621,7 +1636,7 @@ impl Gui {
     }
 
     fn mail_account(&self, row: Option<Row>) -> Option<String> {
-        let account = row.and_then(|r| self.account_of(r.folder_id)).filter(|n| self.cfg.mail_accounts().any(|a| a.name == *n)).or_else(|| self.cfg.mail_accounts().next().map(|a| a.name.clone()));
+        let account = row.and_then(|r| self.account_of(r.folder_id)).filter(|n| self.cfg().mail_accounts().any(|a| a.name == *n)).or_else(|| self.cfg().mail_accounts().next().map(|a| a.name.clone()));
         if account.is_none() { self.set_status("Add a sending account in Account Settings to send mail.", false); }
         account
     }
@@ -1630,7 +1645,7 @@ impl Gui {
         use thurn_core::compose::{Draft, ReplyKind};
         let Some(account) = self.mail_account(row.clone()) else { return };
         if mode == "compose" {
-            match Draft::new(&self.cfg, &account) {
+            match Draft::new(&self.cfg(), &account) {
                 Ok(d) => {
                     compose::Compose::open(self, d, None, None);
                 }
@@ -1664,11 +1679,11 @@ impl Gui {
         Self::selected_text(pane, move |selection| {
             let Some(g) = g.upgrade() else { return };
             let draft = match kind {
-                Some(k) => Draft::reply_quoting(&g.cfg, &account, folder_role.as_deref(), &raw, k, selection.as_deref()).map(|mut d| {
+                Some(k) => Draft::reply_quoting(&g.cfg(), &account, folder_role.as_deref(), &raw, k, selection.as_deref()).map(|mut d| {
                     d.answers = Some(id);
                     d
                 }),
-                None => Draft::forward(&g.cfg, &account, &raw),
+                None => Draft::forward(&g.cfg(), &account, &raw),
             };
             match draft {
                 Ok(d) => {
@@ -1743,12 +1758,18 @@ impl Gui {
     fn launch_replacement(&self) -> std::io::Result<()> {
         let exe = std::env::current_exe()?;
         let pid = std::process::id();
+        let request = self.archive_request.take();
+        let input = match &request {
+            Some(request) => std::process::Stdio::from(request.pipe()?),
+            None => std::process::Stdio::null(),
+        };
         std::process::Command::new("sh")
             .arg("-c")
-            .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$0\"")
+            .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; shift; exec \"$0\" \"$@\"")
             .arg(&exe)
             .arg(pid.to_string())
-            .stdin(std::process::Stdio::null())
+            .args(request.map(|_| "--finish-archive"))
+            .stdin(input)
             .spawn()?;
         Ok(())
     }
@@ -1796,13 +1817,13 @@ impl Gui {
             return;
         }
         if !self.connectivity.network.online() && rows.iter().any(|r|
-            self.account_of(r.folder_id).is_some_and(|name| self.cfg.mail_accounts().any(|a| a.name == name)))
+            self.account_of(r.folder_id).is_some_and(|name| self.cfg().mail_accounts().any(|a| a.name == name)))
         {
             self.set_status("Offline · Moving server mail requires a connection", false);
             return;
         }
         if target == thurn_core::actions::Target::Junk {
-            let filters = thurn_core::filters::Filters::detect(&self.cfg, &self.paths);
+            let filters = thurn_core::filters::Filters::detect(&self.cfg(), &self.paths);
             for row in &rows {
                 if let Err(e) = self.store.mark_spam_verdict(row.id, true, &filters) {
                     self.set_status(&format!("Spam training failed: {e:#}"), true);
@@ -2052,7 +2073,7 @@ impl Gui {
 
     /// Engine events and timers (called every 100 ms).
     fn tick(self: &Rc<Self>) {
-        if self.connectivity.network.online() {
+        if self.engine.available() && !self.engine.applying.get() && self.connectivity.network.online() {
             self.refresh_contacts_if_due();
             self.refresh_calendar_if_due();
         }
@@ -2239,6 +2260,7 @@ fn build(
     screenshot: Option<std::path::PathBuf>,
     demo: Option<std::path::PathBuf>,
     demo_settings: Option<std::path::PathBuf>,
+    archive: Option<anyhow::Result<String>>,
 ) -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     let cfg = Config::load_for_setup(&paths.config_file)?;
@@ -2249,7 +2271,10 @@ fn build(
         .is_some_and(|name| name.to_ascii_lowercase().starts_with("breeze")) {
         "scrollbar.vertical slider { min-width: 8px; } scrollbar.horizontal slider { min-height: 8px; }"
     } else { "" };
-    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{}{}", folders::ROLE_CSS, folders::account_css(&cfg)));
+    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{}", folders::ROLE_CSS));
+    let account_style = gtk::CssProvider::new();
+    account_style.load_from_string(&folders::account_css(&cfg));
+    gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &account_style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
     let (tx, rx) = mpsc::channel();
@@ -2258,7 +2283,7 @@ fn build(
     let notified_upto = store.max_message_id()?;
     let synced_inboxes = store.synced_inbox_ids()?;
     let connectivity = connectivity::Connectivity::new();
-    let engine = Engine::start_with_network(&cfg, &paths, tx, false, &store, connectivity.network.clone())?;
+    let engine = Engine::start_with_network(&cfg, &paths, tx.clone(), false, &store, connectivity.network.clone())?;
     let state_path = paths.data_dir.join("gui-state");
     let st = UiState::load(&state_path);
 
@@ -2402,12 +2427,14 @@ fn build(
 
     let checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
     Store::start_sent_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), checks_dirty.clone());
-    thurn_core::checks::start_background(&cfg, &paths, checks_dirty.clone());
+    let checks = thurn_core::checks::start_background(&cfg, &paths, checks_dirty.clone());
 
     let default_view_action = gio::SimpleAction::new_stateful(
         "default-body-view", Some(glib::VariantTy::STRING), &cfg.view.default.as_str().to_variant(),
     );
     let gui = Rc::new_cyclic(|weak| Gui {
+        account_style,
+        calendar_timer: Default::default(),
         weak: weak.clone(),
         folder_cache: Default::default(),
         active_folder: Default::default(),
@@ -2415,10 +2442,10 @@ fn build(
         opening_visible: Cell::new(false),
         warm_queue: Default::default(),
         warm_load: Default::default(),
-        cfg,
+        cfg: RefCell::new(Arc::new(cfg)),
         paths,
         store,
-        engine,
+        engine: live::LiveSync::new(engine, tx),
         connectivity,
         contact_sync: Default::default(),
         invite_check_due: Cell::new(false),
@@ -2463,7 +2490,7 @@ fn build(
         contacts: Default::default(),
         contacts_generation: Cell::new(0),
         history: RefCell::new(None),
-        checks_dirty,
+        checks, checks_dirty,
         dirty_rows: Cell::new(false),
         dirty_folders: Cell::new(false),
         folder_load: Cell::new(false),
@@ -2484,6 +2511,7 @@ fn build(
         searches: RefCell::new(vec![]),
         settings: RefCell::new(None),
         restart_requested: Cell::new(false),
+        archive_request: RefCell::new(None),
         quit_after_compose: Cell::new(false),
         message_windows: RefCell::default(),
         #[cfg(feature = "webkit")]
@@ -2530,7 +2558,7 @@ fn build(
             }
         });
     }
-    *gui.list.tags.borrow_mut() = gui.cfg.tags().iter().map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
+    *gui.list.tags.borrow_mut() = gui.cfg().tags().iter().map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
     let show = gio::SimpleAction::new("show-message", Some(glib::VariantTy::INT64));
     let g = Rc::downgrade(&gui);
     show.connect_activate(move |_, v| {
@@ -2539,9 +2567,9 @@ fn build(
         }
     });
     app.add_action(&show);
-    gui.set_smooth_scrolling(gui.cfg.view.smooth_scrolling);
-    gui.scroll_lines.set(gui.cfg.view.list_scroll_lines.unwrap_or(0.0));
-    gui.set_message_lines(gui.cfg.view.message_scroll_lines.unwrap_or(0.0));
+    gui.set_smooth_scrolling(gui.cfg().view.smooth_scrolling);
+    gui.scroll_lines.set(gui.cfg().view.list_scroll_lines.unwrap_or(0.0));
+    gui.set_message_lines(gui.cfg().view.message_scroll_lines.unwrap_or(0.0));
     text_wheel(&gui, &gui.preview.text);
     if let Some(sw) = gui.list.view.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {
         let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
@@ -2562,7 +2590,7 @@ fn build(
         });
         sw.add_controller(wheel);
     }
-    *gui.searches.borrow_mut() = gui.cfg.searches.clone();
+    *gui.searches.borrow_mut() = gui.cfg().searches.clone();
     gui.fill_saved_searches();
     gtk::style_context_add_provider_for_display(
         &gdk::Display::default().expect("display"),
@@ -2817,7 +2845,7 @@ fn build(
     let tag_menu = gio::Menu::new();
     {
         let items = gio::Menu::new();
-        for (i, t) in gui.cfg.tags().iter().enumerate() {
+        for (i, t) in gui.cfg().tags().iter().enumerate() {
             let label = if i < 9 { format!("{}   ({})", t.name, i + 1) } else { t.name.clone() };
             items.append(Some(&label), Some(&format!("win.tag-{}", i + 1)));
             let a = gio::SimpleAction::new(&format!("tag-{}", i + 1), None);
@@ -3062,6 +3090,10 @@ fn build(
     let g = Rc::downgrade(&gui);
     window.connect_close_request(move |_| {
         if let Some(g) = g.upgrade() {
+            if g.engine.applying.get() {
+                g.set_status("Wait for settings to finish applying before quitting.", false);
+                return glib::Propagation::Stop;
+            }
             g.flush_sends(true);
             if g.composers.borrow().iter().any(|c| c.busy()) {
                 g.quit_after_compose.set(true);
@@ -3076,6 +3108,7 @@ fn build(
             }
             if !g.composers.borrow().is_empty() {
                 g.restart_requested.set(false);
+                g.archive_request.take();
                 return glib::Propagation::Stop;
             }
             if g.restart_requested.replace(false) {
@@ -3103,14 +3136,22 @@ fn build(
     });
 
     window.present();
-    if gui.cfg.accounts.is_empty() && gui.cfg.dav.is_empty() && gui.cfg.local.is_empty() {
+    if let Some(result) = archive {
+        let (title, detail) = match result {
+            Ok(detail) => ("Account update", format!("{detail} Server data was left in place.")),
+            Err(e) => ("Could not convert mail to a local archive", format!("{e:#}")),
+        };
+        gtk::AlertDialog::builder().message(title).detail(detail).build().show(Some(&window));
+    }
+    if gui.cfg().accounts.is_empty() && gui.cfg().dav.is_empty() && gui.cfg().local.is_empty()
+        && !thurn_core::store::local_pim::has_collections(&gui.store)? {
         let g = gui.clone();
         glib::idle_add_local_once(move || {
             settings::Settings::open(&g);
             if let Some(settings) = g.settings.borrow().as_ref() { settings.add_dialog(); }
         });
     }
-    if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg, &gui.paths).startup_notice(&gui.cfg) {
+    if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg(), &gui.paths).startup_notice(&gui.cfg()) {
         gui.set_status(&notice, true);
         let n = gio::Notification::new("Mail filters");
         n.set_body(Some(&notice));
@@ -3419,7 +3460,7 @@ fn build(
                                     }
                                     'E' => {
                                         let raw = std::fs::read(std::env::var("THURN_SHOT_URI").unwrap_or_default()).unwrap_or_default();
-                                        if let Some(a) = g.cfg.mail_accounts().next() && let Ok(d) = thurn_core::compose::Draft::edit_as_new(&g.cfg, &a.name, &raw, true) {
+                                        if let Some(a) = g.cfg().mail_accounts().next() && let Ok(d) = thurn_core::compose::Draft::edit_as_new(&g.cfg(), &a.name, &raw, true) {
                                             compose::Compose::open(&g, d, None, None);
                                         }
                                         glib::timeout_add_local_once(Duration::from_millis(1200), || {
@@ -3463,7 +3504,7 @@ fn build(
                                         });
                                     }
                                     'I' => {
-                                        if let Some(a) = g.cfg.mail_accounts().next() && let Ok(d) = thurn_core::compose::Draft::new(&g.cfg, &a.name) {
+                                        if let Some(a) = g.cfg().mail_accounts().next() && let Ok(d) = thurn_core::compose::Draft::new(&g.cfg(), &a.name) {
                                             let c = compose::Compose::open(&g, d, None, None);
                                             if let Some(raw) = c.demo_inline(std::path::Path::new("/tmp/pixel.png")) {
                                                 let _ = std::fs::write("/tmp/inline.eml", raw);
@@ -3634,6 +3675,22 @@ fn register() -> std::io::Result<()> {
     Ok(())
 }
 
+// A failed pre-commit conversion can be reported in the normal window.
+// A committed conversion must be recovered before the engine can start.
+fn finish_archive(requested: bool) -> anyhow::Result<Option<anyhow::Result<String>>> {
+    use thurn_core::store::verify;
+    let paths = Paths::discover()?;
+    if requested {
+        let result = verify::Request::read(std::io::stdin().lock())
+            .and_then(|request| verify::convert(&paths, &request));
+        if result.is_ok() {
+            return Ok(Some(result));
+        }
+        return Ok(verify::recover(&paths)?.map(Ok).or(Some(result)));
+    }
+    Ok(verify::recover(&paths)?.map(Ok))
+}
+
 fn main() -> glib::ExitCode {
     thurn_core::configure_allocator();
     // Prefer shared memory because DMA-BUF can leave WebKit pages blank on NVIDIA X11 and remote
@@ -3683,11 +3740,11 @@ fn main() -> glib::ExitCode {
     app.connect_startup(menus);
     let start = {
         let (screenshot, demo, demo_settings) = (screenshot.clone(), demo.clone(), demo_settings.clone());
-        move |app: &gtk::Application| -> bool {
+        move |app: &gtk::Application, archive: Option<anyhow::Result<String>>| -> bool {
             if GUI.with(|g| g.borrow().is_some()) {
                 return true;
             }
-            match build(app, screenshot.clone(), demo.clone(), demo_settings.clone()) {
+            match build(app, screenshot.clone(), demo.clone(), demo_settings.clone(), archive) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("thurn: {e:#}");
@@ -3698,16 +3755,70 @@ fn main() -> glib::ExitCode {
             }
         }
     };
+    // Run the final refresh in the replacement process before starting any
+    // sync workers. Keep the progress window responsive and queue file opens.
+    let pending = Rc::new(RefCell::new(None::<Vec<gio::File>>));
+    {
+        let requested = args.iter().any(|a| a == "--finish-archive");
+        let pending = pending.clone();
+        let start = start.clone();
+        app.connect_startup(move |app| {
+            if !requested && matches!(Paths::discover().and_then(|paths|
+                thurn_core::store::verify::recovery_needed(&paths)), Ok(false)) {
+                return;
+            }
+            pending.replace(Some(Vec::new()));
+            let title = if requested { "Convert to Local Archive" } else { "Account recovery" };
+            let window = gtk::Window::builder().application(app).title(title)
+                .deletable(false).resizable(false).build();
+            let panel = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            panel.set_margin_top(20);
+            panel.set_margin_bottom(20);
+            panel.set_margin_start(20);
+            panel.set_margin_end(20);
+            panel.append(&gtk::Spinner::builder().spinning(true).build());
+            let status = if requested { "Finishing sync and preparing your local archive…" }
+                else { "Finishing pending account changes…" };
+            panel.append(&gtk::Label::new(Some(status)));
+            window.set_child(Some(&panel));
+            window.present();
+            let (app, pending, start) = (app.clone(), pending.clone(), start.clone());
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || finish_archive(requested))
+                    .await.unwrap_or_else(|_| Err(anyhow::anyhow!("Account update was interrupted.")));
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        log::error!("{error:#}");
+                        gtk::AlertDialog::builder().message("Could not open Thurn")
+                            .detail(format!("{error:#}")).buttons(["Close"]).build()
+                            .choose(Some(&window), gio::Cancellable::NONE, move |_| app.quit());
+                        return;
+                    }
+                };
+                let files = pending.take().unwrap_or_default();
+                if start(&app, result) && !files.is_empty() {
+                    app.open(&files, "");
+                }
+                window.destroy();
+            });
+        });
+    }
     let s2 = start.clone();
+    let waiting = pending.clone();
     app.connect_activate(move |app| {
-        if s2(app)
+        if waiting.borrow().is_none() && s2(app, None)
             && let Some(g) = GUI.with(|g| g.borrow().clone())
         {
             g.window.present();
         }
     });
     app.connect_open(move |app, files, _| {
-        if !start(app) {
+        if let Some(queue) = pending.borrow_mut().as_mut() {
+            queue.extend_from_slice(files);
+            return;
+        }
+        if !start(app, None) {
             return;
         }
         let Some(g) = GUI.with(|g| g.borrow().clone()) else { return };
@@ -3743,3 +3854,6 @@ fn main() -> glib::ExitCode {
     }
     app.run_with_args(&pass)
 }
+
+#[cfg(test)]
+mod local_pim_test;
