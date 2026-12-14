@@ -457,6 +457,7 @@ impl AddressBook {
                         g.reload_contacts();
                     }
                     me.busy.set(false);
+                    crate::dispatch::wake();
                     let next = me.jobs.borrow_mut().pop_front();
                     if let Some(next) = next {
                         next(&me);

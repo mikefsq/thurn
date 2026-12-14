@@ -139,11 +139,18 @@ pub fn objects(store: &Store) -> Result<Vec<Object>> {
 }
 
 pub(crate) fn objects_in(store: &Store, calendar: Option<i64>) -> Result<Vec<Object>> {
-    Ok(store
-        .events(calendar)?
-        .into_iter()
-        .filter_map(|r| Some(Object { id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical: parse_ical(&r.data)? }))
-        .collect())
+    let mut objects = Vec::new();
+    visit_objects(store, calendar, |object| objects.push(object))?;
+    Ok(objects)
+}
+
+/// Parse one item at a time so reminder scheduling need not retain a calendar.
+pub fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Object)) -> Result<()> {
+    store.visit_events(calendar, |r| {
+        if let Some(ical) = parse_ical(&r.data) {
+            visit(Object { id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical });
+        }
+    })
 }
 
 /// Accounts with calendars: mail accounts with theirs turned on, and

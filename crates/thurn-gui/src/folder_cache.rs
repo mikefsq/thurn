@@ -269,6 +269,7 @@ impl Gui {
                     let prepared = PreparedRows::build(rows, complete && spec.threaded, spec.sort, &names);
                     if complete {
                         g.row_load.take();
+                        if g.dirty_rows.get() { crate::dispatch::wake(); }
                         g.install_loaded(
                             Loaded {
                                 rows: prepared,
@@ -299,6 +300,7 @@ impl Gui {
                 return;
             }
             g.row_load.take();
+            if g.dirty_rows.get() { crate::dispatch::wake(); }
             match result {
                 Ok(data) => {
                     let count = data.stamp.count;
@@ -337,6 +339,7 @@ impl Gui {
             && self.store.folder_revision(&k.folders).ok() != Some(stamp.revision)
         {
             self.dirty_rows.set(true);
+            crate::dispatch::wake();
         }
         *self.active_folder.borrow_mut() = key.map(|k| (k, stamp));
         let was_opening = self.opening_visible.replace(false);

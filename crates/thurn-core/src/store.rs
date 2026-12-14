@@ -529,6 +529,7 @@ impl MailMove {
 
 pub struct Store {
     db: Connection,
+    calendar_changed: std::cell::Cell<bool>,
     /// Parsed draft headers by content hash, shared by list and search refreshes.
     draft_schedules: RefCell<HashMap<String, Option<DraftSchedule>>>,
     /// Default mail root under the data directory.
@@ -705,7 +706,7 @@ impl Store {
         let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         check_schema(&db, false)?;
         let roots = paths.mail_roots();
-        Ok(Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
+        Ok(Self { db, calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
     }
 
     /// A list worker may publish reusable thread membership. Ordinary readers
@@ -717,7 +718,7 @@ impl Store {
         check_schema(&db, false)?;
         db.busy_timeout(std::time::Duration::from_millis(100))?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: RefCell::new(paths.mail_roots()), invites: paths.invites() })
     }
 
@@ -733,7 +734,7 @@ impl Store {
     /// Use an existing index without touching any Maildirs or starting migrations.
     fn index_only(paths: &Paths, db: Connection) -> Result<Self> {
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: Default::default(), invites: paths.invites() })
     }
 
@@ -771,7 +772,7 @@ impl Store {
         }
         initialize_schema(&mut db)?;
         let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
-        let s = Self { db, draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
+        let s = Self { db, calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
         if maintain_mail {
             s.move_mail(paths)?;
             s.resume_jmap_renames()?;
@@ -1828,12 +1829,40 @@ impl Store {
         self.calendar_mail(file.rsplit_once('-').map(|(k, _)| k).unwrap_or(file))
     }
 
+    // These empty files carry no message or account information. They only
+    // wake listeners (including other processes), which recheck SQLite.
+    pub const SCAN_SIGNAL: &str = ".scan-changed";
+    pub const CALENDAR_SIGNAL: &str = ".calendar-changed";
+    pub(crate) const OUTBOX_SIGNAL: &str = ".outbox-changed";
+
+    pub(crate) fn signal(&self, name: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.mail.with_file_name(name);
+        if let Err(e) = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path).and_then(|file| file.set_modified(std::time::SystemTime::now())) {
+            log::warn!("Could not signal {name}: {e}");
+        }
+    }
+
+    fn events_changed(&self) {
+        if self.db.is_autocommit() {
+            self.signal(Self::CALENDAR_SIGNAL);
+        } else {
+            self.calendar_changed.set(true);
+        }
+    }
+
     /// Run `f` in one write transaction (much faster for batches than a
     /// transaction per statement).
     pub fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        self.calendar_changed.set(false);
         let value = f(self)?;
         tx.commit()?;
+        if self.calendar_changed.replace(false) {
+            self.signal(Self::CALENDAR_SIGNAL);
+        }
         Ok(value)
     }
 
@@ -2558,6 +2587,7 @@ impl Store {
         }
         tx.execute("DELETE FROM checks WHERE message=?1 OR message IN (SELECT id FROM messages WHERE sha256=?2)", params![id, digest])?;
         tx.commit()?;
+        self.signal(Self::SCAN_SIGNAL);
         Ok(())
     }
 
@@ -2975,15 +3005,30 @@ impl Store {
     /// Forgets the account's calendars other than `keep` (with their events).
     pub fn drop_calendars(&self, account: &str, keep: &[i64]) -> Result<()> {
         let keep: Vec<String> = keep.iter().map(i64::to_string).collect();
-        self.db.execute(&format!("DELETE FROM calendars WHERE account = ?1 AND id NOT IN ({})", keep.join(",")), [account])?;
+        if self.db.execute(&format!("DELETE FROM calendars WHERE account = ?1 AND id NOT IN ({})", keep.join(",")), [account])? > 0 {
+            self.events_changed();
+        }
         Ok(())
     }
 
     /// Cached events and tasks, optionally filtered by calendar.
     pub fn events(&self, calendar: Option<i64>) -> Result<Vec<ObjectRow>> {
-        let mut stmt = self.db.prepare("SELECT id, calendar, url, etag, data FROM events WHERE ?1 IS NULL OR calendar = ?1")?;
-        let rows = stmt.query_map([calendar], ObjectRow::read)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut events = Vec::new();
+        self.visit_events(calendar, |row| events.push(row))?;
+        Ok(events)
+    }
+
+    pub(crate) fn visit_events(&self, calendar: Option<i64>, mut visit: impl FnMut(ObjectRow)) -> Result<()> {
+        let sql = if calendar.is_some() {
+            "SELECT id, calendar, url, etag, data FROM events WHERE calendar = ?1"
+        } else {
+            "SELECT id, calendar, url, etag, data FROM events"
+        };
+        let mut stmt = self.db.prepare(sql)?;
+        for row in stmt.query_map(rusqlite::params_from_iter(calendar), ObjectRow::read)? {
+            visit(row?);
+        }
+        Ok(())
     }
 
     pub fn put_event(&self, calendar: i64, url: &str, etag: &str, data: &str) -> Result<()> {
@@ -2992,21 +3037,26 @@ impl Store {
              ON CONFLICT (calendar, url) DO UPDATE SET etag = excluded.etag, data = excluded.data",
             params![calendar, url, etag, data],
         )?;
+        self.events_changed();
         Ok(())
     }
 
     pub(crate) fn put_jmap_event(&self, calendar: i64, url: &str, etag: &str, data: &str, raw: &str) -> Result<usize> {
-        Ok(self.db.execute(
+        let changed = self.db.execute(
             "INSERT INTO events (calendar, url, etag, data, jmap_json) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, jmap_json=excluded.jmap_json
              WHERE events.etag != excluded.etag OR events.jmap_json IS NULL",
             params![calendar, url, etag, data, raw],
-        )?)
+        )?;
+        if changed > 0 { self.events_changed(); }
+        Ok(changed)
     }
 
     /// Report whether the event existed before removal.
     pub fn delete_event(&self, calendar: i64, url: &str) -> Result<bool> {
-        Ok(self.db.execute("DELETE FROM events WHERE calendar = ?1 AND url = ?2", params![calendar, url])? > 0)
+        let changed = self.db.execute("DELETE FROM events WHERE calendar = ?1 AND url = ?2", params![calendar, url])? > 0;
+        if changed { self.events_changed(); }
+        Ok(changed)
     }
 
     /// Removes addresses from the collected ones (completion).

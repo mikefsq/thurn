@@ -116,6 +116,7 @@ pub(crate) fn delete_calendar(paths: &Paths, cal: &Calendar) -> Result<()> {
             )? == 1,
             "Calendar no longer exists."
         );
+        s.events_changed();
         Ok(())
     })
 }
@@ -200,6 +201,7 @@ fn put(s: &Store, cal: &Calendar, old: Option<&Object>, root: &Component) -> Res
                 )? == 1,
             "Item changed or was deleted. Reopen it and try again."
         );
+        s.events_changed();
         return Ok(o.url.clone());
     }
     let uid = root
@@ -218,6 +220,7 @@ fn put(s: &Store, cal: &Calendar, old: Option<&Object>, root: &Component) -> Res
         )? == 1,
         "Item already exists or the calendar was removed."
     );
+    s.events_changed();
     Ok(url)
 }
 
@@ -240,6 +243,7 @@ fn remove(s: &Store, cal: &Calendar, o: &Object) -> Result<()> {
             )? == 1,
         "Item changed or was deleted. Reopen it and try again."
     );
+    s.events_changed();
     Ok(())
 }
 

@@ -243,6 +243,7 @@ impl Gui {
                 if let Some(g) = weak.upgrade() {
                     if matches!(change, Change::Move(_)) {
                         g.undo_act.set_visible(!undo.is_empty());
+                        crate::dispatch::wake();
                         *g.last_act.borrow_mut() =
                             (!undo.is_empty()).then(|| (undo, Instant::now()));
                     }

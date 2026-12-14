@@ -101,7 +101,7 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Ctx, Store, i64, i64, mpsc::Recei
         network: super::Network::new(true),
         acct: config.accounts.into_iter().next().unwrap(),
         paths,
-        ev,
+        ev: ev.into(),
     };
     (dir, ctx, store, inbox, archive, rx)
 }

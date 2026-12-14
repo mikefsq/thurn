@@ -132,7 +132,7 @@ impl Store {
 
     /// Recover direct parents from old local Sent headers in small resumable batches.
     /// The old 'refs' column includes ancestors, so it only selects candidates.
-    pub fn start_sent_header_backfill(accounts: Vec<String>, paths: crate::Paths, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    pub fn start_sent_header_backfill(accounts: Vec<String>, paths: crate::Paths, dirty: impl Fn() + Send + 'static) {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(3));
             let result = Store::open(&paths).and_then(|store| {
@@ -141,7 +141,7 @@ impl Store {
                         loop {
                             match store.backfill_sent_headers(folder) {
                                 Ok(0) => break,
-                                Ok(_) => dirty.store(true, std::sync::atomic::Ordering::Relaxed),
+                                Ok(_) => dirty(),
                                 Err(e) => {
                                     log::warn!(account = account.as_str(); "Sent header index: {e:#}");
                                     break;

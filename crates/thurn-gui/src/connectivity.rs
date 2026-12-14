@@ -76,6 +76,7 @@ impl Gui {
                         && let Some((sleeping,)) = signal.parameters.get::<(bool,)>()
                     {
                         g.connectivity.sleeping.set(sleeping);
+                        if !sleeping { g.refresh_reminders(); }
                         g.network_changed();
                     }
                 },
@@ -163,6 +164,7 @@ impl Refresh {
     pub fn running(&self) -> bool { self.running.get() }
     pub fn request(&self) {
         self.due.set(Some(std::time::Instant::now()));
+        crate::dispatch::wake();
     }
     pub fn start(&self) -> bool {
         if self.running.get()
@@ -179,9 +181,12 @@ impl Refresh {
     }
     pub fn finish(&self, retry: bool) {
         self.running.set(false);
-        if retry && self.due.get().is_none() {
+        if self.due.get().is_some() {
+            crate::dispatch::wake();
+        } else if retry {
             self.due
                 .set(Some(std::time::Instant::now() + Duration::from_secs(30)));
+            glib::timeout_add_local_once(Duration::from_secs(30), crate::dispatch::wake);
         }
     }
 }

@@ -553,24 +553,32 @@ fn check_parsed(msg: &mail_parser::Message, trust: &Trust, history: &History, se
 /// Wake the existing checker between batches, without starting another scanner.
 pub struct Background {
     changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: std::thread::Thread,
+    work: std::sync::mpsc::SyncSender<()>,
 }
 
 impl Background {
+    /// A single pending pass covers all messages committed before it starts.
+    pub fn notify(&self) {
+        let _ = self.work.try_send(());
+    }
+
     pub fn reload(&self) {
         self.changed.store(true, std::sync::atomic::Ordering::Release);
-        self.thread.unpark();
+        self.notify();
     }
 }
 
 /// Check previously unexamined messages in the background, newest first.
-pub fn start_background(book: crate::contacts::Book, paths: &crate::Paths, dirty: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Background {
+pub fn start_background(book: crate::contacts::Book, paths: &crate::Paths, dirty: impl Fn() + Send + 'static) -> Background {
     let paths = paths.clone();
     let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reload = changed.clone();
-    let worker = std::thread::spawn(move || {
-        std::thread::park_timeout(std::time::Duration::from_secs(5));  // Give startup and initial sync priority over background checks.
+    let (work, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        use std::{time::Duration, sync::mpsc::RecvTimeoutError};
+        std::thread::sleep(Duration::from_secs(5));  // Give startup and initial sync priority over background checks.
         loop {
+            let _ = rx.try_recv();
             reload.store(false, std::sync::atomic::Ordering::Release);
             let pass = (|| -> anyhow::Result<usize> {
                 let store = crate::store::Store::open(&paths)?;
@@ -584,7 +592,7 @@ pub fn start_background(book: crate::contacts::Book, paths: &crate::Paths, dirty
                     let n = crate::checks::backfill(&store, &cfg, &history, 300)?;
                     done += n;
                     if n > 0 {
-                        dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                        dirty();
                     }
                     if n < 300 {
                         return Ok(done);
@@ -592,17 +600,24 @@ pub fn start_background(book: crate::contacts::Book, paths: &crate::Paths, dirty
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             })();
+            // Read mail ages into ham training even with no incoming mail.
+            let maintenance = if pass.is_err() { 30 } else { 3600 };
             match pass {
                 Ok(n) if n > 0 => log::info!("checked {n} messages"),
                 Ok(_) => {}
                 Err(e) => log::warn!("message checks: {e:#}"),
             }
-            if !reload.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::park_timeout(std::time::Duration::from_secs(30));
+            match rx.recv_timeout(Duration::from_secs(maintenance)) {
+                Err(RecvTimeoutError::Disconnected) => return,
+                Ok(()) if !reload.load(std::sync::atomic::Ordering::Acquire) => {
+                    // Coalesce bursts without continually postponing work during a long sync.
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                _ => {}
             }
         }
     });
-    Background { changed, thread: worker.thread().clone() }
+    Background { changed, work }
 }
 
 /// Reuse cached findings when available and persist newly computed results.

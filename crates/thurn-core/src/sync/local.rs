@@ -5,13 +5,13 @@ use crate::{
     store::Store,
 };
 use anyhow::{Result, ensure};
-use std::{sync::mpsc, time::Duration};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub(super) async fn worker(
     local: LocalMailbox,
     paths: Paths,
-    events: mpsc::Sender<Event>,
+    events: super::EventSender,
     mut commands: UnboundedReceiver<Cmd>,
     mut kicks: UnboundedReceiver<Kick>,
     once: bool,

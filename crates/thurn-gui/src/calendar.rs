@@ -1,5 +1,6 @@
 //! Read calendar views from the local cache while background workers synchronize and save edits.
 
+pub(super) mod reminders;
 use crate::Gui;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use gtk::prelude::*;
@@ -2162,6 +2163,7 @@ impl CalendarWin {
                         Err(_) => me.status.set_text("The calendar operation was interrupted."),
                     }
                     me.busy.set(false);
+                    crate::dispatch::wake();
                     let next = me.jobs.borrow_mut().pop_front();
                     if let Some(next) = next {
                         next(&me);
@@ -3516,79 +3518,6 @@ impl Gui {
             me.sync();
         }
         me
-    }
-
-    /// Event alerts as desktop notifications, also with the Calendar
-    /// window closed. Checks every 30 s; each alert once; none for the time
-    /// before thurn started.
-    pub(crate) fn start_reminders(self: &Rc<Self>) {
-        struct State {
-            objects: Vec<Object>,
-            loaded: i64,
-            checked: DateTime<Utc>,
-            fired: HashSet<(i64, String, String, i64, i64)>,
-            calendars: Vec<Calendar>,
-            /// Default lead time for events without their own alert.
-            notify: Option<i64>,
-        }
-        let st = Rc::new(RefCell::new(State { objects: vec![], loaded: 0, checked: Utc::now(), calendars: Vec::new(), fired: HashSet::new(), notify: None }));
-        let g = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_secs(30), move || {
-            let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
-            let now = Utc::now();
-            let mut s = st.borrow_mut();
-            // Refresh periodically to pick up background calendar sync.
-            let cfg = g.pim_config();
-            if cfg.calendar.reminders == Some(false) {
-                s.checked = now;
-                return glib::ControlFlow::Continue;
-            }
-            s.notify = cfg.calendar.notify_minutes.filter(|m| *m >= 0);
-            let calendars = cal::visible_calendars(&g.store, &cfg).unwrap_or_default();
-            if now.timestamp() - s.loaded > 300 || !calendars.iter().map(|c| c.id).eq(s.calendars.iter().map(|c| c.id)) {
-                s.objects = cal::calendar_objects(&g.store, &calendars).unwrap_or_default();
-                s.calendars = calendars;
-                s.loaded = now.timestamp();
-            }
-            if s.objects.is_empty() {
-                s.checked = now;
-                return glib::ControlFlow::Continue;
-            }
-            let since = s.checked.with_timezone(&Tz::LOCAL);
-            let end = now.with_timezone(&Tz::LOCAL);
-            let mut due = Vec::new();
-            for object in &s.objects {
-                if let Some(calendar) = s.calendars.iter().find(|c| c.id == object.calendar && !c.is_subscription()) {
-                    due.extend(cal::due_reminders(object, &calendar.account, &g.cfg(), s.notify, since, end));
-                }
-            }
-            s.checked = now;
-            s.fired.retain(|k| k.4 >= since.timestamp() - 86400);
-            let Some(app) = g.window.application() else { return glib::ControlFlow::Continue };
-            for (o, trigger) in due {
-                let instance = o.instance.unwrap_or(o.start.timestamp());
-                let key = (o.calendar, o.url.clone(), o.uid.clone(), instance, trigger.timestamp());
-                if !s.fired.insert(key.clone()) {
-                    continue;
-                }
-                let mins = (o.start.with_timezone(&Utc) - now).num_minutes();
-                let when = if o.all_day {
-                    format!("{} (all day)", o.start.format("%a %-d %b"))
-                } else if mins <= 0 {
-                    format!("now · {}–{}", o.start.format(hm()), o.end.format(hm()))
-                } else if mins < 60 {
-                    format!("in {mins} minutes · {}–{}", o.start.format(hm()), o.end.format(hm()))
-                } else {
-                    format!("{} {}–{}", o.start.format("%a %-d %b"), o.start.format(hm()), o.end.format(hm()))
-                };
-                let n = gio::Notification::new(&o.summary);
-                n.set_body(Some(&if o.location.is_empty() { when } else { format!("{when} · {}", o.location) }));
-                n.set_priority(gio::NotificationPriority::High);
-                app.send_notification(Some(&format!("event-{key:?}")), &n);
-                g.record_activity(&format!("calendar: alert: {} at {}", o.summary, o.start.format(hm())), false);
-            }
-            glib::ControlFlow::Continue
-        });
     }
 
     /// Sync calendar data and subscribed feeds in the background. Report failures in Activity.

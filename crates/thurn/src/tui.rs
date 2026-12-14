@@ -430,18 +430,19 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
     app.reload_folders()?;
     app.load_ui_state();
     app.contacts.reload(&app.paths);
-    thurn_core::checks::start_background(app.contacts.clone(), &app.paths, app.checks_dirty.clone());
+    let dirty = app.checks_dirty.clone();
+    let checks = thurn_core::checks::start_background(app.contacts.clone(), &app.paths, move || dirty.store(true, std::sync::atomic::Ordering::Relaxed));
     app.reload_rows()?;
     app.select(0)?;
 
     let mut term = term_init();
-    let res = app.event_loop(&mut term);
+    let res = app.event_loop(&mut term, &checks);
     term_restore();
     res
 }
 
 impl App {
-    fn event_loop(&mut self, term: &mut ratatui::DefaultTerminal) -> Result<()> {
+    fn event_loop(&mut self, term: &mut ratatui::DefaultTerminal, checks: &thurn_core::checks::Background) -> Result<()> {
         let mut last_reload = Instant::now();
         let (mut dirty_folders, mut dirty_rows) = (false, false);
         loop {
@@ -616,6 +617,9 @@ impl App {
                 }
             }
             let events: Vec<Event> = self.rx.try_iter().collect();
+            if events.iter().any(|e| matches!(e, Event::Changed(_) | Event::Body(_) | Event::Folders)) {
+                checks.notify();
+            }
             for ev in events {
                 match ev {
                     Event::Status(s) => (self.status, self.error) = (s, false),

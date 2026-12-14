@@ -1,0 +1,285 @@
+//! Keep only upcoming desktop alerts. Calendar parsing and recurrence expansion
+//! run off the GTK thread, even with the calendar window closed.
+use super::*;
+use std::collections::VecDeque;
+use thurn_core::{Paths, store::Store};
+
+type Key = (i64, String, String, i64, i64);
+
+struct AlertItem {
+    key: Key,
+    trigger: DateTime<Utc>,
+    start: DateTime<Tz>,
+    end: DateTime<Tz>,
+    all_day: bool,
+    summary: String,
+    location: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Reminders {
+    monitor: RefCell<Option<gio::FileMonitor>>,
+    timer: RefCell<Option<glib::SourceId>>,
+    running: Cell<bool>,
+    invalidated: Cell<bool>,
+    checked: Cell<Option<DateTime<Utc>>>,
+    until: Cell<Option<DateTime<Utc>>>,
+    queue: RefCell<VecDeque<AlertItem>>,
+    fired: RefCell<HashSet<Key>>,
+}
+
+fn upcoming(
+    paths: Paths,
+    cfg: &Config,
+    since: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> anyhow::Result<VecDeque<AlertItem>> {
+    let store = Store::open_reader(&paths)?;
+    let mut queue = Vec::new();
+    let fallback = cfg.calendar.notify_minutes.filter(|m| *m >= 0);
+    let (lo, hi) = (
+        since.with_timezone(&Tz::LOCAL),
+        end.with_timezone(&Tz::LOCAL),
+    );
+    for calendar in cal::visible_calendars(&store, cfg)?
+        .into_iter()
+        .filter(|c| !c.is_subscription())
+    {
+        cal::visit_objects(&store, Some(calendar.id), |object| {
+            for (o, trigger) in
+                cal::due_reminders(&object, &calendar.account, cfg, fallback, lo, hi)
+            {
+                let instance = o.instance.unwrap_or(o.start.timestamp());
+                queue.push(AlertItem {
+                    key: (o.calendar, o.url, o.uid, instance, trigger.timestamp()),
+                    trigger: trigger.with_timezone(&Utc),
+                    start: o.start,
+                    end: o.end,
+                    all_day: o.all_day,
+                    summary: o.summary,
+                    location: o.location,
+                });
+            }
+        })?;
+    }
+    queue.sort_unstable_by_key(|item| item.trigger);
+    Ok(queue.into())
+}
+
+impl Gui {
+    pub(crate) fn start_reminders(self: &Rc<Self>) {
+        let file = gio::File::for_path(self.paths.data_dir.join(Store::CALENDAR_SIGNAL));
+        match file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+            Ok(monitor) => {
+                let weak = self.weak.clone();
+                monitor.connect_changed(move |_, _, _, _| {
+                    if let Some(g) = weak.upgrade() {
+                        g.refresh_reminders();
+                    }
+                });
+                self.reminders.monitor.replace(Some(monitor));
+            }
+            Err(e) => log::warn!("Calendar notifications unavailable: {e}"),
+        }
+        self.refresh_reminders();
+    }
+
+    pub(crate) fn refresh_reminders(self: &Rc<Self>) {
+        let r = &self.reminders;
+        if let Some(timer) = r.timer.take() {
+            timer.remove();
+        }
+        r.invalidated.set(true);
+        if self.cfg().calendar.reminders == Some(false) {
+            r.checked.set(None);
+            r.until.set(None);
+            r.queue.borrow_mut().clear();
+            return;
+        }
+        // Do not announce past events imported since the last build. Keep
+        // any deadline that elapsed while suspended or during a rebuild.
+        let now = Utc::now();
+        if !r.running.get() && r.next().is_none_or(|at| at > now) {
+            r.checked.set(Some(now));
+        }
+        if !r.running.get() {
+            self.arm_reminders(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn arm_reminders(self: &Rc<Self>, delay: std::time::Duration) {
+        let weak = self.weak.clone();
+        let timer = glib::timeout_add_local_once(delay, move || {
+            let Some(g) = weak.upgrade() else { return };
+            g.reminders.timer.take();
+            g.run_reminders();
+        });
+        self.reminders.timer.replace(Some(timer));
+    }
+
+    fn run_reminders(self: &Rc<Self>) {
+        let r = &self.reminders;
+        let now = Utc::now();
+        if r.invalidated.replace(false) || r.until.get().is_none_or(|t| t <= now) {
+            let since = r.checked.get().unwrap_or(now).min(now);
+            let end = now
+                + if r.monitor.borrow().is_some() {
+                    Duration::hours(6)
+                } else {
+                    Duration::minutes(5)
+                };
+            let (weak, paths, cfg) = (self.weak.clone(), self.paths.clone(), self.cfg());
+            r.running.set(true);
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || upcoming(paths, &cfg, since, end)).await;
+                let Some(g) = weak.upgrade() else { return };
+                let r = &g.reminders;
+                r.running.set(false);
+                if r.invalidated.get() {
+                    g.refresh_reminders();
+                    return;
+                }
+                match result {
+                    Ok(Ok(queue)) => {
+                        r.queue.replace(queue);
+                        r.until.set(Some(end));
+                        g.run_reminders();
+                    }
+                    err => {
+                        if let Ok(Err(e)) = err {
+                            log::warn!("Calendar alerts: {e:#}");
+                        }
+                        r.invalidated.set(true);
+                        g.arm_reminders(std::time::Duration::from_secs(30));
+                    }
+                }
+            });
+            return;
+        }
+        r.fired
+            .borrow_mut()
+            .retain(|k| k.4 >= now.timestamp() - 86400);
+        while let Some(o) = r.queue.borrow_mut().pop_front_if(|o| o.trigger <= now) {
+            let key = &o.key;
+            if !r.fired.borrow_mut().insert(key.clone()) {
+                continue;
+            }
+            if let Some(app) = self.window.application() {
+                let mins = (o.start.with_timezone(&Utc) - now).num_minutes();
+                let when = if o.all_day {
+                    format!("{} (all day)", o.start.format("%a %-d %b"))
+                } else if mins <= 0 {
+                    format!("now · {}–{}", o.start.format(hm()), o.end.format(hm()))
+                } else if mins < 60 {
+                    format!(
+                        "in {mins} minutes · {}–{}",
+                        o.start.format(hm()),
+                        o.end.format(hm())
+                    )
+                } else {
+                    format!(
+                        "{} {}–{}",
+                        o.start.format("%a %-d %b"),
+                        o.start.format(hm()),
+                        o.end.format(hm())
+                    )
+                };
+                let n = gio::Notification::new(&o.summary);
+                n.set_body(Some(&if o.location.is_empty() {
+                    when
+                } else {
+                    format!("{when} · {}", o.location)
+                }));
+                n.set_priority(gio::NotificationPriority::High);
+                app.send_notification(Some(&format!("event-{key:?}")), &n);
+                self.record_activity(
+                    &format!("calendar: alert: {} at {}", o.summary, o.start.format(hm())),
+                    false,
+                );
+            }
+        }
+        r.checked.set(Some(now));
+        if let Some(at) = r.next() {
+            self.arm_reminders(
+                (at - Utc::now()).to_std().unwrap_or_default()
+                    + std::time::Duration::from_millis(1),
+            );
+        }
+    }
+}
+
+impl Reminders {
+    fn next(&self) -> Option<DateTime<Utc>> {
+        self.queue
+            .borrow()
+            .front()
+            .map(|o| o.trigger)
+            .or(self.until.get())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn local_calendar_replaces_and_cancels_queued_alerts() -> anyhow::Result<()> {
+        fn wait(condition: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !condition() {
+                assert!(
+                    start.elapsed().as_secs() < 6,
+                    "reminder queue did not update"
+                );
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+        assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+        let paths = Paths::discover()?;
+        assert_eq!(paths.config_file, home.join("config.toml"));
+        Config::load_for_setup(&paths.config_file)?;
+        let store = Store::open(&paths)?;
+        let id = store.upsert_calendar(
+            thurn_core::config::LOCAL_PIM,
+            "local:1",
+            "Local",
+            "",
+            false,
+            false,
+        )?;
+        gtk::init()?;
+        let app = gtk::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE)?;
+        crate::build(&app, None, None, None, None)?;
+        let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
+        let r = &g.reminders;
+        wait(|| r.until.get().is_some());
+        let start = Utc::now() + Duration::hours(1);
+        for title in ["First", "Rescheduled"] {
+            let raw = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:{title}\r\nDTSTART:{}\r\nDURATION:PT1H\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                start.format("%Y%m%dT%H%M%SZ")
+            );
+            store.transaction(|s| s.put_event(id, "one", title, &raw))?;
+            wait(|| r.queue.borrow().front().is_some_and(|o| o.summary == title));
+            assert_eq!(r.queue.borrow().len(), 1);
+            assert_eq!(r.next().unwrap().timestamp(), start.timestamp() - 300);
+        }
+        // A wake after the alert should include it just once in the catch-up window.
+        let at = r.next().unwrap();
+        assert_eq!(
+            upcoming(paths.clone(), &g.cfg(), at - Duration::seconds(1), at)?.len(),
+            1
+        );
+        assert!(upcoming(paths, &g.cfg(), at, start)?.is_empty());
+        store.delete_event(id, "one")?;
+        wait(|| r.queue.borrow().is_empty());
+        g.window.close();
+        Ok(())
+    }
+}

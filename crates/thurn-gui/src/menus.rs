@@ -449,12 +449,30 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     });
     app.add_action(&a);
     // Refresh the menu when the window list changes, including windows outside the application.
-    fill_windows(app);
-    let ap = app.clone();
-    glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
-        fill_windows(&ap);
-        glib::ControlFlow::Continue
-    });
+    let list = gtk::Window::toplevels();
+    let weak = app.downgrade();
+    let pending = Rc::new(std::cell::Cell::new(false));
+    let update = move || {
+        if pending.replace(true) { return; }
+        let (pending, weak) = (pending.clone(), weak.clone());
+        glib::idle_add_local_once(move || {
+            pending.set(false);
+            if let Some(app) = weak.upgrade() { fill_windows(&app); }
+        });
+    };
+    let watch = move |list: &gio::ListModel, first: u32, count: u32| {
+        for i in first..first + count {
+            if let Some(w) = list.item(i).and_downcast::<gtk::Window>() {
+                let title = update.clone();
+                w.connect_title_notify(move |_| title());
+                let visible = update.clone();
+                w.connect_visible_notify(move |_| visible());
+            }
+        }
+        update();
+    };
+    watch(&list, 0, list.n_items());
+    list.connect_items_changed(move |list, first, _, count| watch(list, first, count));
 
     refresh_accounts(gui);
     let a = gio::SimpleAction::new("sync-account", Some(glib::VariantTy::STRING));

@@ -99,6 +99,7 @@ impl Store {
             d.send_at = None;
             Ok(released)
         })?;
+        self.signal(Self::OUTBOX_SIGNAL);
         if let Some(files) = released
             && files.try_exists()?
         {
@@ -217,13 +218,15 @@ impl Store {
     }
 
     pub(crate) fn save_scheduled(&self, draft: &Draft, built: &Built) -> Result<Option<PathBuf>> {
-        self.durably(|store| {
+        let saved = self.durably(|store| {
             if store.special_folder(&draft.account, "drafts")?.is_none() {
                 return Ok(None);
             }
             store.register_schedule(draft, built)?;
             store.deliver_local(&draft.account, "drafts", &built.sent_copy, store::DRAFT | store::SEEN)
-        })
+        })?;
+        if saved.is_some() { self.signal(Self::OUTBOX_SIGNAL); }
+        Ok(saved)
     }
 }
 
@@ -242,6 +245,24 @@ pub(crate) fn saved_source(account: &str, raw: &[u8]) -> DraftSource {
 static RETRY: std::sync::Mutex<std::collections::BTreeMap<(String, String), i64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 const RETRY_AFTER: i64 = 5 * 60;
+
+/// Claimed jobs need recovery, accepted jobs still need filing. Review and
+/// uncertain jobs require explicit user action.
+pub(crate) fn next_due(store: &Store, account: &str) -> Result<Option<i64>> {
+    let mut q = store.db.prepare(
+        "SELECT draft_id,state,send_at FROM outbox WHERE account=?1 AND state IN ('scheduled','claimed','accepted')",
+    )?;
+    let mut rows = q.query([account])?;
+    let mut next: Option<i64> = None;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? != "scheduled" { return Ok(Some(0)); }
+        let key = (account.to_owned(), row.get::<_, String>(0)?);
+        let retry = RETRY.lock().unwrap().get(&key).copied().unwrap_or(0);
+        let at = row.get::<_, i64>(2)?.max(retry);
+        next = Some(next.map_or(at, |t| t.min(at)));
+    }
+    Ok(next)
+}
 
 fn retry_wait(account: &str, key: &str) -> bool {
     let now = chrono::Utc::now().timestamp();
@@ -603,6 +624,25 @@ password="unused"
 
     async fn process(cfg: &Config, acct: &Account, paths: &Paths) -> Result<Vec<Result<String, String>>> {
         super::process(cfg, acct, paths, &crate::sync::network::Network::new(true)).await
+    }
+
+    #[test]
+    fn wakeup_tracks_send_time_retry_and_recovery() {
+        let (_dir, _, cfg, store, _) = fixture();
+        let d = draft(&cfg);
+        let built = d.build_unchecked().unwrap();
+        assert_eq!(next_due(&store, "a").unwrap(), None);
+        store.register_schedule(&d, &built).unwrap();
+        assert_eq!(next_due(&store, "a").unwrap(), Some(100));
+        assert_eq!(next_due(&store, "other").unwrap(), None);
+        let key = ("a".to_string(), built.message_id);
+        RETRY.lock().unwrap().insert(key.clone(), chrono::Utc::now().timestamp() + 300);
+        assert!(next_due(&store, "a").unwrap().unwrap() > 100);
+        RETRY.lock().unwrap().remove(&key);
+        for (state, due) in [("claimed", Some(0)), ("accepted", Some(0)), ("review", None), ("uncertain", None)] {
+            store.db.execute("UPDATE outbox SET state=?1", [state]).unwrap();
+            assert_eq!(next_due(&store, "a").unwrap(), due);
+        }
     }
 
     #[test]

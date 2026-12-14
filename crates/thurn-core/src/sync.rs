@@ -94,7 +94,33 @@ struct Handles {
     kick: UnboundedSender<Kick>,
 }
 
+/// Notify a sleeping UI only after an event is available to drain.
+#[derive(Clone)]
+pub struct EventSender {
+    tx: mpsc::Sender<Event>,
+    wake: fn(),
+}
+
+impl EventSender {
+    pub fn notifying(tx: mpsc::Sender<Event>, wake: fn()) -> Self {
+        Self { tx, wake }
+    }
+
+    pub fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
+        self.tx.send(event)?;
+        (self.wake)();
+        Ok(())
+    }
+}
+
+impl From<mpsc::Sender<Event>> for EventSender {
+    fn from(tx: mpsc::Sender<Event>) -> Self {
+        Self::notifying(tx, || {})
+    }
+}
+
 pub struct Engine {
+    _outbox_watch: Option<notify::RecommendedWatcher>,
     rt: Option<tokio::runtime::Runtime>,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     activity: Option<trim::Activity>,
@@ -115,13 +141,20 @@ impl Engine {
         Self::start_with_network(cfg, paths, ev, once, store, Network::new(true))
     }
 
-    pub fn start_with_network(cfg: &Config, paths: &Paths, ev: mpsc::Sender<Event>, once: bool, store: &Store, network: Network) -> Result<Self> {
+    pub fn start_with_network(cfg: &Config, paths: &Paths, ev: impl Into<EventSender>, once: bool, store: &Store, network: Network) -> Result<Self> {
+        let ev = ev.into();
         let profile = store::verify::sync_guard(paths, cfg)?;
         crate::ensure_crypto();
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let mut accounts = HashMap::new();
         let (stop, _) = tokio::sync::watch::channel(());
         let mut drain = Vec::new();
+        let (changes, outbox) = tokio::sync::watch::channel(());
+        let outbox_watch = if once || cfg.mail_accounts().next().is_none() {
+            None
+        } else {
+            watch_outbox(paths, changes).map_err(|e| log::warn!("Outbox watcher: {e:#}")).ok()
+        };
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let activity = (!once).then(|| trim::Activity::new(rt.handle()));
         for acct in cfg.mail_accounts() {
@@ -141,7 +174,7 @@ impl Engine {
                 rt.spawn(crate::graph_inbox::syncer(ctx.clone(), kick_rx, once));
                 if !once {
                     drain.push(rt.spawn(crate::jmap::interactive::<crate::graph_inbox::GraphRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
-                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe())));
+                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe(), outbox.clone())));
                 }
                 accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
                 continue;
@@ -150,7 +183,7 @@ impl Engine {
                 rt.spawn(crate::jmap::syncer(ctx.clone(), kick_rx, once));
                 if !once {
                     drain.push(rt.spawn(crate::jmap::interactive::<crate::jmap::JmapRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
-                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe())));
+                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe(), outbox.clone())));
                     rt.spawn(crate::jmap::pusher(ctx.clone(), kick_tx.clone()));
                 }
                 accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
@@ -159,7 +192,7 @@ impl Engine {
             rt.spawn(syncer(ctx.clone(), kick_rx, once));
             if !once {
                 drain.push(rt.spawn(interactive(ctx.clone(), cmd_rx, kick_tx.clone())));
-                drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe())));
+                drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe(), outbox.clone())));
                 for folder in &acct.sync.watch {
                     rt.spawn(idler(ctx.clone(), folder.clone(), kick_tx.clone()));
                 }
@@ -199,6 +232,7 @@ impl Engine {
         }
         Ok(Self {
             rt: Some(rt), accounts, rewatch, stop, drain, profile: Some(profile),
+            _outbox_watch: outbox_watch,
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             activity,
         })
@@ -281,7 +315,7 @@ pub(crate) struct Ctx {
     pub(crate) network: Network,
     pub(crate) acct: Account,
     pub(crate) paths: Paths,
-    pub(crate) ev: mpsc::Sender<Event>,
+    pub(crate) ev: EventSender,
 }
 
 impl Ctx {
@@ -1791,14 +1825,71 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
 }
 
 
-async fn scheduler(ctx: Ctx, cfg: Config, mut stop: tokio::sync::watch::Receiver<()>) {
-    tokio::select! { _ = stop.changed() => return, _ = sleep(Duration::from_secs(5)) => {} }
+fn watch_outbox(paths: &Paths, tx: tokio::sync::watch::Sender<()>) -> Result<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = paths.data_dir.join(Store::OUTBOX_SIGNAL);
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Err(e) = event { log::warn!("Outbox notification: {e}"); }
+        tx.send_replace(());
+    })?;
+    watcher.watch(&path, notify::RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scheduled_draft_wakes_a_waiting_outbox() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths { data_dir: dir.path().to_owned(), config_file: dir.path().join("config.toml") };
+    let store = Store::open(&paths)?;
+    let (tx, mut changes) = tokio::sync::watch::channel(());
+    let _watcher = watch_outbox(&paths, tx)?;
+    for _ in 0..2 {
+        store.signal(Store::OUTBOX_SIGNAL);
+        tokio::time::timeout(Duration::from_secs(3), changes.changed()).await??;
+    }
+    Ok(())
+}
+
+async fn scheduler(ctx: Ctx, cfg: Config, mut stop: tokio::sync::watch::Receiver<()>, mut changes: tokio::sync::watch::Receiver<()>) {
+    let mut processed = false;
     loop {
         let mut connection = tokio::select! {
             biased;
             _ = stop.changed() => return,
             connection = ctx.network.connected() => connection,
         };
+        // Subscribe before reading, so a schedule committed during the lookup
+        // cannot be missed. A lost watcher falls back to a read-only check.
+        changes.borrow_and_update();
+        let watching = changes.has_changed().is_ok();
+        let fallback = if watching { 3600 } else { 30 };
+        let due = tokio::task::block_in_place(|| {
+            Store::open_reader(&ctx.paths).and_then(|s| crate::store::outbox::next_due(&s, &ctx.acct.name))
+        });
+        let delay = match due {
+            Ok(None) => fallback,
+            Ok(Some(at)) => at.saturating_sub(chrono::Utc::now().timestamp()).clamp(0, fallback),
+            Err(e) => { ctx.error(format!("Outbox: {e:#}")); 30 }
+        };
+        // An immediate deadline after processing means a busy lock or a
+        // failed filing operation. Never spin or cancel a send in flight.
+        if delay > 0 || processed {
+            let secs = if delay == 0 { 30 } else { delay };
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = changes.changed(), if watching => {},
+                _ = connection.changed() => {},
+                _ = sleep(Duration::from_secs(secs as u64)) => {},
+            }
+            processed = false;
+            continue;
+        }
+        if stop.has_changed().unwrap_or(true) || !ctx.network.online() { continue; }
+        processed = true;
         match crate::store::outbox::process(&cfg, &ctx.acct, &ctx.paths, &ctx.network).await {
             Ok(notes) if !notes.is_empty() => {
                 for note in notes {
@@ -1814,7 +1905,6 @@ async fn scheduler(ctx: Ctx, cfg: Config, mut stop: tokio::sync::watch::Receiver
             Ok(_) => {}
             Err(e) => ctx.error(format!("Outbox: {e:#}")),
         }
-        tokio::select! { _ = stop.changed() => return, _ = connection.changed() => {}, _ = sleep(Duration::from_secs(30)) => {} }
     }
 }
 

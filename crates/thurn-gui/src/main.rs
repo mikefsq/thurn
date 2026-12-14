@@ -9,6 +9,7 @@ mod calendar;
 mod vcalendar;
 mod complete;
 mod connectivity;
+mod dispatch;
 mod contactform;
 mod compose;
 mod invitebar;
@@ -217,6 +218,8 @@ impl Drop for RowLoad {
 }
 
 struct Gui {
+    reminders: calendar::reminders::Reminders,
+    timer: RefCell<Option<(Instant, glib::SourceId)>>,
     cfg: RefCell<Arc<Config>>,
     account_style: gtk::CssProvider,
     calendar_timer: RefCell<Option<glib::SourceId>>,
@@ -344,6 +347,7 @@ impl Gui {
     fn set_status(&self, text: &str, error: bool) {
         self.status.set_text(text);
         self.status_at.set(Instant::now());
+        self.wake_at(self.status_at.get() + Duration::from_secs(if error { 15 } else { 5 }));
         if error {
             self.status.add_css_class("error");
         } else {
@@ -363,6 +367,7 @@ impl Gui {
             let result = gio::spawn_blocking(move || Store::open_reader(&paths).and_then(|store| store.folders())).await;
             let Some(gui) = weak.upgrade() else { return };
             gui.folder_load.set(false);
+            if gui.dirty_folders.get() { dispatch::wake(); }
             match result {
                 Ok(Ok(folders)) => {
                     gui.apply_folders(folders);
@@ -1172,6 +1177,7 @@ impl Gui {
         p.show_content();
         if std::ptr::eq(p, &self.preview) && p.arm_read.replace(false) && row.flags & store::SEEN == 0 {
             self.shown_at.set(Some(Instant::now()));
+            self.wake_at(Instant::now() + MARK_READ_AFTER);
         }
     }
 
@@ -1467,20 +1473,56 @@ impl Gui {
                 return;
             }
         }
-        let weak_gui = GUI.with(|g| Rc::downgrade(g.borrow().as_ref().unwrap()));
-        let weak = weak_gui.clone();
-        let progress = label.clone();
+        // Subscribe before checking the verdict again. Another window, the CLI
+        // or a batch already in progress can finish between loading and display.
+        let refresh = {
+            let (weak, bar, button) = (self.weak.clone(), bar.downgrade(), button.downgrade());
+            let label = label.clone();
+            Rc::new(move || {
+                let (Some(bar), Some(g), Some(button)) = (bar.upgrade(), weak.upgrade(), button.upgrade()) else { return true };
+                if bar.parent().is_none() || !bar.is_visible() { return true; }
+                match g.store.malware_scan(&hash) {
+                    Ok(Some(None)) => {
+                        tiles.set_sensitive(true);
+                        bar.set_visible(false);
+                        if has_images { g.refresh_scanned_message(id); }
+                    }
+                    Ok(Some(Some(sig))) => {
+                        label.set_text(&format!("Attachment blocked: {sig}"));
+                        tiles.set_sensitive(false);
+                        button.set_visible(false);
+                    }
+                    _ => return false,
+                }
+                true
+            })
+        };
+        let signal = gio::File::for_path(self.paths.data_dir.join(Store::SCAN_SIGNAL));
+        match signal.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+            Ok(monitor) => {
+                let update = refresh.clone();
+                monitor.connect_changed(move |monitor, _, _, _| {
+                    if update() { monitor.cancel(); }
+                });
+                bar.connect_destroy(move |_| { monitor.cancel(); });
+            }
+            Err(e) => log::warn!("Scan notifications unavailable: {e}"),
+        }
+        if refresh() { return; }
+        let weak = self.weak.clone();
         button.connect_clicked(move |button| {
             let Some(g) = weak.upgrade() else { return };
             let raw = if partial { None } else {
                 let Some(raw) = g.message_bytes(id, false) else { return };
                 Some(raw)
             };
-            let gui = Rc::downgrade(&g);
             let paths = g.paths.clone();
-            let (send, recv) = mpsc::channel();
-            std::thread::spawn(move || {
-                let result = (|| -> anyhow::Result<()> {
+            button.set_sensitive(false);
+            label.set_text("Scanning attachments…");
+            let (button, label) = (button.downgrade(), label.downgrade());
+            let (weak, refresh) = (weak.clone(), refresh.clone());
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
                     let cfg = Config::load(&paths.config_file)?;
                     let filters = Filters::detect(&cfg, &paths);
                     anyhow::ensure!(filters.has_scanner(), "ClamAV is unavailable or disabled");
@@ -1491,60 +1533,32 @@ impl Gui {
                             let account = store.account_of(id)?.ok_or_else(|| anyhow::anyhow!("No account for this message"))?;
                             thurn_core::send::block_on(thurn_core::actions::complete(cfg.account(&account)?, &paths, id))?;
                             let raw = store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("Message download failed"))?;
-                            let _ = send.send(Ok(false));
+                            glib::idle_add_once(move || {
+                                if let Some(g) = GUI.with(|g| g.borrow().clone()) { g.refresh_scanned_message(id); }
+                            });
                             thurn_core::crypto::open_quiet(&raw).display.unwrap_or(raw)
                         }
                     };
                     filters.scan_batch(&store, Some((id, raw)), cfg.filters.batch_mib.unwrap_or(500))?;
                     Ok(())
-                })();
-                let _ = send.send(result.map(|()| true));
-            });
-            button.set_sensitive(false);
-            progress.set_text("Scanning attachments…");
-            let (button, label) = (button.downgrade(), progress.downgrade());
-            glib::timeout_add_local(Duration::from_millis(200), move || {
-                match recv.try_recv() {
-                    Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                    Ok(Ok(false)) => {
-                        if let Some(g) = gui.upgrade() {
-                            if g.shown.get().is_some_and(|(s, _)| s == id) { g.show_selected_again(); }
-                            for w in g.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) { w.body_ready(&g, id); }
-                        }
-                        return glib::ControlFlow::Continue;
-                    }
-                    Ok(Err(e)) => {
-                        if let Some(g) = gui.upgrade() {
-                            g.set_status(&format!("Scan failed: {e:#}"), true);
-                        }
-                        if let (Some(b), Some(l)) = (button.upgrade(), label.upgrade()) {
-                            l.set_text(&format!("Scan failed: {e:#}"));
-                            b.set_sensitive(true);
-                        }
-                    }
-                    _ => {}
-                }
-                glib::ControlFlow::Break
-            });
-        });
-        let bar = bar.downgrade();
-        glib::timeout_add_local(Duration::from_millis(250), move || {
-            let (Some(bar), Some(g)) = (bar.upgrade(), weak_gui.upgrade()) else { return glib::ControlFlow::Break };
-            if bar.parent().is_none() { return glib::ControlFlow::Break; }
-            match g.store.malware_scan(&hash) {
-                Ok(Some(None)) => {
-                    tiles.set_sensitive(true);
-                    bar.set_visible(false);
-                    if has_images {
-                        if g.shown.get().is_some_and(|(s, _)| s == id) { g.show_selected_again(); }
-                        for w in g.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) { w.body_ready(&g, id); }
+                }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Scanner stopped")));
+                let Some(g) = weak.upgrade() else { return };
+                g.checks.notify();
+                let done = refresh();
+                if let Err(e) = result {
+                    g.set_status(&format!("Scan failed: {e:#}"), true);
+                    if !done && let (Some(b), Some(l)) = (button.upgrade(), label.upgrade()) {
+                        l.set_text(&format!("Scan failed: {e:#}"));
+                        b.set_sensitive(true);
                     }
                 }
-                Ok(Some(Some(sig))) => { label.set_text(&format!("Attachment blocked: {sig}")); tiles.set_sensitive(false); button.set_visible(false); }
-                _ => return glib::ControlFlow::Continue,
-            }
-            glib::ControlFlow::Break
+            });
         });
+    }
+
+    fn refresh_scanned_message(self: &Rc<Self>, id: i64) {
+        if self.shown.get().is_some_and(|(s, _)| s == id) { self.show_selected_again(); }
+        for w in self.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) { w.body_ready(self, id); }
     }
 
     // Move the original bytes to the worker and back. Never re-read the
@@ -1727,6 +1741,7 @@ impl Gui {
     /// Send after a few seconds, so it can still be undone.
     fn queue_send(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) {
         self.pending.borrow_mut().push(Pending { due: Instant::now() + UNDO_SEND, draft, window });
+        self.wake_at(Instant::now() + Duration::from_secs(1));
         self.undo.set_visible(true);
         self.show_pending();
     }
@@ -1855,6 +1870,7 @@ impl Gui {
         }
         let undo = self.enqueue_moves(&rows, target);
         self.undo_act.set_visible(!undo.is_empty());
+        self.wake_at(Instant::now() + Duration::from_secs(20));
         *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));
         // When the last row goes away, GTK would move focus into the preview while
         // disposing the old row. Give focus to the folder pane while both still exist.
@@ -2125,15 +2141,17 @@ impl Gui {
                 }
                 Event::Folders => {
                     self.dirty_folders.set(true);
-                    if self.store.change_seq().is_ok_and(|seq| seq != self.seq.get()) { self.dirty_rows.set(true); }
+                    if self.store.change_seq().is_ok_and(|seq| seq != self.seq.get()) { self.dirty_rows.set(true); self.checks.notify(); }
                 }
                 Event::Changed(fid) => {
+                    self.checks.notify();
                     self.dirty_folders.set(true);
                     if self.view_folders().contains(&fid) || self.list.sent_folders.borrow().contains(&fid) || !self.query().is_empty() {
                         self.dirty_rows.set(true);
                     }
                 }
                 Event::Body(id) => {
+                    self.checks.notify();
                     if self.shown.get().is_some_and(|(s, _)| s == id) {
                         self.show_selected(true);
                     }
@@ -2144,8 +2162,9 @@ impl Gui {
                 Event::Done(_) | Event::Found(_) => {}
             }
         }
-        if self.checks_dirty.load(std::sync::atomic::Ordering::Relaxed) && self.last_reload.get().elapsed() > Duration::from_secs(5) {
-            self.checks_dirty.store(false, std::sync::atomic::Ordering::Relaxed);
+        if started.elapsed() >= Duration::from_millis(6) { dispatch::wake(); }
+        if self.last_reload.get().elapsed() >= Duration::from_secs(5)
+            && self.checks_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.dirty_rows.set(true);
         }
         if self.last_folder_load.get().elapsed() > Duration::from_millis(700)
@@ -2177,15 +2196,15 @@ impl Gui {
             self.undo_act.set_visible(false);
         }
         // Delay marking a message read until it has been displayed briefly.
-        if let Some(at) = self.shown_at.get()
-            && at.elapsed() > MARK_READ_AFTER && let Some(row) = self.list.preview_selection()
-            && self.shown.get().is_some_and(|(id,_)| id==row.id)
-        {
+        if self.shown_at.get().is_some_and(|at| at.elapsed() >= MARK_READ_AFTER) {
             self.shown_at.set(None);
-            if row.flags & store::SEEN == 0 {
+            if let Some(row) = self.list.preview_selection()
+                && self.shown.get().is_some_and(|(id, _)| id == row.id)
+                && row.flags & store::SEEN == 0 {
                 self.set_flags(vec![row], store::SEEN, true);
             }
         }
+        self.schedule_deadlines(keep);
     }
 }
 
@@ -2318,6 +2337,7 @@ fn build(
     gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
     let (tx, rx) = mpsc::channel();
+    let tx = thurn_core::sync::EventSender::notifying(tx, dispatch::wake);
     let store = Store::open(&paths)?;
     let launched = chrono::Utc::now().timestamp();
     let notified_upto = store.max_message_id()?;
@@ -2466,9 +2486,17 @@ fn build(
     window.set_child(Some(&root));
 
     let checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
-    Store::start_sent_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), checks_dirty.clone());
+    let mark_dirty = {
+        let dirty = checks_dirty.clone();
+        move || {
+            if !dirty.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                dispatch::wake();
+            }
+        }
+    };
+    Store::start_sent_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), mark_dirty.clone());
     let contacts = thurn_core::contacts::Book::default();
-    let checks = thurn_core::checks::start_background(contacts.clone(), &paths, checks_dirty.clone());
+    let checks = thurn_core::checks::start_background(contacts.clone(), &paths, mark_dirty);
 
     let default_view_action = gio::SimpleAction::new_stateful(
         "default-body-view", Some(glib::VariantTy::STRING), &cfg.view.default.as_str().to_variant(),
@@ -2476,6 +2504,8 @@ fn build(
     let gui = Rc::new_cyclic(|weak| Gui {
         account_style,
         calendar_timer: Default::default(),
+        reminders: Default::default(),
+        timer: Default::default(),
         weak: weak.clone(),
         folder_cache: Default::default(),
         active_folder: Default::default(),
@@ -3188,15 +3218,7 @@ fn build(
         glib::Propagation::Proceed
     });
 
-    let g = Rc::downgrade(&gui);
-    glib::timeout_add_local(Duration::from_millis(100), move || match g.upgrade() {
-        Some(g) => {
-            g.tick();
-            glib::ControlFlow::Continue
-        }
-        None => glib::ControlFlow::Break,
-    });
-
+    gui.wake_at(Instant::now() + Duration::from_millis(100));
     window.present();
     profile::startup();
     if let Some(result) = archive {

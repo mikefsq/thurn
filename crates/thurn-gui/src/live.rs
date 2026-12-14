@@ -6,14 +6,14 @@ type StorageChange = Box<dyn FnOnce(&Paths) -> anyhow::Result<Option<&'static st
 
 pub(super) struct LiveSync {
     current: RefCell<Option<Engine>>,
-    tx: mpsc::Sender<Event>,
+    tx: thurn_core::sync::EventSender,
     pub(super) applying: Cell<bool>,
     again: Cell<bool>,
     pending: RefCell<Vec<(String, Cmd)>>,
 }
 
 impl LiveSync {
-    pub(super) fn new(engine: Engine, tx: mpsc::Sender<Event>) -> Self {
+    pub(super) fn new(engine: Engine, tx: thurn_core::sync::EventSender) -> Self {
         Self {
             current: RefCell::new(Some(engine)),
             tx,
@@ -171,6 +171,7 @@ impl Gui {
             w.refresh();
         }
         self.show_selected_again();
+        self.refresh_reminders();
         self.checks.reload();
         workers_changed
     }
@@ -240,6 +241,7 @@ impl Gui {
                 Ok(())
             });
             g.engine.applying.set(false);
+            dispatch::wake();
             if g.engine.again.replace(false) {
                 g.reload_sync(None);
                 return;
