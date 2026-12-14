@@ -1,5 +1,5 @@
 //! Worker-side preparation for the main preview and standalone message windows.
-//! Only plain data crosses the GTK boundary. Each pane owns one cancellable job.
+//! Only data and immutable GDK textures cross the GTK boundary. Each pane owns one cancellable job.
 use crate::{Config, Gui, Pane, Paths, Row, Store, msgwin};
 use gtk::{gio, glib};
 use mail_parser::{MessageParser, MimeHeaders};
@@ -90,7 +90,7 @@ pub(super) struct Ready {
     #[cfg(feature = "webkit")]
     pub page: Option<String>,
     pub items: Vec<Attachment>,
-    pub images: Vec<(String, Vec<u8>)>,
+    pub images: Vec<(String, gtk::gdk::Texture)>,
     pub scan: Option<(String, ScanBanner)>,
 }
 
@@ -251,8 +251,14 @@ impl Request {
         };
         self.check()?;
         let items = visible.map(|m| mime.attachments(m)).unwrap_or_default();
+        // WebKit already handles the approved inline parts in its own page.
+        // Never decode a second set for the hidden text pane.
+        #[cfg(feature = "webkit")]
+        let text_pane = page.is_none();
+        #[cfg(not(feature = "webkit"))]
+        let text_pane = true;
         let mut images = Vec::new();
-        if let Some(m) = visible.filter(|_| allow_images) {
+        if let Some(m) = visible.filter(|_| allow_images && text_pane) {
             let mut parts = m.attachments();
             for item in items.iter().filter(|a| !a.on_server) {
                 let Some(part) = parts.find(|p| !p.is_content_type("message", "external-body")) else {
@@ -262,7 +268,10 @@ impl Request {
                     && item.size < 20 << 20
                     && (part.content_id().is_some() || !part.content_disposition().is_some_and(|d| d.is_attachment()))
                 {
-                    images.push((item.name.clone(), part.contents().to_vec()));
+                    self.check()?;
+                    if let Ok(texture) = gtk::gdk::Texture::from_bytes(&glib::Bytes::from(part.contents())) {
+                        images.push((item.name.clone(), texture));
+                    }
                 }
             }
         }
@@ -455,7 +464,12 @@ spam="off"
         let mut db = Store::open(&paths)?;
         let folder = db.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
         let headers = (1..=600)
-            .map(|id| store::parse_header(id, b"Subject: Test\r\n\r\n", Some(id as i64), 50, store::SEEN))
+            .map(|id| {
+                let mut h = store::parse_header(id, b"Subject: Test\r\n\r\n", Some(id as i64), 50, store::SEEN);
+                if id == 199 { h.message_id = Some("prior".into()); }
+                if id == 201 { h.refs = "prior".into(); }
+                h
+            })
             .collect::<Vec<_>>();
         db.insert_headers(folder, &headers)?;
         let raw=concat!("From: Test <test@example.org>\r\nSubject: Files\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
@@ -475,7 +489,7 @@ spam="off"
         crate::build(&app, None, None, None, None)?;
         let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
         g.connectivity.network.set_online(false);
-        wait(|| g.list.is_paged() && g.list.len() == 600);
+        wait(|| g.list.is_paged() && g.list.len() == 599);
         g.list.go_to(201);
         wait(|| !g.preview.empty.is_visible() && g.preview.subject.text() == "Pending files");
         let has_scanner = thurn_core::filters::Filters::detect(&g.cfg(), &paths).has_scanner();
@@ -484,6 +498,21 @@ spam="off"
         let button = banner.last_child().and_downcast::<gtk::Button>().expect("Scan button");
         assert!(banner.is_visible() && button.is_sensitive());
         assert_eq!(button.label().as_deref(), Some("Scan"));
+        let p = &g.preview;
+        assert!(p.attach_bar.bar.is_visible() && p.attachments.first_child().is_none());
+        assert!(p.conversation_bar.bar.is_visible() && p.conversation.first_child().is_none());
+        p.attach_bar.bar.set_expanded(true);
+        let tile = p.attachments.first_child().expect("attachment tile");
+        assert_eq!(tile.is_sensitive(), !has_scanner);
+        p.attach_bar.bar.set_expanded(false);
+        p.attach_bar.bar.set_expanded(true);
+        assert_eq!(p.attachments.first_child(), Some(tile));
+        p.conversation_bar.bar.set_expanded(true);
+        let member = p.conversation.first_child().expect("conversation member");
+        assert!(member.next_sibling().is_none());
+        p.conversation_bar.bar.set_expanded(false);
+        p.conversation_bar.bar.set_expanded(true);
+        assert_eq!(p.conversation.first_child(), Some(member));
         assert!(g.drag_file(201, 0, false).is_none());
         let pending_hash = store::digest(pending.as_bytes());
         assert_eq!(db.malware_scan(&pending_hash)?, None);
@@ -499,6 +528,9 @@ spam="off"
                 .contains("latest message")
         );
         assert!(!g.preview.attachments.is_sensitive());
+        assert!(banner.is_visible() && !button.get_visible());
+        assert!(p.conversation.first_child().is_none() && !p.conversation_bar.bar.get_visible());
+        assert!(p.attachments.first_child().is_none() && !p.attach_bar.bar.is_expanded());
         db.record_malware_scan(200, &hash, None)?;
         g.show_selected(true);
         wait(|| g.preview.attachments.is_sensitive());
@@ -508,7 +540,61 @@ spam="off"
         assert!(g.preview.empty.is_visible());
         wait(|| g.preview.empty.text().contains("Offline"));
         assert!(g.preview.empty.is_visible());
+        check_invitation_switching(&g);
+        check_inline_images(&g, &paths, &db)?;
         g.window.close();
+        Ok(())
+    }
+
+    fn check_invitation_switching(g: &std::rc::Rc<Gui>) {
+        let p = &g.preview;
+        let mut event = invite::parse(concat!(
+            "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:test\r\n",
+            "DTSTART:20270101T120000Z\r\nSUMMARY:First\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )).unwrap();
+        // An external invite asks which account received it.
+        g.set_invite(p, None, Some((invite::InvitationPreview::Complete(event.clone()), vec![])));
+        let head = p.invite.first_child().and_downcast::<gtk::Label>().unwrap();
+        let choices = p.invite.last_child().unwrap();
+        assert!(head.text().contains("First") && choices.first_child().is_some());
+        p.show_status("Loading");
+        assert!(!p.invite.get_visible() && choices.first_child().is_none());
+        event.summary = "Second".into();
+        g.set_invite(p, Some("test".into()), Some((invite::InvitationPreview::Incomplete(event), vec![])));
+        assert_eq!(p.invite.first_child().unwrap(), head);
+        assert!(head.text().contains("Second") && !choices.get_visible());
+        g.set_invite(p, None, None);
+        assert!(!p.invite.get_visible());
+    }
+
+    fn check_inline_images(g: &Gui, paths: &Paths, db: &Store) -> anyhow::Result<()> {
+        // Exercise the same immutable texture handoff used by the async reader.
+        let image = Arc::new(concat!(
+            "Subject: Image\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
+            "--b\r\nContent-Type: text/plain\r\n\r\nText\r\n",
+            "--b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:dot\">\r\n",
+            "--b\r\nContent-Type: image/png; name=dot.png\r\nContent-ID: <dot>\r\n",
+            "Content-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\r\n--b--\r\n"
+        ).as_bytes().to_vec());
+        let prepare = |choice| -> anyhow::Result<Ready> {
+            let req = Request {
+                paths: paths.clone(), cfg: g.cfg(), history: g.contacts.history(),
+                file: Some(image.clone()), row: db.row(200)?.unwrap(), account: "test".into(),
+                choice, cancelled: Arc::default(),
+                #[cfg(feature = "webkit")]
+                css: None,
+            };
+            Ok(std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap())
+        };
+        assert!(prepare(Choice::Text)?.images.is_empty());
+        db.record_malware_scan(200, &store::digest(&image), None)?;
+        assert_eq!(prepare(Choice::Text)?.images.len(), 1);
+        #[cfg(feature = "webkit")]
+        {
+            let html = prepare(Choice::Html)?;
+            assert!(html.page.is_some() && html.images.is_empty());
+        }
         Ok(())
     }
 }

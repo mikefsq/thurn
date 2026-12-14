@@ -2,7 +2,7 @@
 //! actions send replies from the original recipient address.
 
 use crate::Gui;
-use crate::preview::Preview;
+use crate::preview::{Action, Preview};
 use gtk::glib;
 use gtk::prelude::*;
 use thurn_core::calendar::{self as cal, Calendar};
@@ -26,21 +26,85 @@ fn when(inv: &Invite) -> String {
     }
 }
 
+/// Allocate only when this preview first displays an invitation.
+pub(crate) struct Controls {
+    head: gtk::Label,
+    row: gtk::Box,
+    which: gtk::DropDown,
+    primary: Action,
+    secondary: Action,
+    comment: gtk::Entry,
+    note: gtk::Label,
+    choices: gtk::Box,
+}
+
+impl Controls {
+    fn new(root: &gtk::Box) -> Self {
+        let head = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let which = gtk::DropDown::from_strings(&[]);
+        let primary = Action::default();
+        let secondary = Action::default();
+        let comment = gtk::Entry::builder().placeholder_text("Comment (optional)").width_chars(22).build();
+        let note = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build();
+        let choices = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        row.append(&which);
+        row.append(&primary.button);
+        row.append(&secondary.button);
+        row.append(&comment);
+        root.append(&head);
+        root.append(&row);
+        root.append(&note);
+        root.append(&choices);
+        Self { head, row, which, primary, secondary, comment, note, choices }
+    }
+
+    fn clear(&self) {
+        for action in [&self.primary, &self.secondary] {
+            action.reset();
+            action.button.set_tooltip_text(None);
+            action.button.remove_css_class("suggested-action");
+            action.button.remove_css_class("destructive-action");
+        }
+        self.which.set_visible(false);
+        self.which.set_model(gtk::gio::ListModel::NONE);
+        self.comment.set_text("");
+        self.comment.set_visible(false);
+        self.row.set_visible(false);
+        self.note.set_text("");
+        self.note.set_visible(false);
+        while let Some(child) = self.choices.first_child() { self.choices.remove(&child); }
+        self.choices.set_visible(false);
+    }
+}
+
+impl Preview {
+    pub(crate) fn clear_invite(&self) {
+        if self.invite.get_visible() {
+            self.invite.set_visible(false);
+            if let Some(controls) = self.invite_controls.get() { controls.clear(); }
+        }
+    }
+}
+
 impl Gui {
     /// Hide the bar for messages without an actionable calendar part.
     pub(crate) fn set_invite(self: &Rc<Self>, p: &Preview, msg_account: Option<String>, prepared: Option<(invite::InvitationPreview, Vec<u8>)>) {
         let account = msg_account.unwrap_or_default();
         let Some((preview, headers)) = prepared else {
-            while let Some(c) = p.invite.first_child() { p.invite.remove(&c); }
-            p.invite.set_visible(false);
+            p.clear_invite();
             return;
         };
-        self.show_invitation(&p.invite, &account, &headers, preview, None);
+        let controls = p.invite_controls.get_or_init(|| Rc::new(Controls::new(&p.invite)));
+        self.show_invitation(controls, &account, &headers, preview, None);
+        p.invite.set_visible(true);
     }
 
-    fn show_invitation(self: &Rc<Self>, b: &gtk::Box, account: &str, raw: &[u8], preview: invite::InvitationPreview, selected: Option<i64>) {
-        while let Some(c) = b.first_child() { b.remove(&c); }
-        b.set_visible(true);
+    fn show_invitation(self: &Rc<Self>, controls: &Rc<Controls>, account: &str, raw: &[u8], preview: invite::InvitationPreview, selected: Option<i64>) {
+        controls.clear();
+        let head = &controls.head;
+        let note = &controls.note;
+        let b = &controls.choices;
         let inv = match preview {
             invite::InvitationPreview::Complete(inv) => inv,
             invite::InvitationPreview::Incomplete(inv) => {
@@ -49,23 +113,22 @@ impl Gui {
                 if let Some(org) = &inv.organizer { details.push(format!("Organizer: {}", org.addr())); }
                 if !inv.location.is_empty() { details.push(inv.location); }
                 details.retain(|line| !line.is_empty());
-                b.append(&gtk::Label::builder().label(details.join(" · ")).xalign(0.0).wrap(true).build());
-                b.append(&gtk::Label::builder().label("Calendar attachment is incomplete. Import and RSVP are unavailable.")
-                    .xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build());
+                head.set_text(&details.join(" · "));
+                note.set_text("Calendar attachment is incomplete. Import and RSVP are unavailable.");
+                note.set_visible(true);
                 return;
             }
         };
         // External messages lack a receiving account. Wait for the user to choose one before
         // matching identities.
         if account.is_empty() {
-            let head = gtk::Label::builder().xalign(0.0).wrap(true).build();
             head.set_markup(&format!("<b>{}</b> — this message is not in one of your accounts. Choose the account that received it:", glib::markup_escape_text(&inv.summary)));
-            b.append(&head);
+            b.set_visible(true);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let raw: Rc<[u8]> = raw.into();
             for a in &self.cfg().accounts {
                 let button = gtk::Button::with_label(&self.account_label(&a.name));
-                let (gui, bar, name, raw) = (Rc::downgrade(self), b.downgrade(), a.name.clone(), raw.clone());
+                let (gui, bar, name, raw) = (Rc::downgrade(self), Rc::downgrade(controls), a.name.clone(), raw.clone());
                 let inv = inv.clone();
                 button.connect_clicked(move |_| {
                     if let (Some(gui), Some(bar)) = (gui.upgrade(), bar.upgrade()) {
@@ -81,14 +144,15 @@ impl Gui {
         }
         let matches = match invite::existing(&self.pim_config(), &self.store, account, &inv.uid) {
             Ok(list) => list,
-            Err(e) => { b.append(&gtk::Label::new(Some(&format!("Calendar lookup failed: {e}")))); return; }
+            Err(e) => { head.set_text(&format!("Calendar lookup failed: {e}")); return; }
         };
         if matches.len() > 1 && selected.is_none() && !matches!(inv.method.as_str(), "REQUEST" | "PUBLISH" | "") {
-            b.append(&gtk::Label::new(Some("Choose the calendar for this invitation.")));
+            head.set_text("Choose the calendar for this invitation.");
+            b.set_visible(true);
             let raw: Rc<[u8]> = raw.into();
             for (_, cal) in &matches {
                 let button = gtk::Button::with_label(&format!("{} ({})", cal.name, cal.url));
-                let (gui, bar, account, raw, id) = (Rc::downgrade(self), b.downgrade(), account.to_owned(), raw.clone(), cal.id);
+                let (gui, bar, account, raw, id) = (Rc::downgrade(self), Rc::downgrade(controls), account.to_owned(), raw.clone(), cal.id);
                 let inv = inv.clone();
                 button.connect_clicked(move |_| {
                     if let (Some(gui), Some(bar)) = (gui.upgrade(), bar.upgrade()) {
@@ -103,19 +167,15 @@ impl Gui {
         let existing = candidates.next();
         if selected.is_some() && (candidates.next().is_some() || existing.is_none()) {
             let message = if existing.is_none() { "This event is no longer on that calendar." } else { "Multiple copies of this event were found on that calendar." };
-            b.append(&gtk::Label::new(Some(message)));
+            head.set_text(message);
             return;
         }
         let account = account.to_owned();
-        let head = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let what = glib::markup_escape_text(&inv.summary);
         let place = if inv.location.is_empty() { String::new() } else { format!(" · {}", glib::markup_escape_text(&inv.location)) };
         let org = inv.organizer.as_ref().map(|o| o.name.clone().unwrap_or(o.email.clone())).unwrap_or_default();
-        let note = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build();
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let comment = inv.ical.children_named("VEVENT").next().map(|e| e.text("COMMENT")).unwrap_or_default();
         let said = if comment.trim().is_empty() { String::new() } else { format!("\n“{}”", glib::markup_escape_text(comment.trim())) };
-        let comment_entry = || gtk::Entry::builder().placeholder_text("Comment (optional)").width_chars(22).build();
         match inv.method.as_str() {
             "COUNTER" => {
                 let who = invite::proposer(&inv).map(|(p, _)| p.name.clone().unwrap_or(p.email)).unwrap_or_default();
@@ -123,25 +183,23 @@ impl Gui {
                 match &existing {
                     Some((_, c)) => {
                         let calendar = c.id;
-                        let ok = gtk::Button::with_label("Accept Proposal");
+                        let ok = controls.primary.show("Accept Proposal");
                         ok.add_css_class("suggested-action");
                         ok.set_tooltip_text(Some("Reschedule the event and notify attendees"));
-                        let no = gtk::Button::with_label("Decline Proposal");
+                        let no = controls.secondary.show("Decline Proposal");
                         no.set_tooltip_text(Some("Keep the original time and notify the attendee"));
-                        let say = comment_entry();
-                        row.append(&ok);
-                        row.append(&no);
-                        row.append(&say);
+                        let say = controls.comment.clone();
+                        say.set_visible(true);
                         note.set_text(&format!("In {}. Each button sends mail from the event's address.", c.name));
                         let (g, inv2) = (Rc::downgrade(self), inv.clone());
-                        ok.connect_clicked(move |_| {
+                        controls.primary.bind(move |_| {
                             if let Some(g) = g.upgrade() {
                                 let inv3 = inv2.clone();
                                 g.invite_job("Moving the event", move |cfg, paths| thurn_core::send::block_on(invite::accept_counter(&cfg, &paths, &inv3, calendar)));
                             }
                         });
                         let (g, inv2) = (Rc::downgrade(self), inv.clone());
-                        no.connect_clicked(move |_| {
+                        controls.secondary.bind(move |_| {
                             if let Some(g) = g.upgrade() {
                                 let (inv3, text) = (inv2.clone(), say.text().to_string());
                                 g.invite_job("Declining the proposal", move |cfg, paths| thurn_core::send::block_on(invite::decline_counter(&cfg, &paths, &inv3, calendar, &text)));
@@ -161,12 +219,11 @@ impl Gui {
                 match &existing {
                     Some((_, c)) => {
                         let calendar = c.id;
-                        let up = gtk::Button::with_label("Update Event");
+                        let up = controls.primary.show("Update Event");
                         up.set_tooltip_text(Some("Record the response in your calendar without sending mail"));
-                        row.append(&up);
                         note.set_text(&format!("In {}.", c.name));
                         let (g, inv2) = (Rc::downgrade(self), inv.clone());
-                        up.connect_clicked(move |_| {
+                        controls.primary.bind(move |_| {
                             if let Some(g) = g.upgrade() {
                                 let inv3 = inv2.clone();
                                 g.invite_job("Updating the event", move |cfg, paths| thurn_core::send::block_on(invite::apply_reply(&cfg, &paths, &inv3, calendar)));
@@ -181,12 +238,11 @@ impl Gui {
                 match &existing {
                     Some((_, c)) => {
                         let calendar = c.id;
-                        let rm = gtk::Button::with_label("Remove from Calendar");
+                        let rm = controls.primary.show("Remove from Calendar");
                         rm.add_css_class("destructive-action");
-                        row.append(&rm);
                         note.set_text(&format!("It's in {}. Nothing is sent.", c.name));
                         let (g, inv2) = (Rc::downgrade(self), inv.clone());
-                        rm.connect_clicked(move |_| {
+                        controls.primary.bind(move |_| {
                             if let Some(g) = g.upgrade() {
                                 let inv3 = inv2.clone();
                                 g.invite_job("Removing the event", move |cfg, paths| thurn_core::send::block_on(invite::apply_cancel(&cfg, &paths, &inv3, calendar)));
@@ -208,7 +264,10 @@ impl Gui {
                 } else {
                     let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, self.account_label(&c.account))).collect();
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                    let which = gtk::DropDown::from_strings(&refs);
+                    let which = controls.which.clone();
+                    which.set_model(Some(&gtk::StringList::new(&refs)));
+                    which.set_selected(0);
+                    which.set_visible(true);
                     // Prefer the event’s current calendar, then the recipient identity’s calendar, then the last selection.
                     let for_me = me.as_ref().and_then(|(a, m)| self.cfg().account(a).ok()?.identity(&m.email)?.calendar.clone()).and_then(|want| {
                         cals.iter().find(|c| format!("{}/{}", c.account, c.name) == want).or_else(|| cals.iter().find(|c| c.name == want)).map(|c| c.id)
@@ -218,12 +277,10 @@ impl Gui {
                         which.set_selected(i as u32);
                     }
                     which.set_tooltip_text(Some("Destination calendar"));
-                    row.append(&which);
-                    let add = gtk::Button::with_label("Add to Calendar");
+                    let add = controls.primary.show("Add to Calendar");
                     add.set_tooltip_text(Some("Save to the selected calendar without sending a response"));
-                    row.append(&add);
                     let (gui, invitation, received, identity) = (Rc::downgrade(self), inv.clone(), account.clone(), me.clone());
-                    add.connect_clicked(move |_| {
+                    controls.primary.bind(move |_| {
                         let Some(g) = gui.upgrade() else { return };
                         let Some(target) = cals.get(which.selected() as usize).cloned() else { return };
                         LAST_CAL.with(|c| c.set(target.id));
@@ -257,13 +314,8 @@ impl Gui {
                 }
             }
         }
-        b.append(&head);
-        if row.first_child().is_some() {
-            b.append(&row);
-        }
-        if !note.text().is_empty() {
-            b.append(&note);
-        }
+        controls.row.set_visible(controls.primary.button.get_visible());
+        note.set_visible(!note.text().is_empty());
     }
 
     /// Run network work off the GTK thread and refresh the preview on completion.

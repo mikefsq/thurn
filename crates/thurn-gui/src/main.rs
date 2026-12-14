@@ -1090,17 +1090,11 @@ impl Gui {
         let junk = ready.special.as_deref() == Some("junk");
         p.set_banners(&lines);
         if junk || spam_warning.is_some() {
-            let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            bar.add_css_class("banner");
-            bar.add_css_class("warn");
-            bar.append(&gtk::Label::new(Some(spam_warning.as_deref().unwrap_or("This message is in Junk."))));
-            let button = gtk::Button::with_label("Not Spam");
-            bar.append(&button);
-            p.banners.append(&bar);
+            p.spam.show(spam_warning.as_deref().unwrap_or("This message is in Junk."), "Not Spam");
             p.banners.set_visible(true);
             let row = row.clone();
-            let weak = bar.downgrade();
-            button.connect_clicked(move |_| {
+            let weak = p.spam.root.downgrade();
+            p.spam.action.bind(move |_| {
                 let Some(g) = GUI.with(|g| g.borrow().clone()) else { return };
                 let result = (|| -> anyhow::Result<()> {
                     use anyhow::Context;
@@ -1167,10 +1161,11 @@ impl Gui {
         }
         p.set_links(s.rendered.links);
         p.set_images(&ready.images);
-        self.set_attachments(p, row.id, &ready.items, report.encrypted.map(|_| ()));
+        p.attachments.set_sensitive(true);
         if let Some((hash, banner)) = ready.scan {
             self.scan_banner(p, row.id, hash, banner, &ready.items);
         }
+        self.set_attachments(p, row.id, ready.items, report.encrypted.is_some());
         if pane.conversation {
             self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
         }
@@ -1351,23 +1346,26 @@ impl Gui {
 
     /// Selecting a conversation member opens it in the list or in a separate conversation window.
     fn set_conversation(&self, p: &preview::Preview, row: &Row, window: bool) {
-        let others: Vec<(i64, String, bool)> = if self.threaded.get() || window {
-            self.list
-                .thread_of(row.id)
-                .into_iter()
-                .filter(|r| r.id != row.id)
+        p.clear_conversation();
+        if !self.threaded.get() && !window { return; }
+        let id = row.id;
+        let Some((_, count)) = self.list.thread_summary(id) else { return };
+        if count < 2 { return; }
+        let n = count - 1;
+        let summary = format!("This conversation — {n} other message{}", if n == 1 { "" } else { "s" });
+        let weak = self.weak.clone();
+        let container = p.conversation.clone();
+        p.conversation_bar.prepare(&summary, move || {
+            let Some(g) = weak.upgrade() else { return };
+            let others = g.list.thread_of(id).into_iter().filter(|r| r.id != id)
                 .map(|r| (r.id, format!("{}   ·   {}   ·   {}", r.sender, list::short_date(r.date), r.subject), r.flags & store::SEEN == 0))
-                .collect()
-        } else {
-            vec![]
-        };
-        let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
-        let g2 = Rc::downgrade(&gui);
-        p.set_conversation(
-            &others,
-            self.paths.clone(),
-            Rc::new(move |id| {
-                if let Some(g) = g2.upgrade() {
+                .collect::<Vec<_>>();
+            if others.is_empty() {
+                container.append(&gtk::Label::new(Some("No other messages in this conversation.")));
+                return;
+            }
+            preview::Preview::populate_conversation(&container, &others, g.paths.clone(), Rc::new(move |id| {
+                if let Some(g) = weak.upgrade() {
                     if window {
                         if let Ok(Some(r)) = g.store.row(id) {
                             msgwin::MessageWindow::open_conversation(&g, r);
@@ -1376,45 +1374,37 @@ impl Gui {
                         g.list.select_ids(&[id]);
                     }
                 }
-            }),
-        );
+            }));
+        });
+        // Opening a dedicated conversation window is itself an explicit request.
+        if window { p.conversation_bar.bar.set_expanded(true); }
     }
 
-    fn set_attachments(&self, p: &preview::Preview, id: i64, items: &[thurn_core::attachments::Attachment], decrypted: Option<()>) {
-        let fb = &p.attachments;
-        while let Some(c) = fb.first_child() {
-            fb.remove(&c);
-        }
-        fb.set_sensitive(true);
-        fb.set_visible(!items.is_empty());
-        // Collapse the attachment list so image-heavy newsletters leave room for the message body.
-        {
-            let bar = &p.attach_bar;
-            bar.set_visible(!items.is_empty());
-            bar.set_expanded(false);
-            let total: usize = items.iter().map(|a| a.size).sum();
-            // List documents before images, which often include signature graphics.
-            let mut files: Vec<_> = items.iter().filter(|a| !a.content_type.to_ascii_lowercase().starts_with("image/")).collect();
-            files.sort_by_key(|a| std::cmp::Reverse(a.size));
-            let names: Vec<&str> = files.iter().take(3).map(|a| a.name.as_str()).collect();
-            let count = if items.len() == 1 { "1 attachment".to_string() } else { format!("{} attachments", items.len()) };
-            let more = if files.len() > 3 { ", …" } else { "" };
-            let named = if names.is_empty() { String::new() } else { format!(": {}{more}", names.join(", ")) };
-            let label = gtk::Label::builder()
-                .label(format!("{count} · {}{named}", preview::size_text(total)))
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .hexpand(true)
-                .width_chars(20)
-                .xalign(0.0)
-                .build();
-            bar.set_label_widget(Some(&label));
-        }
-        let gui: Rc<Gui> = GUI.with(|g| g.borrow().clone()).expect("gui");
+    fn set_attachments(&self, p: &preview::Preview, id: i64, items: Vec<thurn_core::attachments::Attachment>, decrypted: bool) {
+        p.clear_attachments();
+        if items.is_empty() { return; }
+        let total: usize = items.iter().map(|a| a.size).sum();
+        let mut files: Vec<_> = items.iter().filter(|a| !a.content_type.to_ascii_lowercase().starts_with("image/")).collect();
+        files.sort_by_key(|a| std::cmp::Reverse(a.size));
+        let names: Vec<&str> = files.iter().take(3).map(|a| a.name.as_str()).collect();
+        let count = if items.len() == 1 { "1 attachment".to_string() } else { format!("{} attachments", items.len()) };
+        let more = if files.len() > 3 { ", …" } else { "" };
+        let named = if names.is_empty() { String::new() } else { format!(": {}{more}", names.join(", ")) };
+        let summary = format!("{count} · {}{named}", preview::size_text(total));
+        let fb = p.attachments.clone();
+        let weak = self.weak.clone();
+        p.attach_bar.prepare(&summary, move || {
+            let Some(g) = weak.upgrade() else { return };
+            g.populate_attachments(&fb, id, items, decrypted);
+        });
+    }
+
+    fn populate_attachments(&self, fb: &gtk::FlowBox, id: i64, items: Vec<thurn_core::attachments::Attachment>, decrypted: bool) {
+        let parent = fb.root().and_downcast::<gtk::Window>().unwrap_or_else(|| self.window.clone().upcast());
         for a in items {
-            let (g1, g2, g3) = (Rc::downgrade(&gui), Rc::downgrade(&gui), Rc::downgrade(&gui));
+            let (g1, g2, g3) = (self.weak.clone(), self.weak.clone(), self.weak.clone());
             let (index, name, on_server) = (a.index, a.name.clone(), a.on_server);
             let open_name = name.clone();
-            let parent = fb.root().and_downcast::<gtk::Window>().unwrap_or_else(|| self.window.clone().upcast());
             let parent = parent.downgrade();
             let open_parent = parent.clone();
             let tile = preview::attachment_tile(
@@ -1434,7 +1424,7 @@ impl Gui {
                 },
                 move || {
                     let g = g3.upgrade()?;
-                    if decrypted.is_some() {
+                    if decrypted {
                         g.set_status("decrypted attachments aren't written to disk for dragging; use Save As", true);
                         return None;
                     }
@@ -1449,16 +1439,10 @@ impl Gui {
         let partial = items.iter().any(|a| a.on_server);
         let has_images = items.iter().any(|a| a.content_type.starts_with("image/"));
         use thurn_core::filters::Filters;
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        bar.add_css_class("banner");
-        bar.add_css_class("warn");
-        let label = gtk::Label::new(Some("Attachments haven’t been scanned."));
-        label.set_wrap(true);
-        label.set_xalign(0.0);
-        bar.append(&label);
-        let button = gtk::Button::with_label(if partial { "Fetch and scan" } else { "Scan" });
-        bar.append(&button);
-        p.banners.append(&bar);
+        p.scan.show("Attachments haven’t been scanned.", if partial { "Fetch and scan" } else { "Scan" });
+        let bar = &p.scan.root;
+        let label = p.scan.label.clone();
+        let button = &p.scan.action.button;
         p.banners.set_visible(true);
         let tiles = p.attachments.clone();
         match banner {
@@ -1475,12 +1459,16 @@ impl Gui {
         }
         // Subscribe before checking the verdict again. Another window, the CLI
         // or a batch already in progress can finish between loading and display.
+        let watch = Rc::new(preview::ScanWatch::default());
+        p.scan_watch.replace(Some(watch.clone()));
+        let active = Rc::downgrade(&watch);
         let refresh = {
             let (weak, bar, button) = (self.weak.clone(), bar.downgrade(), button.downgrade());
             let label = label.clone();
             Rc::new(move || {
+                if active.upgrade().is_none() { return true; }
                 let (Some(bar), Some(g), Some(button)) = (bar.upgrade(), weak.upgrade(), button.upgrade()) else { return true };
-                if bar.parent().is_none() || !bar.is_visible() { return true; }
+                if bar.parent().is_none() || !bar.get_visible() { return true; }
                 match g.store.malware_scan(&hash) {
                     Ok(Some(None)) => {
                         tiles.set_sensitive(true);
@@ -1504,13 +1492,13 @@ impl Gui {
                 monitor.connect_changed(move |monitor, _, _, _| {
                     if update() { monitor.cancel(); }
                 });
-                bar.connect_destroy(move |_| { monitor.cancel(); });
+                watch.0.replace(Some(monitor));
             }
             Err(e) => log::warn!("Scan notifications unavailable: {e}"),
         }
         if refresh() { return; }
         let weak = self.weak.clone();
-        button.connect_clicked(move |button| {
+        p.scan.action.bind(move |button| {
             let Some(g) = weak.upgrade() else { return };
             let raw = if partial { None } else {
                 let Some(raw) = g.message_bytes(id, false) else { return };

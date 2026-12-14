@@ -535,6 +535,18 @@ impl Browse {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Look up just the group and its size, without loading the other headers.
+    pub fn thread_summary(&self, id: i64) -> Result<Option<(i64, usize)>> {
+        if !self.threaded { return Ok(None); }
+        let sql = if self.shared {
+            "SELECT root,(SELECT count(*) FROM members b WHERE b.root=a.root) FROM members a WHERE id=?1"
+        } else {
+            "SELECT m.root,g.n FROM members m JOIN groups g ON g.root=m.root WHERE m.id=?1"
+        };
+        Ok(self.store.db.prepare_cached(sql)?
+            .query_row([id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize))).optional()?)
+    }
+
     pub fn replies(&self, root: i64, offset: usize, limit: usize) -> Result<Vec<Slot>> {
         if self.direct() {
             return Ok(vec![]);

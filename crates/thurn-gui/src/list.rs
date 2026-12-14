@@ -1452,6 +1452,18 @@ impl MessageList {
         }
     }
 
+    pub fn thread_summary(&self, id: i64) -> Option<(i64, usize)> {
+        let model = self.lines();
+        if let Some(p) = model.paged().as_ref() {
+            return p.index.thread_summary(id).ok().flatten();
+        }
+        let root = match model.place(id)? {
+            model::Place::Root(_) => id,
+            model::Place::Reply(root, _, _) => root,
+        };
+        model.kids().get(&root).map(|kids| (root, kids.len()))
+    }
+
     pub fn thread_of(&self, id: i64) -> Vec<Row> {
         if let Some(p) = self.lines().paged().as_ref() {
             return p.thread(id);

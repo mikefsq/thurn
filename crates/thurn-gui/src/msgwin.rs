@@ -127,7 +127,9 @@ impl MessageWindow {
     }
 
     pub fn body_ready(self: &Rc<Self>, gui: &Gui, id: i64) {
-        if self.row.id == id || (self.conversation && gui.list.thread_of(self.row.id).iter().any(|r| r.id == id)) {
+        if self.row.id == id || (self.conversation
+            && gui.list.thread_summary(self.row.id).is_some_and(|(root, _)|
+                gui.list.thread_summary(id).is_some_and(|(other, _)| other == root))) {
             self.render(gui);
         }
     }

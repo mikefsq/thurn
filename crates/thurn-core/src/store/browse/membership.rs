@@ -587,6 +587,12 @@ mod tests {
             assert_eq!(v.groups()?, fresh.groups()?);
             assert_eq!(v.message_ids()?, fresh.message_ids()?);
             for slot in v.root_page(0, 20)? {
+                let summary = (slot.count > 1).then_some((slot.id, slot.count));
+                assert_eq!(v.thread_summary(slot.id)?, summary);
+                for member in fresh.replies(slot.id, 0, slot.count)? {
+                    assert_eq!(fresh.thread_summary(member.id)?, summary);
+                    assert_eq!(v.thread_summary(member.id)?, summary);
+                }
                 let (pos, _, _) = fresh.locate(slot.id)?.unwrap();
                 assert_eq!(slot.unread, fresh.root_page(pos, 1)?[0].unread);
             }

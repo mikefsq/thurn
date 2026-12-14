@@ -6,6 +6,124 @@ use std::{cell::RefCell, rc::Rc};
 use thurn_core::crypto::Tone;
 use thurn_render::{Kind, Link, Rendered};
 
+/// Reuse the heading. Only the first expansion builds children for this message.
+#[derive(Default)]
+struct Pending(RefCell<Option<Box<dyn FnOnce()>>>);
+
+pub(crate) struct Section {
+    pub bar: gtk::Expander,
+    label: gtk::Label,
+    pending: Rc<Pending>,
+}
+
+impl Section {
+    fn new(child: &impl IsA<gtk::Widget>, class: &str) -> Self {
+        let label = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::End)
+            .hexpand(true).width_chars(20).xalign(0.0).build();
+        let bar = gtk::Expander::builder().child(child).label_widget(&label)
+            .css_classes([class]).visible(false).build();
+        let pending = Rc::new(Pending::default());
+        let on_expand = pending.clone();
+        bar.connect_expanded_notify(move |bar| {
+            if bar.is_expanded() {
+                let build = on_expand.0.take();
+                if let Some(build) = build { build(); }
+            }
+        });
+        Self { bar, label, pending }
+    }
+
+    fn reset(&self) {
+        self.pending.0.take();
+        self.bar.set_expanded(false);
+        self.bar.set_visible(false);
+    }
+
+    pub fn prepare(&self, summary: &str, build: impl FnOnce() + 'static) {
+        self.bar.set_expanded(false);
+        self.label.set_text(summary);
+        self.pending.0.replace(Some(Box::new(build)));
+        self.bar.set_visible(true);
+    }
+}
+
+/// Buttons are permanent, but each callback belongs to exactly one message.
+#[derive(Default)]
+pub(crate) struct Action {
+    pub button: gtk::Button,
+    handler: RefCell<Option<glib::SignalHandlerId>>,
+}
+
+impl Action {
+    pub fn reset(&self) {
+        if let Some(id) = self.handler.take() { self.button.disconnect(id); }
+        self.button.set_visible(false);
+    }
+
+    pub fn show(&self, title: &str) -> &gtk::Button {
+        self.button.set_label(title);
+        self.button.set_sensitive(true);
+        self.button.set_visible(true);
+        &self.button
+    }
+
+    pub fn bind(&self, f: impl Fn(&gtk::Button) + 'static) {
+        debug_assert!(self.handler.borrow().is_none());
+        self.handler.replace(Some(self.button.connect_clicked(f)));
+    }
+}
+
+pub(crate) struct Banner {
+    pub root: gtk::Box,
+    pub label: gtk::Label,
+    pub action: Action,
+}
+
+impl Banner {
+    fn new() -> Self {
+        let root = gtk::Box::builder().spacing(8).css_classes(["banner", "warn"]).visible(false).build();
+        let label = gtk::Label::builder().wrap(true).xalign(0.0).build();
+        let action = Action::default();
+        root.append(&label);
+        root.append(&action.button);
+        Self { root, label, action }
+    }
+
+    pub fn show(&self, text: &str, title: &str) {
+        self.label.set_text(text);
+        self.action.show(title);
+        self.root.set_visible(true);
+    }
+}
+
+/// Dropping the last owner invalidates queued callbacks as well as the monitor.
+#[derive(Default)]
+pub(crate) struct ScanWatch(pub RefCell<Option<gio::FileMonitor>>);
+
+impl Drop for ScanWatch {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.0.take() { monitor.cancel(); }
+    }
+}
+
+fn update_labels<T>(parent: &gtk::Box, items: &[T], update: impl Fn(&gtk::Label, &T)) {
+    let mut next = parent.first_child();
+    for item in items {
+        let label = next.take().and_downcast::<gtk::Label>().unwrap_or_else(|| {
+            let label = gtk::Label::new(None);
+            parent.append(&label);
+            label
+        });
+        next = label.next_sibling();
+        update(&label, item);
+        label.set_visible(true);
+    }
+    while let Some(child) = next {
+        next = child.next_sibling();
+        child.set_visible(false);
+    }
+}
+
 pub struct Preview {
     pub(crate) arm_read: std::cell::Cell<bool>,
     pub(crate) job: crate::reader::Job,
@@ -19,6 +137,11 @@ pub struct Preview {
     pub subject: gtk::Label,
     pub tags: gtk::Box,
     pub banners: gtk::Box,
+    warnings: gtk::Box,
+    pub(crate) spam: Banner,
+    pub(crate) scan: Banner,
+    pub(crate) scan_watch: RefCell<Option<Rc<ScanWatch>>>,
+    pub(crate) invite_controls: std::cell::OnceCell<Rc<crate::invitebar::Controls>>,
     pub invite: gtk::Box,
     pub text_btn: gtk::ToggleButton,
     pub html_btn: gtk::ToggleButton,
@@ -31,10 +154,11 @@ pub struct Preview {
     pub browser_btn: gtk::Button,
     pub attachments: gtk::FlowBox,
     /// the attachments, folded to one line ("28 attachments · 1.1 MB: …")
-    pub attach_bar: gtk::Expander,
+    pub attach_bar: Section,
     pub text: gtk::TextView,
     pub images: gtk::Box,
     pub conversation: gtk::Box,
+    pub conversation_bar: Section,
     /// "text" (text and HTML-as-text) or "html" (the rendered HTML view).
     pub stack: gtk::Stack,
     pub empty: gtk::Label,
@@ -121,6 +245,12 @@ impl Preview {
         header.append(&tags);
 
         let banners = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let warnings = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let spam = Banner::new();
+        let scan = Banner::new();
+        banners.append(&warnings);
+        banners.append(&spam.root);
+        banners.append(&scan.root);
         let invite = gtk::Box::new(gtk::Orientation::Vertical, 4);
         invite.add_css_class("invite-bar");
         invite.set_visible(false);
@@ -167,7 +297,7 @@ impl Preview {
             .column_spacing(4)
             .css_classes(["attachments"])
             .build();
-        let attach_bar = gtk::Expander::builder().child(&attachments).css_classes(["attach-bar"]).visible(false).build();
+        let attach_bar = Section::new(&attachments, "attach-bar");
 
         let text = gtk::TextView::builder()
             .editable(false)
@@ -193,11 +323,11 @@ impl Preview {
         }
         let images = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let conversation = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        conversation.add_css_class("conversation");
+        let conversation_bar = Section::new(&conversation, "conversation");
+        conversation_bar.label.add_css_class("conv-title");
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&text);
         body.append(&images);
-        body.append(&conversation);
         let scroll = gtk::ScrolledWindow::builder().child(&body).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
         let stack = gtk::Stack::new();
         stack.set_vexpand(true);
@@ -236,7 +366,7 @@ impl Preview {
         let empty = gtk::Label::builder().label("No message selected").css_classes(["dim"]).vexpand(true).build();
         root.append(&empty);
         root.append(&content);
-        for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), tools.upcast_ref(), attach_bar.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref()] {
+        for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), tools.upcast_ref(), attach_bar.bar.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref(), conversation_bar.bar.upcast_ref()] {
             rows.append(w);
         }
         Self {
@@ -252,6 +382,11 @@ impl Preview {
             subject,
             tags,
             banners,
+            warnings,
+            spam,
+            scan,
+            scan_watch: RefCell::default(),
+            invite_controls: Default::default(),
             invite,
             text_btn,
             html_btn,
@@ -265,6 +400,7 @@ impl Preview {
             text,
             images,
             conversation,
+            conversation_bar,
             stack,
             find_bar,
             find_entry,
@@ -281,9 +417,12 @@ impl Preview {
 
     pub fn show_status(&self, message: &str) {
         self.job.cancel();
+        self.reset_actions();
+        self.clear_invite();
         self.content.set_visible(false);
         self.clear_links();
         self.set_images(&[]);
+        self.clear_attachments();
         self.clear_conversation();
         self.empty.set_text(message);
         self.empty.set_visible(true);
@@ -296,35 +435,38 @@ impl Preview {
 
     /// The message's tags: (name, color).
     pub fn set_tags(&self, tags: &[(String, String)]) {
-        while let Some(c) = self.tags.first_child() {
-            self.tags.remove(&c);
-        }
         self.tags.set_visible(!tags.is_empty());
-        for (name, color) in tags {
-            let l = gtk::Label::new(None);
+        update_labels(&self.tags, tags, |l, (name, color)| {
             l.set_markup(&format!(
                 "<span background=\"{color}\" foreground=\"#ffffff\"> {} </span>",
                 glib::markup_escape_text(name)
             ));
             l.add_css_class("tag-chip");
-            self.tags.append(&l);
+        });
+    }
+
+    fn reset_actions(&self) {
+        self.scan_watch.take();
+        for banner in [&self.scan, &self.spam] {
+            banner.action.reset();
+            banner.root.set_visible(false);
         }
     }
 
     pub fn set_banners(&self, lines: &[(Tone, String)]) {
-        while let Some(c) = self.banners.first_child() {
-            self.banners.remove(&c);
-        }
-        for (tone, text) in lines {
+        self.reset_actions();
+        update_labels(&self.warnings, lines, |l, (tone, text)| {
             let (mark, class) = match tone {
                 Tone::Good => ("✔", "good"),
                 Tone::Warn => ("!", "warn"),
                 Tone::Bad => ("✘", "bad"),
             };
-            let l = gtk::Label::builder().label(format!("{mark}  {text}")).xalign(0.0).wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar).css_classes(["banner", class]).build();
-            self.banners.append(&l);
-        }
+            l.set_text(&format!("{mark}  {text}"));
+            l.set_xalign(0.0);
+            l.set_wrap(true);
+            l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            l.set_css_classes(&["banner", class]);
+        });
         self.banners.set_visible(!lines.is_empty());
     }
 
@@ -436,13 +578,12 @@ impl Preview {
     }
 
     /// Show images embedded in the message without requesting remote resources.
-    pub fn set_images(&self, images: &[(String, Vec<u8>)]) {
+    pub fn set_images(&self, images: &[(String, gdk::Texture)]) {
         while let Some(c) = self.images.first_child() {
             self.images.remove(&c);
         }
-        for (name, data) in images {
-            let Ok(tex) = gdk::Texture::from_bytes(&glib::Bytes::from(data)) else { continue };
-            let pic = gtk::Picture::for_paintable(&tex);
+        for (name, tex) in images {
+            let pic = gtk::Picture::for_paintable(tex);
             pic.set_can_shrink(true);
             pic.set_content_fit(gtk::ContentFit::ScaleDown);
             pic.set_halign(gtk::Align::Start);
@@ -556,27 +697,22 @@ pub fn fold_quotes(r: &Rendered) -> Rendered {
 pub type Jump = std::rc::Rc<dyn Fn(i64)>;
 
 impl Preview {
-    fn clear_conversation(&self) {
+    pub fn clear_attachments(&self) {
+        self.attach_bar.reset();
+        while let Some(c) = self.attachments.first_child() {
+            self.attachments.remove(&c);
+        }
+    }
+
+    pub fn clear_conversation(&self) {
+        self.conversation_bar.reset();
         while let Some(c) = self.conversation.first_child() {
             self.conversation.remove(&c);
         }
     }
 
     /// Expand conversation messages inline with their quoted history collapsed.
-    pub fn set_conversation(&self, others: &[(i64, String, bool)], paths: thurn_core::Paths, jump: Jump) {
-        self.clear_conversation();
-        self.conversation.set_visible(!others.is_empty());
-        if others.is_empty() {
-            return;
-        }
-        let n = others.len();
-        self.conversation.append(
-            &gtk::Label::builder()
-                .label(format!("This conversation — {n} other message{}", if n == 1 { "" } else { "s" }))
-                .xalign(0.0)
-                .css_classes(["conv-title"])
-                .build(),
-        );
+    pub fn populate_conversation(container: &gtk::Box, others: &[(i64, String, bool)], paths: thurn_core::Paths, jump: Jump) {
         for (id, title, unread) in others {
             let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let l = gtk::Label::builder().label(title).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
@@ -630,7 +766,7 @@ impl Preview {
                     }
                 });
             });
-            self.conversation.append(&exp);
+            container.append(&exp);
         }
     }
 
@@ -670,6 +806,38 @@ impl Preview {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn preview_reuses_labels_and_invalidates_previous_actions() {
+        gtk::init().unwrap();
+        let p = Preview::new();
+        p.set_banners(&[(Tone::Bad, "First".into()), (Tone::Warn, "Extra".into())]);
+        p.set_tags(&[("Important".into(), "#aa0033".into())]);
+        let tag = p.tags.first_child().unwrap();
+        let warning = p.warnings.first_child().unwrap();
+        p.spam.show("Spam", "Not Spam");
+        let clicks = Rc::new(std::cell::Cell::new(0));
+        let first = clicks.clone();
+        p.spam.action.bind(move |_| first.set(100));
+        let watch = Rc::new(ScanWatch::default());
+        let active = Rc::downgrade(&watch);
+        p.scan_watch.replace(Some(watch));
+        p.show_status("Loading");
+        assert!(active.upgrade().is_none());
+        p.set_tags(&[]);
+        p.set_banners(&[(Tone::Good, "Second".into())]);
+        p.set_tags(&[("Later".into(), "#335533".into())]);
+        assert_eq!(p.tags.first_child().unwrap(), tag);
+        assert_eq!(p.warnings.first_child().unwrap(), warning);
+        assert!(warning.has_css_class("good") && !warning.has_css_class("bad"));
+        assert!(!warning.next_sibling().unwrap().get_visible());
+        p.spam.show("Junk", "Not Spam");
+        let second = clicks.clone();
+        p.spam.action.bind(move |_| second.set(second.get() + 1));
+        p.spam.action.button.emit_clicked();
+        assert_eq!(clicks.get(), 1);
+    }
 
     #[test]
     #[ignore = "requires a GTK display"]
