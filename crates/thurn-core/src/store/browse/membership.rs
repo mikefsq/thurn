@@ -2,7 +2,7 @@
 //! conversation in All Inboxes and be a singleton in the individual inbox.
 //! Save one root ordering per scope. Date order works in both directions.
 //! Read flags always come from the live snapshot.
-use super::{Browse, SortKey, build_groups, ids};
+use super::{Browse, SortKey, build_groups, edits::Edit, ids};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
@@ -59,9 +59,14 @@ impl Browse {
     // snapshot across GTK events. A replaced order must never supply rows
     // for an old view, even if it has the same number of messages.
     fn reuse_order(&self, view: i64, prior: i64) -> Result<Option<usize>> {
-        let db = &self.store.db;
         let ordering = self.ordering();
         let Some((n, first, ordering)) = self.saved_order(view, prior, &ordering)? else { return Ok(None) };
+        self.attach_order(view, prior, n, first, &ordering)?;
+        Ok(Some(n as usize))
+    }
+
+    fn attach_order(&self, view: i64, prior: i64, n: i64, first: i64, ordering: &str) -> Result<()> {
+        let db = &self.store.db;
         let pos = if self.reverse_cached() { format!("{} - pos", 2 * first + n - 1) } else { "pos".into() };
         // Only optimistic read flags are private. Membership, tokens and
         // positions stay on disk. The ordering string is an internal enum.
@@ -70,14 +75,14 @@ impl Browse {
               WHERE view_id={view} AND seq={prior} AND ordering='{ordering}' AND n={n};
             CREATE TEMP VIEW roots AS SELECT {pos} AS pos,pos AS source_pos,id
               FROM main.thread_roots WHERE view_id=(SELECT view_id FROM current_order);
-            CREATE TEMP TABLE read_edits(id INTEGER PRIMARY KEY,unread INTEGER NOT NULL);
+            CREATE TEMP TABLE IF NOT EXISTS read_edits(id INTEGER PRIMARY KEY,unread INTEGER NOT NULL);
             CREATE TEMP VIEW members AS SELECT c.id,c.root,c.ord,c.depth,
               coalesce((SELECT unread FROM read_edits WHERE id=c.id),
                        (SELECT (flags & 1)=0 FROM main.messages WHERE id=c.id),0) AS unread
               FROM main.thread_members c WHERE c.view_id=(SELECT view_id FROM current_order);
             CREATE TEMP VIEW groups AS SELECT root,count(*) AS n FROM members GROUP BY root;
         "))?;
-        Ok(Some(n as usize))
+        Ok(())
     }
 
     pub(super) fn reverse_cached(&self) -> bool {
@@ -108,10 +113,18 @@ impl Browse {
     // persisted scope. All views and triggers are local to this connection.
     // The surrounding read transaction ensures a concurrent change makes
     // the write fail with BUSY_SNAPSHOT instead of publishing stale rows.
-    fn patch_order(&self, view: i64, roots: usize, first: i64, changed: &HashSet<i64>) -> Result<bool> {
+    fn patch_order(
+        &self, view: i64, roots: usize, first: i64, changed: &HashSet<i64>, seq: i64, revision: i64,
+    ) -> Result<Option<Edit>> {
         let db = &self.store.db;
         db.execute_batch("SAVEPOINT patch_order")?;
-        let result = (|| -> Result<bool> {
+        let result = (|| -> Result<Option<Edit>> {
+            if self.shared {
+                // Swap the read views for the bounded editor inside the same
+                // savepoint. Keep this connection's optimistic flags intact.
+                db.execute_batch("DROP VIEW temp.groups; DROP VIEW temp.members;
+                                  DROP VIEW temp.roots; DROP VIEW temp.current_order")?;
+            }
             db.execute_batch(&format!("
                 CREATE TEMP VIEW roots AS SELECT pos,id FROM main.thread_roots WHERE view_id={view};
                 CREATE TEMP TRIGGER root_add INSTEAD OF INSERT ON roots BEGIN
@@ -140,29 +153,47 @@ impl Browse {
                 END;
                 CREATE TEMP TABLE groups(root INTEGER PRIMARY KEY, n INTEGER NOT NULL);
             "))?;
-            let Some(edit) = self.edit_order(changed, false, Some((roots, first)))? else {
-                return Ok(false);
+            let Some(mut edit) = self.edit_order(changed, false, Some((roots, first)))? else {
+                return Ok(None);
             };
             db.execute_batch(
                 "DROP VIEW temp.roots; DROP VIEW temp.members; DROP VIEW temp.wanted; DROP TABLE temp.groups",
             )?;
             let order = if edit.first == 1 { "Date" } else { "DateOffset" };
-            db.execute("UPDATE thread_views SET seq=?1 WHERE id=?2", params![self.seq, view])?;
+            db.execute("UPDATE thread_views SET seq=?1 WHERE id=?2", params![seq, view])?;
             db.execute(
                 "UPDATE thread_order SET seq=?1, revision=?2, ordering=?3, n=?4 WHERE view_id=?5",
-                params![self.seq, self.revision, order, edit.roots as i64, view],
+                params![seq, revision, order, edit.roots as i64, view],
             )?;
-            Ok(true)
+            if self.shared {
+                edit.messages = self.store.folder_count(&self.folders)?;
+                self.attach_order(view, seq, edit.roots as i64, edit.first, order)?;
+                if self.reverse_cached() {
+                    std::mem::swap(&mut edit.splice.prefix, &mut edit.splice.suffix);
+                }
+            }
+            Ok(Some(edit))
         })();
-        if !matches!(result, Ok(true)) {
+        if !matches!(result, Ok(Some(_))) {
             db.execute_batch("ROLLBACK TO patch_order; RELEASE patch_order")?;
             if let Err(err) = result {
                 log::debug!("Falling back to a private thread order: {err}");
             }
-            return Ok(false);
+            return Ok(None);
         }
         db.execute_batch("RELEASE patch_order")?;
-        Ok(true)
+        result
+    }
+
+    pub(super) fn patch_live_order(&self, changed: &HashSet<i64>, seq: i64, revision: i64) -> Result<Option<Edit>> {
+        let db = &self.store.db;
+        if self.sort != SortKey::Date || db.is_readonly(rusqlite::MAIN_DB)? {
+            return Ok(None);
+        }
+        // current_order checks that another connection hasn't replaced this
+        // generation. refresh_since holds the snapshot through publication.
+        let view = db.query_row("SELECT view_id FROM current_order", [], |r| r.get(0))?;
+        self.patch_order(view, self.roots, self.first, changed, seq, revision)
     }
 
     /// The visible rows depend on the persisted order until the UI detaches it.
@@ -194,7 +225,7 @@ impl Browse {
             }
             if !changed.is_empty() && self.sort == SortKey::Date && !db.is_readonly(rusqlite::MAIN_DB)?
                 && let Some((n, first, _)) = self.saved_order(view, prior, "Date")?
-                && self.patch_order(view, n as usize, first, &changed)?
+                && self.patch_order(view, n as usize, first, &changed, self.seq, self.revision)?.is_some()
             {
                 let roots = self.reuse_order(view, self.seq)?.ok_or_else(|| anyhow::anyhow!("Missing repaired order"))?;
                 return Ok((self.store.folder_count(&self.folders)?.saturating_sub(roots), None, Some(roots)));
@@ -410,12 +441,27 @@ mod tests {
         let mut reply = make(5003);
         reply.refs = "id5001".into();
         writer.insert_headers(folder, &[reply])?;
-        let patched = open(false)?;
+        let mut patched = open(false)?;
         assert!(patched.shared);
         assert_eq!(patched.root_page(0, 1)?[0].count, 2);
         assert_eq!(patched.locate(5001)?, Some((0, 5003, Some(0))));
         assert_eq!(patched.neighbor(Some(5003), true, false, true)?, Some(5002));
+        // Measure just the cache update, excluding the delivery itself.
+        let seq = writer.change_seq()?;
+        writer.insert_headers(folder, &[make(5004)])?;
+        writer.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let before = patched.store.db.total_changes();
+        let (seq, _, span) = patched.refresh_since(seq, &HashSet::new())?.expect("live prepend");
+        let written = patched.store.db.total_changes() - before;
+        let wal = std::fs::metadata(paths.db().with_extension("db-wal"))?.len();
+        eprintln!("5,000 roots: live prepend changed {written} rows, WAL {wal} bytes");
+        assert_eq!(span.unwrap().suffix, 5002);
+        assert!(written < 10, "rewrote {written} rows for a single arrival");
+        assert_eq!(open(false)?.root_page(0, 1)?[0].id, 5004);
         writer.db.execute("DELETE FROM messages WHERE uid IN (5003,2500)", [])?;
+        assert!(patched.refresh_since(seq, &HashSet::new())?.is_none());
+        assert!(patched.order_available());
+        assert_eq!(patched.locate(5001)?, Some((1, 5003, Some(0))));
         let fallback = open(false)?;
         assert!(!fallback.shared, "middle deletion exceeds the shift budget");
         let fresh = Browse::new(Store::open_reader(&paths)?, &[folder], true, None, &[-1])?;
@@ -503,9 +549,30 @@ mod tests {
         assert!(reverse.root_page(1, 1)?[0].unread);
         assert_eq!(view.store.db.query_row("SELECT count(*) FROM read_edits", [], |r| r.get::<_, i64>(0))?, 0);
         writer.insert_headers(folder, &[parse_header(5, raw, Some(5), 50, 0)])?;
-        assert!(view.refresh_since(seq, &HashSet::new())?.is_none());
-        assert_eq!(open(false)?.root_page(0, 1)?[0].id, 5);
+        view.set_member_unread(1, false)?;
+        let (seq, _, span) = view.refresh_since(seq, &HashSet::new())?.expect("live insertion");
+        let span = span.unwrap();
+        assert_eq!((span.prefix, span.suffix), (0, 3));
+        assert!(view.order_available() && !reverse.order_available());
+        assert_eq!((view.messages, view.roots), (5, 4));
+        assert_eq!(view.snapshot(), (seq, writer.folder_revision(&[folder])?));
+        assert!(!view.root_page(2, 1)?[0].unread);
+        let mut reverse = open(true)?;
+        assert!(reverse.root_page(1, 1)?[0].unread);
+        let mut reply = parse_header(6, raw, Some(6), 50, 0);
+        reply.refs = "parent".into();
+        writer.insert_headers(folder, &[reply])?;
+        let (seq, _, span) = reverse.refresh_since(seq, &HashSet::new())?.expect("new thread representative");
+        let span = span.unwrap();
+        assert_eq!((span.prefix, span.suffix), (1, 0));
+        assert_eq!(reverse.locate(1)?, Some((3, 6, Some(0))));
+        assert_eq!((reverse.messages, reverse.roots), (6, 4));
         assert!(!view.order_available());
+        writer.discard(6)?;
+        let (_, _, span) = reverse.refresh_since(seq, &HashSet::new())?.expect("remove reply");
+        assert!(span.is_some());
+        assert_eq!(reverse.message_ids()?, [2, 1, 3, 4, 5]);
+        assert_eq!(open(false)?.message_ids()?, [5, 4, 1, 3, 2]);
         Ok(())
     }
 

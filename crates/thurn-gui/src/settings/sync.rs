@@ -228,7 +228,15 @@ impl SyncForm {
             Some(["All attachments", "On demand", "Up to"]));
         quantity(&offline, 3, "max_body_size", "Maximum message size for offline download", Amount::Limit(policy.max_body_size), Units::Size, None)
             .set_tooltip_text(Some("Includes the message text and all attachments. Larger messages download when you open them."));
-        quantity(&schedule, 0, "poll_interval", "Check for new mail every", Amount::Limit(policy.poll_interval.as_secs()), Units::Interval, None);
+        if account.receives_graph() {
+            quantity(&schedule, 0, "graph_inbox_interval", "Check Inbox every",
+                Amount::Limit(policy.graph_inbox_interval.as_secs()), Units::Interval, None);
+            quantity(&schedule, 1, "poll_interval", "Check other folders every",
+                Amount::Limit(policy.poll_interval.as_secs()), Units::Interval, None)
+                .set_tooltip_text(Some("Thurn checks for new, moved and renamed folders every 30 minutes and on manual refresh."));
+        } else {
+            quantity(&schedule, 0, "poll_interval", "Check for new mail every", Amount::Limit(policy.poll_interval.as_secs()), Units::Interval, None);
+        }
 
         let data = settings.data.borrow();
         let mut folders = Vec::new();

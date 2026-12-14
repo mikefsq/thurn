@@ -11,6 +11,9 @@ use std::collections::{HashMap, HashSet};
 pub struct Splice {
     pub prefix: usize,
     pub suffix: usize,
+    // A surviving member identifies an open conversation even if the
+    // message that represented it was deleted or moved away.
+    pub survivors: HashMap<i64, i64>,
 }
 
 pub(super) struct Edit {
@@ -76,6 +79,7 @@ impl Edit {
 pub(super) struct Regroup {
     affected: HashMap<i64, usize>,
     old_count: usize,
+    survivors: HashMap<i64, i64>,
     keys: Vec<super::Key>,
     pub touched: HashSet<i64>,
 }
@@ -86,6 +90,7 @@ impl Browse {
     pub(super) fn regroup(&self, changed: &HashSet<i64>, hide: bool, first: Option<i64>) -> Result<Option<Regroup>> {
         let db = &self.store.db;
         let mut affected = HashMap::new();
+        let mut survivors = HashMap::new();
         let mut pending: Vec<_> = changed.iter().copied().collect();
         let mut visited = HashSet::new();
         let mut tokens = HashSet::new();
@@ -172,6 +177,9 @@ impl Browse {
                     }
                 }
             }
+            if let Some((_, root, _)) = previous && root != id {
+                survivors.insert(root, id);
+            }
             keys.push((id, date, mid, refs, flags));
         }
         if affected.is_empty() && keys.is_empty() {
@@ -197,6 +205,7 @@ impl Browse {
         Ok(Some(Regroup {
             affected,
             old_count,
+            survivors,
             keys,
             touched: visited,
         }))
@@ -217,6 +226,7 @@ impl Browse {
         let Some(Regroup {
             affected,
             old_count,
+            survivors,
             mut keys,
             ..
         }) = self.regroup(changed, hide, Some(first))?
@@ -230,6 +240,7 @@ impl Browse {
             splice: Splice {
                 prefix: roots,
                 suffix: roots,
+                survivors,
             },
             budget: 2048,
         };
@@ -255,7 +266,7 @@ impl Browse {
         // GTK tries to match objects throughout a replaced range. Two
         // far-apart edits must not cause thousands of headers to be loaded.
         let unchanged = edit.splice.prefix + edit.splice.suffix;
-        if saved.is_none() && roots.max(edit.roots) - unchanged > 512 {
+        if (saved.is_none() || self.shared) && roots.max(edit.roots) - unchanged > 512 {
             return Ok(None);
         }
         Ok(Some(edit))

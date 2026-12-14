@@ -436,7 +436,10 @@ impl Paged {
             if o.root >= old_roots - span.suffix {
                 o.root = self.index.roots - (old_roots - o.root);
             } else if o.root >= span.prefix {
-                let Some((root, id, _)) = self.index.locate(o.id).ok().flatten() else {
+                let position = self.index.locate(o.id).ok().flatten().or_else(|| {
+                    self.index.locate(*span.survivors.get(&o.id)?).ok().flatten()
+                });
+                let Some((root, id, _)) = position else {
                     continue;
                 };
                 let Some(slot) = self.index.root_page(root, 1).ok().and_then(|v| v.into_iter().next()) else {

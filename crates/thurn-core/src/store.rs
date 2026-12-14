@@ -2342,6 +2342,12 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn matches_remote_folder(&self, account: &str, fid: i64, name: &str, rid: &str) -> Result<bool> {
+        Ok(self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE id=?1 AND account=?2 AND name=?3 AND remote_id=?4)",
+        )?.query_row(params![fid, account, name, rid], |r| r.get(0))?)
+    }
+
     /// (folder id, folder name, mailbox id) of an account's folders with a remote id.
     pub fn remote_folders(&self, account: &str) -> Result<Vec<(i64, String, String)>> {
         let mut stmt = self.db.prepare_cached(

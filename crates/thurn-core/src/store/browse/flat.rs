@@ -258,7 +258,7 @@ impl Browse {
         if roots.max(self.roots) - prefix - suffix > 512 {
             return Ok(None);
         }
-        Ok(Some((roots, Splice { prefix, suffix })))
+        Ok(Some((roots, Splice { prefix, suffix, survivors: Default::default() })))
     }
 
     pub(super) fn flat_hide(&mut self, ids: &[i64]) -> Result<Option<Splice>> {

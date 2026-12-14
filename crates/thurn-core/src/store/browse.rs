@@ -396,7 +396,7 @@ impl Browse {
         Ok(store.db.execute(&format!("{sql} ORDER BY {order}"), rusqlite::params_from_iter(params))?)
     }
 
-    /// Read changed headers and patch the private position index in one snapshot.
+    /// Read changed headers and patch the position index in one snapshot.
     /// Unloaded headers are read fresh when their page is requested.
     pub fn refresh_since(
         &mut self,
@@ -466,13 +466,16 @@ impl Browse {
         if layout.is_empty() {
             return Ok(Some((newest, rows, None)));
         }
-        // Regroup on the list worker when a shared order changes. The worker
-        // retains its private positions for subsequent incremental updates.
-        if self.shared { return Ok(None); }
-        let Some(edit) = self.edit(&layout, false)? else {
-            return Ok(None);
+        let revision = self.store.folder_revision(&self.folders)?;
+        let edit = if self.shared {
+            self.patch_live_order(&layout, newest, revision)?
+        } else {
+            self.edit(&layout, false)?
         };
+        let Some(edit) = edit else { return Ok(None) };
         tx.commit()?;
+        self.seq = newest;
+        self.revision = revision;
         Ok(Some((newest, rows, Some(self.publish(edit)))))
     }
 

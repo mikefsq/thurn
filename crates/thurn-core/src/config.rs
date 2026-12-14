@@ -959,6 +959,9 @@ pub struct SyncPolicy {
     /// How often every other folder is checked.
     #[serde(deserialize_with = "de_duration")]
     pub poll_interval: Duration,
+    /// Microsoft Graph Inbox delta checks run independently of other folders.
+    #[serde(deserialize_with = "de_duration")]
+    pub graph_inbox_interval: Duration,
     /// Folders never synced (exact names, e.g. "[Gmail]/All Mail").
     pub exclude: Vec<String>,
     /// Server action for messages deleted by another Maildir client.
@@ -986,6 +989,7 @@ impl Default for SyncPolicy {
             attachments: Attachments::All,
             watch: vec!["INBOX".into()],
             poll_interval: Duration::from_secs(300),
+            graph_inbox_interval: Duration::from_secs(30),
             exclude: vec![],
             local_delete: LocalDelete::Trash,
         }
@@ -1125,7 +1129,8 @@ pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per ma
 # attachments = "all"                 # all | none | size limit (e.g. 1M)
 #                                     # Fetch deferred parts with thurn-cli complete
 # watch = ["INBOX"]                   # Folders monitored with IMAP IDLE
-# poll_interval = "5m"                # Poll folders outside the watch list
+# poll_interval = "5m"                # Other Graph folders or folders outside the watch list
+# graph_inbox_interval = "30s"        # Graph Inbox only. Folder discovery runs every 30 minutes.
 # exclude = []
 # local_delete = "trash"              # Action when another client deletes a Maildir message: trash | expunge | ignore
 

@@ -36,6 +36,7 @@ class Mailbox(BaseHTTPRequestHandler):
     requests = []
     writes = []
     batches = []
+    clients = []
 
     def log_message(self, *args):
         pass
@@ -75,10 +76,11 @@ class Mailbox(BaseHTTPRequestHandler):
         path = unquote(split.path.removeprefix("/v1.0/me/"))
         preferences = {p.strip() for h in self.headers.get_all("Prefer", []) for p in h.split(",")}
         expected = {'IdType="ImmutableId"'}
-        if path.endswith("/messages/delta") or path in {"second-page", "saved-cursor", "child-cursor"}:
+        if path.endswith("/messages/delta") or path.startswith("idle-") or path in {"second-page", "saved-cursor", "child-cursor"}:
             expected.add("odata.maxpagesize=100")
         assert preferences == expected, (path, preferences)
         query = parse_qs(split.query)
+        self.clients.append(self.client_address)
         self.requests.append((path, query))
         link = f"http://127.0.0.1:{self.server.server_port}/v1.0/me/"
         folder = lambda rid, name, count: dict(id=rid, displayName=name, childFolderCount=count)
@@ -121,8 +123,19 @@ class Mailbox(BaseHTTPRequestHandler):
             if self.mode == "initial":
                 rows.extend({"id": rid, "@removed": {}} for rid in BULK_IDS)
             return self.reply(200, {"value": rows, "@odata.deltaLink": link+"saved-cursor"})
+        if self.mode == "poll" and (path == "saved-cursor" or path.startswith("idle-")):
+            # Even empty Graph responses can rotate the delta token.
+            if path == "idle-5":
+                return self.reply(200, {"value": [], "@odata.nextLink": link+"idle-arrival"})
+            if path == "idle-arrival":
+                return self.reply(200, {"value": [message("arrival", "Quick delivery")],
+                                        "@odata.deltaLink": link+"idle-6"})
+            tick = 0 if path == "saved-cursor" else int(path.removeprefix("idle-"))
+            return self.reply(200, {"value": [], "@odata.deltaLink": link+f"idle-{tick+1}"})
         if path == "saved-cursor":
             if self.mode == "backfill":
+                if self.requests.count(("saved-cursor", {})) > 1:
+                    return self.reply(200, {"value": [], "@odata.deltaLink": link+"saved-cursor"})
                 return self.reply(200, {"value": [message(rid, rid) for rid in BULK_IDS],
                                         "@odata.deltaLink": link+"saved-cursor"})
             if self.mode == "reset-interrupted":
@@ -136,6 +149,8 @@ class Mailbox(BaseHTTPRequestHandler):
         if path == "messages/new/attachments":
             return self.reply(200, {"value": [{"id": "file", "size": 65536}]})
         if path.startswith("messages/") and path.endswith("/$value"):
+            if self.mode == "backfill":
+                time.sleep(.015)  # Cross the Inbox polling deadline during backfill.
             rid = path.split("/")[1]
             return self.reply(200, MIME.replace(b"one@example", rid.encode()+b"@example"))
         return self.reply(404, {"error": {"message": path}})
@@ -222,8 +237,10 @@ def main():
         cli("move", "new@example.test", "INBOX/Renamed project")
         assert ("POST", "mailFolders/F/messages/new/move", {"destinationId": "C"}) in Mailbox.writes
         # A backfill spanning two 64-message batches writes to the watched Maildir.
-        # A subsequent external flag rename must reach Graph without another delta check.
-        config.write_text(config.read_text().replace('attachments = "1K"', 'attachments = "all"'))
+        # The timer must interrupt it without losing work, and a subsequent
+        # external flag rename must reach Graph without a full mailbox refresh.
+        config.write_text(config.read_text().replace('attachments = "1K"', 'attachments = "all"')
+                          + 'graph_inbox_interval = "1s"\n')
         Mailbox.mode = "backfill"
         Mailbox.requests.clear()
         Mailbox.writes.clear()
@@ -244,11 +261,47 @@ def main():
             source.rename(maildir / "cur" / (source.name.split(":2,")[0] + ":2,S"))
             wait_for(lambda: any(method == "PATCH" and path.endswith("/bulk-0") and data.get("isRead")
                                  for method, path, data in Mailbox.writes))
-            assert sum(path == "mailFolders" for path, _ in Mailbox.requests) == 1
-            assert sum(path == "saved-cursor" for path, _ in Mailbox.requests) == 1
+            paths = [path for path, _ in Mailbox.requests]
+            assert paths.count("mailFolders") == paths.count("child-cursor") == 1, paths
+            downloads = [i for i, path in enumerate(paths) if path.endswith("/$value")]
+            assert len(downloads) == len(BULK_IDS), paths
+            assert "saved-cursor" in paths[downloads[0]:downloads[-1]], paths
         finally:
             worker.terminate()
             worker.wait(timeout=5)
+        # Compress the Inbox and other-folder timers. No hierarchy requests
+        # should recur, and an idle tick should reuse the client without writes.
+        config.write_text(config.read_text()+'poll_interval = "4s"\n')
+        Mailbox.mode = "poll"
+        Mailbox.protocol_version = "HTTP/1.1"
+        Mailbox.requests.clear()
+        Mailbox.clients.clear()
+        Mailbox.batches.clear()
+        Mailbox.writes.clear()
+        worker = subprocess.Popen([CLI, "sync"], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait_for(lambda: ("idle-1", {}) in Mailbox.requests)
+            version = lambda: db.execute("pragma data_version").fetchone()[0]
+            before = version()
+            wait_for(lambda: ("idle-3", {}) in Mailbox.requests)
+            paths = [path for path, _ in Mailbox.requests]
+            assert paths[paths.index("saved-cursor"):] == ["saved-cursor", "child-cursor", "idle-1", "idle-2", "idle-3"], paths
+            assert len(set(Mailbox.clients[-3:])) == 1, Mailbox.clients
+            assert not Mailbox.writes and not Mailbox.batches and before == version()
+            wait_for(lambda: db.execute("select body_state from messages where subject='Quick delivery'").fetchone() == (1,))
+            paths = [path for path, _ in Mailbox.requests]
+            assert paths.count("mailFolders") == 1 and paths.count("child-cursor") == 2, paths
+            assert paths.index("idle-4") < paths.index("child-cursor", paths.index("idle-4")) < paths.index("idle-5"), paths
+            assert "messages/arrival/$value" in paths
+        finally:
+            worker.terminate()
+            worker.wait(timeout=5)
+        # The real change following an empty page must survive a restart.
+        Mailbox.requests.clear()
+        cli("sync", "--once")
+        assert ("idle-6", {}) in Mailbox.requests, Mailbox.requests
+        assert not any(path.endswith("/$value") for path, _ in Mailbox.requests)
         config.unlink()
         cli("account", "add", "me@example.test", "--name", "exchange", "--provider", "microsoft",
             "--incoming", "imap", "--no-test")
@@ -256,7 +309,7 @@ def main():
         cli("sync", "--once", ok=False)
         db.close()
         server.shutdown()
-    print("Graph account setup, folder discovery, MIME, offline search, pagination, incremental changes, category updates, folder creation, moves, invalid links, expired cursors and cache isolation passed.")
+    print("Graph account setup, scheduled delta polls, connection reuse, folder discovery, MIME, offline search, pagination, incremental changes, category updates, folder creation, moves, invalid links, expired cursors and cache isolation passed.")
 
 
 if __name__ == "__main__":

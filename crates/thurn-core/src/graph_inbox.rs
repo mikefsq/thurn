@@ -3,7 +3,7 @@
 use crate::sync::body_batch::{Body, BodyBatch};
 use crate::{
     Paths,
-    config::{Account, Attachments, Window},
+    config::{Account, Attachments, SyncPolicy, Window},
     graph_contacts::{Graph, base, is_not_found},
     store::{self, Header, Store},
     sync::{self, Ctx, Event, Kick, Remote},
@@ -13,7 +13,9 @@ use reqwest::{Method, Url};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::{Instant, sleep_until};
 
 const FIELDS: &str = "id,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,internetMessageId,isRead,isDraft,flag,categories,hasAttachments,internetMessageHeaders";
 // PidTagMessageSize and PidTagLastVerbExecuted are not ordinary Graph message fields.
@@ -582,13 +584,23 @@ async fn fetch_delta_page(graph: &Graph, url: &str, can_reset: bool) -> Result<O
     Ok(Some(page))
 }
 
+struct TrackedFolder {
+    folder: Folder,
+    fid: i64,
+    // (durable cursor, latest empty delta). The durable one remains safe to
+    // replay on restart. Discard this shortcut if another sync advanced it.
+    idle_cursor: Option<(String, String)>,
+}
+
 async fn sync_folder(
     ctx: &Ctx,
     remote: &mut GraphRemote,
     store: &mut Store,
-    folder: &Folder,
-    fid: i64,
-) -> Result<()> {
+    tracked: &mut TrackedFolder,
+    inbox_only: bool,
+) -> Result<bool> {
+    let folder = &tracked.folder;
+    let fid = tracked.fid;
     let key = format!("graph.delta.{fid}.{}", folder.id);
     let policy = format!("{:?}", ctx.acct.sync.headers);
     let policy_key = format!("graph.window.{fid}.{}", folder.id);
@@ -604,8 +616,11 @@ async fn sync_folder(
     let mut url = endpoint(&["mailFolders", &folder.id, "messages", "delta"])?;
     url.query_pairs_mut().append_pair("$select", FIELDS);
     let first = url.to_string();
-    let mut next = if let Some(cursor) = cursor {
-        cursor
+    let mut next = if let Some(saved) = &cursor {
+        match tracked.idle_cursor.take() {
+            Some((base, latest)) if base == *saved => latest,
+            _ => saved.clone(),
+        }
     } else if let Some((remote_id, window, url)) = baseline
         && remote_id == folder.id && window == policy && crate::graph_contacts::on_graph(&url, &base())
     {
@@ -734,14 +749,16 @@ async fn sync_folder(
             store.refresh_graph_headers(fid, &added)?;
         }
         // Apply local edits after the final page, since a later page can remove the message.
-        store.merge_flags(fid, &flags)?;
-        store.merge_keywords(fid, &tags)?;
+        if !entries.is_empty() {
+            store.merge_flags(fid, &flags)?;
+            store.merge_keywords(fid, &tags)?;
+            changes_checked += entries.len();
+        }
         if fresh {
             store.checkpoint_graph_baseline(fid, &seen, more.then_some(link.as_str()))?;
         }
         if !entries.is_empty() {
             if fresh {
-                changes_checked += entries.len();
                 ctx.status(format!("{}: checked {changes_checked} Graph entries, added {headers_added} headers", folder.name));
             }
             ctx.send(Event::Changed(fid));
@@ -751,6 +768,9 @@ async fn sync_folder(
         }
         next = link.clone();
     };
+    // Wait for the final page. An empty intermediate page can still lead
+    // to a change, and even an empty baseline must reconcile deletions.
+    let changed = fresh || changes_checked != 0;
     // A reset removes stale memberships only after a complete baseline was received.
     if fresh {
         let deleted = store.graph_unseen_uids(fid)?;
@@ -763,10 +783,14 @@ async fn sync_folder(
         }
         store.relink(fid)?;
     }
-    let flags = store.merge_flags(fid, &[])?;
-    sync::push_flags(remote, store, fid, &folder.name, &flags).await?;
-    let tags = store.merge_keywords(fid, &[])?;
-    sync::push_keywords(remote, store, fid, &folder.name, &tags).await?;
+    if changed || !inbox_only {
+        push_pending(remote, store, fid, &folder.name).await?;
+    }
+    if !changed {
+        tracked.idle_cursor = cursor.map(|saved| (saved, final_cursor));
+        return Ok(false);
+    }
+    tracked.idle_cursor = None;
     let mut state = store.folder_state(fid)?;
     state.uidvalidity = 1;
     store.set_folder_state(fid, state)?;
@@ -776,7 +800,14 @@ async fn sync_folder(
         s.set_state(&ctx.acct.name, &policy_key, Some(&policy))?;
         s.set_state(&ctx.acct.name, &key, Some(&final_cursor))
     })?;
-    Ok(())
+    Ok(true)
+}
+
+async fn push_pending(remote: &mut GraphRemote, store: &mut Store, fid: i64, name: &str) -> Result<()> {
+    let flags = store.merge_flags(fid, &[])?;
+    sync::push_flags(remote, store, fid, name, &flags).await?;
+    let tags = store.merge_keywords(fid, &[])?;
+    sync::push_keywords(remote, store, fid, name, &tags).await
 }
 
 /// Local deliveries also wake the watcher. Only external edits need a server write.
@@ -785,10 +816,7 @@ async fn reconcile_maildir(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Stor
     if touched.is_empty() { return Ok(()); }
     for (fid, name, _) in store.remote_folders(&ctx.acct.name)? {
         if touched.contains(&fid) {
-            let flags = store.merge_flags(fid, &[])?;
-            sync::push_flags(remote, store, fid, &name, &flags).await?;
-            let tags = store.merge_keywords(fid, &[])?;
-            sync::push_keywords(remote, store, fid, &name, &tags).await?;
+            push_pending(remote, store, fid, &name).await?;
             ctx.send(Event::Changed(fid));
         }
     }
@@ -814,23 +842,64 @@ impl Wakeups {
     }
 }
 
-async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: bool,
-                   poll_at: Option<tokio::time::Instant>, progress: &mut sync::OfflineProgress) -> Result<bool> {
-    let locks = ctx.paths.data_dir.join("graph-mail-sync");
-    std::fs::create_dir_all(&locks)?;
-    let _lock = loop {
-        ctx.network.check()?;
-        if let Some(lock) = store::lock_account(&locks, &ctx.acct.name)? {
-            break lock;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    };
-    let mut remote = GraphRemote::connect(&ctx.acct, &ctx.paths).await?;
-    let mut store = Store::open(&ctx.paths)?;
-    if local_only {
-        reconcile_maildir(ctx, &mut remote, &mut store).await?;
-        return Ok(true);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Discover,
+    Poll { inbox: bool, others: bool },
+    Local,
+}
+
+struct Schedule {
+    folders: Instant,
+    inbox: Option<Instant>,
+    others: Instant,
+}
+
+impl Schedule {
+    fn new(now: Instant) -> Self {
+        Self { folders: now, inbox: None, others: now }
     }
+
+    fn deadline(&self) -> Instant {
+        self.folders.min(self.others).min(self.inbox.unwrap_or(self.others))
+    }
+
+    fn next(&self, now: Instant) -> Check {
+        if self.folders <= now {
+            Check::Discover
+        } else {
+            Check::Poll { inbox: self.inbox.is_some_and(|t| t <= now), others: self.others <= now }
+        }
+    }
+
+    fn advance(&mut self, check: Check, policy: &SyncPolicy, has_inbox: bool, start: Instant) {
+        // Keep coincident polls together and skip missed ticks after a slow sync.
+        let now = Instant::now();
+        let next = |previous: Instant, interval: Duration| {
+            let period = interval.max(Duration::from_secs(1));
+            let anchor = if check == Check::Discover { start } else { previous };
+            if anchor + period > now { anchor + period } else { now + period }
+        };
+        if check == Check::Discover {
+            self.folders = next(start, Duration::from_secs(30 * 60));
+        }
+        if matches!(check, Check::Discover | Check::Poll { inbox: true, .. }) {
+            self.inbox = has_inbox.then(|| next(self.inbox.unwrap_or(start), policy.graph_inbox_interval));
+        }
+        if matches!(check, Check::Discover | Check::Poll { others: true, .. }) {
+            self.others = next(self.others, policy.poll_interval);
+        }
+    }
+}
+
+struct Session {
+    remote: GraphRemote,
+    store: Store,
+    active: Vec<TrackedFolder>,
+    resume: bool,
+}
+
+async fn refresh_folders(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Store, active: &mut Vec<TrackedFolder>) -> Result<()> {
     let folders = ctx.network.read(discover(&remote.graph)).await?;
     let names: HashMap<_, _> = folders
         .iter()
@@ -845,6 +914,15 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: b
         paths.len() == folders.len(),
         "Graph folders collide in the local Maildir"
     );
+    // Preserve rotated delta links and avoid rewriting identical mappings.
+    if !active.is_empty() {
+        let previous: HashSet<_> = active.iter().map(|f| (&f.folder.id, &f.folder.name, f.folder.role)).collect();
+        let current: HashSet<_> = folders.iter()
+            .filter(|f| !ctx.acct.sync.exclude.contains(&f.name))
+            .map(|f| (&f.id, &f.name, f.role))
+            .collect();
+        if current == previous { return Ok(()); }
+    }
     let retired: HashSet<_> = store
         .remote_folders(account)?
         .into_iter()
@@ -861,35 +939,120 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: b
         store.retain_folders(account, &keep, &HashSet::new())?;
     }
     store.rename_jmap_folders(account, &names)?;
-    let mut active = Vec::new();
+    active.clear();
     let mut keep = Vec::new();
-    for f in &folders {
+    for f in folders {
         if ctx.acct.sync.exclude.contains(&f.name) {
             continue;
         }
         let role = ctx.acct.folders.role(&f.name, f.role);
         let fid = store.upsert_folder(account, &f.name, Some("/"), role, true)?;
         store.set_folder_remote(fid, &f.id)?;
-        active.push((f, fid));
+        active.push(TrackedFolder { folder: f, fid, idle_cursor: None });
         keep.push(fid);
     }
     store.retain_folders(account, &keep, &HashSet::new())?;
-    active.sort_by_key(|(f, _)| f.role != Some("inbox"));
+    active.sort_by_key(|f| f.folder.role != Some("inbox"));
     ctx.send(Event::Folders);
-    sync::push_local(ctx, &mut remote, &mut store).await?;
-    for &(f, fid) in &active {
+    Ok(())
+}
+
+async fn sync_once(
+    ctx: &Ctx,
+    kicks: &mut UnboundedReceiver<Kick>,
+    mut check: Check,
+    session: &mut Option<Session>,
+    schedule: &mut Schedule,
+    once: bool,
+    progress: &mut sync::OfflineProgress,
+) -> Result<Option<Check>> {
+    let locks = ctx.paths.data_dir.join("graph-mail-sync");
+    std::fs::create_dir_all(&locks)?;
+    let _lock = loop {
         ctx.network.check()?;
-        sync_folder(ctx, &mut remote, &mut store, f, fid).await?;
+        if let Some(lock) = store::lock_account(&locks, &ctx.acct.name)? {
+            break lock;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    if session.is_none() {
+        *session = Some(Session {
+            remote: GraphRemote::connect(&ctx.acct, &ctx.paths).await?,
+            store: Store::open(&ctx.paths)?,
+            active: Vec::new(),
+            resume: false,
+        });
+        check = Check::Discover;
     }
-    store.record_inventory(&ctx.acct, true, keep.iter().copied())?;
+    let Session { remote, store, active, resume } = session.as_mut().unwrap();
+    if check == Check::Local {
+        reconcile_maildir(ctx, remote, store).await?;
+        return Ok(None);
+    }
+    let account = &ctx.acct.name;
+    // A separate CLI sync could have renamed or retired folders while we
+    // released the account lock. Never apply a delta to a stale mapping.
+    let inbox_poll = Check::Poll { inbox: true, others: false };
+    let valid = if check == inbox_poll && !*resume {
+        // Discovery orders the Inbox first. Validate just that one row on
+        // the fast path, even for accounts with thousands of folders.
+        match active.first() {
+            Some(f) if f.folder.role == Some("inbox") =>
+                store.matches_remote_folder(account, f.fid, &f.folder.name, &f.folder.id)?,
+            _ => false,
+        }
+    } else {
+        let stored = store.remote_folders(account)?;
+        let mappings: HashSet<_> = stored.iter().map(|(fid, name, id)| (*fid, name, id)).collect();
+        mappings.len() == active.len() && active.iter().all(|f| mappings.contains(&(f.fid, &f.folder.name, &f.folder.id)))
+    };
+    if !valid {
+        active.clear();
+        check = Check::Discover;
+    }
+    let start = Instant::now();
+    let inbox_only = check == inbox_poll;
+    if !inbox_only { ctx.status("syncing Microsoft Graph mail"); }
+    if check == Check::Discover {
+        refresh_folders(ctx, remote, store, active).await?;
+    }
+    if !inbox_only { sync::push_local(ctx, remote, store).await?; }
+    let mut changed = false;
+    let count = if inbox_only { 1 } else { active.len() };
+    for f in active.iter_mut().take(count) {
+        if let Check::Poll { inbox, others } = check {
+            let selected = if f.folder.role == Some("inbox") { inbox } else { others };
+            if !selected {
+                // A local scan on the slower timer may have found Inbox edits.
+                if others { push_pending(remote, store, f.fid, &f.folder.name).await?; }
+                continue;
+            }
+        }
+        ctx.network.check()?;
+        match sync_folder(ctx, remote, store, f, inbox_only).await {
+            Err(e) if check != Check::Discover && is_not_found(&e) => return Ok(Some(Check::Discover)),
+            result => changed |= result?,
+        }
+    }
+    let has_inbox = active.first().is_some_and(|f| f.folder.role == Some("inbox"));
+    schedule.advance(check, &ctx.acct.sync, has_inbox, start);
+    if check == Check::Discover {
+        store.record_inventory(&ctx.acct, true, active.iter().map(|f| f.fid))?;
+    }
+    if inbox_only && !changed && !*resume { return Ok(None); }
     ctx.network.check()?;
-    crate::actions::apply_blocked(&mut remote, &mut store, account).await;
-    crate::rules::apply_new(&mut remote, &mut store, &ctx.paths, account).await;
+    if !inbox_only || changed {
+        crate::actions::apply_blocked(remote, store, account).await;
+        crate::rules::apply_new(remote, store, &ctx.paths, account).await;
+    }
     let policy = &ctx.acct.sync;
     let mut wake = Wakeups::default();
-    let mut last_scan = tokio::time::Instant::now();
+    let mut last_scan = Instant::now();
     if policy.bodies != Window::None {
-        for (folder, fid) in active {
+        for tracked in active {
+            let folder = &tracked.folder;
+            let fid = tracked.fid;
+            if inbox_only && !*resume && folder.role != Some("inbox") { continue; }
             let key = format!("graph.body-policy.{fid}.{}", folder.id);
             let limits = format!("{:?}/{}", policy.attachments, policy.max_body_size);
             if store.state(account, &key)?.as_deref() != Some(&limits) {
@@ -905,7 +1068,7 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: b
                 if missing.is_empty() {
                     break;
                 }
-                progress.begin(ctx, &store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
+                progress.begin(ctx, store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
                 let mut ready = BodyBatch::default();
                 for (uid, message) in missing {
                     let request = ctx.network.read(async {
@@ -925,61 +1088,61 @@ async fn sync_once(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, local_only: b
                         }
                         remote.mime(fid, uid, policy.max_body_size).await.context("Graph download message body")
                     });
-                    let result = ready.wait(request, ctx, &mut store, fid, &folder.name, progress).await?;
+                    let result = ready.wait(request, ctx, store, fid, &folder.name, progress).await?;
                     let raw = match result {
                         Ok(raw) => raw,
                         Err(e) if is_not_found(&e) => None,
                         Err(e) => {
-                            ready.commit(ctx, &store, fid, &folder.name, progress)?;
+                            ready.commit(ctx, store, fid, &folder.name, progress)?;
                             return Err(e);
                         }
                     };
                     if ready.add(Body { message, uid, raw, blob: None }) {
-                        ready.commit(ctx, &store, fid, &folder.name, progress)?;
+                        ready.commit(ctx, store, fid, &folder.name, progress)?;
                     }
+                    if !once && Instant::now() >= schedule.deadline() { break; }
                 }
-                ready.commit(ctx, &store, fid, &folder.name, progress)?;
+                ready.commit(ctx, store, fid, &folder.name, progress)?;
                 store.flush()?;
                 ctx.send(Event::Changed(fid));
                 wake.drain(kicks);
-                if wake.check || poll_at.is_some_and(|t| tokio::time::Instant::now() >= t) {
-                    return Ok(false);
+                // Yield between transfers. The next pass continues pending
+                // downloads even if the intervening Inbox check was empty.
+                if !once && (wake.check || Instant::now() >= schedule.deadline()) {
+                    if wake.local { reconcile_maildir(ctx, remote, store).await?; }
+                    *resume = true;
+                    return Ok(Some(if wake.check { Check::Discover } else { schedule.next(Instant::now()) }));
                 }
-                if wake.local && last_scan.elapsed() >= std::time::Duration::from_secs(30) {
-                    reconcile_maildir(ctx, &mut remote, &mut store).await?;
+                if wake.local && last_scan.elapsed() >= Duration::from_secs(30) {
+                    reconcile_maildir(ctx, remote, store).await?;
                     wake.local = false;
-                    last_scan = tokio::time::Instant::now();
+                    last_scan = Instant::now();
                 }
             }
         }
     }
-    if wake.local { reconcile_maildir(ctx, &mut remote, &mut store).await?; }
-    Ok(true)
+    if wake.local { reconcile_maildir(ctx, remote, store).await?; }
+    *resume = false;
+    ctx.status("up to date");
+    Ok(None)
 }
 
 pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: bool) {
-    use tokio::time::{Instant, sleep_until};
     let mut attempt = 0;
-    let mut local_only = false;
-    let mut poll_at = Instant::now();
+    let mut check = Check::Discover;
+    let mut session = None;
+    let mut schedule = Schedule::new(Instant::now());
     let mut progress = sync::OfflineProgress::default();
     loop {
         let mut connection = ctx.network.connected().await;
-        if !local_only {
-            poll_at = Instant::now() + ctx.acct.sync.poll_interval;
-            ctx.status("syncing Microsoft Graph mail");
-        }
-        match sync_once(&ctx, &mut kicks, local_only, (!once).then_some(poll_at), &mut progress).await {
-            Ok(complete) => {
+        match sync_once(&ctx, &mut kicks, check, &mut session, &mut schedule, once, &mut progress).await {
+            Ok(next) => {
                 attempt = 0;
-                if !complete { local_only = false; continue; }
-                if !local_only {
-                    ctx.status("up to date");
-                    poll_at = Instant::now() + ctx.acct.sync.poll_interval;
-                }
+                if let Some(next) = next { check = next; continue; }
             }
             Err(e) => {
-                local_only = false;
+                session = None;
+                check = Check::Discover;
                 if connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
                 ctx.sync_failure(&e, once, attempt);
                 if !once {
@@ -1001,17 +1164,53 @@ pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: b
             }
         }
         if once { ctx.send(Event::Done(ctx.acct.name.clone())); return; }
-        local_only = tokio::select! {
+        check = tokio::select! {
             biased;
-            _ = connection.changed() => false,
-            _ = sleep_until(poll_at) => false,
+            _ = connection.changed() => {
+                session = None;
+                Check::Discover
+            }
+            _ = sleep_until(schedule.deadline()) => schedule.next(Instant::now()),
             k = kicks.recv() => {
                 let Some(kick) = k else { return };
                 let mut wake = Wakeups::default();
                 wake.add(kick);
                 wake.drain(&mut kicks);
-                !wake.check
+                if wake.check { Check::Discover } else { Check::Local }
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_polling_keeps_independent_deadlines() {
+        let start = Instant::now();
+        let policy = SyncPolicy::default();
+        let mut schedule = Schedule::new(start);
+        schedule.advance(Check::Discover, &policy, true, start);
+        for tick in 1..=60 {
+            let due = start + Duration::from_secs(tick * 30);
+            assert_eq!(schedule.deadline(), due);
+            let check = schedule.next(due);
+            if tick == 60 {
+                assert_eq!(check, Check::Discover);
+            } else {
+                assert_eq!(check, Check::Poll { inbox: true, others: tick % 10 == 0 });
+            }
+            schedule.advance(check, &policy, true, due + Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn excluded_inbox_has_no_fast_timer() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.advance(Check::Discover, &SyncPolicy::default(), false, start);
+        assert_eq!(schedule.deadline(), start + Duration::from_secs(300));
+        assert_eq!(schedule.next(schedule.deadline()), Check::Poll { inbox: false, others: true });
     }
 }

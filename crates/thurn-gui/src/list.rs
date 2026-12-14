@@ -414,7 +414,7 @@ mod model {
                 page.park();
             }
         }
-        pub(super) fn refresh_paged(&self, seq: i64) -> anyhow::Result<Option<i64>> {
+        pub(super) fn refresh_paged(&self, seq: i64, top: u32) -> anyhow::Result<Option<(i64, Option<i64>)>> {
             let delta = {
                 let mut pages = self.imp().paged.borrow_mut();
                 let Some(page) = pages.as_mut() else { return Ok(None) };
@@ -424,9 +424,18 @@ mod model {
                 page.refresh_since(seq, live)?
             };
             let Some((next, rows, splice)) = delta else { return Ok(None) };
-            if let Some(span) = splice { self.splice(span); }
+            // GTK preserves the scroll anchor outside a splice. If it falls
+            // inside, remember the old visible object before items_changed.
+            let mut anchor = None;
+            if let Some(span @ (start, removed, _)) = splice {
+                if (start..start + removed).contains(&top) {
+                    anchor = self.imp().objects.borrow().get(&top)
+                        .and_then(glib::WeakRef::upgrade).and_then(|o| o.message_id());
+                }
+                self.splice(span);
+            }
             for row in rows { self.update_paged(&row); }
-            Ok(Some(next))
+            Ok(Some((next, anchor)))
         }
 
         pub(super) fn hide(&self, ids: &[i64]) -> anyhow::Result<bool> {
@@ -756,11 +765,14 @@ impl MessageList {
         self.selection.set_model(Some(&saved.model));
         if !restore_position { return; }
         self.selection.set_selection(&saved.selected, &saved.selected);
-        // Wait for the new adjustment bounds and ignore superseded switches.
+        self.restore_scroll(&saved.model, saved.scroll);
+    }
+
+    // Wait for the new adjustment bounds and ignore superseded switches.
+    fn restore_scroll(&self, model: &model::RowModel, offset: f64) {
         let view = self.view.downgrade();
         let selection = self.selection.downgrade();
-        let model = saved.model.downgrade();
-        let offset = saved.scroll;
+        let model = model.downgrade();
         // Tick callbacks run before layout. Wait for one allocation with
         // this model so the new upper bound doesn't clamp the value to zero.
         let allocated = std::cell::Cell::new(false);
@@ -1135,7 +1147,12 @@ impl MessageList {
         // GTK shifts selections outside the splice automatically. A thread
         // that gained a reply can have a new representative inside the splice.
         let keep = (self.selection.selection().size() <= 128).then(|| self.selected_items());
-        let next = self.lines().refresh_paged(seq)?;
+        let model = self.lines();
+        let (offset, height) = self.view.vadjustment()
+            .filter(|a| a.value() > 0.0 && a.upper() > 0.0 && model.len() > 0)
+            .map_or((0.0, 1.0), |a| (a.value(), a.upper() / model.len() as f64));
+        let top = (offset / height) as u32;
+        let Some((next, anchor)) = model.refresh_paged(seq, top)? else { return Ok(None) };
         if let Some(keep) = keep && self.selection.selection().size() < keep.len() as u64 {
             for item in keep {
                 if let Some(pos) = self.line_for(item.row.id, true) {
@@ -1143,7 +1160,14 @@ impl MessageList {
                 }
             }
         }
-        Ok(next)
+        if offset > 0.0 && let Some(id) = anchor {
+            let pos = match model.place(id) {
+                Some(model::Place::Reply(root, _, None)) => model.line_of(root).map(|p| p as u32),
+                _ => self.line_for(id, false),
+            };
+            self.restore_scroll(&model, offset + (pos.unwrap_or(top) as f64 - top as f64) * height);
+        }
+        Ok(Some(next))
     }
 
     /// Apply small-list updates or an optimistic removal before a move completes.
@@ -1779,6 +1803,7 @@ mod tests {
             let mut rows: Vec<_> = (1..=150).map(|uid| {
                 parse_header(uid, raw, Some(uid as i64), 100, 0)
             }).collect();
+            rows[39].message_id = Some("far".into());
             rows[148].message_id = Some("older".into());
             rows[149].message_id = Some("newer".into());
             rows[149].refs = "older".into();
@@ -1792,11 +1817,66 @@ mod tests {
             writer.insert_headers(other, &[parse_header(151, raw, Some(151), 100, 0)])?;
             let index = Browse::new(Store::open_browser(&paths)?, &[other], true, None, &[])?;
             assert_eq!(index.roots, 150);
+            drop(index);
+            let index = Browse::new(Store::open_browser(&paths)?, &[other], true, None, &[])?;
+            assert!(index.uses_shared_order());
+            let seq = index.snapshot().0;
             list.finish_opening(PreparedRows::paged(index, paths.clone(), &[])?, &[selected]).discard();
             settle();
             assert_eq!(list.selected().unwrap().id, selected);
             assert_eq!(list.lines().item(6).unwrap(), retained);
             assert_eq!(item_of(&retained).unwrap().row.id, below);
+
+            // Regroup the open conversation in the published order while the
+            // reader is scrolled down. Only its summary and children change.
+            let distant = list.lines().line(90).unwrap().row.id;
+            list.go_to(distant);
+            settle();
+            let adj = scroll.vadjustment();
+            let before = adj.value();
+            assert!(before > 0.0);
+            let height = adj.upper() / list.len() as f64;
+            signals.borrow_mut().clear();
+            let mut reply = parse_header(152, raw, Some(152), 100, 0);
+            reply.refs = "older newer".into();
+            writer.insert_headers(other, &[reply])?;
+            let seq = list.refresh_paged(seq)?.expect("live shared order");
+            settle();
+            assert!(list.uses_shared_order());
+            assert_eq!(*signals.borrow(), [(0, 4, 5)]);
+            assert!(list.lines().line(0).unwrap().open);
+            assert_eq!(list.selected().unwrap().id, distant);
+            assert_eq!(list.lines().item(7).unwrap(), retained);
+            assert!((adj.value() - before - height).abs() < 2.0, "{before} + {height} vs {}", adj.value());
+
+            // The selected reply is inside the replaced range this time.
+            list.go_to(selected);
+            settle();
+            let mut reply = parse_header(153, raw, Some(153), 100, 0);
+            reply.refs = "older".into();
+            writer.insert_headers(other, &[reply])?;
+            let seq = list.refresh_paged(seq)?.unwrap();
+            settle();
+            assert_eq!(list.selected().unwrap().id, selected);
+            assert!(list.lines().line(0).unwrap().open);
+            assert_eq!(list.lines().line(0).unwrap().count, 4);
+
+            list.go_to(distant);
+            settle();
+            writer.discard(list.lines().line(0).unwrap().row.id)?;
+            let seq = list.refresh_paged(seq)?.unwrap();
+            settle();
+            assert!(list.lines().line(0).unwrap().open);
+            assert_eq!(list.lines().line(0).unwrap().count, 3);
+            let before = adj.value();
+            let mut reply = parse_header(154, raw, Some(154), 100, 0);
+            reply.refs = "far".into();
+            writer.insert_headers(other, &[reply])?;
+            assert!(list.refresh_paged(seq)?.is_some());
+            settle();
+            assert_eq!(list.selected().unwrap().id, distant);
+            assert!(list.lines().line(1).unwrap().open);
+            assert!((adj.value() - before - height).abs() < 2.0, "{before} + {height} vs {}", adj.value());
         }
         win.close();
         drop((writer, list));
