@@ -2,9 +2,10 @@
 //! properties by XML local name.
 
 use anyhow::{Context, Result, ensure};
-use quick_xml::events::Event;
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::name::{Namespace, ResolveResult};
-use quick_xml::{NsReader, Reader};
+use quick_xml::{NsReader, Reader, XmlVersion};
 use std::collections::HashMap;
 
 /// Properties and status for one resource in a multistatus response.
@@ -25,6 +26,17 @@ pub struct Response {
     pub components: Vec<String>,
     /// Privileges the server grants the current user on this resource.
     pub privileges: Vec<String>,
+}
+
+// quick-xml emits references separately from text. Only expand XML's built-in
+// entities and character references, never entities declared by the server.
+fn append_reference(text: &mut String, reference: BytesRef<'_>) -> Result<()> {
+    if let Some(ch) = reference.resolve_char_ref()? {
+        text.push(ch);
+    } else {
+        text.push_str(resolve_xml_entity(&reference.decode()?).context("Unknown DAV XML entity")?);
+    }
+    Ok(())
 }
 
 /// Resource responses and the token for the next incremental sync.
@@ -97,7 +109,7 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                             if attr.key.local_name().as_ref() == b"name" {
                                 properties
                                     .components
-                                    .push(attr.decode_and_unescape_value(reader.decoder())?.into_owned());
+                                    .push(attr.decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())?.into_owned());
                             }
                         }
                     }
@@ -107,9 +119,13 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                 text.clear();
             }
             Event::Text(t) => {
-                let value = t.unescape()?;
+                let value = t.decode()?;
                 ensure!(!path.is_empty() || value.trim().is_empty(), "Text outside DAV multistatus");
                 text.push_str(&value);
+            }
+            Event::GeneralRef(reference) => {
+                ensure!(!path.is_empty(), "Reference outside DAV multistatus");
+                append_reference(&mut text, reference)?;
             }
             Event::CData(t) => {
                 ensure!(!path.is_empty(), "CDATA outside DAV multistatus");
@@ -181,7 +197,6 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
 /// Pair each recipient href with its free/busy calendar data. A failed lookup yields empty data.
 pub fn schedule_response(body: &str) -> Vec<(String, String)> {
     let mut r = Reader::from_str(body);
-    r.config_mut().trim_text(true);
     let mut out = vec![];
     let (mut who, mut data, mut text) = (String::new(), String::new(), String::new());
     let mut path: Vec<String> = vec![];
@@ -195,13 +210,18 @@ pub fn schedule_response(body: &str) -> Vec<(String, String)> {
                 path.push(name);
                 text.clear();
             }
-            Ok(Event::Text(t)) => text.push_str(&t.unescape().map(|c| c.to_string()).unwrap_or_default()),
+            Ok(Event::Text(t)) => text.push_str(&String::from_utf8_lossy(&t)),
+            Ok(Event::GeneralRef(reference)) => {
+                if append_reference(&mut text, reference).is_err() {
+                    break;
+                }
+            }
             Ok(Event::CData(t)) => text.push_str(&String::from_utf8_lossy(&t)),
             Ok(Event::End(_)) => {
                 let name = path.pop().unwrap_or_default();
                 match name.as_str() {
                     "href" if path.last().is_some_and(|p| p == "recipient") => who = text.trim().to_string(),
-                    "calendar-data" => data = text.clone(),
+                    "calendar-data" => data = text.trim().to_string(),
                     "response" => out.push((std::mem::take(&mut who), std::mem::take(&mut data))),
                     _ => {}
                 }
@@ -255,6 +275,33 @@ mod tests {
     }
 
     #[test]
+    fn reads_references_once_in_dav_urls_and_properties() {
+        let body = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"
+            xmlns:a="urn:ietf:params:xml:ns:carddav">
+            <response><href>/item?a=1&amp;b=2</href><propstat><prop>
+                <c:calendar-data>SUMMARY:A &amp; B &#x2014; &quot;Plan&quot;&#13;&#10;END:VCALENDAR</c:calendar-data>
+                <a:address-data>FN:O&apos;Brien &lt;R&amp;D&gt; <![CDATA[&amp;]]></a:address-data>
+                <c:supported-calendar-component-set><c:comp name="V&#69;VENT"/></c:supported-calendar-component-set>
+            </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+            <sync-token>a&amp;amp;b</sync-token>
+        </multistatus>"#;
+        let (rows, token) = multistatus(body).unwrap();
+        assert_eq!(rows[0].href, "/item?a=1&b=2");
+        assert_eq!(rows[0].props["calendar-data"], "SUMMARY:A & B — \"Plan\"\r\nEND:VCALENDAR");
+        assert_eq!(rows[0].props["address-data"], "FN:O'Brien <R&D> &amp;");
+        assert_eq!(rows[0].components, ["VEVENT"]);
+        assert_eq!(token.as_deref(), Some("a&amp;b"));
+    }
+
+    #[test]
+    fn rejects_invalid_references() {
+        for reference in ["&unknown;", "&#0;", "&#x110000;", "&amp"] {
+            let body = format!("<multistatus xmlns='DAV:'><sync-token>{reference}</sync-token></multistatus>");
+            assert!(multistatus(&body).is_err(), "{reference}");
+        }
+    }
+
+    #[test]
     fn rejects_incomplete_or_malformed_listings() {
         let opening = r#"<d:multistatus xmlns:d="DAV:">"#;
         let response = "<d:response><d:href>/gone</d:href><d:status>HTTP/1.1 404 Gone</d:status></d:response>";
@@ -284,6 +331,13 @@ mod tests {
         let body = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/c/shared/</d:href><d:propstat><d:prop><d:current-user-privilege-set><d:privilege><d:read/></d:privilege><d:privilege><d:read-current-user-privilege-set/></d:privilege></d:current-user-privilege-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
         let (r, _) = multistatus(body).unwrap();
         assert_eq!(r[0].privileges, vec!["read", "read-current-user-privilege-set"]);
+    }
+
+    #[test]
+    fn free_busy_preserves_spaces_around_references() {
+        let body = "<schedule-response><response><recipient><href>mailto:a&amp;b@example.org</href></recipient>\
+                    <calendar-data>SUMMARY:A &amp; B &#43; C</calendar-data></response></schedule-response>";
+        assert_eq!(schedule_response(body), [("mailto:a&b@example.org".into(), "SUMMARY:A & B + C".into())]);
     }
 
     #[test]
