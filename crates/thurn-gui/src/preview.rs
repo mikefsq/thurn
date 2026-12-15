@@ -98,11 +98,55 @@ impl Banner {
 
 /// Dropping the last owner invalidates queued callbacks as well as the monitor.
 #[derive(Default)]
-pub(crate) struct ScanWatch(pub RefCell<Option<gio::FileMonitor>>);
+pub(crate) struct ScanWatch {
+    #[cfg(not(windows))]
+    monitor: RefCell<Option<gio::FileMonitor>>,
+    #[cfg(windows)]
+    timer: RefCell<Option<glib::SourceId>>,
+}
+
+impl ScanWatch {
+    #[cfg(not(windows))]
+    pub fn listen(&self, path: std::path::PathBuf, update: Rc<dyn Fn() -> bool>) {
+        let signal = gio::File::for_path(path);
+        match signal.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+            Ok(monitor) => {
+                monitor.connect_changed(move |monitor, _, _, _| {
+                    if update() { monitor.cancel(); }
+                });
+                self.monitor.replace(Some(monitor));
+            }
+            Err(e) => log::warn!("Scan notifications unavailable: {e}"),
+        }
+    }
+
+    // Windows GIO can miss timestamp-only changes. Watch the signal only
+    // while a verdict is pending, and consult SQLite only when it changes.
+    #[cfg(windows)]
+    pub fn listen(self: &Rc<Self>, path: std::path::PathBuf, update: Rc<dyn Fn() -> bool>) {
+        let modified = move || path.metadata().and_then(|m| m.modified()).ok();
+        let mut last = modified();
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+            let Some(watch) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let now = modified();
+            if now != last && update() {
+                watch.timer.take();
+                return glib::ControlFlow::Break;
+            }
+            last = now;
+            glib::ControlFlow::Continue
+        });
+        self.timer.replace(Some(timer));
+    }
+}
 
 impl Drop for ScanWatch {
     fn drop(&mut self) {
-        if let Some(monitor) = self.0.take() { monitor.cancel(); }
+        #[cfg(not(windows))]
+        if let Some(monitor) = self.monitor.take() { monitor.cancel(); }
+        #[cfg(windows)]
+        if let Some(timer) = self.timer.take() { timer.remove(); }
     }
 }
 

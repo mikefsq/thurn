@@ -45,7 +45,7 @@ pub fn set_wheel_lines(_: f64) {}
 struct View {
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
-    allow_blank: Rc<Cell<bool>>,
+    pending_page: Rc<RefCell<Option<String>>>,
     bounds: Cell<Option<RECT>>,
     clean: Cell<bool>,
 }
@@ -103,15 +103,22 @@ impl View {
             settings.SetIsBuiltInErrorPageEnabled(false)?;
             settings.SetIsWebMessageEnabled(true)?;
 
-            let allow_blank = self.allow_blank.clone();
+            let pending_page = self.pending_page.clone();
+            let weak = Rc::downgrade(reader);
             web.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                     if let Some(args) = args {
+                        args.SetCancel(true)?;
                         let mut uri = PWSTR::null();
-                        let allowed = args.Uri(&mut uri).is_ok()
-                            && CoTaskMemPWSTR::from(uri).to_string() == "about:blank"
-                            && allow_blank.replace(false);
-                        args.SetCancel(!allowed)?;
+                        args.Uri(&mut uri)?;
+                        let uri = CoTaskMemPWSTR::from(uri).to_string();
+                        if let Some(page) = pending_page.take() {
+                            if matches_page(&uri, &page) {
+                                args.SetCancel(false)?;
+                            }
+                        } else if let Some(web) = sender {
+                            preview_navigation(weak.clone(), web, uri);
+                        }
                     }
                     Ok(())
                 })),
@@ -126,10 +133,16 @@ impl View {
                 })),
                 &mut token,
             )?;
+            let weak = Rc::downgrade(reader);
             web.add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(a) = args {
                         a.SetHandled(true)?;
+                        if let Some(web) = sender {
+                            let mut uri = PWSTR::null();
+                            a.Uri(&mut uri)?;
+                            preview_navigation(weak.clone(), web, CoTaskMemPWSTR::from(uri).to_string());
+                        }
                     }
                     Ok(())
                 })),
@@ -241,6 +254,41 @@ impl View {
     }
 }
 
+// NavigateToString reports either about:blank or the encoded HTML, depending
+// on the runtime. Only the single pending host document may navigate.
+fn matches_page(uri: &str, page: &str) -> bool {
+    uri == "about:blank" || uri.strip_prefix("data:text/html;charset=utf-8;base64,")
+        .is_some_and(|data| data == glib::base64_encode(page.as_bytes()).as_str())
+}
+
+// Some runtimes also suppress the host's DOM listeners with scripting disabled.
+// Keep the navigation cancelled and ask the displayed document for the link
+// label and position. Only an actual anchor can trigger a preview.
+fn preview_navigation(weak: std::rc::Weak<Reader>, web: ICoreWebView2, uri: String) {
+    if !uri.starts_with("https://") && !uri.starts_with("http://") && !uri.starts_with("mailto:") {
+        return;
+    }
+    glib::idle_add_local_once(move || {
+        if !weak.upgrade().is_some_and(|r| r.is_front(&web)) {
+            return;
+        }
+        let js = format!(r#"(() => {{
+            const uri = {};
+            const hit = document.querySelector('a[href]:hover') || document.activeElement;
+            const a = hit?.href === uri ? hit : Array.from(document.links).find(a => a.href === uri);
+            if (!a) return null;
+            const rect = a.getBoundingClientRect();
+            return ['link', uri, a.innerText || '', rect.left + rect.width/2, rect.bottom];
+        }})()"#, serde_json::json!(uri));
+        let sender = web.clone();
+        execute(&web, &js, move |json| {
+            if let Some(r) = weak.upgrade() && r.is_front(&sender) {
+                r.link_event(&json);
+            }
+        });
+    });
+}
+
 // Only the host runs script. Message-provided scripts stay disabled, including
 // event attributes. Link events can only preview a destination in Thurn.
 const BRIDGE: &str = r#"(() => {
@@ -323,9 +371,11 @@ impl Reader {
         if rect.width() < 1. || rect.height() < 1. {
             return None;
         }
+        // compute_bounds is relative to the GTK root. Include the window's
+        // decoration inset when converting to parent HWND client pixels.
         let (dx, dy) = native.surface_transform();
         let scale = native.surface()?.scale();
-        let px = |n: f32, offset: f64| ((f64::from(n) - offset) * scale).round() as i32;
+        let px = |n: f32, offset: f64| ((f64::from(n) + offset) * scale).round() as i32;
         Some(RECT {
             left: px(rect.x(), dx),
             top: px(rect.y(), dy),
@@ -416,7 +466,7 @@ impl Reader {
                 let view = View {
                     controller,
                     web,
-                    allow_blank: Rc::default(),
+                    pending_page: Rc::default(),
                     bounds: Cell::new(None),
                     clean: Cell::new(false),
                 };
@@ -456,10 +506,11 @@ impl Reader {
             let back = self.back.borrow();
             let view = back.as_ref().unwrap();
             view.clean.set(clean);
-            view.allow_blank.set(true);
+            let html = HSTRING::from(&page);
+            view.pending_page.replace(Some(page));
             unsafe {
                 let _ = view.controller.SetZoomFactor(self.zoom.get());
-                view.web.NavigateToString(&HSTRING::from(page))
+                view.web.NavigateToString(&html)
             }
         };
         if result.is_err() {
@@ -692,6 +743,7 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    #[track_caller]
     fn wait_for(mut ready: impl FnMut() -> bool) {
         let until = Instant::now() + Duration::from_secs(20);
         let context = glib::MainContext::default();
@@ -732,6 +784,14 @@ mod tests {
     }
 
     #[test]
+    fn only_the_submitted_document_matches() {
+        assert!(matches_page("about:blank", "abc"));
+        assert!(matches_page("data:text/html;charset=utf-8;base64,YWJj", "abc"));
+        assert!(!matches_page("data:text/html;charset=utf-8;base64,YWJj", "xyz"));
+        assert!(!matches_page("https://example.invalid/", "abc"));
+    }
+
+    #[test]
     #[ignore = "Requires a native Windows desktop and the Evergreen WebView2 Runtime"]
     fn webview2_reader() {
         let _sta = init().expect("STA");
@@ -739,8 +799,8 @@ mod tests {
         let clicked = Rc::new(RefCell::new(String::new()));
         let link = clicked.clone();
         let view = HtmlView::new(
-            Rc::new(move |uri, _, _, _| {
-                link.replace(uri.to_owned());
+            Rc::new(move |uri, label, _, _| {
+                link.replace(format!("{label} {uri}"));
             }),
             Rc::new(|_, _| {}),
         );
@@ -762,17 +822,25 @@ mod tests {
             server.local_addr().unwrap()
         );
         load(&view, &page, None);
+        let bounds = view.reader.bounds().unwrap();
+        assert!(bounds.left >= 0 && bounds.top >= 0, "pane outside client area: {bounds:?}");
         assert_eq!(evaluate(&view, "typeof window.ran"), r#""undefined""#);
         assert_eq!(server.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         evaluate(&view, "document.querySelector('a').click()");
         wait_for(|| !clicked.borrow().is_empty());
-        assert_eq!(clicked.take(), "https://example.invalid/");
+        assert_eq!(clicked.take(), "Review https://example.invalid/");
         assert_eq!(evaluate(&view, "location.href"), r#""about:blank""#);
 
-        let clean = thurn_render::browser::for_clean("<p>Clean reader</p>", &[], "");
+        let clean = thurn_render::browser::for_clean(
+            r#"<p><a href="https://example.invalid/preview?a=1&amp;b=2">Clean reader</a></p>"#, &[], "",
+        );
         load(&view, &clean, Some(gdk::RGBA::WHITE));
         assert_eq!(evaluate(&view, "document.body.innerText.trim()"), r#""Clean reader""#);
         assert_eq!(evaluate(&view, "!!document.querySelector('#thurn-theme')"), "true");
+        evaluate(&view, "document.querySelector('a').click()");
+        wait_for(|| !clicked.borrow().is_empty());
+        assert_eq!(clicked.take(), "Clean reader https://example.invalid/preview?a=1&b=2");
+        assert_eq!(evaluate(&view, "location.href"), r#""about:blank""#);
         let stale = Rc::new(Cell::new(false));
         let discarded = stale.clone();
         view.prepare(&clean, None, move |_| {

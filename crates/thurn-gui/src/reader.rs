@@ -467,6 +467,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn rapid_preview_changes_keep_latest_body_and_scan_gate() -> anyhow::Result<()> {
+        #[track_caller]
         fn wait(ready: impl Fn() -> bool) {
             let start = std::time::Instant::now();
             while !ready() {

@@ -1622,7 +1622,6 @@ impl Gui {
         // Subscribe before checking the verdict again. Another window, the CLI
         // or a batch already in progress can finish between loading and display.
         let watch = Rc::new(preview::ScanWatch::default());
-        p.scan_watch.replace(Some(watch.clone()));
         let active = Rc::downgrade(&watch);
         let refresh = {
             let (weak, bar, button) = (self.weak.clone(), bar.downgrade(), button.downgrade());
@@ -1647,18 +1646,9 @@ impl Gui {
                 true
             })
         };
-        let signal = gio::File::for_path(self.paths.data_dir.join(Store::SCAN_SIGNAL));
-        match signal.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
-            Ok(monitor) => {
-                let update = refresh.clone();
-                monitor.connect_changed(move |monitor, _, _, _| {
-                    if update() { monitor.cancel(); }
-                });
-                watch.0.replace(Some(monitor));
-            }
-            Err(e) => log::warn!("Scan notifications unavailable: {e}"),
-        }
+        watch.listen(self.paths.data_dir.join(Store::SCAN_SIGNAL), refresh.clone());
         if refresh() { return; }
+        p.scan_watch.replace(Some(watch));
         let weak = self.weak.clone();
         p.scan.action.bind(move |button| {
             let Some(g) = weak.upgrade() else { return };
