@@ -2,6 +2,9 @@
 resolver = "2"
 members = ["crates/thurn-core", "crates/thurn-render", "crates/thurn", "crates/thurn-gui", "crates/thurn-dav"]
 
+[workspace.dependencies]
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "perf-inline"] }
+
 [workspace.package]
 edition = "2024"
 version = "0.1.0"

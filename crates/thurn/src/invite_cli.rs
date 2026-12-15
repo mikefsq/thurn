@@ -1,6 +1,7 @@
 //! Handle incoming invitations and send event invitations from the command line. Replies
 //! use the original recipient identity.
 
+use jiff::{SignedDuration, Timestamp, civil::{Date, DateTime}};
 use anyhow::{Result, anyhow, bail};
 use crate::terminal::println;
 use thurn_core::Paths;
@@ -71,7 +72,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let (acct, me) = invite::recipient(cfg, &account, &raw, &inv)?;
             println!("{} ({})", inv.summary, inv.method);
             if let Some(s) = inv.start {
-                println!("when: {}", s.format("%a %Y-%m-%d %H:%M"));
+                println!("when: {}", s.strftime("%a %Y-%m-%d %H:%M"));
             }
             if let Some(o) = &inv.organizer {
                 println!("organizer: {}", o.addr());
@@ -155,10 +156,9 @@ pub(crate) fn event(cfg: &Config, paths: &Paths, title: &str) -> Result<(calenda
     Ok((o, cal))
 }
 
-fn local_time(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    use chrono::TimeZone;
-    let n = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")).map_err(|_| anyhow!("{s}: use 2026-12-10T15:00"))?;
-    Ok(chrono::Local.from_local_datetime(&n).earliest().ok_or_else(|| anyhow!("{s} doesn't exist here"))?.with_timezone(&chrono::Utc))
+fn local_time(s: &str) -> Result<Timestamp> {
+    let n = DateTime::strptime("%Y-%m-%dT%H:%M", s).or_else(|_| DateTime::strptime("%Y-%m-%d %H:%M", s)).map_err(|_| anyhow!("{s}: use 2026-12-10T15:00"))?;
+    calendar::Tz::LOCAL.strict(n).ok_or_else(|| anyhow!("{s} doesn't exist here"))
 }
 
 /// Propose a new local start and end time, optionally for one recurrence date.
@@ -172,7 +172,7 @@ pub fn propose(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let occ = on_day(&o, &day)?;
             (occ.instance, occ.end - occ.start)
         }
-        None => (None, chrono::Duration::hours(1)),
+        None => (None, SignedDuration::from_hours(1)),
     };
     let comment = opts.get("comment").unwrap_or_default();
     println!("{}", block_on(invite::propose(cfg, paths, &o, &cal, &uid, instance, length, local_time(start)?, local_time(end)?, &comment))?);
@@ -196,15 +196,15 @@ pub fn busy(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     let cal = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().find(|c| c.name.eq_ignore_ascii_case(&name)).ok_or_else(|| anyhow!("no calendar {name:?}"))?;
     let me = opts.get("as").ok_or_else(|| anyhow!("--as ADDRESS (yours)"))?;
     let who: Vec<String> = thurn_core::compose::parse_addrs(&opts.get("who").unwrap_or_default()).into_iter().map(|a| a.email).collect();
-    let day = chrono::NaiveDate::parse_from_str(&opts.get("day").unwrap_or_default(), "%Y-%m-%d").map_err(|_| anyhow!("--day 2026-12-10"))?;
-    let from = calendar::midnight(calendar::Tz::LOCAL, day).with_timezone(&chrono::Utc);
-    for (w, b) in block_on(invite::availability(cfg, paths, &cal, &me, &who, from, from + chrono::Duration::days(1)))? {
+    let day = Date::strptime("%Y-%m-%d", &opts.get("day").unwrap_or_default()).map_err(|_| anyhow!("--day 2026-12-10"))?;
+    let (from, to) = calendar::day_bounds(calendar::Tz::LOCAL, day)?;
+    for (w, b) in block_on(invite::availability(cfg, paths, &cal, &me, &who, from.instant, to.instant))? {
         match b {
             None => println!("{w}: unknown to the server"),
             Some(b) if b.is_empty() => println!("{w}: free"),
             Some(b) => {
                 for x in b {
-                    println!("{w}: {} {}–{}", x.kind.to_lowercase(), x.start.with_timezone(&chrono::Local).format("%H:%M"), x.end.with_timezone(&chrono::Local).format("%H:%M"));
+                    println!("{w}: {} {}–{}", x.kind.to_lowercase(), calendar::Tz::LOCAL.display(x.start).strftime("%H:%M"), calendar::Tz::LOCAL.display(x.end).strftime("%H:%M"));
                 }
             }
         }
@@ -238,7 +238,7 @@ pub fn activity(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         let i = arrived.get(n.wrapping_sub(answers.len() + 1)).ok_or_else(|| anyhow!("no {n} (only arrived mail can be dismissed)"))?;
         return act::dismiss(paths, i);
     }
-    let when = |t: i64| chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+    let when = |t: i64| thurn_core::format_local(t, "%Y-%m-%d %H:%M");
     println!("Waiting for you:");
     let mut n = 0;
     for e in &answers {
@@ -282,9 +282,9 @@ pub fn auto_apply(cfg: &Config, paths: &Paths) -> Result<()> {
 }
 
 fn on_day(o: &calendar::Object, day: &str) -> Result<calendar::Occurrence> {
-    let d = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| anyhow!("--on 2026-12-14"))?;
-    let start = calendar::midnight(calendar::Tz::LOCAL, d);
-    let occ = calendar::occurrences(std::slice::from_ref(o), start, start + chrono::Duration::days(1))
+    let d = Date::strptime("%Y-%m-%d", day).map_err(|_| anyhow!("--on 2026-12-14"))?;
+    let (start, end) = calendar::day_bounds(calendar::Tz::LOCAL, d)?;
+    let occ = calendar::occurrences(std::slice::from_ref(o), start, end)
         .into_iter()
         .find(|x| x.recurring)
         .ok_or_else(|| anyhow!("it doesn't repeat on {day}"))?;
@@ -343,9 +343,9 @@ pub fn answer(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     let response = notify.then(|| opts.get("comment").unwrap_or_default());
     if let Some(day) = opts.get("on") {
         // Scope the response to the selected occurrence.
-        let d = chrono::NaiveDate::parse_from_str(&day, "%Y-%m-%d").map_err(|_| anyhow!("--on 2026-12-14"))?;
-        let start = calendar::midnight(calendar::Tz::LOCAL, d);
-        let occ = calendar::occurrences(std::slice::from_ref(&o), start, start + chrono::Duration::days(1))
+        let d = Date::strptime("%Y-%m-%d", &day).map_err(|_| anyhow!("--on 2026-12-14"))?;
+        let (start, end) = calendar::day_bounds(calendar::Tz::LOCAL, d)?;
+        let occ = calendar::occurrences(std::slice::from_ref(&o), start, end)
             .into_iter()
             .find(|x| x.recurring)
             .ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?;

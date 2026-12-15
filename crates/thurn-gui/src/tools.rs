@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub struct Entry {
-    pub at: chrono::DateTime<chrono::Local>,
+    pub at: jiff::Zoned,
     pub text: String,
     pub error: bool,
 }
@@ -21,7 +21,7 @@ pub struct ActivityWindow {
 
 fn activity_row(e: &Entry) -> gtk::ListBoxRow {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    b.append(&gtk::Label::builder().label(e.at.format("%H:%M:%S").to_string()).css_classes(["dim"]).build());
+    b.append(&gtk::Label::builder().label(e.at.strftime("%H:%M:%S").to_string()).css_classes(["dim"]).build());
     let (account, text) = e.text.split_once(": ").unwrap_or(("", &e.text));
     b.append(&gtk::Label::builder().label(account).width_chars(14).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build());
     let t = gtk::Label::builder().label(text).xalign(0.0).hexpand(true).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).selectable(true).build();
@@ -37,7 +37,7 @@ fn activity_row(e: &Entry) -> gtk::ListBoxRow {
 impl Gui {
     /// Keep activity entries even when the Activity window is closed.
     pub(crate) fn record_activity(&self, text: &str, error: bool) {
-        let e = Entry { at: chrono::Local::now(), text: text.to_string(), error };
+        let e = Entry { at: jiff::Zoned::now(), text: text.to_string(), error };
         if let Some(w) = self.activity_win.borrow().as_ref() {
             w.list.prepend(&activity_row(&e));
         }
@@ -124,7 +124,7 @@ struct KeyPage {
 }
 
 fn when(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default()
+    thurn_core::format_local(t, "%Y-%m-%d")
 }
 
 /// Group fingerprints in fours for verbal verification.

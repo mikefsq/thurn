@@ -10,7 +10,7 @@ use crate::config::{Account, Auth, Config, Provider};
 use crate::graph_contacts::{Graph, base};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
+use jiff::{SignedDuration, Timestamp, civil::{Date, DateTime, Time}};
 use thurn_dav::ical::Component;
 use thurn_dav::vcard::{Prop, escape};
 use reqwest::Method;
@@ -124,9 +124,9 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 
 /// "2026-12-10T22:00:00.0000000" → naive.
-fn naive(dt: &str) -> Option<NaiveDateTime> {
+fn naive(dt: &str) -> Option<DateTime> {
     let d = dt.split('.').next()?.trim_end_matches('Z');
-    NaiveDateTime::parse_from_str(d, "%Y-%m-%dT%H:%M:%S").ok()
+    DateTime::strptime("%Y-%m-%dT%H:%M:%S", d).ok()
 }
 
 /// Restore the organizer's original zone when converting Graph timestamps so recurrences retain
@@ -134,7 +134,7 @@ fn naive(dt: &str) -> Option<NaiveDateTime> {
 fn time_prop(name: &str, t: &Value, all_day: bool, original: &str) -> Option<Prop> {
     let n = naive(s(t, "dateTime"))?;
     if all_day {
-        let mut p = Prop::new(name, &n.date().format("%Y%m%d").to_string());
+        let mut p = Prop::new(name, &n.date().strftime("%Y%m%d").to_string());
         p.params.push(("VALUE".into(), "DATE".into()));
         return Some(p);
     }
@@ -143,14 +143,14 @@ fn time_prop(name: &str, t: &Value, all_day: bool, original: &str) -> Option<Pro
     if zone.eq_ignore_ascii_case("UTC") || z.is_local() {
         let o = calendar::zone(original);
         if zone.eq_ignore_ascii_case("UTC") && !original.is_empty() && !original.eq_ignore_ascii_case("UTC") && !o.is_local() {
-            let local = n.and_utc().with_timezone(&o).naive_local();
-            let mut p = Prop::new(name, &local.format("%Y%m%dT%H%M%S").to_string());
+            let local = o.rules().to_datetime(Tz::UTC.resolve(n)?);
+            let mut p = Prop::new(name, &local.strftime("%Y%m%dT%H%M%S").to_string());
             p.params.push(("TZID".into(), o.name().to_string()));
             return Some(p);
         }
-        return Some(Prop::new(name, &format!("{}Z", n.format("%Y%m%dT%H%M%S"))));
+        return Some(Prop::new(name, &format!("{}Z", n.strftime("%Y%m%dT%H%M%S"))));
     }
-    let mut p = Prop::new(name, &n.format("%Y%m%dT%H%M%S").to_string());
+    let mut p = Prop::new(name, &n.strftime("%Y%m%dT%H%M%S").to_string());
     p.params.push(("TZID".into(), z.name().to_string()));
     Some(p)
 }
@@ -186,8 +186,8 @@ pub fn rrule_of(r: &Value) -> Option<String> {
     match s(range, "type") {
         "numbered" => parts.push(format!("COUNT={}", range["numberOfOccurrences"].as_i64().unwrap_or(1))),
         "endDate" => {
-            if let Ok(d) = NaiveDate::parse_from_str(s(range, "endDate"), "%Y-%m-%d") {
-                parts.push(format!("UNTIL={}T235959Z", d.format("%Y%m%d")));
+            if let Ok(d) = Date::strptime("%Y-%m-%d", s(range, "endDate")) {
+                parts.push(format!("UNTIL={}T235959Z", d.strftime("%Y%m%d")));
             }
         }
         _ => {}
@@ -196,7 +196,7 @@ pub fn rrule_of(r: &Value) -> Option<String> {
 }
 
 /// An RRULE (the simple kinds) as a Graph recurrence, starting on `start`.
-pub fn recurrence_of(rrule: &str, start: NaiveDate) -> Option<Value> {
+pub fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
     let mut freq = "";
     let (mut interval, mut count, mut until, mut byday, mut bymonthday, mut bymonth) = (1i64, None, None, vec![], None, None);
     for kv in rrule.split(';') {
@@ -211,7 +211,7 @@ pub fn recurrence_of(rrule: &str, start: NaiveDate) -> Option<Value> {
             },
             "INTERVAL" => interval = v.parse().ok()?,
             "COUNT" => count = v.parse::<i64>().ok(),
-            "UNTIL" => until = NaiveDate::parse_from_str(&v[..8.min(v.len())], "%Y%m%d").ok(),
+            "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
             "BYDAY" => byday = v.split(',').map(str::to_string).collect(),
             "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
             "BYMONTH" => bymonth = v.parse::<i64>().ok(),
@@ -220,7 +220,7 @@ pub fn recurrence_of(rrule: &str, start: NaiveDate) -> Option<Value> {
         }
     }
     let day_name = |c: &str| DAYS.iter().find(|(_, x)| c.ends_with(x)).map(|(n, _)| *n);
-    let weekday = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][start.weekday().num_days_from_monday() as usize];
+    let weekday = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][start.weekday().to_monday_zero_offset() as usize];
     let ordinal = |c: &str| -> Option<&'static str> {
         let n: i32 = c.trim_end_matches(|x: char| x.is_ascii_alphabetic()).parse().ok()?;
         INDEX.iter().find(|(_, i)| *i == n).map(|(name, _)| *name)
@@ -401,8 +401,8 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     let cals = all(&g, format!("{b}/me/calendars?$top=100")).await?;
     let mut keep = vec![];
     let mut changed = 0;
-    let now = Utc::now();
-    let (lo, hi) = (now - Duration::days(366), now + Duration::days(3 * 366));
+    let now = Timestamp::now();
+    let (lo, hi) = (now - SignedDuration::from_hours(24 * 366), now + SignedDuration::from_hours(24 * 3 * 366));
     for c in cals {
         let url = format!("{b}/me/calendars/{}", s(&c, "id"));
         let color = Some(s(&c, "hexColor")).filter(|h| h.len() == 7).unwrap_or("");
@@ -422,7 +422,7 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
         // The calendar view supplies both modified and missing recurrence slots.
         let mut view = all(
             &g,
-            format!("{url}/calendarView?startDateTime={}&endDateTime={}&$top=500&$select={VIEW_SELECT}", lo.format("%Y-%m-%dT%H:%M:%SZ"), hi.format("%Y-%m-%dT%H:%M:%SZ")),
+            format!("{url}/calendarView?startDateTime={}&endDateTime={}&$top=500&$select={VIEW_SELECT}", lo.strftime("%Y-%m-%dT%H:%M:%SZ"), hi.strftime("%Y-%m-%dT%H:%M:%SZ")),
         )
         .await?;
         // Cache attachment metadata for the inspector. Fetch the file itself only on request.
@@ -461,8 +461,8 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
 fn all_day_offset(mine: &[&Value]) -> Option<i64> {
     mine.iter().filter(|x| s(x, "type") == "occurrence").find_map(|x| {
         let start = naive(s(&x["start"], "dateTime"))?;
-        let off = (naive(s(x, "originalStart"))? - start).num_seconds();
-        (start.time() == chrono::NaiveTime::MIN && off.abs() <= 14 * 3600).then_some(off)
+        let off = naive(s(x, "originalStart"))?.duration_since(start).as_secs();
+        (start.time() == Time::MIN && off.abs() <= 14 * 3600).then_some(off)
     })
 }
 
@@ -475,21 +475,21 @@ fn slot(master: &Value, x: &Value, offset: Option<i64>) -> Option<i64> {
     if master["isAllDay"].as_bool() == Some(true) {
         let local = match (original, offset) {
             (None, _) => n,
-            (Some(_), Some(off)) => n - Duration::seconds(off),
+            (Some(_), Some(off)) => n - SignedDuration::from_secs(off),
             (Some(_), None) => {
                 let z = calendar::zone(s(master, "originalStartTimeZone"));
-                if z.is_local() { n } else { n.and_utc().with_timezone(&z).naive_local() }
+                if z.is_local() { n } else { z.rules().to_datetime(Tz::UTC.resolve(n)?) }
             }
         };
         // Nearest midnight tolerates the offset change at a DST boundary.
-        return Some((local + Duration::hours(12)).date().and_hms_opt(0, 0, 0)?.and_utc().timestamp());
+        return Some(Tz::UTC.resolve((local + SignedDuration::from_hours(12)).date().at(0, 0, 0, 0))?.as_second());
     }
-    Some(n.and_utc().timestamp())
+    Some(jiff::tz::TimeZone::UTC.to_timestamp(n).ok()?.as_second())
 }
 
 /// Reconstruct the master, modified instances and exclusions for missing slots within the query
 /// window.
-pub fn series_root(e: &Value, view: &[Value], lo: DateTime<Utc>, hi: DateTime<Utc>) -> Component {
+pub fn series_root(e: &Value, view: &[Value], lo: Timestamp, hi: Timestamp) -> Component {
     let mut root = Component::new("VCALENDAR");
     root.set_raw("VERSION", &[], "2.0");
     root.set_raw("PRODID", &[], "-//thurn//Microsoft 365//EN");
@@ -502,8 +502,8 @@ pub fn series_root(e: &Value, view: &[Value], lo: DateTime<Utc>, hi: DateTime<Ut
         let obj = Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: { let mut r = root.clone(); r.children.push(master.clone()); r } };
         let offset = all_day_offset(&mine);
         let present: Vec<i64> = mine.iter().filter_map(|x| slot(e, x, offset)).collect();
-        let tz_lo = lo.with_timezone(&Tz::UTC);
-        let expected = calendar::occurrences(std::slice::from_ref(&obj), tz_lo, hi.with_timezone(&Tz::UTC));
+        let tz_lo = Tz::UTC.display(lo);
+        let expected = calendar::occurrences(std::slice::from_ref(&obj), tz_lo, Tz::UTC.display(hi));
         for o in expected {
             if let Some(k) = o.instance
                 && o.start > tz_lo
@@ -545,15 +545,15 @@ fn graph_id(o: &Object) -> Result<String> {
 fn fields(e: &Edit, series: bool) -> Value {
     let zone = e.tz.clone().or_else(|| calendar::local_zone().map(|z| z.name().to_string())).unwrap_or_else(|| "UTC".into());
     let (start, end, zone) = if e.all_day {
-        (e.start.date().and_hms_opt(0, 0, 0).unwrap(), (e.end.date() + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap(), zone)
+        (e.start.date().at(0, 0, 0, 0), (e.end.date() + SignedDuration::from_hours(24)).at(0, 0, 0, 0), zone)
     } else {
         (e.start, e.end, zone)
     };
     let mut v = json!({
         "subject": e.summary,
         "body": {"contentType": "text", "content": e.description},
-        "start": {"dateTime": start.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": zone},
-        "end": {"dateTime": end.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": zone},
+        "start": {"dateTime": start.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": zone},
+        "end": {"dateTime": end.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": zone},
         "isAllDay": e.all_day,
         "location": {"displayName": e.location},
     });
@@ -589,9 +589,9 @@ pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> 
 }
 
 /// Exchange identifies a recurrence slot by its original date in the series zone.
-fn slot_date(id: &Value) -> Result<NaiveDate> {
+fn slot_date(id: &Value) -> Result<Date> {
     let date = id.as_str().and_then(|s| s.rsplit('.').next()).context("missing Exchange occurrence ID")?;
-    Ok(NaiveDate::parse_from_str(date, "%Y-%m-%d")?)
+    Ok(Date::strptime("%Y-%m-%d", date)?)
 }
 
 async fn split_master(g: &Graph, id: &str) -> Result<Value> {
@@ -621,15 +621,15 @@ fn exception_patch(source: &Value, exception: &Value, boundary: bool) -> Result<
     Ok(patch)
 }
 
-fn split_date(source: &Value, instance: i64) -> Result<NaiveDate> {
+fn split_date(source: &Value, instance: i64) -> Result<Date> {
     let original_zone = source["recurrence"]["range"]["recurrenceTimeZone"].as_str().filter(|z| !z.is_empty())
         .or_else(|| source["originalStartTimeZone"].as_str()).unwrap_or(s(&source["start"], "timeZone"));
-    let boundary = DateTime::from_timestamp(instance, 0).context("invalid split time")?;
-    let boundary = if source["isAllDay"] == true { boundary.date_naive() } else { boundary.with_timezone(&calendar::zone(original_zone)).date_naive() };
+    let boundary = Timestamp::from_second(instance).context("invalid split time")?;
+    let boundary = if source["isAllDay"] == true { jiff::tz::TimeZone::UTC.to_datetime(boundary).date() } else { calendar::zone(original_zone).display(boundary).date() };
     Ok(boundary)
 }
 
-fn split_changes(source: &Value, e: &Edit, instance: i64) -> Result<Vec<(NaiveDate, Option<Value>)>> {
+fn split_changes(source: &Value, e: &Edit, instance: i64) -> Result<Vec<(Date, Option<Value>)>> {
     let boundary = split_date(source, instance)?;
     let shift = e.start.date() - boundary;
     let mut changes = Vec::new();
@@ -674,7 +674,7 @@ pub(crate) async fn create_successor(acct: &Account, paths: &Paths, cal: &Calend
     copy_split_exceptions(&g, id, changes).await
 }
 
-async fn copy_split_exceptions(g: &Graph, id: &str, changes: Vec<(NaiveDate, Option<Value>)>) -> Result<()> {
+async fn copy_split_exceptions(g: &Graph, id: &str, changes: Vec<(Date, Option<Value>)>) -> Result<()> {
     if changes.is_empty() { return Ok(()) }
     let copy = split_master(g, id).await?;
     let mut existing = std::collections::HashMap::new();
@@ -685,8 +685,8 @@ async fn copy_split_exceptions(g: &Graph, id: &str, changes: Vec<(NaiveDate, Opt
     for (date, patch) in changes {
         if patch.is_none() && removed.contains(&date) { continue }
         let target = if let Some(id) = existing.get(&date) { id.to_string() } else {
-            let lo = date.pred_opt().context("invalid exception date")?;
-            let hi = date.checked_add_signed(Duration::days(2)).context("invalid exception date")?;
+            let lo = date.yesterday().context("invalid exception date")?;
+            let hi = date.checked_add(SignedDuration::from_hours(48)).context("invalid exception date")?;
             let instances = all(g, format!("{}/me/events/{id}/instances?startDateTime={lo}T00:00:00Z&endDateTime={hi}T00:00:00Z&$select=id,occurrenceId", base())).await?;
             let Some(id) = instances.iter().find(|v| slot_date(&v["occurrenceId"]).ok() == Some(date)).and_then(|v| v["id"].as_str()) else {
                 bail!("the successor has no matching Exchange instance on {date}; the original series is intact");
@@ -719,11 +719,11 @@ pub async fn update(acct: &Account, paths: &Paths, o: &Object, e: &Edit) -> Resu
 
 /// The Graph id of one time of a series (by its original start).
 async fn instance_id(g: &Graph, master: &str, instance: i64) -> Result<String> {
-    let t = DateTime::from_timestamp(instance, 0).context("bad time")?;
-    let (lo, hi) = (t - Duration::days(1), t + Duration::days(1));
+    let t = Timestamp::from_second(instance).context("bad time")?;
+    let (lo, hi) = (t - SignedDuration::from_hours(24), t + SignedDuration::from_hours(24));
     // Use sync's slot calculation so all-day occurrences have the same key.
     let (_, series) = g.call(Method::GET, &format!("{}/me/events/{master}?$select=isAllDay,originalStartTimeZone", base()), None, None).await?;
-    let list = all(g, format!("{}/me/events/{master}/instances?startDateTime={}&endDateTime={}&$select=id,type,originalStart,start", base(), lo.format("%Y-%m-%dT%H:%M:%SZ"), hi.format("%Y-%m-%dT%H:%M:%SZ"))).await?;
+    let list = all(g, format!("{}/me/events/{master}/instances?startDateTime={}&endDateTime={}&$select=id,type,originalStart,start", base(), lo.strftime("%Y-%m-%dT%H:%M:%SZ"), hi.strftime("%Y-%m-%dT%H:%M:%SZ"))).await?;
     let refs: Vec<&Value> = list.iter().collect();
     let offset = all_day_offset(&refs);
     list.iter()
@@ -772,8 +772,8 @@ pub(crate) async fn set_rule(acct: &Account, paths: &Paths, o: &Object, rule: &s
         range.insert("numberOfOccurrences".into(), json!(n));
         range.remove("endDate");
     } else {
-        let date = split_date(&source, instance)?.pred_opt().context("invalid split date")?;
-        let end = range.get("endDate").and_then(Value::as_str).and_then(|s| s.parse::<NaiveDate>().ok())
+        let date = split_date(&source, instance)?.yesterday().context("invalid split date")?;
+        let end = range.get("endDate").and_then(Value::as_str).and_then(|s| s.parse::<Date>().ok())
             .filter(|_| range.get("type").and_then(Value::as_str) == Some("endDate")).map_or(date, |d| d.min(date));
         range.insert("type".into(), json!("endDate"));
         range.insert("endDate".into(), json!(end.to_string()));
@@ -789,7 +789,7 @@ pub(crate) async fn set_rule(acct: &Account, paths: &Paths, o: &Object, rule: &s
 
 /// Your answer to a meeting Exchange manages (sent to your Microsoft 365
 /// address): Exchange tells the organizer, from that address.
-pub async fn respond(acct: &Account, paths: &Paths, o: &Object, instance: Option<i64>, partstat: &str, response: Option<&str>, propose: Option<(DateTime<Utc>, DateTime<Utc>)>) -> Result<()> {
+pub async fn respond(acct: &Account, paths: &Paths, o: &Object, instance: Option<i64>, partstat: &str, response: Option<&str>, propose: Option<(Timestamp, Timestamp)>) -> Result<()> {
     let g = graph(acct, paths).await?;
     let id = event_id(&g, o, instance).await?;
     let verb = match partstat {
@@ -800,7 +800,7 @@ pub async fn respond(acct: &Account, paths: &Paths, o: &Object, instance: Option
     let mut body = json!({"sendResponse": response.is_some()});
     if let Some(comment) = response { body["comment"] = json!(comment); }
     if let Some((s, e)) = propose {
-        body["proposedNewTime"] = json!({"start": {"dateTime": s.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}, "end": {"dateTime": e.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}});
+        body["proposedNewTime"] = json!({"start": {"dateTime": s.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}, "end": {"dateTime": e.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}});
     }
     g.call(Method::POST, &format!("{}/me/events/{id}/{verb}", base()), Some(&body), None).await?;
     sync(acct, paths).await.map(|_| ())
@@ -826,16 +826,16 @@ pub async fn forward(acct: &Account, paths: &Paths, o: &Object, instance: Option
 
 /// When these people are busy between `from` and `to` (Exchange's
 /// availability): per address, (start, end, status) in UTC.
-pub async fn schedule(acct: &Account, paths: &Paths, who: &[String], from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, Vec<crate::invite::Busy>)>> {
+pub async fn schedule(acct: &Account, paths: &Paths, who: &[String], from: Timestamp, to: Timestamp) -> Result<Vec<(String, Vec<crate::invite::Busy>)>> {
     let g = graph(acct, paths).await?;
-    let f = |t: DateTime<Utc>| json!({"dateTime": t.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"});
+    let f = |t: Timestamp| json!({"dateTime": t.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"});
     let body = json!({"schedules": who, "startTime": f(from), "endTime": f(to), "availabilityViewInterval": 30});
     let (_, v) = g.call(Method::POST, &format!("{}/me/calendar/getSchedule", base()), Some(&body), None).await?;
     let mut out = vec![];
     for s in v["value"].as_array().into_iter().flatten() {
         let mut busy = vec![];
         for i in s["scheduleItems"].as_array().into_iter().flatten() {
-            let t = |x: &Value| NaiveDateTime::parse_from_str(x["dateTime"].as_str().unwrap_or("").split('.').next().unwrap_or(""), "%Y-%m-%dT%H:%M:%S").ok().map(|n| n.and_utc());
+            let t = |x: &Value| DateTime::strptime("%Y-%m-%dT%H:%M:%S", x["dateTime"].as_str().unwrap_or("").split('.').next().unwrap_or("")).ok().and_then(|n| Tz::UTC.resolve(n));
             if let (Some(a), Some(b)) = (t(&i["start"]), t(&i["end"])) {
                 let kind = match i["status"].as_str().unwrap_or("busy") {
                     "free" => continue,
@@ -864,8 +864,8 @@ pub async fn put_ical(acct: &Account, paths: &Paths, cal: &Calendar, root: &Comp
     let ev = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).context("no event")?;
     let occ = calendar::occurrences(
         &[Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() }],
-        Utc::now().with_timezone(&Tz::UTC) - Duration::days(366 * 30),
-        Utc::now().with_timezone(&Tz::UTC) + Duration::days(366 * 30),
+        Tz::UTC.now() - SignedDuration::from_hours(24 * 366 * 30),
+        Tz::UTC.now() + SignedDuration::from_hours(24 * 366 * 30),
     )
     .into_iter()
     .find(|o| o.uid == ev.text("UID"))
@@ -878,10 +878,10 @@ pub async fn put_ical(acct: &Account, paths: &Paths, cal: &Calendar, root: &Comp
         location: occ.location.clone(),
         description: occ.description.clone(),
         all_day: occ.all_day,
-        start: if occ.all_day { occ.start.naive_local() } else { occ.start.with_timezone(&tzv).naive_local() },
+        start: if occ.all_day { occ.start.datetime() } else { occ.start.in_zone(tzv).datetime() },
         end: if occ.all_day {
-            occ.end.date_naive().pred_opt().unwrap_or(occ.start.date_naive()).and_time(chrono::NaiveTime::MIN)
-        } else { occ.end.with_timezone(&tzv).naive_local() },
+            occ.end.date().yesterday().unwrap_or(occ.start.date()).to_datetime(Time::MIN)
+        } else { occ.end.in_zone(tzv).datetime() },
         repeat: Repeat::Never,
         tz: Some(tz),
         ..Default::default()
@@ -1017,11 +1017,11 @@ mod tests {
         assert_eq!(rrule_of(&r).unwrap(), "FREQ=WEEKLY;BYDAY=MO,TH;INTERVAL=2;COUNT=6");
         let m = json!({"pattern": {"type": "relativeMonthly", "interval": 1, "daysOfWeek": ["tuesday"], "index": "last"}, "range": {"type": "endDate", "startDate": "2026-12-01", "endDate": "2027-06-30"}});
         assert_eq!(rrule_of(&m).unwrap(), "FREQ=MONTHLY;BYDAY=-1TU;UNTIL=20270630T235959Z");
-        let back = recurrence_of("FREQ=MONTHLY;BYDAY=-1TU;UNTIL=20270630T235959Z", NaiveDate::from_ymd_opt(2026, 12, 29).unwrap()).unwrap();
+        let back = recurrence_of("FREQ=MONTHLY;BYDAY=-1TU;UNTIL=20270630T235959Z", Date::new(2026, 12, 29).unwrap()).unwrap();
         assert_eq!(back["pattern"]["type"], "relativeMonthly");
         assert_eq!(back["pattern"]["index"], "last");
         assert_eq!(back["range"]["endDate"], "2027-06-30");
-        let w = recurrence_of("FREQ=WEEKLY", NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()).unwrap();
+        let w = recurrence_of("FREQ=WEEKLY", Date::new(2026, 12, 10).unwrap()).unwrap();
         assert_eq!(w["pattern"]["daysOfWeek"][0], "thursday");
     }
 
@@ -1036,11 +1036,11 @@ mod tests {
         });
         for has_structured in [true,false] {
             if !has_structured { e["onlineMeeting"] = Value::Null; }
-            let now = Utc::now();
+            let now = Timestamp::now();
             let root = series_root(&e, &[], now, now);
             let o = Object { id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root.to_string()).unwrap() };
-            let lo = "2026-12-10T00:00:00Z".parse::<DateTime<Utc>>().unwrap().with_timezone(&Tz::UTC);
-            let occ = calendar::occurrences(&[o],lo,lo+Duration::days(1)).pop().unwrap();
+            let lo = Tz::UTC.display("2026-12-10T00:00:00Z".parse().unwrap());
+            let occ = calendar::occurrences(&[o],lo,lo+SignedDuration::from_hours(24)).pop().unwrap();
             assert!(occ.description.contains("2468"));
             assert!(occ.call_details.contains("Passcode: 2468"));
             assert!(!occ.call_details.contains("https://"));
@@ -1068,12 +1068,12 @@ mod tests {
                 {"id":"ref","@odata.type":"#microsoft.graph.referenceAttachment","name":"Online document"}
             ]
         });
-        let lo = "2026-12-10T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let root = series_root(&e, &[], lo, lo + Duration::days(1)).to_string();
+        let lo = "2026-12-10T00:00:00Z".parse::<Timestamp>().unwrap();
+        let root = series_root(&e, &[], lo, lo + SignedDuration::from_hours(24)).to_string();
         assert!(!root.contains("NEVER_CACHE_THIS"));
         let obj = Object { id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root).unwrap() };
-        let start = lo.with_timezone(&Tz::UTC);
-        let occ = calendar::occurrences(&[obj], start, start + Duration::days(1)).pop().unwrap();
+        let start = Tz::UTC.display(lo);
+        let occ = calendar::occurrences(&[obj], start, start + SignedDuration::from_hours(24)).pop().unwrap();
         assert_eq!(occ.exchange_event_id, "event/123");
         let files = occ.exchange_attachments.unwrap();
         assert_eq!(files.len(), 3);
@@ -1131,17 +1131,16 @@ mod tests {
         view.push(json!({"id": "X", "type": "exception", "seriesMasterId": "M", "originalStart": "2026-03-17T17:00:00Z", "subject": "Weekly (moved)",
                          "originalStartTimeZone": "Eastern Standard Time", "originalEndTimeZone": "Eastern Standard Time",
                          "start": {"dateTime": at("2026-03-18", 19), "timeZone": "UTC"}, "end": {"dateTime": at("2026-03-18", 20), "timeZone": "UTC"}}));
-        use chrono::TimeZone;
-        let (lo, hi) = (Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(), Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap());
+        let (lo, hi) = ("2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap(), "2026-06-01T00:00:00Z".parse::<Timestamp>().unwrap());
         let root = series_root(&master, &view, lo, hi);
         let m = root.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_none()).unwrap();
         let st = m.get("DTSTART").unwrap();
         assert_eq!((st.value.as_str(), Component::param(st, "TZID")), ("20260203T130000", Some("America/New_York")));
         assert!(m.get("EXDATE").is_none(), "no occurrence is missing: {root}");
         let obj = Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root };
-        let got: Vec<String> = calendar::occurrences(std::slice::from_ref(&obj), lo.with_timezone(&Tz::UTC), hi.with_timezone(&Tz::UTC))
+        let got: Vec<String> = calendar::occurrences(std::slice::from_ref(&obj), Tz::UTC.display(lo), Tz::UTC.display(hi))
             .iter()
-            .map(|o| o.start.with_timezone(&Utc).format("%m-%d %H").to_string())
+            .map(|o| o.start.instant.strftime("%m-%d %H").to_string())
             .collect();
         assert_eq!(got.len(), 13, "{got:?}");
         assert!(got.contains(&"03-03 18".to_string()) && got.contains(&"03-10 17".to_string()), "local time kept across DST: {got:?}");
@@ -1153,7 +1152,7 @@ mod tests {
     #[test]
     fn all_day_slots_are_dates() {
         let master = json!({"isAllDay": true});
-        let at = |t: &str| slot(&master, &json!({"originalStart": t}), None).map(|k| DateTime::from_timestamp(k, 0).unwrap().format("%Y-%m-%d %H:%M").to_string());
+        let at = |t: &str| slot(&master, &json!({"originalStart": t}), None).map(|k| Timestamp::from_second(k).unwrap().strftime("%Y-%m-%d %H:%M").to_string());
         assert_eq!(at("2026-11-23T08:00:00Z").as_deref(), Some("2026-11-23 00:00"));
         assert_eq!(at("2026-11-22T23:00:00Z").as_deref(), Some("2026-11-23 00:00"));
         assert_eq!(at("2026-11-23T00:00:00Z").as_deref(), Some("2026-11-23 00:00"));
@@ -1163,10 +1162,9 @@ mod tests {
     /// falls on the previous UTC day.
     #[test]
     fn all_day_series_keep_their_dates_in_every_zone() {
-        use chrono::TimeZone;
-        let tuesdays: Vec<NaiveDate> = (0..9).map(|w| NaiveDate::from_ymd_opt(2026, 3, 3).unwrap() + Duration::weeks(w)).collect();
-        let moved = NaiveDate::from_ymd_opt(2026, 3, 17).unwrap();
-        let day = |d: NaiveDate| format!("{}T00:00:00.0000000", d.format("%Y-%m-%d"));
+        let tuesdays: Vec<Date> = (0..9).map(|w| Date::new(2026, 3, 3).unwrap() + SignedDuration::from_hours(168 * w)).collect();
+        let moved = Date::new(2026, 3, 17).unwrap();
+        let day = |d: Date| format!("{}T00:00:00.0000000", d.strftime("%Y-%m-%d"));
         for (windows, iana) in [
             ("UTC", "UTC"),
             ("W. Europe Standard Time", "Europe/Berlin"),
@@ -1175,21 +1173,21 @@ mod tests {
             ("Tonga Standard Time", "Pacific/Tongatapu"),
             ("Line Islands Standard Time", "Pacific/Kiritimati"),
         ] {
-            let z: chrono_tz::Tz = iana.parse().unwrap();
-            let original = |d: NaiveDate| z.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).unwrap().with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let z = calendar::zone(iana);
+            let original = |d: Date| z.strict(d.at(0, 0, 0, 0)).unwrap().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
             let master = json!({
                 "id": "M", "type": "seriesMaster", "subject": "Away", "isAllDay": true,
-                "start": {"dateTime": day(tuesdays[0]), "timeZone": "UTC"}, "end": {"dateTime": day(tuesdays[0] + Duration::days(1)), "timeZone": "UTC"},
+                "start": {"dateTime": day(tuesdays[0]), "timeZone": "UTC"}, "end": {"dateTime": day(tuesdays[0] + SignedDuration::from_hours(24)), "timeZone": "UTC"},
                 "originalStartTimeZone": windows, "originalEndTimeZone": windows,
                 "recurrence": {"pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["tuesday"], "firstDayOfWeek": "sunday"},
                                "range": {"type": "endDate", "startDate": "2026-03-03", "endDate": "2026-04-28"}}
             });
             let exception = json!({"id": "X", "type": "exception", "seriesMasterId": "M", "originalStart": original(moved), "isAllDay": true,
-                                   "start": {"dateTime": day(moved + Duration::days(1)), "timeZone": "UTC"}, "end": {"dateTime": day(moved + Duration::days(2)), "timeZone": "UTC"}});
+                                   "start": {"dateTime": day(moved + SignedDuration::from_hours(24)), "timeZone": "UTC"}, "end": {"dateTime": day(moved + SignedDuration::from_hours(48)), "timeZone": "UTC"}});
             let mut view: Vec<Value> = tuesdays.iter().filter(|d| **d != moved).map(|d| json!({"id": d.to_string(), "type": "occurrence", "seriesMasterId": "M", "originalStart": original(*d), "isAllDay": true,
-                "start": {"dateTime": day(*d), "timeZone": "UTC"}, "end": {"dateTime": day(*d + Duration::days(1)), "timeZone": "UTC"}})).collect();
+                "start": {"dateTime": day(*d), "timeZone": "UTC"}, "end": {"dateTime": day(*d + SignedDuration::from_hours(24)), "timeZone": "UTC"}})).collect();
             view.push(exception.clone());
-            let (lo, hi) = (Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(), Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap());
+            let (lo, hi) = ("2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap(), "2026-06-01T00:00:00Z".parse::<Timestamp>().unwrap());
             // Verify both observed offsets and the series zone as independent date sources.
             for view in [view, vec![exception]] {
                 let root = series_root(&master, &view, lo, hi);
@@ -1199,9 +1197,9 @@ mod tests {
                 if view.len() > 1 {
                     assert!(m.get("EXDATE").is_none(), "{iana}: no Tuesday is missing: {root}");
                     let obj = Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
-                    let got: Vec<String> = calendar::occurrences(std::slice::from_ref(&obj), lo.with_timezone(&Tz::UTC), hi.with_timezone(&Tz::UTC))
+                    let got: Vec<String> = calendar::occurrences(std::slice::from_ref(&obj), Tz::UTC.display(lo), Tz::UTC.display(hi))
                         .iter()
-                        .map(|o| o.start.date_naive().to_string())
+                        .map(|o| o.start.date().to_string())
                         .collect();
                     assert_eq!(got.len(), 9, "{iana}: {got:?}");
                     assert!(got.contains(&"2026-03-18".to_string()) && !got.contains(&"2026-03-17".to_string()), "{iana}: {got:?}");

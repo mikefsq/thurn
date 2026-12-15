@@ -343,7 +343,7 @@ impl AddressBook {
             Editing::Old(_) => format!("<b>{}</b>", glib::markup_escape_text(&card.name())),
             Editing::New(b, _) => format!("<b>New {} in {}</b>", if group { "list" } else { "contact" }, glib::markup_escape_text(&b.name)),
             Editing::Collected(c) => {
-                let when = chrono::DateTime::from_timestamp(c.last, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default();
+                let when = thurn_core::format_local(c.last, "%Y-%m-%d");
                 let mut how = vec![];
                 if c.sent > 0 {
                     how.push(format!("you wrote to them {}", if c.sent == 1 { "once".to_string() } else { format!("{} times", c.sent) }));

@@ -18,10 +18,10 @@ thread_local! {
 fn when(inv: &Invite) -> String {
     match (inv.start, inv.end) {
         (Some(s), Some(e)) if inv.all_day => {
-            let last = (e - chrono::Duration::days(1)).date_naive();
-            if last > s.date_naive() { format!("{} – {}", s.format("%a %-d %b"), last.format("%a %-d %b %Y")) } else { s.format("%a %-d %b %Y, all day").to_string() }
+            let last = e.date().yesterday().unwrap_or(s.date());
+            if last > s.date() { format!("{} – {}", s.strftime("%a %-d %b"), last.strftime("%a %-d %b %Y")) } else { s.strftime("%a %-d %b %Y, all day").to_string() }
         }
-        (Some(s), Some(e)) => format!("{} {}–{}", s.format("%a %-d %b %Y"), s.format("%H:%M"), e.format("%H:%M")),
+        (Some(s), Some(e)) => format!("{} {}–{}", s.strftime("%a %-d %b %Y"), s.strftime("%H:%M"), e.strftime("%H:%M")),
         _ => String::new(),
     }
 }

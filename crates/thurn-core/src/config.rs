@@ -401,6 +401,14 @@ pub struct ComposePrefs {
     /// Hunspell dictionary, such as en_US or de_DE. An empty value uses the system
     /// locale. Set to "off" to disable spell checking.
     pub spell: Option<String>,
+    /// Include the client name in outgoing mail. Omit version and platform.
+    pub user_agent: Option<bool>,
+}
+
+impl ComposePrefs {
+    pub fn user_agent(&self) -> bool {
+        self.user_agent.unwrap_or(true)
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -1028,7 +1036,7 @@ impl Window {
         match self {
             Window::All => None,
             Window::None => Some(i64::MAX),
-            Window::Days(d) => Some(chrono::Utc::now().timestamp() - d as i64 * 86400),
+            Window::Days(d) => Some(jiff::Timestamp::now().as_second() - d as i64 * 86400),
         }
     }
 }

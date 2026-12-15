@@ -1,0 +1,36 @@
+name: Dependency audit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    # New advisories can affect an unchanged lockfile.
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustsec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Cargo.lock against RustSec
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: '0.23.0'
+          SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+        run: |
+          archive="cargo-audit-x86_64-unknown-linux-gnu-v$VERSION"
+          curl -fsSL --retry 3 -o audit.tgz \
+            "https://github.com/RustSec/rustsec/releases/download/cargo-audit/v$VERSION/$archive.tgz"
+          echo "$SHA256  audit.tgz" | sha256sum --check
+          tar -xzf audit.tgz "$archive/cargo-audit"
+          "$archive/cargo-audit" audit --file "$GITHUB_WORKSPACE/Cargo.lock"

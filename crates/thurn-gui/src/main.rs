@@ -431,7 +431,7 @@ impl Gui {
         let upto = self.notified_upto.get();
         let Ok(max) = self.store.max_message_id() else { return };
         if max <= upto { return; }
-        let since = chrono::Utc::now().timestamp() - 86_400;
+        let since = jiff::Timestamp::now().as_second() - 86_400;
         let Ok(new) = self.store.new_inbox_mail(upto, max, since, self.launched, &self.synced_inboxes) else { return };
         self.notified_upto.set(max);
         let Some((id, sender, subject)) = new.first() else { return };
@@ -516,7 +516,7 @@ impl Gui {
             choices.append(&gtk::Label::new(Some("No matching sent copy is available.")));
         }
         for row in copies {
-            let label = gtk::Label::builder().label(format!("{}  ·  {}", chrono_full(row.date), row.recipients))
+            let label = gtk::Label::builder().label(format!("{}  ·  {}", full_date(row.date), row.recipients))
                 .xalign(0.0).max_width_chars(64).ellipsize(gtk::pango::EllipsizeMode::End).build();
             let choice = gtk::Button::builder().child(&label).tooltip_text(&row.subject).build();
             let (gui, pop) = (self.weak.clone(), popover.downgrade());
@@ -1148,7 +1148,7 @@ impl Gui {
         p.address.set_text(&ready.email);
         p.address.set_tooltip_text(Some(&ready.email));
         p.to.set_text(&ready.to);
-        p.date.set_text(&chrono_full(row.date));
+        p.date.set_text(&full_date(row.date));
         p.subject.set_text(&ready.subject);
         let s = ready.body;
         let webkit_html = cfg!(feature = "webkit") && ready.has_html;
@@ -2267,9 +2267,8 @@ pub(crate) struct Pane<'a> {
     pub conversation: bool,
 }
 
-fn chrono_full(ts: i64) -> String {
-    use chrono::{Local, TimeZone};
-    Local.timestamp_opt(ts, 0).single().map(|t| t.format("%a %Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+fn full_date(ts: i64) -> String {
+    thurn_core::format_local(ts, "%a %Y-%m-%d %H:%M")
 }
 
 fn tool_button(icon: &str, label: &str, action: &str, tip: &str) -> gtk::Button {
@@ -2351,7 +2350,7 @@ fn build(
     let (tx, rx) = mpsc::channel();
     let tx = thurn_core::sync::EventSender::notifying(tx, dispatch::wake);
     let store = Store::open(&paths)?;
-    let launched = chrono::Utc::now().timestamp();
+    let launched = jiff::Timestamp::now().as_second();
     let notified_upto = store.max_message_id()?;
     let synced_inboxes = store.synced_inbox_ids()?;
     let connectivity = connectivity::Connectivity::new();
@@ -3481,7 +3480,7 @@ fn build(
                                     'C' => {
                                         let w = g.calendar_window();
                                         let view = std::env::var("THURN_SHOT_CAL").unwrap_or_default();
-                                        let date = std::env::var("THURN_SHOT_DATE").ok().and_then(|d| chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok());
+                                        let date = std::env::var("THURN_SHOT_DATE").ok().and_then(|d| jiff::civil::Date::strptime("%Y-%m-%d", &d).ok());
                                         w.shot_setup(&view, date);
                                         glib::timeout_add_local_once(Duration::from_millis(3500), || {
                                             for w in gtk::Window::list_toplevels() {

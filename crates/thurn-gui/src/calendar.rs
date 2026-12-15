@@ -2,10 +2,10 @@
 
 pub(super) mod reminders;
 use crate::Gui;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil::{Date, DateTime, Time}};
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use thurn_core::calendar::{self as cal, Alert, Calendar, Edit, Object, Occurrence, Repeat, Tz};
+use thurn_core::calendar::{self as cal, Alert, Calendar, CalendarTime, Edit, Object, Occurrence, Repeat, Tz};
 use thurn_core::compose::Addr;
 use thurn_core::config::Config;
 use thurn_core::invite;
@@ -82,7 +82,7 @@ pub struct CalendarWin {
     pub window: gtk::Window,
     gui: Weak<Gui>,
     view: Cell<View>,
-    anchor: Cell<NaiveDate>,
+    anchor: Cell<Date>,
     tz: Cell<Tz>,
     /// [calendar] settings (week start, working hours, defaults).
     prefs: RefCell<thurn_core::config::CalendarPrefs>,
@@ -103,7 +103,7 @@ pub struct CalendarWin {
     toggles: RefCell<Vec<(View, gtk::ToggleButton)>>,
     area: RefCell<Option<gtk::DrawingArea>>,
     hits: RefCell<Vec<Hit>>,
-    days: RefCell<Vec<NaiveDate>>,
+    days: RefCell<Vec<Date>>,
     drag: RefCell<Option<Drag>>,
     ghost: Cell<Option<Ghost>>,
     /// The event popover (or calendar menu) open now: a click anywhere else closes it.
@@ -164,14 +164,14 @@ fn hm() -> &'static str {
 }
 
 /// A time as typed: 14:30, 1430, 2:30 pm, 2:30PM, 2pm, 14.
-fn parse_time(text: &str) -> Option<NaiveTime> {
+fn parse_time(text: &str) -> Option<Time> {
     let t = text.trim().to_ascii_uppercase().replace('.', ":");
     let t = t.replace("A.M", "AM").replace("P.M", "PM");
     // Accept an hour without minutes as a whole-hour time.
     let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
     let t = if !digits.is_empty() && digits.len() <= 2 && !t[digits.len()..].contains(':') { format!("{digits}:00{}", &t[digits.len()..]) } else { t };
     for f in ["%H:%M", "%I:%M %p", "%I:%M%p", "%H%M"] {
-        if let Ok(v) = NaiveTime::parse_from_str(&t, f) {
+        if let Ok(v) = Time::strptime(f, &t) {
             return Some(v);
         }
     }
@@ -179,8 +179,8 @@ fn parse_time(text: &str) -> Option<NaiveTime> {
 }
 
 /// A time field: type a time, or pick one (every 15 minutes) from its menu.
-fn time_field(t: NaiveTime) -> gtk::Entry {
-    let e = gtk::Entry::builder().text(t.format(hm()).to_string()).width_chars(8).max_width_chars(8).build();
+fn time_field(t: Time) -> gtk::Entry {
+    let e = gtk::Entry::builder().text(t.strftime(hm()).to_string()).width_chars(8).max_width_chars(8).build();
     e.set_icon_from_icon_name(gtk::EntryIconPosition::Secondary, Some("pan-down-symbolic"));
     e.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Select a time"));
     // Normalize typed times when focus leaves the field.
@@ -188,7 +188,7 @@ fn time_field(t: NaiveTime) -> gtk::Entry {
     let e2 = e.clone();
     focus.connect_leave(move |_| {
         if let Some(v) = parse_time(&e2.text()) {
-            e2.set_text(&v.format(hm()).to_string());
+            e2.set_text(&v.strftime(hm()).to_string());
         }
     });
     e.add_controller(focus);
@@ -198,10 +198,10 @@ fn time_field(t: NaiveTime) -> gtk::Entry {
         let now = parse_time(&e.text());
         let mut current = None;
         for q in 0..96 {
-            let v = NaiveTime::from_hms_opt(q / 4, (q % 4) * 15, 0).unwrap();
+            let v = Time::new(q / 4, (q % 4) * 15, 0, 0).unwrap();
             let row = gtk::ListBoxRow::new();
-            row.set_child(Some(&gtk::Label::builder().label(v.format(hm()).to_string()).xalign(0.0).margin_start(8).margin_end(8).build()));
-            row.set_widget_name(&v.format(hm()).to_string());
+            row.set_child(Some(&gtk::Label::builder().label(v.strftime(hm()).to_string()).xalign(0.0).margin_start(8).margin_end(8).build()));
+            row.set_widget_name(&v.strftime(hm()).to_string());
             list.append(&row);
             if now.is_some_and(|n| n >= v) {
                 current = Some(row);
@@ -216,7 +216,7 @@ fn time_field(t: NaiveTime) -> gtk::Entry {
         list.connect_row_activated(move |_, row| {
             // Use the same clock format as the visible row.
             if let Some(v) = parse_time(&row.widget_name()) {
-                e2.set_text(&v.format(hm()).to_string());
+                e2.set_text(&v.strftime(hm()).to_string());
             }
             p2.popdown();
         });
@@ -293,9 +293,9 @@ impl CalendarWin {
     }
 
     /// The first day of the week holding `d` (Monday, or Sunday by setting).
-    fn week_start(&self, d: NaiveDate) -> NaiveDate {
+    fn week_start(&self, d: Date) -> Date {
         if self.prefs.borrow().sunday_first() {
-            d - Duration::days(d.weekday().num_days_from_sunday() as i64)
+            d - i64::from(d.weekday().to_sunday_zero_offset()).days()
         } else {
             cal::week_start(d)
         }
@@ -309,15 +309,15 @@ impl CalendarWin {
         v
     }
 
-    fn default_len(&self) -> Duration {
-        Duration::minutes(self.prefs.borrow().default_minutes.unwrap_or(60).max(5))
+    fn default_len(&self) -> SignedDuration {
+        SignedDuration::from_mins(self.prefs.borrow().default_minutes.unwrap_or(60).max(5))
     }
 
-    fn today(&self) -> NaiveDate {
-        Utc::now().with_timezone(&self.tz.get()).date_naive()
+    fn today(&self) -> Date {
+        self.tz.get().now().date()
     }
 
-    fn midnight(&self, d: NaiveDate) -> DateTime<Tz> {
+    fn midnight(&self, d: Date) -> CalendarTime {
         cal::midnight(self.tz.get(), d)
     }
 
@@ -328,8 +328,8 @@ impl CalendarWin {
 
     /// Start a new event at the next whole hour today.
     pub(crate) fn new_event_now(self: &Rc<Self>) {
-        let now = chrono::Local::now().naive_local();
-        let start = now.date().and_hms_opt(now.hour() + u32::from(now.hour() < 23), 0, 0).unwrap_or(now);
+        let now = self.tz.get().now().datetime();
+        let start = now.date().at((now.hour() + 1).min(23), 0, 0, 0);
         self.anchor.set(start.date());
         self.redraw();
         let rect = gtk::gdk::Rectangle::new(self.body.width() / 2, 40, 1, 1);
@@ -519,7 +519,7 @@ impl CalendarWin {
     }
 
     /// Return None to the callback if the recurrence dialog is cancelled.
-    fn repeat_dialog(&self, start: NaiveDate, current: Option<&str>, done: impl Fn(Option<String>) + 'static) {
+    fn repeat_dialog(&self, start: Date, current: Option<&str>, done: impl Fn(Option<String>) + 'static) {
         let done = Rc::new(done);
         let dlg = gtk::Window::builder().title("Custom Repeat").transient_for(&self.window).modal(true).default_width(380).build();
         let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).margin_start(14).margin_end(14).margin_top(14).margin_bottom(14).build();
@@ -532,7 +532,7 @@ impl CalendarWin {
                 "FREQ" => freq = v.to_ascii_uppercase(),
                 "INTERVAL" => interval = v.parse().unwrap_or(1.0),
                 "COUNT" => count = v.parse::<f64>().ok(),
-                "UNTIL" => until = NaiveDate::parse_from_str(&v[..8.min(v.len())], "%Y%m%d").ok(),
+                "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
                 "BYDAY" => byday = v.split(',').map(str::to_string).collect(),
                 "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
                 _ => {}
@@ -546,7 +546,7 @@ impl CalendarWin {
         let every_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         every_row.append(&every);
         every_row.append(&unit);
-        let start_code = DAY_CODES[start.weekday().num_days_from_monday() as usize].0;
+        let start_code = DAY_CODES[start.weekday().to_monday_zero_offset() as usize].0;
         let days_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         days_row.add_css_class("linked");
         let mut day_btns = vec![];
@@ -557,8 +557,8 @@ impl CalendarWin {
             day_btns.push((code, b));
         }
         let nth = ((start.day() - 1) / 7 + 1) as i32;
-        let last_week = start.day() + 7 > start.with_day(1).and_then(|f| f.checked_add_months(chrono::Months::new(1))).map(|n| (n - Duration::days(1)).day()).unwrap_or(31);
-        let by_nth_text = format!("on the {} {}", NTH.iter().find(|(n, _)| *n == if last_week && nth >= 4 { -1 } else { nth }).map(|(_, t)| *t).unwrap_or("first"), DAY_CODES[start.weekday().num_days_from_monday() as usize].1);
+        let last_week = start.day() + 7 > start.days_in_month();
+        let by_nth_text = format!("on the {} {}", NTH.iter().find(|(n, _)| *n == if last_week && nth >= 4 { -1 } else { nth }).map(|(_, t)| *t).unwrap_or("first"), DAY_CODES[start.weekday().to_monday_zero_offset() as usize].1);
         let on_day = gtk::CheckButton::with_label(&format!("on day {}", bymonthday.unwrap_or(start.day() as i64)));
         let on_nth = gtk::CheckButton::with_label(&by_nth_text);
         on_nth.set_group(Some(&on_day));
@@ -573,7 +573,7 @@ impl CalendarWin {
         let end_dd = gtk::DropDown::from_strings(&["Never", "After", "On date"]);
         let times = gtk::SpinButton::with_range(1.0, 999.0, 1.0);
         times.set_value(count.unwrap_or(10.0));
-        let (until_btn, until_cal) = date_time(until.unwrap_or(start + Duration::days(90)).and_time(NaiveTime::MIN)).0;
+        let (until_btn, until_cal) = date_time(until.unwrap_or(start + 90.days()).to_datetime(Time::MIN)).0;
         end_dd.set_selected(if count.is_some() { 1 } else if until.is_some() { 2 } else { 0 });
         let end_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         end_row.append(&end_dd);
@@ -643,7 +643,7 @@ impl CalendarWin {
                     }
                     if on_nth.is_active() {
                         let n = if last_week && nth >= 4 { -1 } else { nth };
-                        parts.push(format!("BYDAY={n}{}", DAY_CODES[start.weekday().num_days_from_monday() as usize].0));
+                        parts.push(format!("BYDAY={n}{}", DAY_CODES[start.weekday().to_monday_zero_offset() as usize].0));
                     } else {
                         parts.push(format!("BYMONTHDAY={}", bymonthday.unwrap_or(start.day() as i64)));
                     }
@@ -654,8 +654,8 @@ impl CalendarWin {
                 1 => parts.push(format!("COUNT={}", times.value() as i64)),
                 2 => {
                     let d = until_cal.date();
-                    if let Some(u) = NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day_of_month() as u32) {
-                        parts.push(format!("UNTIL={}T235959Z", u.format("%Y%m%d")));
+                    if let Some(u) = selected_date(&d) {
+                        parts.push(format!("UNTIL={}T235959Z", u.strftime("%Y%m%d")));
                     }
                 }
                 _ => {}
@@ -720,8 +720,8 @@ impl CalendarWin {
             ));
             text.append(&title);
             if let Some(d) = t.due {
-                let late = !t.done && d.date_naive() < today;
-                let when = if t.due_has_time { d.format(&format!("%a %-d %b {}", hm())).to_string() } else { d.format("%a %-d %b").to_string() };
+                let late = !t.done && d.date() < today;
+                let when = if t.due_has_time { d.strftime(&format!("%a %-d %b {}", hm())).to_string() } else { d.strftime("%a %-d %b").to_string() };
                 let l2 = gtk::Label::builder().xalign(0.0).css_classes(["caption"]).build();
                 l2.set_markup(&if late { format!("<span foreground=\"#e5484d\">due {when}</span>") } else { format!("<span alpha=\"60%\">due {when}</span>") });
                 text.append(&l2);
@@ -834,11 +834,11 @@ impl CalendarWin {
                 let summary = event.text("SUMMARY");
                 let title = if summary.is_empty() { "Untitled event" } else { &summary };
                 let start = event.get("DTSTART").and_then(|p| {
-                    if let Ok(date) = NaiveDate::parse_from_str(&p.value, "%Y%m%d") {
-                        return Some(date.format("%a %-d %b %Y").to_string());
+                    if let Ok(date) = Date::strptime("%Y%m%d", &p.value) {
+                        return Some(date.strftime("%a %-d %b %Y").to_string());
                     }
-                    let at = chrono::DateTime::from_timestamp(cal::when_of(p)?, 0)?;
-                    Some(at.with_timezone(&me.tz.get()).format(&format!("%a %-d %b %Y {} %Z", hm())).to_string())
+                    let at = Timestamp::from_second(cal::when_of(p)?).ok()?;
+                    Some(me.tz.get().display(at).strftime(&format!("%a %-d %b %Y {} %Z", hm())).to_string())
                 });
                 events.push(match start { Some(start) => format!("{title} — {start}"), None => title.to_owned() });
             }
@@ -907,18 +907,18 @@ impl CalendarWin {
     fn print(self: &Rc<Self>) {
         let a = self.anchor.get();
         let (first, last, title) = match self.view.get() {
-            View::Day => (a, a, a.format("%A %-d %B %Y").to_string()),
+            View::Day => (a, a, a.strftime("%A %-d %B %Y").to_string()),
             View::Week => {
                 let s = self.week_start(a);
-                (s, s + Duration::days(6), format!("{} – {}", s.format("%-d %b"), (s + Duration::days(6)).format("%-d %b %Y")))
+                (s, s + 6.days(), format!("{} – {}", s.strftime("%-d %b"), (s + 6.days()).strftime("%-d %b %Y")))
             }
             View::Month | View::Year => {
-                let s = NaiveDate::from_ymd_opt(a.year(), a.month(), 1).unwrap();
-                let e = s.checked_add_months(chrono::Months::new(1)).unwrap() - Duration::days(1);
-                (s, e, a.format("%B %Y").to_string())
+                let s = a.first_of_month();
+                let e = s.last_of_month();
+                (s, e, a.strftime("%B %Y").to_string())
             }
         };
-        let occ = self.between(first, last + Duration::days(1));
+        let occ = self.between(first, last + 1.day());
         let esc = |t: &str| glib::markup_escape_text(t).to_string();
         let mut html = format!(
             "<html><head><meta charset=utf-8><style>body{{font-family:sans-serif;font-size:11pt}} h1{{font-size:16pt}} h2{{font-size:12pt;margin:14px 0 4px;border-bottom:1px solid #999}} td{{padding:2px 10px 2px 0;vertical-align:top}} .t{{color:#555;white-space:nowrap}} .c{{color:#777}}</style></head><body><h1>{}</h1>",
@@ -926,18 +926,18 @@ impl CalendarWin {
         );
         let mut d = first;
         while d <= last {
-            let day: Vec<&Occurrence> = occ.iter().filter(|o| o.start.date_naive() <= d && (o.end > self.midnight(d) || o.start.date_naive() == d)).collect();
+            let day: Vec<&Occurrence> = occ.iter().filter(|o| o.start.date() <= d && (o.end > self.midnight(d) || o.start.date() == d)).collect();
             if !day.is_empty() {
-                html += &format!("<h2>{}</h2><table>", d.format("%A %-d %B"));
+                html += &format!("<h2>{}</h2><table>", d.strftime("%A %-d %B"));
                 for o in day {
-                    let when = if o.all_day { "all day".to_string() } else { format!("{}–{}", o.start.format(hm()), o.end.format(hm())) };
+                    let when = if o.all_day { "all day".to_string() } else { format!("{}–{}", o.start.strftime(hm()), o.end.strftime(hm())) };
                     let cal = self.calendar(o.calendar).map(|c| c.name).unwrap_or_default();
                     let place = if o.location.is_empty() { String::new() } else { format!("<br><span class=c>{}</span>", esc(&o.location)) };
                     html += &format!("<tr><td class=t>{when}</td><td><b>{}</b>{place}</td><td class=c>{}</td></tr>", esc(&o.summary), esc(&cal));
                 }
                 html += "</table>";
             }
-            d += Duration::days(1);
+            d += 1.day();
         }
         html += "</body></html>";
         #[cfg(feature = "webkit")]
@@ -970,9 +970,9 @@ impl CalendarWin {
 
     /// Ask the organizer for another time (this time of a repeating one).
     fn propose_dialog(self: &Rc<Self>, obj: cal::Object, occ: cal::Occurrence) {
-        let fmt = |t: chrono::DateTime<chrono::Local>| t.format("%Y-%m-%d %H:%M").to_string();
-        let start = gtk::Entry::builder().text(fmt(occ.start.with_timezone(&chrono::Local))).build();
-        let end = gtk::Entry::builder().text(fmt(occ.end.with_timezone(&chrono::Local))).build();
+        let fmt = |t: CalendarTime| t.strftime("%Y-%m-%d %H:%M").to_string();
+        let start = gtk::Entry::builder().text(fmt(occ.start.in_zone(Tz::LOCAL))).build();
+        let end = gtk::Entry::builder().text(fmt(occ.end.in_zone(Tz::LOCAL))).build();
         let say = gtk::Entry::builder().placeholder_text("optional").build();
         let mut rows: Vec<(&str, gtk::Widget)> = vec![("Starts", start.clone().upcast()), ("Ends", end.clone().upcast()), ("Comment", say.clone().upcast())];
         let note = if occ.recurring { "For this time only. Your local time." } else { "Your local time." };
@@ -982,8 +982,7 @@ impl CalendarWin {
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };
             let parse = |e: &gtk::Entry| {
-                use chrono::TimeZone;
-                chrono::NaiveDateTime::parse_from_str(e.text().trim(), "%Y-%m-%d %H:%M").ok().and_then(|n| chrono::Local.from_local_datetime(&n).earliest()).map(|t| t.with_timezone(&chrono::Utc))
+                DateTime::strptime("%Y-%m-%d %H:%M", e.text().trim()).ok().and_then(|n| Tz::LOCAL.strict(n))
             };
             let (Some(a), Some(b)) = (parse(&start), parse(&end)) else {
                 gtk::AlertDialog::builder().message("Use times like 2026-12-10 15:00").build().show(Some(&d2));
@@ -1176,7 +1175,7 @@ impl CalendarWin {
     }
 
     /// The occurrences in [from, to) of the calendars shown, in the view's zone.
-    fn between(&self, from: NaiveDate, to: NaiveDate) -> Vec<Occurrence> {
+    fn between(&self, from: Date, to: Date) -> Vec<Occurrence> {
         let hidden = self.hidden.borrow();
         cal::occurrences(&self.objects.borrow(), self.midnight(from), self.midnight(to)).into_iter().filter(|o| !hidden.contains(&o.calendar)).collect()
     }
@@ -1196,7 +1195,7 @@ impl CalendarWin {
         self.chips.borrow_mut().clear();
         let a = self.anchor.get();
         self.mini_quiet.set(true);
-        if let Ok(dt) = glib::DateTime::from_local(a.year(), a.month() as i32, a.day() as i32, 0, 0, 0.0) {
+        if let Ok(dt) = glib::DateTime::from_local(a.year().into(), a.month() as i32, a.day() as i32, 0, 0, 0.0) {
             self.mini.select_day(&dt);
         }
         self.mini_quiet.set(false);
@@ -1211,16 +1210,16 @@ impl CalendarWin {
                 self.year();
             }
             View::Month => {
-                self.title.set_markup(&format!("<big><b>{}</b> {}</big>", a.format("%B"), a.year()));
+                self.title.set_markup(&format!("<big><b>{}</b> {}</big>", a.strftime("%B"), a.year()));
                 self.month();
             }
             View::Week => {
                 let s = self.week_start(a);
-                self.title.set_markup(&format!("<big><b>{}</b> {}</big>", s.format("%B"), s.year()));
-                self.timeline((0..7).map(|i| s + Duration::days(i)).collect());
+                self.title.set_markup(&format!("<big><b>{}</b> {}</big>", s.strftime("%B"), s.year()));
+                self.timeline((0..7).map(|i| s + i.days()).collect());
             }
             View::Day => {
-                self.title.set_markup(&format!("<big><b>{}</b> {}</big>", a.format("%-d %B"), a.format("%Y   %A")));
+                self.title.set_markup(&format!("<big><b>{}</b> {}</big>", a.strftime("%-d %B"), a.strftime("%Y   %A")));
                 self.timeline(vec![a]);
             }
         }
@@ -1229,23 +1228,23 @@ impl CalendarWin {
 
     fn year(self: &Rc<Self>) {
         let y = self.anchor.get().year();
-        let first = NaiveDate::from_ymd_opt(y, 1, 1).unwrap();
-        let occ = self.between(first, NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap());
-        let mut busy: HashSet<NaiveDate> = HashSet::new();
+        let first = Date::new(y, 1, 1).unwrap();
+        let occ = self.between(first, Date::new(y + 1, 1, 1).unwrap());
+        let mut busy: HashSet<Date> = HashSet::new();
         for o in &occ {
-            let mut d = o.start.date_naive();
-            let last = if o.all_day { last_day(o.end) } else { o.end.date_naive() };
+            let mut d = o.start.date();
+            let last = if o.all_day { last_day(o.end) } else { o.end.date() };
             while d <= last && d.year() <= y {
                 busy.insert(d);
-                d += Duration::days(1);
+                d += 1.day();
             }
         }
         let today = self.today();
         let grid = gtk::Grid::builder().row_spacing(18).column_spacing(24).column_homogeneous(true).margin_top(8).margin_start(8).margin_end(8).build();
-        for m in 0..12u32 {
-            let mf = NaiveDate::from_ymd_opt(y, m + 1, 1).unwrap();
+        for m in 0..12i8 {
+            let mf = Date::new(y, m + 1, 1).unwrap();
             let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            let head = gtk::Button::builder().label(mf.format("%B").to_string()).css_classes(["flat", "yearmonth"]).halign(gtk::Align::Start).build();
+            let head = gtk::Button::builder().label(mf.strftime("%B").to_string()).css_classes(["flat", "yearmonth"]).halign(gtk::Align::Start).build();
             let (w, d) = (Rc::downgrade(self), mf);
             head.connect_clicked(move |_| {
                 if let Some(me) = w.upgrade() {
@@ -1261,7 +1260,7 @@ impl CalendarWin {
             }
             let start = self.week_start(mf);
             for n in 0..42 {
-                let d = start + Duration::days(n);
+                let d = start + n.days();
                 if d.month() != m + 1 {
                     continue;
                 }
@@ -1293,9 +1292,9 @@ impl CalendarWin {
 
     fn month(self: &Rc<Self>) {
         let a = self.anchor.get();
-        let first = NaiveDate::from_ymd_opt(a.year(), a.month(), 1).unwrap();
+        let first = a.first_of_month();
         let start = self.week_start(first);
-        let occ = self.between(start, start + Duration::days(42));
+        let occ = self.between(start, start + 42.days());
         let today = self.today();
         let heads = gtk::Box::builder().homogeneous(true).build();
         for d in self.weekday_names(false) {
@@ -1305,17 +1304,17 @@ impl CalendarWin {
         let grid = gtk::Grid::builder().row_homogeneous(true).column_homogeneous(true).hexpand(true).vexpand(true).build();
         grid.add_css_class("calendar-month");
         for n in 0..42 {
-            let day = start + Duration::days(n);
+            let day = start + n.days();
             let cell = gtk::Box::new(gtk::Orientation::Vertical, 1);
             cell.add_css_class("day");
             if day.month() != a.month() {
                 cell.add_css_class("other");
             }
-            if day.weekday().number_from_monday() >= 6 {
+            if day.weekday().to_monday_one_offset() >= 6 {
                 cell.add_css_class("weekend");
             }
             let num = gtk::Label::builder()
-                .label(if day.day() == 1 { day.format("%-d %b").to_string() } else { day.day().to_string() })
+                .label(if day.day() == 1 { day.strftime("%-d %b").to_string() } else { day.day().to_string() })
                 .halign(gtk::Align::End)
                 .css_classes(["daynum"])
                 .build();
@@ -1323,7 +1322,7 @@ impl CalendarWin {
                 num.add_css_class("today");
             }
             cell.append(&num);
-            let mine: Vec<&Occurrence> = occ.iter().filter(|o| o.start.date_naive() <= day && (o.end > self.midnight(day) || o.start.date_naive() == day)).collect();
+            let mine: Vec<&Occurrence> = occ.iter().filter(|o| o.start.date() <= day && (o.end > self.midnight(day) || o.start.date() == day)).collect();
             const SHOWN: usize = 4;
             for o in mine.iter().take(if mine.len() > SHOWN { SHOWN - 1 } else { SHOWN }) {
                 cell.append(&self.chip(o));
@@ -1346,7 +1345,7 @@ impl CalendarWin {
                 if n == 2
                     && let Some(me) = w.upgrade()
                 {
-                    let at = d.and_hms_opt(9, 0, 0).unwrap();
+                    let at = d.at(9, 0, 0, 0);
                     me.new_event(at, at + me.default_len(), false, c2.upcast_ref(), gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1));
                 }
             });
@@ -1357,7 +1356,7 @@ impl CalendarWin {
             let (w, d, c2) = (Rc::downgrade(self), day, cell.clone());
             menu.connect_pressed(move |_, _, x, y| {
                 if let Some(me) = w.upgrade() {
-                    me.slot_menu(c2.upcast_ref(), x, y, d.and_hms_opt(9, 0, 0).unwrap());
+                    me.slot_menu(c2.upcast_ref(), x, y, d.at(9, 0, 0, 0));
                 }
             });
             cell.add_controller(menu);
@@ -1382,7 +1381,7 @@ impl CalendarWin {
         let text = if o.all_day {
             format!("<span foreground=\"{}\">▌</span>{}", hex(&rgba), glib::markup_escape_text(&o.summary))
         } else {
-            format!("<span foreground=\"{}\">●</span> {} <span alpha=\"60%\">{}</span>", hex(&rgba), glib::markup_escape_text(&o.summary), o.start.format(hm()))
+            format!("<span foreground=\"{}\">●</span> {} <span alpha=\"60%\">{}</span>", hex(&rgba), glib::markup_escape_text(&o.summary), o.start.strftime(hm()))
         };
         let l = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
         l.set_markup(&text);
@@ -1398,7 +1397,7 @@ impl CalendarWin {
             }
         });
         if !self.readonly(o.calendar) {
-            let key = format!("{}#{}", o.url, o.start.timestamp());
+            let key = format!("{}#{}", o.url, o.start.instant.as_second());
             self.chips.borrow_mut().insert(key.clone(), o.clone());
             let src = gtk::DragSource::new();
             src.set_actions(gtk::gdk::DragAction::MOVE);
@@ -1418,19 +1417,19 @@ impl CalendarWin {
     }
 
     /// A day (month cell, all-day column) takes dropped events: moved there.
-    fn drop_day(self: &Rc<Self>, w: &impl IsA<gtk::Widget>, day: NaiveDate) {
+    fn drop_day(self: &Rc<Self>, w: &impl IsA<gtk::Widget>, day: Date) {
         let t = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::MOVE);
         let me = Rc::downgrade(self);
         t.connect_drop(move |_, v, _, _| {
             let (Some(me), Ok(text)) = (me.upgrade(), v.get::<String>()) else { return false };
             let Some(key) = text.strip_prefix("thurn-event:") else { return false };
             let Some(o) = me.chips.borrow().get(key).cloned() else { return false };
-            let delta = day - o.start.date_naive();
-            if delta.num_days() == 0 {
+            let delta = day - o.start.date();
+            if delta.is_zero() {
                 return false;
             }
-            let zone = o.tzid.as_deref().map(cal::zone).unwrap_or(o.start.timezone());
-            let shifted = |t: DateTime<Tz>| cal::at_local(zone, t.with_timezone(&zone).naive_local() + delta);
+            let zone = o.tzid.as_deref().map(cal::zone).unwrap_or(o.start.zone);
+            let shifted = |t: CalendarTime| cal::at_local(zone, t.in_zone(zone).datetime() + delta);
             let (Some(s), Some(e)) = (shifted(o.start), shifted(o.end)) else {
                 return false;
             };
@@ -1454,14 +1453,13 @@ impl CalendarWin {
         self.menu(at, x, y, items);
     }
 
-    fn slot_menu(self: &Rc<Self>, at: &gtk::Widget, x: f64, y: f64, when: NaiveDateTime) {
+    fn slot_menu(self: &Rc<Self>, at: &gtk::Widget, x: f64, y: f64, when: DateTime) {
         let mut items: Vec<(&str, MenuAction)> = vec![];
         let (at2, rect) = (at.clone(), gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1));
         items.push(("New Event", Box::new(move |me| me.new_event(when, when + me.default_len(), false, &at2, rect))));
         if let Some(c) = self.copied.borrow().clone() {
             items.push(("Paste", Box::new(move |me| {
-                let at = cal::midnight(me.tz.get(), when.date()) + (when - when.date().and_time(NaiveTime::MIN));
-                me.paste_at(&c, at)
+                if let Some(at) = cal::at_local(me.tz.get(), when) { me.paste_at(&c, at); }
             })));
         }
         self.menu(at, x, y, items);
@@ -1499,7 +1497,7 @@ impl CalendarWin {
     }
 
     /// A copy of an event at another time (timed: that time; all-day: that day).
-    fn paste_at(self: &Rc<Self>, o: &Occurrence, at: DateTime<Tz>) {
+    fn paste_at(self: &Rc<Self>, o: &Occurrence, at: CalendarTime) {
         let Some(g) = self.gui() else { return };
         let calendar = match self.calendar(o.calendar).filter(|c| !c.readonly) {
             Some(c) => c,
@@ -1512,11 +1510,11 @@ impl CalendarWin {
         let tzv = o.tzid.as_deref().map(cal::zone).unwrap_or(self.tz.get());
         let len = o.end - o.start;
         let (start, end) = if o.all_day {
-            let d = at.date_naive();
-            let days = last_day(o.end) - o.start.date_naive();
-            (d.and_time(NaiveTime::MIN), (d + days).and_time(NaiveTime::MIN))
+            let d = at.date();
+            let days = last_day(o.end) - o.start.date();
+            (d.to_datetime(Time::MIN), (d + days).to_datetime(Time::MIN))
         } else {
-            (at.with_timezone(&tzv).naive_local(), (at + len).with_timezone(&tzv).naive_local())
+            (at.in_zone(tzv).datetime(), (at + len).in_zone(tzv).datetime())
         };
         let edit = Edit {
             summary: o.summary.clone(),
@@ -1552,17 +1550,17 @@ impl CalendarWin {
             .filter(|o| o.ical.children_named("VEVENT").any(|e| ["SUMMARY", "LOCATION", "DESCRIPTION"].iter().any(|k| e.text(k).to_lowercase().contains(q))))
             .cloned()
             .collect();
-        let mut occ = cal::occurrences(&matching, self.midnight(t - Duration::days(3653)), self.midnight(t + Duration::days(3653)));
+        let mut occ = cal::occurrences(&matching, self.midnight(t - 3653.days()), self.midnight(t + 3653.days()));
         // List upcoming matches first, followed by past matches in reverse date order.
         let now = self.midnight(t);
-        occ.sort_by_key(|o| if o.end >= now { (0, o.start.timestamp()) } else { (1, -o.start.timestamp()) });
+        occ.sort_by_key(|o| if o.end >= now { (0, o.start.instant.as_second()) } else { (1, -o.start.instant.as_second()) });
         occ.truncate(400);
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::None);
         let mut seen = HashSet::new();
         let mut n = 0;
         for o in occ.iter().filter(|o| [&o.summary, &o.location, &o.description].iter().any(|s| s.to_lowercase().contains(q))) {
-            if !seen.insert((o.uid.clone(), o.start.date_naive())) {
+            if !seen.insert((o.uid.clone(), o.start.date())) {
                 continue;
             }
             n += 1;
@@ -1570,8 +1568,8 @@ impl CalendarWin {
             row.set_margin_top(4);
             row.set_margin_bottom(4);
             row.set_margin_start(8);
-            let when = gtk::Label::builder().label(o.start.format("%a %-d %b %Y").to_string()).width_chars(16).xalign(0.0).css_classes(["dim"]).build();
-            let time = gtk::Label::builder().label(if o.all_day { "all-day".into() } else { o.start.format(hm()).to_string() }).width_chars(7).xalign(0.0).css_classes(["dim"]).build();
+            let when = gtk::Label::builder().label(o.start.strftime("%a %-d %b %Y").to_string()).width_chars(16).xalign(0.0).css_classes(["dim"]).build();
+            let time = gtk::Label::builder().label(if o.all_day { "all-day".into() } else { o.start.strftime(hm()).to_string() }).width_chars(7).xalign(0.0).css_classes(["dim"]).build();
             let title = gtk::Label::builder().xalign(0.0).hexpand(true).build();
             title.set_markup(&format!(
                 "<span foreground=\"{}\">●</span> {}{}",
@@ -1584,7 +1582,7 @@ impl CalendarWin {
             row.append(&title);
             let r = gtk::ListBoxRow::new();
             r.set_child(Some(&row));
-            let (w, d) = (Rc::downgrade(self), o.start.date_naive());
+            let (w, d) = (Rc::downgrade(self), o.start.date());
             let click = gtk::GestureClick::new();
             click.connect_released(move |_, _, _, _| {
                 if let Some(me) = w.upgrade() {
@@ -1605,9 +1603,9 @@ impl CalendarWin {
     }
 
 
-    fn timeline(self: &Rc<Self>, days: Vec<NaiveDate>) {
+    fn timeline(self: &Rc<Self>, days: Vec<Date>) {
         let first = days[0];
-        let after = *days.last().unwrap() + Duration::days(1);
+        let after = *days.last().unwrap() + 1.day();
         let occ = self.between(first, after);
         let today = self.today();
         // Match the header gutter and column widths to the time grid.
@@ -1622,7 +1620,7 @@ impl CalendarWin {
         allday.append(&allday_days);
         for d in &days {
             let l = gtk::Label::builder().hexpand(true).build();
-            let wd = d.format("%a").to_string();
+            let wd = d.strftime("%a").to_string();
             l.set_markup(&if *d == today {
                 format!("{wd} <span background=\"#e5484d\" foreground=\"white\"><b> {} </b></span>", d.day())
             } else {
@@ -1632,7 +1630,7 @@ impl CalendarWin {
             let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
             col.set_hexpand(true);
             col.set_size_request(-1, 20);
-            for o in occ.iter().filter(|o| o.all_day && o.start.date_naive() <= *d && o.end > self.midnight(*d)) {
+            for o in occ.iter().filter(|o| o.all_day && o.start.date() <= *d && o.end > self.midnight(*d)) {
                 col.append(&self.chip(o));
             }
             self.drop_day(&col, *d);
@@ -1676,7 +1674,7 @@ impl CalendarWin {
             if n == 2 && me.hit(x, y).is_none() && x > GUTTER {
                 let (day, mins) = me.slot(x, y);
                 let d = me.days.borrow()[day];
-                let at = d.and_time(NaiveTime::MIN) + Duration::minutes(mins / 30 * 30);
+                let at = d.to_datetime(Time::MIN) + SignedDuration::from_mins(mins / 30 * 30);
                 let Some(a) = me.area.borrow().clone() else { return };
                 me.new_event(at, at + me.default_len(), false, a.upcast_ref(), gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1));
             }
@@ -1693,7 +1691,7 @@ impl CalendarWin {
                 None if x > GUTTER => {
                     let (day, mins) = me.slot(x, y);
                     let d = me.days.borrow()[day];
-                    me.slot_menu(a.upcast_ref(), x, y, d.and_time(NaiveTime::MIN) + Duration::minutes(mins / 30 * 30));
+                    me.slot_menu(a.upcast_ref(), x, y, d.to_datetime(Time::MIN) + SignedDuration::from_mins(mins / 30 * 30));
                 }
                 None => {}
             }
@@ -1754,7 +1752,7 @@ impl CalendarWin {
             Some((r, o)) if y > r.1 + r.3 - 6.0 => Some(Drag::Resize { occ: o }),
             Some((_, o)) => {
                 let (_, at) = self.slot(x, y);
-                let start = wall_minutes(o.start, o.start.date_naive());
+                let start = wall_minutes(o.start, o.start.date());
                 Some(Drag::Move { occ: o, grab: at - start })
             }
             None if x > GUTTER => {
@@ -1774,12 +1772,12 @@ impl CalendarWin {
         let days = self.days.borrow().clone();
         let g = match d {
             Drag::Move { occ, grab } => {
-                let len = (occ.end.naive_local() - occ.start.naive_local()).num_minutes().max(SNAP);
+                let len = occ.end.datetime().duration_since(occ.start.datetime()).as_mins().max(SNAP);
                 let start = ((at - grab).clamp(0, 24 * 60 - SNAP)) / SNAP * SNAP;
                 Ghost { day, start, end: start + len }
             }
             Drag::Resize { occ } => {
-                let d0 = occ.start.date_naive();
+                let d0 = occ.start.date();
                 let col = days.iter().position(|x| *x == d0).unwrap_or(0);
                 let start = wall_minutes(occ.start, d0);
                 Ghost { day: col, start, end: (at + SNAP).max(start + SNAP) }
@@ -1809,15 +1807,15 @@ impl CalendarWin {
         let (Some(drag), Some(g)) = (drag, ghost) else { return };
         let day = self.days.borrow()[g.day];
         let tz = self.tz.get();
-        let at = |m: i64| cal::at_local(tz, day.and_time(NaiveTime::MIN) + Duration::minutes(m));
+        let at = |m: i64| cal::at_local(tz, day.to_datetime(Time::MIN) + SignedDuration::from_mins(m));
         let rect = {
             let colw = (area.width() as f64 - GUTTER) / self.days.borrow().len() as f64;
             gtk::gdk::Rectangle::new((GUTTER + g.day as f64 * colw) as i32, (g.start as f64 / 60.0 * HOUR) as i32, colw as i32, ((g.end - g.start) as f64 / 60.0 * HOUR) as i32)
         };
         match drag {
             Drag::Create { .. } => {
-                let s = day.and_time(NaiveTime::MIN) + Duration::minutes(g.start);
-                let e = day.and_time(NaiveTime::MIN) + Duration::minutes(g.end.max(g.start + 30));
+                let s = day.to_datetime(Time::MIN) + SignedDuration::from_mins(g.start);
+                let e = day.to_datetime(Time::MIN) + SignedDuration::from_mins(g.end.max(g.start + 30));
                 self.new_event(s, e, false, area.upcast_ref(), rect);
             }
             Drag::Move { occ, .. } => {
@@ -1834,7 +1832,7 @@ impl CalendarWin {
     }
 
     /// Ask which recurrence slots to update before committing a drag.
-    fn reschedule(self: &Rc<Self>, occ: &Occurrence, start: DateTime<Tz>, end: DateTime<Tz>) {
+    fn reschedule(self: &Rc<Self>, occ: &Occurrence, start: CalendarTime, end: CalendarTime) {
         if start == occ.start && end == occ.end {
             return;
         }
@@ -1845,9 +1843,9 @@ impl CalendarWin {
         let ez = occ.tzid.clone();
         let tzv = ez.as_deref().map(cal::zone).unwrap_or(self.tz.get());
         let (s_n, e_n) = if occ.all_day {
-            (start.date_naive().and_time(NaiveTime::MIN), last_day(end).max(start.date_naive()).and_time(NaiveTime::MIN))
+            (start.date().to_datetime(Time::MIN), last_day(end).max(start.date()).to_datetime(Time::MIN))
         } else {
-            (start.with_timezone(&tzv).naive_local(), end.with_timezone(&tzv).naive_local())
+            (start.in_zone(tzv).datetime(), end.in_zone(tzv).datetime())
         };
         let edit = Edit {
             summary: occ.summary.clone(),
@@ -1886,10 +1884,10 @@ impl CalendarWin {
                     thurn_core::send::block_on(cal::update_following(&acct, &paths, &calendar, &obj, &occ2, &edit)).map(|_| format!("Moved {name} (from this time on)")).map_err(|e| format!("{e:#}"))
                 }),
                 Ok(3) => {
-                    let wall = |t: DateTime<Tz>| t.with_timezone(&tzv).naive_local();
-                    let delta = wall(start) - wall(occ2.start);
-                    let duration = wall(end) - wall(start);
-                    let len = (duration != wall(occ2.end) - wall(occ2.start)).then_some(duration);
+                    let wall = |t: CalendarTime| t.in_zone(tzv).datetime();
+                    let delta = wall(start).duration_since(wall(occ2.start));
+                    let duration = wall(end).duration_since(wall(start));
+                    let len = (duration != wall(occ2.end).duration_since(wall(occ2.start))).then_some(duration);
                     let uid = occ2.uid.clone();
                     me.run("Saving", move || {
                         thurn_core::send::block_on(cal::shift_series(&acct, &paths, &calendar, &obj, &uid, delta, len)).map(|_| format!("Moved {name} (every time)")).map_err(|e| format!("{e:#}"))
@@ -1924,7 +1922,7 @@ impl CalendarWin {
         let (r, g, b) = (fg.red() as f64, fg.green() as f64, fg.blue() as f64);
         let colw = (width - GUTTER) / days.len() as f64;
         for (i, d) in days.iter().enumerate() {
-            if days.len() > 1 && d.weekday().number_from_monday() >= 6 {
+            if days.len() > 1 && d.weekday().to_monday_one_offset() >= 6 {
                 cr.set_source_rgba(r, g, b, 0.035);
                 cr.rectangle(GUTTER + i as f64 * colw, 0.0, colw, 24.0 * HOUR);
                 let _ = cr.fill();
@@ -1950,7 +1948,7 @@ impl CalendarWin {
                 cr.set_source_rgba(r, g, b, 0.55);
                 let layout = area.create_pango_layout(None);
                 let label = if TWELVE.with(Cell::get) {
-                    NaiveTime::from_hms_opt(h as u32, 0, 0).map(|t| t.format("%-I %p").to_string()).unwrap_or_default()
+                    Time::new(h as i8, 0, 0, 0).ok().map(|t| t.strftime("%-I %p").to_string()).unwrap_or_default()
                 } else {
                     format!("{h:02}:00")
                 };
@@ -1970,7 +1968,7 @@ impl CalendarWin {
         let mut hits = vec![];
         for (i, d) in days.iter().enumerate() {
             let day0 = self.midnight(*d);
-            let day1 = self.midnight(*d + Duration::days(1));
+            let day1 = self.midnight(*d + 1.day());
             // Use separate lanes for overlapping events on the same day.
             let parts: Vec<&Occurrence> = timed.iter().filter(|o| o.start < day1 && (o.end > day0 || o.start >= day0)).collect();
             let spans: Vec<(i64, i64)> = parts.iter().map(|o| (wall_minutes(o.start.max(day0), *d), wall_minutes(o.end.min(day1), *d))).collect();
@@ -1995,10 +1993,10 @@ impl CalendarWin {
                 let layout = area.create_pango_layout(None);
                 let title = glib::markup_escape_text(&o.summary);
                 if h < 30.0 {
-                    layout.set_markup(&format!("<small><b>{title}</b> {}</small>", o.start.format(hm())));
+                    layout.set_markup(&format!("<small><b>{title}</b> {}</small>", o.start.strftime(hm())));
                 } else {
                     let line3 = if o.location.is_empty() { String::new() } else { format!("\n<small>{}</small>", glib::markup_escape_text(&o.location)) };
-                    layout.set_markup(&format!("<small><b>{title}</b></small>\n<small>{}</small>{line3}", o.start.format(hm())));
+                    layout.set_markup(&format!("<small><b>{title}</b></small>\n<small>{}</small>{line3}", o.start.strftime(hm())));
                 }
                 layout.set_width(((w - 9.0) * gtk::pango::SCALE as f64) as i32);
                 layout.set_wrap(gtk::pango::WrapMode::WordChar);
@@ -2030,9 +2028,10 @@ impl CalendarWin {
             cr.move_to(x + 7.0, y + 2.0);
             pangocairo::functions::show_layout(cr, &layout);
         }
-        let now = Utc::now().with_timezone(&self.tz.get());
-        if let Some(i) = days.iter().position(|d| *d == now.date_naive()) {
-            let y = (now.hour() as f64 + now.minute() as f64 / 60.0) * HOUR;
+        let now = self.tz.get().now();
+        if let Some(i) = days.iter().position(|d| *d == now.date()) {
+            let time = now.datetime();
+            let y = (time.hour() as f64 + time.minute() as f64 / 60.0) * HOUR;
             cr.set_source_rgba(0.9, 0.28, 0.3, 1.0);
             cr.set_line_width(1.5);
             cr.move_to(GUTTER, y);
@@ -2041,7 +2040,7 @@ impl CalendarWin {
             cr.arc(GUTTER + i as f64 * colw, y, 4.0, 0.0, 2.0 * std::f64::consts::PI);
             let _ = cr.fill();
             let layout = area.create_pango_layout(None);
-            layout.set_markup(&format!("<small><b>{}</b></small>", now.format(hm())));
+            layout.set_markup(&format!("<small><b>{}</b></small>", now.strftime(hm())));
             let (_, lh) = layout.pixel_size();
             cr.move_to(6.0, y - lh as f64 / 2.0);
             pangocairo::functions::show_layout(cr, &layout);
@@ -2056,19 +2055,16 @@ impl CalendarWin {
     fn step(self: &Rc<Self>, dir: i64) {
         let a = self.anchor.get();
         self.anchor.set(match self.view.get() {
-            View::Day => a + Duration::days(dir),
-            View::Week => a + Duration::days(7 * dir),
-            View::Month => {
-                let m = a.year() * 12 + a.month0() as i32 + dir as i32;
-                NaiveDate::from_ymd_opt(m.div_euclid(12), m.rem_euclid(12) as u32 + 1, 1).unwrap()
-            }
-            View::Year => NaiveDate::from_ymd_opt(a.year() + dir as i32, 1, 1).unwrap(),
+            View::Day => a + dir.days(),
+            View::Week => a + dir.weeks(),
+            View::Month => a.first_of_month() + dir.months(),
+            View::Year => a.first_of_year() + dir.years(),
         });
         self.redraw();
     }
 
     /// (Screenshots) a view, a day, a zone, a search, an open event.
-    pub fn shot_setup(self: &Rc<Self>, view: &str, date: Option<NaiveDate>) {
+    pub fn shot_setup(self: &Rc<Self>, view: &str, date: Option<Date>) {
         if let Some(d) = date {
             self.anchor.set(d);
         }
@@ -2187,7 +2183,7 @@ impl CalendarWin {
     }
 
 
-    fn new_event(self: &Rc<Self>, start: NaiveDateTime, end: NaiveDateTime, all_day: bool, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
+    fn new_event(self: &Rc<Self>, start: DateTime, end: DateTime, all_day: bool, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
         if !self.cals.borrow().iter().any(|c| !c.readonly && c.has_events()) {
             gtk::AlertDialog::builder().message("No calendar to add to").detail("Choose + Calendar and select On this computer, or enable a calendar account.").build().show(Some(&self.window));
             return;
@@ -2201,14 +2197,14 @@ impl CalendarWin {
         let Some(obj) = self.objects.borrow().iter().find(|x| x.url == o.url).cloned() else { return };
         // Show the event's own local time alongside the editor's zone selector.
         let tzv = o.tzid.as_deref().map(cal::zone).unwrap_or(self.tz.get());
-        let (s, e) = (o.start.with_timezone(&tzv), o.end.with_timezone(&tzv));
-        let end = if o.all_day { last_day(e).and_time(NaiveTime::MIN) } else { e.naive_local() };
+        let (s, e) = (o.start.in_zone(tzv), o.end.in_zone(tzv));
+        let end = if o.all_day { last_day(e).to_datetime(Time::MIN) } else { e.datetime() };
         let edit = Edit {
             summary: o.summary.clone(),
             location: o.location.clone(),
             description: o.description.clone(),
             all_day: o.all_day,
-            start: s.naive_local(),
+            start: s.datetime(),
             end,
             repeat: if o.recurring && o.rrule.is_none() { Repeat::Keep } else { Repeat::of(o.rrule.as_deref()) },
             tz: o.tzid.clone().or_else(|| self.tz_name()),
@@ -2419,7 +2415,7 @@ impl CalendarWin {
                     return;
                 }
                 let d = sdc.date();
-                let start = NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day_of_month() as u32).unwrap_or_else(|| me.today());
+                let start = selected_date(&d).unwrap_or_else(|| me.today());
                 let (r3, l3, dd2, prev2) = (r2.clone(), l2.clone(), dd.clone(), prev.clone());
                 let current = r2.borrow().clone();
                 me.repeat_dialog(start, current.as_deref(), move |chosen| match chosen {
@@ -2741,12 +2737,12 @@ impl CalendarWin {
             move || -> Result<Edit, String> {
                 let day = |c: &gtk::Calendar| {
                     let d = c.date();
-                    NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day_of_month() as u32).ok_or("bad date".to_string())
+                    selected_date(&d).ok_or("bad date".to_string())
                 };
-                let time = |t: &gtk::Entry| parse_time(&t.text()).ok_or_else(|| format!("{}: give a time like {}", t.text(), NaiveTime::from_hms_opt(14, 30, 0).unwrap().format(hm())));
+                let time = |t: &gtk::Entry| parse_time(&t.text()).ok_or_else(|| format!("{}: give a time like {}", t.text(), Time::new(14, 30, 0, 0).unwrap().strftime(hm())));
                 let ad = all_day.is_active();
-                let s = day(&sdc)?.and_time(if ad { NaiveTime::MIN } else { time(&st)? });
-                let en = day(&edc)?.and_time(if ad { NaiveTime::MIN } else { time(&et)? });
+                let s = day(&sdc)?.to_datetime(if ad { Time::MIN } else { time(&st)? });
+                let en = day(&edc)?.to_datetime(if ad { Time::MIN } else { time(&et)? });
                 if en < s {
                     return Err("it ends before it starts".into());
                 }
@@ -3045,20 +3041,24 @@ fn identities(cfg: &Config) -> Vec<(String, Addr)> {
         .collect()
 }
 
+pub(crate) fn selected_date(d: &glib::DateTime) -> Option<Date> {
+    Date::new(d.year().try_into().ok()?, d.month().try_into().ok()?, d.day_of_month().try_into().ok()?).ok()
+}
+
 /// A date button (with a calendar to pick from) and a time entry.
-fn date_time(t: NaiveDateTime) -> ((gtk::MenuButton, gtk::Calendar), gtk::Entry) {
+fn date_time(t: DateTime) -> ((gtk::MenuButton, gtk::Calendar), gtk::Entry) {
     let c = gtk::Calendar::new();
-    if let Ok(dt) = glib::DateTime::from_local(t.year(), t.month() as i32, t.day() as i32, 0, 0, 0.0) {
+    if let Ok(dt) = glib::DateTime::from_local(t.year().into(), t.month() as i32, t.day() as i32, 0, 0, 0.0) {
         c.select_day(&dt);
     }
     let pop = gtk::Popover::new();
     pop.set_child(Some(&c));
-    let b = gtk::MenuButton::builder().label(t.format("%a %-d %b %Y").to_string()).popover(&pop).build();
+    let b = gtk::MenuButton::builder().label(t.strftime("%a %-d %b %Y").to_string()).popover(&pop).build();
     let (b2, p2) = (b.clone(), pop.clone());
     c.connect_day_selected(move |c| {
         let d = c.date();
-        if let Some(n) = NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day_of_month() as u32) {
-            b2.set_label(&n.format("%a %-d %b %Y").to_string());
+        if let Some(n) = selected_date(&d) {
+            b2.set_label(&n.strftime("%a %-d %b %Y").to_string());
         }
         p2.popdown();
     });
@@ -3076,13 +3076,13 @@ fn rounded(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.close_path();
 }
 
-fn last_day(exclusive_end: DateTime<Tz>) -> NaiveDate {
-    let end = exclusive_end.date_naive();
-    end.pred_opt().unwrap_or(end)
+fn last_day(exclusive_end: CalendarTime) -> Date {
+    let end = exclusive_end.date();
+    end.yesterday().unwrap_or(end)
 }
 
-fn wall_minutes(at: DateTime<Tz>, day: NaiveDate) -> i64 {
-    (at.naive_local() - day.and_time(NaiveTime::MIN)).num_minutes()
+fn wall_minutes(at: CalendarTime, day: Date) -> i64 {
+    at.datetime().duration_since(day.to_datetime(Time::MIN)).as_mins()
 }
 
 /// Assign overlapping timed events to lanes using minutes since midnight.
@@ -3124,9 +3124,9 @@ fn day_layout(spans: &[(i64, i64)]) -> Vec<(usize, i64, i64, usize, usize)> {
 fn describe(o: &Occurrence) -> String {
     let when = if o.all_day {
         let last = last_day(o.end);
-        if last > o.start.date_naive() { format!("{} – {}", o.start.format("%a %-d %b"), last.format("%a %-d %b")) } else { format!("{} (all day)", o.start.format("%a %-d %b")) }
+        if last > o.start.date() { format!("{} – {}", o.start.strftime("%a %-d %b"), last.strftime("%a %-d %b")) } else { format!("{} (all day)", o.start.strftime("%a %-d %b")) }
     } else {
-        format!("{} {}–{}", o.start.format("%a %-d %b"), o.start.format(hm()), o.end.format(hm()))
+        format!("{} {}–{}", o.start.strftime("%a %-d %b"), o.start.strftime(hm()), o.end.strftime(hm()))
     };
     let mut s = format!("{}\n{when}", o.summary);
     if !o.location.is_empty() {
@@ -3275,7 +3275,7 @@ impl Gui {
             window: window.clone(),
             gui: Rc::downgrade(self),
             view: Cell::new(View::Week),
-            anchor: Cell::new(Utc::now().with_timezone(&Tz::LOCAL).date_naive()),
+            anchor: Cell::new(Tz::LOCAL.now().date()),
             tz: Cell::new(Tz::LOCAL),
             prefs: RefCell::new(prefs),
             zone_selector: zone_dd.clone(),
@@ -3388,9 +3388,9 @@ impl Gui {
         add.connect_clicked(move |b| {
             if let Some(me) = w.upgrade() {
                 let d = me.anchor.get();
-                let now = Utc::now().with_timezone(&me.tz.get());
-                let hour = if d == now.date_naive() { (now.hour() + 1).min(23) } else { 9 };
-                let at = d.and_hms_opt(hour, 0, 0).unwrap();
+                let now = me.tz.get().now();
+                let hour = if d == now.date() { (now.datetime().hour() + 1).min(23) } else { 9 };
+                let at = d.at(hour, 0, 0, 0);
                 me.new_event(at, at + me.default_len(), false, b.upcast_ref(), gtk::gdk::Rectangle::new(0, 0, b.width(), b.height()));
             }
         });
@@ -3413,7 +3413,7 @@ impl Gui {
                 return;
             }
             let d = c.date();
-            if let Some(n) = NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day_of_month() as u32) {
+            if let Some(n) = selected_date(&d) {
                 me.anchor.set(n);
                 me.redraw();
             }
@@ -3471,7 +3471,7 @@ impl Gui {
                 Key::m => bm.set_active(true),
                 Key::y => by.set_active(true),
                 Key::n => {
-                    let at = me.anchor.get().and_hms_opt(9, 0, 0).unwrap();
+                    let at = me.anchor.get().at(9, 0, 0, 0);
                     let a: gtk::Widget = me.area.borrow().clone().map(|a| a.upcast()).unwrap_or_else(|| me.body.clone().upcast());
                     me.new_event(at, at + me.default_len(), false, &a, gtk::gdk::Rectangle::new(60, (9.0 * HOUR) as i32, 100, HOUR as i32));
                 }
@@ -3680,11 +3680,11 @@ mod time_tests {
     fn displayed_calendar_days_across_dst() {
         let tz = cal::zone("America/Los_Angeles");
         for day in [(2026, 3, 8), (2026, 11, 1)] {
-            let date = NaiveDate::from_ymd_opt(day.0, day.1, day.2).unwrap();
-            let end = cal::midnight(tz, date.succ_opt().unwrap());
+            let date = Date::new(day.0, day.1, day.2).unwrap();
+            let end = cal::midnight(tz, date.tomorrow().unwrap());
             assert_eq!(last_day(end), date);
             assert_eq!(wall_minutes(end, date), 1440);
-            let noon = cal::at_local(tz, date.and_hms_opt(12, 0, 0).unwrap()).unwrap();
+            let noon = cal::at_local(tz, date.at(12, 0, 0, 0)).unwrap();
             assert_eq!(wall_minutes(noon, date), 720);
         }
     }
@@ -3705,7 +3705,7 @@ mod time_tests {
 
     #[test]
     fn typed_times() {
-        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0);
+        let t = |h, m| Time::new(h, m, 0, 0).ok();
         for (s, want) in [("14:30", t(14, 30)), ("1430", t(14, 30)), ("2:30 pm", t(14, 30)), ("2:30PM", t(14, 30)), ("2pm", t(14, 0)), ("12 am", t(0, 0)), ("9", t(9, 0)), ("9.15", t(9, 15)), ("nope", None)] {
             assert_eq!(parse_time(s), want, "{s}");
         }

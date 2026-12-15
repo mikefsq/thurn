@@ -259,7 +259,7 @@ fn post_token(cfg: &OAuthCfg, mut form: Vec<(&str, String)>) -> Result<Token> {
         client_id: None,
         access_token: r.access_token.context("no access_token in response")?,
         refresh_token: r.refresh_token.unwrap_or_default(),
-        expires_at: chrono::Utc::now().timestamp() + r.expires_in.unwrap_or(3600),
+        expires_at: jiff::Timestamp::now().as_second() + r.expires_in.unwrap_or(3600),
     })
 }
 
@@ -529,7 +529,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
             .collect();
         let cache = paths.tokens().join(format!("{}.graph-{tag}.json", acct.name));
         if let Ok(t) = load(&cache)
-            && t.expires_at > chrono::Utc::now().timestamp() + 120
+            && t.expires_at > jiff::Timestamp::now().as_second() + 120
         {
             return Ok(t.access_token);
         }
@@ -587,7 +587,7 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
         let tok = load(&path).with_context(|| format!("no OAuth token for {}: sign in (Account Settings, or `thurn-cli auth {}`)", acct.name, acct.name))?;
         let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
         anyhow::ensure!(fastmail == tok.client_id.is_some(), "sign in again with the configured provider");
-        if tok.expires_at > chrono::Utc::now().timestamp() + 120 && rejected.as_ref() != Some(&tok.access_token) {
+        if tok.expires_at > jiff::Timestamp::now().as_second() + 120 && rejected.as_ref() != Some(&tok.access_token) {
             return Ok(tok.access_token);
         }
         let mut cfg = oauth_cfg(&acct)?;

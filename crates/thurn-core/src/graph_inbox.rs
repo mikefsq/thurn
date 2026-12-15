@@ -410,9 +410,7 @@ pub(crate) async fn search(acct: &Account, paths: &Paths, words: &[String]) -> R
 }
 
 fn timestamp(v: &Value) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(v.as_str()?)
-        .ok()
-        .map(|dt| dt.timestamp())
+    Some(v.as_str()?.parse::<jiff::Timestamp>().ok()?.as_second())
 }
 
 fn address(v: &Value) -> String {
@@ -1185,6 +1183,13 @@ pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_timestamps_preserve_offsets_and_drop_fractional_seconds() {
+        let utc = timestamp(&Value::from("2026-12-01T00:00:00Z")).unwrap();
+        assert_eq!(timestamp(&Value::from("2026-11-30T16:00:00.9876543-08:00")), Some(utc));
+        assert_eq!(timestamp(&Value::from("invalid")), None);
+    }
 
     #[test]
     fn graph_polling_keeps_independent_deadlines() {

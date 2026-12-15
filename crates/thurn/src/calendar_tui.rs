@@ -1,13 +1,13 @@
 //! Terminal calendar with an agenda, month view and event editor.
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike};
+use jiff::{SignedDuration, ToSpan, civil::{Date, DateTime, Time}};
+use thurn_core::calendar::CalendarTime;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use chrono::DateTime;
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use thurn_core::Paths;
@@ -150,7 +150,7 @@ pub struct CalendarView {
     objs: Vec<Object>,
     mode: Mode,
     /// Agenda views track the first visible date. Month views track the selected date.
-    anchor: NaiveDate,
+    anchor: Date,
     occ: Vec<Occurrence>,
     sel: usize,
     top: usize,
@@ -160,7 +160,7 @@ pub struct CalendarView {
     tasks: Option<Tasks>,
     jobs: Jobs,
     /// The days `occ` was filled for.
-    loaded: (NaiveDate, NaiveDate),
+    loaded: (Date, Date),
     status: String,
     error: bool,
     twelve: bool,
@@ -168,39 +168,39 @@ pub struct CalendarView {
 
 const AGENDA_DAYS: i64 = 21;
 
-fn today() -> NaiveDate {
-    chrono::Local::now().date_naive()
+fn today() -> Date {
+    Tz::LOCAL.now().date()
 }
 
 /// The six weeks the month view shows for `day`'s month: from the start of
 /// the week holding the 1st.
-fn month_grid(day: NaiveDate, monday_first: bool) -> (NaiveDate, NaiveDate) {
-    let first = day.with_day(1).unwrap_or(day);
-    let shift = if monday_first { first.weekday().num_days_from_monday() } else { first.weekday().num_days_from_sunday() };
-    let start = first - Duration::days(shift as i64);
-    (start, start + Duration::days(42))
+fn month_grid(day: Date, monday_first: bool) -> (Date, Date) {
+    let first = day.first_of_month();
+    let shift = if monday_first { first.weekday().to_monday_zero_offset() } else { first.weekday().to_sunday_zero_offset() };
+    let start = first - (shift as i64).days();
+    (start, start + 42.days())
 }
 
 /// Convert displayed local times back to the event zone. Preserve untouched wall-clock fields and
 /// duration. Editing the end time retains its original day offset.
-fn timed_span(was: Option<(DateTime<Tz>, DateTime<Tz>)>, ez: Tz, day: NaiveDate, s: NaiveTime, e: NaiveTime, moved: bool, end_changed: bool) -> Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)> {
-    let local = |d: NaiveDate, t: NaiveTime| cal::at_local(Tz::LOCAL, d.and_time(t));
+fn timed_span(was: Option<(CalendarTime, CalendarTime)>, ez: Tz, day: Date, s: Time, e: Time, moved: bool, end_changed: bool) -> Option<(DateTime, DateTime)> {
+    let local = |d: Date, t: Time| cal::at_local(Tz::LOCAL, d.to_datetime(t));
     let (start, end) = match was {
         Some((ws, we)) => {
             let start = if moved { local(day, s)? } else { ws };
             let end = if !end_changed {
-                start.checked_add_signed(we - ws)?
+                start.checked_add(we - ws)?
             } else {
-                let days = we.with_timezone(&Tz::LOCAL).date_naive() - ws.with_timezone(&Tz::LOCAL).date_naive();
-                let first = start.with_timezone(&Tz::LOCAL).date_naive();
-                let end = local(first.checked_add_signed(days)?, e)?;
-                if end < start { local(first.succ_opt()?, e)?.max(start) } else { end }
+                let days = we.in_zone(Tz::LOCAL).date() - ws.in_zone(Tz::LOCAL).date();
+                let first = start.in_zone(Tz::LOCAL).date();
+                let end = local(first.checked_add(days).ok()?, e)?;
+                if end < start { local(first.tomorrow().ok()?, e)?.max(start) } else { end }
             };
             (start, end)
         }
-        None => (local(day, s)?, local(if e <= s { day.succ_opt()? } else { day }, e)?),
+        None => (local(day, s)?, local(if e <= s { day.tomorrow().ok()? } else { day }, e)?),
     };
-    Some((start.with_timezone(&ez).naive_local(), end.with_timezone(&ez).naive_local()))
+    Some((start.in_zone(ez).datetime(), end.in_zone(ez).datetime()))
 }
 
 /// Scroll only far enough to bring the selected row into view.
@@ -216,20 +216,20 @@ fn scroll_top(top: usize, sel: usize, h: usize) -> usize {
 }
 
 /// A typed date: 2026-12-14, today, tomorrow.
-fn parse_date(s: &str) -> Option<NaiveDate> {
+fn parse_date(s: &str) -> Option<Date> {
     match s.trim().to_ascii_lowercase().as_str() {
         "today" | "" => Some(today()),
-        "tomorrow" => Some(today() + Duration::days(1)),
-        t => NaiveDate::parse_from_str(t, "%Y-%m-%d").ok(),
+        "tomorrow" => Some(today() + 1.day()),
+        t => Date::strptime("%Y-%m-%d", t).ok(),
     }
 }
 
 /// A typed time: 14:30, 1430, 2:30 pm, 2pm, 14.
-fn parse_time(text: &str) -> Option<NaiveTime> {
+fn parse_time(text: &str) -> Option<Time> {
     let t = text.trim().to_ascii_uppercase().replace('.', ":");
     let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
     let t = if !digits.is_empty() && digits.len() <= 2 && !t[digits.len()..].contains(':') { format!("{digits}:00{}", &t[digits.len()..]) } else { t };
-    ["%H:%M", "%I:%M %p", "%I:%M%p", "%H%M"].iter().find_map(|f| NaiveTime::parse_from_str(&t, f).ok())
+    ["%H:%M", "%I:%M %p", "%I:%M%p", "%H%M"].iter().find_map(|f| Time::strptime(f, &t).ok())
 }
 
 impl CalendarView {
@@ -256,13 +256,13 @@ impl CalendarView {
         };
         v.reload();
         // Start the agenda at the next upcoming occurrence.
-        let now = chrono::Local::now();
-        v.sel = v.occ.iter().position(|o| o.end.with_timezone(&chrono::Local) >= now).unwrap_or(0);
+        let now = Tz::LOCAL.now();
+        v.sel = v.occ.iter().position(|o| o.end >= now).unwrap_or(0);
         v
     }
 
-    fn hm(&self, t: &chrono::DateTime<Tz>) -> String {
-        t.format(if self.twelve { "%-I:%M %p" } else { "%H:%M" }).to_string()
+    fn hm(&self, t: &CalendarTime) -> String {
+        t.strftime(if self.twelve { "%-I:%M %p" } else { "%H:%M" }).to_string()
     }
 
     fn say(&mut self, text: impl Into<String>, error: bool) {
@@ -287,9 +287,9 @@ impl CalendarView {
 
     /// The days shown: the agenda's weeks, or the month's whole grid
     /// (with the days before and after the month).
-    fn range(&self) -> (NaiveDate, NaiveDate) {
+    fn range(&self) -> (Date, Date) {
         match self.mode {
-            Mode::Agenda => (self.anchor, self.anchor + Duration::days(AGENDA_DAYS)),
+            Mode::Agenda => (self.anchor, self.anchor + AGENDA_DAYS.days()),
             Mode::Month => month_grid(self.anchor, !self.cfg.calendar.sunday_first()),
         }
     }
@@ -371,15 +371,15 @@ impl CalendarView {
             (_, KeyCode::Char('v')) => {
                 self.mode = if self.mode == Mode::Agenda { Mode::Month } else { Mode::Agenda };
                 if self.mode == Mode::Month {
-                    self.anchor = self.occ.get(self.sel).map(|o| o.start.date_naive()).unwrap_or(self.anchor);
+                    self.anchor = self.occ.get(self.sel).map(|o| o.start.date()).unwrap_or(self.anchor);
                 }
                 self.fill();
             }
             (_, KeyCode::Char('t')) => {
                 self.anchor = today();
                 self.fill();
-                let now = chrono::Local::now();
-                self.sel = self.occ.iter().position(|o| o.end.with_timezone(&chrono::Local) >= now).unwrap_or(0);
+                let now = Tz::LOCAL.now();
+                self.sel = self.occ.iter().position(|o| o.end >= now).unwrap_or(0);
             }
             (_, KeyCode::Char('s')) => self.sync(),
             (_, KeyCode::Char('T')) => self.tasks = Some(Tasks { sel: 0, top: 0, adding: None }),
@@ -389,12 +389,12 @@ impl CalendarView {
             (Mode::Agenda, KeyCode::Char('g') | KeyCode::Home) => self.sel = 0,
             (Mode::Agenda, KeyCode::Char('G') | KeyCode::End) => self.sel = n.saturating_sub(1),
             (Mode::Agenda, KeyCode::Char(']') | KeyCode::PageDown) => {
-                self.anchor += Duration::days(7);
+                self.anchor += 1.week();
                 self.fill();
                 self.sel = 0;
             }
             (Mode::Agenda, KeyCode::Char('[') | KeyCode::PageUp) => {
-                self.anchor -= Duration::days(7);
+                self.anchor -= 1.week();
                 self.fill();
                 self.sel = 0;
             }
@@ -422,23 +422,23 @@ impl CalendarView {
                     self.ask = Some(Ask::Answer(Box::new(o), ps));
                 }
             }
-            (Mode::Month, KeyCode::Char('h') | KeyCode::Left) => self.anchor -= Duration::days(1),
-            (Mode::Month, KeyCode::Char('l') | KeyCode::Right) => self.anchor += Duration::days(1),
-            (Mode::Month, KeyCode::Char('k') | KeyCode::Up) => self.anchor -= Duration::days(7),
-            (Mode::Month, KeyCode::Char('j') | KeyCode::Down) => self.anchor += Duration::days(7),
+            (Mode::Month, KeyCode::Char('h') | KeyCode::Left) => self.anchor -= 1.day(),
+            (Mode::Month, KeyCode::Char('l') | KeyCode::Right) => self.anchor += 1.day(),
+            (Mode::Month, KeyCode::Char('k') | KeyCode::Up) => self.anchor -= 1.week(),
+            (Mode::Month, KeyCode::Char('j') | KeyCode::Down) => self.anchor += 1.week(),
             (Mode::Month, KeyCode::Char(']') | KeyCode::PageDown) => {
-                self.anchor = self.anchor.checked_add_months(chrono::Months::new(1)).unwrap_or(self.anchor);
+                self.anchor = self.anchor.checked_add(1.month()).unwrap_or(self.anchor);
                 self.fill();
             }
             (Mode::Month, KeyCode::Char('[') | KeyCode::PageUp) => {
-                self.anchor = self.anchor.checked_sub_months(chrono::Months::new(1)).unwrap_or(self.anchor);
+                self.anchor = self.anchor.checked_sub(1.month()).unwrap_or(self.anchor);
                 self.fill();
             }
             (Mode::Month, KeyCode::Enter) => {
                 let day = self.anchor;
                 self.mode = Mode::Agenda;
                 self.fill();
-                self.sel = self.occ.iter().position(|o| o.start.date_naive() >= day).unwrap_or(0);
+                self.sel = self.occ.iter().position(|o| o.start.date() >= day).unwrap_or(0);
             }
             _ => {}
         }
@@ -471,11 +471,11 @@ impl CalendarView {
             return self.say("no calendar to add to (turn calendars on in the account settings, then sync)", true);
         }
         let default = self.cfg.calendar.default_calendar.as_ref().and_then(|d| w.iter().position(|&i| self.cals[i].name.eq_ignore_ascii_case(d))).unwrap_or(0);
-        let day = if self.mode == Mode::Month { self.anchor } else { self.occ.get(self.sel).map(|o| o.start.date_naive()).unwrap_or(today()) };
-        let start = NaiveTime::from_hms_opt((chrono::Local::now().hour() + 1).min(23), 0, 0).unwrap_or_default();
-        let len = Duration::minutes(self.cfg.calendar.default_minutes.unwrap_or(60));
-        let fmt = |t: NaiveTime| t.format(if self.twelve { "%-I:%M %p" } else { "%H:%M" }).to_string();
-        let fields = [String::new(), day.format("%Y-%m-%d").to_string(), fmt(start), fmt(start + len), String::new()];
+        let day = if self.mode == Mode::Month { self.anchor } else { self.occ.get(self.sel).map(|o| o.start.date()).unwrap_or(today()) };
+        let start = Time::new((Tz::LOCAL.now().datetime().hour() + 1).min(23), 0, 0, 0).unwrap();
+        let len = SignedDuration::from_mins(self.cfg.calendar.default_minutes.unwrap_or(60));
+        let fmt = |t: Time| t.strftime(if self.twelve { "%-I:%M %p" } else { "%H:%M" }).to_string();
+        let fields = [String::new(), day.strftime("%Y-%m-%d").to_string(), fmt(start), fmt(start + len), String::new()];
         self.form = Some(Form {
             editing: None,
             orig: fields.clone(),
@@ -495,7 +495,7 @@ impl CalendarView {
         }
         let w = self.writable();
         let cal_at = w.iter().position(|&i| self.cals[i].id == o.calendar).unwrap_or(0);
-        let fields = [o.summary.clone(), o.start.format("%Y-%m-%d").to_string(), self.hm(&o.start), self.hm(&o.end), o.location.clone()];
+        let fields = [o.summary.clone(), o.start.strftime("%Y-%m-%d").to_string(), self.hm(&o.start), self.hm(&o.end), o.location.clone()];
         self.form = Some(Form {
             orig: fields.clone(),
             fields,
@@ -541,7 +541,7 @@ impl CalendarView {
         let local_name = || cal::local_zone().map(|z| z.name().to_string());
         let tz = f.editing.as_ref().and_then(|o| o.tzid.clone()).or_else(local_name);
         let (start, end) = if f.all_day {
-            (day.and_time(NaiveTime::MIN), day.and_time(NaiveTime::MIN))
+            (day.to_datetime(Time::MIN), day.to_datetime(Time::MIN))
         } else {
             let Some(s) = parse_time(&f.fields[2]) else { return self.say(format!("Starts: {}: like 14:30 or 2:30 pm", f.fields[2]), true) };
             let Some(e) = parse_time(&f.fields[3]) else { return self.say(format!("Ends: {}: like 15:30 or 3:30 pm", f.fields[3]), true) };
@@ -584,9 +584,9 @@ impl CalendarView {
                 let Some(o) = self.object_of(&occ).cloned() else { return };
                 let Some(c) = self.cals.iter().find(|x| x.id == o.calendar).cloned() else { return };
                 let end = if all_day && occ.all_day {
-                    let last = occ.end.date_naive().pred_opt().unwrap_or(occ.start.date_naive());
-                    let days = (last - occ.start.date_naive()).max(Duration::zero());
-                    let Some(end) = start.checked_add_signed(days) else { return self.say("End date is out of range", true) };
+                    let last = occ.end.date().yesterday().unwrap_or(occ.start.date());
+                    let days = last.duration_since(occ.start.date()).max(SignedDuration::ZERO);
+                    let Ok(end) = start.checked_add(days) else { return self.say("End date is out of range", true) };
                     end
                 } else { end };
                 let e = Edit {
@@ -633,7 +633,7 @@ impl CalendarView {
                     let acct = cfg.pim_account(&c.account)?;
                     if one {
                         block_on(cal::delete_one(&acct, &paths, &c, &o, &occ))?;
-                        Ok(format!("deleted {name} on {}", occ.start.format("%a %-d %b")))
+                        Ok(format!("deleted {name} on {}", occ.start.strftime("%a %-d %b")))
                     } else {
                         block_on(cal::delete(&acct, &paths, &c, &o))?;
                         Ok(format!("deleted {name}"))
@@ -738,8 +738,8 @@ impl CalendarView {
         let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(2)]).areas(area);
         let (from, to) = self.range();
         let title = match self.mode {
-            Mode::Agenda => format!(" Calendar — {} to {}", from.format("%a %-d %b"), (to - Duration::days(1)).format("%a %-d %b %Y")),
-            Mode::Month => format!(" Calendar — {}", self.anchor.format("%B %Y")),
+            Mode::Agenda => format!(" Calendar — {} to {}", from.strftime("%a %-d %b"), (to - 1.day()).strftime("%a %-d %b %Y")),
+            Mode::Month => format!(" Calendar — {}", self.anchor.strftime("%B %Y")),
         };
         let busy = if self.jobs.busy() { "  (working…)" } else { "" };
         f.render_widget(Paragraph::new(Line::from(vec![Span::styled(title, Style::new().add_modifier(Modifier::BOLD)), Span::raw(busy)])), head);
@@ -785,10 +785,10 @@ impl CalendarView {
     fn draw_agenda(&mut self, f: &mut Frame, area: Rect) {
         let mut lines: Vec<Line> = vec![];
         let mut sel_line = 0;
-        let mut day: Option<NaiveDate> = None;
+        let mut day: Option<Date> = None;
         let today = today();
         for (i, o) in self.occ.iter().enumerate() {
-            let d = o.start.with_timezone(&chrono::Local).date_naive();
+            let d = o.start.in_zone(Tz::LOCAL).date();
             if day != Some(d) {
                 if day.is_some() {
                     lines.push(Line::raw(""));
@@ -797,7 +797,7 @@ impl CalendarView {
                 if d == today {
                     style = style.fg(Color::Red);
                 }
-                lines.push(Line::styled(format!(" {}{}", d.format("%A %-d %B"), if d == today { " — today" } else { "" }), style));
+                lines.push(Line::styled(format!(" {}{}", d.strftime("%A %-d %B"), if d == today { " — today" } else { "" }), style));
                 day = Some(d);
             }
             let when = if o.all_day { "all day".to_string() } else { format!("{}–{}", self.hm(&o.start), self.hm(&o.end)) };
@@ -839,7 +839,7 @@ impl CalendarView {
         let block = Block::new().borders(Borders::ALL);
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let first = self.anchor.with_day(1).unwrap_or(self.anchor);
+        let first = self.anchor.first_of_month();
         let monday_first = !self.cfg.calendar.sunday_first();
         let (start, _) = month_grid(self.anchor, monday_first);
         let names = if monday_first { ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] } else { ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] };
@@ -853,7 +853,7 @@ impl CalendarView {
         for r in 0..6 {
             let cells = Layout::horizontal([Constraint::Ratio(1, 7); 7]).split(rows[r]);
             for c in 0..7 {
-                let d = start + Duration::days((r * 7 + c) as i64);
+                let d = start + ((r * 7 + c) as i64).days();
                 let mut style = Style::new();
                 if d.month() != first.month() {
                     style = style.fg(Color::DarkGray);
@@ -867,8 +867,8 @@ impl CalendarView {
                 }
                 let mut lines = vec![Line::styled(format!("{:>2}", d.day()), head)];
                 let w = cells[c].width.saturating_sub(1) as usize;
-                for o in self.occ.iter().filter(|o| o.start.with_timezone(&chrono::Local).date_naive() == d) {
-                    let t = if o.all_day { o.summary.clone() } else { format!("{} {}", o.start.format(if self.twelve { "%-I%P" } else { "%H:%M" }), o.summary) };
+                for o in self.occ.iter().filter(|o| o.start.in_zone(Tz::LOCAL).date() == d) {
+                    let t = if o.all_day { o.summary.clone() } else { format!("{} {}", o.start.strftime(if self.twelve { "%-I%P" } else { "%H:%M" }), o.summary) };
                     lines.push(Line::styled(t.chars().take(w).collect::<String>(), style));
                 }
                 f.render_widget(Paragraph::new(lines), cells[c]);
@@ -880,10 +880,10 @@ impl CalendarView {
         let Some(o) = self.occ.get(self.sel) else { return };
         let mut lines = vec![Line::styled(o.summary.clone(), Style::new().add_modifier(Modifier::BOLD)), Line::raw("")];
         let when = if o.all_day {
-            let last = o.end.date_naive().pred_opt().unwrap_or(o.start.date_naive());
-            if last > o.start.date_naive() { format!("{} – {}", o.start.format("%a %-d %b %Y"), last.format("%a %-d %b %Y")) } else { format!("{} (all day)", o.start.format("%a %-d %b %Y")) }
+            let last = o.end.date().yesterday().unwrap_or(o.start.date());
+            if last > o.start.date() { format!("{} – {}", o.start.strftime("%a %-d %b %Y"), last.strftime("%a %-d %b %Y")) } else { format!("{} (all day)", o.start.strftime("%a %-d %b %Y")) }
         } else {
-            format!("{} {}–{}", o.start.format("%a %-d %b %Y"), self.hm(&o.start), self.hm(&o.end))
+            format!("{} {}–{}", o.start.strftime("%a %-d %b %Y"), self.hm(&o.start), self.hm(&o.end))
         };
         let mut kv = |k: &str, v: String| {
             if !v.trim().is_empty() {
@@ -931,7 +931,7 @@ impl CalendarView {
         let w = 70.min(area.width.saturating_sub(2)).saturating_sub(2) as usize;
         let mut lines: Vec<Line> = vec![];
         for (i, task) in list.iter().enumerate().skip(t.top).take(rows.max(1)) {
-            let due = task.due.map(|d| format!("  due {}", d.format("%a %-d %b"))).unwrap_or_default();
+            let due = task.due.map(|d| format!("  due {}", d.strftime("%a %-d %b"))).unwrap_or_default();
             let mut style = Style::new();
             if task.done {
                 style = style.fg(Color::DarkGray).add_modifier(Modifier::CROSSED_OUT);
@@ -1008,20 +1008,20 @@ mod tests {
 
     #[test]
     fn typed_dates_and_times() {
-        assert_eq!(parse_date("2026-12-14"), NaiveDate::from_ymd_opt(2026, 12, 14));
-        assert_eq!(parse_date("tomorrow"), Some(today() + Duration::days(1)));
-        assert_eq!(parse_time("2pm"), NaiveTime::from_hms_opt(14, 0, 0));
-        assert_eq!(parse_time("9:15"), NaiveTime::from_hms_opt(9, 15, 0));
-        assert_eq!(parse_time("1430"), NaiveTime::from_hms_opt(14, 30, 0));
+        assert_eq!(parse_date("2026-12-14"), Date::new(2026, 12, 14).ok());
+        assert_eq!(parse_date("tomorrow"), Some(today() + 1.day()));
+        assert_eq!(parse_time("2pm"), Time::new(14, 0, 0, 0).ok());
+        assert_eq!(parse_time("9:15"), Time::new(9, 15, 0, 0).ok());
+        assert_eq!(parse_time("1430"), Time::new(14, 30, 0, 0).ok());
         assert!(parse_time("soon").is_none());
     }
 
-    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    fn d(y: i16, m: i8, day: i8) -> Date {
+        Date::new(y, m, day).unwrap()
     }
 
-    fn t(h: u32, m: u32) -> NaiveTime {
-        NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    fn t(h: i8, m: i8) -> Time {
+        Time::new(h, m, 0, 0).unwrap()
     }
 
     #[test]
@@ -1041,8 +1041,8 @@ mod tests {
         assert_eq!(scroll_top(0, 4, 0), 4);
     }
 
-    fn at(tz: Tz, day: NaiveDate, time: NaiveTime) -> DateTime<Tz> {
-        cal::at_local(tz, day.and_time(time)).unwrap().with_timezone(&Tz::LOCAL)
+    fn at(tz: Tz, day: Date, time: Time) -> CalendarTime {
+        cal::at_local(tz, day.to_datetime(time)).unwrap().in_zone(Tz::LOCAL)
     }
 
     #[test]
@@ -1050,26 +1050,26 @@ mod tests {
         let ny = cal::zone("America/New_York");
         let ws = at(ny, d(2026, 12, 14), t(9, 0));
         let we = at(ny, d(2026, 12, 16), t(17, 0));
-        let (ls, le) = (ws.naive_local(), we.naive_local());
+        let (ls, le) = (ws.datetime(), we.datetime());
         // Editing only the title must preserve the original zone and times.
         let (s, e) = timed_span(Some((ws, we)), ny, ls.date(), ls.time(), le.time(), false, false).unwrap();
-        assert_eq!((s, e), (d(2026, 12, 14).and_time(t(9, 0)), d(2026, 12, 16).and_time(t(17, 0))));
+        assert_eq!((s, e), (d(2026, 12, 14).to_datetime(t(9, 0)), d(2026, 12, 16).to_datetime(t(17, 0))));
         // Moving the start date should preserve the event's full duration.
-        let (s, e) = timed_span(Some((ws, we)), ny, ls.date() + Duration::days(1), ls.time(), le.time(), true, false).unwrap();
-        assert_eq!((s, e), (d(2026, 12, 15).and_time(t(9, 0)), d(2026, 12, 17).and_time(t(17, 0))));
+        let (s, e) = timed_span(Some((ws, we)), ny, ls.date() + 1.day(), ls.time(), le.time(), true, false).unwrap();
+        assert_eq!((s, e), (d(2026, 12, 15).to_datetime(t(9, 0)), d(2026, 12, 17).to_datetime(t(17, 0))));
         // Preserve a missing DTEND on an unrelated edit.
         let (s, e) = timed_span(Some((ws, ws)), ny, ls.date(), ls.time(), ls.time(), false, false).unwrap();
         assert_eq!(s, e);
-        let new_end = (we + Duration::hours(1)).naive_local().time();
+        let new_end = (we + SignedDuration::from_hours(1)).datetime().time();
         let (_, e) = timed_span(Some((ws, we)), ny, ls.date(), ls.time(), new_end, false, true).unwrap();
-        assert_eq!(e, d(2026, 12, 16).and_time(t(18, 0)));
+        assert_eq!(e, d(2026, 12, 16).to_datetime(t(18, 0)));
     }
 
     #[test]
     fn new_events_end_the_next_day_when_the_end_is_earlier() {
         let (s, e) = timed_span(None, Tz::LOCAL, d(2026, 12, 14), t(22, 0), t(1, 0), true, true).unwrap();
-        assert_eq!((s, e), (d(2026, 12, 14).and_time(t(22, 0)), d(2026, 12, 15).and_time(t(1, 0))));
+        assert_eq!((s, e), (d(2026, 12, 14).to_datetime(t(22, 0)), d(2026, 12, 15).to_datetime(t(1, 0))));
         let (s, e) = timed_span(None, Tz::LOCAL, d(2026, 12, 14), t(9, 0), t(10, 0), true, true).unwrap();
-        assert_eq!((s, e), (d(2026, 12, 14).and_time(t(9, 0)), d(2026, 12, 14).and_time(t(10, 0))));
+        assert_eq!((s, e), (d(2026, 12, 14).to_datetime(t(9, 0)), d(2026, 12, 14).to_datetime(t(10, 0))));
     }
 }

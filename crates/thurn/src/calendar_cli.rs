@@ -1,7 +1,7 @@
 //! Command-line calendar and task management.
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use jiff::{SignedDuration, civil::{Date, DateTime, Time}};
 use thurn_core::Paths;
 use thurn_core::calendar::{self, Calendar, Edit, Repeat, Tz};
 use thurn_core::config::Config;
@@ -12,14 +12,14 @@ use crate::accounts_ui::parse_args;
 use crate::terminal::{eprintln, println};
 
 /// "2026-12-03 14:00" or "2026-12-03T14:00" or "2026-12-03".
-fn parse_time(s: &str) -> Result<NaiveDateTime> {
+fn parse_time(s: &str) -> Result<DateTime> {
     let s = s.replace('T', " ");
     for f in ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"] {
-        if let Ok(t) = NaiveDateTime::parse_from_str(&s, f) {
+        if let Ok(t) = DateTime::strptime(f, &s) {
             return Ok(t);
         }
     }
-    NaiveDate::parse_from_str(&s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)).map_err(|_| anyhow!("{s}: give a date like 2026-12-03 or 2026-12-03 14:00"))
+    Date::strptime("%Y-%m-%d", &s).map(|d| d.to_datetime(Time::MIN)).map_err(|_| anyhow!("{s}: give a date like 2026-12-03 or 2026-12-03 14:00"))
 }
 
 fn pick(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<Calendar> {
@@ -121,8 +121,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             for t in calendar::tasks(&calendar::calendar_objects(&store, &cals)?).into_iter().filter(|t| all || !t.done) {
                 let list = cals.iter().find(|c| c.id == t.calendar).map(|c| c.name.as_str()).unwrap_or("");
                 let due = match t.due {
-                    Some(d) if t.due_has_time => format!(" (due {})", d.format("%a %Y-%m-%d %H:%M")),
-                    Some(d) => format!(" (due {})", d.format("%a %Y-%m-%d")),
+                    Some(d) if t.due_has_time => format!(" (due {})", d.strftime("%a %Y-%m-%d %H:%M")),
+                    Some(d) => format!(" (due {})", d.strftime("%a %Y-%m-%d")),
                     None => String::new(),
                 };
                 println!("[{}] {}{due} [{list}]", if t.done { "x" } else { " " }, t.summary);
@@ -211,9 +211,10 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("agenda") => {
+            let tz = opts.get("tz").map(|z| calendar::zone(&z)).unwrap_or(Tz::LOCAL);
             let from = match p.first() {
                 Some(d) => parse_time(d)?.date(),
-                None => Utc::now().with_timezone(&Tz::LOCAL).date_naive(),
+                None => tz.now().date(),
             };
             let days = match p.get(1) {
                 Some(d) => d.parse::<i64>().ok().filter(|&n| n > 0).ok_or_else(|| anyhow!("days must be a positive integer"))?,
@@ -222,16 +223,15 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
             let objs = calendar::calendar_objects(&store, &cals)?;
-            let tz = opts.get("tz").map(|z| calendar::zone(&z)).unwrap_or(Tz::LOCAL);
             let start = calendar::midnight(tz, from);
-            let end = Duration::try_days(days).and_then(|d| from.checked_add_signed(d)).ok_or_else(|| anyhow!("end date is out of range"))?;
+            let end = jiff::Span::new().try_days(days).and_then(|span| from.checked_add(span)).map_err(|_| anyhow!("end date is out of range"))?;
             for o in calendar::occurrences(&objs, start, calendar::midnight(tz, end)) {
                 let cal = cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.as_str()).unwrap_or("");
                 let when = if o.all_day {
-                    let last = o.end.date_naive().pred_opt().unwrap_or(o.start.date_naive());
-                    if last > o.start.date_naive() { format!("{} – {}", o.start.format("%a %Y-%m-%d"), last.format("%a %Y-%m-%d")) } else { format!("{} all day", o.start.format("%a %Y-%m-%d")) }
+                    let last = o.end.date().yesterday().unwrap_or(o.start.date());
+                    if last > o.start.date() { format!("{} – {}", o.start.strftime("%a %Y-%m-%d"), last.strftime("%a %Y-%m-%d")) } else { format!("{} all day", o.start.strftime("%a %Y-%m-%d")) }
                 } else {
-                    format!("{} {}–{}", o.start.format("%a %Y-%m-%d"), o.start.format("%H:%M"), o.end.format("%H:%M"))
+                    format!("{} {}–{}", o.start.strftime("%a %Y-%m-%d"), o.start.strftime("%H:%M"), o.end.strftime("%H:%M"))
                 };
                 let rep = if o.recurring { " (repeats)" } else { "" };
                 let rep = match o.alert {
@@ -250,7 +250,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let end = match p.get(2) {
                 Some(e) => parse_time(e)?,
                 None if all_day => start,
-                None => start + Duration::minutes(cfg.calendar.default_minutes.unwrap_or(60)),
+                None => start + SignedDuration::from_mins(cfg.calendar.default_minutes.unwrap_or(60)),
             };
             let repeat = match opts.get("repeat").as_deref() {
                 None | Some("never") => Repeat::Never,
@@ -282,8 +282,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 .context("event not found")?.text("UID");
             let master = calendar::series_master(o, &uid, Tz::LOCAL).context("event has no start")?;
             let occ = if let Some(day) = opts.get("following") {
-                let start = calendar::midnight(Tz::LOCAL, parse_time(&day)?.date());
-                calendar::occurrences(std::slice::from_ref(o), start, start + Duration::days(1)).into_iter()
+                let (start, end) = calendar::day_bounds(Tz::LOCAL, parse_time(&day)?.date())?;
+                calendar::occurrences(std::slice::from_ref(o), start, end).into_iter()
                     .find(|x| x.recurring && x.uid == uid).ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?
             } else { master };
             let zone = occ.tzid.as_deref().map(calendar::zone).unwrap_or(Tz::LOCAL);
@@ -295,8 +295,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 location: opts.get("location").unwrap_or(occ.location.clone()),
                 description: occ.description.clone(),
                 all_day: occ.all_day,
-                start: if occ.all_day { occ.start.naive_local() } else { occ.start.with_timezone(&zone).naive_local() },
-                end: if occ.all_day { occ.end.date_naive().pred_opt().unwrap_or(occ.start.date_naive()).and_time(NaiveTime::MIN) } else { occ.end.with_timezone(&zone).naive_local() },
+                start: if occ.all_day { occ.start.datetime() } else { occ.start.in_zone(zone).datetime() },
+                end: if occ.all_day { occ.end.date().yesterday().unwrap_or(occ.start.date()).to_datetime(Time::MIN) } else { occ.end.in_zone(zone).datetime() },
                 repeat: Repeat::Keep,
                 tz: occ.tzid.clone(),
                 alert: match opts.get("alert") {
@@ -332,8 +332,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             }
             if let Some(day) = opts.get("following") {
                 let d = parse_time(&day)?.date();
-                let start = calendar::midnight(Tz::LOCAL, d);
-                let occ = calendar::occurrences(std::slice::from_ref(&o), start, start + Duration::days(1))
+                let (start, end) = calendar::day_bounds(Tz::LOCAL, d)?;
+                let occ = calendar::occurrences(std::slice::from_ref(&o), start, end)
                     .into_iter()
                     .find(|x| x.recurring)
                     .ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?;
@@ -344,8 +344,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             if let Some(day) = opts.get("on") {
                 // Limit the edit to the selected recurrence date.
                 let d = parse_time(&day)?.date();
-                let start = calendar::midnight(Tz::LOCAL, d);
-                let occ = calendar::occurrences(std::slice::from_ref(&o), start, start + Duration::days(1))
+                let (start, end) = calendar::day_bounds(Tz::LOCAL, d)?;
+                let occ = calendar::occurrences(std::slice::from_ref(&o), start, end)
                     .into_iter()
                     .find(|x| x.recurring)
                     .ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?;

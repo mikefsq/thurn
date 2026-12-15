@@ -19,7 +19,7 @@ use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use futures::TryStreamExt;
 use std::collections::{HashMap, VecDeque};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -121,6 +121,7 @@ impl From<mpsc::Sender<Event>> for EventSender {
 
 pub struct Engine {
     _outbox_watch: Option<notify::RecommendedWatcher>,
+    outgoing: tokio::sync::watch::Sender<Arc<Config>>,
     rt: Option<tokio::runtime::Runtime>,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     activity: Option<trim::Activity>,
@@ -150,6 +151,7 @@ impl Engine {
         let (stop, _) = tokio::sync::watch::channel(());
         let mut drain = Vec::new();
         let (changes, outbox) = tokio::sync::watch::channel(());
+        let (outgoing, settings) = tokio::sync::watch::channel(Arc::new(cfg.clone()));
         let outbox_watch = if once || cfg.mail_accounts().next().is_none() {
             None
         } else {
@@ -174,7 +176,7 @@ impl Engine {
                 rt.spawn(crate::graph_inbox::syncer(ctx.clone(), kick_rx, once));
                 if !once {
                     drain.push(rt.spawn(crate::jmap::interactive::<crate::graph_inbox::GraphRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
-                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe(), outbox.clone())));
+                    drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
                 }
                 accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
                 continue;
@@ -183,7 +185,7 @@ impl Engine {
                 rt.spawn(crate::jmap::syncer(ctx.clone(), kick_rx, once));
                 if !once {
                     drain.push(rt.spawn(crate::jmap::interactive::<crate::jmap::JmapRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
-                    drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe(), outbox.clone())));
+                    drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
                     rt.spawn(crate::jmap::pusher(ctx.clone(), kick_tx.clone()));
                 }
                 accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
@@ -192,7 +194,7 @@ impl Engine {
             rt.spawn(syncer(ctx.clone(), kick_rx, once));
             if !once {
                 drain.push(rt.spawn(interactive(ctx.clone(), cmd_rx, kick_tx.clone())));
-                drain.push(rt.spawn(scheduler(ctx.clone(), cfg.clone(), stop.subscribe(), outbox.clone())));
+                drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
                 for folder in &acct.sync.watch {
                     rt.spawn(idler(ctx.clone(), folder.clone(), kick_tx.clone()));
                 }
@@ -232,7 +234,7 @@ impl Engine {
         }
         Ok(Self {
             rt: Some(rt), accounts, rewatch, stop, drain, profile: Some(profile),
-            _outbox_watch: outbox_watch,
+            _outbox_watch: outbox_watch, outgoing,
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             activity,
         })
@@ -252,7 +254,15 @@ impl Engine {
         self.profile.take();
     }
 
-    pub fn send(&self, account: &str, cmd: Cmd) {
+    /// Apply sending preferences to open editors and scheduled mail without reconnecting.
+    pub fn update_outgoing(&self, cfg: Arc<Config>) {
+        self.outgoing.send_replace(cfg);
+    }
+
+    pub fn send(&self, account: &str, mut cmd: Cmd) {
+        if let Cmd::Compose { draft, .. } = &mut cmd {
+            draft.user_agent = self.outgoing.borrow().compose.user_agent();
+        }
         if let Some(h) = self.accounts.get(account) {
             let _ = h.cmd.send(cmd);
         } else if let Cmd::Compose { reply, .. } = cmd {
@@ -724,9 +734,7 @@ impl Remote for Link {
     }
 
     async fn append(&mut self, folder: &str, raw: &[u8], flags: u8, date: i64) -> Result<()> {
-        let date = chrono::DateTime::from_timestamp(date, 0)
-            .filter(|_| date > 0)
-            .map(|d| format!("\"{}\"", d.format("%d-%b-%Y %H:%M:%S +0000")));
+        let date = append_date(date);
         let flags = format!("({})", flag_names(flags));
         Ok(self.c.session.append(folder, Some(&flags), date.as_deref(), raw).await?)
     }
@@ -1080,8 +1088,25 @@ fn flags_of(f: &Fetch) -> u8 {
     })
 }
 
+// IMAP dates on the wire use English month names. Keep timestamps in Unix
+// seconds everywhere outside the protocol adapter.
+fn append_date(ts: i64) -> Option<String> {
+    if ts <= 0 { return None; }
+    let t = jiff::Timestamp::from_second(ts).ok()?;
+    Some(format!("\"{}\"", t.strftime("%d-%b-%Y %H:%M:%S +0000")))
+}
+
+#[test]
+fn imap_dates_use_utc_seconds() {
+    let ts = "2026-03-01T00:30:00+05:30".parse::<jiff::Timestamp>().unwrap().as_second();
+    assert_eq!(imap_date(ts), "28-Feb-2026");
+    assert_eq!(append_date(ts).as_deref(), Some("\"28-Feb-2026 19:00:00 +0000\""));
+    assert_eq!(append_date(0), None);
+    assert_eq!(append_date(i64::MAX), None);
+}
+
 fn imap_date(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0).unwrap_or_default().format("%d-%b-%Y").to_string()
+    jiff::Timestamp::from_second(ts).unwrap_or_default().strftime("%d-%b-%Y").to_string()
 }
 
 fn sorted(set: impl IntoIterator<Item = u32>) -> Vec<u32> {
@@ -1172,10 +1197,11 @@ async fn sync_folder(
         let headers: Vec<Header> = fetches
             .iter()
             .filter_map(|f| {
+                let received = f.internal_date().map(|date| date.timestamp());
                 let mut h = store::parse_header(
                     f.uid?,
                     f.header().unwrap_or(b""),
-                    f.internal_date().map(|d| d.timestamp()),
+                    received,
                     f.size.unwrap_or(0),
                     flags_of(f),
                 );
@@ -1854,7 +1880,7 @@ async fn scheduled_draft_wakes_a_waiting_outbox() -> Result<()> {
     Ok(())
 }
 
-async fn scheduler(ctx: Ctx, cfg: Config, mut stop: tokio::sync::watch::Receiver<()>, mut changes: tokio::sync::watch::Receiver<()>) {
+async fn scheduler(ctx: Ctx, settings: tokio::sync::watch::Receiver<Arc<Config>>, mut stop: tokio::sync::watch::Receiver<()>, mut changes: tokio::sync::watch::Receiver<()>) {
     let mut processed = false;
     loop {
         let mut connection = tokio::select! {
@@ -1872,7 +1898,7 @@ async fn scheduler(ctx: Ctx, cfg: Config, mut stop: tokio::sync::watch::Receiver
         });
         let delay = match due {
             Ok(None) => fallback,
-            Ok(Some(at)) => at.saturating_sub(chrono::Utc::now().timestamp()).clamp(0, fallback),
+            Ok(Some(at)) => at.saturating_sub(jiff::Timestamp::now().as_second()).clamp(0, fallback),
             Err(e) => { ctx.error(format!("Outbox: {e:#}")); 30 }
         };
         // An immediate deadline after processing means a busy lock or a
@@ -1890,6 +1916,7 @@ async fn scheduler(ctx: Ctx, cfg: Config, mut stop: tokio::sync::watch::Receiver
         }
         if stop.has_changed().unwrap_or(true) || !ctx.network.online() { continue; }
         processed = true;
+        let cfg = settings.borrow().clone();
         match crate::store::outbox::process(&cfg, &ctx.acct, &ctx.paths, &ctx.network).await {
             Ok(notes) if !notes.is_empty() => {
                 for note in notes {

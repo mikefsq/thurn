@@ -264,7 +264,7 @@ fn assemble(cfg: &Config, mail: &MailHistory, directory: &Directory) -> Vec<Cont
             c.forgotten = !c.in_book && c.last_sent <= *at;
         }
     }
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let mut out: Vec<Contact> = by.into_values().collect();
     out.extend(directory.groups.iter().cloned());
     out.sort_by(|a, b| b.score(now).total_cmp(&a.score(now)));
@@ -292,7 +292,7 @@ impl Directory {
                 });
             }
         }
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         for g in groups {
             let members: Vec<Addr> = g
                 .card
@@ -394,7 +394,7 @@ auth = {method = "password", password_cmd = "false"}
 
     #[test]
     fn matches_word_starts_and_ranks() {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let mut v = vec![
             c("David Rowan", "david@north.example", 40, 200, now),
             c("Dave Notify", "noreply-notify@bank.example", 0, 5000, now),

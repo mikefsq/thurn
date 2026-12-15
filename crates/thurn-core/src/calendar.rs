@@ -6,11 +6,14 @@ use crate::store::{Store, local_pim};
 use crate::config::LOCAL_PIM;
 use crate::Paths;
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use jiff::civil::{Date, DateTime, Time};
 use thurn_dav::ical::{self, Component};
 use thurn_dav::vcard::Prop;
 use thurn_dav::{Client, Kind};
-pub use rrule::Tz;
+use jiff::{SignedDuration, Timestamp, ToSpan, civil};
+mod zone;
+mod recurrence;
+pub use zone::{CalendarTime, Tz, at_local, local_zone, zone_names};
 
 /// Reserved account name for feed subscriptions in the index.
 pub const SUBSCRIPTIONS: &str = "#subscriptions";
@@ -62,8 +65,8 @@ pub struct Occurrence {
     pub summary: String,
     pub location: String,
     pub description: String,
-    pub start: DateTime<Tz>,
-    pub end: DateTime<Tz>,
+    pub start: CalendarTime,
+    pub end: CalendarTime,
     pub all_day: bool,
     pub recurring: bool,
     /// Original start as a Unix timestamp. It identifies the occurrence even after a move.
@@ -74,7 +77,7 @@ pub struct Occurrence {
     /// The event's own time zone ("America/New_York", "UTC"); None:
     /// floating or all day.
     pub tzid: Option<String>,
-    pub alerts: Vec<DateTime<Tz>>,
+    pub alerts: Vec<CalendarTime>,
     /// Its first alert as minutes before the start (for the editor).
     pub alert: Option<i64>,
     /// The event's web link (URL property).
@@ -299,7 +302,7 @@ pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Res
         .timeout(std::time::Duration::from_secs(60))
         .user_agent(concat!("thurn/", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     for s in &cfg.subscriptions {
         let url = feed_url(&s.url);
         let id = store.upsert_calendar(SUBSCRIPTIONS, &url, &s.name, s.color.as_deref().unwrap_or(""), true, false)?;
@@ -346,8 +349,8 @@ pub fn subscription<'a>(cfg: &'a Config, cal: &Calendar) -> Option<&'a Subscript
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum When {
-    Date(NaiveDate),
-    At(DateTime<Tz>),
+    Date(civil::Date),
+    At(Timestamp, Tz),
 }
 
 /// Map Exchange time zone names using CLDR windowsZones.
@@ -501,19 +504,16 @@ fn windows_zone(name: &str) -> Option<&'static str> {
 /// computer's own zone if unknown.
 pub fn zone(tzid: &str) -> Tz {
     let id = tzid.trim_start_matches('/');
-    if let Ok(z) = id.parse::<chrono_tz::Tz>() {
-        return z.into();
-    }
-    if let Some(z) = windows_zone(id).and_then(|n| n.parse::<chrono_tz::Tz>().ok()) {
-        return z.into();
+    if let Some(z) = Tz::named(id).or_else(|| windows_zone(id).and_then(Tz::named)) {
+        return z;
     }
     // Mozilla-prefixed zone IDs retain the IANA name as a suffix.
     let parts: Vec<&str> = id.split('/').collect();
     for n in [2usize, 3] {
         if parts.len() >= n
-            && let Ok(z) = parts[parts.len() - n..].join("/").parse::<chrono_tz::Tz>()
+            && let Some(z) = Tz::named(&parts[parts.len() - n..].join("/"))
         {
-            return z.into();
+            return z;
         }
     }
     Tz::LOCAL
@@ -536,47 +536,41 @@ fn parse_offset(s: &str) -> Option<i32> {
 }
 
 /// Return the UTC transition instant and the offset that takes effect in the specified year.
-fn onset(part: &Component, year: i32) -> Option<(DateTime<Utc>, i32)> {
+fn onset(part: &Component, year: i16) -> Option<(Timestamp, i32)> {
     let to = parse_offset(&part.text("TZOFFSETTO"))?;
     let from = parse_offset(&part.text("TZOFFSETFROM")).unwrap_or(to);
-    let start = NaiveDateTime::parse_from_str(part.get("DTSTART")?.value.trim(), "%Y%m%dT%H%M%S").ok()?;
-    let local = match part.get("RRULE") {
-        None => start,
-        Some(r) => {
-            // Expand the transition rule in a fixed-offset zone to avoid applying DST twice.
-            let dt = Tz::UTC.from_utc_datetime(&start);
-            let rule: rrule::RRule<rrule::Unvalidated> = r.value.parse().ok()?;
-            if rule.get_freq() != rrule::Frequency::Yearly {
-                return None;
-            }
-            let set = rule.build(dt).ok()?;
-            let lo = Tz::UTC.from_utc_datetime(&NaiveDate::from_ymd_opt(year, 1, 1)?.and_time(NaiveTime::MIN));
-            let hi = Tz::UTC.from_utc_datetime(&NaiveDate::from_ymd_opt(year + 1, 1, 1)?.and_time(NaiveTime::MIN));
-            set.after(lo).before(hi).all(4).dates.first()?.naive_utc()
-        }
-    };
-    Some((local.and_utc() - Duration::seconds(from as i64), to))
+    let start = civil::DateTime::strptime("%Y%m%dT%H%M%S", part.get("DTSTART")?.value.trim()).ok()?;
+    // Expand the wall time as UTC to avoid applying the DST offset twice.
+    let mut local = Tz::UTC.resolve(start)?;
+    if let Some(r) = part.get("RRULE") {
+        let lo = Tz::UTC.resolve(civil::date(year, 1, 1).at(0, 0, 0, 0))?;
+        let hi = Tz::UTC.resolve(civil::date(year + 1, 1, 1).at(0, 0, 0, 0))?;
+        let rule = recurrence::Rule::new(&r.value, When::At(local, Tz::UTC))?;
+        if !rule.yearly() { return None; }
+        local = *rule.between(lo, hi, 1).ok()?.first()?;
+    }
+    Some((local.checked_sub(SignedDuration::from_secs(from.into())).ok()?, to))
 }
 
 /// Match custom VTIMEZONE definitions by their offsets and transition dates for the year.
 fn match_vtimezone(vtz: &Component) -> Option<&'static str> {
-    use chrono::Offset;
-    let year = Utc::now().year();
-    let std: Vec<(DateTime<Utc>, i32)> = vtz.children_named("STANDARD").filter_map(|p| onset(p, year)).collect();
-    let dst: Vec<(DateTime<Utc>, i32)> = vtz.children_named("DAYLIGHT").filter_map(|p| onset(p, year)).collect();
-    let std_off = std.first().map(|x| x.1).or_else(|| vtz.children_named("STANDARD").next().and_then(|p| parse_offset(&p.text("TZOFFSETTO"))))?;
-    let offset_at = |z: &chrono_tz::Tz, t: DateTime<Utc>| t.with_timezone(z).offset().fix().local_minus_utc();
+    let year = Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).year();
+    let std = vtz.children_named("STANDARD").find_map(|p| onset(p, year));
+    let dst = vtz.children_named("DAYLIGHT").find_map(|p| onset(p, year));
+    let std_off = std.map(|x| x.1).or_else(|| vtz.children_named("STANDARD").next().and_then(|p| parse_offset(&p.text("TZOFFSETTO"))))?;
     let canonical = |n: &str| ["America/", "Europe/", "Asia/", "Africa/", "Australia/", "Pacific/", "Atlantic/", "Indian/"].iter().any(|p| n.starts_with(p));
-    let mid = |m: u32| NaiveDate::from_ymd_opt(year, m, 15).unwrap().and_time(NaiveTime::MIN).and_utc();
-    let fits = |z: &chrono_tz::Tz| -> bool {
-        if dst.is_empty() {
-            return offset_at(z, mid(1)) == std_off && offset_at(z, mid(7)) == std_off;
-        }
-        let (Some((d_at, d_off)), Some((s_at, _))) = (dst.first(), std.first()) else { return false };
-        let h = Duration::hours(2);
-        offset_at(z, *d_at - h) == std_off && offset_at(z, *d_at + h) == *d_off && offset_at(z, *s_at - h) == *d_off && offset_at(z, *s_at + h) == std_off
-    };
-    chrono_tz::TZ_VARIANTS.iter().filter(|z| canonical(z.name())).find(|z| fits(z)).map(|z| z.name())
+    let mid = |m| Tz::UTC.resolve(civil::date(year, m, 15).at(0, 0, 0, 0)).unwrap();
+    calcard_next::common::timezone::IanaTz::all().filter(|z| canonical(z.name())).find(|z| {
+        let zone = z.time_zone();
+        let offset = |t| zone.to_offset(t).seconds();
+        let Some((d_at, d_off)) = dst else { return offset(mid(1)) == std_off && offset(mid(7)) == std_off };
+        let Some((s_at, _)) = std else { return false };
+        let h = SignedDuration::from_hours(2);
+        let transition = |at: Timestamp, before, after| {
+            at.checked_sub(h).is_ok_and(|t| offset(t) == before) && at.checked_add(h).is_ok_and(|t| offset(t) == after)
+        };
+        transition(d_at, std_off, d_off) && transition(s_at, d_off, std_off)
+    }).map(|z| z.name())
 }
 
 /// Replace vendor-defined zone references with IANA names that follow the same rules.
@@ -623,46 +617,19 @@ pub fn parse_ical(text: &str) -> Option<Component> {
     Some(c)
 }
 
-/// The computer's time zone name (for new events), if known.
-pub fn local_zone() -> Option<chrono_tz::Tz> {
-    if let Ok(tz) = std::env::var("TZ")
-        && let Ok(z) = tz.trim_start_matches(':').parse()
-    {
-        return Some(z);
-    }
-    if let Ok(t) = std::fs::read_to_string("/etc/timezone")
-        && let Ok(z) = t.trim().parse()
-    {
-        return Some(z);
-    }
-    let link = std::fs::read_link("/etc/localtime").ok()?;
-    let s = link.to_string_lossy();
-    s.split_once("zoneinfo/")?.1.parse().ok()
-}
-
-pub fn zone_names() -> Vec<&'static str> {
-    chrono_tz::TZ_VARIANTS.iter().map(|z| z.name()).collect()
+fn parse_date(value: &str) -> Option<When> {
+    let d = civil::Date::strptime("%Y%m%d", value.trim()).ok()?;
+    When::date(d)
 }
 
 fn parse_stamp(value: &str, tz: Tz) -> Option<When> {
     let v = value.trim();
     if v.len() == 8 {
-        return NaiveDate::parse_from_str(v, "%Y%m%d").ok().map(When::Date);
+        return parse_date(v);
     }
-    let (v, utc) = match v.strip_suffix('Z') {
-        Some(x) => (x, true),
-        None => (v, false),
-    };
-    let naive = NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok()?;
-    let tz = if utc { Tz::UTC } else { tz };
-    Some(When::At(at_local(tz, naive)?))
-}
-
-/// Advance nonexistent local times by an hour across a DST gap.
-pub fn at_local(tz: Tz, naive: NaiveDateTime) -> Option<DateTime<Tz>> {
-    tz.from_local_datetime(&naive).earliest().or_else(|| {
-        tz.from_local_datetime(&naive.checked_add_signed(Duration::hours(1))?).earliest()
-    })
+    let (v, tz) = v.strip_suffix('Z').map_or((v, tz), |s| (s, Tz::UTC));
+    let local = civil::DateTime::strptime("%Y%m%dT%H%M%S", v).ok()?;
+    Some(When::At(tz.resolve(local)?, tz))
 }
 
 /// Convert a recurrence property to the instant used as an occurrence key.
@@ -673,7 +640,7 @@ pub fn when_of(p: &Prop) -> Option<i64> {
 pub(crate) fn when(p: &Prop) -> Option<When> {
     let tz = Component::param(p, "TZID").map(zone).unwrap_or(Tz::LOCAL);
     if Component::param(p, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE")) {
-        return NaiveDate::parse_from_str(p.value.trim(), "%Y%m%d").ok().map(When::Date);
+        return parse_date(p.value.trim());
     }
     parse_stamp(&p.value, tz)
 }
@@ -692,14 +659,14 @@ fn tzid_of(p: &Prop) -> Option<String> {
 }
 
 /// "PT1H30M", "P1D", "-PT15M" → duration.
-pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
+pub(crate) fn parse_duration(s: &str) -> Option<SignedDuration> {
     let s = s.trim();
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
     let s = s.strip_prefix('P')?;
-    let mut total = Duration::zero();
+    let mut total = SignedDuration::ZERO;
     let mut num = String::new();
     let mut in_time = false;
     for c in s.chars() {
@@ -709,46 +676,77 @@ pub(crate) fn parse_duration(s: &str) -> Option<Duration> {
             u => {
                 let n: i64 = num.parse().ok()?;
                 num.clear();
-                let part = match (u, in_time) {
-                    ('W', _) => Duration::try_weeks(n),
-                    ('D', _) => Duration::try_days(n),
-                    ('H', true) => Duration::try_hours(n),
-                    ('M', true) => Duration::try_minutes(n),
-                    ('S', true) => Duration::try_seconds(n),
+                let unit = match (u, in_time) {
+                    ('W', _) => 604_800,
+                    ('D', _) => 86_400,
+                    ('H', true) => 3600,
+                    ('M', true) => 60,
+                    ('S', true) => 1,
                     _ => return None,
-                }?;
-                total = total.checked_add(&part)?;
+                };
+                total = total.checked_add(SignedDuration::from_secs(n.checked_mul(unit)?))?;
             }
         }
     }
     Some(if neg { -total } else { total })
 }
 
-pub fn midnight(tz: Tz, d: NaiveDate) -> DateTime<Tz> {
-    at_local(tz, d.and_time(NaiveTime::MIN)).unwrap_or_else(|| tz.from_utc_datetime(&d.and_time(NaiveTime::MIN)))
+pub fn midnight(tz: Tz, d: Date) -> CalendarTime {
+    at_local(tz, d.to_datetime(Time::MIN)).unwrap_or_else(|| tz.display(if d.year() < 0 { Timestamp::MIN } else { Timestamp::MAX }))
 }
 
-fn in_tz(w: When, tz: Tz) -> DateTime<Tz> {
+/// Midnight to midnight in the selected zone, including 23- and 25-hour days.
+pub fn day_bounds(tz: Tz, date: Date) -> Result<(CalendarTime, CalendarTime)> {
+    let local = date.to_datetime(Time::MIN);
+    let next = local.date().tomorrow()?.at(0, 0, 0, 0);
+    Ok((tz.display(tz.resolve(local).context("invalid day start")?), tz.display(tz.resolve(next).context("invalid day end")?)))
+}
+
+impl When {
+    // Civil dates extend a little beyond Jiff's representable UTC range.
+    // All-day recurrence keys must have a representable midnight.
+    fn date(d: civil::Date) -> Option<Self> {
+        Tz::UTC.resolve(d.at(0, 0, 0, 0))?;
+        Some(Self::Date(d))
+    }
+
+    fn zone(self) -> Tz {
+        match self { Self::Date(_) => Tz::UTC, Self::At(_, z) => z }
+    }
+
+    fn instant(self) -> Timestamp {
+        match self {
+            Self::At(t, _) => t,
+            Self::Date(d) => Tz::UTC.resolve(d.at(0, 0, 0, 0)).expect("valid calendar date"),
+        }
+    }
+
+    fn local(self, tz: Tz) -> civil::DateTime {
+        match self {
+            Self::At(t, _) => tz.rules().to_datetime(t),
+            Self::Date(d) => d.at(0, 0, 0, 0),
+        }
+    }
+}
+
+pub(crate) fn in_tz(w: When, tz: Tz) -> CalendarTime {
     match w {
-        When::At(t) => t.with_timezone(&tz),
+        When::At(t, _) => tz.display(t),
         // All-day events retain their calendar date in every display zone.
-        When::Date(d) => midnight(tz, d),
+        When::Date(d) => tz.display(tz.resolve(d.at(0, 0, 0, 0)).unwrap_or_else(|| w.instant())),
     }
 }
 
 /// The instant used to match RECURRENCE-ID / EXDATE against occurrences.
 pub(crate) fn key(w: When) -> i64 {
-    match w {
-        When::At(t) => t.timestamp(),
-        When::Date(d) => d.and_time(NaiveTime::MIN).and_utc().timestamp(),
-    }
+    w.instant().as_second()
 }
 
 
 /// Every occurrence of `objects` overlapping [from, to), in `from`'s time
 /// zone, sorted by start.
-pub fn occurrences(objects: &[Object], from: DateTime<Tz>, to: DateTime<Tz>) -> Vec<Occurrence> {
-    let tz = from.timezone();
+pub fn occurrences(objects: &[Object], from: CalendarTime, to: CalendarTime) -> Vec<Occurrence> {
+    let tz = from.zone;
     let mut out = vec![];
     for o in objects {
         let events: Vec<&Component> = o.ical.children_named("VEVENT").collect();
@@ -769,6 +767,8 @@ pub fn occurrences(objects: &[Object], from: DateTime<Tz>, to: DateTime<Tz>) -> 
                 expand(o, m, &overrides, from, to, tz, &mut out);
             }
             for (k, e) in &overrides {
+                // Keep the key in overrides to suppress the original time slot.
+                if master.is_some() && e.get("STATUS").is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")) { continue; }
                 if let Some((start, len)) = span(e) {
                     let Some(mut occ) = occurrence(o, e, start, len, tz, true) else { continue };
                     occ.instance = Some(*k);
@@ -786,33 +786,33 @@ pub fn occurrences(objects: &[Object], from: DateTime<Tz>, to: DateTime<Tz>) -> 
     out
 }
 
-pub(crate) fn span(e: &Component) -> Option<(When, Duration)> {
+pub(crate) fn span(e: &Component) -> Option<(When, SignedDuration)> {
     let start = when(e.get("DTSTART")?)?;
     let len = match (e.get("DTEND").and_then(when), e.get("DURATION").and_then(|d| parse_duration(&d.value))) {
-        (Some(end), _) => match (start, end) {
-            (When::Date(a), When::Date(b)) => Duration::days((b - a).num_days()),
-            _ => in_tz(end, Tz::UTC) - in_tz(start, Tz::UTC),
-        },
+        (Some(end), _) => SignedDuration::from_secs(key(end) - key(start)),
         (None, Some(d)) => d,
         (None, None) => match start {
-            When::Date(_) => Duration::days(1),
-            When::At(_) => Duration::zero(),
+            When::Date(_) => SignedDuration::from_hours(24),
+            When::At(..) => SignedDuration::ZERO,
         },
     };
-    Some((start, len.max(Duration::zero())))
+    Some((start, len.max(SignedDuration::ZERO)))
 }
 
 #[derive(Clone, Copy)]
 enum Trigger {
-    Relative { offset: Duration, from_end: bool },
+    Relative { offset: SignedDuration, from_end: bool },
     Absolute(When),
 }
 
 impl Trigger {
-    fn time(self, start: DateTime<Tz>, end: DateTime<Tz>) -> Option<DateTime<Tz>> {
+    fn time(self, start: CalendarTime, end: CalendarTime) -> Option<CalendarTime> {
         match self {
-            Self::Relative { offset, from_end } => (if from_end { end } else { start }).checked_add_signed(offset),
-            Self::Absolute(w) => Some(in_tz(w, start.timezone())),
+            Self::Relative { offset, from_end } => {
+                let base = if from_end { end } else { start };
+                base.checked_add(offset)
+            }
+            Self::Absolute(w) => Some(in_tz(w, start.zone)),
         }
     }
 }
@@ -843,16 +843,19 @@ fn is_meeting_link(raw: &str) -> bool {
     }
 }
 
-fn occurrence(o: &Object, e: &Component, start: When, len: Duration, tz: Tz, recurring: bool) -> Option<Occurrence> {
+fn occurrence(o: &Object, e: &Component, start: When, len: SignedDuration, tz: Tz, recurring: bool) -> Option<Occurrence> {
     let s = in_tz(start, tz);
     let end = match start {
-        When::Date(d) => midnight(tz, d.checked_add_signed(Duration::try_days(len.num_days().max(1))?)?),
-        When::At(_) => s.checked_add_signed(len)?,
+        When::Date(d) => {
+            let after = d.checked_add(SignedDuration::from_hours((len.as_hours() / 24).max(1) * 24)).ok()?;
+            in_tz(When::date(after)?, tz)
+        }
+        When::At(t, _) => tz.display(t.checked_add(len).ok()?),
     };
     let al = alarms(e);
     let alerts = al.iter().filter_map(|a| a.time(s, end)).collect();
     let alert = al.iter().find_map(|a| match a {
-        Trigger::Relative { .. } => Some((s - a.time(s, end)?).num_minutes()),
+        Trigger::Relative { .. } => Some((s - a.time(s, end)?).as_mins()),
         Trigger::Absolute(_) => None,
     });
     let mut description = e.text("DESCRIPTION");
@@ -934,7 +937,7 @@ fn occurrence(o: &Object, e: &Component, start: When, len: Duration, tz: Tz, rec
 }
 
 /// Return each alarm whose trigger falls in (since, now], in the display time zone.
-pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i64>, since: DateTime<Tz>, now: DateTime<Tz>) -> Vec<(Occurrence, DateTime<Tz>)> {
+pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i64>, since: CalendarTime, now: CalendarTime) -> Vec<(Occurrence, CalendarTime)> {
     let events: Vec<_> = o.ical.children_named("VEVENT").collect();
     let mut due = Vec::new();
     for &event in &events {
@@ -951,8 +954,8 @@ pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i
                 .is_some_and(|s| s.eq_ignore_ascii_case("DECLINED")) { continue }
         let Some((start, len)) = span(event) else { continue };
         let mut triggers = alarms(event);
-        if triggers.is_empty() && matches!(start, When::At(_))
-            && let Some(offset) = fallback.filter(|m| *m >= 0).and_then(Duration::try_minutes) {
+        if triggers.is_empty() && matches!(start, When::At(..))
+            && let Some(offset) = fallback.filter(|m| *m >= 0).and_then(SignedDuration::try_from_mins) {
             triggers.push(Trigger::Relative { offset: -offset, from_end: false });
         }
         if triggers.is_empty() { continue }
@@ -965,17 +968,17 @@ pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i
                 // An absolute master alarm belongs to the first slot and fires only once.
                 if recurring && instance.is_none() && (overrides.iter().any(|(k, _)| *k == key(start))
                     || event.all("EXDATE").flat_map(stamps).any(|w| key(w) == key(start))) { continue }
-                if let Some(mut occ) = occurrence(o, event, start, len, now.timezone(), recurring || instance.is_some()) {
+                if let Some(mut occ) = occurrence(o, event, start, len, now.zone, recurring || instance.is_some()) {
                     occ.instance = instance.or_else(|| recurring.then(|| key(start)));
                     candidates.push(occ);
                 }
             } else if let Trigger::Relative { offset, from_end } = trigger {
                 // Search for starts that produce this trigger, however far away the event is.
-                let Some(lead) = offset.checked_add(&if from_end { len } else { Duration::zero() }) else { continue };
-                let pad = if from_end && matches!(start, When::Date(_)) { Duration::days(2) } else { Duration::zero() };
-                let Some(lo) = since.checked_sub_signed(lead).and_then(|t| t.checked_sub_signed(pad)) else { continue };
-                let Some(hi) = now.checked_sub_signed(lead).and_then(|t| t.checked_add_signed(pad + Duration::seconds(1))) else { continue };
-                expand(o, event, &overrides, lo, hi, now.timezone(), &mut candidates);
+                let Some(lead) = offset.checked_add(if from_end { len } else { SignedDuration::ZERO }) else { continue };
+                let pad = if from_end && matches!(start, When::Date(_)) { SignedDuration::from_hours(48) } else { SignedDuration::ZERO };
+                let Some(lo) = since.checked_sub(lead).and_then(|t| t.checked_sub(pad)) else { continue };
+                let Some(hi) = now.checked_sub(lead).and_then(|t| t.checked_add(pad + SignedDuration::from_secs(1))) else { continue };
+                expand(o, event, &overrides, lo, hi, now.zone, &mut candidates);
             }
             for occ in candidates {
                 if let Some(at) = trigger.time(occ.start, occ.end) && since < at && at <= now {
@@ -987,54 +990,7 @@ pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i
     due
 }
 
-/// Adapt an inclusive local end date to the recurrence library's UTC limit.
-fn recurrence_rule(value: &str, start: When, tz: Tz) -> String {
-    value.split(';').map(|field| {
-        let Some((name, until)) = field.split_once('=') else { return field.to_owned() };
-        if !name.eq_ignore_ascii_case("UNTIL") || until.ends_with('Z') {
-            return field.to_owned();
-        }
-        let local = NaiveDate::parse_from_str(until, "%Y%m%d").ok().and_then(|d| d.and_hms_opt(23, 59, 59))
-            .or_else(|| NaiveDateTime::parse_from_str(until, "%Y%m%dT%H%M%S").ok());
-        if matches!(start, When::At(_)) && tz.is_local() {
-            return field.to_owned();
-        }
-        local.and_then(|t| at_local(tz, t))
-            .map(|t| format!("UNTIL={}", t.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ")))
-            .unwrap_or_else(|| field.to_owned())
-    }).collect::<Vec<_>>().join(";")
-}
-
-/// Advance DTSTART by whole local-time intervals so distant occurrences fit within the expansion
-/// budget. COUNT and BYSETPOS require the original sequence.
-fn start_near(rule: &rrule::RRule<rrule::Unvalidated>, first: DateTime<Tz>, lo: DateTime<Tz>) -> Option<DateTime<Tz>> {
-    let unit: i64 = match rule.get_freq() {
-        rrule::Frequency::Hourly => 3600,
-        rrule::Frequency::Minutely => 60,
-        rrule::Frequency::Secondly => 1,
-        _ => return None,
-    };
-    if rule.get_count().is_some() || !rule.get_by_set_pos().is_empty() {
-        return None;
-    }
-    let step = unit * i64::from(rule.get_interval().max(1));
-    let tz = first.timezone();
-    let from = first.naive_local();
-    // Back up a day so a DST transition cannot skip the first visible occurrence.
-    let steps = (lo.with_timezone(&tz).naive_local() - from).num_seconds().checked_sub(86_400)? / step;
-    if steps < 1_000 {
-        return None;
-    }
-    // A local time the clock skips or repeats would shift the series: step back an hour at a time.
-    let hour = (3600 + step - 1) / step;
-    let near = (0..4).find_map(|n| {
-        let at = from.checked_add_signed(Duration::try_seconds((steps - n * hour).checked_mul(step)?)?)?;
-        tz.from_local_datetime(&at).single()
-    })?;
-    rule.get_until().is_none_or(|until| *until >= near).then_some(near)
-}
-
-fn expand(o: &Object, m: &Component, overrides: &[(i64, &Component)], from: DateTime<Tz>, to: DateTime<Tz>, tz: Tz, out: &mut Vec<Occurrence>) {
+fn expand(o: &Object, m: &Component, overrides: &[(i64, &Component)], from: CalendarTime, to: CalendarTime, tz: Tz, out: &mut Vec<Occurrence>) {
     let Some((start, len)) = span(m) else { return };
     let rules: Vec<&Prop> = m.all("RRULE").collect();
     let rdates: Vec<When> = m.all("RDATE").flat_map(stamps).collect();
@@ -1045,65 +1001,34 @@ fn expand(o: &Object, m: &Component, overrides: &[(i64, &Component)], from: Date
         }
         return;
     }
-    // Expand timed recurrences in local time so they retain their wall-clock hour across DST.
-    let dt_start = match start {
-        When::At(t) => t,
-        When::Date(d) => Tz::UTC.from_utc_datetime(&d.and_time(NaiveTime::MIN)),
-    };
-    let lo = from.checked_sub_signed(len);
-    let lo = if matches!(start, When::Date(_)) { lo.and_then(|t| t.checked_sub_signed(Duration::days(2))) } else { lo };
-    // Start frequent recurrences near the window to stay within the expansion budget.
-    let set_start = match (rules.as_slice(), start, lo) {
-        ([only], When::At(_), Some(lo)) => recurrence_rule(&only.value, start, dt_start.timezone())
-            .parse::<rrule::RRule<rrule::Unvalidated>>()
-            .ok()
-            .and_then(|rule| start_near(&rule, dt_start, lo))
-            .unwrap_or(dt_start),
-        _ => dt_start,
-    };
-    let mut set = rrule::RRuleSet::new(set_start);
-    if rules.is_empty() { set = set.rdate(dt_start); }
+    // All-day keys are UTC midnight, independently of the display zone.
+    let all_day = matches!(start, When::Date(_));
+    let lo = Timestamp::from_second(from.instant.as_second().saturating_sub(len.as_secs()).saturating_sub(if all_day { 172800 } else { 0 }))
+        .unwrap_or(Timestamp::MIN);
+    let hi = Timestamp::from_second(to.instant.as_second() + if all_day { 86400 } else { 0 }).unwrap_or(Timestamp::MAX);
+    let excluded: std::collections::HashSet<_> = m.all("EXDATE").flat_map(stamps).map(key)
+        .chain(overrides.iter().map(|(id, _)| *id)).collect();
+    let mut slots: std::collections::BTreeSet<_> = rdates.into_iter().map(When::instant).collect();
+    if rules.is_empty() { slots.insert(start.instant()); }
     for r in rules {
-        let rule = recurrence_rule(&r.value, start, dt_start.timezone());
-        match rule.parse::<rrule::RRule<rrule::Unvalidated>>().and_then(|r| r.validate(set_start)) {
-            Ok(v) => set = set.rrule(v),
-            Err(e) => {
-                log::warn!("calendar: {}: invalid RRULE {:?}: {e}", o.url, r.value);
-                set = set.rdate(dt_start);
+        match recurrence::Rule::new(&r.value, start).context("invalid RRULE")
+            .and_then(|rule| rule.between(lo, hi, 5001 + excluded.len())) {
+            Ok(times) => slots.extend(times),
+            Err(err) => {
+                log::warn!("calendar: cannot expand recurrence: {err}");
+                slots.insert(start.instant());
             }
         }
     }
-    let stz = dt_start.timezone();
-    let to_set = |w: When| match w {
-        When::At(t) => t.with_timezone(&stz),
-        When::Date(d) => stz.from_utc_datetime(&d.and_time(NaiveTime::MIN)),
-    };
-    for r in rdates {
-        set = set.rdate(to_set(r));
-    }
-    for x in m.all("EXDATE").flat_map(stamps) {
-        set = set.exdate(to_set(x));
-    }
-    let hi = if matches!(start, When::Date(_)) { to.checked_add_signed(Duration::days(1)).unwrap_or(to) } else { to };
-    // Bound the work before the visible window as well as the number displayed.
-    let set = set.limit();
     let mut in_window = 0;
-    for (index, at) in (&set).into_iter().take_while(|t| *t <= hi).enumerate() {
-        if index == 100_000 {
-            log::warn!("calendar: {}: recurrence expansion reached its work limit", o.url);
-            break;
-        }
-        if lo.is_some_and(|l| at < l) {
-            continue;
-        }
-        let w = match start {
-            When::Date(_) => When::Date(at.date_naive()),
-            When::At(_) => When::At(at),
+    for at in slots {
+        let k = at.as_second();
+        if at < lo || at >= hi || excluded.contains(&k) { continue; }
+        let w = if all_day {
+            When::Date(jiff::tz::TimeZone::UTC.to_datetime(at).date())
+        } else {
+            When::At(at, start.zone())
         };
-        let k = key(w);
-        if overrides.iter().any(|(ok, _)| *ok == k) {
-            continue;
-        }
         let Some(mut occ) = occurrence(o, m, w, len, tz, true) else { continue };
         occ.instance = Some(k);
         if occ.start < to && (occ.end > from || occ.start >= from) {
@@ -1122,7 +1047,7 @@ fn stamps(p: &Prop) -> Vec<When> {
     let date = Component::param(p, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
     p.value
         .split(',')
-        .filter_map(|v| if date { NaiveDate::parse_from_str(v.trim(), "%Y%m%d").ok().map(When::Date) } else { parse_stamp(v, tz) })
+        .filter_map(|v| if date { parse_date(v.trim()) } else { parse_stamp(v, tz) })
         .collect()
 }
 
@@ -1186,8 +1111,8 @@ pub struct Edit {
     pub location: String,
     pub description: String,
     pub all_day: bool,
-    pub start: NaiveDateTime,
-    pub end: NaiveDateTime,
+    pub start: DateTime,
+    pub end: DateTime,
     pub repeat: Repeat,
     pub tz: Option<String>,
     pub alert: Alert,
@@ -1202,12 +1127,14 @@ pub struct Edit {
 }
 
 fn stamp_now() -> String {
-    Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+    Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
 /// Apply the recurrence rule only when editing the series.
 fn apply(ev: &mut Component, e: &Edit, series: bool, editor: Option<(&Account, &Paths)>) -> Result<()> {
-    if e.end < e.start {
+    let start = e.start;
+    let end = e.end;
+    if end < start {
         bail!("the event ends before it starts");
     }
     ev.set_text("SUMMARY", e.summary.trim());
@@ -1215,21 +1142,21 @@ fn apply(ev: &mut Component, e: &Edit, series: bool, editor: Option<(&Account, &
     ev.set_text("DESCRIPTION", e.description.trim_end());
     ev.remove("DURATION");
     if e.all_day {
-        let first = e.start.date();
-        let after = e.end.date().succ_opt().context("bad end date")?;
-        ev.set_raw("DTSTART", &[("VALUE", "DATE")], &first.format("%Y%m%d").to_string());
-        ev.set_raw("DTEND", &[("VALUE", "DATE")], &after.format("%Y%m%d").to_string());
+        let first = start.date();
+        let after = end.date().tomorrow().context("bad end date")?;
+        ev.set_raw("DTSTART", &[("VALUE", "DATE")], &first.strftime("%Y%m%d").to_string());
+        ev.set_raw("DTEND", &[("VALUE", "DATE")], &after.strftime("%Y%m%d").to_string());
     } else {
         let name = e.tz.clone().or_else(|| local_zone().map(|z| z.name().to_string()));
         match name.filter(|n| !zone(n).is_local()) {
             Some(n) => {
-                ev.set_raw("DTSTART", &[("TZID", &n)], &e.start.format("%Y%m%dT%H%M%S").to_string());
-                ev.set_raw("DTEND", &[("TZID", &n)], &e.end.format("%Y%m%dT%H%M%S").to_string());
+                ev.set_raw("DTSTART", &[("TZID", &n)], &start.strftime("%Y%m%dT%H%M%S").to_string());
+                ev.set_raw("DTEND", &[("TZID", &n)], &end.strftime("%Y%m%dT%H%M%S").to_string());
             }
             None => {
-                let utc = |t: NaiveDateTime| at_local(Tz::LOCAL, t).map(|l| l.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ").to_string());
-                ev.set_raw("DTSTART", &[], &utc(e.start).context("bad start time")?);
-                ev.set_raw("DTEND", &[], &utc(e.end).context("bad end time")?);
+                let utc = |t| Tz::LOCAL.resolve(t).map(|l| l.strftime("%Y%m%dT%H%M%SZ").to_string());
+                ev.set_raw("DTSTART", &[], &utc(start).context("bad start time")?);
+                ev.set_raw("DTEND", &[], &utc(end).context("bad end time")?);
             }
         }
     }
@@ -1380,8 +1307,8 @@ pub fn series_master(o: &Object, uid: &str, tz: Tz) -> Option<Occurrence> {
 pub fn anchor_series_edit(o: &Object, occ: &Occurrence, e: &mut Edit) {
     let tz = e.tz.as_deref().map(zone).unwrap_or(Tz::LOCAL);
     if let Some(master) = series_master(o, &occ.uid, tz) {
-        let date = if occ.all_day { occ.start.date_naive() } else { occ.start.with_timezone(&tz).date_naive() };
-        let shift = master.start.date_naive() - date;
+        let date = if occ.all_day { occ.start.date() } else { occ.start.in_zone(tz).date() };
+        let shift = master.start.date() - date;
         e.start += shift;
         e.end += shift;
     }
@@ -1403,19 +1330,18 @@ fn apply_series(root: &mut Component, uid: &str, e: &Edit, editor: Option<(&Acco
 fn rekey_exceptions(root: &mut Component, uid: &str, old: &Prop, new: &Prop) -> Result<()> {
     let before = when(old).context("invalid original series start")?;
     let after = when(new).context("invalid new series start")?;
-    let zone_of = |w| match w { When::Date(_) => Tz::UTC, When::At(t) => t.timezone() };
-    let old_zone = zone_of(before);
-    let new_zone = zone_of(after);
+    let old_zone = before.zone();
+    let new_zone = after.zone();
     if before == after && old_zone == new_zone { return Ok(()) }
-    let delta = in_tz(after, new_zone).naive_local() - in_tz(before, old_zone).naive_local();
+    let delta = before.local(old_zone).duration_until(after.local(new_zone));
     for ev in root.children.iter_mut().filter(|c| c.name == "VEVENT" && c.text("UID") == uid) {
         for p in ev.props.iter_mut().filter(|p| matches!(p.name.as_str(), "EXDATE" | "RDATE" | "RECURRENCE-ID")) {
             let mut values = Vec::new();
             for w in date_values(p)? {
-                let local = in_tz(w, old_zone).naive_local().checked_add_signed(delta).context("exception date out of range")?;
+                let local = w.local(old_zone).checked_add(delta).context("exception date out of range")?;
                 let stamp = match after {
-                    When::Date(_) => When::Date(local.date()),
-                    When::At(_) => When::At(at_local(new_zone, local).context("invalid exception time in the new zone")?),
+                    When::Date(_) => When::date(local.date()).context("exception date out of range")?,
+                    When::At(..) => When::At(new_zone.resolve(local).context("invalid exception time in the new zone")?, new_zone),
                 };
                 values.push(stamp_like(&p.name, new, key(stamp))?.value);
             }
@@ -1495,15 +1421,15 @@ pub(crate) fn instance_prop(name: &str, master: &Component, instance: i64) -> Re
 
 fn stamp_like(name: &str, start: &Prop, instance: i64) -> Result<Prop> {
     let date = Component::param(start, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE")) || start.value.trim().len() == 8;
-    let t = DateTime::from_timestamp(instance, 0).context("bad time")?;
+    let t = Timestamp::from_second(instance).context("bad time")?;
     let (params, value): (Vec<(String, String)>, String) = if date {
-        (vec![("VALUE".into(), "DATE".into())], t.format("%Y%m%d").to_string())
+        (vec![("VALUE".into(), "DATE".into())], t.strftime("%Y%m%d").to_string())
     } else if start.value.trim().ends_with('Z') {
-        (vec![], t.format("%Y%m%dT%H%M%SZ").to_string())
+        (vec![], t.strftime("%Y%m%dT%H%M%SZ").to_string())
     } else if let Some(tzid) = Component::param(start, "TZID") {
-        (vec![("TZID".into(), tzid.to_string())], t.with_timezone(&zone(tzid)).format("%Y%m%dT%H%M%S").to_string())
+        (vec![("TZID".into(), tzid.to_string())], zone(tzid).rules().to_datetime(t).strftime("%Y%m%dT%H%M%S").to_string())
     } else {
-        (vec![], t.with_timezone(&Tz::LOCAL).format("%Y%m%dT%H%M%S").to_string())
+        (vec![], Tz::LOCAL.rules().to_datetime(t).strftime("%Y%m%dT%H%M%S").to_string())
     };
     let mut p = Prop::new(name, &value);
     p.params = params;
@@ -1547,45 +1473,44 @@ struct SplitRules {
     prefix: String,
     successor: Repeat,
     /// Distance from an additional RDATE to the next regular slot in series wall time.
-    next_slot: Duration,
+    next_slot: SignedDuration,
 }
 
 /// Count RRULE slots before exclusions and detached edits. Additional RDATEs leave COUNT unchanged.
 fn split_rules(master: &Component, instance: i64, edit: &Repeat, graph: bool) -> Result<SplitRules> {
     let Some(rule) = master.get("RRULE") else {
         anyhow::ensure!(!graph && master.get("RDATE").is_some(), "this series has no repeat dates");
-        return Ok(SplitRules { prefix: String::new(), successor: edit.clone(), next_slot: Duration::zero() });
+        return Ok(SplitRules { prefix: String::new(), successor: edit.clone(), next_slot: SignedDuration::ZERO });
     };
     let rule = &rule.value;
     anyhow::ensure!(master.all("RRULE").count() == 1, "cannot split a series with multiple repeat rules");
     let start = master.get("DTSTART").and_then(when).context("invalid series start")?;
-    let first = match start { When::At(t) => t, When::Date(d) => midnight(Tz::UTC, d) };
-    let boundary = DateTime::from_timestamp(instance, 0).context("invalid split time")?.with_timezone(&first.timezone());
+    let zone = start.zone();
+    let boundary = Timestamp::from_second(instance).context("invalid split time")?;
+    let local = zone.rules().to_datetime(boundary);
     let until = if matches!(start, When::Date(_)) || graph {
-        boundary.date_naive().pred_opt().context("invalid split date")?.format("%Y%m%d").to_string()
+        local.date().yesterday().context("invalid split date")?.strftime("%Y%m%d").to_string()
     } else {
-        let prev = boundary.checked_sub_signed(Duration::seconds(1)).context("invalid split time")?;
-        if first.timezone().is_local() { prev.format("%Y%m%dT%H%M%S").to_string() }
-        else { prev.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ").to_string() }
+        let prev = boundary.checked_sub(SignedDuration::from_secs(1)).context("invalid split time")?;
+        if zone.is_local() { zone.rules().to_datetime(prev).strftime("%Y%m%dT%H%M%S").to_string() }
+        else { prev.strftime("%Y%m%dT%H%M%SZ").to_string() }
     };
     let mut successor = if *edit == Repeat::Keep { Repeat::of(Some(rule)) } else { edit.clone() };
     let mut old = format!("{};UNTIL={until}", rule.split(';').filter(|s| !s.to_ascii_uppercase().starts_with("UNTIL=")
         && !s.to_ascii_uppercase().starts_with("COUNT=")).collect::<Vec<_>>().join(";"));
-    let parsed = recurrence_rule(rule, start, first.timezone()).parse::<rrule::RRule<rrule::Unvalidated>>()?.validate(first)?;
-    let ended = parsed.get_until().is_some_and(|until| *until < boundary);
+    let parsed = recurrence::Rule::new(rule, start).context("invalid recurrence rule")?;
+    let ended = parsed.until.is_some_and(|until| until < boundary);
     if ended { old = rule.clone(); }
-    let mut next_slot = Duration::zero();
+    let mut next_slot = SignedDuration::ZERO;
     let total = rule_count(rule);
     let additional = master.all("RDATE").flat_map(stamps).any(|w| key(w) == instance);
     if total.is_some() || additional {
-        let set = rrule::RRuleSet::new(first).rrule(parsed).limit();
-        let mut slots = (&set).into_iter().peekable();
-        let mut before = 0;
-        while slots.next_if(|d| *d < boundary).is_some() {
-            before += 1;
-            anyhow::ensure!(before <= 1_000_000, "this series exceeds the split calculation limit");
-        }
-        let next = slots.peek();
+        let before = if total.is_some() {
+            let count = parsed.between(start.instant(), boundary, 1_000_001)?.len();
+            anyhow::ensure!(count <= 1_000_000, "this series exceeds the split calculation limit");
+            count as u32
+        } else { 0 };
+        let next = parsed.between(boundary, Timestamp::MAX, 1)?.into_iter().next();
         anyhow::ensure!(next.is_some() || total == Some(before) || ended, "could not establish the next regular occurrence");
         if let Some(total) = total {
             let replace_count = |r: &str, n| r.split(';').map(|s| if s.to_ascii_uppercase().starts_with("COUNT=") {
@@ -1599,7 +1524,7 @@ fn split_rules(master: &Component, instance: i64, edit: &Repeat, graph: bool) ->
         // An extra Tuesday in a Monday series must not turn every future Monday into Tuesday.
         if additional && (*edit == Repeat::Keep || edit.rule().as_deref() == Some(rule)) {
             match next {
-                Some(d) => next_slot = d.naive_local() - boundary.naive_local(),
+                Some(d) => next_slot = local.duration_until(zone.rules().to_datetime(d)),
                 None => successor = Repeat::Never,
             }
         }
@@ -1627,7 +1552,7 @@ fn split_exceptions(root: &mut Component, uid: &str, instance: i64, following: b
     Ok(())
 }
 
-fn successor_root(o: &Object, uid: &str, instance: i64, new_uid: &str, e: &Edit, single: bool, next_slot: Duration) -> Result<Component> {
+fn successor_root(o: &Object, uid: &str, instance: i64, new_uid: &str, e: &Edit, single: bool, next_slot: SignedDuration) -> Result<Component> {
     let mut root = o.ical.clone();
     split_exceptions(&mut root, uid, instance, true)?;
     let master = master_mut(&mut root, uid).context("no event")?;
@@ -1745,16 +1670,16 @@ pub async fn update_following(acct: &Account, paths: &Paths, cal: &Calendar, o: 
 }
 
 /// Shift the master, detached occurrences and excluded dates together.
-pub async fn shift_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, delta: Duration, new_len: Option<Duration>) -> Result<()> {
+pub async fn shift_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, delta: SignedDuration, new_len: Option<SignedDuration>) -> Result<()> {
     if crate::graph_calendar::is_graph(cal) {
         let first = series_master(o, uid, Tz::UTC).context("no event")?;
         let tz = first.tzid.clone().unwrap_or_else(|| "UTC".into());
         let tzv = zone(&tz);
-        let old_start = first.start.with_timezone(&tzv).naive_local();
-        let old_end = first.end.with_timezone(&tzv).naive_local();
+        let old_start = first.start.in_zone(tzv).datetime();
+        let old_end = first.end.in_zone(tzv).datetime();
         let start = old_start + delta;
-        let end = start + new_len.unwrap_or(old_end - old_start);
-        let end = if first.all_day { end - Duration::days(1) } else { end };
+        let end = start + new_len.unwrap_or(old_end.duration_since(old_start));
+        let end = if first.all_day { end - SignedDuration::from_hours(24) } else { end };
         let e = Edit { summary: first.summary, location: first.location, description: first.description, all_day: first.all_day, start, end, repeat: Repeat::Keep, tz: Some(tz), ..Default::default() };
         return crate::graph_calendar::update(acct, paths, o, &e).await;
     }
@@ -1782,21 +1707,21 @@ pub async fn shift_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Obj
 }
 
 /// Apply the offset in each property's original time zone.
-fn shift_values(p: &Prop, delta: Duration) -> String {
+fn shift_values(p: &Prop, delta: SignedDuration) -> String {
     let tz = Component::param(p, "TZID").map(zone).unwrap_or(Tz::LOCAL);
     p.value
         .split(',')
         .map(|v| {
             let v = v.trim();
-            if v.len() == 8 {
-                return NaiveDate::parse_from_str(v, "%Y%m%d").map(|d| (d + Duration::days(delta.num_days())).format("%Y%m%d").to_string()).unwrap_or(v.to_string());
-            }
-            match parse_stamp(v, tz) {
-                Some(When::At(t)) if v.ends_with('Z') => (t + delta).with_timezone(&Utc).format("%Y%m%dT%H%M%SZ").to_string(),
-                // Apply a wall-clock shift so the new local hour survives DST changes.
-                Some(When::At(t)) => (t.naive_local() + delta).format("%Y%m%dT%H%M%S").to_string(),
-                _ => v.to_string(),
-            }
+            let shifted = parse_stamp(v, tz).and_then(|w| match w {
+                When::Date(d) => Some(d.checked_add(SignedDuration::from_hours(delta.as_hours() / 24 * 24)).ok()?.strftime("%Y%m%d").to_string()),
+                When::At(_, z) => {
+                    // Shift wall time so the new local hour survives DST changes.
+                    let local = w.local(z).checked_add(delta).ok()?;
+                    Some(local.strftime(if v.ends_with('Z') { "%Y%m%dT%H%M%SZ" } else { "%Y%m%dT%H%M%S" }).to_string())
+                }
+            });
+            shifted.unwrap_or_else(|| v.to_owned())
         })
         .collect::<Vec<_>>()
         .join(",")
@@ -1861,7 +1786,7 @@ pub struct Task {
     pub summary: String,
     pub description: String,
     /// The due date (and time, if it has one), in local time.
-    pub due: Option<DateTime<Tz>>,
+    pub due: Option<CalendarTime>,
     pub due_has_time: bool,
     pub done: bool,
     /// 1 (high) … 9 (low); 0 none.
@@ -1881,17 +1806,17 @@ pub fn tasks(objects: &[Object]) -> Vec<Task> {
                 summary: Some(t.text("SUMMARY")).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "(no title)".into()),
                 description: t.text("DESCRIPTION"),
                 due: due.map(|w| in_tz(w, Tz::LOCAL)),
-                due_has_time: matches!(due, Some(When::At(_))),
+                due_has_time: matches!(due, Some(When::At(..))),
                 done: t.text("STATUS").eq_ignore_ascii_case("COMPLETED") || t.get("COMPLETED").is_some(),
                 priority: t.text("PRIORITY").parse().unwrap_or(0),
             });
         }
     }
-    out.sort_by_key(|t| (t.done, t.due.map(|d| d.timestamp()).unwrap_or(i64::MAX), t.summary.to_lowercase()));
+    out.sort_by_key(|t| (t.done, t.due.map(|d| d.instant.as_second()).unwrap_or(i64::MAX), t.summary.to_lowercase()));
     out
 }
 
-pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary: &str, due: Option<NaiveDate>) -> Result<String> {
+pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary: &str, due: Option<Date>) -> Result<String> {
     if cal.readonly {
         bail!("{} is read only", cal.name);
     }
@@ -1906,7 +1831,7 @@ pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary:
     t.set_raw("CREATED", &[], &stamp_now());
     t.set_raw("STATUS", &[], "NEEDS-ACTION");
     if let Some(d) = due {
-        t.set_raw("DUE", &[("VALUE", "DATE")], &d.format("%Y%m%d").to_string());
+        t.set_raw("DUE", &[("VALUE", "DATE")], &d.strftime("%Y%m%d").to_string());
     }
     let mut root = Component::new("VCALENDAR");
     root.set_raw("VERSION", &[], "2.0");
@@ -2018,8 +1943,8 @@ pub fn export_ics(store: &Store, cal: &Calendar) -> Result<String> {
 }
 
 /// The first day of the week holding `d` (Monday).
-pub fn week_start(d: NaiveDate) -> NaiveDate {
-    d - Duration::days(d.weekday().num_days_from_monday() as i64)
+pub fn week_start(d: Date) -> Date {
+    d - d.weekday().to_monday_zero_offset().days()
 }
 
 /// The settings to use for an account's calendars.
@@ -2046,7 +1971,7 @@ pub fn describe_rule(rule: &str) -> String {
             },
             "INTERVAL" => interval = v.parse().unwrap_or(1),
             "COUNT" => count = v.parse::<i64>().ok(),
-            "UNTIL" => until = v.get(..8).and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok()),
+            "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
             "BYDAY" => byday = v.to_string(),
             "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
             _ => {}
@@ -2074,7 +1999,7 @@ pub fn describe_rule(rule: &str) -> String {
         out += &format!(", {n} times");
     }
     if let Some(u) = until {
-        out += &format!(", until {}", u.format("%-d %b %Y"));
+        out += &format!(", until {}", u.strftime("%-d %b %Y"));
     }
     out
 }
@@ -2110,8 +2035,8 @@ mod tests {
         Object { id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: ical::parse(ics).unwrap() }
     }
 
-    fn day(y: i32, m: u32, d: u32) -> DateTime<Tz> {
-        midnight(Tz::UTC, NaiveDate::from_ymd_opt(y, m, d).unwrap())
+    fn day(y: i16, m: i8, d: i8) -> CalendarTime {
+        midnight(Tz::UTC, Date::new(y, m, d).unwrap())
     }
 
     #[test]
@@ -2127,17 +2052,80 @@ mod tests {
     }
 
     #[test]
+    fn vancouver_winter_follows_zoneinfo_across_the_2026_change() {
+        let meeting = obj("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bc\nDTSTART;TZID=America/Vancouver:20260115T100000\nRRULE:FREQ=YEARLY;COUNT=2\nEND:VEVENT\nEND:VCALENDAR");
+        let events = occurrences(&[meeting], day(2026, 1, 1), day(2027, 2, 1));
+        let utc: Vec<_> = events.iter().map(|e| e.start.strftime("%Y-%m-%d %H:%M").to_string()).collect();
+        assert_eq!(utc, ["2026-01-15 18:00", "2027-01-15 17:00"]);
+    }
+
+    #[test]
+    fn entered_times_reject_dst_gaps_and_use_the_first_fold() {
+        let ny = zone("America/New_York");
+        assert_eq!(ny.strict(jiff::civil::date(2026, 3, 8).at(2, 30, 0, 0)), None);
+        let first = ny.strict(jiff::civil::date(2026, 11, 1).at(1, 30, 0, 0)).unwrap();
+        assert_eq!(first, "2026-11-01T05:30:00Z".parse::<Timestamp>().unwrap());
+        let local = ny.display(first);
+        assert_eq!(local, Tz::UTC.display(first));
+        let second = local + SignedDuration::from_hours(1);
+        assert_eq!(local.datetime(), second.datetime());
+        assert!(local < second);
+    }
+
+    #[test]
+    fn local_times_use_the_actual_gap_and_first_fold_instant() {
+        let lord_howe = zone("Australia/Lord_Howe");
+        let gap = parse_stamp("20261004T021500", lord_howe).unwrap();
+        assert_eq!(in_tz(gap, lord_howe).strftime("%H:%M").to_string(), "02:45");
+        let ny = zone("America/New_York");
+        let fold = parse_stamp("20261101T013000", ny).unwrap();
+        assert_eq!(fold.instant(), "2026-11-01T05:30:00Z".parse::<Timestamp>().unwrap());
+        for (m, d, hours) in [(3, 8, 23), (11, 1, 25)] {
+            let (from, to) = day_bounds(ny, Date::new(2026, m, d).unwrap()).unwrap();
+            assert_eq!((to - from).as_hours(), hours);
+        }
+    }
+
+    #[test]
+    fn overseas_meeting_and_alarm_follow_the_organizers_clock() {
+        let meeting = obj("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:eu\nDTSTART;TZID=Eastern Standard Time:20260302T100000\nRRULE:FREQ=WEEKLY;COUNT=5\nBEGIN:VALARM\nTRIGGER:-PT15M\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR");
+        let paris = zone("Europe/Paris");
+        let start = day(2026, 3, 1).in_zone(paris);
+        let events = occurrences(&[meeting], start, day(2026, 4, 1));
+        let local: Vec<_> = events.iter().map(|e| e.start.strftime("%m-%d %H:%M").to_string()).collect();
+        assert_eq!(local, ["03-02 16:00", "03-09 15:00", "03-16 15:00", "03-23 15:00", "03-30 16:00"]);
+        assert!(events.iter().all(|e| e.alerts == [e.start - SignedDuration::from_mins(15)]));
+    }
+
+    #[test]
+    fn cancelled_override_suppresses_the_original_and_the_replacement() {
+        let meeting = obj(&SERIES.replace("SUMMARY:Stand-up (moved)", "STATUS:CANCELLED"));
+        let events = occurrences(&[meeting], day(2026, 12, 1), day(2026, 12, 12));
+        assert_eq!(events.len(), 8);
+        assert!(events.iter().all(|e| !matches!(e.start.date().day(), 3 | 5)));
+    }
+
+    #[test]
+    fn distant_minutely_rule_keeps_phase_and_inclusive_end() {
+        let meeting = obj("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:pulse\nDTSTART:20000101T000300Z\nRRULE:FREQ=MINUTELY;INTERVAL=10;UNTIL=20260401T002300Z\nEND:VEVENT\nEND:VCALENDAR");
+        let events = occurrences(&[meeting], day(2026, 4, 1), day(2026, 4, 2));
+        let times: Vec<_> = events.iter().map(|e| e.start.strftime("%H:%M").to_string()).collect();
+        assert_eq!(times, ["00:03", "00:13", "00:23"]);
+    }
+
+    #[test]
     fn recurrence_until_includes_the_last_local_date() {
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:days\r\nDTSTART;VALUE=DATE:20261201\r\nRRULE:FREQ=DAILY;UNTIL=20261203\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let objects = [obj(ics)];
         let days = occurrences(&objects, day(2026, 12, 1), day(2026, 12, 6));
         assert_eq!(days.len(), 3);
-        assert_eq!(days[2].start.date_naive(), day(2026, 12, 3).date_naive());
+        assert_eq!(days[2].start.date(), day(2026, 12, 3).date());
         assert!(objects[0].ical.to_string().contains("UNTIL=20261203\r\n"));
         let tz = zone("America/New_York");
-        let start = When::At(day(2026, 12, 1).with_timezone(&tz));
-        assert_eq!(recurrence_rule("UNTIL=20261203", start, tz), "UNTIL=20261204T045959Z");
-        assert_eq!(recurrence_rule("UNTIL=20261203T180000", start, tz), "UNTIL=20261203T230000Z");
+        let start = parse_stamp("20261201T000000", tz).unwrap();
+        let until = |value: &str| recurrence::Rule::new(&format!("FREQ=DAILY;UNTIL={value}"), start).unwrap().until.unwrap();
+        assert_eq!(until("20261203"), "2026-12-04T04:59:59Z".parse::<Timestamp>().unwrap());
+        assert_eq!(until("20261203T180000"), "2026-12-03T23:00:00Z".parse::<Timestamp>().unwrap());
     }
 
     #[test]
@@ -2145,7 +2133,16 @@ mod tests {
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nDTSTART:20261201T150000Z\r\nRRULE:FREQ=UNKNOWN\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let items = occurrences(&[obj(ics)], day(2026, 12, 1), day(2026, 12, 6));
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].start, day(2026, 12, 1) + Duration::hours(15));
+        assert_eq!(items[0].start, day(2026, 12, 1) + SignedDuration::from_hours(15));
+    }
+
+    #[test]
+    fn malformed_limits_do_not_create_unbounded_series() {
+        for limit in ["COUNT=0", "COUNT=-2", "COUNT=4294967296", "COUNT=1;COUNT=3", "INTERVAL=65537"] {
+            let event = obj(&format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART:20261201T150000Z\nRRULE:FREQ=DAILY;{limit}\nEND:VEVENT\nEND:VCALENDAR"));
+            let items = occurrences(&[event], day(2026, 12, 1), day(2026, 12, 6));
+            assert_eq!(items.len(), 1, "{limit}");
+        }
     }
 
     #[test]
@@ -2153,8 +2150,8 @@ mod tests {
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:minute\r\nDTSTART:20261201T150000Z\r\nDURATION:PT10S\r\nRRULE:FREQ=MINUTELY;COUNT=3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let items = occurrences(&[obj(ics)], day(2026, 12, 1), day(2026, 12, 2));
         assert_eq!(items.len(), 3);
-        assert_eq!(items[2].start - items[0].start, Duration::minutes(2));
-        assert!(items.iter().all(|o| o.end - o.start == Duration::seconds(10)));
+        assert_eq!(items[2].start - items[0].start, SignedDuration::from_mins(2));
+        assert!(items.iter().all(|o| o.end - o.start == SignedDuration::from_secs(10)));
     }
 
     const SERIES: &str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s1\r\nSUMMARY:Stand-up\r\nDTSTART:20261201T150000Z\r\nDTEND:20261201T151500Z\r\nRRULE:FREQ=DAILY;COUNT=10\r\nEXDATE:20261203T150000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID:20261205T150000Z\r\nSUMMARY:Stand-up (moved)\r\nDTSTART:20261205T170000Z\r\nDTEND:20261205T171500Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
@@ -2166,8 +2163,8 @@ mod tests {
                 "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:h\r\nSUMMARY:Check\r\nDTSTART;TZID=Europe/Berlin:{start}\r\nDURATION:PT5M\r\nRRULE:FREQ=HOURLY;INTERVAL=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             ))
         };
-        let starts = |o: Object| -> Vec<DateTime<Utc>> {
-            occurrences(&[o], day(2026, 7, 10), day(2026, 7, 11)).iter().map(|x| x.start.with_timezone(&Utc)).collect()
+        let starts = |o: Object| -> Vec<Timestamp> {
+            occurrences(&[o], day(2026, 7, 10), day(2026, 7, 11)).iter().map(|x| x.start.instant).collect()
         };
         // A decades-old two-hour recurrence would exhaust the expansion budget from DTSTART.
         let old = starts(series("20000103T100000"));
@@ -2180,12 +2177,12 @@ mod tests {
         let o = vec![obj(SERIES)];
         let occ = occurrences(&o, day(2026, 11, 30), day(2026, 12, 20));
         assert_eq!(occ.len(), 9, "10 days, one removed: {occ:#?}");
-        assert!(occ.iter().all(|x| x.end - x.start == Duration::minutes(15)));
+        assert!(occ.iter().all(|x| x.end - x.start == SignedDuration::from_mins(15)));
         let moved = occ.iter().find(|x| x.summary.contains("moved")).unwrap();
-        assert_eq!(moved.start.format("%d %H:%M").to_string(), "05 17:00");
-        assert_eq!(moved.instance, Some(day(2026, 12, 5).timestamp() + 15 * 3600), "knows which time it replaces");
-        assert!(!occ.iter().any(|x| x.start.format("%d %H").to_string() == "05 15"), "the moved one isn't there twice");
-        assert!(!occ.iter().any(|x| x.start.format("%d").to_string() == "03"), "EXDATE");
+        assert_eq!(moved.start.strftime("%d %H:%M").to_string(), "05 17:00");
+        assert_eq!(moved.instance, Some(day(2026, 12, 5).instant.as_second() + 15 * 3600), "knows which time it replaces");
+        assert!(!occ.iter().any(|x| x.start.strftime("%d %H").to_string() == "05 15"), "the moved one isn't there twice");
+        assert!(!occ.iter().any(|x| x.start.strftime("%d").to_string() == "03"), "EXDATE");
         assert_eq!(occurrences(&o, day(2026, 12, 7), day(2026, 12, 8)).len(), 1);
     }
 
@@ -2195,18 +2192,18 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e\r\nSUMMARY:Call\r\nDTSTART;TZID=America/New_York:20261210T120000\r\nDTEND;TZID=America/New_York:20261210T130000\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:h\r\nSUMMARY:Holiday\r\nDTSTART;VALUE=DATE:20261224\r\nDTEND;VALUE=DATE:20261227\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
         )];
         let pac = zone("America/Los_Angeles");
-        let from = midnight(pac, NaiveDate::from_ymd_opt(2026, 12, 1).unwrap());
-        let occ = occurrences(&o, from, from + Duration::days(31));
+        let from = midnight(pac, Date::new(2026, 12, 1).unwrap());
+        let occ = occurrences(&o, from, from + SignedDuration::from_hours(24 * 31));
         let c = occ.iter().find(|x| x.summary == "Call").unwrap();
-        assert_eq!(c.start.format("%H:%M").to_string(), "09:00", "noon Eastern is 9:00 Pacific");
+        assert_eq!(c.start.strftime("%H:%M").to_string(), "09:00", "noon Eastern is 9:00 Pacific");
         assert_eq!(c.tzid.as_deref(), Some("America/New_York"));
         let h = occ.iter().find(|x| x.summary == "Holiday").unwrap();
         assert!(h.all_day);
-        assert_eq!(h.start.date_naive(), NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(), "all-day dates don't move with the zone");
-        assert_eq!((h.end - h.start).num_days(), 3);
+        assert_eq!(h.start.date(), Date::new(2026, 12, 24).unwrap(), "all-day dates don't move with the zone");
+        assert_eq!((h.end - h.start).as_hours(), 72);
         let tokyo = zone("Asia/Tokyo");
-        let occ = occurrences(&o, midnight(tokyo, NaiveDate::from_ymd_opt(2026, 12, 11).unwrap()), midnight(tokyo, NaiveDate::from_ymd_opt(2026, 12, 12).unwrap()));
-        assert_eq!(occ[0].start.format("%d %H:%M").to_string(), "11 02:00", "next day in Tokyo");
+        let occ = occurrences(&o, midnight(tokyo, Date::new(2026, 12, 11).unwrap()), midnight(tokyo, Date::new(2026, 12, 12).unwrap()));
+        assert_eq!(occ[0].start.strftime("%d %H:%M").to_string(), "11 02:00", "next day in Tokyo");
     }
 
     #[test]
@@ -2223,27 +2220,27 @@ method = "password"
 "#).unwrap();
         let data = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:series\nDTSTART:20261201T120000Z\nDTEND:20261201T130000Z\nRRULE:FREQ=DAILY;COUNT=4\nATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.org\nBEGIN:VALARM\nTRIGGER:-P31D\nEND:VALARM\nBEGIN:VALARM\nTRIGGER;RELATED=END:-PT30S\nEND:VALARM\nEND:VEVENT\nBEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261202T120000Z\nDTSTART:20261202T120000Z\nSTATUS:CANCELLED\nEND:VEVENT\nBEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261203T120000Z\nDTSTART:20261203T120000Z\nATTENDEE;PARTSTAT=DECLINED:mailto:me@example.org\nEND:VEVENT\nBEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261204T120000Z\nDTSTART:20261204T130000Z\nEND:VEVENT\nEND:VCALENDAR";
         let o = obj(data);
-        let due = |at| due_reminders(&o, "work", &cfg, Some(10), at - Duration::seconds(30), at);
-        let start = day(2026, 12, 1) + Duration::hours(12);
-        let early = due(start - Duration::days(31));
-        let late = due(start + Duration::minutes(59) + Duration::seconds(30));
+        let due = |at| due_reminders(&o, "work", &cfg, Some(10), at - SignedDuration::from_secs(30), at);
+        let start = day(2026, 12, 1) + SignedDuration::from_hours(12);
+        let early = due(start - SignedDuration::from_hours(24 * 31));
+        let late = due(start + SignedDuration::from_mins(59) + SignedDuration::from_secs(30));
         assert_eq!(early.len(), 1);
         assert_eq!(late.len(), 1);
         assert_eq!(early[0].0.instance, late[0].0.instance);
         assert_ne!(early[0].1, late[0].1);
-        assert!(due(start - Duration::days(31) + Duration::seconds(30)).is_empty());
+        assert!(due(start - SignedDuration::from_hours(24 * 31) + SignedDuration::from_secs(30)).is_empty());
         for days in [1, 2] {
-            assert!(due(start + Duration::days(days - 31)).is_empty());
-            assert!(due(start + Duration::days(days) - Duration::minutes(10)).is_empty());
+            assert!(due(start + SignedDuration::from_hours(24 * (days - 31))).is_empty());
+            assert!(due(start + SignedDuration::from_hours(24 * days) - SignedDuration::from_mins(10)).is_empty());
         }
-        assert_eq!(due(start + Duration::days(3) + Duration::minutes(50)).len(), 1);
+        assert_eq!(due(start + SignedDuration::from_hours(24 * 3) + SignedDuration::from_mins(50)).len(), 1);
     }
 
     #[test]
     fn whole_series_edit_translates_wall_time_across_dst() {
         let mut root = obj("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:s\nDTSTART;TZID=America/New_York:20260301T090000\nRRULE:FREQ=WEEKLY;COUNT=5\nEXDATE:20260308T130000Z,20260315T130000Z\nRDATE:20260312T130000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:s\nRECURRENCE-ID:20260322T130000Z\nDTSTART:20260322T180000Z\nEND:VEVENT\nEND:VCALENDAR").ical;
-        let start = day(2026, 3, 1).naive_local() + Duration::hours(10);
-        let e = Edit { start, end: start + Duration::hours(1), tz: Some("Europe/Berlin".into()), ..Default::default() };
+        let start = day(2026, 3, 1).datetime() + SignedDuration::from_hours(10);
+        let e = Edit { start, end: start + SignedDuration::from_hours(1), tz: Some("Europe/Berlin".into()), ..Default::default() };
         apply_series(&mut root, "s", &e, None).unwrap();
         let m = &root.children[0];
         assert_eq!(m.text("EXDATE"), "20260308T100000,20260315T100000");
@@ -2258,15 +2255,15 @@ method = "password"
         let data = SERIES.replace("EXDATE:20261203T150000Z", "EXDATE:20261203T150000Z,20261207T150000Z\r\nRDATE:20261202T120000Z,20261209T120000Z");
         let o = obj(&data);
         let m = &o.ical.children[0];
-        let start = day(2026, 12, 4) + Duration::hours(15);
-        let instance = start.timestamp();
+        let start = day(2026, 12, 4) + SignedDuration::from_hours(15);
+        let instance = start.instant.as_second();
         let raw = m.text("RRULE");
         for r in [Repeat::Keep, Repeat::Custom(raw)] {
             let rules = split_rules(m, instance, &r, false).unwrap();
             assert_eq!(rules.prefix, "FREQ=DAILY;COUNT=3");
             assert_eq!(rules.successor.rule().unwrap(), "FREQ=DAILY;COUNT=7");
-            let time = start.naive_local() + Duration::hours(1);
-            let edit = Edit { start: time, end: time + Duration::minutes(15), repeat: rules.successor, tz: Some("UTC".into()), ..Default::default() };
+            let time = start.datetime() + SignedDuration::from_hours(1);
+            let edit = Edit { start: time, end: time + SignedDuration::from_mins(15), repeat: rules.successor, tz: Some("UTC".into()), ..Default::default() };
             let root = successor_root(&o, "s1", instance, "copy", &edit, false, rules.next_slot).unwrap();
             assert!(root.children_named("VEVENT").all(|c| c.text("UID") == "copy"));
             let master = &root.children[0];
@@ -2287,12 +2284,12 @@ method = "password"
     #[test]
     fn split_on_an_additional_date_keeps_the_regular_weekday() {
         let o = obj("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:s\nDTSTART:20261207T110000Z\nRRULE:FREQ=WEEKLY;COUNT=3\nRDATE:20261209T110000Z\nEND:VEVENT\nEND:VCALENDAR");
-        let start = day(2026, 12, 9) + Duration::hours(11);
-        let rules = split_rules(&o.ical.children[0], start.timestamp(), &Repeat::Keep, false).unwrap();
-        let e = Edit { start: start.naive_local(), end: start.naive_local(), tz: Some("UTC".into()), repeat: rules.successor, ..Default::default() };
-        let ical = successor_root(&o, "s", start.timestamp(), "new", &e, false, rules.next_slot).unwrap();
+        let start = day(2026, 12, 9) + SignedDuration::from_hours(11);
+        let rules = split_rules(&o.ical.children[0], start.instant.as_second(), &Repeat::Keep, false).unwrap();
+        let e = Edit { start: start.datetime(), end: start.datetime(), tz: Some("UTC".into()), repeat: rules.successor, ..Default::default() };
+        let ical = successor_root(&o, "s", start.instant.as_second(), "new", &e, false, rules.next_slot).unwrap();
         let occ = occurrences(&[Object { ical, ..o }], day(2026, 12, 8), day(2026, 12, 31));
-        assert_eq!(occ.iter().map(|o| o.start.day()).collect::<Vec<_>>(), [9, 14, 21]);
+        assert_eq!(occ.iter().map(|o| o.start.date().day()).collect::<Vec<_>>(), [9, 14, 21]);
     }
 
     #[test]
@@ -2304,8 +2301,8 @@ method = "password"
             location: "Room 1".into(),
             description: String::new(),
             all_day: false,
-            start: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap().and_hms_opt(12, 0, 0).unwrap(),
-            end: NaiveDate::from_ymd_opt(2026, 12, 2).unwrap().and_hms_opt(13, 0, 0).unwrap(),
+            start: Date::new(2026, 12, 2).unwrap().at(12, 0, 0, 0),
+            end: Date::new(2026, 12, 2).unwrap().at(13, 0, 0, 0),
             repeat: Repeat::Weekly,
             tz: Some("America/New_York".into()),
             alert: Alert::Before(10),
@@ -2320,7 +2317,7 @@ method = "password"
         let o = Object { id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: { let mut r = Component::new("VCALENDAR"); r.children.push(ev.clone()); r } };
         let occ = occurrences(std::slice::from_ref(&o), day(2026, 12, 2), day(2026, 12, 3));
         assert_eq!(occ[0].alert, Some(10));
-        assert_eq!(occ[0].start - occ[0].alerts[0], Duration::minutes(10));
+        assert_eq!(occ[0].start - occ[0].alerts[0], SignedDuration::from_mins(10));
         assert!(!occ[0].busy && occ[0].private);
         assert_eq!(ev.text("SUMMARY"), "Daily sync");
         assert_eq!(ev.get("DTSTART").unwrap().value, "20261202T120000");
@@ -2340,9 +2337,9 @@ method = "password"
         let k = key(when(ev.get("DTSTART").unwrap()).unwrap()) + 86_400;
         let p = instance_prop("RECURRENCE-ID", ev, k).unwrap();
         assert_eq!((p.value.as_str(), Component::param(&p, "TZID")), ("20261202T090000", Some("Europe/Berlin")));
-        assert_eq!(shift_values(ev.get("EXDATE").unwrap(), Duration::hours(2)), "20261203T110000");
+        assert_eq!(shift_values(ev.get("EXDATE").unwrap(), SignedDuration::from_hours(2)), "20261203T110000");
         let z = Prop::new("DTSTART", "20261201T090000Z");
-        assert_eq!(shift_values(&z, Duration::minutes(30)), "20261201T093000Z");
+        assert_eq!(shift_values(&z, SignedDuration::from_mins(30)), "20261201T093000Z");
     }
 
     #[test]
@@ -2358,7 +2355,7 @@ method = "password"
         assert!(z.starts_with("America/"), "an Eastern-rules zone: {z}");
         let o = vec![Object { id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: root }];
         let occ = occurrences(&o, day(2026, 12, 10), day(2026, 12, 11));
-        assert_eq!(occ[0].start.format("%H:%M").to_string(), "19:00", "14:00 Eastern is 19:00 UTC");
+        assert_eq!(occ[0].start.strftime("%H:%M").to_string(), "19:00", "14:00 Eastern is 19:00 UTC");
         let ist = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:My Zone\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
         let r = parse_ical(ist).unwrap();
         let z = r.children_named("VTIMEZONE").next().unwrap().text("TZID");
@@ -2367,15 +2364,14 @@ method = "password"
     }
 
     fn cal_offset(name: &str) -> i32 {
-        use chrono::Offset;
-        Utc::now().with_timezone(&zone(name)).offset().fix().local_minus_utc()
+        zone(name).rules().to_offset(Timestamp::now()).seconds()
     }
 
     #[test]
     fn durations_and_zones() {
-        assert_eq!(parse_duration("PT1H30M"), Some(Duration::minutes(90)));
-        assert_eq!(parse_duration("P1W"), Some(Duration::weeks(1)));
-        assert_eq!(parse_duration("-PT15M"), Some(-Duration::minutes(15)));
+        assert_eq!(parse_duration("PT1H30M"), Some(SignedDuration::from_mins(90)));
+        assert_eq!(parse_duration("P1W"), Some(SignedDuration::from_hours(168)));
+        assert_eq!(parse_duration("-PT15M"), Some(-SignedDuration::from_mins(15)));
         assert_eq!(zone("/mozilla.org/20050126_1/Europe/Berlin").name(), "Europe/Berlin");
         assert_eq!(zone("Pacific Standard Time").name(), "America/Los_Angeles");
         assert_eq!(feed_url("webcal://example.org/h.ics"), "https://example.org/h.ics");

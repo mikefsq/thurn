@@ -29,8 +29,8 @@ const MARK_READ_AFTER: Duration = Duration::from_millis(1500);
 const SEARCH_LIMIT: usize = 5000;
 
 pub fn fmt_date(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+    jiff::Timestamp::from_second(ts).ok()
+        .map(|d| d.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "?".into())
 }
 

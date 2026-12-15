@@ -114,6 +114,8 @@ pub struct Draft {
     /// Draft-only X-Thurn-Compose-Id identifies one composition across edits, retries and
     /// reopening. Failed sends replace only the recovery copy with that ID.
     pub compose_id: String,
+    /// Current sending preference. Never taken from a message or saved in a draft.
+    pub(crate) user_agent: bool,
 }
 
 /// X-Priority / Importance.
@@ -148,19 +150,18 @@ impl Priority {
 
 /// Format a scheduled send time in the local time zone.
 pub fn fmt_send_at(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+    crate::format_local(t, "%Y-%m-%d %H:%M")
 }
 
 /// Read a send-later time: empty (send now), "2026-12-03 08:00" (local),
 /// or "+30m", "+2h", "+1d" from now.
-pub fn parse_send_at(v: &str, now: chrono::DateTime<chrono::Local>) -> Result<Option<i64>> {
-    use chrono::TimeZone;
+pub fn parse_send_at(v: &str, now: jiff::Timestamp) -> Result<Option<i64>> {
     let v = v.trim();
     if v.is_empty() {
         return Ok(None);
     }
     let at = if let Some(rel) = v.strip_prefix('+') {
-        let (n, unit) = rel.split_at(rel.len().saturating_sub(1));
+        let (n, unit) = rel.split_at_checked(rel.len().saturating_sub(1)).context("Send-At: invalid unit")?;
         let n: i64 = n.trim().parse().with_context(|| format!("Send-At: {v:?}: like +30m, +2h or +1d"))?;
         let secs = match unit {
             "m" => 60,
@@ -168,12 +169,13 @@ pub fn parse_send_at(v: &str, now: chrono::DateTime<chrono::Local>) -> Result<Op
             "d" => 86_400,
             _ => bail!("Send-At: {v:?}: like +30m, +2h or +1d"),
         };
-        now.timestamp() + n * secs
+        let delta = n.checked_mul(secs).context("Send-At: out of range")?;
+        now.checked_add(jiff::SignedDuration::from_secs(delta)).context("Send-At: out of range")?.as_second()
     } else {
-        let t = chrono::NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M").with_context(|| format!("Send-At: {v:?}: like 2026-12-03 08:00"))?;
-        chrono::Local.from_local_datetime(&t).earliest().with_context(|| format!("Send-At: {v:?}: no such local time"))?.timestamp()
+        let t = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", v).with_context(|| format!("Send-At: {v:?}: like 2026-12-03 08:00"))?;
+        crate::calendar::Tz::LOCAL.strict(t).with_context(|| format!("Send-At: {v:?}: no such local time"))?.as_second()
     };
-    if at <= now.timestamp() {
+    if at <= now.as_second() {
         bail!("Send-At: {v} has already passed");
     }
     Ok(Some(at))
@@ -500,9 +502,19 @@ fn quote(text: &str) -> String {
 
 fn fmt_date(msg: &mail_parser::Message) -> String {
     msg.date()
-        .and_then(|d| chrono::DateTime::from_timestamp(d.to_timestamp(), 0))
-        .map(|d| d.with_timezone(&chrono::Local).format("%a, %Y-%m-%d %H:%M").to_string())
+        .and_then(|d| jiff::Timestamp::from_second(d.to_timestamp()).ok())
+        .map(|d| d.to_zoned(jiff::tz::TimeZone::system()).strftime("%a, %Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "an unknown date".into())
+}
+
+/// Shared by ordinary mail and invitations before signing or encryption.
+pub(crate) fn message_builder(from: &Addr, user_agent: bool) -> MessageBuilder<'static> {
+    let m = MessageBuilder::new().from(MbAddress::new_address(from.name.clone(), from.email.clone()));
+    if user_agent {
+        m.header("User-Agent", mail_builder::headers::raw::Raw::new("Thurn"))
+    } else {
+        m
+    }
 }
 
 impl Draft {
@@ -533,6 +545,7 @@ impl Draft {
             reply_to: vec![],
             priority: Priority::Normal,
             inline: vec![],
+            user_agent: cfg.compose.user_agent(),
             compose_id: new_compose_id()?,
         })
     }
@@ -621,6 +634,7 @@ impl Draft {
             reply_to: vec![],
             priority: Priority::Normal,
             inline: vec![],
+            user_agent: cfg.compose.user_agent(),
             compose_id: new_compose_id()?,
         })
     }
@@ -672,6 +686,7 @@ impl Draft {
             reply_to: vec![],
             priority: Priority::Normal,
             inline: vec![],
+            user_agent: cfg.compose.user_agent(),
             compose_id: new_compose_id()?,
         })
     }
@@ -707,6 +722,7 @@ impl Draft {
             reply_to: vec![],
             priority: Priority::Normal,
             inline: vec![],
+            user_agent: cfg.compose.user_agent(),
             compose_id: new_compose_id()?,
         })
     }
@@ -782,6 +798,7 @@ impl Draft {
             reply_to: addrs(msg.reply_to()).into_iter().filter(|_| is_draft).collect(),
             priority: if is_draft { Priority::of(shown) } else { Priority::Normal },
             inline,
+            user_agent: cfg.compose.user_agent(),
             compose_id: msg
                 .header_raw(COMPOSE_ID_HEADER)
                 .map(str::trim)
@@ -869,7 +886,7 @@ impl Draft {
                 "bcc" => bcc.extend(parse_addrs(v)),
                 "subject" => subject = v.to_string(),
                 "security" => named = security.parse(v)?,
-                "send-at" => self.send_at = parse_send_at(v, chrono::Local::now())?,
+                "send-at" => self.send_at = parse_send_at(v, jiff::Timestamp::now())?,
                 "reply-to" => self.reply_to = parse_addrs(v),
                 "priority" => {
                     self.priority = match v.to_ascii_lowercase().as_str() {
@@ -968,7 +985,7 @@ impl Draft {
     fn build_inner(&self, sending: bool) -> Result<Built> {
         let domain = self.from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("localhost");
         let message_id = format!("{}@{domain}", random_hex(16)?);
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         // A saved draft records missing files instead of failing (sending
         // has checked that every file is there).
         let (present, missing): (Vec<&PathBuf>, Vec<&PathBuf>) = self.attachments.iter().partition(|p| sending || p.is_file());
@@ -983,8 +1000,7 @@ impl Draft {
             .collect::<Result<_>>()?;
 
         let make = |with_bcc: bool| -> Result<Vec<u8>> {
-            let mut m = MessageBuilder::new()
-                .from(MbAddress::new_address(self.from.name.clone(), self.from.email.clone()))
+            let mut m = message_builder(&self.from, sending && self.user_agent)
                 .subject(self.subject.clone())
                 .message_id(message_id.clone())
                 .date(Date::new(now))
@@ -1091,7 +1107,7 @@ pub fn redirect(cfg: &Config, msg_account: &str, raw: &[u8], to: Vec<Addr>) -> R
     mailboxes(std::slice::from_ref(&from)).write_header(&mut message, b"Resent-From: ".len());
     message.extend_from_slice(b"Resent-To: ");
     mailboxes(&to).write_header(&mut message, b"Resent-To: ".len());
-    message.extend_from_slice(format!("Resent-Date: {}\r\nResent-Message-ID: <{message_id}>\r\n", chrono::Local::now().to_rfc2822()).as_bytes());
+    message.extend_from_slice(format!("Resent-Date: {}\r\nResent-Message-ID: <{message_id}>\r\n", jiff::fmt::rfc2822::to_string(&jiff::Zoned::now())?).as_bytes());
     message.extend_from_slice(&outgoing_copy(&msg, raw));
     Ok((
         account,
@@ -1370,6 +1386,39 @@ mod tests {
     }
 
     #[test]
+    fn user_agent_uses_the_sending_preference() {
+        fn check(raw: &[u8], expected: Option<&str>) {
+            let headers = MessageParser::default().parse_headers(raw).unwrap();
+            assert_eq!(headers.header_raw("User-Agent").map(str::trim), expected);
+            assert!(headers.header_raw("X-Mailer").is_none());
+        }
+
+        let mut c = cfg();
+        let mut draft = Draft::new(&c, "primary").unwrap();
+        draft.to = parse_addrs("recipient@x.example");
+        draft.bcc = parse_addrs("copy@x.example");
+        draft.send_at = Some(100);
+        let saved = draft.build_unchecked().unwrap().sent_copy;
+        check(&saved, None);
+
+        let original = mail("From: bob@x.example\r\nTo: alex@primary.example\r\nUser-Agent: Other\r\n");
+        for (setting, expected) in [(None, Some("Thurn")), (Some(false), None)] {
+            c.compose.user_agent = setting;
+            for mut message in [
+                Draft::reopen_scheduled(&c, "primary", &saved).unwrap(),
+                Draft::reply(&c, "primary", None, &original, ReplyKind::Sender).unwrap(),
+                Draft::forward(&c, "primary", &original).unwrap(),
+                Draft::forward_attached(&c, "primary", &original).unwrap(),
+            ] {
+                message.to = draft.to.clone();
+                let sent = message.build().unwrap();
+                check(&sent.message, expected);
+                check(&sent.sent_copy, expected);
+            }
+        }
+    }
+
+    #[test]
     fn editor_roundtrip_and_build() {
         let c = cfg();
         let m = mail("From: Bob <bob@x.example>\r\nTo: alex@primary.example\r\n");
@@ -1387,7 +1436,7 @@ mod tests {
         assert!(b.recipients.contains(&"secret@x.example".to_string()));
         assert!(sent.contains("In-Reply-To: <orig@x.example>"));
         assert!(sent.contains(&format!("Message-ID: <{}>", b.message_id)) && b.message_id.ends_with("@primary.example"));
-        assert!(sent.contains("+0000") && !sent.to_ascii_lowercase().contains("user-agent"));
+        assert!(sent.contains("+0000") && sent.contains("\r\nUser-Agent: Thurn\r\n"));
 
         let text = d.to_text().replacen("From: Alex <alex@primary.example>", "From: alex@secondary.example", 1);
         d.apply_text(&c, &text).unwrap();
@@ -1460,15 +1509,16 @@ mod tests {
 
     #[test]
     fn send_later() {
-        use chrono::TimeZone;
-        let now = chrono::Local.with_ymd_and_hms(2026, 12, 2, 18, 0, 0).unwrap();
+        let now = crate::calendar::Tz::LOCAL.strict(jiff::civil::date(2026, 12, 2).at(18, 0, 0, 0)).unwrap();
         assert_eq!(parse_send_at("", now).unwrap(), None);
-        assert_eq!(parse_send_at("+30m", now).unwrap(), Some(now.timestamp() + 1800));
-        assert_eq!(parse_send_at("+1d", now).unwrap(), Some(now.timestamp() + 86_400));
+        assert_eq!(parse_send_at("+30m", now).unwrap(), Some(now.as_second() + 1800));
+        assert_eq!(parse_send_at("+1d", now).unwrap(), Some(now.as_second() + 86_400));
         let at = parse_send_at("2026-12-03 08:00", now).unwrap().unwrap();
         assert_eq!(fmt_send_at(at), "2026-12-03 08:00");
         assert!(parse_send_at("2026-12-01 08:00", now).is_err(), "the past");
         assert!(parse_send_at("tomorrow", now).is_err());
+        assert!(parse_send_at("+9223372036854775807d", now).is_err());
+        assert!(parse_send_at("+1µ", now).is_err());
 
         let cfg = cfg();
         let mut d = Draft::new(&cfg, "primary").unwrap();

@@ -704,16 +704,12 @@ fn item_of(obj: &glib::Object) -> Option<Rc<Item>> {
 /// Show the time for today's mail, the day and time within the current year, and the date
 /// otherwise.
 pub fn short_date(ts: i64) -> String {
-    use chrono::{Datelike, Local, TimeZone};
-    let Some(t) = Local.timestamp_opt(ts, 0).single() else { return String::new() };
-    let now = Local::now();
-    if t.date_naive() == now.date_naive() {
-        t.format("%H:%M").to_string()
-    } else if t.year() == now.year() {
-        t.format("%b %d  %H:%M").to_string()
-    } else {
-        t.format("%Y-%m-%d").to_string()
-    }
+    let Ok(t) = jiff::Timestamp::from_second(ts) else { return String::new() };
+    let zone = jiff::tz::TimeZone::system();
+    let t = zone.to_datetime(t);
+    let today = zone.to_datetime(jiff::Timestamp::now()).date();
+    let format = if t.date() == today { "%H:%M" } else if t.year() == today.year() { "%b %d  %H:%M" } else { "%Y-%m-%d" };
+    t.strftime(format).to_string()
 }
 
 fn sorter(key: impl Fn(&Item, &Item) -> std::cmp::Ordering + 'static) -> gtk::CustomSorter {

@@ -8,7 +8,7 @@ use crate::config::Config;
 use crate::invite::{self, Elsewhere, Invite, Person};
 use crate::store::Store;
 use anyhow::Result;
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Record {
@@ -34,7 +34,7 @@ pub struct Record {
 
 impl Record {
     pub fn new(direction: &str, outcome: &str, method: &str) -> Self {
-        Record { at: Utc::now().timestamp(), direction: direction.into(), outcome: outcome.into(), method: method.into(), ..Default::default() }
+        Record { at: Timestamp::now().as_second(), direction: direction.into(), outcome: outcome.into(), method: method.into(), ..Default::default() }
     }
     /// "Answer: Accepted", "Invitation", "Cancellation", …
     pub fn what(&self) -> String {
@@ -92,7 +92,7 @@ pub fn pending(cfg: &Config, paths: &Paths) -> Result<(Vec<Elsewhere>, Vec<Incom
     // Keep items that automatic processing skipped available for manual review.
     let done = store.calendar_log_files()?;
     let me = |email: &str| cfg.accounts.iter().any(|a| a.is_me(email));
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut files: Vec<(i64, String, std::path::PathBuf)> = std::fs::read_dir(paths.invites())
         .map(|d| {
             d.flatten()
@@ -112,8 +112,8 @@ pub fn pending(cfg: &Config, paths: &Paths) -> Result<(Vec<Elsewhere>, Vec<Incom
         let Some(mut inv) = std::fs::read(&path).ok().and_then(|b| invite::parse(&String::from_utf8_lossy(&b))) else { continue };
         // Recurring invitations use arrival time because the first occurrence may be in the past.
         let current = match inv.end.or(inv.start) {
-            _ if inv.recurring => at > (now - Duration::days(60)).timestamp(),
-            Some(end) => end.with_timezone(&Utc) > now - Duration::days(1),
+            _ if inv.recurring => at > (now - SignedDuration::from_hours(24 * 60)).as_second(),
+            Some(end) => end.instant > now - SignedDuration::from_hours(24),
             None => false,
         };
         if !current {

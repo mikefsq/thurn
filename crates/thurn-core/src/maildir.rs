@@ -124,8 +124,8 @@ pub fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
 /// Only cache timestamps old enough that a later rename cannot share the same
 /// filesystem clock tick. A recent directory gets one more scan after it settles.
 pub(crate) fn mtime_cache_cutoff() -> i64 {
-    (chrono::Utc::now() - chrono::Duration::seconds(2))
-        .timestamp_nanos_opt()
+    (jiff::Timestamp::now().as_nanosecond() - 2_000_000_000)
+        .try_into()
         .unwrap_or(0)
 }
 

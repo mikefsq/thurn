@@ -2202,7 +2202,7 @@ impl Store {
             .optional()?;
         let Some(fid) = fid else { return Ok(None) };
         let dir = self.dir(fid)?;
-        let base = format!("{}.{}.local", chrono::Utc::now().timestamp(), crate::compose::random_hex(8)?);
+        let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::compose::random_hex(8)?);
         let e = Entry { sub: "new", base, info: String::new() }.with_flags(flags);
         let path = maildir::deliver(&dir, &e, raw, None)?;
         self.flush()?;
@@ -2217,7 +2217,7 @@ impl Store {
             .optional()?
             .with_context(|| format!("no folder {folder} in {account}"))?;
         let dir = self.dir(fid)?;
-        let base = format!("{}.{}.local", chrono::Utc::now().timestamp(), crate::compose::random_hex(8)?);
+        let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::compose::random_hex(8)?);
         let e = Entry { sub: "new", base, info: String::new() }.with_flags(flags);
         let path = maildir::deliver(&dir, &e, raw, None)?;
         self.flush()?;
@@ -2666,7 +2666,7 @@ impl Store {
                AND coalesce(v.trained,x.trained) IS NOT v.spam
              ORDER BY received DESC LIMIT ?3",
         )?;
-        let two_days_ago = chrono::Utc::now().timestamp() - 2 * 86_400;
+        let two_days_ago = jiff::Timestamp::now().as_second() - 2 * 86_400;
         let rows = stmt.query_map(params![since, two_days_ago, limit as i64], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false), r.get::<_, Option<bool>>(2)?))
         })?;
@@ -2800,7 +2800,7 @@ impl Store {
         if on {
             self.db.execute(
                 "INSERT OR IGNORE INTO blocked (address, since) VALUES (?1, ?2)",
-                params![address.trim(), chrono::Utc::now().timestamp()],
+                params![address.trim(), jiff::Timestamp::now().as_second()],
             )?;
         } else {
             self.db.execute("DELETE FROM blocked WHERE address = ?1", [address.trim()])?;
@@ -3074,11 +3074,46 @@ impl Store {
         Ok(())
     }
 
+    /// Stream the cached originals and projections for one JMAP account.
+    pub(crate) fn visit_jmap_events(
+        &self,
+        account: &str,
+        mut visit: impl FnMut(i64, &str, &str, Option<&str>, &str),
+    ) -> Result<()> {
+        let mut stmt = self.db.prepare(
+            "SELECT e.id, e.url, e.etag, e.jmap_json, e.data FROM calendars c JOIN events e ON e.calendar=c.id
+             WHERE c.account=?1 AND c.url GLOB 'jmap-calendar:*'",
+        )?;
+        let mut rows = stmt.query([account])?;
+        while let Some(row) = rows.next()? {
+            visit(
+                row.get(0)?,
+                row.get_ref(1)?.as_str()?,
+                row.get_ref(2)?.as_str()?,
+                row.get_ref(3)?.as_str_or_null()?,
+                row.get_ref(4)?.as_str()?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_jmap_projections(&self, projections: &[(i64, String, String)]) -> Result<usize> {
+        if projections.is_empty() {
+            return Ok(0);
+        }
+        let mut update = self.db.prepare("UPDATE events SET data=?3 WHERE id=?1 AND etag=?2")?;
+        for (id, etag, data) in projections {
+            anyhow::ensure!(update.execute(params![id, etag, data])? == 1, "Calendar event changed during refresh; retry");
+        }
+        self.events_changed();
+        Ok(projections.len())
+    }
+
     pub(crate) fn put_jmap_event(&self, calendar: i64, url: &str, etag: &str, data: &str, raw: &str) -> Result<usize> {
         let changed = self.db.execute(
             "INSERT INTO events (calendar, url, etag, data, jmap_json) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, jmap_json=excluded.jmap_json
-             WHERE events.etag != excluded.etag OR events.jmap_json IS NULL",
+             WHERE events.etag != excluded.etag OR events.jmap_json IS NOT excluded.jmap_json OR events.data != excluded.data",
             params![calendar, url, etag, data, raw],
         )?;
         if changed > 0 { self.events_changed(); }
@@ -3094,7 +3129,7 @@ impl Store {
 
     /// Removes addresses from the collected ones (completion).
     pub fn forget_addresses(&self, addresses: &[String]) -> Result<()> {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         for a in addresses {
             self.db.execute("INSERT OR REPLACE INTO forgotten (address, at) VALUES (?1, ?2)", params![a.trim(), now])?;
         }
@@ -4924,7 +4959,7 @@ mod tests {
         assert!(s.is_muted("r1@x").unwrap());
         // Blocking affects only subsequent arrivals.
         s.set_blocked("spam@bad.example", true).unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         s.insert_headers(inbox, &[mk(5, "old@x", "", "spam@bad.example", now - 3600), mk(6, "new@x", "", "SPAM@bad.example", now + 5)]).unwrap();
         let ids = s.blocked_in_inbox("a").unwrap();
         assert_eq!(ids.len(), 1, "only the one after the block (address case ignored)");
@@ -5223,7 +5258,7 @@ mod change_tests {
         let mut s = Store::open(&paths).unwrap();
         let inbox = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
         let other = s.upsert_folder("a", "Lists", Some("/"), None, true).unwrap();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let mk = |uid: u32, subject: &str, date: i64, flags: u8| {
             let raw = format!("From: Ann <ann@x.example>\r\nSubject: {subject}\r\n\r\nx\r\n");
             parse_header(uid, raw.as_bytes(), Some(date), raw.len() as u32, flags)

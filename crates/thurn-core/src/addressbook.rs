@@ -342,7 +342,7 @@ pub async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Result<()> 
 }
 
 pub fn new_uid() -> String {
-    let mut h = crate::compose::random_hex(16).unwrap_or_else(|_| format!("{:032x}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+    let mut h = crate::compose::random_hex(16).unwrap_or_else(|_| format!("{:032x}", jiff::Timestamp::now().as_nanosecond()));
     h.replace_range(12..13, "4");
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }

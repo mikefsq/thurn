@@ -123,6 +123,9 @@ impl Gui {
         let old = self.cfg.replace(cfg.clone());
         let accounts_changed = old.accounts != cfg.accounts || old.local != cfg.local;
         let workers_changed = accounts_changed && mail_changed(&old, &cfg);
+        if let Some(engine) = self.engine.current.borrow().as_ref() {
+            engine.update_outgoing(cfg.clone());
+        }
         if old.view.unread_badge != cfg.view.unread_badge {
             self.badge.update(cfg.view.unread_badge, self.folders.inbox_unread());
         }

@@ -126,7 +126,7 @@ impl Store {
                AND send_at<=?3 AND EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id=m.folder_id
                WHERE f.account=outbox.account AND f.special='drafts' AND m.message_id=outbox.draft_id
                AND m.sha256=outbox.digest AND m.body_state=1)",
-            params![account, key, chrono::Utc::now().timestamp()],
+            params![account, key, jiff::Timestamp::now().as_second()],
         )? == 1)
     }
 
@@ -265,7 +265,7 @@ pub(crate) fn next_due(store: &Store, account: &str) -> Result<Option<i64>> {
 }
 
 fn retry_wait(account: &str, key: &str) -> bool {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let mut retry = RETRY.lock().unwrap();
     retry.retain(|_, at| *at > now);
     retry.contains_key(&(account.to_string(), key.to_string()))
@@ -331,7 +331,7 @@ async fn process_jobs(
             "SELECT draft_id,digest,state,send_at FROM outbox WHERE account=?1 AND
             (state='accepted' OR (state='scheduled' AND send_at<=?2)) ORDER BY send_at",
         )?;
-        q.query_map(params![acct.name, chrono::Utc::now().timestamp()], |r| {
+        q.query_map(params![acct.name, jiff::Timestamp::now().as_second()], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -398,7 +398,7 @@ async fn process_jobs(
                         RETRY
                             .lock()
                             .unwrap()
-                            .insert((acct.name.clone(), key.clone()), chrono::Utc::now().timestamp() + RETRY_AFTER);
+                            .insert((acct.name.clone(), key.clone()), jiff::Timestamp::now().as_second() + RETRY_AFTER);
                         return Err(e.context("Not sent. Trying again in five minutes"));
                     }
                     Err(e) => {
@@ -636,7 +636,7 @@ password="unused"
         assert_eq!(next_due(&store, "a").unwrap(), Some(100));
         assert_eq!(next_due(&store, "other").unwrap(), None);
         let key = ("a".to_string(), built.message_id);
-        RETRY.lock().unwrap().insert(key.clone(), chrono::Utc::now().timestamp() + 300);
+        RETRY.lock().unwrap().insert(key.clone(), jiff::Timestamp::now().as_second() + 300);
         assert!(next_due(&store, "a").unwrap().unwrap() > 100);
         RETRY.lock().unwrap().remove(&key);
         for (state, due) in [("claimed", Some(0)), ("accepted", Some(0)), ("review", None), ("uncertain", None)] {
@@ -932,7 +932,7 @@ password="unused"
         let err = send::finish(acct, &paths, &mut store, reopened.clone(), send::ComposeAction::Send).await.unwrap_err();
         assert!(format!("{err:#}").contains("attachment not found"), "{err:#}");
         let mut later = reopened.clone();
-        later.send_at = Some(chrono::Utc::now().timestamp() + 3600);
+        later.send_at = Some(jiff::Timestamp::now().as_second() + 3600);
         let err = send::finish(acct, &paths, &mut store, later, send::ComposeAction::Schedule).await.unwrap_err();
         assert!(format!("{err:#}").contains("attachment not found"), "{err:#}");
         assert_eq!(maildir::list(&dir).unwrap().len(), 1);
@@ -954,7 +954,7 @@ password="unused"
         let (_other, _, cfg, _, _) = fixture();
         let mut store = Store::open(&paths).unwrap();
         let mut d = draft(&cfg);
-        d.send_at = Some(chrono::Utc::now().timestamp() + 3600);
+        d.send_at = Some(jiff::Timestamp::now().as_second() + 3600);
         for action in [send::ComposeAction::Schedule, send::ComposeAction::Save] {
             let err = send::finish(&cfg.accounts[0], &paths, &mut store, d.clone(), action).await.unwrap_err();
             let kept = paths.data_dir.join("unsaved").join(format!("{}.txt", d.compose_id));

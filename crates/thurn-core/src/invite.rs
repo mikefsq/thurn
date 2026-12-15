@@ -10,10 +10,10 @@ use crate::config::Config;
 use mail_parser::MimeHeaders;
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
+use crate::calendar::CalendarTime;
 use thurn_dav::ical::Component;
 use thurn_dav::vcard::Prop;
-use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address as MbAddress;
 use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::date::Date;
@@ -61,8 +61,8 @@ impl Person {
 /// BUSY-TENTATIVE or BUSY-UNAVAILABLE.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Busy {
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: Timestamp,
+    pub end: Timestamp,
     pub kind: String,
 }
 
@@ -76,8 +76,8 @@ pub struct Invite {
     pub sequence: i64,
     pub summary: String,
     pub location: String,
-    pub start: Option<DateTime<Tz>>,
-    pub end: Option<DateTime<Tz>>,
+    pub start: Option<CalendarTime>,
+    pub end: Option<CalendarTime>,
     pub all_day: bool,
     pub recurring: bool,
     pub organizer: Option<Person>,
@@ -148,11 +148,12 @@ pub fn parse(text: &str) -> Option<Invite> {
     let ev = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| root.children_named("VEVENT").next())?;
     let obj = Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
     // Show the first occurrence in the reader's local time.
-    let first = ev.get("DTSTART").and_then(calendar::when).map(|w| match w {
-        calendar::When::At(t) => t.with_timezone(&Tz::LOCAL) - Duration::days(1),
-        calendar::When::Date(d) => calendar::midnight(Tz::LOCAL, d) - Duration::days(1),
+    let occ = ev.get("DTSTART").and_then(calendar::when).and_then(|w| {
+        let start = calendar::in_tz(w, Tz::LOCAL);
+        let from = start.checked_sub(SignedDuration::from_hours(24)).unwrap_or(start);
+        let to = from.checked_add(SignedDuration::from_hours(24 * 366 * 5)).unwrap_or(Tz::LOCAL.display(Timestamp::MAX));
+        calendar::occurrences(std::slice::from_ref(&obj), from, to).into_iter().find(|o| o.uid == ev.text("UID"))
     });
-    let occ = first.and_then(|f| calendar::occurrences(std::slice::from_ref(&obj), f, f + Duration::days(366 * 5)).into_iter().find(|o| o.uid == ev.text("UID")));
     Some(Invite {
         receiving_account: String::new(),
         sender: None,
@@ -409,7 +410,7 @@ pub async fn respond(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, pa
 
 /// Reply for the occurrence identified by its original start. Leave other instances untouched.
 #[allow(clippy::too_many_arguments)]
-pub async fn respond_one(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, uid: &str, instance: i64, length: Duration, partstat: &str, response: Option<&str>) -> Result<String> {
+pub async fn respond_one(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, uid: &str, instance: i64, length: SignedDuration, partstat: &str, response: Option<&str>) -> Result<String> {
     if crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o) {
         crate::graph_calendar::respond(&cfg.pim_account(&cal.account)?, paths, o, Some(instance), partstat, response, None).await?;
         log_server(paths, &cal.account, "REPLY", o, Some(instance), "", format!("Your answer (one time): {}{}", answer_word(partstat), response.map(said).unwrap_or_else(|| " (without response email)".into())));
@@ -434,7 +435,7 @@ pub async fn respond_one(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar
 }
 
 /// One time of a series on its own: a copy of the series for that time.
-fn one_time(m: &Component, instance: i64, length: Duration) -> Result<Component> {
+fn one_time(m: &Component, instance: i64, length: SignedDuration) -> Result<Component> {
     let mut ex = m.clone();
     for p in ["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID", "DTSTART", "DTEND", "DURATION"] {
         ex.remove(p);
@@ -442,7 +443,7 @@ fn one_time(m: &Component, instance: i64, length: Duration) -> Result<Component>
     ex.props.push(calendar::instance_prop("RECURRENCE-ID", m, instance)?);
     let mut start = calendar::instance_prop("DTSTART", m, instance)?;
     start.name = "DTSTART".into();
-    let end_time = instance.checked_add(length.num_seconds()).context("event end is out of range")?;
+    let end_time = instance.checked_add(length.as_secs()).context("event end is out of range")?;
     let mut end = calendar::instance_prop("DTEND", m, end_time)?;
     end.name = "DTEND".into();
     ex.props.push(start);
@@ -513,10 +514,10 @@ fn itip_event(ev: &Component) -> Component {
 pub(crate) fn when_text(inv: &Invite) -> String {
     match (inv.start, inv.end) {
         (Some(s), Some(e)) if inv.all_day => {
-            let last = e.date_naive().pred_opt().unwrap_or(s.date_naive());
-            if last > s.date_naive() { format!("{} – {}", s.format("%a %-d %b %Y"), last.format("%a %-d %b %Y")) } else { s.format("%a %-d %b %Y (all day)").to_string() }
+            let last = e.date().yesterday().unwrap_or(s.date());
+            if last > s.date() { format!("{} – {}", s.strftime("%a %-d %b %Y"), last.strftime("%a %-d %b %Y")) } else { s.strftime("%a %-d %b %Y (all day)").to_string() }
         }
-        (Some(s), Some(e)) => format!("{} {}–{} ({})", s.format("%a %-d %b %Y"), s.format("%H:%M"), e.format("%H:%M"), s.format("%Z")),
+        (Some(s), Some(e)) => format!("{} {}–{} ({})", s.strftime("%a %-d %b %Y"), s.strftime("%H:%M"), e.strftime("%H:%M"), s.strftime("%Z")),
         _ => String::new(),
     }
 }
@@ -556,7 +557,7 @@ async fn reply(cfg: &Config, paths: &Paths, account: &str, me: &Addr, root: &Com
     if !comment.trim().is_empty() {
         e.set_text("COMMENT", comment.trim());
     }
-    e.set_raw("DTSTAMP", &[], &Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+    e.set_raw("DTSTAMP", &[], &Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string());
     let out = itip("REPLY", root, vec![e]);
     let inv = parse(&root.to_string()).context("bad event")?;
     let who = me.name.clone().unwrap_or_else(|| me.email.clone());
@@ -569,7 +570,7 @@ async fn reply(cfg: &Config, paths: &Paths, account: &str, me: &Addr, root: &Com
     };
     let text = format!("{who} {verb} this invitation:\n\n{}\n{}\n{}\n{}", inv.summary, when_text(&inv), inv.location, comment_text(comment));
     let subject = format!("{}: {}", answer_word(partstat), inv.summary);
-    let built = build(me, security_of(cfg, account, me), &[organizer.addr()], &subject, &text, &out.to_string(), "REPLY")?;
+    let built = build(cfg, account, me, &[organizer.addr()], &subject, &text, &out.to_string(), "REPLY")?;
     let detail = format!("Your answer: {}{}", answer_word(partstat), said(comment));
     send_logged(cfg, paths, account, &built, "REPLY", &inv, instance.unwrap_or(0), detail).await?;
     Store::open(paths)?.set_answered(&ev.text("UID"), instance.unwrap_or(0), &me.email, partstat)?;
@@ -647,23 +648,22 @@ fn security_of(cfg: &Config, account: &str, from: &Addr) -> Option<crate::crypto
 
 /// Include readable text and HTML alongside text/calendar. Apply the sending identity's security
 /// policy.
-fn build(from: &Addr, sec: Option<crate::crypto::Security>, to: &[Addr], subject: &str, text: &str, ics: &str, method: &str) -> Result<Built> {
+fn build(cfg: &Config, account: &str, from: &Addr, to: &[Addr], subject: &str, text: &str, ics: &str, method: &str) -> Result<Built> {
     let domain = from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("localhost");
     let message_id = format!("{}@{domain}", crate::compose::random_hex(16)?);
     let cal = MimePart::new(ContentType::new("text/calendar").attribute("method", method.to_string()).attribute("charset", "utf-8"), ics.to_string());
     let html = MimePart::new(ContentType::new("text/html").attribute("charset", "utf-8"), html_of(text));
     let body = MimePart::new(ContentType::new("multipart/alternative"), vec![MimePart::new(ContentType::new("text/plain").attribute("charset", "utf-8"), text.to_string()), html, cal]);
-    let message = MessageBuilder::new()
-        .from(MbAddress::new_address(from.name.clone(), from.email.clone()))
+    let message = crate::compose::message_builder(from, cfg.compose.user_agent())
         .to(MbAddress::new_list(to.iter().map(|a| MbAddress::new_address(a.name.clone(), a.email.clone())).collect()))
         .subject(subject.to_string())
         .message_id(message_id.clone())
-        .date(Date::new(Utc::now().timestamp()))
+        .date(Date::new(Timestamp::now().as_second()))
         .body(body)
         .write_to_vec()?;
     let recipients: Vec<String> = to.iter().map(|a| a.email.clone()).collect();
     let (mut message, mut sent_copy, mut security_note) = (message.clone(), message, None);
-    if let Some(mut sec) = sec {
+    if let Some(mut sec) = security_of(cfg, account, from) {
         sec.resolve(&recipients);
         if sec.sign || sec.encrypt {
             let (m, s, note) = crate::crypto::seal(&sec, &from.email, &recipients, false, &message, &sent_copy)?;
@@ -734,8 +734,8 @@ pub(crate) fn reply_update(o: &Object, inv: &Invite, sender: &str) -> Result<(Co
             Some(i) => &mut root.children[i],
             None => {
                 let instance = key.context("The event has no series master")?;
-                let at = DateTime::from_timestamp(instance, 0).context("Invalid occurrence time")?.with_timezone(&Tz::UTC);
-                let end = at.checked_add_signed(Duration::seconds(1)).context("Invalid occurrence time")?;
+                let at = Tz::UTC.display(Timestamp::from_second(instance).context("Invalid occurrence time")?);
+                let end = at.checked_add(SignedDuration::from_secs(1)).context("Invalid occurrence time")?;
                 anyhow::ensure!(calendar::occurrences(std::slice::from_ref(o), at, end).iter().any(|e|
                     e.uid == inv.uid && e.instance == Some(instance)), "The reply does not identify an occurrence in this series");
                 let m = calendar::master_mut(&mut root, &inv.uid).context("The reply has no matching event")?;
@@ -821,7 +821,7 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
             e.set_raw("STATUS", &[], "CANCELLED");
             advance_sequence(&mut e)?;
         }
-        e.set_raw("DTSTAMP", &[], &Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+        e.set_raw("DTSTAMP", &[], &Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string());
         out.children.push(e);
     }
     let inv = parse(&out.to_string()).context("bad event")?;
@@ -834,7 +834,7 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
     let desc = ev.text("DESCRIPTION");
     let guests = people.iter().map(|p| p.addr().to_string()).collect::<Vec<_>>().join("\n  ");
     let text = format!("{line}\n\n{}\n{}\n{}\n\n{desc}\n\nInvited:\n  {guests}\n", inv.summary, when_text(&inv), inv.location);
-    let built = build(&from, security_of(cfg, &account, &from), &to, &subject, &text, &out.to_string(), method)?;
+    let built = build(cfg, &account, &from, &to, &subject, &text, &out.to_string(), method)?;
     send_logged(cfg, paths, &account, &built, method, &inv, 0, format!("{line}\n{}", when_text(&inv))).await?;
     Ok(format!("{} sent to {} from {}", if method == "CANCEL" { "cancellation" } else { "invitation" }, to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", "), from.email))
 }
@@ -906,12 +906,12 @@ pub fn set_people(ev: &mut Component, account: &str, from: &Addr, invitees: &[Ad
 }
 
 
-fn utc_stamp(t: DateTime<Utc>) -> String {
-    t.format("%Y%m%dT%H%M%SZ").to_string()
+fn utc_stamp(t: Timestamp) -> String {
+    t.strftime("%Y%m%dT%H%M%SZ").to_string()
 }
 
 /// The event component for one time (`instance`) or the series (None).
-fn event_for(root: &Component, uid: &str, instance: Option<i64>, length: Duration) -> Result<Component> {
+fn event_for(root: &Component, uid: &str, instance: Option<i64>, length: SignedDuration) -> Result<Component> {
     let master = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid);
     match instance {
         Some(k) => match root.children_named("VEVENT").find(|e| e.text("UID") == uid && instance_of(e) == Some(k)) {
@@ -925,14 +925,14 @@ fn event_for(root: &Component, uid: &str, instance: Option<i64>, length: Duratio
 /// Asks the organizer to move an invitation (one time of a series, or all
 /// of it) to `start`–`end`, from the address it was sent to.
 #[allow(clippy::too_many_arguments)]
-pub async fn propose(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, uid: &str, instance: Option<i64>, length: Duration, start: DateTime<Utc>, end: DateTime<Utc>, comment: &str) -> Result<String> {
+pub async fn propose(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, uid: &str, instance: Option<i64>, length: SignedDuration, start: Timestamp, end: Timestamp, comment: &str) -> Result<String> {
     anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
     if end <= start {
         bail!("the proposed end is before its start");
     }
     if crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o) {
         crate::graph_calendar::respond(&cfg.pim_account(&cal.account)?, paths, o, instance, "TENTATIVE", Some(comment), Some((start, end))).await?;
-        log_server(paths, &cal.account, "COUNTER", o, instance, "", format!("Proposed: {} – {}{}", start.with_timezone(&chrono::Local).format("%a %-d %b %Y %H:%M"), end.with_timezone(&chrono::Local).format("%H:%M"), said(comment)));
+        log_server(paths, &cal.account, "COUNTER", o, instance, "", format!("Proposed: {} – {}{}", Tz::LOCAL.display(start).strftime("%a %-d %b %Y %H:%M"), Tz::LOCAL.display(end).strftime("%H:%M"), said(comment)));
         return Ok(format!("new time proposed by Microsoft 365 ({})", cal.account));
     }
     let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid).or_else(|| o.ical.children_named("VEVENT").next()).context("no event")?;
@@ -954,14 +954,14 @@ pub async fn propose(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, ui
     if !comment.trim().is_empty() {
         e.set_text("COMMENT", comment.trim());
     }
-    e.set_raw("DTSTAMP", &[], &utc_stamp(Utc::now()));
+    e.set_raw("DTSTAMP", &[], &utc_stamp(Timestamp::now()));
     let out = itip("COUNTER", &o.ical, vec![e]);
     let inv = parse(&o.ical.to_string()).context("bad event")?;
     let who = me.name.clone().unwrap_or_else(|| me.email.clone());
-    let new = format!("{} – {}", start.with_timezone(&chrono::Local).format("%a %-d %b %Y %H:%M"), end.with_timezone(&chrono::Local).format("%H:%M (%Z)"));
+    let new = format!("{} – {}", Tz::LOCAL.display(start).strftime("%a %-d %b %Y %H:%M"), Tz::LOCAL.display(end).strftime("%H:%M (%Z)"));
     let what = if instance.is_some() { "one time of this event" } else { "this event" };
     let text = format!("{who} proposes a new time for {what}:\n\n{}\nNow: {}\nProposed: {new}\n{}", inv.summary, when_text(&inv), comment_text(comment));
-    let built = build(&me, security_of(cfg, &account, &me), &[organizer.addr()], &format!("New time proposed: {}", inv.summary), &text, &out.to_string(), "COUNTER")?;
+    let built = build(cfg, &account, &me, &[organizer.addr()], &format!("New time proposed: {}", inv.summary), &text, &out.to_string(), "COUNTER")?;
     send_logged(cfg, paths, &account, &built, "COUNTER", &inv, instance.unwrap_or(0), format!("Now: {}\nProposed: {new}{}", when_text(&inv), said(comment))).await?;
     Ok(format!("new time proposed to {} from {}", organizer.email, me.email))
 }
@@ -971,9 +971,9 @@ fn proposed(inv: &Invite) -> Result<(Prop, Prop)> {
     let ev = inv.ical.children_named("VEVENT").next().context("no event")?;
     let at = |p: &Prop| -> Result<Prop> {
         Ok(match calendar::when(p).context("can't read the proposed time")? {
-            calendar::When::At(t) => Prop::new(&p.name, &utc_stamp(t.with_timezone(&Utc))),
+            calendar::When::At(t, _) => Prop::new(&p.name, &t.strftime("%Y%m%dT%H%M%SZ").to_string()),
             calendar::When::Date(d) => {
-                let mut q = Prop::new(&p.name, &d.format("%Y%m%d").to_string());
+                let mut q = Prop::new(&p.name, &d.strftime("%Y%m%d").to_string());
                 q.params.push(("VALUE".into(), "DATE".into()));
                 q
             }
@@ -983,9 +983,9 @@ fn proposed(inv: &Invite) -> Result<(Prop, Prop)> {
     let end = match (ev.get("DTEND"), ev.get("DURATION").and_then(|d| calendar::parse_duration(&d.value))) {
         (Some(e), _) => at(e)?,
         (None, Some(len)) => match calendar::when(ev.get("DTSTART").unwrap()).context("bad start")? {
-            calendar::When::At(t) => Prop::new("DTEND", &utc_stamp(t.with_timezone(&Utc).checked_add_signed(len).context("proposed end is out of range")?)),
+            calendar::When::At(t, _) => Prop::new("DTEND", &t.checked_add(len).context("proposed end is out of range")?.strftime("%Y%m%dT%H%M%SZ").to_string()),
             calendar::When::Date(d) => {
-                let mut q = Prop::new("DTEND", &d.checked_add_signed(len).context("proposed end is out of range")?.format("%Y%m%d").to_string());
+                let mut q = Prop::new("DTEND", &d.checked_add(len).context("proposed end is out of range")?.strftime("%Y%m%d").to_string());
                 q.params.push(("VALUE".into(), "DATE".into()));
                 q
             }
@@ -1024,8 +1024,8 @@ pub async fn accept_counter(cfg: &Config, paths: &Paths, inv: &Invite, calendar:
     let master = calendar::master_mut(&mut root, &inv.uid).context("no event")?.clone();
     let length = {
         let one = Object { ical: root.clone(), ..o.clone() };
-        let from = Utc::now().with_timezone(&Tz::UTC) - Duration::days(366 * 30);
-        calendar::occurrences(std::slice::from_ref(&one), from, from + Duration::days(366 * 60)).into_iter().find(|x| x.uid == inv.uid).map(|x| x.end - x.start).unwrap_or(Duration::hours(1))
+        let from = Tz::UTC.now() - SignedDuration::from_hours(24 * 366 * 30);
+        calendar::occurrences(std::slice::from_ref(&one), from, from + SignedDuration::from_hours(24 * 366 * 60)).into_iter().find(|x| x.uid == inv.uid).map(|x| x.end - x.start).unwrap_or(SignedDuration::from_hours(1))
     };
     let target: &mut Component = match k {
         Some(k) => {
@@ -1052,20 +1052,20 @@ pub async fn decline_counter(cfg: &Config, paths: &Paths, inv: &Invite, calendar
     let (o, _, account, me) = countered(cfg, paths, inv, calendar)?;
     let (who, _) = proposer(inv).context("the proposal doesn't say who made it")?;
     let k = inv.ical.children_named("VEVENT").next().and_then(instance_of);
-    let mut e = itip_event(&event_for(&o.ical, &inv.uid, k, Duration::hours(1))?);
+    let mut e = itip_event(&event_for(&o.ical, &inv.uid, k, SignedDuration::from_hours(1))?);
     if k.is_some() && e.get("RECURRENCE-ID").is_none() {
-        e = itip_event(&one_time(&e, k.unwrap_or(0), Duration::hours(1))?);
+        e = itip_event(&one_time(&e, k.unwrap_or(0), SignedDuration::from_hours(1))?);
     }
     e.props.retain(|p| p.name != "ATTENDEE" || Person::of(p).email.eq_ignore_ascii_case(&who.email));
     e.remove("COMMENT");
     if !comment.trim().is_empty() {
         e.set_text("COMMENT", comment.trim());
     }
-    e.set_raw("DTSTAMP", &[], &utc_stamp(Utc::now()));
+    e.set_raw("DTSTAMP", &[], &utc_stamp(Timestamp::now()));
     let out = itip("DECLINECOUNTER", &o.ical, vec![e]);
     let ev = parse(&o.ical.to_string()).context("bad event")?;
     let text = format!("{} keeps the time of this event:\n\n{}\n{}\n{}", me.name.clone().unwrap_or(me.email.clone()), ev.summary, when_text(&ev), comment_text(comment));
-    let built = build(&me, security_of(cfg, &account, &me), &[who.addr()], &format!("New time declined: {}", ev.summary), &text, &out.to_string(), "DECLINECOUNTER")?;
+    let built = build(cfg, &account, &me, &[who.addr()], &format!("New time declined: {}", ev.summary), &text, &out.to_string(), "DECLINECOUNTER")?;
     send_logged(cfg, paths, &account, &built, "DECLINECOUNTER", &ev, k.unwrap_or(0), format!("Kept: {}{}", when_text(&ev), said(comment))).await?;
     Ok(format!("proposal declined; {} told from {}", who.email, me.email))
 }
@@ -1111,14 +1111,14 @@ pub async fn delegate(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, t
     // Forward the invitation itself to the delegate.
     let events: Vec<Component> = root.children_named("VEVENT").map(|e| {
         let mut e = itip_event(e);
-        e.set_raw("DTSTAMP", &[], &utc_stamp(Utc::now()));
+        e.set_raw("DTSTAMP", &[], &utc_stamp(Timestamp::now()));
         e
     }).collect();
     let out = itip("REQUEST", &root, events);
     let inv = parse(&root.to_string()).context("bad event")?;
     let who = me.name.clone().unwrap_or_else(|| me.email.clone());
     let text = format!("{who} has passed this invitation on to you (from {}):\n\n{}\n{}\n{}\n{}", organizer.addr(), inv.summary, when_text(&inv), inv.location, comment_text(comment));
-    let built = build(&me, security_of(cfg, &account, &me), std::slice::from_ref(to), &format!("Invitation: {} @ {}", inv.summary, when_text(&inv)), &text, &out.to_string(), "REQUEST")?;
+    let built = build(cfg, &account, &me, std::slice::from_ref(to), &format!("Invitation: {} @ {}", inv.summary, when_text(&inv)), &text, &out.to_string(), "REQUEST")?;
     send_logged(cfg, paths, &account, &built, "REQUEST", &inv, 0, format!("Passed on to {} (from {}){}", to.email, organizer.email, said(comment))).await?;
     Ok(format!("passed on to {}; {} told from {}", to.email, organizer.email, me.email))
 }
@@ -1126,7 +1126,7 @@ pub async fn delegate(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, t
 
 /// Return availability by address from the calendar's scheduling server. An unknown recipient has
 /// no result.
-pub async fn availability(cfg: &Config, paths: &Paths, cal: &Calendar, me: &str, who: &[String], from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<(String, Option<Vec<Busy>>)>> {
+pub async fn availability(cfg: &Config, paths: &Paths, cal: &Calendar, me: &str, who: &[String], from: Timestamp, to: Timestamp) -> Result<Vec<(String, Option<Vec<Busy>>)>> {
     anyhow::ensure!(!cal.is_local(), "Local calendars have no scheduling server for availability checks.");
     let acct = cfg.pim_account(&cal.account)?;
     if crate::graph_calendar::is_graph(cal) {
@@ -1136,7 +1136,7 @@ pub async fn availability(cfg: &Config, paths: &Paths, cal: &Calendar, me: &str,
     let mut out = itip("REQUEST", &Component::new("VCALENDAR"), vec![]);
     let mut fb = Component::new("VFREEBUSY");
     fb.set_raw("UID", &[], &crate::addressbook::new_uid());
-    fb.set_raw("DTSTAMP", &[], &utc_stamp(Utc::now()));
+    fb.set_raw("DTSTAMP", &[], &utc_stamp(Timestamp::now()));
     fb.set_raw("DTSTART", &[], &utc_stamp(from));
     fb.set_raw("DTEND", &[], &utc_stamp(to));
     fb.props.push(Prop::new("ORGANIZER", &format!("mailto:{me}")));
@@ -1159,7 +1159,7 @@ pub async fn availability(cfg: &Config, paths: &Paths, cal: &Calendar, me: &str,
 pub fn busy_times(ics: &str) -> Option<Vec<Busy>> {
     let root = calendar::parse_ical(ics)?;
     let fb = root.children_named("VFREEBUSY").next()?;
-    let t = |s: &str| chrono::NaiveDateTime::parse_from_str(s.trim(), "%Y%m%dT%H%M%SZ").ok().map(|n| n.and_utc());
+    let t = |s: &str| jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", s.trim()).ok().and_then(|n| Tz::UTC.resolve(n));
     let mut out = vec![];
     for p in fb.all("FREEBUSY") {
         let kind = Component::param(p, "FBTYPE").unwrap_or("BUSY").to_ascii_uppercase();
@@ -1169,7 +1169,7 @@ pub fn busy_times(ics: &str) -> Option<Vec<Busy>> {
         for period in p.value.split(',') {
             let Some((a, b)) = period.split_once('/') else { continue };
             let Some(start) = t(a) else { continue };
-            let end = if b.starts_with('P') || b.starts_with("+P") { calendar::parse_duration(b).and_then(|d| start.checked_add_signed(d)) } else { t(b) };
+            let end = if b.starts_with('P') || b.starts_with("+P") { calendar::parse_duration(b).and_then(|d| start.checked_add(d).ok()) } else { t(b) };
             if let Some(end) = end {
                 out.push(Busy { start, end, kind: kind.clone() });
             }
@@ -1223,8 +1223,8 @@ pub fn answered_elsewhere(cfg: &Config, paths: &Paths) -> Result<Vec<Elsewhere>>
             continue;
         }
         // Skip response notifications for past events.
-        let now = Utc::now().with_timezone(&Tz::UTC);
-        if calendar::occurrences(std::slice::from_ref(&o), now - Duration::days(1), now + Duration::days(366 * 3)).is_empty() {
+        let now = Tz::UTC.now();
+        if calendar::occurrences(std::slice::from_ref(&o), now - SignedDuration::from_hours(24), now + SignedDuration::from_hours(24 * 366 * 3)).is_empty() {
             continue;
         }
         let email = me.email.to_ascii_lowercase();
@@ -1852,7 +1852,12 @@ mod tests {
 
     #[test]
     fn imip_message() {
-        let b = build(&Addr { name: Some("Me".into()), email: "me@gmail.example".into() }, None, &[Addr { name: None, email: "alice@example.com".into() }], "Accepted: Board meeting", "ok", REQ, "REPLY").unwrap();
+        let make = |cfg: &Config| build(cfg, "primary", &Addr { name: Some("Me".into()), email: "me@gmail.example".into() },
+            &[Addr { name: None, email: "alice@example.com".into() }], "Accepted: Board meeting", "ok", REQ, "REPLY").unwrap();
+        let b = make(&toml::from_str("").unwrap());
+        assert!(String::from_utf8_lossy(&b.message).contains("\r\nUser-Agent: Thurn\r\n"));
+        let private = make(&toml::from_str("[compose]\nuser_agent = false").unwrap());
+        assert!(!String::from_utf8_lossy(&private.message).contains("User-Agent:"));
         let m = mail_parser::MessageParser::default().parse(&b.message).unwrap();
         assert_eq!(m.from().unwrap().first().unwrap().address().unwrap(), "me@gmail.example");
         let raw = String::from_utf8_lossy(&b.message).to_string();
@@ -1866,9 +1871,9 @@ mod tests {
         let ics = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VFREEBUSY\r\nFREEBUSY;FBTYPE=BUSY:20261210T100000Z/20261210T110000Z,20261210T150000Z/PT30M\r\nFREEBUSY;FBTYPE=BUSY-TENTATIVE:20261210T120000Z/PT1H\r\nFREEBUSY;FBTYPE=FREE:20261210T130000Z/PT1H\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
         let b = busy_times(ics).unwrap();
         assert_eq!(b.len(), 3);
-        assert_eq!(b[0].end - b[0].start, Duration::hours(1));
+        assert_eq!(b[0].end.duration_since(b[0].start), SignedDuration::from_hours(1));
         assert_eq!(b[1].kind, "BUSY-TENTATIVE");
-        assert_eq!(b[2].end - b[2].start, Duration::minutes(30));
+        assert_eq!(b[2].end.duration_since(b[2].start), SignedDuration::from_mins(30));
         assert!(busy_times("").is_none());
     }
 
@@ -1907,7 +1912,7 @@ mod elsewhere_tests {
         let acct = |n: &str, a: &str| format!("[[account]]\nname = \"{n}\"\n[[account.identity]]\naddress = \"{a}\"\n[account.imap]\nhost = \"h\"\nuser = \"u\"\n[account.auth]\nmethod = \"password\"\npassword = \"p\"\n[account.cal]\n");
         std::fs::write(&paths.config_file, acct("home", "alex@home.example") + &acct("work", "alex@work.example")).unwrap();
         let cfg = Config::load(&paths.config_file).unwrap();
-        let when = (Utc::now() + Duration::days(7)).format("%Y%m%dT150000Z").to_string();
+        let when = (Timestamp::now() + SignedDuration::from_hours(24 * 7)).strftime("%Y%m%dT150000Z").to_string();
         let ev = |first: &str, second: &str| {
             format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:dup1\r\nSUMMARY:Call\r\nDTSTART:{when}\r\nDURATION:PT1H\r\nORGANIZER:mailto:boss@x.example\r\n{first}\r\n{second}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
         };

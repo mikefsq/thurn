@@ -196,6 +196,18 @@ fn keywords_of(flags: u8) -> Vec<&'static str> {
         .collect()
 }
 
+#[test]
+fn jmap_dates_keep_distinct_sent_and_received_seconds() {
+    let email: Email<Get> = serde_json::from_str(r#"{
+        "sentAt": "2026-11-01T01:30:00-04:00",
+        "receivedAt": "2026-11-01T06:30:00Z"
+    }"#).unwrap();
+    let header = header_of(&email, 1);
+    let sent = "2026-11-01T05:30:00Z".parse::<jiff::Timestamp>().unwrap();
+    assert_eq!(header.date, sent.as_second());
+    assert_eq!(header.received, sent.as_second() + 3600);
+}
+
 fn header_of(e: &Email<Get>, uid: u32) -> Header {
     let fmt = |a: &EmailAddress| match a.name() {
         Some(n) if !n.is_empty() => format!("{n} <{}>", a.email()),
@@ -207,10 +219,12 @@ fn header_of(e: &Email<Get>, uid: u32) -> Header {
         .map(|a| a.name().filter(|n| !n.is_empty()).unwrap_or(a.email()).to_string())
         .unwrap_or_default();
     let recipients = e.to().into_iter().flatten().chain(e.cc().into_iter().flatten()).map(fmt).collect::<Vec<_>>().join(", ");
+    // The JMAP accessors already return Unix seconds.
+    let received = e.received_at();
     Header {
         uid,
-        date: crate::store::list_date(e.sent_at(), e.received_at()),
-        received: e.received_at().unwrap_or(0),
+        date: crate::store::list_date(e.sent_at(), received),
+        received: received.unwrap_or(0),
         sender_addr: e.from().and_then(|f| f.first()).map(|a| a.email().to_string()).unwrap_or_default(),
         attachments: e
             .attachments()
@@ -1426,7 +1440,7 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
         }
         if once { return Ok(()); }
         if local_pending { continue; }
-        let wait = retry_at.map(|t| Duration::from_secs((t - chrono::Utc::now().timestamp()).max(0) as u64))
+        let wait = retry_at.map(|t| Duration::from_secs((t - jiff::Timestamp::now().as_second()).max(0) as u64))
             .unwrap_or(ctx.acct.sync.poll_interval);
         tokio::select! {
             _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),

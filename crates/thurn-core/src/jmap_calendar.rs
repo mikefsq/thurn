@@ -4,13 +4,15 @@ use crate::calendar::{Calendar, Object};
 use crate::jmap::collections::{CollectionApi, MethodError, array, field, revision};
 use crate::{Paths, config::Account, store::Store};
 use anyhow::{Context, Result, ensure};
-use calcard::{icalendar::ICalendar, jscalendar::JSCalendar};
+use calcard_next::{icalendar::ICalendar, jscalendar::JSCalendar};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use thurn_dav::ical::Component;
 
 const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 const STATE: &str = "jmap.calendar.snapshot";
+// Bump when the same JSCalendar object produces a different local VCALENDAR.
+const PROJECTION_VERSION: u32 = 1;
 
 pub(crate) async fn test_bearer(acct: &Account, token: &str) -> Result<()> {
     let client = crate::jmap::session_with_credentials(
@@ -49,8 +51,17 @@ fn as_ical(event: &Value) -> Result<String> {
             }
             // Thurn's occurrence renderer expects a complete exception. JSCalendar
             // supplies only the properties that differ from the original instance.
-            let mut instance = Value::Object(item.clone());
-            instance.as_object_mut().unwrap().remove("recurrenceRule");
+            let mut instance = item.clone();
+            // JSCalendar 1.0 uses arrays, 2.0 uses a single rule. Neither
+            // belongs on the detached VEVENT for a moved occurrence.
+            for key in [
+                "recurrenceRule",
+                "recurrenceRules",
+                "excludedRecurrenceRules",
+            ] {
+                instance.remove(key);
+            }
+            let mut instance = Value::Object(instance);
             instance["start"] = json!(date);
             for (path, value) in patch {
                 let (parent, leaf) = match path.rsplit_once('/') {
@@ -134,6 +145,16 @@ async fn delta(api: &CollectionApi, old: &str, current: &str) -> Result<Updates>
         since == current,
         "Calendar events changed during sync; retry"
     );
+    fetch_events(api, current, ids, &mut updates).await?;
+    Ok(updates)
+}
+
+async fn fetch_events(
+    api: &CollectionApi,
+    current: &str,
+    ids: HashSet<String>,
+    updates: &mut Updates,
+) -> Result<()> {
     let ids: Vec<_> = ids.into_iter().collect();
     for chunk in ids.chunks(api.page) {
         let page = api.call("CalendarEvent/get", json!({"ids": chunk})).await?;
@@ -151,7 +172,45 @@ async fn delta(api: &CollectionApi, old: &str, current: &str) -> Result<Updates>
         }
         ensure!(expected.is_empty(), "Incomplete CalendarEvent/get; retry");
     }
-    Ok(updates)
+    Ok(())
+}
+
+// Convert outside the SQLite write transaction. Changed or removed remote
+// events are handled by the delta instead of replaying their old contents.
+async fn refresh_projections(
+    store: &Store,
+    account: &str,
+    api: &CollectionApi,
+    state: &str,
+    updates: &mut Updates,
+) -> Result<Vec<(i64, String, String)>> {
+    let incoming: HashSet<_> = updates
+        .events
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    let mut missing = HashSet::new();
+    let mut changed = Vec::new();
+    store.visit_jmap_events(account, |id, key, etag, raw, old| {
+        if incoming.contains(key) || updates.removed.contains(key) {
+            return;
+        }
+        let event = raw.and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let data = event
+            .as_ref()
+            .filter(|e| e["id"] == key && revision(e) == etag)
+            .and_then(|e| as_ical(e).ok());
+        match data {
+            Some(data) if data != old => changed.push((id, etag.to_owned(), data)),
+            Some(_) => {}
+            None => {
+                missing.insert(key.to_owned());
+            }
+        }
+    })?;
+    // Older or damaged cache entries may have no usable original JSON.
+    fetch_events(api, state, missing, updates).await?;
+    Ok(changed)
 }
 
 pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
@@ -162,17 +221,24 @@ pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     let head = api.call("CalendarEvent/get", json!({"ids":[]})).await?;
     let cal_state = field(&calendars, "state")?;
     let state = field(&head, "state")?;
-    let stamp = json!([api.account, cal_state, state, api.read_only]).to_string();
+    let stamp = json!([
+        api.account,
+        cal_state,
+        state,
+        api.read_only,
+        PROJECTION_VERSION
+    ])
+    .to_string();
     if previous.as_ref() == Some(&stamp) {
         return Ok(0);
     }
 
-    // Earlier profiles have the same three state tokens without the account's read-only flag.
+    // Earlier snapshots have just the three state tokens and optionally the read-only flag.
     let checkpoint = previous
         .as_deref()
         .and_then(|s| serde_json::from_str::<Value>(s).ok());
     let mut changes = None;
-    if let Some(checkpoint) = checkpoint
+    if let Some(checkpoint) = &checkpoint
         && checkpoint[0] == api.account
         && checkpoint[1] == cal_state
         && let Some(old) = checkpoint[2].as_str()
@@ -192,13 +258,22 @@ pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
             }
         }
     }
-    let updates = match changes {
+    let mut updates = match changes {
         Some(d) => d,
         None => Updates {
             events: api.snapshot("CalendarEvent", state).await?,
             full: true,
             ..Default::default()
         },
+    };
+    let projections = if !updates.full
+        && checkpoint
+            .as_ref()
+            .is_some_and(|s| s[4] != PROJECTION_VERSION)
+    {
+        refresh_projections(&store, &acct.name, &api, state, &mut updates).await?
+    } else {
+        Vec::new()
     };
 
     store.transaction(|s| {
@@ -209,7 +284,7 @@ pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
         let mut locals = HashMap::new();
         let mut missing = HashMap::new();
         let mut unsubscribed = HashSet::new();
-        let mut changed = 0;
+        let mut changed = s.update_jmap_projections(&projections)?;
         for cal in array(&calendars, "list")? {
             let key = field(cal, "id")?;
             if cal["isSubscribed"] == false {
@@ -289,7 +364,7 @@ fn event_data(root: &Component) -> Result<Value> {
     let group = ICalendar::parse(root.to_string())
         .map_err(|_| anyhow::anyhow!("Invalid iCalendar event"))?
         .into_jscalendar_with_opt::<String, String>(
-            calcard::jscalendar::import::ConversionOptions {
+            calcard_next::jscalendar::import::ConversionOptions {
                 include_ical_components: false,
                 return_first: false,
             },
@@ -328,6 +403,25 @@ fn event_patch(
             .keys()
             .chain(new.keys().filter(|k| !old.contains_key(*k)))
         {
+            // Keep a JSCalendar 1.0 series in its original format on edits.
+            // Removing the rule must also clear the server's plural property.
+            if path.is_empty()
+                && key == "recurrenceRule"
+                && remote[key].is_null()
+                && remote["recurrenceRules"]
+                    .as_array()
+                    .is_some_and(|rules| rules.len() == 1)
+            {
+                if before[key] != after[key] {
+                    let rules = if after[key].is_null() {
+                        Value::Null
+                    } else {
+                        json!([after[key]])
+                    };
+                    patch.insert("recurrenceRules".into(), rules);
+                }
+                continue;
+            }
             let escaped = key.replace('~', "~0").replace('/', "~1");
             let child = if path.is_empty() {
                 escaped
@@ -605,4 +699,53 @@ pub(crate) async fn change_calendar(
         .await
         .context("Calendar changed on the server, but refreshing the local copy failed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_instances_do_not_inherit_series_rules() -> Result<()> {
+        for (property, rule) in [
+            ("recurrenceRules", json!([{"frequency":"weekly","count":3}])),
+            ("recurrenceRule", json!({"frequency":"weekly","count":3})),
+        ] {
+            let event = json!({
+                "uid":"series", "start":"2027-01-15T10:00:00", "timeZone":"Europe/Paris",
+                (property):rule,
+                "recurrenceOverrides":{"2027-01-22T10:00:00":{"start":"2027-01-22T11:00:00"}}
+            });
+            let root = crate::calendar::parse_ical(&as_ical(&event)?).unwrap();
+            let mut events = root.children_named("VEVENT");
+            let master = events.next().unwrap();
+            let moved = events.next().unwrap();
+            assert!(master.get("RRULE").is_some());
+            assert!(moved.get("RRULE").is_none());
+            assert_eq!(moved.text("RECURRENCE-ID"), "20270122T100000");
+            assert_eq!(moved.text("DTSTART"), "20270122T110000");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_rule_edits_keep_the_server_property() {
+        let remote = json!({"recurrenceRules":[{"frequency":"weekly"}]});
+        let before = json!({"recurrenceRule":{"frequency":"weekly"}});
+        let mut patch = serde_json::Map::new();
+        event_patch(
+            &before,
+            &json!({"recurrenceRule":{"frequency":"daily"}}),
+            &remote,
+            "",
+            &mut patch,
+        );
+        assert_eq!(
+            Value::Object(patch),
+            json!({"recurrenceRules":[{"frequency":"daily"}]})
+        );
+        let mut patch = serde_json::Map::new();
+        event_patch(&before, &json!({}), &remote, "", &mut patch);
+        assert_eq!(Value::Object(patch), json!({"recurrenceRules":null}));
+    }
 }

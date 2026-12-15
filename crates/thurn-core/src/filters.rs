@@ -272,7 +272,7 @@ impl Filters {
     }
 
     pub fn scan_batch(&self, store: &Store, first: Option<(i64, Vec<u8>)>, batch_mib: u32) -> Result<usize> {
-        let since = chrono::Utc::now().timestamp() - RECENT_DAYS * 86_400;
+        let since = jiff::Timestamp::now().as_second() - RECENT_DAYS * 86_400;
         let first_id = first.as_ref().map(|(id, _)| *id);
         let mut session = None;
         let mut remaining = u64::from(batch_mib) << 20;
@@ -329,7 +329,7 @@ pub fn pass(store: &Store, f: &Filters, limit: usize) -> Result<usize> {
     if f.bogofilter.is_none() {
         return Ok(0);
     }
-    let since = chrono::Utc::now().timestamp() - RECENT_DAYS * 86_400;
+    let since = jiff::Timestamp::now().as_second() - RECENT_DAYS * 86_400;
     for (id, as_spam, before) in store.to_train(since, limit)? {
         if let Some(path) = store.file_path(id)? {
             match f.train(&path, as_spam, before) {

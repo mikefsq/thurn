@@ -8,9 +8,9 @@ type Key = (i64, String, String, i64, i64);
 
 struct AlertItem {
     key: Key,
-    trigger: DateTime<Utc>,
-    start: DateTime<Tz>,
-    end: DateTime<Tz>,
+    trigger: Timestamp,
+    start: CalendarTime,
+    end: CalendarTime,
     all_day: bool,
     summary: String,
     location: String,
@@ -22,8 +22,8 @@ pub(crate) struct Reminders {
     timer: RefCell<Option<glib::SourceId>>,
     running: Cell<bool>,
     invalidated: Cell<bool>,
-    checked: Cell<Option<DateTime<Utc>>>,
-    until: Cell<Option<DateTime<Utc>>>,
+    checked: Cell<Option<Timestamp>>,
+    until: Cell<Option<Timestamp>>,
     queue: RefCell<VecDeque<AlertItem>>,
     fired: RefCell<HashSet<Key>>,
 }
@@ -31,15 +31,15 @@ pub(crate) struct Reminders {
 fn upcoming(
     paths: Paths,
     cfg: &Config,
-    since: DateTime<Utc>,
-    end: DateTime<Utc>,
+    since: Timestamp,
+    end: Timestamp,
 ) -> anyhow::Result<VecDeque<AlertItem>> {
     let store = Store::open_reader(&paths)?;
     let mut queue = Vec::new();
     let fallback = cfg.calendar.notify_minutes.filter(|m| *m >= 0);
     let (lo, hi) = (
-        since.with_timezone(&Tz::LOCAL),
-        end.with_timezone(&Tz::LOCAL),
+        Tz::LOCAL.display(since),
+        Tz::LOCAL.display(end),
     );
     for calendar in cal::visible_calendars(&store, cfg)?
         .into_iter()
@@ -49,10 +49,10 @@ fn upcoming(
             for (o, trigger) in
                 cal::due_reminders(&object, &calendar.account, cfg, fallback, lo, hi)
             {
-                let instance = o.instance.unwrap_or(o.start.timestamp());
+                let instance = o.instance.unwrap_or(o.start.instant.as_second());
                 queue.push(AlertItem {
-                    key: (o.calendar, o.url, o.uid, instance, trigger.timestamp()),
-                    trigger: trigger.with_timezone(&Utc),
+                    key: (o.calendar, o.url, o.uid, instance, trigger.instant.as_second()),
+                    trigger: trigger.instant,
                     start: o.start,
                     end: o.end,
                     all_day: o.all_day,
@@ -98,7 +98,7 @@ impl Gui {
         }
         // Do not announce past events imported since the last build. Keep
         // any deadline that elapsed while suspended or during a rebuild.
-        let now = Utc::now();
+        let now = Timestamp::now();
         if !r.running.get() && r.next().is_none_or(|at| at > now) {
             r.checked.set(Some(now));
         }
@@ -119,14 +119,14 @@ impl Gui {
 
     fn run_reminders(self: &Rc<Self>) {
         let r = &self.reminders;
-        let now = Utc::now();
+        let now = Timestamp::now();
         if r.invalidated.replace(false) || r.until.get().is_none_or(|t| t <= now) {
             let since = r.checked.get().unwrap_or(now).min(now);
             let end = now
                 + if r.monitor.borrow().is_some() {
-                    Duration::hours(6)
+                    SignedDuration::from_hours(6)
                 } else {
-                    Duration::minutes(5)
+                    SignedDuration::from_mins(5)
                 };
             let (weak, paths, cfg) = (self.weak.clone(), self.paths.clone(), self.cfg());
             r.running.set(true);
@@ -158,30 +158,30 @@ impl Gui {
         }
         r.fired
             .borrow_mut()
-            .retain(|k| k.4 >= now.timestamp() - 86400);
+            .retain(|k| k.4 >= now.as_second() - 86400);
         while let Some(o) = r.queue.borrow_mut().pop_front_if(|o| o.trigger <= now) {
             let key = &o.key;
             if !r.fired.borrow_mut().insert(key.clone()) {
                 continue;
             }
             if let Some(app) = self.window.application() {
-                let mins = (o.start.with_timezone(&Utc) - now).num_minutes();
+                let mins = o.start.instant.duration_since(now).as_mins();
                 let when = if o.all_day {
-                    format!("{} (all day)", o.start.format("%a %-d %b"))
+                    format!("{} (all day)", o.start.strftime("%a %-d %b"))
                 } else if mins <= 0 {
-                    format!("now · {}–{}", o.start.format(hm()), o.end.format(hm()))
+                    format!("now · {}–{}", o.start.strftime(hm()), o.end.strftime(hm()))
                 } else if mins < 60 {
                     format!(
                         "in {mins} minutes · {}–{}",
-                        o.start.format(hm()),
-                        o.end.format(hm())
+                        o.start.strftime(hm()),
+                        o.end.strftime(hm())
                     )
                 } else {
                     format!(
                         "{} {}–{}",
-                        o.start.format("%a %-d %b"),
-                        o.start.format(hm()),
-                        o.end.format(hm())
+                        o.start.strftime("%a %-d %b"),
+                        o.start.strftime(hm()),
+                        o.end.strftime(hm())
                     )
                 };
                 let n = gio::Notification::new(&o.summary);
@@ -193,7 +193,7 @@ impl Gui {
                 n.set_priority(gio::NotificationPriority::High);
                 app.send_notification(Some(&format!("event-{key:?}")), &n);
                 self.record_activity(
-                    &format!("calendar: alert: {} at {}", o.summary, o.start.format(hm())),
+                    &format!("calendar: alert: {} at {}", o.summary, o.start.strftime(hm())),
                     false,
                 );
             }
@@ -201,7 +201,7 @@ impl Gui {
         r.checked.set(Some(now));
         if let Some(at) = r.next() {
             self.arm_reminders(
-                (at - Utc::now()).to_std().unwrap_or_default()
+                std::time::Duration::try_from(at.duration_since(Timestamp::now())).unwrap_or_default()
                     + std::time::Duration::from_millis(1),
             );
         }
@@ -209,7 +209,7 @@ impl Gui {
 }
 
 impl Reminders {
-    fn next(&self) -> Option<DateTime<Utc>> {
+    fn next(&self) -> Option<Timestamp> {
         self.queue
             .borrow()
             .front()
@@ -259,21 +259,21 @@ mod tests {
         let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
         let r = &g.reminders;
         wait(|| r.until.get().is_some());
-        let start = Utc::now() + Duration::hours(1);
+        let start = Timestamp::now() + SignedDuration::from_hours(1);
         for title in ["First", "Rescheduled"] {
             let raw = format!(
                 "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:{title}\r\nDTSTART:{}\r\nDURATION:PT1H\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-                start.format("%Y%m%dT%H%M%SZ")
+                start.strftime("%Y%m%dT%H%M%SZ")
             );
             store.transaction(|s| s.put_event(id, "one", title, &raw))?;
             wait(|| r.queue.borrow().front().is_some_and(|o| o.summary == title));
             assert_eq!(r.queue.borrow().len(), 1);
-            assert_eq!(r.next().unwrap().timestamp(), start.timestamp() - 300);
+            assert_eq!(r.next().unwrap().as_second(), start.as_second() - 300);
         }
         // A wake after the alert should include it just once in the catch-up window.
         let at = r.next().unwrap();
         assert_eq!(
-            upcoming(paths.clone(), &g.cfg(), at - Duration::seconds(1), at)?.len(),
+            upcoming(paths.clone(), &g.cfg(), at - SignedDuration::from_secs(1), at)?.len(),
             1
         );
         assert!(upcoming(paths, &g.cfg(), at, start)?.is_empty());

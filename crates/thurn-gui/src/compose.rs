@@ -823,20 +823,20 @@ impl Compose {
 
     /// Send Later…: a few usual times, or a day and time of your own.
     fn send_later_dialog(self: &Rc<Self>) {
-        use chrono::{Datelike, Duration, Local, TimeZone, Timelike, Weekday};
+        use jiff::{Timestamp, ToSpan, civil::Weekday};
+        use thurn_core::calendar::Tz;
         let dlg = gtk::Window::builder().title("Send Later").transient_for(&self.window).modal(true).resizable(false).build();
         let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
         b.set_margin_start(12);
         b.set_margin_end(12);
         b.set_margin_top(12);
         b.set_margin_bottom(12);
-        let now = Local::now();
-        let at = |days: i64, h: u32| {
-            let d = (now + Duration::days(days)).date_naive();
-            Local.from_local_datetime(&d.and_hms_opt(h, 0, 0).unwrap_or_default()).earliest().map(|t| t.timestamp())
+        let now = jiff::Zoned::now();
+        let at = |days: i64, hour| {
+            Tz::LOCAL.strict((now.date() + days.days()).at(hour, 0, 0, 0)).map(|t| t.as_second())
         };
-        let monday = (1..=7).find(|n| (now + Duration::days(*n)).weekday() == Weekday::Mon).unwrap_or(7);
-        let mut presets: Vec<(String, Option<i64>)> = vec![("In 1 hour".into(), Some(now.timestamp() + 3600))];
+        let monday = (1i64..=7).find(|n| (now.date() + n.days()).weekday() == Weekday::Monday).unwrap();
+        let mut presets: Vec<(String, Option<i64>)> = vec![("In 1 hour".into(), Some(now.timestamp().as_second() + 3600))];
         if now.hour() < 17 {
             presets.push(("This evening, 18:00".into(), at(0, 18)));
         }
@@ -892,14 +892,14 @@ impl Compose {
         go.connect_clicked(move |_| {
             let Some(c) = w.upgrade() else { return };
             let day = c2.date();
-            let t = chrono::NaiveDate::from_ymd_opt(day.year(), day.month() as u32, day.day_of_month() as u32)
-                .and_then(|d| d.and_hms_opt(h2.value() as u32, m2.value() as u32, 0))
-                .and_then(|t| Local.from_local_datetime(&t).earliest());
+            let t = crate::calendar::selected_date(&day)
+                .and_then(|d| Tz::LOCAL.strict(d.at(h2.value() as i8, m2.value() as i8, 0, 0)));
             match t {
-                Some(t) if t > Local::now() => {
+                Some(t) if t > Timestamp::now() => {
                     d.close();
-                    c.schedule(t.timestamp());
+                    c.schedule(t.as_second());
                 }
+                None => n2.set_text("That local time does not exist."),
                 _ => n2.set_text("That time has already passed."),
             }
         });
@@ -1040,7 +1040,7 @@ pub fn find_button(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
 
 /// "Wed 3 Dec 08:00" for a send-later time.
 pub fn fmt_when(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %-d %b %H:%M").to_string()).unwrap_or_default()
+    thurn_core::format_local(t, "%a %-d %b %H:%M")
 }
 
 /// Replace the old identity's signature. If absent, insert the new signature between the new text

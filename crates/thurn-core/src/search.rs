@@ -19,7 +19,7 @@
 
 use crate::config::{parse_size, parse_window, Window};
 use anyhow::{Result, bail};
-use chrono::{NaiveDate, TimeZone, Utc};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 /// Parsed filters and full-text expressions for SQL generation.
 #[derive(Debug, Default, PartialEq)]
@@ -46,8 +46,8 @@ fn date(s: &str) -> Result<i64> {
         [y, m, d] => (y.parse()?, m.parse()?, d.parse()?),
         _ => bail!("bad date {s:?} (use YYYY, YYYY-MM or YYYY-MM-DD)"),
     };
-    let day = NaiveDate::from_ymd_opt(y, m, d).ok_or_else(|| anyhow::anyhow!("bad date {s:?}"))?;
-    Ok(Utc.from_utc_datetime(&day.and_hms_opt(0, 0, 0).unwrap()).timestamp())
+    let day = Date::new(y, m, d).map_err(|_| anyhow::anyhow!("bad date {s:?}"))?;
+    Ok(TimeZone::UTC.to_timestamp(day.at(0, 0, 0, 0))?.as_second())
 }
 
 /// Interpret a partial end date through the end of its specified period.
@@ -67,7 +67,7 @@ fn date_end(s: &str) -> Result<i64> {
 
 fn ago(s: &str) -> Result<i64> {
     match parse_window(s)? {
-        Window::Days(d) => Ok(Utc::now().timestamp() - d as i64 * 86400),
+        Window::Days(d) => Ok(Timestamp::now().as_second() - d as i64 * 86400),
         _ => bail!("use a duration like 30d, 6m, 1y"),
     }
 }

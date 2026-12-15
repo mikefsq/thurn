@@ -100,6 +100,7 @@ class Server(BaseHTTPRequestHandler):
             ids = keys[pos:pos+args["limit"]]
             result.update(ids=ids, position=pos if "anchor" in args else 0, queryState=str(s.version))
         elif method == "CalendarEvent/get":
+            s.fetched.extend(args["ids"])
             result["list"] = [s.events[x] for x in args["ids"] if x in s.events and not s.incomplete]
         elif method == "CalendarEvent/changes" and s.version == 2:
             result.update(oldState="1", newState="2", created=[], updated=["series"],
@@ -126,11 +127,12 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
     server.version = 1
     server.supported = True
     server.calls = []
+    server.fetched = []
     server.incomplete = False
     server.events = {
         "series": {"@type": "Event", "id": "series", "uid": "uid-series", "calendarIds": {"Work": True},
                    "title": "Weekly check-in", "start": "2026-10-20T09:00:00", "timeZone": "Europe/Paris",
-                   "duration": "PT30M", "example.org:custom": "preserved", "recurrenceRule": {"frequency": "weekly", "count": 4},
+                   "duration": "PT30M", "example.org:custom": "preserved", "recurrenceRules": [{"frequency": "weekly", "count": 4}],
                    "recurrenceOverrides": {"2026-11-03T09:00:00": {"start": "2026-11-03T11:00:00"},
                                            "2026-11-10T09:00:00": {"excluded": True}}},
         "day": {"@type": "Event", "id": "day", "uid": "uid-day", "calendarIds": {"Home": True},
@@ -142,6 +144,25 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
         "--auth", "token", "--password-cmd", "printf fixture", "--no-test")
     assert "2 events in 2 calendars" in run("calendar", "sync")
     assert "read only" in run("calendar", "list")
+    # Simulate a pre-upgrade cache with the right revision but no usable RRULE.
+    database = next(Path(home).rglob("thurn.db"))
+    state_key = "jmap.calendar.snapshot"
+    legacy = json.dumps(["schedule", "books", "1", True])
+    original = "SELECT id, calendar, etag, jmap_json FROM events WHERE url='series'"
+    with sqlite3.connect(database) as db:
+        before = db.execute(original).fetchone()
+        db.execute("UPDATE events SET data='old projection' WHERE url='series'")
+        db.execute("UPDATE account_state SET value=? WHERE key=?", (legacy, state_key))
+    server.calls.clear()
+    server.fetched.clear()
+    run("calendar", "sync")
+    assert server.calls == ["Calendar/get", "CalendarEvent/get"] and not server.fetched
+    with sqlite3.connect(database) as db:
+        assert db.execute(original).fetchone() == before
+        projected = db.execute("SELECT data FROM events WHERE url='series'").fetchone()[0]
+        assert projected.count("RRULE:") == 1 and "RECURRENCE-ID" in projected, projected
+        assert db.execute("SELECT value FROM account_state WHERE key=?", (state_key,)).fetchone()[0] != legacy
+    assert "0 changes" in run("calendar", "sync")
     agenda = run("calendar", "agenda", "2026-10-19", "25", "--tz", "UTC")
     assert all(x in agenda for x in ["Holiday", "07:00", "08:00", "10:00"]), agenda
     assert agenda.count("Weekly check-in") == 3, agenda
@@ -149,8 +170,30 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
         raw = db.execute("select jmap_json from events where url='series'").fetchone()[0]
         assert json.loads(raw) == server.events["series"]
     assert "VALUE=DATE" in run("calendar", "show", "uid-day")
+    # A missing original needs just that event. A failed fetch must leave both
+    # the other cached projections and the old checkpoint intact for retry.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE account_state SET value=? WHERE key=?", (legacy, state_key))
+        db.execute("UPDATE events SET data='old projection' WHERE url='series'")
+        db.execute("UPDATE events SET jmap_json=NULL WHERE url='day'")
+    server.incomplete = True
+    assert "Incomplete CalendarEvent/get" in run("calendar", "sync", success=False)
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT data FROM events WHERE url='series'").fetchone()[0] == "old projection"
+        assert db.execute("SELECT value FROM account_state WHERE key=?", (state_key,)).fetchone()[0] == legacy
+    server.incomplete = False
+    run("calendar", "sync")
+    assert server.fetched == ["day", "day"], server.fetched
+    assert "CalendarEvent/query" not in server.calls and not any(c.endswith("/set") for c in server.calls)
+    assert "0 changes" in run("calendar", "sync")
+    # A full listing must replace old projections even when event etags match.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE account_state SET value=? WHERE key=?", (json.dumps(["schedule", "old", "1"]), state_key))
+        db.execute("UPDATE events SET data='old projection' WHERE url='series'")
+    run("calendar", "sync")
+    assert "CalendarEvent/query" in server.calls
     exported = run("calendar", "export", "Work")
-    assert "BEGIN:VCALENDAR" in exported and "RECURRENCE-ID" in exported
+    assert exported.count("RRULE:") == 1 and "RECURRENCE-ID" in exported
     ics = Path(home) / "roundtrip.ics"
     ics.write_text(exported)
     server.calls.clear()
@@ -170,7 +213,12 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
         assert "read only" in message or "read-only" in message, (args, message)
     assert not any(call.endswith("/set") for call in server.calls), server.calls
     assert "0 changes" in run("calendar", "sync")
+    # During an upgrade, the delta takes precedence over outdated cached copies.
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE account_state SET value=? WHERE key=?", (legacy, state_key))
+        db.execute("UPDATE events SET jmap_json=NULL")
     server.calls.clear()
+    server.fetched.clear()
     server.version = 2
     del server.events["day"]
     server.events["series"].update(title="Team meeting", calendarIds={"Home": True})
@@ -181,6 +229,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
     server.incomplete = False
     assert "1 events in 2 calendars" in run("calendar", "sync")
     assert "CalendarEvent/changes" in server.calls and "CalendarEvent/query" not in server.calls
+    assert server.fetched == ["series", "series"], server.fetched
     assert "Team meeting" in run("calendar", "show", "uid-series", "--calendar", "Home")
     run("calendar", "show", "uid-series", "--calendar", "Work", success=False)
     server.supported = False

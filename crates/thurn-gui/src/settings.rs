@@ -678,6 +678,7 @@ impl Settings {
             let g = self.section(&t, "Writing");
             self.field(&g, 0, "", "New messages in", &["compose", "format"], Kind::Choice(&["plain", "rich"]), "Replies use the original message format");
             self.field(&g, 1, "", "Spelling", &["compose", "spell"], Kind::Text, "Use a language code such as en_US, or off to disable. Defaults to your language.");
+            self.field(&g, 2, "", "Privacy", &["compose", "user_agent"], Kind::CheckOn, "Identify Thurn in the User-Agent header of outgoing mail");
             let g = self.section(&t, "Calendar");
             self.field(&g, 0, "", "Time zones", &["calendar", "timezone_support"], Kind::Check, "Show the time zone selector");
             self.field(&g, 1, "", "Week starts", &["calendar", "week_start"], Kind::Choice(&["monday", "sunday"]), "");

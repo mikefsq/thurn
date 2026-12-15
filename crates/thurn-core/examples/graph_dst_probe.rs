@@ -4,7 +4,7 @@
 //! attendees.
 use std::collections::BTreeSet;
 
-use chrono::{Duration, NaiveDateTime, Offset, Utc};
+use jiff::{SignedDuration, Timestamp, civil::DateTime};
 use thurn_core::calendar::{self, Object, Tz};
 use thurn_core::config::Config;
 use thurn_core::graph_calendar::series_root;
@@ -13,11 +13,11 @@ use thurn_core::Paths;
 
 fn utc(v: &serde_json::Value) -> Option<i64> {
     let t = v["dateTime"].as_str()?;
-    let n = NaiveDateTime::parse_from_str(t.split('.').next()?, "%Y-%m-%dT%H:%M:%S").ok()?;
+    let n = DateTime::strptime("%Y-%m-%dT%H:%M:%S", t.split('.').next()?).ok()?;
     if v["timeZone"].as_str() != Some("UTC") {
         return None;
     }
-    Some(n.and_utc().timestamp())
+    Some(jiff::tz::TimeZone::UTC.to_timestamp(n).ok()?.as_second())
 }
 
 #[tokio::main]
@@ -28,9 +28,9 @@ async fn main() -> anyhow::Result<()> {
     let acct = cfg.accounts.iter().find(|a| a.name == name).expect("account");
     let g = Graph::new(thurn_core::oauth::graph_token(acct, &paths).await?)?;
     let b = base();
-    let now = Utc::now();
-    let (lo, hi) = (now - Duration::days(366), now + Duration::days(3 * 366));
-    let fmt = |t: chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let now = Timestamp::now();
+    let (lo, hi) = (now - SignedDuration::from_hours(24 * 366), now + SignedDuration::from_hours(24 * 3 * 366));
+    let fmt = |t: Timestamp| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
     let (mut series, mut bad, mut covered) = (0, 0, 0);
     for c in g.pages(format!("{b}/me/calendars?$top=100")).await? {
         let url = format!("{b}/me/calendars/{}", c["id"].as_str().unwrap_or(""));
@@ -43,17 +43,17 @@ async fn main() -> anyhow::Result<()> {
             let graph: BTreeSet<i64> = view.iter().filter(|x| x["seriesMasterId"] == id).filter_map(|x| utc(&x["start"])).collect();
             let root = series_root(e, &view, lo, hi);
             let obj = Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
-            let ours: BTreeSet<i64> = calendar::occurrences(std::slice::from_ref(&obj), lo.with_timezone(&Tz::UTC), hi.with_timezone(&Tz::UTC))
+            let ours: BTreeSet<i64> = calendar::occurrences(std::slice::from_ref(&obj), Tz::UTC.display(lo), Tz::UTC.display(hi))
                 .iter()
-                .filter(|o| o.start > lo.with_timezone(&Tz::UTC))
-                .map(|o| o.start.timestamp())
+                .filter(|o| o.start > Tz::UTC.display(lo))
+                .map(|o| o.start.instant.as_second())
                 .collect();
             let missing: Vec<_> = graph.difference(&ours).collect();
             let extra: Vec<_> = ours.difference(&graph).collect();
             let master = root.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_none());
             let dtstart = master.and_then(|m| m.get("DTSTART")).map(|p| format!("{:?} {}", p.params, p.value)).unwrap_or_default();
             let exdates = master.map(|m| m.props.iter().filter(|p| p.name == "EXDATE").count()).unwrap_or(0);
-            let show = |v: &[&i64]| v.iter().take(4).map(|t| chrono::DateTime::from_timestamp(**t, 0).unwrap().format("%Y-%m-%d %H:%MZ").to_string()).collect::<Vec<_>>().join(", ");
+            let show = |v: &[&i64]| v.iter().take(4).map(|t| Timestamp::from_second(**t).unwrap().strftime("%Y-%m-%d %H:%MZ").to_string()).collect::<Vec<_>>().join(", ");
             if !missing.is_empty() || !extra.is_empty() { bad += 1; }
             // Check ordinary occurrences on both sides of a UTC offset change.
             let zone = calendar::zone(e["originalStartTimeZone"].as_str().unwrap_or(""));
@@ -63,8 +63,8 @@ async fn main() -> anyhow::Result<()> {
                 view.iter()
                     .filter(|x| x["seriesMasterId"] == id && x["type"] == "occurrence")
                     .filter_map(|x| utc(&x["start"]))
-                    .filter_map(|t| chrono::DateTime::from_timestamp(t, 0))
-                    .map(|t| t.with_timezone(&zone).offset().fix().local_minus_utc())
+                    .filter_map(|t| Timestamp::from_second(t).ok())
+                    .map(|t| zone.rules().to_offset(t).seconds())
                     .collect()
             };
             let spans_dst = offsets.len() > 1;

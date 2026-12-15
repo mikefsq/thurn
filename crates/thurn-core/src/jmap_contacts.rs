@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use crate::jmap::collections::{CollectionApi, array, field, revision};
-use calcard::{jscontact::JSContact, vcard::VCard};
+use calcard_next::{jscontact::JSContact, vcard::VCard};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use thurn_dav::vcard::Card;

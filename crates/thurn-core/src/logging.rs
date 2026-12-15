@@ -223,7 +223,7 @@ impl log::Log for FileLog {
         }
         let account = r.key_values().get(log::kv::Key::from_str("account")).and_then(|v| v.to_borrowed_str());
         let text = record_text(r.args().to_string(), account, REDACT.load(Ordering::Relaxed), &self.accounts);
-        let line = format!("{} {:<5} {}: {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"), r.level(), r.target(), text);
+        let line = format!("{} {:<5} {}: {}\n", jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f"), r.level(), r.target(), text);
         let Ok(mut g) = self.out.lock() else { return };
         if g.1 + line.len() as u64 > MAX {
             let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));

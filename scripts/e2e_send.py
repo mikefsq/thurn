@@ -69,7 +69,7 @@ check("secret@x.example" in [a["Address"] for a in m.get("Bcc") or []], "Bcc rec
 # Skip Mailpit’s delivery headers when comparing the submitted MIME message.
 check("secret@x.example" not in raw.split("\r\nFrom: ", 1)[1], "no Bcc header in what was sent")
 check("In-Reply-To: <m1991@example.com>" in raw and "Subject: Re:" in raw, "threading headers and Re: subject")
-check("User-Agent" not in raw and "+0000" in raw, "no User-Agent, UTC date")
+check(raw.split("\r\n").count("User-Agent: Thurn") == 1 and "+0000" in raw, "Thurn User-Agent, UTC date")
 
 print("2. identity selection")
 run(["reply", "alias-msg@x.example"], body="ok\n")

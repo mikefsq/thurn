@@ -309,7 +309,7 @@ impl CalActivity {
                 let Some(inv) = invite::parse(&o.ical.to_string()) else { return };
                 let mut t = vec![format!("Calendar: {} ({})", c.name, g.account_label(&c.account))];
                 if let (Some(s), Some(e)) = (inv.start, inv.end) {
-                    t.push(format!("When: {} – {}{}", s.format("%a %-d %b %Y %H:%M"), e.format("%H:%M"), if inv.recurring { " (repeats)" } else { "" }));
+                    t.push(format!("When: {} – {}{}", s.strftime("%a %-d %b %Y %H:%M"), e.strftime("%H:%M"), if inv.recurring { " (repeats)" } else { "" }));
                 }
                 if !inv.location.is_empty() {
                     t.push(format!("Where: {}", inv.location));
@@ -380,5 +380,5 @@ fn status(partstat: &str) -> &'static str {
 }
 
 fn when(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).map(|d| d.with_timezone(&chrono::Local).format("%a %-d %b %Y %H:%M").to_string()).unwrap_or_default()
+    thurn_core::format_local(t, "%a %-d %b %Y %H:%M")
 }
