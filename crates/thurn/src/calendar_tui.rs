@@ -1060,9 +1060,29 @@ mod tests {
         // Preserve a missing DTEND on an unrelated edit.
         let (s, e) = timed_span(Some((ws, ws)), ny, ls.date(), ls.time(), ls.time(), false, false).unwrap();
         assert_eq!(s, e);
-        let new_end = (we + SignedDuration::from_hours(1)).datetime().time();
-        let (_, e) = timed_span(Some((ws, we)), ny, ls.date(), ls.time(), new_end, false, true).unwrap();
-        assert_eq!(e, d(2026, 12, 16).to_datetime(t(18, 0)));
+    }
+
+    #[test]
+    fn editing_the_end_time_preserves_the_local_day_offset() {
+        let ny = cal::zone("America/New_York");
+        let day = d(2026, 12, 14);
+        let last = d(2026, 12, 16);
+        // The editor accepts a local clock time without an end date. Keep the
+        // one-hour edit on the same local day regardless of the machine's zone.
+        let ws = at(Tz::LOCAL, day, t(9, 0));
+        let we = at(Tz::LOCAL, last, t(17, 0));
+        let (_, end) = timed_span(Some((ws, we)), ny, day, t(9, 0), t(18, 0), false, true).unwrap();
+        assert_eq!(end, at(Tz::LOCAL, last, t(18, 0)).in_zone(ny).datetime());
+    }
+
+    #[test]
+    fn editing_a_same_day_event_to_end_at_local_midnight_rolls_forward() {
+        let ny = cal::zone("America/New_York");
+        let day = d(2026, 12, 14);
+        let ws = at(Tz::LOCAL, day, t(22, 0));
+        let we = at(Tz::LOCAL, day, t(23, 0));
+        let (_, end) = timed_span(Some((ws, we)), ny, day, t(22, 0), t(0, 0), false, true).unwrap();
+        assert_eq!(end, at(Tz::LOCAL, d(2026, 12, 15), t(0, 0)).in_zone(ny).datetime());
     }
 
     #[test]
