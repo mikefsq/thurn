@@ -122,7 +122,7 @@ impl From<mpsc::Sender<Event>> for EventSender {
 }
 
 pub struct Engine {
-    _outbox_watch: Option<OutboxWatcher>,
+    _outbox_watch: Option<SignalWatcher>,
     outgoing: tokio::sync::watch::Sender<Arc<Config>>,
     rt: Option<tokio::runtime::Runtime>,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1885,21 +1885,36 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
 // FSEvents can coalesce successive timestamp-only changes to one file.
 // Poll just the outbox signal on macOS so a scheduled send wakes promptly.
 #[cfg(target_os = "macos")]
-type OutboxWatcher = notify::PollWatcher;
+type SignalWatcher = notify::PollWatcher;
 #[cfg(not(target_os = "macos"))]
-type OutboxWatcher = notify::RecommendedWatcher;
+type SignalWatcher = notify::RecommendedWatcher;
 
-fn watch_outbox(paths: &Paths, tx: tokio::sync::watch::Sender<()>) -> Result<OutboxWatcher> {
+fn watch_outbox(paths: &Paths, tx: tokio::sync::watch::Sender<()>) -> Result<SignalWatcher> {
+    watch_signal(paths, Store::OUTBOX_SIGNAL, tx)
+}
+
+/// Windows GIO misses timestamp-only changes to an existing signal file.
+/// Use the same native file notifications as the outbox scheduler.
+#[cfg(windows)]
+pub type CalendarWatch = notify::RecommendedWatcher;
+
+#[cfg(windows)]
+pub fn watch_calendar(paths: &Paths) -> Result<(CalendarWatch, tokio::sync::watch::Receiver<()>)> {
+    let (tx, changes) = tokio::sync::watch::channel(());
+    Ok((watch_signal(paths, Store::CALENDAR_SIGNAL, tx)?, changes))
+}
+
+fn watch_signal(paths: &Paths, name: &'static str, tx: tokio::sync::watch::Sender<()>) -> Result<SignalWatcher> {
     use notify::Watcher;
-    let path = paths.data_dir.join(Store::OUTBOX_SIGNAL);
+    let path = paths.data_dir.join(name);
     crate::platform::permissions::signal_file(&path)?;
     let mut sender = Some(tx);
-    let mut watcher = OutboxWatcher::new(move |event: notify::Result<notify::Event>| {
+    let mut watcher = SignalWatcher::new(move |event: notify::Result<notify::Event>| {
         // Losing the signal file invalidates a file watch. Closing the channel
-        // wakes the schedulers and enables their read-only fallback.
+        // wakes listeners and enables their read-only fallback.
         match event {
             Err(e) => {
-                log::warn!("Outbox notification: {e}");
+                log::warn!("{name} notification: {e}");
                 sender.take();
             }
             Ok(ev) if matches!(ev.kind, notify::EventKind::Remove(_) |

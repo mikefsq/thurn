@@ -4,6 +4,11 @@ use super::*;
 use std::collections::VecDeque;
 use thurn_core::{Paths, store::Store};
 
+#[cfg(windows)]
+use thurn_core::sync::CalendarWatch;
+#[cfg(not(windows))]
+type CalendarWatch = gio::FileMonitor;
+
 type Key = (i64, String, String, i64, i64);
 
 struct AlertItem {
@@ -18,7 +23,7 @@ struct AlertItem {
 
 #[derive(Default)]
 pub(crate) struct Reminders {
-    monitor: RefCell<Option<gio::FileMonitor>>,
+    monitor: RefCell<Option<CalendarWatch>>,
     timer: RefCell<Option<glib::SourceId>>,
     running: Cell<bool>,
     invalidated: Cell<bool>,
@@ -68,20 +73,45 @@ fn upcoming(
 
 impl Gui {
     pub(crate) fn start_reminders(self: &Rc<Self>) {
-        let file = gio::File::for_path(self.paths.data_dir.join(Store::CALENDAR_SIGNAL));
-        match file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+        match self.watch_calendar() {
             Ok(monitor) => {
-                let weak = self.weak.clone();
-                monitor.connect_changed(move |_, _, _, _| {
-                    if let Some(g) = weak.upgrade() {
-                        g.refresh_reminders();
-                    }
-                });
                 self.reminders.monitor.replace(Some(monitor));
             }
             Err(e) => log::warn!("Calendar notifications unavailable: {e}"),
         }
         self.refresh_reminders();
+    }
+
+    #[cfg(not(windows))]
+    fn watch_calendar(&self) -> anyhow::Result<CalendarWatch> {
+        let file = gio::File::for_path(self.paths.data_dir.join(Store::CALENDAR_SIGNAL));
+        let monitor = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)?;
+        let weak = self.weak.clone();
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(g) = weak.upgrade() {
+                g.refresh_reminders();
+            }
+        });
+        Ok(monitor)
+    }
+
+    #[cfg(windows)]
+    fn watch_calendar(&self) -> anyhow::Result<CalendarWatch> {
+        let (monitor, mut changes) = thurn_core::sync::watch_calendar(&self.paths)?;
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            while changes.changed().await.is_ok() {
+                let Some(g) = weak.upgrade() else { return };
+                g.refresh_reminders();
+            }
+            // A removed signal file or watcher error switches to the shorter
+            // reminder horizon so the queue still refreshes without notifications.
+            if let Some(g) = weak.upgrade() {
+                g.reminders.monitor.take();
+                g.refresh_reminders();
+            }
+        });
+        Ok(monitor)
     }
 
     pub(crate) fn refresh_reminders(self: &Rc<Self>) {
@@ -223,12 +253,12 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn local_calendar_replaces_and_cancels_queued_alerts() -> anyhow::Result<()> {
-        fn wait(condition: impl Fn() -> bool) {
+        fn wait(stage: &str, condition: impl Fn() -> bool) {
             let start = std::time::Instant::now();
             while !condition() {
                 assert!(
                     start.elapsed().as_secs() < 6,
-                    "reminder queue did not update"
+                    "reminder queue did not update for {stage}"
                 );
                 glib::MainContext::default().iteration(false);
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -256,17 +286,18 @@ mod tests {
         crate::build(&app, None, None, None, None)?;
         let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
         let r = &g.reminders;
-        wait(|| r.until.get().is_some());
+        wait("initial load", || r.until.get().is_some());
         let start = Timestamp::now() + SignedDuration::from_hours(1);
-        for title in ["First", "Rescheduled"] {
+        let later = start + SignedDuration::from_mins(30);
+        for (title, time) in [("First", start), ("Rescheduled", later)] {
             let raw = format!(
                 "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:{title}\r\nDTSTART:{}\r\nDURATION:PT1H\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-                start.strftime("%Y%m%dT%H%M%SZ")
+                time.strftime("%Y%m%dT%H%M%SZ")
             );
             store.transaction(|s| s.put_event(id, "one", title, &raw))?;
-            wait(|| r.queue.borrow().front().is_some_and(|o| o.summary == title));
+            wait(title, || r.queue.borrow().front().is_some_and(|o| o.summary == title));
             assert_eq!(r.queue.borrow().len(), 1);
-            assert_eq!(r.next().unwrap().as_second(), start.as_second() - 300);
+            assert_eq!(r.next().unwrap().as_second(), time.as_second() - 300);
         }
         // A wake after the alert should include it just once in the catch-up window.
         let at = r.next().unwrap();
@@ -274,9 +305,14 @@ mod tests {
             upcoming(paths.clone(), &g.cfg(), at - SignedDuration::from_secs(1), at)?.len(),
             1
         );
-        assert!(upcoming(paths, &g.cfg(), at, start)?.is_empty());
+        assert!(upcoming(paths, &g.cfg(), at, later)?.is_empty());
         store.delete_event(id, "one")?;
-        wait(|| r.queue.borrow().is_empty());
+        wait("deletion", || r.queue.borrow().is_empty());
+        #[cfg(windows)]
+        {
+            std::fs::remove_file(g.paths.data_dir.join(Store::CALENDAR_SIGNAL))?;
+            wait("watcher fallback", || r.monitor.borrow().is_none());
+        }
         g.window.close();
         Ok(())
     }
