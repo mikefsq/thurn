@@ -5,6 +5,52 @@ use std::{
     rc::Rc,
 };
 
+/// Configure only the distributable app. A local Homebrew build has no
+/// loader template and continues to use its installed GTK resources.
+pub(super) fn bundle_resources() -> anyhow::Result<()> {
+    use std::{env, fs, io::Write};
+
+    let exe = env::current_exe()?;
+    let Some(contents) = exe.parent().and_then(|p| p.parent()) else {
+        return Ok(());
+    };
+    let resources = contents.join("Resources");
+    let template = resources.join("loaders.cache.in");
+    if !template.is_file() {
+        return Ok(());
+    }
+
+    // GdkPixbuf expects absolute, quoted filenames. Finder can move or
+    // translocate the application, so resolve them at startup off-bundle.
+    let plugins = contents.join("PlugIns");
+    let path = plugins
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid bundle path"))?
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    let cache = fs::read_to_string(template)?.replace("@PLUGINS@", &path);
+    let (fd, file) = gtk::glib::file_open_tmp(Some("thurn-loaders-XXXXXX"))?;
+    let result = fs::File::from(fd).write_all(cache.as_bytes());
+    if result.is_ok() {
+        // SAFETY: main calls this before starting GTK or worker threads.
+        unsafe {
+            env::set_var("XDG_DATA_DIRS", resources.join("share"));
+            env::set_var(
+                "GSETTINGS_SCHEMA_DIR",
+                resources.join("share/glib-2.0/schemas"),
+            );
+            env::set_var("FONTCONFIG_FILE", resources.join("fonts.conf"));
+            env::set_var("GDK_PIXBUF_MODULE_FILE", &file);
+        }
+        // The registry reads the cache once and retains its module paths.
+        let _ = gtk::gdk_pixbuf::Pixbuf::formats();
+    }
+    fs::remove_file(file)?;
+    Ok(result?)
+}
+
 unsafe extern "C" {
     fn thurn_follow_appearance(apply: extern "C" fn(bool));
     fn thurn_badge(count: i64);

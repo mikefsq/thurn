@@ -1,0 +1,49 @@
+name: macOS desktop and CLI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      THURN_KEYRING: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          brew install pkgconf gtk4 libical librsvg gpgme libgpg-error gnupg \
+            adwaita-icon-theme gsettings-desktop-schemas shared-mime-info
+          echo "THURN_HOME=$RUNNER_TEMP/Thurn Test" >> "$GITHUB_ENV"
+
+      - name: Test the workspace
+        run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Build a self-contained app and disk image
+        env:
+          THURN_CODESIGN_IDENTITY: '-'
+          RUSTFLAGS: '-C link-arg=-Wl,-headerpad_max_install_names'
+        run: |
+          python3 scripts/install-local.py --prefix "$RUNNER_TEMP/thurn"
+          packaging/macos/dmg.sh build "$RUNNER_TEMP/thurn" Thurn-macos-arm64.dmg
+
+      - name: Run the packaged app and CLI with Homebrew access disabled
+        timeout-minutes: 5
+        run: packaging/macos/test-dmg.sh Thurn-macos-arm64.dmg
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: thurn-macos-arm64
+          path: Thurn-macos-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0

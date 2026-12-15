@@ -4063,6 +4063,11 @@ fn main() -> glib::ExitCode {
         // SAFETY: Set the process default before GTK or worker threads start.
         unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
     }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = macos::bundle_resources() {
+        eprintln!("Cannot load Thurn.app resources: {error:#}");
+        return glib::ExitCode::FAILURE;
+    }
     profile::enable();
     thurn_core::configure_allocator();
     // Prefer shared memory because DMA-BUF can leave WebKit pages blank on NVIDIA X11 and remote
