@@ -23,6 +23,8 @@ pub(crate) fn archive_pending_key(folder: i64, digest: &str) -> String {
 
 pub(crate) fn check_dir(dir: &Path) -> Result<()> {
     for sub in ["cur", "new", "tmp"] {
+        #[cfg(windows)]
+        crate::platform::permissions::check_path(&dir.join(sub))?;
         ensure!(
             fs::symlink_metadata(dir.join(sub)).is_ok_and(|m| m.is_dir()),
             "Choose a Maildir containing cur, new and tmp directories"
@@ -106,6 +108,8 @@ pub(super) fn folders(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
             if !child.file_type()?.is_dir() {
                 continue;
             }
+            #[cfg(windows)]
+            crate::platform::permissions::check_path(&child.path())?;
             let name = child.file_name();
             let Some(name) = name.to_str() else { continue };
             if matches!(name, "cur" | "new" | "tmp") { continue; }
@@ -161,14 +165,16 @@ impl Store {
     }
 
     pub(crate) fn check_local_source(&self, local: &LocalMailbox) -> Result<()> {
-        let conflicting: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM folders WHERE account=?1 AND substr(dir,1,1)!='/')",
-            [&local.name],
-            |r| r.get(0),
-        )?;
+        // Synced folders store relative paths. Local archives can have a
+        // Unix root, a Windows drive prefix or an absolute UNC prefix.
+        let mut query = self.db.prepare_cached("SELECT dir FROM folders WHERE account=?1")?;
+        let mut rows = query.query([&local.name])?;
+        while let Some(row) = rows.next()? {
+            ensure!(Path::new(&row.get::<_, String>(0)?).is_absolute(),
+                "This account name already belongs to a different mailbox");
+        }
         ensure!(
-            !conflicting
-                && self
+            self
                     .state(&local.name, "local.path")?
                     .is_none_or(|p| Path::new(&p) == local.path),
             "This account name already belongs to a different mailbox"
@@ -414,6 +420,8 @@ impl Store {
         let dirs = folders(&local.path)?;
         let get = |name: &str| dirs.get(name).context("Local folder is missing");
         let leaf = |name: &str| -> Result<()> {
+            #[cfg(windows)]
+            maildir::validate_name(name)?;
             ensure!(
                 matches!(
                     Path::new(name).components().collect::<Vec<_>>().as_slice(),
@@ -529,15 +537,21 @@ mod tests {
         let parent = home.path().join("storage");
         let alias = home.path().join("alias");
         fs::create_dir(&parent)?;
-        std::os::unix::fs::symlink(&parent, &alias)?;
+        crate::platform::filesystem::test_link_dir(&parent, &alias)?;
         let archive = parent.join("remote/saved");
         maildir::create(&archive)?;
         fs::write(archive.join("new/original"), b"only copy")?;
         accounts::add_local(&paths, "Local", &archive)?;
         let config = format!("{}\n[[account]]\nname='remote'\nmail_dir='{}'\n[[account.identity]]\naddress='me@example.org'\n[account.imap]\nhost='localhost'\nuser='me'\n[account.auth]\nmethod='password'\n", fs::read_to_string(&paths.config_file)?, alias.display());
         fs::write(&paths.config_file, &config)?;
-        assert!(accounts::remove_account(&paths, "remote", true).unwrap_err().to_string().contains("overlaps"));
-        assert!(Store::open(&paths).err().unwrap().to_string().contains("overlaps"));
+        // A Windows junction may be rejected before the overlap check.
+        for error in [
+            accounts::remove_account(&paths, "remote", true).unwrap_err(),
+            Store::open(&paths).err().unwrap(),
+        ] {
+            let detail = format!("{error:#}");
+            assert!(detail.contains("overlaps") || cfg!(windows) && detail.contains("Unexpected link or device"), "{detail}");
+        }
         assert!(overlaps(&archive, &alias.join("remote/saved/not-created"))?);
         assert!(!overlaps(&archive, &alias.join("remote-other"))?);
         assert_eq!(fs::read_to_string(&paths.config_file)?, config);
@@ -547,11 +561,13 @@ mod tests {
 
     #[test]
     fn create_archives_in_new_and_empty_folders() -> Result<()> {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir()?;
         let paths = Paths { config_file: home.path().join("config.toml"), data_dir: home.path().join("data") };
         let new = home.path().join("new archive");
         accounts::create_local(&paths, "Archive", &new)?;
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&new)?.permissions().mode() & 0o077, 0);
         let empty = home.path().join("empty");
         fs::create_dir(&empty)?;
@@ -561,6 +577,7 @@ mod tests {
             for sub in ["cur", "new", "tmp"] {
                 let dir = local.path.join(sub);
                 assert!(dir.is_dir());
+                #[cfg(unix)]
                 assert_eq!(fs::metadata(dir)?.permissions().mode() & 0o077, 0);
             }
             store.scan_local(local)?;
@@ -594,7 +611,7 @@ mod tests {
         maildir::create(&root.join(".Saved"))?;
         let raw=b"From: Test <person@example.org>\r\nSubject: Archive test\r\nMessage-ID: <test@example.org>\r\n\r\nSearchable fixture body";
         fs::write(root.join("new/one"), raw)?;
-        fs::write(root.join(".Saved/cur/keep:2,S"), raw)?;
+        fs::write(root.join(crate::maildir::fixture_name(".Saved/cur/keep:2,S")), raw)?;
         assert!(accounts::add_local(&paths, "invalid", home.path()).is_err());
         let cfg = accounts::add_local(&paths, "Local", &root)?;
         let local = &cfg.local[0];
@@ -608,8 +625,8 @@ mod tests {
         assert_eq!(s.search("Searchable", Some(&[fid]), 10)?.len(), 1);
         assert!(s.uploads(&local.name)?.is_empty());
         s.local_flag(local, id, SEEN, true)?;
-        assert!(root.join("cur/one:2,S").exists());
-        fs::rename(root.join("cur/one:2,S"), root.join("cur/one:2,FS"))?;
+        assert!(root.join(crate::maildir::fixture_name("cur/one:2,S")).exists());
+        fs::rename(root.join(crate::maildir::fixture_name("cur/one:2,S")), root.join(crate::maildir::fixture_name("cur/one:2,FS")))?;
         s.scan_local(local)?;
         assert_eq!(s.row(id)?.unwrap().flags, SEEN | FLAGGED);
         s.local_move(local, id, &Target::Folder("Saved".into()))?;
@@ -628,7 +645,7 @@ mod tests {
         accounts::remove_account(&paths, &local.name, true)?;
         assert!(Config::load_for_setup(&paths.config_file)?.local.is_empty());
         assert!(s.selectable_folder_names(&local.name)?.is_empty());
-        assert_eq!(fs::read(root.join(".Saved/cur/keep:2,S"))?, raw);
+        assert_eq!(fs::read(root.join(crate::maildir::fixture_name(".Saved/cur/keep:2,S")))?, raw);
         Ok(())
     }
 }

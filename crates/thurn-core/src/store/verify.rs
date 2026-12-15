@@ -14,7 +14,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
-use std::os::unix::fs::MetadataExt;
+use crate::platform::filesystem::file_id;
 use std::{
     collections::HashSet,
     fs,
@@ -66,7 +66,7 @@ impl Store {
 }
 
 pub(crate) fn profile_lock(paths: &Paths) -> Result<fs::File> {
-    fs::create_dir_all(&paths.data_dir)?;
+    crate::platform::permissions::private_dir().recursive(true).create(&paths.data_dir)?;
     Ok(crate::platform::permissions::private_file()
         .create(true)
         .truncate(false)
@@ -251,11 +251,9 @@ fn snapshot(store: &Store, acct: &Account) -> Result<(usize, PathBuf, Vec<Folder
         let path = dir
             .canonicalize()
             .with_context(|| format!("Open folder {name}"))?;
-        let display = path
-            .strip_prefix(&root)?
-            .to_str()
-            .context("Invalid Maildir path")?
-            .to_owned();
+        let display = path.strip_prefix(&root)?.iter()
+            .map(|part| part.to_str().context("Invalid Maildir path"))
+            .collect::<Result<Vec<_>>>()?.join("/");
         ensure!(
             dirs.remove(&display).as_ref() == Some(&path),
             "Missing or ambiguous Maildir for {name}."
@@ -285,10 +283,9 @@ fn snapshot(store: &Store, acct: &Account) -> Result<(usize, PathBuf, Vec<Folder
     Ok((total.try_into()?, root, folders))
 }
 
-fn stamp(meta: &fs::Metadata) -> [u64; 5] {
-    let id = crate::platform::filesystem::id(meta);
-    let (sec, nanos) = crate::platform::filesystem::changed(meta);
-    [id.volume, id.node, meta.len(), sec as u64, nanos as u64]
+fn stamp(path: &Path, meta: &fs::Metadata) -> Result<[u64; 6]> {
+    let (id, (sec, nanos)) = crate::platform::filesystem::inspect(path, meta)?;
+    Ok([id.volume, id.node, id.upper, meta.len(), sec as u64, nanos as u64])
 }
 
 // Only the initial, cancellable pass reads message contents. After shutdown
@@ -381,13 +378,14 @@ fn audit(
                     "Message {id} in {} differs from the original download. Fetch it again before archiving.",
                     folder.name
                 );
+                let before = stamp(&path, &meta)?;
                 if read {
                     let mut file = crate::platform::permissions::open_regular(&path)?;
                     let mut raw = Vec::new();
                     std::io::Read::read_to_end(&mut file, &mut raw)
                         .with_context(|| format!("Read message {id} in {}", folder.name))?;
                     ensure!(
-                        stamp(&meta) == stamp(&fs::symlink_metadata(&path)?)
+                        before == stamp(&path, &fs::symlink_metadata(&path)?)?
                             && sha_hex(&raw) == digest
                             && !crate::partial::has_placeholder(&raw),
                         "Message {id} in {} has changed, is damaged or contains a deferred attachment.",
@@ -396,7 +394,7 @@ fn audit(
                 }
                 hash.update(format!(
                     "{uid}:{id}:{rel:?}:{digest}:{flags}:{:?}",
-                    stamp(&meta)
+                    before
                 ));
                 done += 1;
             }
@@ -781,7 +779,7 @@ mod tests {
             let id = s.max_message_id()?;
             let dir = s.dir(f)?;
             let rel = maildir::list(&dir)?[0].rel();
-            let inode = fs::metadata(dir.join(&rel))?.ino();
+            let inode = file_id(&dir.join(&rel))?;
             let cal = s.upsert_calendar("test", "remote", "Calendar", "", false, false)?;
             s.put_event(cal, "event", "etag", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nDTSTART:20270101T090000Z\r\nSUMMARY:Lunch\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")?;
             let book = s.upsert_book("test", "remote", "People")?;
@@ -851,7 +849,7 @@ mod tests {
             let s = Store::open(&paths)?;
             let _guard = sync_guard(&paths, &cfg)?;
             assert_eq!(s.folder_named(&cfg.local[0].name, "INBOX")?, Some(f));
-            assert_eq!(fs::metadata(s.dir(f)?.join(&rel))?.ino(), inode);
+            assert_eq!(file_id(&s.dir(f)?.join(&rel))?, inode);
             assert_eq!(s.load_complete_body(id)?.as_deref(), Some(RAW));
             assert_eq!(s.events(None)?.len(), 1);
             assert_eq!(s.cards(None)?.len(), 1);
@@ -901,7 +899,7 @@ mod tests {
         let initial = verify(&paths, "test", |_, _| true)?;
         let root = &initial.maildir;
         let old = s.dir(f)?;
-        let inode = fs::metadata(&old)?.ino();
+        let inode = file_id(&old)?;
         let before = fs::read(&paths.config_file)?;
         fs::create_dir(root.with_file_name("In use"))?;
         for invalid in ["", "../outside", "a/b", "In use", " bad", ".", ".."] {
@@ -911,7 +909,7 @@ mod tests {
         let dest = Store::rename_maildir(&paths, "test", root, "Personal mail")?;
         assert!(!root.exists());
         assert_eq!(s.dir(f)?, dest.join("INBOX"));
-        assert_eq!(fs::metadata(s.dir(f)?)?.ino(), inode);
+        assert_eq!(file_id(&s.dir(f)?)?, inode);
         assert_eq!(s.load_complete_body(id)?.as_deref(), Some(RAW));
         assert!(convert(&paths, &initial.request(false, false)).is_err());
         let cfg = Config::load(&paths.config_file)?;
@@ -962,16 +960,17 @@ mod tests {
         let dest = fresh.mail().join("Work mail");
         accounts::import(&fresh, &backup, "fixture", false)?;
         assert!(dest.is_dir());
-        assert_eq!(fs::metadata(&dest)?.mode() & 0o077, 0);
+        #[cfg(unix)]
+        assert_eq!(crate::platform::permissions::mode(&fs::metadata(&dest)?) & 0o077, 0);
         assert!(!fresh.mail().join("test").exists());
         let restored = Store::open(&fresh)?;
         let inbox = restored.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
         assert_eq!(restored.dir(inbox)?, dest.join("INBOX"));
         assert!(maildir::intact(&restored.dir(inbox)?));
         assert!(maildir::list(&restored.dir(inbox)?)?.is_empty());
-        let inode = fs::metadata(&dest)?.ino();
+        let inode = file_id(&dest)?;
         accounts::import(&fresh, &backup, "fixture", true)?;
-        assert_eq!(fs::metadata(&dest)?.ino(), inode);
+        assert_eq!(file_id(&dest)?, inode);
         assert_eq!(Store::open(&fresh)?.dir(inbox)?, dest.join("INBOX"));
 
         // A disconnected volume must not become an empty replacement cache.
@@ -1006,9 +1005,12 @@ mod tests {
         assert!(!fresh.config_file.exists());
         let other = parent.join("other");
         fs::rename(&dest, &other)?;
-        std::os::unix::fs::symlink(&other, &dest)?;
+        crate::platform::filesystem::test_link_dir(&other, &dest)?;
         assert!(accounts::import(&fresh, &backup, "fixture", false).is_err());
+        #[cfg(unix)]
         fs::remove_file(&dest)?;
+        #[cfg(windows)]
+        fs::remove_dir(&dest)?;
         accounts::import(&fresh, &backup, "fixture", false)?;
         let restored = Store::open(&fresh)?;
         let f = restored.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
@@ -1165,7 +1167,7 @@ mod tests {
             s.store_body(f, 1, RAW)?;
             let id = s.max_message_id()?;
             let path = s.dir(f)?.join(maildir::list(&s.dir(f)?)?[0].rel());
-            let before = stamp(&fs::metadata(&path)?);
+            let before = stamp(&path, &fs::metadata(&path)?)?;
             let v = verify(&paths, "test", |_, _| true)?;
             assert_eq!((v.messages, v.folders), (1, 2));
             fs::create_dir_all(paths.tokens())?;
@@ -1193,7 +1195,7 @@ mod tests {
             assert_eq!(store.max_message_id()?, id);
             let (dir, _, rel) = store.local_message(local, id)?;
             assert_eq!(dir.join(rel), path);
-            assert_eq!(stamp(&fs::metadata(&path)?), before);
+            assert_eq!(stamp(&path, &fs::metadata(&path)?)?, before);
             assert_eq!(maildir::list(&dir)?[0].flags(), SEEN);
             accounts::remove_account(&paths, &local.name, true)?;
             assert_eq!(fs::read(&path)?, RAW);
@@ -1208,7 +1210,7 @@ mod tests {
             let (_tmp, paths, s, f) = fixture(true)?;
             s.store_body(f, 1, RAW)?;
             let entry = maildir::list(&s.dir(f)?)?[0].rel();
-            let inode = fs::metadata(s.dir(f)?.join(&entry))?.ino();
+            let inode = file_id(&s.dir(f)?.join(&entry))?;
             let c = s.upsert_calendar(
                 "test",
                 "https://example.org/home",
@@ -1259,7 +1261,7 @@ mod tests {
             store.scan_local(&cfg.local[0])?;
             let (dir, _, rel) = store.local_message(&cfg.local[0], s.max_message_id()?)?;
             assert!(dir.starts_with(&target));
-            assert_eq!(fs::metadata(dir.join(&rel))?.ino(), inode);
+            assert_eq!(file_id(&dir.join(&rel))?, inode);
             assert_eq!(fs::read(dir.join(rel))?, RAW);
             let cals = calendar::visible_calendars(&store, &cfg)?;
             let books = addressbook::books(&store, &cfg)?;

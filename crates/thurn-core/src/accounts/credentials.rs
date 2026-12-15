@@ -10,10 +10,7 @@ pub const RETRY: &str =
 
 type FileId = (crate::platform::filesystem::FileId, (i64, i64));
 
-fn identity(meta: &fs::Metadata) -> FileId {
-    use crate::platform::filesystem;
-    (filesystem::id(meta), filesystem::changed(meta))
-}
+use crate::platform::filesystem::inspect as identity;
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Cleanup {
@@ -76,7 +73,7 @@ impl Cleanup {
             if !known.contains(stem) && !is_token(&item.path(), &meta)? {
                 continue;
             }
-            self.files.push((name, identity(&meta)));
+            self.files.push((name, identity(&item.path(), &meta)?));
         }
         self.files.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(())
@@ -92,7 +89,7 @@ impl Cleanup {
             let path = paths.tokens().join(name);
             match fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
-                Ok(meta) if meta.is_file() && identity(&meta) == *expected => {
+                Ok(meta) if meta.is_file() && identity(&path, &meta)? == *expected => {
                     failed |= fs::remove_file(path).is_err();
                 }
                 _ => failed = true,
@@ -110,10 +107,13 @@ fn is_token(path: &Path, meta: &fs::Metadata) -> Result<bool> {
     }
     let file = crate::platform::permissions::open_regular(path)?;
     ensure!(
-        identity(&file.metadata()?) == identity(meta),
+        crate::platform::filesystem::handle_id(&file)? == identity(path, meta)?.0,
         "Token file changed"
     );
-    Ok(serde_json::from_reader::<_, crate::oauth::Token>(file).is_ok())
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    Ok(crate::oauth::decode_token(&bytes).is_ok_and(|raw| serde_json::from_slice::<crate::oauth::Token>(&raw).is_ok()))
 }
 
 /// For direct removal, limit cleanup to one exact key. For maintenance,

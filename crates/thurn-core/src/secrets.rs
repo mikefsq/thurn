@@ -3,7 +3,13 @@
 use anyhow::Result;
 
 #[cfg_attr(target_os = "macos", path = "secrets/keychain.rs")]
-#[cfg_attr(not(target_os = "macos"), path = "secrets/service.rs")]
+#[cfg_attr(all(unix, not(target_os = "macos")), path = "secrets/service.rs")]
+#[cfg_attr(windows, path = "secrets/windows.rs")]
+#[cfg(not(all(windows, test)))]
+mod backend;
+
+#[cfg(all(windows, test))]
+#[path = "secrets/mock.rs"]
 mod backend;
 
 pub use backend::{available, contains, delete};

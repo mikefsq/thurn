@@ -238,7 +238,7 @@ impl log::Log for FileLog {
 pub fn init(paths: &Paths) -> std::io::Result<PathBuf> {
     let path = paths.log();
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::platform::permissions::private_dir().recursive(true).create(dir)?;
     }
     if let Some(dir) = path.parent() && let Ok(key) = load_key(dir) {
         let _ = LOG_KEY.set(key);

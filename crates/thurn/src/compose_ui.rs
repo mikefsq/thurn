@@ -16,8 +16,11 @@ pub enum Decision {
 }
 
 pub(crate) fn run_editor(path: &Path) -> Result<()> {
-    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
+    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| if cfg!(windows) { "notepad.exe".into() } else { "vi".into() });
     // Pass the filename as a shell argument so spaces and metacharacters stay literal.
+    #[cfg(windows)]
+    let status = thurn_core::configured_command(&editor)?.arg(path).status().context("starting editor")?;
+    #[cfg(unix)]
     let status = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
@@ -45,6 +48,9 @@ pub(crate) fn ask(prompt: &str) -> String {
 }
 
 pub(crate) fn private_file(dir: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    thurn_core::private_draft_directory(dir)?;
+    #[cfg(unix)]
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {

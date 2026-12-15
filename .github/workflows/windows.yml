@@ -1,0 +1,28 @@
+name: Windows core and CLI
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          path-type: minimal
+          update: true
+          install: >-
+            git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gpgme mingw-w64-ucrt-x86_64-libgpg-error
+            mingw-w64-ucrt-x86_64-gnupg
+      - name: Build and test in a disposable Windows profile
+        shell: msys2 {0}
+        run: bash scripts/windows-build.sh

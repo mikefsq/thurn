@@ -3,3 +3,8 @@ pub(crate) mod filesystem;
 pub(crate) mod launch;
 pub(crate) mod permissions;
 pub(crate) mod random;
+#[cfg(windows)]
+pub(crate) mod windows;
+
+#[cfg(windows)]
+pub(crate) mod dpapi;

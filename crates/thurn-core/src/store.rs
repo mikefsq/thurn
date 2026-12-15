@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS pending_conversions (
     target TEXT NOT NULL,
     root_inode INTEGER NOT NULL,
     parent_inode INTEGER NOT NULL,
+    root_identity BLOB,
+    parent_identity BLOB,
     original_hash TEXT NOT NULL,
     updated_hash TEXT NOT NULL,
     published INTEGER NOT NULL DEFAULT 0
@@ -405,15 +407,26 @@ fn rename_tree(from: &Path, to: &Path) -> Result<bool> {
 
 /// Copies a folder tree, checking the length of every file.
 fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
-    std::fs::create_dir_all(to)?;
+    permissions::private_dir().recursive(true).create(to)?;
     let mut n = 0;
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let (src, dst) = (e.path(), to.join(e.file_name()));
+        #[cfg(windows)]
+        permissions::check_path(&src)?;
         if e.file_type()?.is_dir() {
             n += copy_tree(&src, &dst)?;
         } else {
+            #[cfg(unix)]
             let len = std::fs::copy(&src, &dst)?;
+            #[cfg(windows)]
+            let len = {
+                let mut source = permissions::open_regular(&src)?;
+                let mut target = permissions::private_file().create(true).truncate(true).open(&dst)?;
+                let count = std::io::copy(&mut source, &mut target)?;
+                target.sync_all()?;
+                count
+            };
             anyhow::ensure!(len == e.metadata()?.len(), "{}: copied short", src.display());
             n += len;
         }
@@ -428,6 +441,11 @@ fn retire_tree(from: &Path, to: &Path) -> Result<usize> {
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let (src, dst) = (e.path(), to.join(e.file_name()));
+        #[cfg(windows)]
+        {
+            permissions::check_path(&src)?;
+            permissions::check_path(&dst)?;
+        }
         if e.file_type()?.is_dir() {
             let here = retire_tree(&src, &dst)?;
             left += here;
@@ -762,7 +780,7 @@ impl Store {
 
     /// Detaching an account needs only its index, even if its mail paths conflict.
     pub(crate) fn open_index(paths: &Paths, maintain_mail: bool) -> Result<Self> {
-        std::fs::create_dir_all(&paths.data_dir)?;
+        permissions::private_dir().recursive(true).create(&paths.data_dir)?;
         if !paths.db().exists() {
             // Leftover WAL/SHM of a deleted database must not be replayed into a new one.
             for ext in ["db-wal", "db-shm"] {
@@ -2240,7 +2258,7 @@ impl Store {
         let Some(fid) = fid else { return Ok(None) };
         let dir = self.dir(fid)?;
         let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::compose::random_hex(8)?);
-        let e = Entry { sub: "new", base, info: String::new() }.with_flags(flags);
+        let e = Entry { sub: "new", suffix: "", base, info: String::new() }.with_flags(flags);
         let path = maildir::deliver(&dir, &e, raw, None)?;
         self.flush()?;
         Ok(Some(path))
@@ -2255,7 +2273,7 @@ impl Store {
             .with_context(|| format!("no folder {folder} in {account}"))?;
         let dir = self.dir(fid)?;
         let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::compose::random_hex(8)?);
-        let e = Entry { sub: "new", base, info: String::new() }.with_flags(flags);
+        let e = Entry { sub: "new", suffix: "", base, info: String::new() }.with_flags(flags);
         let path = maildir::deliver(&dir, &e, raw, None)?;
         self.flush()?;
         Ok(path)
@@ -3498,6 +3516,11 @@ fn update_schema(db: &Connection) -> Result<()> {
             |r| r.get(0),
         )?)
     };
+    for column in ["root_identity", "parent_identity"] {
+        if !has("pending_conversions", column)? {
+            db.execute_batch(&format!("ALTER TABLE pending_conversions ADD COLUMN {column} BLOB"))?;
+        }
+    }
     if !has("messages", "priority")? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
             INSERT OR REPLACE INTO meta(key,value) SELECT 'priority_cursor',coalesce(max(id),0) FROM messages;
@@ -3752,7 +3775,7 @@ fn update_schema(db: &Connection) -> Result<()> {
     )?;
     db.execute_batch(include_str!("store/sync_work.sql"))?;
     // Old builds could miss a local delivery or rename within one filesystem tick.
-    once("rescan-local-archives", "UPDATE folders SET scan_mtime=0 WHERE substr(dir,1,1)='/'")?;
+    once("rescan-local-archives", "UPDATE folders SET scan_mtime=0 WHERE substr(dir,1,1)='/' OR substr(dir,1,1)='\\' OR dir GLOB '[A-Za-z]:[\\/]*'")?;
     once(
         "seed-pending-checks",
         "INSERT INTO pending_checks SELECT m.id, m.date FROM messages m
@@ -4323,7 +4346,7 @@ mod tests {
         }
         // A relocated mail root must survive reopening.
         let other = dir.join("elsewhere");
-        cfg(&format!("mail_dir = \"{}\"", other.display()));
+        cfg(&format!("mail_dir = {}", toml_edit::value(other.to_str().unwrap())));
         let s = Store::open(&paths).unwrap();
         assert!(!dir.join("data/mail/a").exists(), "moved, not copied");
         assert!(other.join("a/INBOX").is_dir());
@@ -4336,7 +4359,7 @@ mod tests {
         assert_eq!(s.load_body(id).unwrap().unwrap(), raw);
         // Exercise cross-device copying when a second filesystem is available.
         let shm = std::path::Path::new("/dev/shm").join(format!("thurn-test-{}", std::process::id()));
-        if std::fs::create_dir_all(&shm).is_ok() {
+        if cfg!(unix) && std::fs::create_dir_all(&shm).is_ok() {
             drop(s);
             cfg(&format!("mail_dir = \"{}\"", shm.display()));
             let s = Store::open(&paths).unwrap();
@@ -4472,7 +4495,7 @@ mod tests {
 
         s.set_flag(id, SEEN, true).unwrap();
         let cur: Vec<_> = std::fs::read_dir(dir.join("mail/a/INBOX/cur")).unwrap().flatten().collect();
-        assert!(cur[0].file_name().to_str().unwrap().ends_with(",U=7:2,S"));
+        assert!(cur[0].file_name().to_str().unwrap().ends_with(&crate::maildir::fixture_name(",U=7:2,S")));
 
         s.delete_uids(f, &[7]).unwrap();
         assert_eq!(s.search("board", None, 10).unwrap().len(), 0);
@@ -4488,9 +4511,9 @@ mod tests {
         let raw = msg(1, "same");
         add(&mut s, a, 1, &raw, SEEN);
         add(&mut s, b, 9, &raw, SEEN);
-        use std::os::unix::fs::MetadataExt;
         let p = std::fs::read_dir(dir.join("mail/a/Archive/cur")).unwrap().next().unwrap().unwrap().path();
-        assert_eq!(std::fs::metadata(p).unwrap().nlink(), 2);
+        let original = std::fs::read_dir(dir.join("mail/a/INBOX/cur")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(filesystem::file_id(&p).unwrap(), filesystem::file_id(&original).unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4508,15 +4531,15 @@ mod tests {
         let name = |uid: u32| {
             std::fs::read_dir(idir.join("cur")).unwrap().flatten()
                 .map(|e| e.file_name().into_string().unwrap())
-                .find(|n| n.contains(&format!(",U={uid}:"))).unwrap()
+                .find(|n| n.contains(&format!(",U={uid}{}", maildir::FLAGS))).unwrap()
         };
         // Simulate an external client flagging, deleting, moving and delivering mail between
         // scans.
         let n1 = name(1);
-        std::fs::rename(idir.join("cur").join(&n1), idir.join("cur").join(n1.replace(":2,S", ":2,FS"))).unwrap();
+        std::fs::rename(idir.join("cur").join(&n1), idir.join("cur").join(n1.replace("2,S", "2,FS"))).unwrap();
         std::fs::remove_file(idir.join("cur").join(name(2))).unwrap();
         let n3 = name(3);
-        std::fs::copy(idir.join("cur").join(&n3), dir.join("mail/a/Archive/cur/1701.M1P2.laptop:2,S")).unwrap();
+        std::fs::copy(idir.join("cur").join(&n3), dir.join(crate::maildir::fixture_name("mail/a/Archive/cur/1701.M1P2.laptop:2,S"))).unwrap();
         std::fs::remove_file(idir.join("cur").join(n3)).unwrap();
         std::fs::write(dir.join("mail/a/Archive/new/1702.M2P2.laptop"), msg(50, "draft")).unwrap();
         // Force distinct timestamps even on coarse filesystems.
@@ -4544,7 +4567,7 @@ mod tests {
         let rows = s.list(&[arch]).unwrap();
         assert!(rows[0].has_body);
         assert!(std::fs::read_dir(dir.join("mail/a/Archive/cur")).unwrap().flatten()
-            .any(|e| e.file_name().to_str().unwrap() == "1701.M1P2.laptop,U=77:2,S"));
+            .any(|e| e.file_name().to_str().unwrap() == crate::maildir::fixture_name("1701.M1P2.laptop,U=77:2,S")));
         s.forget(inbox, 2).unwrap();
         let c2 = s.scan("a").unwrap();
         assert!(c2.deleted.is_empty() && c2.moved.is_empty() && s.uploads("a").unwrap().len() == 1);
@@ -4920,7 +4943,7 @@ mod tests {
             ("Late/cur/5", "five"),  // Include folders created after copying began.
             ("Lists/new/2", "changed"),  // Preserve a source file edited since copying.
             ("INBOX/tmp/4", "being written"),
-            ("INBOX/cur/1:2,S", "one"),  // Match a copied message despite a filename change.
+            (crate::maildir::fixture_name("INBOX/cur/1:2,S").as_str(), "one"),  // Match a copied message despite a filename change.
         ]);
         s.finish_mail_move("a", m.clone()).unwrap();
         let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
@@ -4931,8 +4954,8 @@ mod tests {
         assert!(!m.from.join("INBOX/new/3").exists() && !m.from.join("Late").exists() && !m.from.join("INBOX/cur/1").exists());
         assert_eq!(read(m.from.join("Lists/new/2")), "changed", "kept for you to check");
         assert_eq!(read(m.from.join("INBOX/tmp/4")), "being written");
-        assert_eq!(read(m.from.join("INBOX/cur/1:2,S")), "one");
-        assert!(!m.to.join("INBOX/tmp/4").exists() && !m.to.join("INBOX/cur/1:2,S").exists());
+        assert_eq!(read(m.from.join(crate::maildir::fixture_name("INBOX/cur/1:2,S"))), "one");
+        assert!(!m.to.join("INBOX/tmp/4").exists() && !m.to.join(crate::maildir::fixture_name("INBOX/cur/1:2,S")).exists());
         assert!(s.mail_moves().unwrap().is_empty() && !m.to.join(MOVE_MARKER).exists());
         let _ = std::fs::remove_dir_all(dir);
     }

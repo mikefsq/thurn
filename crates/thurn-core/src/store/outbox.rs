@@ -473,6 +473,7 @@ async fn cleanup(store: &mut Store, acct: &Account, paths: &Paths, key: &str, so
                 {
                     let entry = maildir::Entry {
                         sub: "new",
+                        suffix: "",
                         base,
                         info: String::new(),
                     }

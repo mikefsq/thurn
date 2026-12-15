@@ -137,9 +137,13 @@ fn key(path: &Path) -> String {
 
 pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
     let path = token_path(acct, paths);
-    path.exists() || crate::secrets::contains("oauth", &key(&path))
+    path.exists() || (cfg!(unix) && crate::secrets::contains("oauth", &key(&path)))
 }
 
+#[cfg(windows)]
+fn save(path: &Path, tok: &Token) -> Result<()> { save_file(path, tok) }
+
+#[cfg(unix)]
 /// Store the token in the keyring and remove its file after success. Fall back to a private file.
 fn save(path: &Path, tok: &Token) -> Result<()> {
     match crate::secrets::set("oauth", &key(path), &serde_json::to_string(tok)?) {
@@ -161,6 +165,9 @@ fn save(path: &Path, tok: &Token) -> Result<()> {
 pub fn kept_where(acct: &Account, paths: &Paths) -> String {
     let path = token_path(acct, paths);
     if path.exists() {
+        #[cfg(windows)]
+        return format!("{} (encrypted with Windows DPAPI)", path.display());
+        #[cfg(unix)]
         format!("{} (private, unencrypted file)", path.display())
     } else if crate::secrets::contains("oauth", &key(&path)) {
         "the keyring".into()
@@ -175,21 +182,30 @@ fn load(path: &Path) -> Result<Token> {
     let mut data = Vec::new();
     match crate::platform::permissions::open_regular(path) {
         Ok(mut file) => { file.read_to_end(&mut data)?; }
+        #[cfg(unix)]
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let Some(text) = crate::secrets::lookup("oauth", &key(path))? else { return Err(e.into()) };
             return Ok(serde_json::from_str(&text)?);
         }
         Err(e) => return Err(e.into()),
     };
-    let tok: Token = serde_json::from_slice(&data)?;
+    let tok: Token = serde_json::from_slice(&decode_token(&data)?)?;
+    #[cfg(unix)]
     if crate::secrets::set("oauth", &key(path), &serde_json::to_string(&tok)?).is_ok() {
         let _ = std::fs::remove_file(path);
     }
     Ok(tok)
 }
 
+#[cfg(windows)]
+pub(crate) use crate::platform::dpapi::{encode as encode_token, decode as decode_token};
+#[cfg(unix)]
+pub(crate) fn encode_token(bytes: &[u8]) -> std::io::Result<&[u8]> { Ok(bytes) }
+#[cfg(unix)]
+pub(crate) use encode_token as decode_token;
+
 fn save_file(path: &Path, tok: &Token) -> Result<()> {
-    crate::platform::filesystem::replace_private(path, &serde_json::to_vec_pretty(tok)?)?;
+    crate::platform::filesystem::replace_private(path, &encode_token(&serde_json::to_vec_pretty(tok)?)?)?;
     Ok(())
 }
 
@@ -604,12 +620,14 @@ fn token_refresh_replaces_private_file_without_following_links() -> Result<()> {
     let path = dir.path().join("tokens.json");
     let other = dir.path().join("other");
     std::fs::write(&other, b"keep")?;
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&other, &path)?;
     assert!(load(&path).is_err());
     let token = Token {
         client_id: None, access_token: "fixture".into(), refresh_token: "test".into(), expires_at: 0,
     };
     save_file(&path, &token)?;
+    #[cfg(unix)]
     assert_eq!(crate::platform::permissions::mode(&std::fs::metadata(&path)?) & 0o077, 0);
     assert_eq!(load(&path)?.bearer(), "fixture");
     assert_eq!(std::fs::read(other)?, b"keep");

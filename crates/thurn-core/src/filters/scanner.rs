@@ -68,7 +68,9 @@ impl Scanner {
         let mut cmd = match self {
             Self::Daemon(exe) => {
                 let mut cmd = Command::new(exe);
-                cmd.args(["--no-summary", "--fdpass"]);
+                cmd.arg("--no-summary");
+                #[cfg(unix)]
+                cmd.arg("--fdpass");
                 cmd
             }
             Self::Standalone(exe) => {
@@ -77,6 +79,7 @@ impl Scanner {
                 if let Some(active) = session {
                     return active.scan(path);
                 }
+                #[cfg(unix)]
                 if let Some(list) = ["/dev/fd/0", "/dev/stdin"]
                     .into_iter()
                     .find(|p| Path::new(p).exists())
@@ -119,6 +122,7 @@ pub(super) struct ScannerSession {
 }
 
 impl ScannerSession {
+    #[cfg(unix)]
     fn start(exe: &Path, list: &str) -> Result<Self> {
         let mut child = standalone(exe)
             .arg(format!("--file-list={list}"))
@@ -193,6 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn standalone_fallback_requires_a_matching_file_and_exit_code() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sample file");
@@ -205,6 +210,34 @@ mod tests {
         );
         assert!(run(r#"echo "wrong: OK""#).is_err());
         assert!(run(r#"echo "$1: OK"; exit 2"#).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run by scripts/windows-build.sh with an isolated filter executable"]
+    fn windows_filter_processes() -> Result<()> {
+        let exe = PathBuf::from(std::env::var_os("THURN_TEST_FILTER").unwrap());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample & file");
+        for scanner in [Scanner::Standalone(exe.clone()), Scanner::Daemon(exe.clone())] {
+            std::fs::write(&path, "clean")?;
+            assert_eq!(scanner.scan(&path, &mut None)?, None);
+            std::fs::write(&path, "infected")?;
+            assert_eq!(scanner.scan(&path, &mut None)?.as_deref(), Some("Test"));
+            for failure in ["wrong file", "error"] {
+                std::fs::write(&path, failure)?;
+                assert!(scanner.scan(&path, &mut None).is_err());
+            }
+        }
+        assert!(Scanner::Standalone(dir.path().join("absent.exe")).scan(&path, &mut None).is_err());
+        let filters = super::super::Filters {
+            bogofilter: Some(exe),
+            clam: None,
+            wordlist: dir.path().join("word list"),
+        };
+        assert_eq!(filters.classify(&path), Some(("H".to_string(), 0.05)));
+        filters.train(&path, false, Some(true))?;
         Ok(())
     }
 

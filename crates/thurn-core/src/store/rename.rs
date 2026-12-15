@@ -19,7 +19,7 @@ const OWNER: &str = ".thurn-maildir-id";
 // Watch registration and parent relocation must never create the old name
 // between the filesystem rename and publication of the new paths.
 pub(crate) fn location_lock(paths: &Paths, exclusive: bool) -> Result<fs::File> {
-    let lock = fs::File::open(&paths.data_dir)?;
+    let lock = filesystem::directory_lock(&paths.data_dir, "mail-location.lock")?;
     if exclusive {
         lock.lock()?;
     } else {
@@ -166,9 +166,20 @@ impl Store {
         delim: Option<&str>,
     ) -> Result<PathBuf> {
         let relative = maildir::folder_dir(key, folder, delim);
-        Ok(self
-            .leaf(key)?
-            .join(relative.strip_prefix(maildir::account_dir(key))?))
+        let path = self.leaf(key)?.join(relative.strip_prefix(maildir::account_dir(key))?);
+        #[cfg(windows)]
+        if let Some(id) = filesystem::existing_id(&self.root(key).join(&path))? {
+            let mut query = self.db.prepare_cached("SELECT dir FROM folders WHERE account=?1 AND name<>?2")?;
+            let mut rows = query.query(rusqlite::params![key, folder])?;
+            while let Some(row) = rows.next()? {
+                let stored = PathBuf::from(row.get::<_, String>(0)?);
+                if stored != path && filesystem::existing_id(&self.root(key).join(stored))? == Some(id) {
+                    let last = delim.filter(|d| !d.is_empty()).and_then(|d| folder.rsplit_once(d)).map_or(folder, |(_, s)| s);
+                    return Ok(path.with_file_name(maildir::windows_component(last, true)));
+                }
+            }
+        }
+        Ok(path)
     }
 
     /// Only run when assigning a new path. Distinct server names can map to
@@ -361,20 +372,14 @@ impl Store {
             fs::read_to_string(&paths.config_file)? == text,
             "Settings changed. Try again."
         );
-        let dir = fs::File::open(&parent)?;
-        let config_dir = fs::File::open(
-            paths
-                .config_file
-                .parent()
-                .context("No configuration directory")?,
-        )?;
+        let config_dir = paths.config_file.parent().context("No configuration directory")?;
         accounts::write_config(&paths.config_file, &updated)?;
         let mut moved = false;
         let result = (|| -> Result<()> {
-            config_dir.sync_all()?;
+            filesystem::sync_dir(config_dir)?;
             filesystem::rename_new(&source, &target).context("Rename Maildir")?;
             moved = true;
-            dir.sync_all()?;
+            filesystem::sync_dir(&parent)?;
             tx.commit()?;
             Ok(())
         })();
@@ -382,7 +387,7 @@ impl Store {
             if moved {
                 filesystem::rename_new(&target, &source)
                     .context("Could not restore the old Maildir name. Restart Thurn.")?;
-                dir.sync_all()?;
+                filesystem::sync_dir(&parent)?;
             }
             ensure!(
                 fs::read_to_string(&paths.config_file)? == updated,
@@ -400,6 +405,27 @@ mod tests {
     use super::*;
     use crate::sync::maildir_tests::fixture;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_folder_mappings_survive_reopen() -> Result<()> {
+        let (_dir, ctx, store, _, _, _) = fixture();
+        let mut folders = Vec::new();
+        for name in ["CON.txt", "A?B", "A*B", "Sales", "sales", "Résumé", "trailing. "] {
+            let id = store.upsert_folder("a", name, None, None, true)?;
+            let dir = store.dir(id)?;
+            fs::write(dir.join("new/original"), name)?;
+            folders.push((name, id, dir));
+        }
+        drop(store);
+        let store = Store::open(&ctx.paths)?;
+        for (name, id, dir) in folders {
+            assert_eq!(store.upsert_folder("a", name, None, None, true)?, id);
+            assert_eq!(store.dir(id)?, dir);
+            assert_eq!(fs::read(dir.join("new/original"))?, name.as_bytes());
+        }
+        Ok(())
+    }
+
     #[test]
     fn server_folders_cannot_share_a_maildir() -> Result<()> {
         let (_dir, _, store, _, _, _) = fixture();
@@ -407,15 +433,20 @@ mod tests {
         let original = add("Work/Travel")?;
         let dir = store.dir(original)?;
         fs::write(dir.join("new/original"), b"keep")?;
-        assert!(add("Work_Travel").is_err());
-        assert!(store.folder_named("a", "Work_Travel")?.is_none());
+        #[cfg(windows)]
+        assert_ne!(add("Work_Travel")?, original);
+        #[cfg(unix)]
+        {
+            assert!(add("Work_Travel").is_err());
+            assert!(store.folder_named("a", "Work_Travel")?.is_none());
 
-        // Exercise the alias check on both case-sensitive and insensitive hosts.
-        let alias = dir.with_file_name("WORK_TRAVEL");
-        if !alias.try_exists()? {
-            std::os::unix::fs::symlink(&dir, &alias)?;
+            // Exercise the alias check on both case-sensitive and insensitive hosts.
+            let alias = dir.with_file_name("WORK_TRAVEL");
+            if !alias.try_exists()? {
+                crate::platform::filesystem::test_link_dir(&dir, &alias)?;
+            }
+            assert!(add("WORK_TRAVEL").is_err());
         }
-        assert!(add("WORK_TRAVEL").is_err());
         assert_eq!(add("Work/Travel")?, original);
         assert_eq!(fs::read(dir.join("new/original"))?, b"keep");
         Ok(())
@@ -428,7 +459,7 @@ mod tests {
         let path = store.dir(id)?;
         let aliases = path.with_file_name("projects").try_exists()?;
         let second = store.upsert_folder("a", "projects", None, None, true);
-        if aliases {
+        if aliases && !cfg!(windows) {
             assert!(second.is_err());
         } else {
             assert_ne!(filesystem::existing_id(&path)?, filesystem::existing_id(&store.dir(second?)?)?);

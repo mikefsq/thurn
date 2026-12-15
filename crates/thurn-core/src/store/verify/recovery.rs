@@ -18,8 +18,8 @@ pub(super) struct Pending {
     key: String,
     source: PathBuf,
     pub(super) target: PathBuf,
-    root_inode: i64,
-    parent_inode: i64,
+    root: filesystem::RecordedId,
+    parent: filesystem::RecordedId,
     original: String,
     updated: String,
     published: bool,
@@ -60,8 +60,8 @@ impl Pending {
             key: key.into(),
             source: source.into(),
             target: target.into(),
-            root_inode: filesystem::id(&fs::metadata(source)?).node as i64,
-            parent_inode: filesystem::id(&fs::metadata(parent)?).node as i64,
+            root: filesystem::RecordedId::capture(filesystem::file_id(source)?),
+            parent: filesystem::RecordedId::capture(filesystem::file_id(parent)?),
             original: sha_hex(text.as_bytes()),
             updated: sha_hex(updated.as_bytes()),
             published: false,
@@ -70,26 +70,33 @@ impl Pending {
 
     pub(super) fn record(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
         tx.execute("INSERT INTO pending_conversions
-            (archive_id,old_account,source,target,root_inode,parent_inode,original_hash,updated_hash)
-            VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            (archive_id,old_account,source,target,root_inode,parent_inode,original_hash,updated_hash,root_identity,parent_identity)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![self.id,self.key,utf8(&self.source)?,utf8(&self.target)?,
-                self.root_inode,self.parent_inode,self.original,self.updated])?;
+                self.root.inode as i64,self.parent.inode as i64,self.original,self.updated,self.root.identity,self.parent.identity])?;
         Ok(())
     }
 
     fn load(db: &Connection) -> Result<Vec<Self>> {
-        let mut stmt = db.prepare(
+        // Startup can recover a schema 7 journal before normal migrations.
+        let ids = if db.query_row("SELECT count(*) FROM pragma_table_info('pending_conversions')
+            WHERE name IN ('root_identity','parent_identity')", [], |r| r.get::<_, i64>(0))? == 0 {
+            "NULL,NULL"
+        } else {
+            "root_identity,parent_identity"
+        };
+        let mut stmt = db.prepare(&format!(
             "SELECT archive_id,old_account,source,target,root_inode,parent_inode,
-            original_hash,updated_hash,published FROM pending_conversions ORDER BY published",
-        )?;
+            original_hash,updated_hash,published,{ids} FROM pending_conversions ORDER BY published"
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok(Self {
                 id: r.get(0)?,
                 key: r.get(1)?,
                 source: PathBuf::from(r.get::<_, String>(2)?),
                 target: PathBuf::from(r.get::<_, String>(3)?),
-                root_inode: r.get(4)?,
-                parent_inode: r.get(5)?,
+                root: filesystem::RecordedId { inode: r.get::<_, i64>(4)? as u64, identity: r.get(9)? },
+                parent: filesystem::RecordedId { inode: r.get::<_, i64>(5)? as u64, identity: r.get(10)? },
                 original: r.get(6)?,
                 updated: r.get(7)?,
                 published: r.get(8)?,
@@ -104,7 +111,7 @@ impl Pending {
             self.source.is_absolute()
                 && self.target.parent() == Some(parent)
                 && parent.canonicalize()? == parent
-                && filesystem::id(&fs::metadata(parent)?).node as i64 == self.parent_inode,
+                && self.parent.matches(filesystem::file_id(parent)?),
             "The archive parent has changed. Check that the original drive is mounted."
         );
         let source_exists = match fs::symlink_metadata(&self.source) {
@@ -120,7 +127,7 @@ impl Pending {
         let meta = fs::symlink_metadata(dir)
             .context("Cannot find the verified Maildir. Check the original drive.")?;
         ensure!(
-            meta.is_dir() && filesystem::id(&meta).node as i64 == self.root_inode,
+            meta.is_dir() && self.root.matches(filesystem::file_id(dir)?),
             "The verified Maildir was replaced. Check the original drive."
         );
         // Publish a complete marker atomically. Only the original directory
@@ -202,6 +209,18 @@ impl Pending {
         )?;
         Ok(None)
     }
+}
+
+#[test]
+fn read_conversion_journal_before_identity_migration() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE pending_conversions AS SELECT
+        'archive' AS archive_id, 'account' AS old_account, '/old' AS source, '/new' AS target,
+        17 AS root_inode, 29 AS parent_inode, 'a' AS original_hash, 'b' AS updated_hash, 0 AS published")?;
+    let record = Pending::load(&db)?.pop().unwrap();
+    assert_eq!((record.root.inode, record.parent.inode), (17, 29));
+    assert!(record.root.identity.is_none() && record.parent.identity.is_none());
+    Ok(())
 }
 
 // Both journals are additive. Older profiles may have either or neither.

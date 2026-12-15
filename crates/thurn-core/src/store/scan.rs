@@ -618,7 +618,7 @@ mod tests {
         store.set_folder_state(fid, FolderState { uidvalidity: 1, ..Default::default() })?;
         let dir = store.dir(fid)?;
         for sub in ["new", "cur"] {
-            fs::File::open(dir.join(sub))?.set_modified(SystemTime::now() - Duration::from_secs(10))?;
+            crate::platform::filesystem::test_directory(&dir.join(sub))?.set_modified(SystemTime::now() - Duration::from_secs(10))?;
         }
         store.scan("a")?;
         store.insert_headers(fid, &[
@@ -725,7 +725,7 @@ mod tests {
         // No watcher is running. Both deliveries share one timestamp.
         fs::write(dir.join("new/first"), RAW)?;
         fs::write(dir.join("new/second"), b"Subject: second\r\n\r\nbody")?;
-        fs::File::open(dir.join("new"))?.set_modified(SystemTime::now() - Duration::from_secs(5))?;
+        crate::platform::filesystem::test_directory(&dir.join("new"))?.set_modified(SystemTime::now() - Duration::from_secs(5))?;
         store.scan("a")?;
         assert_eq!(store.uploads("a")?.len(), 2);
         // A stable follow-up pass records the stamp after queuing unknown files.

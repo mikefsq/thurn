@@ -14,30 +14,34 @@ use std::path::{Path, PathBuf};
 /// Maildir requires flags in alphabetical order.
 const LETTERS: [(char, u8); 6] = [('D', DRAFT), ('F', FLAGGED), ('P', FORWARDED), ('R', ANSWERED), ('S', SEEN), ('T', DELETED)];
 
+pub(crate) const FLAGS: &str = if cfg!(windows) { "!2," } else { ":2," };
+
 /// The base name survives moves between new/ and cur/ and changes to the flag suffix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub sub: &'static str,
     pub base: String,
     pub info: String,
+    // Keep the exact suffix when opening an existing file from another OS.
+    pub(crate) suffix: &'static str,
 }
 
 impl Entry {
     pub fn parse(sub: &'static str, name: &str) -> Self {
-        let (base, info) = match name.rsplit_once(":2,") {
-            Some((b, i)) => (b.to_string(), i.to_string()),
-            None => (name.to_string(), String::new()),
-        };
-        Self { sub, base, info }
+        for suffix in [":2,", "!2,"] {
+            if let Some((base, info)) = name.rsplit_once(suffix)
+                && !base.is_empty()
+                && (suffix == ":2," || info.bytes().all(|b| b.is_ascii_alphabetic()))
+            {
+                return Self { sub, base: base.to_owned(), info: info.to_owned(), suffix };
+            }
+        }
+        Self { sub, base: name.to_owned(), info: String::new(), suffix: "" }
     }
 
     /// Resolve relative to the folder’s Maildir root.
     pub fn rel(&self) -> String {
-        if self.sub == "new" && self.info.is_empty() {
-            format!("new/{}", self.base)
-        } else {
-            format!("{}/{}:2,{}", self.sub, self.base, self.info)
-        }
+        format!("{}/{}{}{}", self.sub, self.base, self.suffix, self.info)
     }
 
     pub fn flags(&self) -> u8 {
@@ -66,7 +70,7 @@ impl Entry {
         letters.sort_unstable();
         let info: String = letters.into_iter().collect();
         let sub = if self.sub == "new" && info.is_empty() { "new" } else { "cur" };
-        Self { sub, base: self.base.clone(), info }
+        Self { sub, base: self.base.clone(), info, suffix: if sub == "new" { "" } else { FLAGS } }
     }
 
     /// Embed the assigned server UID in the existing filename.
@@ -79,13 +83,13 @@ impl Entry {
             }
             None => format!("{},U={uid}", self.base),
         };
-        Self { base, ..self.clone() }
+        Self { base, suffix: if self.suffix.is_empty() { "" } else { FLAGS }, ..self.clone() }
     }
 }
 
 /// Generate the base filename for a downloaded message.
 pub fn new_entry(date: i64, sha: &str, uid: u32, flags: u8) -> Entry {
-    let e = Entry { sub: "new", base: format!("{date}.{}.thurn,U={uid}", &sha[..16]), info: String::new() };
+    let e = Entry { sub: "new", suffix: "", base: format!("{date}.{}.thurn,U={uid}", &sha[..16]), info: String::new() };
     e.with_flags(flags)
 }
 
@@ -145,11 +149,13 @@ struct Directory {
 impl Snapshot {
     pub(crate) fn read(dir: &Path) -> Option<Self> {
         let read = |sub: &str| {
-            let m = fs::metadata(dir.join(sub)).ok()?;
+            let path = dir.join(sub);
+            let m = fs::metadata(&path).ok()?;
+            let (id, ctime) = filesystem::inspect(&path, &m).ok()?;
             m.is_dir().then(|| Directory {
-                id: filesystem::id(&m),
+                id,
                 mtime: filesystem::modified_ns(&m),
-                ctime: filesystem::changed(&m),
+                ctime,
             })
         };
         Some(Self([read("cur")?, read("new")?]))
@@ -178,6 +184,9 @@ pub fn mtime(dir: &Path) -> i64 {
 
 pub fn create(dir: &Path) -> std::io::Result<()> {
     for sub in ["cur", "new", "tmp"] {
+        #[cfg(windows)]
+        permissions::private_dir().recursive(true).create(dir.join(sub))?;
+        #[cfg(unix)]
         fs::create_dir_all(dir.join(sub))?;
     }
     Ok(())
@@ -229,7 +238,14 @@ pub fn deliver(dir: &Path, e: &Entry, raw: &[u8], link_from: Option<&Path>) -> s
         return Ok(dest);
     }
     let tmp = dir.join("tmp").join(&e.base);
-    permissions::private_file().create(true).truncate(true).open(&tmp)?.write_all(raw)?;
+    let mut file = permissions::private_file().create(true).truncate(true).open(&tmp)?;
+    file.write_all(raw)?;
+    #[cfg(windows)]
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    filesystem::move_file(&tmp, &dest, true)?;
+    #[cfg(unix)]
     fs::rename(&tmp, &dest)?;
     Ok(dest)
 }
@@ -242,6 +258,36 @@ pub fn rename(dir: &Path, from: &Entry, to: &Entry) -> std::io::Result<()> {
 }
 
 /// Escape reserved Maildir names and leading dots so clients recognize the path as a folder.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_reserved(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(prefix)
+            .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n)))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_component(s: &str, collision: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let mut name: String = s.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
+    name.truncate(name.trim_end_matches(['.', ' ']).len());
+    if name.is_empty() || name.starts_with('.') || windows_reserved(&name)
+        || matches!(name.to_ascii_lowercase().as_str(), "cur" | "new" | "tmp") {
+        name.insert(0, '_');
+    }
+    if collision || name != s || name.len() > 220 {
+        name.truncate(name.floor_char_boundary(220));
+        let hash: String = Sha256::digest(s.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect();
+        name.push('~');
+        name.push_str(&hash);
+    }
+    name
+}
+
+#[cfg(windows)]
+fn clean(s: &str) -> String { windows_component(s, false) }
+
+#[cfg(unix)]
 fn clean(s: &str) -> String {
     let s: String = s.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).collect();
     match s.as_str() {
@@ -252,6 +298,9 @@ fn clean(s: &str) -> String {
 }
 
 pub(crate) fn validate_name(leaf: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    anyhow::ensure!(!leaf.ends_with('.') && !windows_reserved(leaf) && !leaf.contains([':', '*', '?', '"', '<', '>', '|']),
+        "Choose a valid Windows folder name");
     anyhow::ensure!(
         !leaf.is_empty() && leaf.trim() == leaf && leaf.len() <= 255
             && !leaf.contains(['/', '\\']) && !leaf.chars().any(char::is_control)
@@ -276,8 +325,39 @@ pub fn folder_dir(account: &str, name: &str, delim: Option<&str>) -> PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_name(path: &str) -> String {
+    path.replace(":2,", FLAGS)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_names_are_distinct_and_bounded() {
+        let cases = ["CON.txt", "Lpt1", "A?B", "A*B", "folder.", "folder ", "..", "dir:stream", "tmp", "TMP"];
+        let mut seen = std::collections::HashSet::new();
+        for name in cases {
+            let mapped = windows_component(name, false);
+            assert_ne!(mapped, name);
+            assert!(!windows_reserved(&mapped));
+            assert!(seen.insert(mapped.to_lowercase()));
+        }
+        assert_ne!(windows_component("Sales", false).to_lowercase(), windows_component("sales", true));
+        assert!(windows_component(&"界".repeat(300), false).len() <= 255);
+    }
+
+    #[test]
+    fn mixed_suffixes_keep_existing_paths() {
+        for sep in [":2,", "!2,"] {
+            let name = format!("msg!2,part,U=32{sep}Sx");
+            let entry = Entry::parse("cur", &name);
+            assert_eq!(entry.uid(), Some(32));
+            assert_eq!(entry.rel(), format!("cur/{name}"));
+            assert_eq!(entry.with_flags(FLAGGED).rel(), format!("cur/msg!2,part,U=32{FLAGS}Fx"));
+        }
+        assert_eq!(Entry::parse("cur", "a!2,test.pdf").base, "a!2,test.pdf");
+    }
 
     #[test]
     fn names_roundtrip() {
@@ -286,11 +366,11 @@ mod tests {
         assert_eq!(e.flags(), FLAGGED | SEEN);
         // A flag edit by another client must preserve the base name and unknown flag letters.
         let e2 = e.with_flags(SEEN | ANSWERED);
-        assert_eq!(e2.rel(), "cur/1700000000.abcdef0123456789.thurn,U=42:2,RSx");
+        assert_eq!(e2.rel(), crate::maildir::fixture_name("cur/1700000000.abcdef0123456789.thurn,U=42:2,RSx"));
         let n = Entry::parse("new", "123.R1.host");
         assert_eq!(n.uid(), None);
         assert_eq!(n.with_flags(0).rel(), "new/123.R1.host");
-        assert_eq!(n.with_flags(SEEN).rel(), "cur/123.R1.host:2,S");
+        assert_eq!(n.with_flags(SEEN).rel(), crate::maildir::fixture_name("cur/123.R1.host:2,S"));
         assert_eq!(n.with_uid(7).base, "123.R1.host,U=7");
         assert_eq!(e.with_uid(9).base, "1700000000.abcdef0123456789.thurn,U=9");
     }
@@ -300,10 +380,14 @@ mod tests {
         for key in ["older/account", ".hidden", "cur", "17489138-70dd-4920-99e1-ffcc97759950"] {
             assert_eq!(account_dir(key).join("INBOX"), folder_dir(key, "INBOX", None));
         }
+        #[cfg(unix)]
         assert_eq!(account_dir("older/account"), PathBuf::from("older_account"));
         assert_eq!(folder_dir("a", "lists/proofs", Some("/")), PathBuf::from("a/lists/proofs"));
+        #[cfg(unix)]
         assert_eq!(folder_dir("a", "x.cur", Some(".")), PathBuf::from("a/x/cur_"));
+        #[cfg(unix)]
         assert_eq!(folder_dir("a", "../evil", None), PathBuf::from("a/_.._evil"));
+        #[cfg(unix)]
         assert_eq!(folder_dir("a", ".hidden/x", Some("/")), PathBuf::from("a/_.hidden/x"));
     }
 }

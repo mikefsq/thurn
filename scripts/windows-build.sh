@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Run from the repository root in a native MSYS2 UCRT64 shell.
+set -euo pipefail
+test "$MSYSTEM" = UCRT64
+for tool in rustc cargo gcc pkg-config gpg gpgsm; do
+    case "$(command -v "$tool")" in
+        /ucrt64/bin/*) ;;
+        *) echo "Missing UCRT64 tool $tool" >&2; exit 1 ;;
+    esac
+done
+rustc -vV
+cargo -V
+pacman -Q
+gcc -dumpmachine
+pkg-config --print-errors --exists 'gpgme >= 1.13' 'gpg-error >= 1.12'
+pkg-config --modversion gpgme gpg-error
+gpg --version
+gpgsm --version
+
+export CARGO_TARGET_DIR=target/windows
+profile=$(mktemp -d)
+export THURN_HOME="$(cygpath -aw "$profile/Thurn Résumé")"
+unset THURN_KEYRING
+trap 'rm -rf "$profile"' EXIT
+packages=(-p thurn-core -p thurn-dav -p thurn-render -p thurn)
+cargo check --locked "${packages[@]}" --all-targets
+cargo test --locked "${packages[@]}" --no-fail-fast
+for TZ in UTC America/New_York Europe/Berlin; do
+    export TZ
+    cargo test --locked -p thurn-core -p thurn calendar
+done
+unset TZ
+rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/filter.exe"
+THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" cargo test --locked -p thurn-core --lib windows_filter_processes -- --ignored
+THURN_KEYRING=1 cargo test --locked -p thurn-core --test windows_credentials -- --ignored
+cargo build --locked --release -p thurn --bin thurn-cli
+exe=target/windows/release/thurn-cli.exe
+"$exe" --version
+"$exe" paths
+archive="$profile/Local archive"
+"$exe" account add-local Test "$(cygpath -aw "$archive")" --create
+printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test@example.org>\r\n\r\nTest body\r\n' > "$archive/new/fixture"
+"$exe" sync --once
+"$exe" search --ids Portabilitycheck | grep -F Portabilitycheck
+"$exe" db check
+objdump -p "$exe" | grep 'DLL Name'
+
+# Some Windows GnuPG distributions use a home beside the binaries even
+# when GNUPGHOME is set. Keep both locations inside this test run.
+mkdir -p "$profile/crypto/bin"
+cp /ucrt64/bin/{gpg*.exe,dirmngr*.exe,keyboxd.exe,libgpgme-*.dll} "$profile/crypto/bin/"
+export PATH="$profile/crypto/bin:$PATH"
+keys="$profile/crypto/home"
+export GNUPGHOME="$(cygpath -aw "$keys")"
+actual=$(gpgconf --list-dirs homedir | tr -d '\r')
+if [[ "$(cygpath -aw "$actual")" != "$GNUPGHOME" ]]; then
+    echo 'GnuPG selected a home outside the test profile' >&2
+    exit 1
+fi
+trap 'gpgconf --kill all || true; rm -rf "$profile"' EXIT
+THURN_TEST_GNUPG="$keys" bash scripts/test_gnupg.sh
+cargo test --locked -p thurn-core --test crypto_roundtrip -- --ignored

@@ -86,6 +86,11 @@ pub fn safe_name(name: &str) -> String {
     while s.len() > 200 {
         s.pop();
     }
+    #[cfg(windows)]
+    {
+        s.truncate(s.trim_end_matches(['.', ' ']).len());
+        if s.is_empty() || crate::maildir::windows_reserved(&s) { s.insert(0, '_'); }
+    }
     s
 }
 

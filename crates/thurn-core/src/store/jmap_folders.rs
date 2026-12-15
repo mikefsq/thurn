@@ -203,8 +203,10 @@ mod tests {
         let (_dir, _ctx, store, inbox, archive, _) = fixture();
         store.set_folder_remote(inbox, "one")?;
         store.set_folder_remote(archive, "two")?;
-        // The reserved component "cur" is escaped to "cur_".
-        let names = HashMap::from([("one", "Work/cur"), ("two", "Work/cur_")]);
+        // Unix escapes "cur" to "cur_". Windows includes a digest in the escape.
+        let mapped = maildir::folder_dir("a", "cur", None);
+        let collision = format!("Work/{}", mapped.file_name().unwrap().to_string_lossy());
+        let names = HashMap::from([("one", "Work/cur"), ("two", collision.as_str())]);
         assert!(store.rename_jmap_folders("a", &names).is_err());
         assert!(store.state("a", JOURNAL)?.is_none());
         assert!(maildir::intact(&store.dir(inbox)?));

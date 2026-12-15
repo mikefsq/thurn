@@ -204,11 +204,24 @@ const PRIVATE_HEADERS: [&str; 5] = [SEND_AT_HEADER, SECURITY_HEADER, COMPOSE_ID_
 
 /// A path as header text: printable ASCII stays, other bytes are %XX.
 fn encode_path(p: &std::path::Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    p.as_os_str().as_bytes().iter().map(|&b| if b.is_ascii_graphic() && b != b'%' { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    #[cfg(windows)]
+    if p.to_str().is_none() {
+        use std::os::windows::ffi::OsStrExt;
+        return format!("%W{}", p.as_os_str().encode_wide().map(|u| format!("{u:04X}")).collect::<String>());
+    }
+    p.as_os_str().as_encoded_bytes().iter().map(|&b| if b.is_ascii_graphic() && b != b'%' { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 fn decode_path(v: &str) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = v.trim().strip_prefix("%W")
+        && s.is_ascii() && s.len().is_multiple_of(4)
+        && let Ok(units) = (0..s.len()).step_by(4).map(|i| u16::from_str_radix(&s[i..i+4], 16)).collect::<Result<Vec<_>, _>>()
+    {
+        use std::os::windows::ffi::OsStringExt;
+        return PathBuf::from(std::ffi::OsString::from_wide(&units));
+    }
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
     let b = v.trim().as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -225,6 +238,9 @@ fn decode_path(v: &str) -> PathBuf {
             }
         }
     }
+    #[cfg(windows)]
+    return PathBuf::from(String::from_utf8_lossy(&out).as_ref());
+    #[cfg(unix)]
     PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 

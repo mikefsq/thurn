@@ -1203,6 +1203,14 @@ impl Config {
 
     /// Validate cross-field configuration constraints.
     pub fn validate(cfg: &Config) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let mut keys = std::collections::HashSet::new();
+            for key in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)) {
+                crate::maildir::validate_name(key)?;
+                anyhow::ensure!(keys.insert(key.to_lowercase()), "Account storage keys collide on Windows");
+            }
+        }
         for a in &cfg.accounts {
             if let Some(leaf) = &a.maildir_name { crate::maildir::validate_name(leaf)?; }
             anyhow::ensure!(!a.mail_archived || !a.mail_enabled,

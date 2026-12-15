@@ -289,6 +289,8 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         }
         let cmd = ask("Password command (for example, pass show mail/x). Leave blank to type the password", "");
         if cmd.is_empty() {
+            #[cfg(windows)]
+            anyhow::ensure!(thurn_core::secrets::available(), "Windows Credential Manager is unavailable. Configure a password command or enable the keyring for this profile.");
             let place = if thurn_core::secrets::available() { "kept in the keyring" } else { "no keyring: stored in plain text in config.toml" };
             spec.password = Some(rpassword::prompt_password(format!("Password ({place}): "))?);
         } else {

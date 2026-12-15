@@ -26,7 +26,10 @@ struct Plan {
 struct Cache {
     path: PathBuf,
     parent_inode: u64,
-    inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_identity: Option<Vec<u8>>,
+    #[serde(flatten)]
+    root: filesystem::RecordedId,
     changed: (i64, i64),
 }
 
@@ -63,15 +66,19 @@ impl Cache {
         let Some(meta) = metadata(&path)? else {
             return Ok(None);
         };
+        #[cfg(windows)]
+        crate::platform::permissions::check_path(&path)?;
         ensure!(meta.is_dir(), "Cannot purge a linked or invalid Maildir.");
         let path = path.canonicalize()?;
         let parent = path.parent().context("Missing Maildir parent")?;
-        let parent_inode = filesystem::id(&fs::metadata(parent)?).node;
+        let parent_id = filesystem::RecordedId::capture(filesystem::file_id(parent)?);
+        let (id, changed) = filesystem::inspect(&path, &meta)?;
         Ok(Some(Self {
             path,
-            parent_inode,
-            inode: filesystem::id(&meta).node,
-            changed: filesystem::changed(&meta),
+            parent_inode: parent_id.inode,
+            parent_identity: parent_id.identity,
+            root: filesystem::RecordedId::capture(id),
+            changed,
         }))
     }
 
@@ -92,10 +99,10 @@ impl Cache {
             .parent()
             .context("Missing Maildir parent")?
             .canonicalize()?;
-        let dir = fs::File::open(&parent)?;
+        let parent_id = filesystem::RecordedId { inode: self.parent_inode, identity: self.parent_identity.clone() };
         ensure!(
             parent.join(configured.file_name().context("Missing Maildir name")?) == self.path
-                && filesystem::id(&dir.metadata()?).node == self.parent_inode,
+                && parent_id.matches(filesystem::file_id(&parent)?),
             "Maildir location changed. Check the original drive."
         );
         // After detaching, only the unique hidden directory can be removed.
@@ -106,16 +113,15 @@ impl Cache {
                 managed(paths, key)?;
                 let m =
                     fs::symlink_metadata(&self.path).context("Cannot find the original Maildir")?;
+                let (id, changed) = filesystem::inspect(&self.path, &m)?;
                 ensure!(
-                    m.is_dir()
-                        && filesystem::id(&m).node == self.inode
-                        && filesystem::changed(&m) == self.changed,
+                    m.is_dir() && self.root.matches(id) && changed == self.changed,
                     "The Maildir changed after removal was requested. Refusing to delete it."
                 );
                 filesystem::rename_new(&self.path, &detached)
                     .context("Cannot detach the Maildir for deletion")?;
             }
-            dir.sync_all()?;
+            filesystem::sync_dir(&parent)?;
             #[cfg(test)]
             super::checkpoint("renamed_for_deletion");
             store.db.execute(
@@ -127,13 +133,13 @@ impl Cache {
         super::checkpoint("detached");
         if let Some(m) = metadata(&detached)? {
             ensure!(
-                m.is_dir() && filesystem::id(&m).node == self.inode,
+                m.is_dir() && self.root.matches(filesystem::file_id(&detached)?),
                 "The detached Maildir was replaced."
             );
             local::protect_archives(&detached, &paths.mail_locations()?.1)?;
             fs::remove_dir_all(&detached).context("Cannot finish deleting the detached Maildir")?;
         }
-        dir.sync_all()?;
+        filesystem::sync_dir(&parent)?;
         Ok(())
     }
 }

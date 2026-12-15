@@ -136,14 +136,33 @@ pub struct Paths {
     pub data_dir: PathBuf,
 }
 
+#[cfg(windows)]
+fn prepare_profile(root: &std::path::Path) -> std::io::Result<PathBuf> {
+    use platform::permissions::{profile, check_path};
+    profile(root)?;
+    profile(&root.join("data"))?;
+    for suffix in ["config.toml", "data/thurn.db", "data/thurn.db-wal", "data/thurn.db-shm", "data/tokens"] {
+        check_path(&root.join(suffix))?;
+    }
+    Ok(root.to_owned())
+}
+
 impl Paths {
     pub fn discover() -> anyhow::Result<Self> {
         if let Some(home) = env("HOME") {
             let home = PathBuf::from(home);
+            #[cfg(windows)]
+            let home = prepare_profile(&std::path::absolute(home)?)?;
             return Ok(Self { config_file: home.join("config.toml"), data_dir: home.join("data") });
         }
         let dirs = directories::ProjectDirs::from("", "", "thurn")
             .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
+        #[cfg(windows)]
+        {
+            let home = prepare_profile(dirs.data_local_dir())?;
+            return Ok(Self { config_file: home.join("config.toml"), data_dir: home.join("data") });
+        }
+        #[cfg(unix)]
         Ok(Self { config_file: dirs.config_dir().join("config.toml"), data_dir: dirs.data_dir().to_path_buf() })
     }
 
@@ -193,6 +212,11 @@ impl Paths {
             .filter(|a| !a.mail_archived)
             .map(|a| {
                 let root = a.mail_dir.filter(|d| !d.trim().is_empty()).map(|d| expand_home(d.trim())).unwrap_or_else(|| self.mail());
+                #[cfg(windows)]
+                {
+                    anyhow::ensure!(root.is_absolute(), "Choose an absolute Maildir parent");
+                    platform::permissions::check_path(&root)?;
+                }
                 let leaf = match a.maildir_name {
                     Some(leaf) => { maildir::validate_name(&leaf)?; PathBuf::from(leaf) }
                     None => maildir::account_dir(&a.name),
@@ -208,7 +232,7 @@ impl Paths {
     /// Whether these are the standard places (not `THURN_HOME` or a test's).
     fn standard(&self) -> bool {
         env("HOME").is_none()
-            && directories::ProjectDirs::from("", "", "thurn").is_some_and(|d| d.data_dir() == self.data_dir)
+            && directories::ProjectDirs::from("", "", "thurn").is_some_and(|d| if cfg!(windows) { d.data_local_dir().join("data") == self.data_dir } else { d.data_dir() == self.data_dir })
     }
 
     /// The log file (see `logging`): with the standard places in the XDG
@@ -242,4 +266,12 @@ pub fn format_local(seconds: i64, format: &str) -> String {
     jiff::Timestamp::from_second(seconds)
         .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime(format).to_string())
         .unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub use platform::launch::configured_command;
+
+#[cfg(windows)]
+pub fn private_draft_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    platform::permissions::private_dir().recursive(true).create(dir)
 }

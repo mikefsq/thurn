@@ -178,6 +178,7 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<()> {
     // `thurn-cli show X | head`: exit quietly when the reader goes away, like other Unix tools
     // SAFETY: This runs before any threads start.
+    #[cfg(unix)]
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let paths = Paths::discover()?;
@@ -871,6 +872,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     let opened = crypto::open(&raw);
     // GPGME ignores SIGPIPE; it is done now, so `thurn-cli show X | head` can exit quietly again
     // SAFETY: gpgme has finished; nothing else depends on SIGPIPE being ignored here.
+    #[cfg(unix)]
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     if opts.has("page") {
         // Export only the sanitized browser copy and keep decrypted content private.

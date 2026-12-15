@@ -205,6 +205,7 @@ impl ArchiveTransfer<'_> {
         let digest = store::digest(raw);
         let entry = Entry {
             sub: "new",
+            suffix: "",
             base: store::local::archive_basename(&digest),
             info: String::new(),
         }
@@ -245,14 +246,16 @@ impl ArchiveTransfer<'_> {
             fs::symlink_metadata(&file)?.is_file(),
             "Archive file changed"
         );
+        #[cfg(unix)]
         let saved = permissions::open_regular(&file)?;
+        #[cfg(windows)]
+        let saved = permissions::private_file().read(true).open(&file)?;
         verify_bytes(&saved, raw).context("Archive contents differ from the source")?;
         saved.sync_all()?;
         filesystem::sync_dir(file.parent().context("Missing Maildir")?)?;
-        let archived = saved.metadata()?;
         let linked = fs::symlink_metadata(&file)?;
         ensure!(
-            filesystem::id(&archived) == filesystem::id(&linked),
+            linked.is_file() && filesystem::handle_id(&saved)? == filesystem::file_id(&file)?,
             "Archive file moved during verification. Retry the transfer."
         );
         Ok(())
@@ -299,7 +302,7 @@ mod tests {
     // Reproduce a filesystem that gives both scans the same directory timestamp.
     fn set_stamp(local: &LocalMailbox, stamp: std::time::SystemTime) -> Result<()> {
         for sub in ["new", "cur"] {
-            fs::File::open(local.path.join(sub))?.set_modified(stamp)?;
+            crate::platform::filesystem::test_directory(&local.path.join(sub))?.set_modified(stamp)?;
         }
         Ok(())
     }
@@ -372,7 +375,7 @@ mod tests {
                 path.file_name()
                     .unwrap()
                     .to_string_lossy()
-                    .replace(":2,S", ":2,FS"),
+                    .replace("2,S", "2,FS"),
             ),
         )?;
         transfer.from_remote(&mut server, &row, &loc, None).await?;
@@ -451,15 +454,15 @@ mod tests {
         // Older archives also have arbitrary filenames. Find them by the indexed digest.
         fs::rename(
             dest.path.join(file.with_flags(store::SEEN).rel()),
-            dest.path.join("cur/old-name:2,S"),
+            dest.path.join(crate::maildir::fixture_name("cur/old-name:2,S")),
         )?;
         set_stamp(dest, stamp)?;
         store.scan_local(dest)?;
         copy.transfer(first).await?;
         copy.transfer(other).await?;
         assert_eq!(maildir::list(&dest.path)?.len(), 2);
-        assert_eq!(fs::read(dest.path.join("cur/old-name:2,S"))?, raw);
-        assert_eq!(store.archive_matches(folder.id, &store::digest(raw))?, ["cur/old-name:2,S"]);
+        assert_eq!(fs::read(dest.path.join(crate::maildir::fixture_name("cur/old-name:2,S")))?, raw);
+        assert_eq!(store.archive_matches(folder.id, &store::digest(raw))?, [crate::maildir::fixture_name("cur/old-name:2,S")]);
         assert_eq!(maildir::list(&src.path)?.len(), 2);
         Ok(())
     }
