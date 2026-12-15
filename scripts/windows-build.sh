@@ -24,7 +24,11 @@ unset THURN_KEYRING
 trap 'rm -rf "$profile"' EXIT
 packages=(-p thurn-core -p thurn-dav -p thurn-render -p thurn -p thurn-gui)
 cargo check --locked "${packages[@]}" --all-targets
+bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/debug"
+export PATH="$PWD/$CARGO_TARGET_DIR/debug:$PATH"
 cargo test --locked "${packages[@]}" --no-fail-fast
+# Fail if the native renderer silently falls back to text.
+GSK_RENDERER=cairo cargo test --locked -p thurn-gui htmlview::tests::webview2_reader -- --ignored --exact
 for TZ in UTC America/New_York Europe/Berlin; do
     export TZ
     cargo test --locked -p thurn-core -p thurn calendar
@@ -34,6 +38,7 @@ rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/fil
 THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" cargo test --locked -p thurn-core --lib windows_filter_processes -- --ignored
 THURN_KEYRING=1 cargo test --locked -p thurn-core --test windows_credentials -- --ignored
 cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn
+bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/release"
 exe=target/windows/release/thurn-cli.exe
 "$exe" --version
 "$exe" paths
