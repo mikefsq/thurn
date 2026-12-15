@@ -86,8 +86,12 @@ test -s "$profile/reader.png"
 
 # Some Windows GnuPG distributions use a home beside the binaries even
 # when GNUPGHOME is set. Keep both locations inside this test run.
-mkdir -p "$profile/crypto/bin"
-cp /ucrt64/bin/{gpg*.exe,dirmngr*.exe,keyboxd.exe,libgpgme-*.dll} "$profile/crypto/bin/"
+# UCRT64 places agent sockets in gnupg even when the keyring lives in home.
+mkdir -p "$profile/crypto/bin" "$profile/crypto/gnupg"
+# Use GPGME's direct process launcher. The UCRT64 gpgme-w32spawn helper
+# loses the key listing when it passes handles to GnuPG.
+cp /ucrt64/bin/{gpg,gpgsm,gpgconf,gpg-agent,gpg-connect-agent,dirmngr,keyboxd}.exe \
+    /ucrt64/bin/libgpgme-*.dll "$profile/crypto/bin/"
 export PATH="$profile/crypto/bin:$PATH"
 keys="$profile/crypto/home"
 export GNUPGHOME="$(cygpath -aw "$keys")"

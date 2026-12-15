@@ -33,6 +33,10 @@ def system(name):
 
 
 def relocate(contents, brew, loaders):
+    # Stripping a Homebrew signature first can leave padding at the end of
+    # __LINKEDIT that Apple's install_name_tool rejects. Edit the staged
+    # copies intact. dmg.sh replaces all signatures after relocation.
+    editor = os.environ.get('THURN_INSTALL_NAME_TOOL', 'install_name_tool')
     frameworks = contents / 'Frameworks'
     frameworks.mkdir()
     plugins = contents / 'PlugIns'
@@ -67,7 +71,7 @@ def relocate(contents, brew, loaders):
         changes = []
         for cmd, name in loads:
             if cmd == 'LC_CODE_SIGNATURE':
-                subprocess.run(['codesign', '--remove-signature', dest], check=True)
+                continue
             elif cmd == 'LC_RPATH':
                 changes.extend(['-delete_rpath', name])
             elif cmd == 'LC_ID_DYLIB':
@@ -84,7 +88,7 @@ def relocate(contents, brew, loaders):
                 lib = copy(dep, frameworks, paths)
                 changes.extend(['-change', name, '@loader_path/' + os.path.relpath(lib, dest.parent)])
         if changes:
-            subprocess.run(['install_name_tool', *changes, dest], check=True)
+            subprocess.run([editor, *changes, dest], check=True)
 
     for exe in (contents / 'MacOS/thurn', contents / 'Helpers/thurn-cli'):
         rewrite(exe, exe)

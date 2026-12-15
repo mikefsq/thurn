@@ -24,7 +24,8 @@ jobs:
       - name: Install build dependencies
         run: |
           brew install pkgconf gtk4 libical librsvg gpgme libgpg-error gnupg \
-            adwaita-icon-theme gsettings-desktop-schemas shared-mime-info
+            adwaita-icon-theme gsettings-desktop-schemas shared-mime-info llvm
+          echo "THURN_INSTALL_NAME_TOOL=$(brew --prefix llvm)/bin/llvm-install-name-tool" >> "$GITHUB_ENV"
           echo "THURN_HOME=$RUNNER_TEMP/Thurn Test" >> "$GITHUB_ENV"
 
       - name: Identify the Rust, Apple and Homebrew toolchains
