@@ -3,9 +3,10 @@ fn main() {
     // where the target-specific WebKitGTK dependency is unavailable.
     println!("cargo:rustc-check-cfg=cfg(has_webkit)");
     println!("cargo:rustc-check-cfg=cfg(has_html_view)");
-    // The Windows desktop uses the text renderer, including for HTML-only
-    // messages. Cargo's default features are shared across target platforms.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if cfg!(feature = "webview2") {
+            println!("cargo:rustc-cfg=has_html_view");
+        }
         return;
     }
     if cfg!(feature = "webkit") {

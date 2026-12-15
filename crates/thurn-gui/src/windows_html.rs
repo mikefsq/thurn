@@ -1,0 +1,791 @@
+//! Windowed WebView2 hosted by the GTK toplevel. All COM calls and callbacks
+//! run on GTK's STA thread. Never pump a nested message loop to wait for Edge.
+use gtk::{gdk, glib, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::{
+    Win32::{
+        Foundation::{HWND, RECT},
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+    },
+    core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result, w},
+};
+
+pub type OnLink = Rc<dyn Fn(&str, &str, f64, f64)>;
+pub type OnHover = Rc<dyn Fn(Option<&str>, &str)>;
+type Prepared = Box<dyn FnOnce(bool) -> bool>;
+
+unsafe extern "C" {
+    fn gdk_win32_surface_get_handle(surface: *mut gdk::ffi::GdkSurface) -> HWND;
+}
+
+pub struct Apartment(());
+pub fn init() -> Option<Apartment> {
+    // Balance both S_OK and S_FALSE on the main thread at application exit.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .ok()
+            .map(|_| Apartment(()))
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+
+// WebView2 handles native wheel input using the Windows scrolling preference.
+pub fn set_wheel_lines(_: f64) {}
+
+struct View {
+    controller: ICoreWebView2Controller,
+    web: ICoreWebView2,
+    allow_blank: Rc<Cell<bool>>,
+    bounds: Cell<Option<RECT>>,
+    clean: Cell<bool>,
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        // Close also removes all event handlers.
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+}
+
+impl View {
+    fn position(&self, bounds: Option<RECT>) {
+        if self.bounds.replace(bounds) == bounds {
+            return;
+        }
+        unsafe {
+            if let Some(rect) = bounds {
+                let _ = self.controller.SetBounds(rect);
+            }
+            let _ = self.controller.SetIsVisible(bounds.is_some());
+        }
+    }
+
+    fn configure(&self, reader: &Rc<Reader>, env: &ICoreWebView2Environment) -> Result<()> {
+        // Install every restriction before loading even sanitized mail. Any
+        // missing security interface causes the whole view to fall back to text.
+        let web = &self.web;
+        let mut token = 0;
+        unsafe {
+            self.controller.SetIsVisible(false)?;
+            self.controller.SetBounds(reader.bounds().unwrap_or(RECT {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            }))?;
+            self.controller
+                .cast::<ICoreWebView2Controller4>()?
+                .SetAllowExternalDrop(false)?;
+            let settings: ICoreWebView2Settings6 = web.Settings()?.cast()?;
+            settings.SetIsScriptEnabled(false)?;
+            settings.SetAreHostObjectsAllowed(false)?;
+            settings.SetAreDefaultScriptDialogsEnabled(false)?;
+            settings.SetAreDefaultContextMenusEnabled(false)?;
+            settings.SetAreDevToolsEnabled(false)?;
+            settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
+            settings.SetIsPasswordAutosaveEnabled(false)?;
+            settings.SetIsGeneralAutofillEnabled(false)?;
+            settings.SetIsStatusBarEnabled(false)?;
+            settings.SetIsZoomControlEnabled(false)?;
+            settings.SetIsPinchZoomEnabled(false)?;
+            settings.SetIsSwipeNavigationEnabled(false)?;
+            settings.SetIsBuiltInErrorPageEnabled(false)?;
+            settings.SetIsWebMessageEnabled(true)?;
+
+            let allow_blank = self.allow_blank.clone();
+            web.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut uri = PWSTR::null();
+                        let allowed = args.Uri(&mut uri).is_ok()
+                            && CoTaskMemPWSTR::from(uri).to_string() == "about:blank"
+                            && allow_blank.replace(false);
+                        args.SetCancel(!allowed)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            web.add_FrameNavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        a.SetCancel(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            web.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        a.SetHandled(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            web.add_PermissionRequested(
+                &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let modern = web.cast::<ICoreWebView2_18>()?;
+            modern.add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        a.SetCancel(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            modern.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        a.SetCancel(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            // No network resources. Only the in-memory document and embedded
+            // data URLs are needed, neither of which requires a network request.
+            let blocked = env.CreateWebResourceResponse(None, 403, w!("Forbidden"), w!(""))?;
+            web.add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(a) = args {
+                        a.SetResponse(&blocked)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            web.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+
+            let weak = Rc::downgrade(reader);
+            web.add_WebMessageReceived(
+                &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+                    if let (Some(sender), Some(args)) = (sender, args) {
+                        let mut json = PWSTR::null();
+                        args.WebMessageAsJson(&mut json)?;
+                        let json = CoTaskMemPWSTR::from(json).to_string();
+                        let weak = weak.clone();
+                        glib::idle_add_local_once(move || {
+                            if let Some(r) = weak.upgrade()
+                                && r.is_front(&sender)
+                            {
+                                r.link_event(&json);
+                            }
+                        });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let weak = Rc::downgrade(reader);
+            web.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                    if let (Some(web), Some(args)) = (sender, args) {
+                        let mut success = BOOL::default();
+                        args.IsSuccess(&mut success)?;
+                        let weak = weak.clone();
+                        glib::idle_add_local_once(move || {
+                            if let Some(r) = weak.upgrade()
+                                && r.is_loading(&web)
+                            {
+                                r.loaded(web, success.as_bool());
+                            }
+                        });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let weak = Rc::downgrade(reader);
+            web.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |sender, _| {
+                    let weak = weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let (Some(r), Some(web)) = (weak.upgrade(), sender) {
+                            if r.is_front(&web) {
+                                r.front.take();
+                                if let Some(show) = r.fallback.take() {
+                                    show();
+                                }
+                            } else if r.back.borrow().as_ref().is_some_and(|v| v.web == web) {
+                                r.fail();
+                            }
+                        }
+                    });
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+// Only the host runs script. Message-provided scripts stay disabled, including
+// event attributes. Link events can only preview a destination in Thurn.
+const BRIDGE: &str = r#"(() => {
+    const send = (kind, e, a) => chrome.webview.postMessage(
+        [kind, a?.href || '', a?.innerText || '', e.clientX, e.clientY]);
+    for (const type of ['click', 'auxclick', 'contextmenu', 'mouseover', 'mouseout']) {
+        document.addEventListener(type, e => {
+            const a = e.target.closest?.('a[href]');
+            if (!a) return;
+            if (type === 'mouseover') send('hover', e, a);
+            else if (type === 'mouseout') send('hover', e, null);
+            else { e.preventDefault(); send('link', e, a); }
+        }, true);
+    }
+    document.addEventListener('dragstart', e => e.preventDefault(), true);
+    return true;
+})()"#;
+
+struct Pending {
+    page: Option<String>,
+    clean: bool,
+    done: Prepared,
+    timer: glib::SourceId,
+}
+
+// Keep one hidden staging view. Only swap it with the visible view when the
+// reader job accepts both body and headers. Superseded jobs cannot swap in.
+struct Reader {
+    widget: glib::WeakRef<gtk::Box>,
+    link: OnLink,
+    hover: OnHover,
+    env: RefCell<Option<ICoreWebView2Environment>>,
+    creating: Cell<bool>,
+    unavailable: Cell<bool>,
+    front: RefCell<Option<View>>,
+    back: RefCell<Option<View>>,
+    pending: RefCell<Option<Pending>>,
+    fallback: RefCell<Option<Box<dyn FnOnce()>>>,
+    clock: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
+    query: RefCell<String>,
+    zoom: Cell<f64>,
+}
+
+impl Reader {
+    fn is_front(&self, web: &ICoreWebView2) -> bool {
+        self.front.borrow().as_ref().is_some_and(|v| v.web == *web)
+    }
+
+    fn is_loading(&self, web: &ICoreWebView2) -> bool {
+        self.pending.borrow().as_ref().is_some_and(|p| p.page.is_none())
+            && self.back.borrow().as_ref().is_some_and(|v| v.web == *web)
+    }
+
+    fn link_event(&self, json: &str) {
+        if !self.widget.upgrade().is_some_and(|w| w.is_mapped()) {
+            return;
+        }
+        type Event = (String, String, String, f64, f64);
+        let Ok((kind, uri, label, x, y)) = serde_json::from_str::<Event>(json) else {
+            return;
+        };
+        match kind.as_str() {
+            "hover" => (self.hover)((!uri.is_empty()).then_some(uri.as_str()), &label),
+            "link" if !uri.is_empty() => (self.link)(&uri, &label, x * self.zoom.get(), y * self.zoom.get()),
+            _ => (),
+        }
+    }
+
+    fn bounds(&self) -> Option<RECT> {
+        let widget = self.widget.upgrade().filter(|w| w.is_mapped())?;
+        let native = widget.native()?;
+        let root = native.upcast_ref::<gtk::Widget>();
+        let mut rect = widget.compute_bounds(root)?;
+        if let Some(clip) = widget
+            .ancestor(gtk::Viewport::static_type())
+            .and_then(|v| v.compute_bounds(root))
+        {
+            rect = rect.intersection(&clip)?;
+        }
+        if rect.width() < 1. || rect.height() < 1. {
+            return None;
+        }
+        let (dx, dy) = native.surface_transform();
+        let scale = native.surface()?.scale();
+        let px = |n: f32, offset: f64| ((f64::from(n) - offset) * scale).round() as i32;
+        Some(RECT {
+            left: px(rect.x(), dx),
+            top: px(rect.y(), dy),
+            right: px(rect.x() + rect.width(), dx),
+            bottom: px(rect.y() + rect.height(), dy),
+        })
+    }
+
+    fn position(&self) {
+        if let Some(v) = self.front.borrow().as_ref() {
+            v.position(self.bounds());
+        }
+    }
+
+    fn unmap(&self) {
+        if let Some((clock, id)) = self.clock.take() {
+            clock.disconnect(id);
+        }
+        if let Some(v) = self.front.borrow().as_ref() {
+            v.position(None);
+        }
+    }
+
+    fn fail(&self) {
+        self.back.take();
+        if let Some(p) = self.pending.take() {
+            p.timer.remove();
+            (p.done)(false);
+        }
+    }
+
+    fn unavailable(&self) {
+        self.creating.set(false);
+        self.unavailable.set(true);
+        log::warn!("WebView2 unavailable, displaying mail as text");
+        self.fail();
+    }
+
+    fn start(self: &Rc<Self>) -> Result<()> {
+        if self.creating.replace(true) {
+            return Ok(());
+        }
+        if self.env.borrow().is_some() {
+            return self.create_controller();
+        }
+        let Ok(paths) = thurn_core::Paths::discover() else {
+            self.unavailable();
+            return Ok(());
+        };
+        let folder = HSTRING::from(paths.data_dir.join("WebView2").as_os_str());
+        let weak = Rc::downgrade(self);
+        let cb = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, env| {
+            if let Some(r) = weak.upgrade() {
+                if let (Ok(()), Some(env)) = (status, env) {
+                    r.env.replace(Some(env));
+                    if r.create_controller().is_err() {
+                        r.unavailable();
+                    }
+                } else {
+                    r.unavailable();
+                }
+            }
+            Ok(())
+        }));
+        unsafe { CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, None, &cb) }
+    }
+
+    fn create_controller(self: &Rc<Self>) -> Result<()> {
+        let Some(surface) = self.widget.upgrade().and_then(|w| w.native()).and_then(|n| n.surface()) else {
+            self.creating.set(false);
+            self.fail();
+            return Ok(());
+        };
+        let weak = Rc::downgrade(self);
+        let cb = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
+            let Some(r) = weak.upgrade() else {
+                if let Some(c) = controller {
+                    unsafe {
+                        let _ = c.Close();
+                    }
+                }
+                return Ok(());
+            };
+            r.creating.set(false);
+            if let (Ok(()), Some(controller)) = (status, controller)
+                && let Ok(web) = unsafe { controller.CoreWebView2() }
+            {
+                let view = View {
+                    controller,
+                    web,
+                    allow_blank: Rc::default(),
+                    bounds: Cell::new(None),
+                    clean: Cell::new(false),
+                };
+                if view.configure(&r, r.env.borrow().as_ref().unwrap()).is_ok() {
+                    r.back.replace(Some(view));
+                    r.navigate();
+                    return Ok(());
+                }
+            }
+            r.unavailable();
+            Ok(())
+        }));
+        unsafe {
+            let env = self
+                .env
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .cast::<ICoreWebView2Environment10>()?;
+            let options = env.CreateCoreWebView2ControllerOptions()?;
+            options.SetIsInPrivateModeEnabled(true)?;
+            let parent = gdk_win32_surface_get_handle(surface.as_ptr());
+            env.CreateCoreWebView2ControllerWithOptions(parent, &options, &cb)
+        }
+    }
+
+    fn navigate(&self) {
+        let Some((page, clean)) = self
+            .pending
+            .borrow_mut()
+            .as_mut()
+            .and_then(|p| Some((p.page.take()?, p.clean)))
+        else {
+            return;
+        };
+        let result = {
+            let back = self.back.borrow();
+            let view = back.as_ref().unwrap();
+            view.clean.set(clean);
+            view.allow_blank.set(true);
+            unsafe {
+                let _ = view.controller.SetZoomFactor(self.zoom.get());
+                view.web.NavigateToString(&HSTRING::from(page))
+            }
+        };
+        if result.is_err() {
+            self.fail();
+        }
+    }
+
+    fn loaded(self: &Rc<Self>, web: ICoreWebView2, success: bool) {
+        if !success {
+            return self.fail();
+        }
+        let weak = Rc::downgrade(self);
+        let sender = web.clone();
+        execute(&web, BRIDGE, move |result| {
+            if let Some(r) = weak.upgrade()
+                && r.is_loading(&sender)
+            {
+                if result != "true" {
+                    return r.fail();
+                }
+                let p = r.pending.take().unwrap();
+                p.timer.remove();
+                if !(p.done)(true) {
+                    return;
+                }
+                let Some(view) = r.back.take() else { return };
+                if let Some(old) = r.front.replace(Some(view)) {
+                    old.position(None);
+                    r.back.replace(Some(old));
+                }
+                r.position();
+            }
+        });
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.unmap();
+        if let Some(p) = self.pending.take() {
+            p.timer.remove();
+        }
+    }
+}
+
+fn execute(web: &ICoreWebView2, js: &str, done: impl FnOnce(String) + 'static) {
+    let result = Rc::new(RefCell::new(Some(done)));
+    let pending = result.clone();
+    let cb = ExecuteScriptCompletedHandler::create(Box::new(move |_, value| {
+        if let Some(done) = pending.take() {
+            glib::idle_add_local_once(move || done(value));
+        }
+        Ok(())
+    }));
+    if unsafe { web.ExecuteScript(&HSTRING::from(js), &cb) }.is_err()
+        && let Some(done) = result.take()
+    {
+        glib::idle_add_local_once(move || done(String::new()));
+    }
+}
+
+pub struct HtmlView {
+    pub widget: gtk::Box,
+    reader: Rc<Reader>,
+}
+
+impl HtmlView {
+    pub fn new(link: OnLink, hover: OnHover) -> Self {
+        let widget = gtk::Box::builder().hexpand(true).vexpand(true).build();
+        let reader = Rc::new(Reader {
+            widget: widget.downgrade(),
+            link,
+            hover,
+            env: RefCell::default(),
+            creating: Cell::new(false),
+            unavailable: Cell::new(false),
+            front: RefCell::default(),
+            back: RefCell::default(),
+            pending: RefCell::default(),
+            fallback: RefCell::default(),
+            clock: RefCell::default(),
+            query: RefCell::default(),
+            zoom: Cell::new(1.),
+        });
+        let weak = Rc::downgrade(&reader);
+        widget.connect_map(move |w| {
+            let Some(r) = weak.upgrade() else { return };
+            let Some(clock) = w.frame_clock() else { return };
+            let weak = weak.clone();
+            let id = clock.connect_after_paint(move |_| {
+                if let Some(r) = weak.upgrade() {
+                    r.position();
+                }
+            });
+            r.clock.replace(Some((clock, id)));
+            r.position();
+        });
+        let weak = Rc::downgrade(&reader);
+        widget.connect_unmap(move |_| {
+            if let Some(r) = weak.upgrade() {
+                r.unmap();
+            }
+        });
+        Self { widget, reader }
+    }
+
+    pub fn available(&self) -> bool {
+        !self.reader.unavailable.get()
+    }
+
+    pub fn prepare(&self, page: &str, bg: Option<gdk::RGBA>, done: impl FnOnce(bool) -> bool + 'static) {
+        let r = &self.reader;
+        if let Some(prev) = r.pending.take() {
+            prev.timer.remove();
+            if prev.page.is_none() {
+                r.back.take();
+            }
+        }
+        if r.unavailable.get() {
+            done(false);
+            return;
+        }
+        let page = if let Some(bg) = bg {
+            let css = crate::theme::theme_css(&self.widget, bg);
+            page.replacen(
+                "</head>",
+                &format!(r#"<style id="thurn-theme">{css}</style></head>"#),
+                1,
+            )
+        } else {
+            page.to_owned()
+        };
+        // NavigateToString accepts at most 2 MiB. Never truncate a message.
+        if page.contains('\0') || page.encode_utf16().count() >= 1024 * 1024 {
+            done(false);
+            return;
+        }
+        let weak = Rc::downgrade(r);
+        let timer = glib::timeout_add_local_once(Duration::from_secs(15), move || {
+            if let Some(r) = weak.upgrade()
+                && let Some(p) = r.pending.take()
+            {
+                r.back.take();
+                if r.creating.get() {
+                    r.unavailable();
+                }
+                (p.done)(false);
+            }
+        });
+        r.pending.replace(Some(Pending {
+            page: Some(page),
+            clean: bg.is_some(),
+            done: Box::new(done),
+            timer,
+        }));
+        if r.back.borrow().is_some() {
+            r.navigate();
+        } else if r.start().is_err() {
+            r.unavailable();
+        }
+    }
+
+    pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
+        let (stack, text) = (p.stack.downgrade(), p.text.downgrade());
+        let plain = body.plain_text();
+        self.reader.fallback.replace(Some(Box::new(move || {
+            if let (Some(stack), Some(text)) = (stack.upgrade(), text.upgrade())
+                && stack.visible_child_name().as_deref() == Some("html")
+            {
+                text.buffer().set_text(&plain);
+                stack.set_visible_child_name("text");
+            }
+        })));
+    }
+
+    pub fn refresh_theme(&self, bg: gdk::RGBA) {
+        let css = serde_json::json!(crate::theme::theme_css(&self.widget, bg));
+        for slot in [&self.reader.front, &self.reader.back] {
+            if let Some(v) = slot.borrow().as_ref().filter(|v| v.clean.get()) {
+                execute(
+                    &v.web,
+                    &format!("document.getElementById('thurn-theme').textContent={css}"),
+                    |_| {},
+                );
+            }
+        }
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        self.reader.zoom.set(zoom);
+        for slot in [&self.reader.front, &self.reader.back] {
+            if let Some(v) = slot.borrow().as_ref() {
+                unsafe {
+                    let _ = v.controller.SetZoomFactor(zoom);
+                }
+            }
+        }
+    }
+
+    fn script(&self, js: &str, done: impl FnOnce(String) + 'static) {
+        let web = self.reader.front.borrow().as_ref().map(|v| v.web.clone());
+        if let Some(web) = web {
+            execute(&web, js, done);
+        } else {
+            done(String::new());
+        }
+    }
+    pub fn scroll_lines(&self, n: f64) {
+        self.script(&format!("window.scrollBy(0, {n} * 18)"), |_| {});
+    }
+    pub fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
+        self.script("window.getSelection().toString()", move |s| {
+            done(serde_json::from_str::<String>(&s).ok().filter(|s| !s.trim().is_empty()))
+        });
+    }
+    pub fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
+        self.reader.query.replace(text.to_owned());
+        let q = serde_json::json!(text);
+        self.script(&format!("(() => {{window.getSelection().removeAllRanges();const q={q};if(!q)return 0;window.find(q,false,false,true);return document.body.innerText.toLowerCase().split(q.toLowerCase()).length-1;}})()"),
+            move |s| done(s.parse().unwrap_or(0)));
+    }
+    pub fn find_again(&self, forward: bool) {
+        let q = serde_json::json!(&*self.reader.query.borrow());
+        self.script(&format!("window.find({q},false,{},true)", !forward), |_| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        let context = glib::MainContext::default();
+        while !ready() {
+            assert!(Instant::now() < until, "WebView2 callback timed out");
+            if !context.iteration(false) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn evaluate(view: &HtmlView, script: &str) -> String {
+        let value = Rc::new(RefCell::new(None));
+        let result = value.clone();
+        view.script(script, move |s| {
+            result.replace(Some(s));
+        });
+        wait_for(|| value.borrow().is_some());
+        value.take().unwrap()
+    }
+
+    fn load(view: &HtmlView, page: &str, bg: Option<gdk::RGBA>) {
+        let loaded = Rc::new(Cell::new(None));
+        let result = loaded.clone();
+        view.prepare(page, bg, move |ok| {
+            result.set(Some(ok));
+            true
+        });
+        wait_for(|| loaded.get().is_some());
+        assert_eq!(loaded.get(), Some(true), "Native WebView2 rendering is required");
+        wait_for(|| {
+            view.reader
+                .front
+                .borrow()
+                .as_ref()
+                .is_some_and(|v| v.bounds.get().is_some())
+        });
+    }
+
+    #[test]
+    #[ignore = "Requires a native Windows desktop and the Evergreen WebView2 Runtime"]
+    fn webview2_reader() {
+        let _sta = init().expect("STA");
+        gtk::init().unwrap();
+        let clicked = Rc::new(RefCell::new(String::new()));
+        let link = clicked.clone();
+        let view = HtmlView::new(
+            Rc::new(move |uri, _, _, _| {
+                link.replace(uri.to_owned());
+            }),
+            Rc::new(|_, _| {}),
+        );
+        let window = gtk::Window::builder()
+            .default_width(600)
+            .default_height(400)
+            .child(&view.widget)
+            .build();
+        window.present();
+        wait_for(|| view.widget.is_mapped());
+
+        // Deliberately omit the sanitizer and CSP from this fixture to test
+        // the independent native policy. The only possible request is local.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let page = format!(
+            r#"<html><body><script>window.ran=true</script>
+            <img src="http://{}/pixel"><a href="https://example.invalid/">Review</a></body></html>"#,
+            server.local_addr().unwrap()
+        );
+        load(&view, &page, None);
+        assert_eq!(evaluate(&view, "typeof window.ran"), r#""undefined""#);
+        assert_eq!(server.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        evaluate(&view, "document.querySelector('a').click()");
+        wait_for(|| !clicked.borrow().is_empty());
+        assert_eq!(clicked.take(), "https://example.invalid/");
+        assert_eq!(evaluate(&view, "location.href"), r#""about:blank""#);
+
+        let clean = thurn_render::browser::for_clean("<p>Clean reader</p>", &[], "");
+        load(&view, &clean, Some(gdk::RGBA::WHITE));
+        assert_eq!(evaluate(&view, "document.body.innerText.trim()"), r#""Clean reader""#);
+        assert_eq!(evaluate(&view, "!!document.querySelector('#thurn-theme')"), "true");
+        let stale = Rc::new(Cell::new(false));
+        let discarded = stale.clone();
+        view.prepare(&clean, None, move |_| {
+            discarded.set(true);
+            false
+        });
+        let original = thurn_render::browser::for_viewer("<b>Original reader</b>", &[]);
+        load(&view, &original, None);
+        assert!(!stale.get());
+        assert_eq!(
+            evaluate(&view, "document.body.innerText.trim()"),
+            r#""Original reader""#
+        );
+        window.close();
+    }
+}

@@ -261,7 +261,7 @@ impl Request {
         };
         self.check()?;
         let items = visible.map(|m| mime.attachments(m)).unwrap_or_default();
-        // WebKit already handles the approved inline parts in its own page.
+        // The HTML viewer handles the approved inline parts in its own page.
         // Never decode a second set for the hidden text pane.
         #[cfg(has_html_view)]
         let text_pane = page.is_none();
@@ -371,8 +371,7 @@ impl Gui {
                     let mut ready = ready;
                     #[cfg(has_html_view)]
                     if let Some(page) = ready.page.as_mut().map(std::mem::take) {
-                        // Keep the headers unchanged through WebKit layout.
-                        // Only retain the HTML/text choice once WebKit owns the bytes.
+                        // Commit headers and body together after the native viewer finishes layout.
                         let bg = (!pane.original).then(|| g.pane_color(pane.p));
                         #[cfg(has_webkit)]
                         pane.p.stage_html(bg.unwrap_or_else(|| g.pane_color(pane.p)));
@@ -685,12 +684,14 @@ spam="off"
             Ok(std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap())
         };
         assert!(prepare(Choice::Text)?.images.is_empty());
+        #[cfg(has_html_view)]
+        assert!(!prepare(Choice::Html)?.page.unwrap().contains("data:image/png"));
         db.record_malware_scan(200, &store::digest(&image), None)?;
         assert_eq!(prepare(Choice::Text)?.images.len(), 1);
         #[cfg(has_html_view)]
         {
             let html = prepare(Choice::Html)?;
-            assert!(html.page.is_some() && html.images.is_empty());
+            assert!(html.page.unwrap().contains("data:image/png") && html.images.is_empty());
         }
         Ok(())
     }

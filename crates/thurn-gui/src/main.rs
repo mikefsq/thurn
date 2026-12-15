@@ -29,6 +29,7 @@ use folder_cache::{Key as FolderKey, Stamp};
 use theme::application_style;
 #[cfg(has_html_view)]
 #[cfg_attr(target_os = "macos", path = "macos_html.rs")]
+#[cfg_attr(windows, path = "windows_html.rs")]
 mod htmlview;
 mod list;
 mod live;
@@ -1313,11 +1314,13 @@ impl Gui {
         }
         self.set_invite(p, self.account_of(row.folder_id), ready.invite);
         let s = ready.body;
-        let webkit_html = cfg!(has_html_view) && ready.has_html;
+        let embedded_html = cfg!(has_html_view) && ready.has_html;
+        #[cfg(all(windows, has_html_view))]
+        let embedded_html = embedded_html && pane.html.available() && (!s.html || ready.page.is_some());
         p.text_btn.set_visible(s.both);
-        p.html_btn.set_visible(s.both || webkit_html);
-        p.original_btn.set_visible(webkit_html);
-        if s.html && webkit_html && pane.original {
+        p.html_btn.set_visible(s.both || embedded_html);
+        p.original_btn.set_visible(embedded_html);
+        if s.html && embedded_html && pane.original {
             p.original_btn.set_active(true);
         } else if s.html {
             p.html_btn.set_active(true);
@@ -1326,6 +1329,10 @@ impl Gui {
         }
         p.browser_btn.set_sensitive(report.encrypted.is_none() && ready.has_html);
         let note = s.auto_reason.map(|r| format!("({r}: showing the HTML version)"));
+        #[cfg(all(windows, has_html_view))]
+        let note = if s.html && ready.page.is_none() {
+            Some("HTML preview unavailable. Showing the message as text.".to_owned())
+        } else { note };
         self.set_unsubscribe(p, row.folder_id, ready.list);
         let mine: Vec<&str> = row.keywords.split_whitespace().collect();
         p.set_tags(&self.cfg().tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
@@ -1334,7 +1341,7 @@ impl Gui {
         #[cfg(not(has_html_view))]
         let html_ready = false;
         if html_ready {
-            #[cfg(all(target_os = "macos", has_html_view))]
+            #[cfg(all(any(target_os = "macos", windows), has_html_view))]
             pane.html.fallback(p, &s.rendered);
             p.stack.set_visible_child_name("html");
         } else {
@@ -4049,6 +4056,8 @@ fn wait_for_exit(pid: u32) -> std::io::Result<()> {
 }
 
 fn main() -> glib::ExitCode {
+    #[cfg(all(windows, has_html_view))]
+    let _apartment = htmlview::init();
     #[cfg(windows)]
     if let Some(pid) = std::env::args().nth(1)
         .and_then(|arg| arg.strip_prefix("--wait-for-exit=")?.parse().ok())

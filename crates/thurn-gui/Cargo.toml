@@ -5,21 +5,25 @@ edition = "2024"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Mail, calendars, and contacts for Linux and macOS"
+description = "Mail, calendars, and contacts for Linux, macOS and Windows"
 
 [[bin]]
 name = "thurn"
 path = "src/main.rs"
 
 [features]
-# WebKitGTK 6 on Linux, WKWebView on macOS. Without this, render mail as text.
-default = ["webkit"]
+# WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows.
+default = ["webkit", "webview2"]
+webview2 = ["dep:webview2-com", "dep:windows", "dep:serde_json"]
 webkit = ["dep:webkit6"]
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 webkit6 = { version = "0.5", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = { version = "0.39.1", optional = true }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Foundation"], optional = true }
+serde_json = { version = "1", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
