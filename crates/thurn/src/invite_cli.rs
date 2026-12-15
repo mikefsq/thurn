@@ -142,8 +142,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 pub(crate) fn event(cfg: &Config, paths: &Paths, title: &str) -> Result<(calendar::Object, calendar::Calendar)> {
     let store = Store::open(paths)?;
     let cals = calendar::visible_calendars(&store, cfg)?;
-    let mut matches = calendar::calendar_objects(&store, &cals)?.into_iter()
-        .filter(|o| o.ical.children_named("VEVENT").any(|e| e.text("SUMMARY").eq_ignore_ascii_case(title)));
+    let mut matches = calendar::lookup(&store, &cals, calendar::Lookup::Title(title))?.into_iter();
     let o = matches.next().ok_or_else(|| anyhow!("no event called {title:?}"))?;
     anyhow::ensure!(matches.next().is_none(), "multiple events are called {title:?}");
     let cal = cals.into_iter().find(|c| c.id == o.calendar).ok_or_else(|| anyhow!("its calendar is gone; sync"))?;

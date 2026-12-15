@@ -196,15 +196,8 @@ pub fn eligible(cfg: &Config, cal: &Calendar, account: &str) -> bool {
 }
 
 fn copies(store: &Store, cal: &Calendar, uid: &str) -> Result<Vec<Object>> {
-    let mut found = Vec::new();
-    if !uid.is_empty() {
-        calendar::visit_objects(store, Some(cal.id), |object| {
-            if object.ical.children_named("VEVENT").any(|e| e.text("UID") == uid) {
-                found.push(object);
-            }
-        })?;
-    }
-    Ok(found)
+    if uid.is_empty() { return Ok(Vec::new()); }
+    store.calendar_matches(cal.id, &calendar::Lookup::Uid(uid))
 }
 
 /// A saved invitation can be viewed even when its calendar isn't writable.
@@ -1273,7 +1266,10 @@ pub fn answered_elsewhere(cfg: &Config, paths: &Paths) -> Result<Vec<Elsewhere>>
     let cals = calendar::visible_calendars(&store, cfg)?;
     let known = store.answered()?;
     let mut out = vec![];
-    for o in calendar::calendar_objects(&store, &cals)? {
+    let now = Tz::UTC.now();
+    let from = now - SignedDuration::from_hours(24);
+    let to = now + SignedDuration::from_hours(24 * 366 * 3);
+    for o in calendar::lookup(&store, &cals, calendar::Lookup::Range(from, to))? {
         let Some(cal) = cals.iter().find(|c| c.id == o.calendar) else { continue };
         if !eligible(cfg, cal, &cal.account) || crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(&o) {
             continue;  // Exchange handles replies for its own meetings.
@@ -1286,8 +1282,7 @@ pub fn answered_elsewhere(cfg: &Config, paths: &Paths) -> Result<Vec<Elsewhere>>
             continue;
         }
         // Skip response notifications for past events.
-        let now = Tz::UTC.now();
-        if calendar::occurrences(std::slice::from_ref(&o), now - SignedDuration::from_hours(24), now + SignedDuration::from_hours(24 * 366 * 3)).is_empty() {
+        if calendar::occurrences(std::slice::from_ref(&o), from, to).is_empty() {
             continue;
         }
         let email = me.email.to_ascii_lowercase();

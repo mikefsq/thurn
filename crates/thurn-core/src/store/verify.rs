@@ -529,6 +529,7 @@ fn convert_with_sync(
         fs::read_to_string(&paths.config_file)? == text,
         "Account settings changed. Verify again."
     );
+    super::event_index::flush(&tx)?;
     pending.record(&tx)?;
     #[cfg(test)]
     super::checkpoint("before_commit");

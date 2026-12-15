@@ -90,7 +90,10 @@ pub struct CalendarWin {
     zone_selector: gtk::DropDown,
     cals: RefCell<Vec<Calendar>>,
     hidden: RefCell<HashSet<i64>>,
+    // Keep only the resources behind the displayed range and the task list.
     objects: RefCell<Vec<Object>>,
+    object_range: Cell<Option<(CalendarTime, CalendarTime)>>,
+    task_objects: RefCell<Vec<Object>>,
     title: gtk::Label,
     side_cals: gtk::Box,
     mini: gtk::Calendar,
@@ -383,7 +386,11 @@ impl CalendarWin {
                 if picker.ids.borrow().is_empty() { dismiss_editor(&self.editor); }
             }
         }
-        *self.objects.borrow_mut() = cal::calendar_objects(&g.store, &cals).unwrap_or_default();
+        self.object_range.set(None);
+        *self.task_objects.borrow_mut() = cal::lookup(&g.store, &cals, cal::Lookup::Tasks).unwrap_or_else(|e| {
+            log::warn!("Loading tasks: {e:#}");
+            Vec::new()
+        });
         *self.cals.borrow_mut() = cals;
         self.fill_side();
         self.redraw();
@@ -727,7 +734,7 @@ impl CalendarWin {
             *self.task_list_ids.borrow_mut() = ids;
         }
         let in_sidebar = |id: i64| self.cals.borrow().iter().any(|c| c.id == id && c.has_events());
-        for t in cal::tasks(&self.objects.borrow()).into_iter().filter(|t| !(hidden.contains(&t.calendar) && in_sidebar(t.calendar)) && (show_done || !t.done)) {
+        for t in cal::tasks(&self.task_objects.borrow()).into_iter().filter(|t| !(hidden.contains(&t.calendar) && in_sidebar(t.calendar)) && (show_done || !t.done)) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row.set_margin_top(2);
             row.set_margin_bottom(2);
@@ -755,7 +762,7 @@ impl CalendarWin {
             check.connect_toggled(move |c| {
                 let Some(me) = w.upgrade() else { return };
                 let done = c.is_active();
-                let Some(o) = me.objects.borrow().iter().find(|o| o.url == t2.url).cloned() else { return };
+                let Some(o) = me.task_objects.borrow().iter().find(|o| o.calendar == t2.calendar && o.url == t2.url).cloned() else { return };
                 let (Some(g), Some(calendar)) = (me.gui(), me.calendar(t2.calendar)) else { return };
                 let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
                 let (paths, uid, name) = (g.paths.clone(), t2.uid.clone(), t2.summary.clone());
@@ -773,7 +780,7 @@ impl CalendarWin {
                 }
                 let t3 = t2.clone();
                 me.menu(r2.upcast_ref(), x, y, vec![("Delete Task", Box::new(move |me: &Rc<CalendarWin>| {
-                    let Some(o) = me.objects.borrow().iter().find(|o| o.url == t3.url).cloned() else { return };
+                    let Some(o) = me.task_objects.borrow().iter().find(|o| o.calendar == t3.calendar && o.url == t3.url).cloned() else { return };
                     let (Some(g), Some(calendar)) = (me.gui(), me.calendar(t3.calendar)) else { return };
                     let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
                     let (paths, name) = (g.paths.clone(), t3.summary.clone());
@@ -1198,10 +1205,29 @@ impl CalendarWin {
         dlg.present();
     }
 
+    fn load_range(&self, from: CalendarTime, to: CalendarTime) {
+        if self.object_range.get() == Some((from, to)) { return; }
+        let Some(g) = self.gui() else { return };
+        match cal::lookup(&g.store, &self.cals.borrow(), cal::Lookup::Range(from, to)) {
+            Ok(objects) => {
+                self.objects.replace(objects);
+                self.object_range.set(Some((from, to)));
+            }
+            Err(e) => {
+                self.objects.borrow_mut().clear();
+                self.object_range.set(None);
+                self.status.set_text("Could not load calendar events.");
+                log::warn!("Loading calendar events: {e:#}");
+            }
+        }
+    }
+
     /// The occurrences in [from, to) of the calendars shown, in the view's zone.
     fn between(&self, from: Date, to: Date) -> Vec<Occurrence> {
+        let (from, to) = (self.midnight(from), self.midnight(to));
+        self.load_range(from, to);
         let hidden = self.hidden.borrow();
-        cal::occurrences(&self.objects.borrow(), self.midnight(from), self.midnight(to)).into_iter().filter(|o| !hidden.contains(&o.calendar)).collect()
+        cal::occurrences(&self.objects.borrow(), from, to).into_iter().filter(|o| !hidden.contains(&o.calendar)).collect()
     }
 
     fn redraw(self: &Rc<Self>) {
@@ -1565,6 +1591,8 @@ impl CalendarWin {
     fn results(self: &Rc<Self>, q: &str) {
         // Expand matching events into occurrences within ten years of today in either direction.
         let t = self.today();
+        let (from, to) = (self.midnight(t - 3653.days()), self.midnight(t + 3653.days()));
+        self.load_range(from, to);
         let hidden = self.hidden.borrow().clone();
         let matching: Vec<Object> = self
             .objects
@@ -1574,7 +1602,7 @@ impl CalendarWin {
             .filter(|o| o.ical.children_named("VEVENT").any(|e| ["SUMMARY", "LOCATION", "DESCRIPTION"].iter().any(|k| e.text(k).to_lowercase().contains(q))))
             .cloned()
             .collect();
-        let mut occ = cal::occurrences(&matching, self.midnight(t - 3653.days()), self.midnight(t + 3653.days()));
+        let mut occ = cal::occurrences(&matching, from, to);
         // List upcoming matches first, followed by past matches in reverse date order.
         let now = self.midnight(t);
         occ.sort_by_key(|o| if o.end >= now { (0, o.start.instant.as_second()) } else { (1, -o.start.instant.as_second()) });
@@ -1931,7 +1959,7 @@ impl CalendarWin {
     /// Only return writable events that still exist in the cache.
     fn target(&self, occ: &Occurrence) -> Option<(Object, Calendar, thurn_core::config::Account)> {
         let g = self.gui()?;
-        let obj = self.objects.borrow().iter().find(|x| x.url == occ.url).cloned()?;
+        let obj = self.objects.borrow().iter().find(|x| x.calendar == occ.calendar && x.url == occ.url).cloned()?;
         let c = self.calendar(occ.calendar)?;
         if c.readonly {
             return None;
@@ -3047,7 +3075,7 @@ fn then_people(cfg: &Config, paths: &thurn_core::Paths, c: &Calendar, url: &str,
     let r = (|| -> anyhow::Result<String> {
         use anyhow::Context;
         let store = thurn_core::store::Store::open(paths)?;
-        let o = cal::objects(&store)?.into_iter().find(|o| o.calendar == c.id && o.url == url).context("Saved event not found")?;
+        let o = cal::lookup(&store, std::slice::from_ref(c), cal::Lookup::Url(url))?.into_iter().next().context("Saved event not found")?;
         let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
         let root = thurn_core::send::block_on(invite::organize(cfg, paths, &c, &o, &uid, acct, from, list))?;
         if send && !list.is_empty() {
@@ -3171,8 +3199,11 @@ impl Gui {
         let already_open = self.calwin.borrow().is_some();
         let win = self.calendar_window();
         if already_open { win.reload(); }
-        let event = win.objects.borrow().iter().find(|o| o.calendar == calendar && o.id == id)
-            .and_then(|o| invite::saved_occurrence(inv, o, win.tz.get()));
+        let event = win.calendar(calendar).and_then(|c| {
+            let objects = cal::lookup(&self.store, &[c], cal::Lookup::Uid(&inv.uid)).ok()?;
+            let obj = objects.into_iter().find(|o| o.id == id)?;
+            invite::saved_occurrence(inv, &obj, win.tz.get())
+        });
         let Some(event) = event else {
             win.status.set_text("This event is no longer available in the selected calendar.");
             self.refresh_invitations();
@@ -3327,6 +3358,8 @@ impl Gui {
             cals: Default::default(),
             hidden: Default::default(),
             objects: Default::default(),
+            object_range: Cell::new(None),
+            task_objects: Default::default(),
             title,
             side_cals,
             mini: mini.clone(),

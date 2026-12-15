@@ -116,6 +116,26 @@ pub fn visible_calendars(store: &Store, cfg: &Config) -> Result<Vec<Calendar>> {
     Ok(visible)
 }
 
+/// Narrow the resources to parse before expanding events or opening an editor.
+pub enum Lookup<'a> {
+    Uid(&'a str),
+    Url(&'a str),
+    Title(&'a str),
+    /// An event or task identified by UID, title or resource URL.
+    Key(&'a str),
+    Tasks,
+    /// Candidates only. Pass these to occurrences() for exact timezone and recurrence handling.
+    Range(CalendarTime, CalendarTime),
+}
+
+pub fn lookup(store: &Store, calendars: &[Calendar], query: Lookup<'_>) -> Result<Vec<Object>> {
+    let mut objects = Vec::new();
+    for cal in calendars {
+        objects.extend(store.calendar_matches(cal.id, &query)?);
+    }
+    Ok(objects)
+}
+
 pub fn calendar_objects(store: &Store, calendars: &[Calendar]) -> Result<Vec<Object>> {
     let mut objects = Vec::new();
     for calendar in calendars {
@@ -1914,8 +1934,8 @@ pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str)
         one.children.extend(root.children_named("VEVENT").filter(|e| e.text("UID") == uid).cloned());
         no_scheduling(&mut one);
         let store = Store::open(paths)?;
-        let matches = objects_in(&store, Some(cal.id))?;
-        let mut existing = matches.iter().filter(|o| o.ical.children_named("VEVENT").any(|e| e.text("UID") == uid));
+        let matches = store.calendar_matches(cal.id, &Lookup::Uid(&uid))?;
+        let mut existing = matches.iter();
         if let Some(o) = existing.next() {
             anyhow::ensure!(existing.next().is_none(), "Multiple events share this UID in the selected calendar");
             anyhow::ensure!(!(crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o)),

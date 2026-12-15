@@ -29,6 +29,7 @@ mod scan;
 mod downloads;
 mod sent_actions;
 mod header_backfill;
+mod event_index;
 
 macro_rules! action_bits {
     () => { "(EXISTS(SELECT 1 FROM sent_actions a WHERE a.source_account=f.account AND a.source_id=m.message_id AND a.kind=1)
@@ -1897,6 +1898,9 @@ impl Store {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
         self.calendar_changed.set(false);
         let value = f(self)?;
+        if self.calendar_changed.get() {
+            event_index::flush(&tx)?;
+        }
         tx.commit()?;
         if self.calendar_changed.replace(false) {
             self.signal(Self::CALENDAR_SIGNAL);
@@ -3111,6 +3115,9 @@ impl Store {
     }
 
     pub fn put_event(&self, calendar: i64, url: &str, etag: &str, data: &str) -> Result<()> {
+        if self.db.is_autocommit() {
+            return self.transaction(|s| s.put_event(calendar, url, etag, data));
+        }
         self.db.execute(
             "INSERT INTO events (calendar, url, etag, data) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (calendar, url) DO UPDATE SET etag = excluded.etag, data = excluded.data",
@@ -3145,6 +3152,9 @@ impl Store {
     }
 
     pub(crate) fn update_jmap_projections(&self, projections: &[(i64, String, String)]) -> Result<usize> {
+        if self.db.is_autocommit() {
+            return self.transaction(|s| s.update_jmap_projections(projections));
+        }
         if projections.is_empty() {
             return Ok(0);
         }
@@ -3157,6 +3167,9 @@ impl Store {
     }
 
     pub(crate) fn put_jmap_event(&self, calendar: i64, url: &str, etag: &str, data: &str, raw: &str) -> Result<usize> {
+        if self.db.is_autocommit() {
+            return self.transaction(|s| s.put_jmap_event(calendar, url, etag, data, raw));
+        }
         let changed = self.db.execute(
             "INSERT INTO events (calendar, url, etag, data, jmap_json) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, jmap_json=excluded.jmap_json
@@ -3586,6 +3599,9 @@ fn update_schema(db: &Connection) -> Result<()> {
     if !has("events", "jmap_json")? {
         db.execute_batch("ALTER TABLE events ADD COLUMN jmap_json TEXT")?;
     }
+    db.execute_batch(event_index::SCHEMA)?;
+    once("event-components-v1", "INSERT OR IGNORE INTO pending_event_index SELECT id FROM events")?;
+    event_index::flush(db)?;
     // Rebuild per-address responses on sync because several identities can receive the same
     // invitation.
     db.execute_batch("DROP TABLE IF EXISTS answered")?;

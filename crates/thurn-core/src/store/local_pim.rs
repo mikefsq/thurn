@@ -304,13 +304,10 @@ pub(crate) fn import_calendar(paths: &Paths, cal: &Calendar, root: Component) ->
         item.children.push(component);
     }
     write(paths, |s| {
-        let existing = crate::calendar::objects_in(s, Some(cal.id))?
-            .into_iter()
-            .map(|o| (o.url.clone(), o))
-            .collect::<std::collections::HashMap<_, _>>();
         for (uid, item) in &items {
             let url = format!("{}/{}.ics", cal.url, digest(uid.as_bytes()));
-            put(s, cal, existing.get(&url), item)?;
+            let existing = s.calendar_matches(cal.id, &crate::calendar::Lookup::Url(&url))?;
+            put(s, cal, existing.first(), item)?;
         }
         Ok(items.len())
     })

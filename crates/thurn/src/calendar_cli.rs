@@ -137,10 +137,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 cals.retain(|c| c.name.eq_ignore_ascii_case(&name) || c.url == name || format!("{}/{}", c.account, c.name) == name || format!("{}/{}", cfg.account_label(&c.account), c.name) == name);
                 anyhow::ensure!(!cals.is_empty(), "no calendar {name:?}");
             }
-            let mut matches = calendar::calendar_objects(&store, &cals)?.into_iter().filter(|o| {
-                o.url == *key || o.ical.children.iter().any(|c| matches!(c.name.as_str(), "VEVENT" | "VTODO")
-                    && (c.text("UID") == *key || c.text("SUMMARY").eq_ignore_ascii_case(key)))
-            });
+            let mut matches = calendar::lookup(&store, &cals, calendar::Lookup::Key(key))?.into_iter();
             let record = matches.next().context("no matching event or task")?;
             anyhow::ensure!(matches.next().is_none(), "multiple records match; use a UID, resource URL or --calendar ACCOUNT/NAME");
             crate::terminal::export(&record.ical.to_string());
@@ -150,7 +147,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
             let all = opts.has("all");
-            for t in calendar::tasks(&calendar::calendar_objects(&store, &cals)?).into_iter().filter(|t| all || !t.done) {
+            for t in calendar::tasks(&calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?).into_iter().filter(|t| all || !t.done) {
                 let list = cals.iter().find(|c| c.id == t.calendar).map(|c| c.name.as_str()).unwrap_or("");
                 let due = match t.due {
                     Some(d) if t.due_has_time => format!(" (due {})", d.strftime("%a %Y-%m-%d %H:%M")),
@@ -178,9 +175,9 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
-            let objs = calendar::calendar_objects(&store, &cals)?;
+            let objs = calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?;
             let t = calendar::tasks(&objs).into_iter().find(|t| t.summary.eq_ignore_ascii_case(title)).ok_or_else(|| anyhow!("no task called {title:?}"))?;
-            let o = objs.iter().find(|o| o.url == t.url).ok_or_else(|| anyhow!("its list is gone; sync"))?;
+            let o = objs.iter().find(|o| o.calendar == t.calendar && o.url == t.url).ok_or_else(|| anyhow!("its list is gone; sync"))?;
             let cal = cals.iter().find(|c| c.id == t.calendar).ok_or_else(|| anyhow!("its list is gone; sync"))?;
             let undo = opts.has("undo");
             block_on(calendar::set_task_done(&cfg.pim_account(&cal.account)?, paths, cal, o, &t.uid, !undo))?;
@@ -254,10 +251,11 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             };
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
-            let objs = calendar::calendar_objects(&store, &cals)?;
             let start = calendar::midnight(tz, from);
             let end = jiff::Span::new().try_days(days).and_then(|span| from.checked_add(span)).map_err(|_| anyhow!("end date is out of range"))?;
-            for o in calendar::occurrences(&objs, start, calendar::midnight(tz, end)) {
+            let end = calendar::midnight(tz, end);
+            let objs = calendar::lookup(&store, &cals, calendar::Lookup::Range(start, end))?;
+            for o in calendar::occurrences(&objs, start, end) {
                 let cal = cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.as_str()).unwrap_or("");
                 let when = if o.all_day {
                     let last = o.end.date().yesterday().unwrap_or(o.start.date());
