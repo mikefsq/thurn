@@ -1,8 +1,10 @@
 //! GTK4 desktop mail window with folder navigation, search, message list, and preview.
 //! Uses thurn-core for mail operations and thurn-render for message display.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod addressbook;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod badge;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -386,6 +388,7 @@ struct Gui {
     /// Notify only for messages above this inbox ID watermark.
     notified_upto: Cell<i64>,
     notification_pending: Cell<bool>,
+    #[cfg(unix)]
     badge: Rc<badge::Badge>,
     launched: i64,
     synced_inboxes: Vec<i64>,
@@ -542,6 +545,7 @@ impl Gui {
         }
         self.plan_folder_warmup();
         let unread = self.folders.inbox_unread();
+        #[cfg(unix)]
         self.badge.update(cfg.view.unread_badge, unread);
         self.window.set_title(Some(&if unread > 0 { format!("thurn — {unread} unread") } else { "thurn".to_string() }));
     }
@@ -1940,12 +1944,21 @@ impl Gui {
             Some(request) => std::process::Stdio::from(request.pipe()?),
             None => std::process::Stdio::null(),
         };
-        std::process::Command::new("sh")
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = std::process::Command::new(exe);
+            command.arg(format!("--wait-for-exit={pid}"));
+            command
+        };
+        #[cfg(unix)]
+        let mut command = std::process::Command::new("sh");
+        #[cfg(unix)]
+        command
             .arg("-c")
             .arg("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; shift; exec \"$0\" \"$@\"")
             .arg(&exe)
-            .arg(pid.to_string())
-            .args(request.map(|_| "--finish-archive"))
+            .arg(pid.to_string());
+        command.args(request.map(|_| "--finish-archive"))
             .stdin(input)
             .spawn()?;
         Ok(())
@@ -2732,6 +2745,7 @@ fn build(
         calwin: RefCell::new(None),
         notified_upto: Cell::new(notified_upto),
         launched, synced_inboxes, notification_pending: Cell::new(false),
+        #[cfg(unix)]
         badge: badge::Badge::new(app),
         files: RefCell::new(Default::default()),
         seq: Cell::new(0),
@@ -3439,9 +3453,8 @@ fn build(
     }
     if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg(), &gui.paths).startup_notice(&gui.cfg()) {
         gui.set_status(&notice, true);
-        // Keep the startup warning in the status bar on macOS. Only request
-        // notification permission for actual mail or calendar alerts.
-        #[cfg(not(target_os = "macos"))]
+        // Only send startup filter notifications to the Unix desktop.
+        #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(app) = window.application() {
             let n = gio::Notification::new("Mail filters");
             n.set_body(Some(&notice));
@@ -3954,7 +3967,13 @@ fn register() -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn register() -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+        "Windows file association registration is unavailable in this build."))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 /// `thurn --register`: a desktop entry in ~/.local/share/applications,
 /// so the desktop offers thurn for mail links, messages, calendars, and contacts (choose it in
 /// Settings → Default Applications, or `xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto`).
@@ -4002,7 +4021,42 @@ fn finish_archive(requested: bool) -> anyhow::Result<Option<anyhow::Result<Strin
     Ok(verify::recover(&paths)?.map(Ok))
 }
 
+// The old instance owns the profile until shutdown. Wait before opening
+// any Thurn files, keeping stdin available for an archive conversion request.
+#[cfg(windows)]
+fn wait_for_exit(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: OpenProcess returns an owned handle or null if the process
+    // is already gone or inaccessible. Request only the right to wait.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    // SAFETY: this is the sole owner and the handle stays open for the wait.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn main() -> glib::ExitCode {
+    #[cfg(windows)]
+    if let Some(pid) = std::env::args().nth(1)
+        .and_then(|arg| arg.strip_prefix("--wait-for-exit=")?.parse().ok())
+        && let Err(error) = wait_for_exit(pid)
+    {
+        eprintln!("Could not wait for Thurn to exit: {error}");
+        return glib::ExitCode::FAILURE;
+    }
     // Reduce GTK's graphics allocations on macOS. Native WKWebView handles
     // HTML independently. Keep explicit renderer overrides for profiling.
     #[cfg(target_os = "macos")]

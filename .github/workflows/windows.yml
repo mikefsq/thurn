@@ -1,4 +1,4 @@
-name: Windows core and CLI
+name: Windows desktop and CLI
 on:
   workflow_dispatch:
 
@@ -22,7 +22,8 @@ jobs:
             git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
             mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-gpgme mingw-w64-ucrt-x86_64-libgpg-error
-            mingw-w64-ucrt-x86_64-gnupg
+            mingw-w64-ucrt-x86_64-gnupg mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libical
       - name: Build and test in a disposable Windows profile
         shell: msys2 {0}
         run: bash scripts/windows-build.sh

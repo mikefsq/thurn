@@ -126,6 +126,7 @@ impl Gui {
         if let Some(engine) = self.engine.current.borrow().as_ref() {
             engine.update_outgoing(cfg.clone());
         }
+        #[cfg(unix)]
         if old.view.unread_badge != cfg.view.unread_badge {
             self.badge.update(cfg.view.unread_badge, self.folders.inbox_unread());
         }
@@ -304,7 +305,9 @@ password="unused"
             ));
         }
         std::fs::write(&paths.config_file, config)?;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         std::fs::set_permissions(&paths.config_file, std::fs::Permissions::from_mode(0o600))?;
         let mut db = Store::open(&paths)?;
         let first = db.upsert_folder("first", "INBOX", None, Some("inbox"), true)?;
@@ -482,6 +485,7 @@ password="unused"
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn unread_badge_tracks_inboxes_and_live_settings() -> anyhow::Result<()> {

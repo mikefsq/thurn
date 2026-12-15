@@ -154,7 +154,9 @@ password="unused"
 "#,
     )?;
     let original = std::fs::read_to_string(&paths.config_file)?;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     std::fs::set_permissions(&paths.config_file, std::fs::Permissions::from_mode(0o600))?;
     let folder = Store::open(&paths)?.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
     gtk::init()?;
@@ -312,8 +314,19 @@ password="unused"
     let blocked = paths.mail().join("test/blocked");
     std::fs::create_dir_all(&blocked)?;
     std::fs::write(blocked.join("message"), b"fixture")?;
+    #[cfg(unix)]
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500))?;
-    if std::fs::File::create(blocked.join("probe")).is_err() {
+    #[cfg(unix)]
+    let protected = std::fs::File::create(blocked.join("probe")).is_err();
+    #[cfg(windows)]
+    let conflict = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Keep the file readable but deny deletion until the retry.
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(blocked.join("message"))?
+    };
+    #[cfg(windows)]
+    let protected = true;
+    if protected {
         let config = std::fs::read_to_string(&paths.config_file)?;
         std::fs::write(&paths.config_file, format!("{config}\n{original}"))?;
         s.saved();
@@ -333,8 +346,16 @@ password="unused"
                     .to_string_lossy()
                     .starts_with(".thurn-purge-")
             })
-            .unwrap()
-            .path();
+            .map(|entry| entry.path());
+        #[cfg(windows)]
+        let detached = {
+            drop(conflict);
+            // A sharing conflict may also prevent the initial directory rename.
+            detached.unwrap_or_else(|| paths.mail().join("test"))
+        };
+        #[cfg(unix)]
+        let detached = detached.unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(
             detached.join("blocked"),
             std::fs::Permissions::from_mode(0o700),
@@ -346,6 +367,7 @@ password="unused"
         assert!(g.cfg().local.iter().any(|a| a.name == key));
     } else {
         // A privileged test user can override the write protection.
+        #[cfg(unix)]
         std::fs::set_permissions(blocked, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())

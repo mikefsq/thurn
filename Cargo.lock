@@ -5101,6 +5101,7 @@ dependencies = [
  "thurn-dav",
  "thurn-render",
  "webkit6",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -498,7 +498,9 @@ password="unused"
 spam="off"
 "#,
         )?;
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
         std::fs::set_permissions(&paths.config_file, std::fs::Permissions::from_mode(0o600))?;
         let mut db = Store::open(&paths)?;
         let folder = db.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
@@ -535,7 +537,8 @@ spam="off"
         assert_eq!(g.preview.attachments.is_sensitive(), !has_scanner);
         let banner = g.preview.banners.last_child().expect("scan banner");
         let button = banner.last_child().and_downcast::<gtk::Button>().expect("Scan button");
-        assert!(banner.is_visible() && button.is_sensitive());
+        assert!(banner.is_visible() && button.is_sensitive(), "banner {} parent {} preview {} button {} sensitive {} label {:?}",
+            banner.get_visible(), g.preview.banners.get_visible(), g.preview.root.is_visible(), button.get_visible(), button.is_sensitive(), button.label());
         assert_eq!(button.label().as_deref(), Some("Scan"));
         let p = &g.preview;
         assert!(p.attach_bar.bar.is_visible() && p.attachments.first_child().is_none());

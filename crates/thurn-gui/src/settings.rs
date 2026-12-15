@@ -13,6 +13,9 @@ use thurn_core::config::{Account, Config};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+#[cfg(windows)]
+const SECRET_HINT: &str = "Store in Windows Credential Manager";
+#[cfg(unix)]
 const SECRET_HINT: &str = "Store in the keyring, or choose plaintext storage if unavailable";
 
 /// DAV credentials can use a separate keyring entry from the mail account.
@@ -732,12 +735,15 @@ impl Settings {
             let t = self.tab("Reading and Writing");
             self.appearance_section(&t);
             let g = self.section(&t, "Reading");
+            #[cfg(not(has_html_view))]
+            self.field(&g, 0, "", "Message format", &["view", "default"], Kind::Choice(&["clean", "text"]), "Clean shows HTML as text. Text uses the plain text part when available.");
+            #[cfg(has_html_view)]
             self.field(&g, 0, "", "HTML mail opens as", &["view", "default"], Kind::Choice(&["clean", "original", "text"]), "Clean: the desktop's look; Original: as designed; Text: the sender's text version");
             self.field(&g, 1, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
             self.field(&g, 2, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
             self.field(&g, 3, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
             self.field(&g, 4, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(unix, not(target_os = "macos")))]
             self.field(&g, 5, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
             let g = self.section(&t, "Mail filters");
             self.field(&g, 0, "", "ClamAV attachment scanning", &["filters", "virus"], Kind::FilterToggle, "Require a clean scan before opening or saving attachments");
@@ -783,6 +789,8 @@ impl Settings {
                     if !thurn_core::secrets::available() {
                         let message = if cfg!(target_os = "macos") {
                             "The login Keychain is unavailable."
+                        } else if cfg!(windows) {
+                            "Windows Credential Manager is unavailable."
                         } else {
                             "No keyring is running (GNOME Keyring, KeePassXC or KWallet with Secret Service)."
                         };
@@ -1163,6 +1171,7 @@ impl Settings {
         };
         // Collect keyring failures for a single plaintext-storage prompt.
         let mut credential_changed = false;
+        #[cfg(unix)]
         let mut not_kept: Vec<(Vec<String>, String, String, String)> = vec![];
         // Save an explicit calendar password before replacing a legacy shared DAV entry.
         self.fields.borrow_mut().sort_by_key(|f| f.path != ["cal", "password"]);
@@ -1267,9 +1276,13 @@ impl Settings {
                             Ok(()) => { credential_changed = true; f.original.is_some().then_some(Value::Remove) },
                             Err(e) => {
                                 log::warn!("{name}: password not saved in the keyring: {e:#}");
-                                let label = f.label.clone();
-                                not_kept.push((f.path.clone(), label, t, format!("{e:#}")));
-                                None
+                                #[cfg(windows)]
+                                return self.say(&format!("Could not save {} in Windows Credential Manager: {e:#}", f.label), true);
+                                #[cfg(unix)]
+                                {
+                                    not_kept.push((f.path.clone(), f.label.clone(), t, format!("{e:#}")));
+                                    None
+                                }
                             }
                         }
                     }
@@ -1315,7 +1328,11 @@ impl Settings {
             false
         };
         // Save other preferences before asking whether to persist failed keyring entries in plaintext.
+        #[cfg(windows)]
+        let asking = false;
+        #[cfg(unix)]
         let asking = !not_kept.is_empty();
+        #[cfg(unix)]
         if asking {
             let w = Rc::downgrade(self);
             let (name2, list) = (name.clone(), not_kept);
@@ -1767,6 +1784,7 @@ impl Settings {
     }
 
     /// Offer a private, unencrypted config entry when the keyring write fails.
+    #[cfg(unix)]
     fn ask_plain_passwords(self: &Rc<Self>, account: &str, list: Vec<(Vec<String>, String, String, String)>) {
         let what: Vec<String> = list.iter().map(|(_, label, _, why)| format!("{label}: {why}")).collect();
         let ask = gtk::AlertDialog::builder()

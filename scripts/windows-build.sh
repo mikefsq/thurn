@@ -12,8 +12,8 @@ rustc -vV
 cargo -V
 pacman -Q
 gcc -dumpmachine
-pkg-config --print-errors --exists 'gpgme >= 1.13' 'gpg-error >= 1.12'
-pkg-config --modversion gpgme gpg-error
+pkg-config --print-errors --exists 'gpgme >= 1.13' 'gpg-error >= 1.12' 'gtk4 >= 4.12' libical
+pkg-config --modversion gpgme gpg-error gtk4 libical
 gpg --version
 gpgsm --version
 
@@ -22,7 +22,7 @@ profile=$(mktemp -d)
 export THURN_HOME="$(cygpath -aw "$profile/Thurn Résumé")"
 unset THURN_KEYRING
 trap 'rm -rf "$profile"' EXIT
-packages=(-p thurn-core -p thurn-dav -p thurn-render -p thurn)
+packages=(-p thurn-core -p thurn-dav -p thurn-render -p thurn -p thurn-gui)
 cargo check --locked "${packages[@]}" --all-targets
 cargo test --locked "${packages[@]}" --no-fail-fast
 for TZ in UTC America/New_York Europe/Berlin; do
@@ -33,7 +33,7 @@ unset TZ
 rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/filter.exe"
 THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" cargo test --locked -p thurn-core --lib windows_filter_processes -- --ignored
 THURN_KEYRING=1 cargo test --locked -p thurn-core --test windows_credentials -- --ignored
-cargo build --locked --release -p thurn --bin thurn-cli
+cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn
 exe=target/windows/release/thurn-cli.exe
 "$exe" --version
 "$exe" paths
@@ -44,6 +44,13 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 "$exe" search --ids Portabilitycheck | grep -F Portabilitycheck
 "$exe" db check
 objdump -p "$exe" | grep 'DLL Name'
+
+# Exercise the reader against the same offline Maildir. The screenshot
+# command closes the window once GTK has rendered the selected message.
+desktop=target/windows/release/thurn.exe
+objdump -p "$desktop" | grep 'DLL Name'
+GSK_RENDERER=cairo timeout 60s "$desktop" --screenshot "$(cygpath -aw "$profile/reader.png")"
+test -s "$profile/reader.png"
 
 # Some Windows GnuPG distributions use a home beside the binaries even
 # when GNUPGHOME is set. Keep both locations inside this test run.
