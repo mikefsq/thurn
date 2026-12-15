@@ -2,13 +2,13 @@
 //! No database write transaction spans a recursive filesystem deletion.
 use super::{Store, local, lock_account, rename, sha_hex};
 use crate::{Paths, accounts};
+use crate::platform::filesystem;
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::ErrorKind,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -66,12 +66,12 @@ impl Cache {
         ensure!(meta.is_dir(), "Cannot purge a linked or invalid Maildir.");
         let path = path.canonicalize()?;
         let parent = path.parent().context("Missing Maildir parent")?;
-        let parent_inode = fs::metadata(parent)?.ino();
+        let parent_inode = filesystem::id(&fs::metadata(parent)?).node;
         Ok(Some(Self {
             path,
             parent_inode,
-            inode: meta.ino(),
-            changed: (meta.ctime(), meta.ctime_nsec()),
+            inode: filesystem::id(&meta).node,
+            changed: filesystem::changed(&meta),
         }))
     }
 
@@ -95,7 +95,7 @@ impl Cache {
         let dir = fs::File::open(&parent)?;
         ensure!(
             parent.join(configured.file_name().context("Missing Maildir name")?) == self.path
-                && dir.metadata()?.ino() == self.parent_inode,
+                && filesystem::id(&dir.metadata()?).node == self.parent_inode,
             "Maildir location changed. Check the original drive."
         );
         // After detaching, only the unique hidden directory can be removed.
@@ -108,11 +108,11 @@ impl Cache {
                     fs::symlink_metadata(&self.path).context("Cannot find the original Maildir")?;
                 ensure!(
                     m.is_dir()
-                        && m.ino() == self.inode
-                        && (m.ctime(), m.ctime_nsec()) == self.changed,
+                        && filesystem::id(&m).node == self.inode
+                        && filesystem::changed(&m) == self.changed,
                     "The Maildir changed after removal was requested. Refusing to delete it."
                 );
-                local::rename_new(&self.path, &detached)
+                filesystem::rename_new(&self.path, &detached)
                     .context("Cannot detach the Maildir for deletion")?;
             }
             dir.sync_all()?;
@@ -127,7 +127,7 @@ impl Cache {
         super::checkpoint("detached");
         if let Some(m) = metadata(&detached)? {
             ensure!(
-                m.is_dir() && m.ino() == self.inode,
+                m.is_dir() && filesystem::id(&m).node == self.inode,
                 "The detached Maildir was replaced."
             );
             local::protect_archives(&detached, &paths.mail_locations()?.1)?;
@@ -252,13 +252,7 @@ impl Plan {
                 accounts::write_config(&paths.config_file, &updated)?;
                 text = updated;
             }
-            fs::File::open(
-                paths
-                    .config_file
-                    .parent()
-                    .context("Missing configuration directory")?,
-            )?
-            .sync_all()?;
+            filesystem::sync_dir(paths.config_file.parent().context("Missing configuration directory")?)?;
             #[cfg(test)]
             super::checkpoint("delete_settings");
             store.db.execute(

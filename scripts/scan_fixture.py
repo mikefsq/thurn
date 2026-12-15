@@ -1,14 +1,12 @@
 """Run attachment checks with a local scanner fixture, independent of host filters."""
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 
 
 def install_scanner(directory):
     tools = Path(directory)
-    (tools / "stdbuf").symlink_to(shutil.which("stdbuf"))
     scanner = tools / "clamscan"
     scanner.write_text("""#!/bin/sh
 while IFS= read -r file; do

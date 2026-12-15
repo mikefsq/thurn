@@ -39,6 +39,7 @@ mod jmap_calendar;
 pub mod maildir;
 pub mod oauth;
 pub mod partial;
+mod platform;
 pub mod rules;
 pub mod search;
 pub mod secrets;

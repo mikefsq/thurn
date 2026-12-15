@@ -851,7 +851,15 @@ fn watch_events(own: Vec<(std::path::PathBuf, UnboundedSender<Kick>)>) -> Result
     // Ignore read events so scanning the Maildir cannot wake the syncer again.
     let config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
     let mut w = notify::RecommendedWatcher::new(move |res: notify::Result<notify::Event>| {
-        let Ok(ev) = res else { return };
+        let ev = match res {
+            Ok(ev) if !ev.need_rescan() => ev,
+            // An overflow can omit both paths and individual events. Wake
+            // each account once and let the normal scan skip unchanged folders.
+            _ => {
+                for (_, tx) in &own { let _ = tx.send(Kick::Local); }
+                return;
+            }
+        };
         if matches!(ev.kind, notify::EventKind::Access(_)) {
             return;
         }
@@ -1874,13 +1882,23 @@ type OutboxWatcher = notify::RecommendedWatcher;
 
 fn watch_outbox(paths: &Paths, tx: tokio::sync::watch::Sender<()>) -> Result<OutboxWatcher> {
     use notify::Watcher;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = paths.data_dir.join(Store::OUTBOX_SIGNAL);
-    std::fs::OpenOptions::new().write(true).create(true).truncate(false)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
+    crate::platform::permissions::signal_file(&path)?;
+    let mut sender = Some(tx);
     let mut watcher = OutboxWatcher::new(move |event: notify::Result<notify::Event>| {
-        if let Err(e) = event { log::warn!("Outbox notification: {e}"); }
-        tx.send_replace(());
+        // Losing the signal file invalidates a file watch. Closing the channel
+        // wakes the schedulers and enables their read-only fallback.
+        match event {
+            Err(e) => {
+                log::warn!("Outbox notification: {e}");
+                sender.take();
+            }
+            Ok(ev) if matches!(ev.kind, notify::EventKind::Remove(_) |
+                notify::EventKind::Modify(notify::event::ModifyKind::Name(_))) => {
+                sender.take();
+            }
+            Ok(_) => if let Some(tx) = &sender { tx.send_replace(()); },
+        }
     }, notify::Config::default().with_poll_interval(Duration::from_secs(1)))?;
     watcher.watch(&path, notify::RecursiveMode::NonRecursive)?;
     Ok(watcher)
@@ -1898,6 +1916,24 @@ async fn scheduled_draft_wakes_a_waiting_outbox() -> Result<()> {
         store.signal(Store::OUTBOX_SIGNAL);
         tokio::time::timeout(Duration::from_secs(3), changes.changed()).await??;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn outbox_coalesces_notifications_and_falls_back_when_the_signal_disappears() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths { data_dir: dir.path().to_owned(), config_file: dir.path().join("config.toml") };
+    let store = Store::open(&paths)?;
+    let (tx, mut changes) = tokio::sync::watch::channel(());
+    let _watcher = watch_outbox(&paths, tx)?;
+    for _ in 0..3 { store.signal(Store::OUTBOX_SIGNAL); }
+    tokio::time::timeout(Duration::from_secs(4), changes.changed()).await??;
+    std::fs::remove_file(paths.data_dir.join(Store::OUTBOX_SIGNAL))?;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while changes.changed().await.is_ok() {}
+    }).await?;
+    assert!(changes.has_changed().is_err());
     Ok(())
 }
 

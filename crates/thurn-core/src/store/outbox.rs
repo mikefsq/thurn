@@ -7,9 +7,9 @@ use crate::sync::Remote;
 use crate::{Paths, maildir, send, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use crate::platform::{filesystem, permissions};
 use std::path::{Path, PathBuf};
 
 pub(super) const SCHEMA: &str = "
@@ -213,7 +213,7 @@ impl Store {
                 fs::remove_dir_all(files)?;
             }
         }
-        File::open(dir)?.sync_all()?;
+        filesystem::sync_dir(&dir)?;
         Ok(())
     }
 
@@ -273,13 +273,13 @@ fn retry_wait(account: &str, key: &str) -> bool {
 
 fn private_dir(paths: &Paths) -> Result<PathBuf> {
     let dir = paths.data_dir.join("outbox");
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    File::open(&paths.data_dir)?.sync_all()?;
+    permissions::private_dir().recursive(true).create(&dir)?;
+    filesystem::sync_dir(&paths.data_dir)?;
     Ok(dir)
 }
 
 fn stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(name))?;
+    let mut file = permissions::private_file().create_new(true).open(dir.join(name))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -442,11 +442,11 @@ fn prepare(store: &Store, cfg: &Config, source: &DraftSource, raw: &[u8], at: i6
         "Scheduled draft has changed"
     );
     let built = draft.build()?;
-    fs::DirBuilder::new().mode(0o700).create(files)?;
+    permissions::private_dir().create(files)?;
     stage(files, "outgoing", &built.message)?;
     stage(files, "sent", &built.sent_copy)?;
-    File::open(files)?.sync_all()?;
-    File::open(files.parent().context("Missing outbox directory")?)?.sync_all()?;
+    filesystem::sync_dir(files)?;
+    filesystem::sync_dir(files.parent().context("Missing outbox directory")?)?;
     store.db.execute(
         "UPDATE outbox SET sent_id=?3 WHERE account=?1 AND draft_id=?2",
         params![source.account, source.message_id, built.message_id],

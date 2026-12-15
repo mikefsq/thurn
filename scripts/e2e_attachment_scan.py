@@ -20,7 +20,6 @@ with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp)
     tools = home / "bin"
     tools.mkdir()
-    (tools / "stdbuf").symlink_to("/usr/bin/stdbuf")
     scanner = tools / "clamscan"
     # Hold the second verdict until the parent verifies that the first file opens.
     scanner.write_text("""#!/bin/sh

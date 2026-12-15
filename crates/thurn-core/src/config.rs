@@ -1173,9 +1173,10 @@ impl Config {
 
     pub fn load_for_setup(path: &std::path::Path) -> Result<Self> {
         if !path.exists() {
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            match std::fs::File::create_new(path) {
-                Ok(mut file) => std::io::Write::write_all(&mut file, EXAMPLE.as_bytes())?,
+            let dir = path.parent().context("Missing configuration directory")?;
+            crate::platform::permissions::private_dir().recursive(true).create(dir)?;
+            match crate::platform::filesystem::publish_new(dir, path, EXAMPLE.as_bytes()) {
+                Ok(()) => {},
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
@@ -1183,8 +1184,7 @@ impl Config {
         let text = std::fs::read_to_string(path)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)?.permissions().mode();
+            let mode = crate::platform::permissions::mode(&std::fs::metadata(path)?);
             let has_secret = text.lines().any(|l| {
                 let l = l.trim_start();
                 !l.starts_with('#') && (l.starts_with("password ") || l.starts_with("password=") || l.starts_with("token ") || l.starts_with("token="))

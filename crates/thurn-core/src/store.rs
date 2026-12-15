@@ -43,6 +43,7 @@ pub(crate) use history::MailHistory;
 use crate::Paths;
 use crate::compose::{DraftSchedule, Priority, draft_schedule};
 use crate::maildir::{self, Entry};
+use crate::platform::{filesystem, permissions};
 use anyhow::{Context, Result};
 use mail_parser::{MessageParser, MimeHeaders};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -395,9 +396,9 @@ fn rename_tree(from: &Path, to: &Path) -> Result<bool> {
     if to.is_dir() {
         std::fs::remove_dir(to)?;
     }
-    match std::fs::rename(from, to) {
+    match filesystem::rename_new(from, to) {
         Ok(()) => Ok(true),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
@@ -474,12 +475,13 @@ fn carry_over(src: &Path, dst: &Path) -> Result<bool> {
         return Ok(false);
     }
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{name}.thurn-copy"));
-    let len = std::fs::copy(src, &tmp)?;
-    anyhow::ensure!(len == std::fs::metadata(src)?.len(), "{}: copied short", src.display());
-    std::fs::File::open(&tmp)?.sync_all()?;
-    std::fs::rename(&tmp, dst)?;
-    std::fs::File::open(dir)?.sync_all()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut source = permissions::open_regular(src)?;
+    let len = std::io::copy(&mut source, &mut tmp)?;
+    anyhow::ensure!(len == source.metadata()?.len(), "{}: copied short", src.display());
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(dst)?;
+    filesystem::sync_dir(dir)?;
     log::info!("{}: arrived after the copy; carried over to {}", src.display(), dst.display());
     Ok(true)
 }
@@ -711,13 +713,7 @@ fn hash_string(hash: &[u8]) -> String {
 }
 
 pub(crate) fn lock_account(dir: &Path, account: &str) -> Result<Option<std::fs::File>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
+    let lock = permissions::private_file().read(true).create(true).truncate(false)
         .open(dir.join(format!("{}.lock", sha_hex(account.as_bytes()))))?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
@@ -818,20 +814,31 @@ impl Store {
         if self.db.is_autocommit() {
             return self.transaction(|s| s.upsert_folder(account, name, delim, special, selectable));
         }
-        let dir = self.folder_path(account, name, delim)?;
-        let dir_s = dir.to_string_lossy();
-        self.db.execute(
-            "INSERT INTO folders (account, name, delim, special, selectable, dir) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (account, name) DO UPDATE SET delim = ?3, special = ?4, selectable = ?5",
-            params![account, name, delim, special, selectable, dir_s],
-        )?;
-        let id = self.db.query_row(
-            "SELECT id FROM folders WHERE account = ?1 AND name = ?2",
+        let existing = self.db.query_row(
+            "SELECT id,dir FROM folders WHERE account=?1 AND name=?2",
             params![account, name],
-            |r| r.get(0),
-        )?;
+            |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))),
+        ).optional()?;
+        let (id, relative) = if let Some((id, relative)) = existing {
+            // Preserve the original path even if the server's delimiter changes.
+            self.db.execute(
+                "UPDATE folders SET delim=?2,special=?3,selectable=?4 WHERE id=?1",
+                params![id, delim, special, selectable],
+            )?;
+            (id, relative)
+        } else {
+            let relative = self.folder_path(account, name, delim)?;
+            self.check_folder_destination(account, &relative, &HashSet::new())?;
+            let id = self.db.query_row(
+                "INSERT INTO folders (account, name, delim, special, selectable, dir)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                params![account, name, delim, special, selectable, relative.to_string_lossy()],
+                |r| r.get(0),
+            )?;
+            (id, relative)
+        };
         if selectable {
-            let dir = self.dir(id)?;
+            let dir = self.root(account).join(relative);
             // An empty replacement Maildir could turn missing storage into apparent message
             // deletions.
             let indexed: bool = self.db.query_row(
@@ -962,7 +969,7 @@ impl Store {
                     m.from.display(),
                     m.to.display()
                 );
-                self.copy_into_place(&m).with_context(|| format!("{account}: moving its mail to {}", m.root.display()))?;
+                self.copy_into_place(&m, maildir::flush).with_context(|| format!("{account}: moving its mail to {}", m.root.display()))?;
                 anyhow::ensure!(complete(&m), "{account}: the copy at {} isn't marked complete", m.to.display());
             }
             // Promote the completed destination copy to the active mail folder.
@@ -1009,7 +1016,7 @@ impl Store {
     }
 
     /// Mark the staged copy complete before renaming it into an absent or empty destination.
-    fn copy_into_place(&self, m: &MailMove) -> Result<()> {
+    fn copy_into_place(&self, m: &MailMove, flush: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
         use std::io::Write;
         let stage = m.staging();
         if stage.exists() {
@@ -1019,18 +1026,19 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         copy_tree(&m.from, &stage)?;
-        maildir::flush(&stage)?;
+        flush(&stage)?;
         // Mark the copy complete only after flushing it to disk.
-        let mut marker = std::fs::File::create(stage.join(MOVE_MARKER))?;
+        let mut marker = permissions::private_file().create(true).truncate(true).open(stage.join(MOVE_MARKER))?;
         marker.write_all(m.id.as_bytes())?;
         marker.sync_all()?;
-        std::fs::File::open(&stage)?.sync_all()?;
+        drop(marker);
+        filesystem::sync_dir(&stage)?;
         if m.to.is_dir() {
             std::fs::remove_dir(&m.to)?;
         }
-        std::fs::rename(&stage, &m.to)?;
+        filesystem::rename_new(&stage, &m.to)?;
         if let Some(parent) = m.to.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
+            filesystem::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -1875,11 +1883,8 @@ impl Store {
     pub(crate) const OUTBOX_SIGNAL: &str = ".outbox-changed";
 
     pub(crate) fn signal(&self, name: &str) {
-        use std::os::unix::fs::OpenOptionsExt;
         let path = self.mail.with_file_name(name);
-        if let Err(e) = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path).and_then(|file| file.set_modified(std::time::SystemTime::now())) {
+        if let Err(e) = permissions::signal_file(&path).and_then(|file| file.set_modified(std::time::SystemTime::now())) {
             log::warn!("Could not signal {name}: {e}");
         }
     }
@@ -2491,7 +2496,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
                 params![to, dest.rel(), sha, msgid, date, flags],
             )?;
-            std::fs::rename(self.dir(from)?.join(e.rel()), to_dir.join(dest.rel()))?;
+            filesystem::rename_new(&self.dir(from)?.join(e.rel()), &to_dir.join(dest.rel()))?;
         }
         self.db.execute("DELETE FROM messages WHERE id = ?1", [id])?;
         self.drop_rid(from, uid)?;
@@ -4782,6 +4787,22 @@ mod tests {
         assert!(!m.to.join(MOVE_MARKER).exists() && !m.staging().exists(), "nothing of the move is left behind");
         assert_eq!(s.state("a", "mail_root").unwrap().as_deref(), Some(&*m.root.to_string_lossy()));
         assert!(s.mail_moves().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_flush_leaves_an_unpublished_copy_and_a_retryable_move() -> Result<()> {
+        let (s, dir, m) = interrupted_move("move-flush");
+        let err = s.copy_into_place(&m, |_| Err(std::io::Error::other("flush failed"))).unwrap_err();
+        assert_eq!(err.to_string(), "flush failed");
+        assert!(m.staging().is_dir() && !m.staging().join(MOVE_MARKER).exists());
+        assert!(!m.to.exists());
+        assert_eq!(std::fs::read(m.from.join("INBOX/cur/1"))?, b"one");
+        assert_eq!(s.mail_moves()?.len(), 1);
+        s.finish_mail_move("a", m.clone())?;
+        assert_moved(&s, &m);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

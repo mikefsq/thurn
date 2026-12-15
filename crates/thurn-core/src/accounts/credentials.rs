@@ -3,16 +3,16 @@
 use super::token_stems;
 use crate::{Paths, config::Config, secrets};
 use anyhow::{Result, ensure};
-use std::{collections::HashSet, fs, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
 
 pub const RETRY: &str =
     "Some saved sign-ins could not be checked or removed. Run thurn-cli db clean to retry.";
 
-#[derive(PartialEq, Eq)]
-struct FileId(u64, u64, i64, i64);
+type FileId = (crate::platform::filesystem::FileId, (i64, i64));
 
 fn identity(meta: &fs::Metadata) -> FileId {
-    FileId(meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    use crate::platform::filesystem;
+    (filesystem::id(meta), filesystem::changed(meta))
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -105,14 +105,10 @@ impl Cleanup {
 }
 
 fn is_token(path: &Path, meta: &fs::Metadata) -> Result<bool> {
-    use std::os::unix::fs::OpenOptionsExt;
     if meta.len() > 1024 * 1024 {
         return Ok(false);
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = crate::platform::permissions::open_regular(path)?;
     ensure!(
         identity(&file.metadata()?) == identity(meta),
         "Token file changed"

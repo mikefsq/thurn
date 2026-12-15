@@ -720,6 +720,22 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_finds_missed_deliveries_then_skips_idle_folders() -> Result<()> {
+        let (_tmp, _, store, _, dir) = fixture()?;
+        // No watcher is running. Both deliveries share one timestamp.
+        fs::write(dir.join("new/first"), RAW)?;
+        fs::write(dir.join("new/second"), b"Subject: second\r\n\r\nbody")?;
+        fs::File::open(dir.join("new"))?.set_modified(SystemTime::now() - Duration::from_secs(5))?;
+        store.scan("a")?;
+        assert_eq!(store.uploads("a")?.len(), 2);
+        // A stable follow-up pass records the stamp after queuing unknown files.
+        store.scan("a")?;
+        assert_eq!(store.uploads("a")?.len(), 2);
+        assert_eq!(store.prepare_scan("a")?.inspected, 0);
+        Ok(())
+    }
+
+    #[test]
     fn unchanged_scan_does_not_request_the_writer() -> Result<()> {
         let (_tmp, paths, store, _fid, _dir) = fixture()?;
         let other = Store::open(&paths)?;

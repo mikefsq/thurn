@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize)]
 pub struct Token {
@@ -131,7 +131,7 @@ fn token_path(acct: &Account, paths: &Paths) -> PathBuf {
 }
 
 /// Use the token filename as its keyring identifier.
-fn key(path: &std::path::Path) -> String {
+fn key(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
@@ -141,7 +141,7 @@ pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
 }
 
 /// Store the token in the keyring and remove its file after success. Fall back to a private file.
-fn save(path: &PathBuf, tok: &Token) -> Result<()> {
+fn save(path: &Path, tok: &Token) -> Result<()> {
     match crate::secrets::set("oauth", &key(path), &serde_json::to_string(tok)?) {
         Ok(()) => {
             if let Err(e) = std::fs::remove_file(path)
@@ -170,10 +170,11 @@ pub fn kept_where(acct: &Account, paths: &Paths) -> String {
 }
 
 /// Read the stored token, migrating a file-backed token to the keyring when available.
-fn load(path: &PathBuf) -> Result<Token> {
+fn load(path: &Path) -> Result<Token> {
     // A restored file or a refresh while the keyring was unavailable supersedes its old entry.
-    let data = match std::fs::read(path) {
-        Ok(data) => data,
+    let mut data = Vec::new();
+    match crate::platform::permissions::open_regular(path) {
+        Ok(mut file) => { file.read_to_end(&mut data)?; }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let Some(text) = crate::secrets::lookup("oauth", &key(path))? else { return Err(e.into()) };
             return Ok(serde_json::from_str(&text)?);
@@ -187,23 +188,14 @@ fn load(path: &PathBuf) -> Result<Token> {
     Ok(tok)
 }
 
-fn save_file(path: &PathBuf, tok: &Token) -> Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        opts.open(&tmp)?.write_all(&serde_json::to_vec_pretty(tok)?)?;
-    }
-    std::fs::rename(tmp, path)?;
+fn save_file(path: &Path, tok: &Token) -> Result<()> {
+    crate::platform::filesystem::replace_private(path, &serde_json::to_vec_pretty(tok)?)?;
     Ok(())
 }
 
 fn random_b64(n: usize) -> Result<String> {
     let mut buf = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    crate::platform::random::fill(&mut buf)?;
     Ok(URL_SAFE_NO_PAD.encode(buf))
 }
 
@@ -352,12 +344,9 @@ impl SignIn {
 }
 
 pub fn open_browser(url: &str) {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    if let Err(err) = crate::platform::launch::open_browser(url) {
+        log::warn!("Could not open the sign-in page: {err:#}");
+    }
 }
 
 /// Exchange the captured redirect or loopback response for tokens and save them.
@@ -607,6 +596,24 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
         Ok(new.access_token)
     })
     .await?
+}
+
+#[test]
+fn token_refresh_replaces_private_file_without_following_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tokens.json");
+    let other = dir.path().join("other");
+    std::fs::write(&other, b"keep")?;
+    std::os::unix::fs::symlink(&other, &path)?;
+    assert!(load(&path).is_err());
+    let token = Token {
+        client_id: None, access_token: "fixture".into(), refresh_token: "test".into(), expires_at: 0,
+    };
+    save_file(&path, &token)?;
+    assert_eq!(crate::platform::permissions::mode(&std::fs::metadata(&path)?) & 0o077, 0);
+    assert_eq!(load(&path)?.bearer(), "fixture");
+    assert_eq!(std::fs::read(other)?, b"keep");
+    Ok(())
 }
 
 #[test]

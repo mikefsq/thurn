@@ -5,12 +5,11 @@ use crate::{
     Paths, accounts,
     store::{SCHEMA_VERSION, Store, deletion, local},
 };
+use crate::platform::filesystem;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -61,8 +60,8 @@ impl Pending {
             key: key.into(),
             source: source.into(),
             target: target.into(),
-            root_inode: fs::metadata(source)?.ino() as i64,
-            parent_inode: fs::metadata(parent)?.ino() as i64,
+            root_inode: filesystem::id(&fs::metadata(source)?).node as i64,
+            parent_inode: filesystem::id(&fs::metadata(parent)?).node as i64,
             original: sha_hex(text.as_bytes()),
             updated: sha_hex(updated.as_bytes()),
             published: false,
@@ -105,7 +104,7 @@ impl Pending {
             self.source.is_absolute()
                 && self.target.parent() == Some(parent)
                 && parent.canonicalize()? == parent
-                && fs::metadata(parent)?.ino() as i64 == self.parent_inode,
+                && filesystem::id(&fs::metadata(parent)?).node as i64 == self.parent_inode,
             "The archive parent has changed. Check that the original drive is mounted."
         );
         let source_exists = match fs::symlink_metadata(&self.source) {
@@ -121,30 +120,27 @@ impl Pending {
         let meta = fs::symlink_metadata(dir)
             .context("Cannot find the verified Maildir. Check the original drive.")?;
         ensure!(
-            meta.is_dir() && meta.ino() as i64 == self.root_inode,
+            meta.is_dir() && filesystem::id(&meta).node as i64 == self.root_inode,
             "The verified Maildir was replaced. Check the original drive."
         );
         // Publish a complete marker atomically. Only the original directory
         // may receive a new marker. A moved directory must already have ours.
         let marker = dir.join(local::ARCHIVE_MARKER);
         if source_exists && !marker.try_exists()? {
-            let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-            staged.write_all(self.id.as_bytes())?;
-            staged.as_file().sync_all()?;
-            staged.persist_noclobber(&marker)?;
+            filesystem::publish_new(dir, &marker, self.id.as_bytes())?;
         }
         ensure!(
             fs::symlink_metadata(&marker)?.is_file() && fs::read_to_string(&marker)? == self.id,
             "The archive marker does not match the pending conversion."
         );
-        fs::File::open(dir)?.sync_all()?;
+        filesystem::sync_dir(dir)?;
         #[cfg(test)]
         crate::store::checkpoint("marker");
         if dir != &self.target {
-            local::rename_new(dir, &self.target)
+            filesystem::rename_new(dir, &self.target)
                 .context("Cannot rename Maildir. Check for a conflicting folder.")?;
         }
-        fs::File::open(parent)?.sync_all()?;
+        filesystem::sync_dir(parent)?;
         #[cfg(test)]
         crate::store::checkpoint("rename");
         Ok(())
@@ -186,13 +182,7 @@ impl Pending {
                 accounts::write_config(&paths.config_file, &updated)?;
                 text = updated;
             }
-            fs::File::open(
-                paths
-                    .config_file
-                    .parent()
-                    .context("Missing configuration directory")?,
-            )?
-            .sync_all()?;
+            filesystem::sync_dir(paths.config_file.parent().context("Missing configuration directory")?)?;
             #[cfg(test)]
             crate::store::checkpoint("settings");
             // A locked keyring must not block access to a completed archive.

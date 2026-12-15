@@ -370,16 +370,12 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
 /// If Drafts is unavailable, preserve editor text in a private unsaved/COMPOSE-ID.txt file. Later
 /// recovery attempts update the same file.
 fn keep_locally(paths: &Paths, draft: &Draft, why: anyhow::Error) -> String {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use crate::platform::{filesystem, permissions};
     let dir = paths.data_dir.join("unsaved");
     let name: String = draft.compose_id.chars().filter(char::is_ascii_alphanumeric).collect();
     let path = dir.join(format!("{}.txt", if name.is_empty() { "draft" } else { &name }));
-    let written = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).and_then(|()| {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path)?;
-        f.write_all(draft.to_text().as_bytes())?;
-        f.sync_all()
-    });
+    let written = permissions::private_dir().recursive(true).create(&dir)
+        .and_then(|()| filesystem::replace_private(&path, draft.to_text().as_bytes()));
     match written {
         Ok(()) => format!("Could not save to Drafts ({why:#}). Text kept in {}", path.display()),
         Err(e) => format!("Could not save to Drafts ({why:#}), nor in {} ({e})", path.display()),

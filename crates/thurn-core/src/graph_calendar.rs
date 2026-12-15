@@ -72,11 +72,7 @@ pub async fn fetch_file(acct: &Account, cfg: &Config, paths: &Paths, event: &str
     anyhow::ensure!(uses_graph(acct) && attachment.is_file(), "This is not a downloadable Exchange file");
     let tmp = paths.tmp();
     std::fs::create_dir_all(&tmp)?;
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new()
-        .prefix("exchange-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir_in(tmp)?;
+    let dir = crate::platform::permissions::temp_dir(&tmp, "exchange-")?;
     let name = attachment.filename();
     let path = dir.path().join(&name);
     let mut file = std::fs::File::create_new(&path)?;

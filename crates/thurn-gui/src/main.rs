@@ -1295,7 +1295,7 @@ impl Gui {
                             .context("this account has no Inbox")?;
                         Some(folder)
                     } else { None };
-                    let filters = thurn_core::filters::Filters::detect(&g.cfg(), &g.paths);
+                    let filters = thurn_core::filters::Filters::spam_only(&g.cfg(), &g.paths);
                     g.store.mark_spam_verdict(row.id, false, &filters)?;
                     if let Some(folder) = destination {
                         g.act_rows(vec![row.clone()], thurn_core::actions::Target::Folder(folder));
@@ -1997,7 +1997,7 @@ impl Gui {
             return;
         }
         if target == thurn_core::actions::Target::Junk {
-            let filters = thurn_core::filters::Filters::detect(&self.cfg(), &self.paths);
+            let filters = thurn_core::filters::Filters::spam_only(&self.cfg(), &self.paths);
             for row in &rows {
                 if let Err(e) = self.store.mark_spam_verdict(row.id, true, &filters) {
                     self.set_status(&format!("Spam training failed: {e:#}"), true);

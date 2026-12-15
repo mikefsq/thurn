@@ -51,7 +51,19 @@ impl Store {
             let root = s.root(account);
             let sources: HashSet<_> = moves.iter().map(|m| &m.from).collect();
             let participants: HashSet<_> = moves.iter().map(|m| m.id).collect();
+            // Probe planned paths on this volume before writing the journal.
+            // This also catches two aliases when neither destination exists yet.
+            let probe = if moves.len() > 1 {
+                Some(crate::platform::permissions::temp_dir(&root, ".thurn-names-")?)
+            } else { None };
             for m in &moves {
+                s.check_folder_destination(account, &m.to, &participants)?;
+                if let Some(probe) = &probe {
+                    let path = probe.path().join(&m.to);
+                    fs::create_dir_all(&path)?;
+                    fs::File::create_new(path.join(".reserved"))
+                        .context("Mailbox rename destinations conflict")?;
+                }
                 let occupant =
                     s.db.query_row(
                         "SELECT id FROM folders WHERE account = ?1 AND name = ?2",
@@ -185,6 +197,20 @@ fn move_parts(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::sync::maildir_tests::fixture;
+
+    #[test]
+    fn colliding_destinations_leave_both_mailboxes_in_place() -> Result<()> {
+        let (_dir, _ctx, store, inbox, archive, _) = fixture();
+        store.set_folder_remote(inbox, "one")?;
+        store.set_folder_remote(archive, "two")?;
+        // The reserved component "cur" is escaped to "cur_".
+        let names = HashMap::from([("one", "Work/cur"), ("two", "Work/cur_")]);
+        assert!(store.rename_jmap_folders("a", &names).is_err());
+        assert!(store.state("a", JOURNAL)?.is_none());
+        assert!(maildir::intact(&store.dir(inbox)?));
+        assert!(maildir::intact(&store.dir(archive)?));
+        Ok(())
+    }
 
     #[test]
     fn reopening_resumes_an_interrupted_maildir_rename_in_either_phase() {

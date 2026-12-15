@@ -105,7 +105,7 @@ pub fn save(raw: &[u8], index: usize, dir: &Path) -> Result<PathBuf> {
         path = dir.join(format!("{stem}-{n}{ext}"));
         n += 1;
     }
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let mut f = crate::platform::permissions::private_file().create_new(true).open(&path)?;
     std::io::Write::write_all(&mut f, part.contents())?;
     Ok(path)
 }
@@ -130,27 +130,17 @@ pub fn download_dir() -> PathBuf {
 
 /// Open a private temporary copy in the desktop’s default application.
 pub fn open(raw: &[u8], index: usize, tmp_root: &Path) -> Result<PathBuf> {
-    let dir = tmp_root.join(format!("open-{}", crate::compose::random_hex(6)?));
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let path = save(raw, index, &dir)?;
+    std::fs::create_dir_all(tmp_root)?;
+    let dir = crate::platform::permissions::temp_dir(tmp_root, "open-")?;
+    let path = save(raw, index, dir.path())?;
     open_path(&path)?;
+    // The desktop handler may still be starting when the launcher exits.
+    let _ = dir.keep();
     Ok(path)
 }
 
 pub fn open_path(path: &Path) -> Result<()> {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    std::process::Command::new(opener)
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .with_context(|| format!("starting {opener}"))?;
-    Ok(())
+    crate::platform::launch::open_path(path)
 }
 
 #[cfg(test)]

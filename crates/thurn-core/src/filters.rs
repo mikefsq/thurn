@@ -3,55 +3,35 @@
 //! Junk and previously read mail. Virus scanning uses clamdscan with a running daemon
 //! and clamscan otherwise.
 
+mod scanner;
+
 use crate::Paths;
+use crate::platform::launch::which;
+use scanner::{Scanner, ScannerSession};
 use crate::config::{Config, FilterMode};
 use crate::store::Store;
 use anyhow::{Context, Result};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Limit automatic classification to recent mail to avoid reprocessing the archive.
 const RECENT_DAYS: i64 = 60;
 
-fn which(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|d| d.join(name))
-        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-}
-
 pub struct Filters {
     bogofilter: Option<PathBuf>,
-    /// The flag distinguishes the daemon client from the standalone scanner.
-    clam: Option<(PathBuf, bool)>,
+    clam: Option<Scanner>,
     wordlist: PathBuf,
 }
 
 impl Filters {
-    pub(crate) fn spam_only(cfg: &Config, paths: &Paths) -> Self {
+    /// Marking junk only needs the classifier. Avoid probing ClamAV on the UI thread.
+    pub fn spam_only(cfg: &Config, paths: &Paths) -> Self {
         let bogofilter = (cfg.filters.spam == FilterMode::Auto).then(|| which("bogofilter")).flatten();
         Self { bogofilter, clam: None, wordlist: paths.data_dir.join("bogofilter") }
     }
 
     pub fn detect(cfg: &Config, paths: &Paths) -> Self {
-        let clam = if cfg.filters.virus == FilterMode::Off {
-            None
-        } else {
-            // A clamdscan binary can be installed even when its daemon is offline.
-            let daemon = which("clamdscan").filter(|_| {
-                [
-                    "/run/clamav/clamd.ctl",
-                    "/run/clamav/clamd.sock",
-                    "/run/clamd.scan/clamd.sock",
-                    "/var/run/clamd.scan/clamd.sock",
-                ]
-                .iter()
-                .any(|s| std::os::unix::net::UnixStream::connect(s).is_ok())
-            });
-            daemon.map(|p| (p, true)).or_else(|| which("clamscan").map(|p| (p, false)))
-        };
+        let clam = (cfg.filters.virus != FilterMode::Off).then(Scanner::detect).flatten();
         Self { clam, ..Self::spam_only(cfg, paths) }
     }
 
@@ -116,87 +96,6 @@ impl Filters {
     }
 }
 
-/// Wait for each verdict before submitting another path to the standalone scanner.
-struct ScannerSession {
-    child: std::process::Child,
-    output: std::io::BufReader<std::process::ChildStdout>,
-}
-
-impl ScannerSession {
-    fn start(exe: &Path) -> Result<Self> {
-        let mut child = Command::new("stdbuf")
-            .arg("-oL")
-            .arg(exe)
-            .args(["--stdout", "--no-summary", "--alert-exceeds-max=yes", "--file-list=/dev/stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("starting line-buffered clamscan")?;
-        let output = std::io::BufReader::new(child.stdout.take().context("scanner output")?);
-        Ok(Self { child, output })
-    }
-
-    fn scan(&mut self, path: &Path) -> Result<Option<String>> {
-        use std::io::{BufRead, Write};
-        writeln!(self.child.stdin.as_mut().context("scanner input")?, "{}", path.display())?;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            anyhow::ensure!(self.output.read_line(&mut line)? > 0, "ClamAV stopped without a verdict");
-            if let Some(result) = line.trim_end().strip_prefix(&format!("{}: ", path.display())) {
-                return verdict(result);
-            }
-            anyhow::ensure!(
-                !line.starts_with("ERROR") && !line.starts_with("WARNING"),
-                "ClamAV: {}",
-                line.trim()
-            );
-        }
-    }
-}
-
-impl Drop for ScannerSession {
-    fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn verdict(result: &str) -> Result<Option<String>> {
-    if result == "OK" || result == "Empty file" {
-        return Ok(None);
-    }
-    Ok(Some(
-        result
-            .strip_suffix(" FOUND")
-            .with_context(|| format!("ClamAV returned no clean verdict: {result}"))?
-            .into(),
-    ))
-}
-
-fn scan_file(exe: &Path, daemon: bool, path: &Path, session: &mut Option<ScannerSession>) -> Result<Option<String>> {
-    if daemon {
-        let out = Command::new(exe).args(["--no-summary", "--fdpass"]).arg(path).output()?;
-        anyhow::ensure!(
-            matches!(out.status.code(), Some(0 | 1)),
-            "ClamAV scan failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8(out.stdout)?;
-        verdict(
-            text.trim_end()
-                .strip_prefix(&format!("{}: ", path.display()))
-                .context("missing scanner verdict")?,
-        )
-    } else {
-        if session.is_none() {
-            *session = Some(ScannerSession::start(exe)?);
-        }
-        session.as_mut().unwrap().scan(path)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum AttachmentAccess {
@@ -234,11 +133,11 @@ impl Filters {
     pub fn check_download(cfg: &Config, paths: &Paths, file: &Path, confirmed_unscanned: bool) -> Result<()> {
         if cfg.filters.virus == FilterMode::Off { return Ok(()); }
         let filters = Self::detect(cfg, paths);
-        let Some((exe, daemon)) = filters.clam else {
+        let Some(scanner) = filters.clam else {
             anyhow::ensure!(confirmed_unscanned, "{UNSCANNED_WARNING}");
             return Ok(());
         };
-        if let Some(signature) = scan_file(&exe, daemon, file, &mut None)? {
+        if let Some(signature) = scanner.scan(file, &mut None)? {
             anyhow::bail!("Attachment blocked: {signature}");
         }
         Ok(())
@@ -248,7 +147,7 @@ impl Filters {
     fn scan_parts(&self, store: &Store, id: i64, raw: &[u8], hash: &str,
                   session: &mut Option<ScannerSession>, budget: u64) -> Result<Option<u64>> {
         use std::io::Write;
-        let (exe, daemon) = self.clam.as_ref().context("ClamAV is unavailable")?;
+        let scanner = self.clam.as_ref().context("ClamAV is unavailable")?;
         anyhow::ensure!(crate::partial::omitted(raw).is_empty(), "Download the complete message before scanning");
         let msg = mail_parser::MessageParser::default().parse(raw).context("invalid message")?;
         let size = msg.attachments().map(|part| part.contents().len() as u64).sum::<u64>();
@@ -260,7 +159,7 @@ impl Filters {
         for part in msg.attachments() {
             let mut file = tempfile::NamedTempFile::new()?;
             file.write_all(part.contents())?;
-            if let Some(signature) = scan_file(exe, *daemon, file.path(), session)? && !blocked {
+            if let Some(signature) = scanner.scan(file.path(), session)? && !blocked {
                 store.record_malware_scan(id, hash, Some(&signature))?;
                 blocked = true;
             }
@@ -376,20 +275,4 @@ pub fn findings(store: &Store, id: i64) -> Result<Vec<crate::checks::Finding>> {
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scanner_requires_an_explicit_verdict() {
-        assert_eq!(verdict("OK").unwrap(), None);
-        assert_eq!(
-            verdict("Eicar-Test-Signature FOUND").unwrap().as_deref(),
-            Some("Eicar-Test-Signature")
-        );
-        assert!(verdict("Permission denied ERROR").is_err());
-        assert!(verdict("").is_err());
-    }
 }

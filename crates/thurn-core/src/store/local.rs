@@ -1,5 +1,6 @@
 //! Index existing Maildirs in place. A filename's unique part is its identity within a folder.
 use super::{Store, parse_header, sha_hex};
+use crate::platform::filesystem::rename_new;
 use crate::{
     Paths,
     actions::Target,
@@ -402,30 +403,6 @@ impl Store {
     }
 }
 
-// Moves within a Maildir must never replace a file delivered by another program.
-pub(super) fn rename_new(from: &Path, to: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let a = CString::new(from.as_os_str().as_bytes())?;
-    let b = CString::new(to.as_os_str().as_bytes())?;
-    // Both APIs atomically fail if the destination already exists.
-    #[cfg(target_os = "macos")]
-    let status = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(not(target_os = "macos"))]
-    let status = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            a.as_ptr(),
-            libc::AT_FDCWD,
-            b.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if status != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
 impl Store {
     pub(crate) fn local_folder_action(
         &self,
@@ -539,7 +516,7 @@ mod tests {
         std::fs::write(&from, "original")?;
         std::fs::write(&to, "delivery")?;
         let err = rename_new(&from, &to).unwrap_err();
-        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(from)?, "original");
         assert_eq!(std::fs::read_to_string(to)?, "delivery");
         Ok(())

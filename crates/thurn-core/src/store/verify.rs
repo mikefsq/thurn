@@ -13,10 +13,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashSet,
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -66,11 +67,10 @@ impl Store {
 
 pub(crate) fn profile_lock(paths: &Paths) -> Result<fs::File> {
     fs::create_dir_all(&paths.data_dir)?;
-    Ok(fs::OpenOptions::new()
+    Ok(crate::platform::permissions::private_file()
         .create(true)
         .truncate(false)
         .read(true)
-        .write(true)
         .open(paths.data_dir.join("mail-sync.lock"))?)
 }
 
@@ -286,13 +286,9 @@ fn snapshot(store: &Store, acct: &Account) -> Result<(usize, PathBuf, Vec<Folder
 }
 
 fn stamp(meta: &fs::Metadata) -> [u64; 5] {
-    [
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        meta.ctime() as u64,
-        meta.ctime_nsec() as u64,
-    ]
+    let id = crate::platform::filesystem::id(meta);
+    let (sec, nanos) = crate::platform::filesystem::changed(meta);
+    [id.volume, id.node, meta.len(), sec as u64, nanos as u64]
 }
 
 // Only the initial, cancellable pass reads message contents. After shutdown
@@ -386,7 +382,9 @@ fn audit(
                     folder.name
                 );
                 if read {
-                    let raw = fs::read(&path)
+                    let mut file = crate::platform::permissions::open_regular(&path)?;
+                    let mut raw = Vec::new();
+                    std::io::Read::read_to_end(&mut file, &mut raw)
                         .with_context(|| format!("Read message {id} in {}", folder.name))?;
                     ensure!(
                         stamp(&meta) == stamp(&fs::symlink_metadata(&path)?)

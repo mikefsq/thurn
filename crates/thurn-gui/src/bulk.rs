@@ -181,7 +181,7 @@ impl Gui {
                             };
                             let rows = checked_rows(&store, &part)?;
                             if junk {
-                                let filters = thurn_core::filters::Filters::detect(&cfg, &paths);
+                                let filters = thurn_core::filters::Filters::spam_only(&cfg, &paths);
                                 for r in &rows {
                                     store.mark_spam_verdict(r.id, true, &filters)?;
                                 }

@@ -4,7 +4,8 @@
 
 use crate::store::{ANSWERED, DELETED, DRAFT, FLAGGED, FORWARDED, SEEN};
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use crate::platform::{filesystem, permissions};
+use std::fs;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::io::Write;
@@ -136,21 +137,19 @@ pub(crate) struct Snapshot([Directory; 2]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Directory {
-    dev: u64,
-    ino: u64,
+    id: filesystem::FileId,
     mtime: i64,
     ctime: (i64, i64),
 }
 
 impl Snapshot {
     pub(crate) fn read(dir: &Path) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
         let read = |sub: &str| {
             let m = fs::metadata(dir.join(sub)).ok()?;
             m.is_dir().then(|| Directory {
-                dev: m.dev(), ino: m.ino(),
-                mtime: m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()),
-                ctime: (m.ctime(), m.ctime_nsec()),
+                id: filesystem::id(&m),
+                mtime: filesystem::modified_ns(&m),
+                ctime: filesystem::changed(&m),
             })
         };
         Some(Self([read("cur")?, read("new")?]))
@@ -162,7 +161,7 @@ impl Snapshot {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn same_dirs(self, other: Self) -> bool {
-        self.0.iter().zip(other.0).all(|(a,b)| (a.dev, a.ino) == (b.dev, b.ino))
+        self.0.iter().zip(other.0).all(|(a,b)| a.id == b.id)
     }
 }
 
@@ -187,17 +186,7 @@ pub fn create(dir: &Path) -> std::io::Result<()> {
 /// Flush once per batch to avoid per-message disk waits. On read, a digest mismatch triggers a
 /// fresh download.
 pub fn flush(dir: &Path) -> std::io::Result<()> {
-    let f = File::open(dir)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    f.sync_all()
+    filesystem::flush_batch(dir)
 }
 
 // The watcher can see both a rename-to and a paired rename for one download.
@@ -240,7 +229,7 @@ pub fn deliver(dir: &Path, e: &Entry, raw: &[u8], link_from: Option<&Path>) -> s
         return Ok(dest);
     }
     let tmp = dir.join("tmp").join(&e.base);
-    File::create(&tmp)?.write_all(raw)?;
+    permissions::private_file().create(true).truncate(true).open(&tmp)?.write_all(raw)?;
     fs::rename(&tmp, &dest)?;
     Ok(dest)
 }

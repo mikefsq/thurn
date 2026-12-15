@@ -4,13 +4,12 @@ use crate::{
     Paths, accounts,
     config::{Config, account_id},
 };
+use crate::platform::filesystem;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use std::{
     ffi::OsStr,
     fs,
-    io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -36,10 +35,8 @@ fn owned(path: &Path, key: &str) -> bool {
 }
 
 fn mark_owned(dir: &Path, key: &str) -> Result<()> {
-    let mut f = fs::File::create_new(dir.join(OWNER))?;
-    f.write_all(account_id(key).to_string().as_bytes())?;
-    f.sync_all()?;
-    fs::File::open(dir)?.sync_all()?;
+    filesystem::publish_new(dir, &dir.join(OWNER), account_id(key).to_string().as_bytes())?;
+    filesystem::sync_dir(dir)?;
     Ok(())
 }
 
@@ -144,13 +141,10 @@ pub(crate) fn restore_maildirs(paths: &Paths, cfg: &Config) -> Result<()> {
         fs::create_dir_all(parent)?;
         // Publish a complete, private account root without replacing anything.
         // Sync creates the individual Maildirs beneath it as folders arrive.
-        let staged = tempfile::Builder::new()
-            .prefix(".thurn-restore-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)?;
+        let staged = crate::platform::permissions::temp_dir(parent, ".thurn-restore-")?;
         mark_owned(staged.path(), key)?;
-        local::rename_new(staged.path(), dest)?;
-        fs::File::open(parent)?.sync_all()?;
+        filesystem::rename_new(staged.path(), dest)?;
+        filesystem::sync_dir(parent)?;
     }
     Ok(())
 }
@@ -175,6 +169,28 @@ impl Store {
         Ok(self
             .leaf(key)?
             .join(relative.strip_prefix(maildir::account_dir(key))?))
+    }
+
+    /// Only run when assigning a new path. Distinct server names can map to
+    /// identical cleaned paths, or to aliases on a case-insensitive volume.
+    pub(super) fn check_folder_destination(
+        &self,
+        account: &str,
+        relative: &Path,
+        moving: &std::collections::HashSet<i64>,
+    ) -> Result<()> {
+        let root = self.root(account);
+        let target = filesystem::existing_id(&root.join(relative))?;
+        let mut stmt = self.db.prepare_cached("SELECT id,dir,name FROM folders WHERE account=?1")?;
+        let mut rows = stmt.query([account])?;
+        while let Some(row) = rows.next()? {
+            if moving.contains(&row.get::<_, i64>(0)?) { continue; }
+            let stored = PathBuf::from(row.get::<_, String>(1)?);
+            if stored == relative || (target.is_some() && target == filesystem::existing_id(&root.join(stored))?) {
+                anyhow::bail!("Maildir already belongs to folder {}", row.get::<_, String>(2)?);
+            }
+        }
+        Ok(())
     }
 
     fn set_leaf(&self, key: &str, old: &Path, new: &Path) -> Result<()> {
@@ -241,8 +257,8 @@ impl Store {
             local::protect_archives(&dest, archives)?;
             if !dest.try_exists()? && owned(&source, key) {
                 local::protect_archives(&source, archives)?;
-                local::rename_new(&source, &dest)?;
-                fs::File::open(parent)?.sync_all()?;
+                filesystem::rename_new(&source, &dest)?;
+                filesystem::sync_dir(parent)?;
             }
             ensure!(
                 owned(&dest, key),
@@ -356,7 +372,7 @@ impl Store {
         let mut moved = false;
         let result = (|| -> Result<()> {
             config_dir.sync_all()?;
-            local::rename_new(&source, &target).context("Rename Maildir")?;
+            filesystem::rename_new(&source, &target).context("Rename Maildir")?;
             moved = true;
             dir.sync_all()?;
             tx.commit()?;
@@ -364,7 +380,7 @@ impl Store {
         })();
         if let Err(e) = result {
             if moved {
-                local::rename_new(&target, &source)
+                filesystem::rename_new(&target, &source)
                     .context("Could not restore the old Maildir name. Restart Thurn.")?;
                 dir.sync_all()?;
             }
@@ -376,5 +392,47 @@ impl Store {
             return Err(e);
         }
         Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::maildir_tests::fixture;
+
+    #[test]
+    fn server_folders_cannot_share_a_maildir() -> Result<()> {
+        let (_dir, _, store, _, _, _) = fixture();
+        let add = |name| store.upsert_folder("a", name, None, None, true);
+        let original = add("Work/Travel")?;
+        let dir = store.dir(original)?;
+        fs::write(dir.join("new/original"), b"keep")?;
+        assert!(add("Work_Travel").is_err());
+        assert!(store.folder_named("a", "Work_Travel")?.is_none());
+
+        // Exercise the alias check on both case-sensitive and insensitive hosts.
+        let alias = dir.with_file_name("WORK_TRAVEL");
+        if !alias.try_exists()? {
+            std::os::unix::fs::symlink(&dir, &alias)?;
+        }
+        assert!(add("WORK_TRAVEL").is_err());
+        assert_eq!(add("Work/Travel")?, original);
+        assert_eq!(fs::read(dir.join("new/original"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn case_variants_are_distinct_only_on_case_sensitive_volumes() -> Result<()> {
+        let (_dir, _, store, _, _, _) = fixture();
+        let id = store.upsert_folder("a", "Projects", None, None, true)?;
+        let path = store.dir(id)?;
+        let aliases = path.with_file_name("projects").try_exists()?;
+        let second = store.upsert_folder("a", "projects", None, None, true);
+        if aliases {
+            assert!(second.is_err());
+        } else {
+            assert_ne!(filesystem::existing_id(&path)?, filesystem::existing_id(&store.dir(second?)?)?);
+        }
+        Ok(())
     }
 }

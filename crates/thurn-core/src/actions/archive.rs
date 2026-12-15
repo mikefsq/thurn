@@ -1,5 +1,6 @@
 //! Copy complete MIME into a configured Maildir before retiring a move's source.
 use super::{Remote, Target};
+use crate::platform::{filesystem, permissions};
 use crate::{
     Paths,
     config::{Config, LocalMailbox},
@@ -9,8 +10,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,
-    io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -237,10 +237,7 @@ impl ArchiveTransfer<'_> {
                     s.set_state(&self.archive.name, &pending_key, Some(&expected))
                 })?;
                 let path = dir.join(expected);
-                let mut tmp = tempfile::NamedTempFile::new_in(dir.join("tmp"))?;
-                tmp.write_all(raw)?;
-                tmp.as_file().sync_all()?;
-                tmp.persist_noclobber(&path)?;
+                filesystem::publish_new(&dir.join("tmp"), &path, raw)?;
                 path
             }
         };
@@ -248,17 +245,14 @@ impl ArchiveTransfer<'_> {
             fs::symlink_metadata(&file)?.is_file(),
             "Archive file changed"
         );
-        let saved = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&file)?;
+        let saved = permissions::open_regular(&file)?;
         verify_bytes(&saved, raw).context("Archive contents differ from the source")?;
         saved.sync_all()?;
-        fs::File::open(file.parent().context("Missing Maildir")?)?.sync_all()?;
+        filesystem::sync_dir(file.parent().context("Missing Maildir")?)?;
         let archived = saved.metadata()?;
         let linked = fs::symlink_metadata(&file)?;
         ensure!(
-            (archived.dev(), archived.ino()) == (linked.dev(), linked.ino()),
+            filesystem::id(&archived) == filesystem::id(&linked),
             "Archive file moved during verification. Retry the transfer."
         );
         Ok(())

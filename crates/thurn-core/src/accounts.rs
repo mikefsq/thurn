@@ -4,6 +4,7 @@
 pub mod credentials;
 
 use crate::Paths;
+use crate::platform::filesystem::{stage, replace_private as write_private};
 use crate::config::{Account, Config, Security};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -264,7 +265,7 @@ pub(crate) fn validate_text(text: &str) -> Result<Config> {
 }
 
 pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
-    stage(path, text.as_bytes())?.persist(path)?;
+    write_private(path, text.as_bytes())?;
     Ok(())
 }
 
@@ -367,9 +368,7 @@ fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Resul
     let mut created = Vec::new();
     let result = (|| -> Result<()> {
         if create {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut dir = std::fs::DirBuilder::new();
-            dir.mode(0o700);
+            let dir = crate::platform::permissions::private_dir();
             if path.try_exists()? {
                 anyhow::ensure!(path.is_dir() && path.read_dir()?.next().is_none(), "Choose an empty folder or enter a new folder path");
             } else {
@@ -1516,30 +1515,6 @@ fn config_password_paths(cfg: &Config, name: &str, kind: &str, legacy: bool, has
         _ => return Ok(Vec::new()),
     };
     Ok(vec![path])
-}
-
-fn stage(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
-    use std::io::Write;
-    let dir = path.parent().context("Missing destination directory")?;
-    std::fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(data)?;
-    file.as_file().sync_all()?;
-    Ok(file)
-}
-
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    let mut f = o.open(path)?;
-    #[cfg(unix)]
-    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    f.write_all(data)?;
-    Ok(())
 }
 
 #[cfg(test)]

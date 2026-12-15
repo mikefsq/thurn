@@ -15,6 +15,7 @@ base64 = "0.23.1"
 jiff.workspace = true
 directories = "6.0.0"
 futures = "0.3.34"
+getrandom = { version = "0.4", features = ["std"] }
 gpgme = "0.11.0"
 idna = "1.1.0"
 jmap-client = { version = "0.4.5", default-features = false, features = ["async", "ring"] }

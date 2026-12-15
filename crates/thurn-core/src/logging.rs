@@ -51,20 +51,18 @@ static LOG_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 fn load_key(directory: &std::path::Path) -> std::io::Result<[u8; 32]> {
     let path = directory.join("log-key");
     let mut key = [0; 32];
-    match std::fs::File::open(&path) {
+    match crate::platform::permissions::open_regular(&path) {
         Ok(mut file) => { file.read_exact(&mut key)?; return Ok(key); }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
-    tmp.write_all(&key)?;
-    match tmp.persist_noclobber(&path) {
-        Ok(_) => {}
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::File::open(path)?.read_exact(&mut key)?;
+    crate::platform::random::fill(&mut key)?;
+    match crate::platform::filesystem::publish_new(directory, &path, &key) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::platform::permissions::open_regular(&path)?.read_exact(&mut key)?;
         }
-        Err(e) => return Err(e.error),
+        Err(e) => return Err(e),
     }
     Ok(key)
 }
@@ -200,14 +198,7 @@ fn record_text(message: String, account: Option<&str>, private: bool, accounts: 
 }
 
 fn open(path: &PathBuf) -> std::io::Result<std::fs::File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    o.open(path)
+    crate::platform::permissions::private_file().create(true).append(true).open(path)
 }
 
 impl log::Log for FileLog {

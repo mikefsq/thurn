@@ -5037,6 +5037,7 @@ dependencies = [
  "core-foundation",
  "directories",
  "futures",
+ "getrandom 0.4.3",
  "gpgme",
  "idna",
  "inotify",
