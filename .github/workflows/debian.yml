@@ -1,6 +1,7 @@
 name: Debian and Ubuntu packages
 
 on:
+  workflow_dispatch:
   push:
     tags: ['v*']
 
