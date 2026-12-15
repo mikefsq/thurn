@@ -1,4 +1,4 @@
-name: Debian packages
+name: Debian and Ubuntu packages
 
 on:
   push:
@@ -9,20 +9,58 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.target }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: debian-13
+            arch: amd64
+            runner: ubuntu-24.04
+            args: ''
+            output: dist
+          - target: debian-13
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            args: ''
+            output: dist
+          - target: ubuntu-26.04
+            arch: amd64
+            runner: ubuntu-24.04
+            args: --ubuntu
+            output: dist/ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Build and test Debian 13 packages
-        run: scripts/build-deb.sh --package-only
+      - name: Build and test ${{ matrix.target }} packages
+        run: scripts/build-deb.sh ${{ matrix.args }} --package-only
+
+      - name: Verify desktop and CLI package architectures
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          OUTPUT: ${{ matrix.output }}
+        run: |
+          shopt -s nullglob
+          for package in thurn thurn-cli; do
+            files=("$OUTPUT/${package}_"*"_${ARCH}.deb")
+            if (( ${#files[@]} != 1 )); then
+              echo "::error::Expected one $package package for $ARCH in $OUTPUT"
+              exit 1
+            fi
+            dpkg-deb -f "${files[0]}" Package Architecture
+            test "$(dpkg-deb -f "${files[0]}" Package)" = "$package"
+            test "$(dpkg-deb -f "${files[0]}" Architecture)" = "$ARCH"
+          done
 
       - name: Upload desktop and CLI packages
         uses: actions/upload-artifact@v7
         with:
-          name: thurn-debian-13-amd64
-          path: dist/*.deb
+          name: thurn-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ matrix.output }}/*_${{ matrix.arch }}.deb
           if-no-files-found: error
           compression-level: 0

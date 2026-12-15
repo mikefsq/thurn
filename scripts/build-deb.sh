@@ -1,21 +1,35 @@
 #!/bin/sh
-# Build and test the Debian 13 packages in a container. Check them with
+# Build and test Debian 13 or Ubuntu 26.04 packages in a container. Check them with
 # lintian and write the packages to dist/.
 #
 #   scripts/build-deb.sh            build from the committed tree (HEAD)
 #   scripts/build-deb.sh --package-only      run package checks and skip host service tests
+#   scripts/build-deb.sh --ubuntu --package-only   build for Ubuntu 26.04 LTS
 #   THURN_DEB_DIRTY=1 scripts/build-deb.sh   include uncommitted changes
 set -eu
-case "$#:${1:-}" in
-    0:) run_e2e=yes ;;
-    1:--package-only) run_e2e=no ;;
-    *) echo "Usage: $0 [--package-only]" >&2; exit 2 ;;
-esac
+run_e2e=yes
+target=debian-13
+base_image=debian:trixie
+revision=1
+target_volume=thurn-deb-target
+OUT=dist
+for arg in "$@"; do
+    case "$arg" in
+        --package-only) run_e2e=no ;;
+        --ubuntu)
+            target=ubuntu-26.04
+            base_image=ubuntu:26.04
+            revision=1+ubuntu26.04
+            target_volume=thurn-deb-target-ubuntu-26.04
+            OUT=dist/ubuntu-26.04
+            ;;
+        *) echo "Usage: $0 [--ubuntu] [--package-only]" >&2; exit 2 ;;
+    esac
+done
 cd "$(dirname "$0")/.."
 # Key the build image by its Dockerfile contents.
-IMAGE=thurn-deb-build:trixie-$(sha256sum packaging/Dockerfile.debian | cut -c1-12)
-OUT=dist
-docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -t "$IMAGE" -f packaging/Dockerfile.debian packaging
+IMAGE=thurn-deb-build:$target-$(sha256sum packaging/Dockerfile.debian | cut -c1-12)
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --build-arg BASE_IMAGE="$base_image" -t "$IMAGE" -f packaging/Dockerfile.debian packaging
 WORK=$(mktemp -d)
 WORK=$(cd "$WORK" && pwd)
 SRC="$WORK/src"
@@ -49,7 +63,7 @@ BRANCH=$(git rev-parse --abbrev-ref HEAD)
 DATE=$(date -u '+%Y-%m-%d %H:%M UTC')
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # Debian sorts a ~git snapshot before the corresponding release.
-DEBVER="$VERSION~git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M).$(git rev-parse --short=7 HEAD)-1"
+DEBVER="$VERSION~git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M).$(git rev-parse --short=7 HEAD)-$revision"
 # Reuse Cargo downloads and build artifacts across runs.
 docker run --rm \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
@@ -58,7 +72,7 @@ docker run --rm \
     -v "$SRC":/src \
     -v "$WORK/packages":/out \
     -v thurn-deb-registry:/opt/cargo/registry \
-    -v thurn-deb-target:/target \
+    -v "$target_volume":/target \
     -e CARGO_TARGET_DIR=/target \
     "$IMAGE" sh -euc '
         ln -sfn /target /src/target

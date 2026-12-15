@@ -38,7 +38,7 @@ priority = "optional"
 extended-description = """\
 Read, search, and send mail in the terminal. Manage calendars, contacts,
 inbox rules, and accounts using the same settings and mail store as the desktop app."""
-depends = "$auto"
+depends = "$auto, ca-certificates"
 recommends = "gnupg, gpgsm"
 suggests = "thurn"
 assets = [
