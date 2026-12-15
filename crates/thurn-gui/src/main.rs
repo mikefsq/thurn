@@ -1186,7 +1186,6 @@ impl Gui {
             self.shown.set(None);
             self.shown_at.set(None);
             let n = self.list.selection.selection().size();
-            #[cfg(target_os = "macos")]
             if n <= 1 {
                 // select_ids clears the selection before setting it. A new
                 // row may also need to page in its headers asynchronously.
@@ -1203,11 +1202,7 @@ impl Gui {
                 });
                 return;
             }
-            if n == 1 {
-                self.main_pane().show_loading();
-            } else {
-                self.preview.show_status(&if n > 1 { format!("{n} messages selected") } else { "No message selected".to_string() });
-            }
+            self.preview.show_status(&format!("{n} messages selected"));
             return;
         };
         let (choice, delay) = match self.shown.get() {
@@ -1218,13 +1213,7 @@ impl Gui {
                 (c, Duration::ZERO)
             }
             _ => {
-                #[cfg(target_os = "macos")]
                 self.preview.hold_content();
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.main_pane().show_loading();
-                    self.preview.scroll_to_top();
-                }
                 self.preview.arm_read.set(true);
                 self.shown_at.set(None);
                 let (choice, original) = self.default_view().choice();
@@ -1344,18 +1333,12 @@ impl Gui {
         let mine: Vec<&str> = row.keywords.split_whitespace().collect();
         p.set_tags(&self.cfg().tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
         #[cfg(has_html_view)]
-        let page = ready.page;
+        let html_ready = ready.page.is_some();
         #[cfg(not(has_html_view))]
-        let page: Option<String> = None;
-        if let Some(_page) = page {
+        let html_ready = false;
+        if html_ready {
             #[cfg(all(target_os = "macos", has_html_view))]
             pane.html.fallback(p, &s.rendered);
-            #[cfg(has_webkit)]
-            if pane.original {
-                pane.html.load_original(&_page);
-            } else {
-                pane.html.load_clean(&_page, self.pane_color(p));
-            }
             p.stack.set_visible_child_name("html");
         } else {
             p.stack.set_visible_child_name("text");
@@ -1884,7 +1867,6 @@ impl Gui {
 
     /// Text selected in the message view (text or rendered HTML), if any.
     fn selected_text(pane: &Pane, done: impl FnOnce(Option<String>) + 'static) {
-        #[cfg(target_os = "macos")]
         if pane.p.holding_content() {
             // A reply to the new selection mustn't quote the previous message.
             return done(None);

@@ -389,7 +389,7 @@ password="unused"
         let palette = dir.join("colors.css");
         std::fs::write(&palette, "@define-color theme_bg_color_breeze #ffffff;")?;
         g.watch_palette(&dir);
-        w.pane().html.load_original("<body style='background:#abcdef'>Original</body>");
+        w.pane().html.prepare("<body style='background:#abcdef'>Original</body>", None, |_| true);
         wait(|| !views[1].is_loading());
         for (color, text) in [("#232629", "#eff0f1"), ("#eff0f1", "#232629")] {
             let tmp = dir.join("new.css");
@@ -411,6 +411,57 @@ password="unused"
     #[cfg(has_webkit)]
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn cached_html_keeps_previous_frame_and_header_until_ready() -> anyhow::Result<()> {
+        use webkit6::prelude::*;
+        let (_app, g, db, folder, _) = test_mailboxes()?;
+        g.window.set_opacity(1.0);
+        for (uid, name) in [(100, "First"), (101, "Second")] {
+            let raw = format!("Subject: {name}\r\nContent-Type: text/html\r\n\r\n<p>{name} body</p>");
+            db.store_body(folder, uid, raw.as_bytes())?;
+        }
+        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        g.list.go_to(100);
+        let view = g.html.view();
+        let p = &g.preview;
+        // Mapping and finishing the load can both precede WebKit's first frame.
+        let painted = gtk::WidgetPaintable::new(Some(&view));
+        wait(|| {
+            if p.subject.text() != "First" || !view.is_mapped() || view.width() <= 0 {
+                return false;
+            }
+            let snap = gtk::Snapshot::new();
+            painted.current_image().snapshot(&snap, view.width() as f64, view.height() as f64);
+            snap.to_node().is_some()
+        });
+        let held = Rc::new(Cell::new(None));
+        let (observed, weak) = (held.clone(), Rc::downgrade(&g));
+        let handler = view.connect_load_changed(move |v, event| {
+            if event == webkit6::LoadEvent::Started && let Some(g) = weak.upgrade() {
+                let p = &g.preview;
+                let frame = g.html.widget.last_child().and_downcast::<gtk::Picture>()
+                    .filter(|picture| picture.is_visible()).and_then(|picture| picture.paintable());
+                let snap = gtk::Snapshot::new();
+                if let Some(frame) = frame {
+                    frame.snapshot(&snap, v.width() as f64, v.height() as f64);
+                }
+                observed.set(Some((p.holding_content(), p.empty.is_visible(), p.subject.text() == "First", snap.to_node().is_some())));
+            }
+        });
+        g.apply_default_view(DefaultView::Original);
+        g.list.go_to(101);
+        wait(|| p.subject.text() == "Second");
+        view.disconnect(handler);
+        assert_eq!(held.get(), Some((true, false, true, true)));
+        assert!(!p.empty.is_visible() && !p.holding_content() && view.opacity() == 1.0);
+        let body = glib::MainContext::default().block_on(view.evaluate_javascript_future("document.body.innerText", None, None))?;
+        assert_eq!(body.to_str().trim(), "Second body");
+        g.window.close();
+        Ok(())
+    }
+
+    #[cfg(has_webkit)]
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn closing_message_window_releases_webview() -> anyhow::Result<()> {
         use webkit6::prelude::*;
         let (_app, g, db, folder, _) = test_mailboxes()?;
@@ -423,7 +474,7 @@ password="unused"
             w.window.set_opacity(0.0);
             let window = w.window.downgrade();
             let view = w.pane().html.view().downgrade();
-            w.pane().html.load_clean("<p>Message</p>", gdk::RGBA::WHITE);
+            w.pane().html.prepare("<p>Message</p>", Some(gdk::RGBA::WHITE), |_| true);
             wait(|| !w.pane().html.view().is_loading());
             w.window.close();
             drop(w);

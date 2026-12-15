@@ -420,13 +420,11 @@ impl Preview {
 
     // Keep the old headers and body at their current scroll position while
     // the worker checks the local store. Don't act on the old message.
-    #[cfg(target_os = "macos")]
     pub fn hold_content(&self) {
         self.content.set_can_target(false);
         self.scan_watch.take();
     }
 
-    #[cfg(target_os = "macos")]
     pub fn holding_content(&self) -> bool {
         !self.content.can_target()
     }
@@ -457,7 +455,6 @@ impl Preview {
 
     pub fn show_content(&self) {
         self.empty.set_visible(false);
-        #[cfg(target_os = "macos")]
         if self.holding_content() {
             self.scroll_to_top();
             self.content.set_can_target(true);

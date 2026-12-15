@@ -25,7 +25,10 @@ pub fn set_smooth_scrolling(on: bool) {
 /// Message pane that reuses a WebKit view across page loads.
 pub struct HtmlView {
     /// Stable GTK container for the embedded view.
-    pub widget: gtk::Box,
+    pub widget: gtk::Overlay,
+    painted: gtk::WidgetPaintable,
+    frozen: gtk::Picture,
+    pending: Rc<RefCell<Option<PendingPage>>>,
     current: RefCell<Option<webkit6::WebView>>,
     settings: webkit6::Settings,
     session: webkit6::NetworkSession,
@@ -41,6 +44,12 @@ pub struct HtmlView {
     page: Rc<RefCell<Option<(String, bool)>>>,
 }
 
+struct PendingPage {
+    started: bool,
+    failed: bool,
+    done: Box<dyn FnOnce(bool) -> bool>,
+}
+
 /// Receives the destination, visible label, and click coordinates.
 pub type OnLink = Rc<dyn Fn(&str, &str, f64, f64)>;
 /// Callback for the asynchronous search result count.
@@ -50,12 +59,17 @@ pub type OnHover = Rc<dyn Fn(Option<&str>, &str)>;
 
 impl HtmlView {
     pub fn new(on_link: OnLink, on_hover: OnHover) -> Self {
-        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let widget = gtk::Overlay::new();
         widget.set_vexpand(true);
         widget.set_hexpand(true);
+        let frozen = gtk::Picture::builder().can_target(false).visible(false).build();
+        widget.add_overlay(&frozen);
         let (settings, session) = locked_parts();
         let h = Self {
             widget,
+            painted: gtk::WidgetPaintable::new(gtk::Widget::NONE),
+            frozen,
+            pending: Default::default(),
             current: RefCell::new(None),
             settings,
             session,
@@ -171,18 +185,39 @@ impl HtmlView {
             gtk::glib::Propagation::Stop
         });
         view.add_controller(wheel);
-        view.connect_load_changed(|view, ev| {
+        let pending = self.pending.clone();
+        view.connect_load_failed(move |_, _, _, _| {
+            if let Some(page) = pending.borrow_mut().as_mut().filter(|p| p.started) {
+                page.failed = true;
+                return true;
+            }
+            false
+        });
+        let (pending, frozen) = (self.pending.clone(), self.frozen.clone());
+        view.connect_load_changed(move |view, ev| {
             log::debug!("webkit: load {ev:?}");
-            if ev == webkit6::LoadEvent::Committed {
-                view.set_visible(true);
+            // Cancelling an older navigation can emit Finished before the
+            // replacement starts. Never publish its successor on that signal.
+            if ev == webkit6::LoadEvent::Started {
+                if let Some(page) = pending.borrow_mut().as_mut() {
+                    page.started = true;
+                }
+            } else if ev == webkit6::LoadEvent::Finished {
+                let page = pending.borrow_mut().take_if(|p| p.started);
+                if let Some(page) = page && (page.done)(!page.failed) {
+                    Self::thaw(view, &frozen);
+                }
             }
         });
+        let frozen = self.frozen.clone();
+        view.connect_unmap(move |view| Self::thaw(view, &frozen));
         view.set_zoom_level(self.zoom.get());
         if let Some(old) = self.current.replace(Some(view.clone())) {
-            self.widget.remove(&old);
             old.try_close();
         }
-        self.widget.append(&view);
+        self.widget.set_child(Some(&view));
+        // Observe the last painted frame even while a redraw is queued.
+        self.painted.set_widget(Some(&view));
         view
     }
 
@@ -264,24 +299,30 @@ impl HtmlView {
         });
     }
 
-    /// Use a white background for the sender’s layout.
-    pub fn load_original(&self, page: &str) {
-        self.show(page, false);
+    fn thaw(view: &webkit6::WebView, frozen: &gtk::Picture) {
+        frozen.set_visible(false);
+        frozen.set_paintable(gtk::gdk::Paintable::NONE);
+        view.set_opacity(1.0);
     }
 
-    /// Use an opaque theme background to prevent blank pages on affected displays.
-    pub fn load_clean(&self, page: &str, bg: gtk::gdk::RGBA) {
-        self.bg.set(bg);
-        self.show(page, true);
-    }
-
-    fn show(&self, page: &str, clean: bool) {
+    pub fn prepare(&self, page: &str, bg: Option<gtk::gdk::RGBA>, done: impl FnOnce(bool) -> bool + 'static) {
+        let clean = bg.is_some();
+        if let Some(bg) = bg {
+            self.bg.set(bg);
+        }
         *self.page.borrow_mut() = Some((page.to_string(), clean));
         log::debug!("webkit: {} page ({} bytes)", if clean { "clean" } else { "original" }, page.len());
         // Reusing the view avoids starting a WebKit process for each message.
         let view = self.view();
-        // WebKit can keep painting the previous document until the new load commits.
-        view.set_visible(false);
+        // Keep one immutable frame of the visible document while reusing the
+        // same WebView. A superseded load must leave that frame in place.
+        if view.is_mapped() && !self.frozen.get_visible() {
+            let frame = self.painted.current_image();
+            self.frozen.set_paintable(Some(&frame));
+            self.frozen.set_visible(true);
+            view.set_opacity(0.0);
+        }
+        self.pending.replace(Some(PendingPage { started: false, failed: false, done: Box::new(done) }));
         self.set_style(clean.then(|| crate::theme::theme_css(&self.widget, self.bg.get())));
         view.set_background_color(&if clean { self.bg.get() } else { gtk::gdk::RGBA::WHITE });
         view.load_html(page, Some("about:blank"));

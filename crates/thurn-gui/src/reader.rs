@@ -354,9 +354,9 @@ impl Gui {
             let pane = win.as_ref().map_or_else(|| g.main_pane(), |w| w.pane());
             match result {
                 Ok(Ok(Some(ready))) => {
-                    #[cfg(all(target_os = "macos", has_html_view))]
+                    #[cfg(has_html_view)]
                     let mut ready = ready;
-                    #[cfg(all(target_os = "macos", has_html_view))]
+                    #[cfg(has_html_view)]
                     if let Some(page) = ready.page.as_mut().map(std::mem::take) {
                         // Keep the headers unchanged through WebKit layout.
                         // Only retain the HTML/text choice once WebKit owns the bytes.
@@ -559,16 +559,23 @@ spam="off"
         g.show_selected(true);
         wait(|| g.preview.attachments.is_sensitive());
         g.list.go_to(600);
-        #[cfg(target_os = "macos")]
         assert!(!p.empty.is_visible() && p.subject.text() == "Files");
+        assert!(p.holding_content());
+        assert!(buf.text(&buf.start_iter(), &buf.end_iter(), false).contains("latest message"));
         wait(|| g.preview.subject.text() == "Previous");
+        assert!(!p.holding_content());
+        assert!(buf.text(&buf.start_iter(), &buf.end_iter(), false).contains("Previous message"));
         g.list.go_to(599);
-        #[cfg(not(target_os = "macos"))]
-        assert!(g.preview.empty.is_visible());
-        #[cfg(target_os = "macos")]
         assert!(!g.preview.empty.is_visible() && g.preview.subject.text() == "Previous");
         wait(|| g.preview.empty.text().contains("Offline"));
         assert!(g.preview.empty.is_visible());
+        g.list.go_to(600);
+        wait(|| !p.empty.is_visible() && !p.holding_content());
+        g.connectivity.network.set_online(true);
+        g.list.go_to(599);
+        assert!(!p.empty.is_visible() && p.subject.text() == "Previous");
+        wait(|| p.empty.is_visible() && p.empty.text() == "Loading message…");
+        g.connectivity.network.set_online(false);
         check_invitation_switching(&g);
         check_inline_images(&g, &paths, &db)?;
         g.window.close();
