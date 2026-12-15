@@ -35,6 +35,8 @@ pub struct HtmlView {
     zoom: Cell<f64>,
     /// Background sampled from the GTK message pane.
     bg: Rc<Cell<gtk::gdk::RGBA>>,
+    /// Only Clean pages get an application style sheet.
+    style: RefCell<Option<String>>,
     /// Cached HTML and Clean-mode flag for redisplay.
     page: Rc<RefCell<Option<(String, bool)>>>,
 }
@@ -62,6 +64,7 @@ impl HtmlView {
             on_count: Default::default(),
             zoom: Cell::new(1.0),
             bg: Rc::new(Cell::new(gtk::gdk::RGBA::new(0.22, 0.24, 0.29, 1.0))),
+            style: Default::default(),
             page: Default::default(),
         };
         h.fresh_view();  // Provide a widget for GTK measurement before the first message loads.
@@ -279,12 +282,38 @@ impl HtmlView {
         let view = self.view();
         // WebKit can keep painting the previous document until the new load commits.
         view.set_visible(false);
+        self.set_style(clean.then(|| self.theme_css(self.bg.get())));
         view.set_background_color(&if clean { self.bg.get() } else { gtk::gdk::RGBA::WHITE });
         view.load_html(page, Some("about:blank"));
     }
 
+    /// Update the live document without navigating, losing selection or resetting scroll.
+    pub fn refresh_theme(&self, bg: gtk::gdk::RGBA) {
+        if self.style.borrow().is_some() {
+            self.bg.set(bg);
+            self.view().set_background_color(&bg);
+            self.set_style(Some(self.theme_css(bg)));
+        }
+    }
+
+    fn set_style(&self, css: Option<String>) {
+        if *self.style.borrow() == css {
+            return;
+        }
+        let manager = self.view().user_content_manager().expect("message content manager");
+        if self.style.borrow().is_some() {
+            manager.remove_all_style_sheets();
+        }
+        if let Some(source) = &css {
+            manager.add_style_sheet(&webkit6::UserStyleSheet::new(
+                source, webkit6::UserContentInjectedFrames::TopFrame, webkit6::UserStyleLevel::Author, &[], &[],
+            ));
+        }
+        self.style.replace(css);
+    }
+
     /// Translate the GTK theme into CSS for Clean view.
-    pub fn theme_css(&self, bg: gtk::gdk::RGBA) -> String {
+    fn theme_css(&self, bg: gtk::gdk::RGBA) -> String {
         let fg = self.widget.color();
         #[allow(deprecated)]
         let link = self.widget.style_context().lookup_color("theme_selected_bg_color").unwrap_or(gtk::gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));

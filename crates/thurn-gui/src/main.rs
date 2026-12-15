@@ -19,6 +19,7 @@ mod extra;
 mod folders;
 mod folder_cache;
 use folder_cache::{Key as FolderKey, Stamp};
+use theme::application_style;
 #[cfg(feature = "webkit")]
 mod htmlview;
 mod list;
@@ -31,6 +32,7 @@ mod reader;
 mod richtext;
 mod settings;
 mod spell;
+mod theme;
 mod tools;
 
 use gtk::prelude::*;
@@ -274,7 +276,10 @@ struct Gui {
     /// Time the status display independently of the activity history.
     status_at: Cell<Instant>,
     /// the message pane's measured background color (Clean is drawn on it)
+    #[cfg(feature = "webkit")]
     pane_bg: Cell<Option<gdk::RGBA>>,
+    #[cfg(feature = "webkit")]
+    theme_timer: Cell<Option<glib::SourceId>>,
     /// Zero delegates message-list wheel scrolling to GTK.
     pub(crate) scroll_lines: Cell<f64>,
     /// Zero uses the default scrolling step.
@@ -1219,41 +1224,6 @@ impl Gui {
         }
     }
 
-    /// Fall back to theme colors until the pane has been measured.
-    #[cfg(feature = "webkit")]
-    fn pane_color(&self, p: &preview::Preview) -> gdk::RGBA {
-        if let Some(c) = self.pane_bg.get() {
-            return c;
-        }
-        #[allow(deprecated)]
-        let ctx = p.root.style_context();
-        #[allow(deprecated)]
-        let c = ["theme_bg_color", "window_bg_color", "theme_base_color"].iter().find_map(|n| ctx.lookup_color(n));
-        c.map(|c| gdk::RGBA::new(c.red(), c.green(), c.blue(), 1.0)).unwrap_or(gdk::RGBA::new(0.22, 0.24, 0.29, 1.0))
-    }
-
-    /// Sample the rendered pane because named theme colors can differ from its actual background.
-    fn measure_pane_color(&self) -> Option<gdk::RGBA> {
-        let w = &self.preview.root;
-        if !self.window.is_mapped() || w.width() < 8 || w.height() < 8 {
-            return None;
-        }
-        // Sample an unpainted corner of the whole window because the pane may inherit its
-        // background.
-        let at = w.compute_point(&self.window, &gtk::graphene::Point::new(2.0, 2.0))?;
-        let paintable = gtk::WidgetPaintable::new(Some(&self.window));
-        let snap = gtk::Snapshot::new();
-        paintable.snapshot(&snap, self.window.width() as f64, self.window.height() as f64);
-        let node = snap.to_node()?;
-        let renderer = self.window.native()?.renderer()?;
-        let tex = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(at.x(), at.y(), 2.0, 2.0)));
-        let mut px = [0u8; 16];
-        tex.download(&mut px, 8);
-        // Read the premultiplied BGRA pixel layout supplied by GDK.
-        let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
-        (a > 200).then(|| gdk::RGBA::new(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0))
-    }
-
     /// Show the unsubscribe methods supplied by the message. Web destinations are available for
     /// copying.
     fn set_unsubscribe(&self, p: &preview::Preview, folder_id: i64, list: Option<thurn_core::compose::ListInfo>) {
@@ -2186,17 +2156,6 @@ impl Gui {
         if self.dirty_rows.get() && Instant::now() >= self.row_refresh_due() {
             self.refresh_rows();
         }
-        // Sample the actual pane background after GTK draws it.
-        if self.pane_bg.get().is_none()
-            && let Some(c) = self.measure_pane_color()
-        {
-            log::debug!("message pane color {c}");
-            self.pane_bg.set(Some(c));
-            #[cfg(feature = "webkit")]
-            if self.preview.stack.visible_child_name().as_deref() == Some("html") && !self.original.get() {
-                self.show_selected(true);
-            }
-        }
         // Give errors a longer display time than routine status messages.
         let keep = if self.status.has_css_class("error") { Duration::from_secs(15) } else { Duration::from_secs(5) };
         if !self.status.text().is_empty() && self.status_at.get().elapsed() > keep {
@@ -2318,18 +2277,6 @@ fn close_popovers(w: &gtk::Widget) {
 fn menus(app: &gtk::Application) {
     gtk::Window::set_default_icon_name("dev.thurn.Mail");
     menus::build(app);
-}
-
-fn application_style() -> gtk::CssProvider {
-    let provider = gtk::CssProvider::new();
-    // Breeze's scrollbar thumb has 18px of negative cross-axis margins and
-    // 10px of border. Its 6px minimum therefore measures as -2px in GTK.
-    let breeze_scrollbars = if gtk::Settings::default().and_then(|s| s.gtk_theme_name())
-        .is_some_and(|name| name.to_ascii_lowercase().starts_with("breeze")) {
-        "scrollbar.vertical slider { min-width: 8px; } scrollbar.horizontal slider { min-height: 8px; }"
-    } else { "" };
-    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{}", folders::ROLE_CSS));
-    provider
 }
 
 fn build(
@@ -2556,7 +2503,10 @@ fn build(
         default_view_action,
         scroll_lines: Cell::new(0.0),
         message_lines: Cell::new(0.0),
+        #[cfg(feature = "webkit")]
         pane_bg: Cell::new(None),
+        #[cfg(feature = "webkit")]
+        theme_timer: Cell::new(None),
         status_at: Cell::new(Instant::now()),
         activity: RefCell::new(Default::default()),
         activity_win: RefCell::new(None),
@@ -2629,6 +2579,7 @@ fn build(
         }
     });
     GUI.with(|g| *g.borrow_mut() = Some(gui.clone()));
+    gui.watch_theme(provider);
     gui.watch_network();
     gui.start_contacts_sync();
     gui.start_calendar_sync();

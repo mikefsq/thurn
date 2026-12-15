@@ -64,7 +64,7 @@ struct Request {
     account: String,
     choice: Choice,
     #[cfg(feature = "webkit")]
-    css: Option<String>,
+    original: bool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -238,9 +238,11 @@ impl Request {
             && let Some(m) = visible
         {
             let inline = if allow_images { thurn_render::parsed_inline_parts(m) } else { Vec::new() };
-            Some(match &self.css {
-                Some(css) => thurn_render::browser::for_clean(&html, &inline, css),
-                None => thurn_render::browser::for_viewer(&html, &inline),
+            // Apply the current GTK palette on the UI thread, even if it changes during parsing.
+            Some(if self.original {
+                thurn_render::browser::for_viewer(&html, &inline)
+            } else {
+                thurn_render::browser::for_clean(&html, &inline, "")
             })
         } else {
             None
@@ -323,7 +325,7 @@ impl Gui {
             file: self.files.borrow().get(&row.id).cloned(),
             cancelled: cancelled.clone(),
             #[cfg(feature = "webkit")]
-            css: (!pane.original).then(|| pane.html.theme_css(self.pane_color(pane.p))),
+            original: pane.original,
         };
         let row = row.clone();
         glib::spawn_future_local(async move {
@@ -579,7 +581,7 @@ spam="off"
                 file: Some(image.clone()), row: db.row(200)?.unwrap(), account: "test".into(),
                 choice, cancelled: Arc::default(),
                 #[cfg(feature = "webkit")]
-                css: None,
+                original: true,
             };
             Ok(std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap())
         };
