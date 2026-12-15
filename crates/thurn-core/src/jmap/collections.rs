@@ -44,6 +44,16 @@ impl CollectionApi {
         let session = client.session();
         let account = session.primary_accounts().find(|(cap, _)| cap.as_str() == capability)
             .map(|(_, id)| id.clone()).with_context(|| format!("No primary account advertises {capability}. Check the account permissions or choose a DAV service."))?;
+        Self::for_account(acct, client, capability, account)
+    }
+
+    pub(crate) fn for_account(
+        acct: &Account,
+        client: &jmap_client::client::Client,
+        capability: &'static str,
+        account: String,
+    ) -> Result<Self> {
+        let session = client.session();
         ensure!(
             session.capability(capability).is_some()
                 && session

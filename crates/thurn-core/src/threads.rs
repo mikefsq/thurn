@@ -141,10 +141,13 @@ mod tests {
             flags: 0,
             draft_schedule: None,
             sent_actions: 0,
+            latest_sent_action: None,
             has_body: true,
             check: 0,
             new_sender: false,
             attachment: false,
+            flag_color: Default::default(),
+            priority: Default::default(),
             message_id: Some(msgid.into()),
             refs: refs.into(),
         }

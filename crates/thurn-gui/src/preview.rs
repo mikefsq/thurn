@@ -130,7 +130,6 @@ pub struct Preview {
     pub root: gtk::Box,
     content: gtk::ScrolledWindow,
     pub sender: gtk::Label,
-    pub verified: gtk::Label,
     pub address: gtk::Label,
     pub to: gtk::Label,
     pub date: gtk::Label,
@@ -196,6 +195,14 @@ pub(crate) fn open_link_button(target: &str) -> Option<gtk::Button> {
 
 impl Preview {
     pub fn new() -> Self {
+        Self::build(false)
+    }
+
+    pub fn standalone() -> Self {
+        Self::build(true)
+    }
+
+    fn build(standalone: bool) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("preview");
 
@@ -203,31 +210,28 @@ impl Preview {
         header.add_css_class("msg-header");
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let name_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let sender = gtk::Label::builder().xalign(0.0).css_classes(["sender"]).selectable(true)
             .ellipsize(gtk::pango::EllipsizeMode::End).build();
-        let verified = gtk::Label::builder().xalign(0.0).css_classes(["verified"])
-            .wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build();
-        name_line.append(&sender);
-        name_line.append(&verified);
         let address = gtk::Label::builder().xalign(0.0).css_classes(["dim"]).selectable(true)
             .ellipsize(gtk::pango::EllipsizeMode::Middle).build();
-        who.append(&name_line);
+        who.append(&sender);
         who.append(&address);
         who.set_hexpand(true);
-        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        for (icon, label, action) in [
-            ("mail-reply-sender-symbolic", "Reply", "win.reply"),
-            ("mail-reply-all-symbolic", "Reply All", "win.reply-all"),
-            ("mail-forward-symbolic", "Forward", "win.forward"),
-            ("folder-documents-symbolic", "Archive", "win.archive"),
-            ("mail-mark-junk-symbolic", "Spam", "win.junk"),
-            ("user-trash-symbolic", "Delete", "win.delete"),
-        ] {
-            actions.append(&button(icon, label, action));
-        }
         top.append(&who);
-        top.append(&actions);
+        if standalone {
+            let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            for (icon, label, action) in [
+                ("mail-reply-sender-symbolic", "Reply", "win.reply"),
+                ("mail-reply-all-symbolic", "Reply All", "win.reply-all"),
+                ("mail-forward-symbolic", "Forward", "win.forward"),
+                ("folder-documents-symbolic", "Archive", "win.archive"),
+                ("mail-mark-junk-symbolic", "Spam", "win.junk"),
+                ("user-trash-symbolic", "Delete", "win.delete"),
+            ] {
+                actions.append(&button(icon, label, action));
+            }
+            top.append(&actions);
+        }
         let to_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let to_label = gtk::Label::builder().label("To").css_classes(["dim"]).build();
         let to = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).selectable(true).build();
@@ -259,7 +263,7 @@ impl Preview {
         tools.add_css_class("msg-tools");
         let text_btn = gtk::ToggleButton::with_label("Text");
         // WebKit provides Clean and Original views. The fallback renders HTML as text.
-        let html_btn = gtk::ToggleButton::with_label(if cfg!(feature = "webkit") { "Clean" } else { "HTML" });
+        let html_btn = gtk::ToggleButton::with_label(if cfg!(has_html_view) { "Clean" } else { "HTML" });
         html_btn.set_group(Some(&text_btn));
         let original_btn = gtk::ToggleButton::with_label("Original");
         original_btn.set_group(Some(&text_btn));
@@ -375,7 +379,6 @@ impl Preview {
             root,
             content,
             sender,
-            verified,
             address,
             to,
             date,
@@ -415,6 +418,30 @@ impl Preview {
         self.content.vadjustment().set_value(0.0);
     }
 
+    // Keep the old headers and body at their current scroll position while
+    // the worker checks the local store. Don't act on the old message.
+    #[cfg(target_os = "macos")]
+    pub fn hold_content(&self) {
+        self.content.set_can_target(false);
+        self.scan_watch.take();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn holding_content(&self) -> bool {
+        !self.content.can_target()
+    }
+
+    #[cfg(all(target_os = "macos", has_html_view))]
+    pub fn show_html_loading(&self) {
+        self.job.cancel();
+        // Unmapping the GTK container would take the native loading surface
+        // with it. Keep its allocation and hide the previous header/actions.
+        self.content.set_sensitive(false);
+        self.content.set_opacity(0.0);
+        self.scan_watch.take();
+        self.clear_links();
+    }
+
     pub fn show_status(&self, message: &str) {
         self.job.cancel();
         self.reset_actions();
@@ -430,6 +457,16 @@ impl Preview {
 
     pub fn show_content(&self) {
         self.empty.set_visible(false);
+        #[cfg(target_os = "macos")]
+        if self.holding_content() {
+            self.scroll_to_top();
+            self.content.set_can_target(true);
+        }
+        #[cfg(all(target_os = "macos", has_html_view))]
+        {
+            self.content.set_opacity(1.0);
+            self.content.set_sensitive(true);
+        }
         self.content.set_visible(true);
     }
 
@@ -899,16 +936,18 @@ mod layout_tests {
     #[ignore = "requires a GTK display"]
     fn switching_senders_keeps_the_preview_within_the_mail_pane() {
         gtk::init().unwrap();
-        let p = Preview::new();
+        let main = Preview::new();
+        let who = main.sender.parent().unwrap();
+        assert!(who.next_sibling().is_none());
+        let p = Preview::standalone();
         p.show_content();
         let minimum = || p.root.measure(gtk::Orientation::Horizontal, -1).0;
         let width = minimum().max(940);
-        let top = p.sender.parent().unwrap().parent().unwrap().parent().unwrap();
-        let actions = top.last_child().unwrap();
+        let actions = p.sender.parent().unwrap().next_sibling().unwrap();
+        assert_eq!(actions.observe_children().n_items(), 6);
         for length in [5, 180, 5] {
             p.sender.set_text(&"W".repeat(length));
             p.address.set_text(&format!("{}@example.org", "a".repeat(length)));
-            p.verified.set_text(&format!("✓ DMARC pass for {}.example.org", "x".repeat(length)));
             p.subject.set_text(&"s".repeat(length));
             assert!(minimum() <= width, "header requires {}px in a {width}px pane", minimum());
             p.root.allocate(width, 640, -1, None);

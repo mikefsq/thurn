@@ -16,13 +16,13 @@ use futures::StreamExt;
 use jmap_client::client::{Client, Credentials};
 use jmap_client::core::query::{Filter, QueryResponse};
 use jmap_client::core::response::{EmailGetResponse, EmailSetResponse, IdentityGetResponse, MailboxGetResponse, MailboxSetResponse};
-use jmap_client::email::{Email, EmailAddress, Property};
+use jmap_client::email::{Email, EmailAddress, Header as MailHeader, HeaderValue, Property};
 use jmap_client::event_source::PushNotification;
 use jmap_client::mailbox::Role;
 use jmap_client::{DataType, Get};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -36,7 +36,9 @@ const PARALLEL_DOWNLOADS: usize = 16;
 const STATE_KEY: &str = "jmap.email";
 const VERIFIED_KEY: &str = "jmap.membership_verified";
 
-const HEADER_PROPS: [Property; 14] = [
+static PRIORITY_HEADERS: LazyLock<[MailHeader; 3]> = LazyLock::new(||
+    ["X-Priority", "Importance", "Priority"].map(|name| MailHeader::as_text(name, false)));
+static HEADER_PROPS: LazyLock<Vec<Property>> = LazyLock::new(|| [
     Property::Id,
     Property::MailboxIds,
     Property::Keywords,
@@ -51,7 +53,7 @@ const HEADER_PROPS: [Property; 14] = [
     Property::InReplyTo,
     Property::References,
     Property::Attachments,
-];
+].into_iter().chain(PRIORITY_HEADERS.iter().cloned().map(Property::Header)).collect());
 
 pub async fn connect(acct: &Account, paths: &Paths) -> Result<Client> {
     acct.require_mail()?;
@@ -199,11 +201,13 @@ fn keywords_of(flags: u8) -> Vec<&'static str> {
 #[test]
 fn jmap_dates_keep_distinct_sent_and_received_seconds() {
     let email: Email<Get> = serde_json::from_str(r#"{
+        "header:Importance:asText": "high",
         "sentAt": "2026-11-01T01:30:00-04:00",
         "receivedAt": "2026-11-01T06:30:00Z"
     }"#).unwrap();
     let header = header_of(&email, 1);
     let sent = "2026-11-01T05:30:00Z".parse::<jiff::Timestamp>().unwrap();
+    assert_eq!(header.priority, crate::compose::Priority::High);
     assert_eq!(header.date, sent.as_second());
     assert_eq!(header.received, sent.as_second() + 3600);
 }
@@ -221,7 +225,12 @@ fn header_of(e: &Email<Get>, uid: u32) -> Header {
     let recipients = e.to().into_iter().flatten().chain(e.cc().into_iter().flatten()).map(fmt).collect::<Vec<_>>().join(", ");
     // The JMAP accessors already return Unix seconds.
     let received = e.received_at();
+    let [x, importance, priority] = PRIORITY_HEADERS.each_ref().map(|header| match e.header(header) {
+        Some(HeaderValue::AsText(s)) => Some(s.as_str()),
+        _ => None,
+    });
     Header {
+        priority: crate::compose::Priority::from_fields(x, importance, priority),
         uid,
         date: crate::store::list_date(e.sent_at(), received),
         received: received.unwrap_or(0),

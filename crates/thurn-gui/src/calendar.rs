@@ -1,6 +1,7 @@
 //! Read calendar views from the local cache while background workers synchronize and save edits.
 
 pub(super) mod reminders;
+mod sharing;
 use crate::Gui;
 use jiff::{SignedDuration, Timestamp, ToSpan, civil::{Date, DateTime, Time}};
 use gtk::prelude::*;
@@ -402,7 +403,9 @@ impl CalendarWin {
             b.remove(&c);
         }
         let cals = self.cals.borrow().clone();
-        let mut groups: Vec<String> = vec![];
+        let Some(g) = self.gui() else { return };
+        let cfg = g.pim_config();
+        let mut groups: Vec<String> = cal::accounts(&cfg).into_iter().map(|a| a.name).collect();
         for c in &cals {
             if !c.is_subscription() && !groups.contains(&c.account) {
                 groups.push(c.account.clone());
@@ -413,7 +416,9 @@ impl CalendarWin {
         }
         for group in groups {
             let title = if group == cal::SUBSCRIPTIONS { "Subscriptions".to_string() } else { self.account_label(&group) };
-            b.append(&gtk::Label::builder().label(&title).xalign(0.0).css_classes(["group"]).margin_top(8).build());
+            let account = cfg.pim_account(&group).ok().filter(|_| group != thurn_core::config::LOCAL_PIM);
+            let rows = self.account_section(b, &group, &title, account.as_ref());
+            let sharing = account.as_ref().is_some_and(|a| a.jmap_calendars());
             // Task-only collections appear in the separate Tasks panel.
             for (i, c) in cals.iter().enumerate().filter(|(_, c)| c.account == group && c.has_events()) {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -429,6 +434,16 @@ impl CalendarWin {
                 if c.readonly && !c.is_subscription() {
                     row.append(&gtk::Label::builder().label("read only").css_classes(["dim", "caption"]).build());
                 }
+                name.set_tooltip_text(Some(&c.name));
+                if sharing {
+                    let button = gtk::Button::builder().child(&sharing::person_icon())
+                        .tooltip_text("Calendar sharing and access").css_classes(["flat", "cal-action"]).build();
+                    let (weak, calendar) = (Rc::downgrade(self), c.clone());
+                    button.connect_clicked(move |_| {
+                        if let Some(me) = weak.upgrade() { me.sharing(&calendar); }
+                    });
+                    row.append(&button);
+                }
                 let (w, id) = (Rc::downgrade(self), c.id);
                 check.connect_toggled(move |b| {
                     if let Some(me) = w.upgrade() {
@@ -442,14 +457,14 @@ impl CalendarWin {
                 });
                 let menu = gtk::GestureClick::new();
                 menu.set_button(3);
-                let (w, c2, r2) = (Rc::downgrade(self), c.clone(), row.clone());
+                let (w, c2, r2) = (Rc::downgrade(self), c.clone(), row.downgrade());
                 menu.connect_pressed(move |_, _, x, y| {
-                    if let Some(me) = w.upgrade() {
+                    if let (Some(me), Some(r2)) = (w.upgrade(), r2.upgrade()) {
                         me.calendar_menu(&c2, &r2, x, y);
                     }
                 });
                 row.add_controller(menu);
-                b.append(&row);
+                rows.append(&row);
             }
         }
     }
@@ -471,11 +486,20 @@ impl CalendarWin {
         let new = item("New Calendar…");
         let sub = item("New Subscription…");
         b.append(&info);
+        if self.gui().is_some_and(|g| g.pim_config().pim_account(&c.account).is_ok_and(|a| a.jmap_calendars())) {
+            let share = item("Sharing…");
+            let (weak, calendar, pop) = (Rc::downgrade(self), c.clone(), pop.clone());
+            share.connect_clicked(move |_| {
+                pop.popdown();
+                if let Some(me) = weak.upgrade() { me.sharing(&calendar); }
+            });
+            b.append(&share);
+        }
         b.append(&del);
         b.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         b.append(&new);
         b.append(&sub);
-        if c.readonly && !c.is_subscription() {
+        if (c.readonly || c.delegated) && !c.is_subscription() {
             del.set_sensitive(false);
         }
         pop.set_child(Some(&b));
@@ -940,9 +964,9 @@ impl CalendarWin {
             d += 1.day();
         }
         html += "</body></html>";
-        #[cfg(feature = "webkit")]
+        #[cfg(has_webkit)]
         crate::htmlview::HtmlView::print(&html, &self.window, std::env::var("THURN_SHOT_PRINT").ok().map(std::path::PathBuf::from));
-        #[cfg(not(feature = "webkit"))]
+        #[cfg(not(has_webkit))]
         self.status.set_text("Printing needs thurn built with WebKit");
     }
 
@@ -3452,7 +3476,7 @@ impl Gui {
                 }
                 return glib::Propagation::Proceed;
             }
-            if state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            if state.intersects(crate::SHORTCUT) {
                 if key == Key::f {
                     me.search.grab_focus();
                     return glib::Propagation::Stop;
@@ -3662,6 +3686,7 @@ pub const CSS: &str = "
 .chip, .more { padding: 0 4px; min-height: 0; font-size: smaller; }
 .chip.allday-chip { background-color: alpha(currentColor, 0.08); }
 .allday { min-height: 22px; }
+button.cal-action { padding: 2px 4px; min-height: 18px; min-width: 18px; }
 .group { font-weight: bold; font-size: smaller; opacity: 0.7; }
 .yearmonth { font-weight: bold; color: #e5484d; padding: 0 4px; min-height: 0; }
 .yearday { padding: 0; min-height: 0; min-width: 0; font-size: smaller; }

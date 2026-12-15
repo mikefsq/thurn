@@ -319,8 +319,16 @@ password="unused"
         // Start with an existing thread order, as on a normal relaunch.
         drop(store::browse::Browse::new(Store::open_browser(&paths)?, &[first], true, None, &[])?);
         gtk::init()?;
+        #[cfg(not(target_os = "macos"))]
         let app = gtk::Application::builder()
             .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        // Exercise the test process's own Dock tile without registering
+        // Thurn's notification delegate or requesting macOS permissions.
+        #[cfg(target_os = "macos")]
+        let app = gtk::Application::builder()
+            .application_id("dev.thurn.Mail.Test")
+            .flags(gio::ApplicationFlags::HANDLES_OPEN)
             .build();
         app.register(gio::Cancellable::NONE)?;
         crate::build(&app, None, None, None, None)?;
@@ -331,7 +339,7 @@ password="unused"
         Ok((app, g, db, first, second))
     }
 
-    #[cfg(feature = "webkit")]
+    #[cfg(has_webkit)]
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn live_theme_preserves_open_message() -> anyhow::Result<()> {
@@ -400,7 +408,7 @@ password="unused"
         Ok(())
     }
 
-    #[cfg(feature = "webkit")]
+    #[cfg(has_webkit)]
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn closing_message_window_releases_webview() -> anyhow::Result<()> {

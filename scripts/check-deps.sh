@@ -3,6 +3,7 @@
 # Keep versions aligned with Cargo dependencies and packaging/gentoo.
 set -u
 failed=0
+os=$(uname -s)
 
 missing() {
     printf 'MISSING  %s\n' "$*"
@@ -30,6 +31,11 @@ tool cc 'C compiler and development headers'
 tool ar 'binutils'
 tool python3 'local installer'
 tool gzip 'manpage compression'
+if [ "$os" = Darwin ]; then
+    tool iconutil 'macOS icon conversion'
+    tool rsvg-convert 'librsvg for the application icon'
+    tool codesign 'local application signing'
+fi
 
 if rust_info=$(rustc -vV 2>/dev/null); then
     rust_version=$(printf '%s\n' "$rust_info" | sed -n 's/^release: //p')
@@ -63,10 +69,21 @@ if command -v pkg-config >/dev/null 2>&1; then
     library pango 1.46
     library gpgme 1.13
     library gpg-error 1.12
-    library libical 3.0
-    library webkitgtk-6.0 2.40
-    library javascriptcoregtk-6.0 2.40
-    library libsoup-3.0 3.0
+    if [ "$os" = Darwin ]; then
+        # Homebrew libical lists keg-only ICU as a private dependency.
+        # Only the shared libraries are needed for the native build.
+        if version=$(pkg-config --modversion 'libical >= 3.0' 2>/dev/null) &&
+           dir=$(pkg-config --variable=libdir libical) && [ -f "$dir/libicalvcal.dylib" ]; then
+            printf 'OK       libical %s\n' "$version"
+        else
+            missing 'libical >= 3.0 with libicalvcal'
+        fi
+    else
+        library libical 3.0
+        library webkitgtk-6.0 2.40
+        library javascriptcoregtk-6.0 2.40
+        library libsoup-3.0 3.0
+    fi
 else
     missing 'pkg-config (native development libraries could not be checked)'
 fi
@@ -79,7 +96,7 @@ printf '\n'
 if [ "$failed" -ne 0 ]; then
     printf '%s\n' \
         'Install the missing requirements, then rerun this script.' \
-        'See README.md for Debian build packages and the Gentoo ebuild.' \
+        'See README.md for platform-specific packages.' \
         'Nothing was installed or changed.'
     exit 1
 fi

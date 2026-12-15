@@ -249,7 +249,7 @@ impl RichEditor {
         let w = Rc::downgrade(&ed);
         keys.connect_key_pressed(move |_, key, _, mods| {
             let Some(e) = w.upgrade() else { return glib::Propagation::Proceed };
-            if !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            if !mods.intersects(crate::SHORTCUT) {
                 return glib::Propagation::Proceed;
             }
             if key == gtk::gdk::Key::apostrophe {
@@ -278,7 +278,7 @@ impl RichEditor {
         let w = Rc::downgrade(&ed);
         paste.connect_key_pressed(move |_, key, _, mods| {
             let Some(e) = w.upgrade() else { return glib::Propagation::Proceed };
-            if !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) || mods.contains(gtk::gdk::ModifierType::SHIFT_MASK) || !matches!(key, gtk::gdk::Key::v | gtk::gdk::Key::V) {
+            if !mods.intersects(crate::SHORTCUT) || mods.contains(gtk::gdk::ModifierType::SHIFT_MASK) || !matches!(key, gtk::gdk::Key::v | gtk::gdk::Key::V) {
                 return glib::Propagation::Proceed;
             }
             if e.paste_special() { glib::Propagation::Stop } else { glib::Propagation::Proceed }

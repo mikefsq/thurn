@@ -39,7 +39,9 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     let command = args.first().map(String::as_str);
     let tail = args.get(1..).unwrap_or_default();
     let opts = match command {
-        None | Some("sync") => parse_args(tail, &[], &["force"], 0)?,
+        None | Some("sync") => parse_args(tail, &[], &["force"], 1)?,
+        Some("sharing") => parse_args(tail, &[], &[], 2)?,
+        Some("browse") => parse_args(tail, &[], &[], 1)?,
         Some("show") => parse_args(tail, &["calendar"], &[], 1)?,
         Some("tasks") => parse_args(tail, &[], &["all"], 0)?,
         Some("task-add") => parse_args(tail, &["calendar", "due"], &[], 1)?,
@@ -60,13 +62,43 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     anyhow::ensure!(!(opts.flags.contains_key("on") && opts.flags.contains_key("following")), "choose either --on or --following");
     let p = &opts.positional;
     match command {
+        Some("sharing") => {
+            let a = cfg.pim_account(cfg.account_key(p.first().context("Give the calendar account")?)?)?;
+            let name = p.get(1).context("Give the calendar name")?;
+            let mut found = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter()
+                .filter(|c| c.account == a.name && (c.name == *name || c.url == *name));
+            let cal = found.next().context("Calendar not found")?;
+            anyhow::ensure!(found.next().is_none(), "More than one calendar matches. Use its URL.");
+            let list = block_on(calendar::sharing(&a, paths, &cal))?;
+            println!("Owner {} · {}", list.owner, if list.may_share { "Can share" } else { list.access.label() });
+            for person in list.people {
+                let email = if person.email.is_empty() { String::new() } else { format!(" <{}>", person.email) };
+                println!("{}{email} · {}{}{}", person.name, person.access.label(),
+                    if person.can_reshare { " · Can share" } else { "" },
+                    if person.can_delete { " · Can delete calendar" } else { "" });
+            }
+            Ok(())
+        }
+        Some("browse") => {
+            let a = cfg.pim_account(cfg.account_key(p.first().context("Give the calendar account")?)?)?;
+            for c in block_on(calendar::browse(&a, paths))? {
+                println!("{} [{}] {} {} {}", c.name, c.owner, if c.subscribed { "subscribed" } else { "available" },
+                    if c.readonly { "read only" } else { "writable" }, if c.may_share { "can share" } else { "" });
+            }
+            Ok(())
+        }
         None | Some("sync") => {
-            let accts = calendar::accounts(cfg);
+            let mut accts = calendar::accounts(cfg);
+            if let Some(key) = p.first() {
+                let selected = cfg.pim_account(cfg.account_key(key)?)?;
+                accts.retain(|a| a.name == selected.name);
+                anyhow::ensure!(!accts.is_empty(), "Calendars are disabled for this account");
+            }
             if accts.is_empty() && cfg.subscriptions.is_empty() && calendar::visible_calendars(&Store::open(paths)?, cfg)?.is_empty() {
                 bail!("no account has calendars turned on (Account Settings → Calendar, or [account.cal]), and no subscriptions");
             }
             let mut failed = false;
-            if !cfg.subscriptions.is_empty() {
+            if p.is_empty() && !cfg.subscriptions.is_empty() {
                 match block_on(calendar::sync_subscriptions(cfg, paths, opts.has("force"))) {
                     Ok(n) => println!("subscriptions: {n} changed"),
                     Err(e) => {

@@ -30,12 +30,16 @@ pub fn sanitize(html: &str, title: &str, inline: &[(String, String, Vec<u8>)]) -
 
 /// Build the Original view. Keep link destinations available for inspection in the app.
 pub fn for_viewer(html: &str, inline: &[(String, String, Vec<u8>)]) -> String {
+    let styles = style_sheets(html);
+    // Email templates often set the surrounding cell's font size to zero.
+    #[cfg(target_os = "macos")]
+    let styles = format!("{styles}\nimg[alt]:not([src]){{font:13px -apple-system,sans-serif!important}}");
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'\">\
          <meta name=\"referrer\" content=\"no-referrer\"><style>{}</style>\
          <style>.thurn-img{{font:12px monospace;color:#777;border:1px dashed #bbb;padding:0 3px}}</style></head><body>\n{}\n</body></html>\n",
-        style_sheets(html),
+        styles,
         clean(html, inline, true, true)
     )
 }
@@ -311,6 +315,21 @@ fn rewrite(html: &str, cids: &HashMap<String, String>, disable_links: bool, keep
                         if !low.is_empty() {
                             let host = url::Url::parse(src.trim()).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
                             let note = format!("[image from {host} not loaded]");
+                            #[cfg(target_os = "macos")]
+                            if !disable_links && let Some(alt) = el.get_attribute("alt").filter(|a| !a.trim().is_empty()) {
+                                if keep_layout {
+                                    // WKWebView paints the original alt in the image box only
+                                    // when there is no replacement image. Keep the full label
+                                    // in the tooltip too, in case the box is too small.
+                                    el.set_attribute("title", &format!("{alt} — {note}"))?;
+                                } else {
+                                    // Clean strips img tags. lol_html returns encoded entities,
+                                    // so escape literal brackets without double-encoding '&'.
+                                    let text = alt.replace('<', "&lt;").replace('>', "&gt;");
+                                    el.replace(&text, ContentType::Html);
+                                }
+                                return Ok(());
+                            }
                             if keep_layout {
                                 // Honor the template dimensions so blocking an image preserves its layout.
                                 let style = el.get_attribute("style").unwrap_or_default().to_ascii_lowercase().replace(' ', "");
@@ -366,6 +385,35 @@ mod tests {
         assert!(!clean.contains("<img") && !clean.contains("not loaded"), "{clean}");
         let out = for_viewer(r#"<img src="https://x.example/b.png" style="width: 600px; height:200px">"#, &[]);
         assert!(out.contains("width='600'") && out.contains("height='200'"), "{out}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blocked_images_show_sender_alt_without_a_request() {
+        let html = r#"<a href="https://account.example/"><img alt="Google" width="74" height="24"
+            src="https://images.example/logo.png" srcset="https://images.example/large.png 2x"></a>"#;
+        let original = for_viewer(html, &[]);
+        assert!(original.contains("alt=\"Google\"") && original.contains("width=\"74\"") && original.contains("height=\"24\""));
+        assert!(original.contains("title=\"Google — [image from images.example not loaded]\""));
+        let clean = for_clean(html, &[], "");
+        assert!(clean.contains(r#"<a href="https://account.example/">Google</a>"#), "{clean}");
+        for view in [&original, &clean] {
+            assert!(!view.contains("src=") && !view.contains("srcset=") && !view.contains("https://images.example"));
+        }
+        let decorative = r#"<img alt="" src="https://images.example/blank.png">"#;
+        assert!(for_viewer(decorative, &[]).contains("data:image/svg+xml,"));
+        assert!(!for_clean(decorative, &[], "").contains("<img"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blocked_image_alt_is_text_and_entities_decode_once() {
+        let html = r#"<img src="https://images.example/a" alt='Tea &amp; coffee &lt;3 <b>label</b> &quot;一&quot;'>"#;
+        let clean = for_clean(html, &[], "");
+        assert!(clean.contains("Tea &amp; coffee &lt;3 &lt;b&gt;label&lt;/b&gt; \"一\""), "{clean}");
+        let original = for_viewer(html, &[]);
+        assert!(original.contains("Tea &amp; coffee") && !original.contains("&amp;amp;"));
+        assert!(!original.contains("src=\"https://"));
     }
 
     #[test]

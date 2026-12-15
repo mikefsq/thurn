@@ -4,7 +4,6 @@ use crate::compose::{MessageOrigin, SentAction};
 use anyhow::Result;
 use mail_parser::MessageParser;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::io::{BufRead, BufReader, Read};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sent_actions (
@@ -98,6 +97,22 @@ pub(super) fn index_sent_header(db: &Connection, account: &str, sent: Option<&st
     Ok(())
 }
 
+// Use the same copy and ordering for the indicator and the history picker.
+// Prefer Sent over other folders containing the same outgoing message.
+const SENT_HISTORY: &str = "SELECT a.kind, copy.id
+    FROM messages o JOIN folders src ON src.id=o.folder_id JOIN sent_actions a
+    ON a.source_account=src.account AND a.source_id=o.message_id
+    JOIN messages copy ON copy.id=(
+        SELECT m.id FROM messages m JOIN folders f ON f.id=m.folder_id
+        WHERE m.message_id=a.sent_id AND f.account=a.sent_account AND f.special IS NOT 'drafts'
+        ORDER BY (f.special IS 'sent') DESC, m.body_state=1 DESC, m.id LIMIT 1)
+    WHERE o.id=?1 ORDER BY copy.date DESC, copy.id DESC";
+
+fn history_action(row: &rusqlite::Row<'_>) -> rusqlite::Result<SentAction> {
+    // The schema constrains kind to Reply (1) or Forward (2).
+    Ok(if row.get::<_, u8>(0)? == SentAction::Reply as u8 { SentAction::Reply } else { SentAction::Forward })
+}
+
 impl Store {
     pub(crate) fn record_sent_action(&self, origin: &MessageOrigin, account: &str, sent: &str) -> Result<()> {
         self.db.execute(
@@ -109,54 +124,24 @@ impl Store {
         Ok(())
     }
 
-    /// Prefer the Sent copy when several folders contain the same outgoing message.
-    pub fn sent_copies(&self, original: i64, action: SentAction) -> Result<Vec<Row>> {
-        let mut q = self.db.prepare_cached(
-            "SELECT (SELECT m.id FROM messages m JOIN folders f ON f.id=m.folder_id
-            WHERE m.message_id=a.sent_id AND f.account=a.sent_account AND f.special IS NOT 'drafts'
-            ORDER BY (f.special IS 'sent') DESC, m.body_state=1 DESC, m.id LIMIT 1)
-            FROM messages o JOIN folders src ON src.id=o.folder_id JOIN sent_actions a
-            ON a.source_account=src.account AND a.source_id=o.message_id WHERE o.id=?1 AND a.kind=?2",
-        )?;
+    pub(super) fn latest_sent_action(&self, original: i64) -> rusqlite::Result<Option<SentAction>> {
+        self.db.prepare_cached(SENT_HISTORY)?.query_row([original], history_action).optional()
+    }
+
+    pub fn sent_history(&self, original: i64) -> Result<Vec<(SentAction, Row)>> {
+        let mut q = self.db.prepare_cached(SENT_HISTORY)?;
         let mut rows = Vec::new();
-        for id in q.query_map(params![original, action as u8], |r| r.get::<_, Option<i64>>(0))? {
-            if let Some(id) = id?
-                && let Some(row) = self.row(id)?
-            {
-                rows.push(row);
+        let mut matches = q.query([original])?;
+        while let Some(entry) = matches.next()? {
+            if let Some(row) = self.row(entry.get(1)?)? {
+                rows.push((history_action(entry)?, row));
             }
         }
-        rows.sort_by_key(|r| std::cmp::Reverse((r.date, r.id)));
         Ok(rows)
     }
 
-    /// Recover direct parents from old local Sent headers in small resumable batches.
-    /// The old 'refs' column includes ancestors, so it only selects candidates.
-    pub fn start_sent_header_backfill(accounts: Vec<String>, paths: crate::Paths, dirty: impl Fn() + Send + 'static) {
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            let result = Store::open(&paths).and_then(|store| {
-                for account in accounts {
-                    if let Some((folder, _)) = store.special_folder(&account, "sent")? {
-                        loop {
-                            match store.backfill_sent_headers(folder) {
-                                Ok(0) => break,
-                                Ok(_) => dirty(),
-                                Err(e) => {
-                                    log::warn!(account = account.as_str(); "Sent header index: {e:#}");
-                                    break;
-                                }
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
-                    }
-                }
-                Ok(())
-            });
-            if let Err(e) = result {
-                log::warn!("Sent header index: {e:#}");
-            }
-        });
+    pub fn sent_copies(&self, original: i64, action: SentAction) -> Result<Vec<Row>> {
+        Ok(self.sent_history(original)?.into_iter().filter_map(|(a, row)| (a == action).then_some(row)).collect())
     }
 
     pub(super) fn backfill_sent_headers(&self, folder: i64) -> Result<usize> {
@@ -182,27 +167,12 @@ impl Store {
         let last = if candidates.len() == 128 { candidates[127].0 } else { high };
         let mut links = Vec::new();
         for (_, file, sent) in &candidates {
-            let input = match std::fs::File::open(dir.join(file)) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let mut input = BufReader::new(input).take(256 * 1024);
-            let mut header = Vec::new();
-            loop {
-                let start = header.len();
-                if input.read_until(b'\n', &mut header)? == 0 {
-                    break;
-                }
-                if matches!(&header[start..], b"\r\n" | b"\n") {
-                    if let Some(msg) = MessageParser::default().parse_headers(&header)
-                        && msg.message_id() == Some(sent)
-                        && let Some(parent) = direct_parent(&msg)
-                    {
-                        links.push((sent, parent, msg.subject().unwrap_or_default().to_owned()));
-                    }
-                    break;
-                }
+            if let Some(header) = super::header_backfill::read_header(&dir.join(file))?
+                && let Some(msg) = MessageParser::default().parse_headers(&header)
+                && msg.message_id() == Some(sent)
+                && let Some(parent) = direct_parent(&msg)
+            {
+                links.push((sent, parent, msg.subject().unwrap_or_default().to_owned()));
             }
         }
         self.transaction(|s| {

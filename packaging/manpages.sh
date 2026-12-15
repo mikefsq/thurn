@@ -6,8 +6,15 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 DATE=$(date -u +%Y-%m-%d)
 esc() { sed -e 's/\\/\\e/g' -e 's/^\./\\\&./' -e "s/^'/\\\\\\&'/"; }
 files_and_environment() {
-    cat <<'MAN'
-.SH FILES
+    echo '.SH FILES'
+    if [ "$(uname -s)" = Darwin ]; then
+        cat <<'MAN'
+.TP
+.I "~/Library/Application Support/thurn/"
+Default location of config.toml, thurn.log, mail, contacts, calendars, and the search index.
+MAN
+    else
+        cat <<'MAN'
 .TP
 .I ~/.config/thurn/config.toml
 User configuration file.
@@ -16,7 +23,12 @@ User configuration file.
 Default directory for mail, contacts, calendars, and the search index.
 .TP
 .I ~/.local/state/thurn/thurn.log
-Default log file. Run \fBthurn-cli paths\fR to see the active paths.
+Default log file.
+MAN
+    fi
+    cat <<'MAN'
+.PP
+Run \fBthurn-cli paths\fR to see the active paths.
 .SH ENVIRONMENT
 .TP
 .B THURN_HOME
@@ -98,7 +110,7 @@ MAN
 cat > "$OUT/thurn.1" <<MAN
 .TH THURN 1 "$DATE" "thurn $VERSION" "User Commands"
 .SH NAME
-thurn \\- mail, calendars, and contacts for the Linux desktop
+thurn \\- mail, calendars, and contacts for the desktop
 .SH SYNOPSIS
 .B thurn
 [\\fIFILE.eml\\fR | \\fIFILE.ics\\fR | \\fIFILE.vcf\\fR | \\fImailto:URI\\fR]...
@@ -133,8 +145,9 @@ Open .vcf, .vcard, or a vCard named .icard to preview contacts and choose an add
 .SH OPTIONS
 .TP
 .B \-\-register
-Install the desktop entry and icon in the user data directory so Thurn can
+On Linux, install the desktop entry and icon in the user data directory so Thurn can
 handle mailto: links, .eml messages, calendar files, and vCard contacts.
+On macOS, print instructions for registering Thurn.app.
 .TP
 .BR \-V ", " \-\-version
 Print the version and build information, then exit.

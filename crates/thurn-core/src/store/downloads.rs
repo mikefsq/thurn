@@ -223,6 +223,8 @@ impl Downloads {
         snapshot: Snapshot,
         cacheable: bool,
     ) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (db, folder);
         #[cfg(target_os = "linux")]
         if let Some(mut watch) = self.watching.remove(&folder) {
             if watch.baseline != last || !watch.matches(db, folder, snapshot) {

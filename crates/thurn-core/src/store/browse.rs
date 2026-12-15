@@ -16,6 +16,8 @@ use std::{
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SortKey {
+    Flag,
+    Priority,
     Attach,
     Subject,
     Status,
@@ -351,6 +353,11 @@ impl Browse {
         let mut join = "";
         let col = match key {
             SortKey::Date => "m.date",
+            SortKey::Flag => "(m.flags & 4)",
+            SortKey::Priority => {
+                join = "JOIN folders f ON f.id=m.folder_id";
+                effective_priority!()
+            }
             SortKey::Attach => "EXISTS(SELECT 1 FROM attachments a WHERE a.message=m.id)",
             SortKey::Subject => "browse_subject(m.subject)",
             SortKey::From => "browse_lower(m.sender)",
@@ -435,7 +442,8 @@ impl Browse {
             let reorders = match kind {
                 "row" => false,
                 "attachment" => self.sort == SortKey::Attach,
-                "flags" => matches!(self.sort, SortKey::Status | SortKey::Tags),
+                "priority" => self.sort == SortKey::Priority,
+                "flags" => matches!(self.sort, SortKey::Flag | SortKey::Status | SortKey::Tags),
                 _ => true,
             };
             // A move or deletion can affect the old view even when the current

@@ -1025,7 +1025,7 @@ impl Gui {
         unselect.connect_pressed(move |gesture, n, _, y| {
             let Some(me) = w.upgrade() else { return };
             let mods = gesture.current_event_state();
-            if n != 1 || mods.intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK) {
+            if n != 1 || mods.intersects(crate::SHORTCUT | gtk::gdk::ModifierType::SHIFT_MASK) {
                 return;
             }
             let rows = me.people.selected_rows();
@@ -1082,7 +1082,7 @@ impl Gui {
         let w = Rc::downgrade(&me);
         keys.connect_key_pressed(move |_, key, _, state| {
             let Some(me) = w.upgrade() else { return glib::Propagation::Proceed };
-            let ctrl = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+            let ctrl = state.intersects(crate::SHORTCUT);
             match key {
                 gtk::gdk::Key::s if ctrl => me.save(),
                 gtk::gdk::Key::n if ctrl => me.new_card(false, "", "", None),

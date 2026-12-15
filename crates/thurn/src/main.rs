@@ -115,7 +115,9 @@ Contacts
 
 Calendars and tasks
   thurn-cli dav calendars [ACCOUNT]        List calendars on the DAV server
-  thurn-cli calendar [sync] | list
+  thurn-cli calendar [sync [ACCOUNT]] | list
+  thurn-cli calendar browse ACCOUNT         List available server calendars
+  thurn-cli calendar sharing ACCOUNT NAME   List calendar sharing permissions
   thurn-cli calendar show TITLE|UID|URL [--calendar NAME]   Print the cached event or task as iCalendar
   thurn-cli calendar agenda [DATE] [DAYS] [--tz ZONE]  Default: seven days starting today
   thurn-cli calendar subscribe NAME URL [--color #rrggbb] [--refresh 1d]
@@ -566,7 +568,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("account") if args.get(1).map(String::as_str) == Some("keyring") => {
-            anyhow::ensure!(thurn_core::secrets::available(), "no keyring (Secret Service) is running");
+            anyhow::ensure!(thurn_core::secrets::available(), "system keyring unavailable");
             let moved = thurn_core::accounts::move_passwords_to_keyring(&paths.config_file)?;
             if moved.is_empty() {
                 println!("No passwords in {}.", paths.config_file.display());

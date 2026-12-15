@@ -40,6 +40,45 @@ fn menu(sections: &[gio::Menu]) -> gio::Menu {
     m
 }
 
+pub(crate) const COLUMNS: &[(&str, &str)] = &[
+    ("account", "Account"),
+    ("attach", "Attachments"),
+    ("from", "Correspondents"),
+    ("date", "Date"),
+    ("flag", "Flags"),
+    ("mailbox", "Mailbox"),
+    ("priority", "Priority"),
+    ("to", "Recipients"),
+    ("size", "Size"),
+    ("status", "Status"),
+    ("tags", "Tags"),
+];
+
+fn column_choices() -> gio::Menu {
+    let choices = gio::Menu::new();
+    for (key, label) in COLUMNS {
+        choices.append(Some(label), Some(&format!("win.col-{key}")));
+    }
+    choices
+}
+
+fn sort_choices() -> gio::Menu {
+    let sort = gio::Menu::new();
+    for &(key, label) in COLUMNS.iter().chain([("subject", "Subject")].iter()) {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some("win.sort"), Some(&key.to_variant()));
+        sort.append_item(&item);
+    }
+    sort
+}
+
+pub(crate) fn column_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append_section(None, &column_choices());
+    menu.append_submenu(Some("Sort By"), &sort_choices());
+    menu
+}
+
 pub(crate) fn build(app: &gtk::Application) {
     let bar = gio::Menu::new();
 
@@ -78,32 +117,19 @@ pub(crate) fn build(app: &gtk::Application) {
 
     let v = gio::Menu::new();
     let s = gio::Menu::new();
-    s.append_submenu(
-        Some("Columns"),
-        &section(&[
-            ("Attachment", "win.col-attach"),
-            ("Status", "win.col-status"),
-            ("Correspondents", "win.col-from"),
-            ("Recipients", "win.col-to"),
-            ("Date", "win.col-date"),
-            ("Size", "win.col-size"),
-            ("Tags", "win.col-tags"),
-            ("Account", "win.col-account"),
-        ]),
-    );
-    let sort = gio::Menu::new();
-    for (label, key) in [("Date", "date"), ("Correspondent", "from"), ("Subject", "subject"), ("Size", "size")] {
-        let i = gio::MenuItem::new(Some(label), None);
-        i.set_action_and_target_value(Some("win.sort"), Some(&key.to_variant()));
-        sort.append_item(&i);
-    }
-    s.append_submenu(Some("Sort By"), &sort);
+    s.append_submenu(Some("Columns"), &column_choices());
+    s.append_submenu(Some("Sort By"), &sort_choices());
     s.append_submenu(Some("Threads"), &menu(&[section(&[("Threaded", "win.threads")]), section(&[("Expand All Threads", "win.threads-expand"), ("Collapse All Threads", "win.threads-collapse")])]));
     v.append_section(None, &s);
     let s = gio::Menu::new();
     s.append_submenu(
         Some("Default Message Format"),
-        &section(&[(if cfg!(feature = "webkit") { "Clean HTML" } else { "HTML" }, "win.default-body-view::clean"), ("Original HTML", "win.default-body-view::original"), ("Plain Text", "win.default-body-view::text")]),
+        &section(&[
+            (if cfg!(has_html_view) { "Clean HTML" } else { "HTML as Text" }, "win.default-body-view::clean"),
+            #[cfg(has_html_view)]
+            ("Original HTML", "win.default-body-view::original"),
+            ("Plain Text", "win.default-body-view::text"),
+        ]),
     );
     s.append_submenu(Some("Headers"), &section(&[("All Headers", "win.headers"), ("Message Source", "win.source")]));
     s.append(Some("Links…"), Some("win.links"));
@@ -156,8 +182,9 @@ pub(crate) fn build(app: &gtk::Application) {
     message.append_section(None, &section(&[("Open in New Window", "win.open-window"), ("Open in Conversation", "win.open-conversation")]));
     message.append_submenu(
         Some("Mark"),
-        &menu(&[section(&[("Read / Unread   (M)", "win.toggle-read"), ("Flagged / Not Flagged   (S)", "win.toggle-flag")]), section(&[("As Spam   (J)", "win.junk"), ("Folder Read", "win.folder-read")])]),
+        &menu(&[section(&[("Read / Unread   (M)", "win.toggle-read")]), section(&[("As Spam   (J)", "win.junk"), ("Folder Read", "win.folder-read")])]),
     );
+    message.append_section(None, &crate::marks::menu());
     message.append_section(
         None,
         &section(&[("Archive   (A)", "win.archive"), ("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Move Again", "win.move-again"), ("Delete", "win.delete")]),
@@ -236,6 +263,13 @@ pub(crate) fn build(app: &gtk::Application) {
         ("win.shortcuts", &["<Control>question", "F1"]),
         ("app.quit", &["<Control>q"]),
     ] {
+        #[cfg(target_os = "macos")]
+        let commands: Vec<_> = keys.iter()
+            .filter(|key| key.starts_with("<Control>") && **key != "<Control>m") // Cmd+M minimizes.
+            .map(|key| key.replace("<Control>", "<Meta>"))
+            .collect();
+        #[cfg(target_os = "macos")]
+        let keys = &commands.iter().map(String::as_str).chain(keys.iter().copied()).collect::<Vec<_>>();
         app.set_accels_for_action(action, keys);
     }
 }
@@ -300,7 +334,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     let w = Rc::downgrade(gui);
     a.connect_activate(move |_, v| {
         let (Some(g), Some(key)) = (w.upgrade(), v.and_then(|v| v.get::<String>())) else { return };
-        let order = if matches!(key.as_str(), "date" | "size") { gtk::SortType::Descending } else { gtk::SortType::Ascending };
+        let order = if matches!(key.as_str(), "date" | "size" | "flag" | "priority" | "attach") { gtk::SortType::Descending } else { gtk::SortType::Ascending };
         g.list.view.sort_by_column(g.list.column(&key), order);
     });
     window.add_action(&a);
@@ -1266,13 +1300,15 @@ fn shortcuts_window(parent: &gtk::ApplicationWindow) {
             row += 1;
         }
     }
+    #[cfg(target_os = "macos")]
+    b.append(&gtk::Label::new(Some("Command also works for Ctrl shortcuts except Ctrl+M.")));
     b.append(&grid);
     w.set_child(Some(&gtk::ScrolledWindow::builder().child(&b).build()));
     w.present();
 }
 
 fn about(parent: &gtk::ApplicationWindow) {
-    gtk::AboutDialog::builder()
+    let dialog = gtk::AboutDialog::builder()
         .transient_for(parent)
         .modal(true)
         .program_name("thurn")
@@ -1287,9 +1323,16 @@ fn about(parent: &gtk::ApplicationWindow) {
             thurn_core::build::DATE
         ))
         .license_type(gtk::License::Gpl30)
-        .logo_icon_name("dev.thurn.Mail")
-        .build()
-        .present();
+        .build();
+    // The app bundle and uninstalled builds have no desktop icon theme entry.
+    let svg = glib::Bytes::from_static(include_bytes!("../../../packaging/dev.thurn.Mail.svg"));
+    let stream = gio::MemoryInputStream::from_bytes(&svg);
+    let size = 128 * parent.scale_factor();
+    match gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, size, size, true, gio::Cancellable::NONE) {
+        Ok(icon) => dialog.set_logo(Some(&gtk::gdk::Texture::for_pixbuf(&icon))),
+        Err(_) => dialog.set_logo_icon_name(Some("dev.thurn.Mail")),
+    }
+    dialog.present();
 }
 
 /// Records a move (for Move Again).

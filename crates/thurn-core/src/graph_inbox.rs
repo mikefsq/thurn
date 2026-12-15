@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, sleep_until};
 
-const FIELDS: &str = "id,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,internetMessageId,isRead,isDraft,flag,categories,hasAttachments,internetMessageHeaders";
+const FIELDS: &str = "id,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,internetMessageId,isRead,isDraft,flag,categories,importance,hasAttachments,internetMessageHeaders";
 // PidTagMessageSize and PidTagLastVerbExecuted are not ordinary Graph message fields.
 const EXTENDED: &str =
     "singleValueExtendedProperties($filter=id eq 'Integer 0x0E08' or id eq 'Integer 0x1081')";
@@ -462,13 +462,17 @@ fn header(v: &Value, uid: u32) -> Result<Header> {
         .join(", ");
     let mut refs = Vec::new();
     let mut parents = Vec::new();
+    let (mut x, mut importance, mut priority) = (None, v["importance"].as_str(), None);
     for h in v["internetMessageHeaders"].as_array().into_iter().flatten() {
-        if h["name"].as_str().is_some_and(|n| {
-            n.eq_ignore_ascii_case("References") || n.eq_ignore_ascii_case("In-Reply-To")
-        }) {
+        let name = h["name"].as_str().unwrap_or_default();
+        if name.eq_ignore_ascii_case("X-Priority") { x = h["value"].as_str(); }
+        if name.eq_ignore_ascii_case("Importance") && importance.is_none() { importance = h["value"].as_str(); }
+        if name.eq_ignore_ascii_case("Priority") { priority = h["value"].as_str(); }
+        let reply = name.eq_ignore_ascii_case("In-Reply-To");
+        if reply || name.eq_ignore_ascii_case("References") {
             for id in h["value"].as_str().unwrap_or("").split_whitespace() {
                 let id = id.trim_matches(['<', '>']);
-                if h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("In-Reply-To")) { parents.push(id); }
+                if reply { parents.push(id); }
                 if !refs.contains(&id) {
                     refs.push(id);
                 }
@@ -477,6 +481,7 @@ fn header(v: &Value, uid: u32) -> Result<Header> {
     }
     Ok(Header {
         uid,
+        priority: crate::compose::Priority::from_fields(x, importance, priority),
         received,
         date: store::list_date(timestamp(&v["sentDateTime"]), Some(received)),
         subject: v["subject"].as_str().unwrap_or("").into(),
@@ -1183,6 +1188,18 @@ pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_priority_uses_importance_or_internet_headers() {
+        use crate::compose::Priority;
+        let mut message = serde_json::json!({
+            "receivedDateTime": "2026-12-01T00:00:00Z", "isRead": false, "importance": "high"
+        });
+        assert_eq!(header(&message, 1).unwrap().priority, Priority::High);
+        message["importance"] = Value::Null;
+        message["internetMessageHeaders"] = serde_json::json!([{"name":"x-priority", "value":"5 (Lowest)"}]);
+        assert_eq!(header(&message, 1).unwrap().priority, Priority::Low);
+    }
 
     #[test]
     fn graph_timestamps_preserve_offsets_and_drop_fractional_seconds() {

@@ -12,6 +12,7 @@ use thurn_dav::vcard::Prop;
 use thurn_dav::{Client, Kind};
 use jiff::{SignedDuration, Timestamp, ToSpan, civil};
 mod zone;
+pub use crate::jmap_calendar::{Access, Share, Sharing, sharing, change_share, subscribe};
 mod recurrence;
 pub use zone::{CalendarTime, Tz, at_local, local_zone, zone_names};
 
@@ -174,6 +175,34 @@ pub(crate) async fn client(acct: &Account, paths: &Paths) -> Result<Client> {
     crate::addressbook::client_for(acct, paths, dav, Kind::Calendars).await
 }
 
+/// A server calendar, including calendars not yet added to this device.
+#[derive(Clone, Debug)]
+pub struct AvailableCalendar {
+    pub name: String,
+    pub url: String,
+    pub owner: String,
+    pub readonly: bool,
+    pub subscribed: bool,
+    pub may_share: bool,
+}
+
+pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalendar>> {
+    if acct.jmap_calendars() {
+        return crate::jmap_calendar::browse(acct, paths).await;
+    }
+    if crate::graph_calendar::uses_graph(acct) {
+        return crate::graph_calendar::browse(acct, paths).await;
+    }
+    let c = client(acct, paths).await?;
+    let (found, _) = discover(&c, acct).await?;
+    Ok(found.into_iter().filter(|col| col.components.is_empty() ||
+        col.components.iter().any(|x| x.eq_ignore_ascii_case("VEVENT")))
+        .map(|col| AvailableCalendar {
+            name: col.name, url: col.url, owner: if col.delegated { "Shared".into() } else { acct.label().into() },
+            readonly: !col.writable, subscribed: true, may_share: false,
+        }).collect())
+}
+
 /// Return the number of changed calendar objects.
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     sync_collections(acct, paths, false).await
@@ -183,12 +212,7 @@ pub(crate) async fn sync_for_archive(acct: &Account, paths: &Paths) -> Result<us
     sync_collections(acct, paths, true).await
 }
 
-async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Result<usize> {
-    if acct.jmap_calendars() { return crate::jmap_calendar::sync(acct, paths).await; }
-    if crate::graph_calendar::uses_graph(acct) {
-        return crate::graph_calendar::sync(acct, paths).await;
-    }
-    let c = client(acct, paths).await?;
+async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collection>, Result<()>)> {
     let mut found = c.collections(Kind::Calendars).await?;
     // Delegated calendars use the owner's name and the permissions they granted.
     let delegated = c.delegated().await;
@@ -207,6 +231,16 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Res
         // A delegation lookup failure must preserve the existing delegated calendars.
         Err(e) => log::warn!(account = acct.name.as_str(); "delegated calendars could not be listed, keeping them as they were: {e:#}"),
     }
+    Ok((found, delegated.map(|_| ())))
+}
+
+async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Result<usize> {
+    if acct.jmap_calendars() { return crate::jmap_calendar::sync(acct, paths).await; }
+    if crate::graph_calendar::uses_graph(acct) {
+        return crate::graph_calendar::sync(acct, paths).await;
+    }
+    let c = client(acct, paths).await?;
+    let (mut found, delegated) = discover(&c, acct).await?;
     let store = Store::open(paths)?;
     let mut keep = if delegated.is_err() { keep_delegated(&store.calendars()?, &acct.name, &mut found) } else { vec![] };
     if archiving && !keep.is_empty() {
@@ -1393,7 +1427,7 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
     no_scheduling(&mut root);
     let data = root.to_string();
     // Write the destination before removing the source so a failed move preserves the event.
-    if from_acct.jmap_calendars() && to_acct.jmap_calendars() && from.account == to.account {
+    if from_acct.jmap_calendars() && to_acct.jmap_calendars() && from.account == to.account && crate::jmap_calendar::same_source(from, to)? {
         return crate::jmap_calendar::put(to_acct, paths, to, &root, Some(o), Some(from)).await;
     }
     let url = if to.is_local() {

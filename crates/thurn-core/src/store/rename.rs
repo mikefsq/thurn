@@ -290,7 +290,8 @@ impl Store {
         let source = parent.join(&old);
         let target = parent.join(name);
         ensure!(
-            !account.mail_archived && source == current && s.leaf(key)? == old,
+            !account.mail_archived && s.leaf(key)? == old
+                && (source == current || source.canonicalize()? == current),
             "Maildir settings changed. Reopen Account Settings."
         );
         ensure!(

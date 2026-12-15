@@ -5,6 +5,8 @@
 
 pub(crate) mod body_batch;
 mod local;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod trim;
 pub mod network;
@@ -25,11 +27,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep, sleep_until};
 
 const HEADER_QUERY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE \
-     BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)])";
+     BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES X-PRIORITY IMPORTANCE PRIORITY)])";
 /// Retry without BODYSTRUCTURE when the server returns an unreadable structure. These messages
 /// require a complete body download.
 const HEADER_QUERY_PLAIN: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE \
-     BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)])";
+     BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES X-PRIORITY IMPORTANCE PRIORITY)])";
 const HEADER_CHUNK: usize = 500;
 /// After a failed chunk: retry in pieces this small.
 const HEADER_RETRY_CHUNK: usize = 50;
@@ -120,7 +122,7 @@ impl From<mpsc::Sender<Event>> for EventSender {
 }
 
 pub struct Engine {
-    _outbox_watch: Option<notify::RecommendedWatcher>,
+    _outbox_watch: Option<OutboxWatcher>,
     outgoing: tokio::sync::watch::Sender<Arc<Config>>,
     rt: Option<tokio::runtime::Runtime>,
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -816,8 +818,7 @@ fn flag_names(flags: u8) -> String {
 
 /// Wake each account's syncer when its part of the Maildir changes (each
 /// account's mail folder, wherever its `mail_dir` puts it).
-fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles>) -> Result<notify::RecommendedWatcher> {
-    use notify::{EventKind, Watcher, event::{CreateKind, ModifyKind, RenameMode}};
+fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles>) -> Result<impl Send + use<>> {
     let _location = store::rename::location_lock(paths, false)?;
     let dirs = if paths.config_file.try_exists()? { Some(paths.mail_locations()?.0) } else { None };
     // Route each filesystem event to the account owning the first path component.
@@ -832,7 +833,21 @@ fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles
             Some((dir, accounts.get(&a.name)?.kick.clone()))
         })
         .collect();
-    let watched: Vec<std::path::PathBuf> = own.iter().map(|(d, _)| d.clone()).collect();
+    for (dir, _) in &own {
+        std::fs::create_dir_all(dir)?;
+    }
+    #[cfg(target_os = "macos")]
+    let fallback = macos::watch(&own)?;
+    let events = watch_events(own);
+    #[cfg(target_os = "macos")]
+    return Ok((fallback, events.map_err(|e| log::warn!("Maildir FSEvents unavailable: {e}")).ok()));
+    #[cfg(not(target_os = "macos"))]
+    events
+}
+
+fn watch_events(own: Vec<(std::path::PathBuf, UnboundedSender<Kick>)>) -> Result<notify::RecommendedWatcher> {
+    use notify::{EventKind, Watcher, event::{CreateKind, ModifyKind, RenameMode}};
+    let watched: Vec<_> = own.iter().map(|(d, _)| d.clone()).collect();
     // Ignore read events so scanning the Maildir cannot wake the syncer again.
     let config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
     let mut w = notify::RecommendedWatcher::new(move |res: notify::Result<notify::Event>| {
@@ -860,7 +875,6 @@ fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles
         }
     }, config)?;
     for d in watched {
-        std::fs::create_dir_all(&d)?;
         w.watch(&d, notify::RecursiveMode::Recursive)?;
     }
     Ok(w)
@@ -1851,16 +1865,23 @@ async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd
 }
 
 
-fn watch_outbox(paths: &Paths, tx: tokio::sync::watch::Sender<()>) -> Result<notify::RecommendedWatcher> {
+// FSEvents can coalesce successive timestamp-only changes to one file.
+// Poll just the outbox signal on macOS so a scheduled send wakes promptly.
+#[cfg(target_os = "macos")]
+type OutboxWatcher = notify::PollWatcher;
+#[cfg(not(target_os = "macos"))]
+type OutboxWatcher = notify::RecommendedWatcher;
+
+fn watch_outbox(paths: &Paths, tx: tokio::sync::watch::Sender<()>) -> Result<OutboxWatcher> {
     use notify::Watcher;
     use std::os::unix::fs::OpenOptionsExt;
     let path = paths.data_dir.join(Store::OUTBOX_SIGNAL);
     std::fs::OpenOptions::new().write(true).create(true).truncate(false)
         .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)?;
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+    let mut watcher = OutboxWatcher::new(move |event: notify::Result<notify::Event>| {
         if let Err(e) = event { log::warn!("Outbox notification: {e}"); }
         tx.send_replace(());
-    })?;
+    }, notify::Config::default().with_poll_interval(Duration::from_secs(1)))?;
     watcher.watch(&path, notify::RecursiveMode::NonRecursive)?;
     Ok(watcher)
 }

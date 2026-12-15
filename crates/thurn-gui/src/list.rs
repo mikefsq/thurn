@@ -87,6 +87,8 @@ pub struct MessageList {
     sort: Rc<std::cell::Cell<Option<(SortKey, bool)>>>,
     /// (key, column) in display order.
     pub columns: Vec<(&'static str, gtk::ColumnViewColumn)>,
+    /// User's preferred split before fitting the visible columns to the pane.
+    text_widths: Rc<std::cell::Cell<[i32; 2]>>,
     /// Folder names and account colors for the Mailbox column.
     pub mailboxes: Rc<RefCell<HashMap<i64, (String, String)>>>,
     /// The tags: (keyword, color, name) in order (set by the window).
@@ -124,6 +126,7 @@ fn human_size(n: i64) -> String {
 }
 
 mod cells;
+mod resize;
 use cells::{Style, dim, label_column, mailbox_column, status_column, subject_column, unread};
 mod row_object;
 use row_object::{RowObject, bind_cell};
@@ -133,6 +136,8 @@ use thurn_core::store::browse::{Browse, SortKey};
 
 fn sort_key(key: &str) -> Option<SortKey> {
     Some(match key {
+        "flag" => SortKey::Flag,
+        "priority" => SortKey::Priority,
         "attach" => SortKey::Attach,
         "subject" => SortKey::Subject,
         "status" => SortKey::Status,
@@ -149,6 +154,8 @@ fn sort_key(key: &str) -> Option<SortKey> {
 
 fn compare(key: SortKey, a: &Item, b: &Item, names: &HashMap<i64, (String, String)>) -> std::cmp::Ordering {
     match key {
+        SortKey::Flag => (a.row.flags & store::FLAGGED).cmp(&(b.row.flags & store::FLAGGED)),
+        SortKey::Priority => a.row.priority.cmp(&b.row.priority),
         SortKey::Attach => a.row.attachment.cmp(&b.row.attachment),
         SortKey::Subject => thurn_core::threads::base_subject(&a.row.subject).cmp(&thurn_core::threads::base_subject(&b.row.subject)),
         SortKey::Status => (a.row.flags & store::SEEN).cmp(&(b.row.flags & store::SEEN)),
@@ -701,14 +708,21 @@ fn item_of(obj: &glib::Object) -> Option<Rc<Item>> {
     obj.downcast_ref::<RowObject>()?.item()
 }
 
-/// Show the time for today's mail, the day and time within the current year, and the date
-/// otherwise.
+/// Conversation summaries use just the time for today's messages.
 pub fn short_date(ts: i64) -> String {
+    format_short_date(ts, true)
+}
+
+fn column_date(ts: i64) -> String {
+    format_short_date(ts, false)
+}
+
+fn format_short_date(ts: i64, time_only_today: bool) -> String {
     let Ok(t) = jiff::Timestamp::from_second(ts) else { return String::new() };
     let zone = jiff::tz::TimeZone::system();
     let t = zone.to_datetime(t);
     let today = zone.to_datetime(jiff::Timestamp::now()).date();
-    let format = if t.date() == today { "%H:%M" } else if t.year() == today.year() { "%b %d  %H:%M" } else { "%Y-%m-%d" };
+    let format = if time_only_today && t.date() == today { "%H:%M" } else if t.year() == today.year() { "%b %d  %H:%M" } else { "%Y-%m-%d" };
     t.strftime(format).to_string()
 }
 
@@ -787,6 +801,22 @@ impl MessageList {
     pub fn new() -> Self {
         let mailboxes: Rc<RefCell<HashMap<i64, (String, String)>>> = Default::default();
         let ctx: ContextFn = Default::default();
+        use thurn_core::compose::Priority;
+        let flag = cells::flag_column(&ctx);
+        flag.set_sorter(Some(&sorter(|a, b| (a.row.flags & store::FLAGGED).cmp(&(b.row.flags & store::FLAGGED)))));
+        let priority = label_column(&ctx, "!!", 0.5, |i| match i.row.priority {
+            Priority::High => "!!",
+            Priority::Low => "↓",
+            Priority::Normal => "",
+        }.into(), |i| Style {
+            accent: match i.row.priority {
+                Priority::High => Some("priority-high"),
+                Priority::Low => Some("dim"),
+                Priority::Normal => None,
+            },
+            ..Style::default()
+        });
+        priority.set_sorter(Some(&sorter(|a, b| a.row.priority.cmp(&b.row.priority))));
         let attach = label_column(&ctx, "📎", 0.5, |i| if i.row.attachment { "📎".into() } else { "".into() }, dim);
         attach.set_sorter(Some(&sorter(|a, b| a.row.attachment.cmp(&b.row.attachment))));
 
@@ -855,7 +885,7 @@ impl MessageList {
             dim,
         );
         account.set_sorter(Some(&sorter(|a, b| a.row.folder_id.cmp(&b.row.folder_id))));
-        let date = label_column(&ctx, "Date", 1.0, |i| short_date(i.date).into(), unread);
+        let date = label_column(&ctx, "Date", 0.0, |i| column_date(i.date).into(), unread);
         date.set_sorter(Some(&sorter(|a, b| a.date.cmp(&b.date).then(a.row.id.cmp(&b.row.id)))));
 
         let names2 = mailboxes.clone();
@@ -866,9 +896,9 @@ impl MessageList {
         })));
 
         let columns = vec![
-            ("attach", attach),
-            ("subject", subject),
+            ("flag", flag.clone()),
             ("status", status),
+            ("subject", subject),
             ("from", from),
             ("to", to),
             ("date", date),
@@ -876,16 +906,28 @@ impl MessageList {
             ("tags", tagcol),
             ("account", account),
             ("mailbox", mailbox),
+            ("attach", attach),
+            ("priority", priority),
         ];
         let view = gtk::ColumnView::new(None::<gtk::MultiSelection>);
         view.set_show_column_separators(true);
         view.set_reorderable(true);
+        // Use the old text highlight only when the colored flag itself is hidden.
+        let weak = view.downgrade();
+        flag.connect_visible_notify(move |column| {
+            if let Some(view) = weak.upgrade() {
+                if column.is_visible() { view.remove_css_class("flags-hidden"); }
+                else { view.add_css_class("flags-hidden"); }
+            }
+        });
+        let header_menu = crate::menus::column_menu();
         for (key, c) in &columns {
+            c.set_header_menu(Some(&header_menu));
             c.set_resizable(true);
             c.set_fixed_width(match *key {
-                "attach" => 34,
+                "flag" | "priority" | "attach" => 34,
                 "subject" => 420,
-                "status" => 76,
+                "status" => 38,
                 "from" => 240,
                 "to" => 200,
                 "date" => 130,
@@ -895,26 +937,18 @@ impl MessageList {
                 _ => 140,
             });
             view.append_column(c);
-        }
-        // Stretch the final column so dragging a divider moves the edge under the pointer.
-        let fill = {
-            let view = view.downgrade();
-            move || {
-                let Some(view) = view.upgrade() else { return };
-                let cols = view.columns();
-                let all: Vec<gtk::ColumnViewColumn> = (0..cols.n_items()).filter_map(|i| cols.item(i).and_downcast()).collect();
-                let last = all.iter().rposition(|c| c.is_visible());
-                for (i, c) in all.iter().enumerate() {
-                    c.set_expand(Some(i) == last);
-                }
+            // Center icon-only titles over their indicators, keeping the full resize target.
+            if matches!(*key, "flag" | "status" | "attach" | "priority")
+                && let Some((_, label)) = crate::menus::COLUMNS.iter().find(|(k, _)| k == key)
+                && let Some(title) = view.first_child().and_then(|header| header.last_child())
+                && let Some(content) = title.first_child()
+            {
+                title.add_css_class("icon-column");
+                if *key == "flag" { title.add_css_class("flag-title"); }
+                if *key == "status" { cells::status_title(&content); }
+                content.set_halign(gtk::Align::Center);
+                title.set_tooltip_text(Some(label));
             }
-        };
-        fill();
-        let f2 = fill.clone();
-        view.columns().connect_items_changed(move |_, _, _, _| f2());
-        for (_, c) in &columns {
-            let f3 = fill.clone();
-            c.connect_visible_notify(move |_| f3());
         }
 
         // Build thread rows on demand. GTK sorting and tree models would materialize the entire
@@ -923,7 +957,7 @@ impl MessageList {
         view.add_css_class("messages");
         let drag: DragFn = Default::default();
         DRAG.with(|d| *d.borrow_mut() = Some(drag.clone()));
-        let list = Self { view, context: ctx, drag, selection, sort: Default::default(), columns, mailboxes, tags, sent_folders };
+        let list = Self { view, context: ctx, drag, selection, sort: Default::default(), columns, text_widths: Default::default(), mailboxes, tags, sent_folders };
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let sel = list.selection.clone();
@@ -1530,7 +1564,15 @@ impl MessageList {
 mod tests {
     use super::*;
 
-    fn row(id: i64) -> Row {
+    #[test]
+    fn date_column_includes_today_without_changing_conversation_times() {
+        let now = jiff::Zoned::now();
+        let ts = now.timestamp().as_second();
+        assert_eq!(column_date(ts), now.strftime("%b %d  %H:%M").to_string());
+        assert_eq!(short_date(ts), now.strftime("%H:%M").to_string());
+    }
+
+    pub(super) fn row(id: i64) -> Row {
         Row {
             id,
             folder_id: 1,
@@ -1540,12 +1582,15 @@ mod tests {
             flags: 0,
             draft_schedule: None,
             sent_actions: 0,
+            latest_sent_action: None,
             has_body: false,
             message_id: None,
             refs: String::new(),
             check: 0,
             new_sender: false,
             attachment: false,
+            flag_color: Default::default(),
+            priority: Default::default(),
             keywords: String::new(),
             recipients: String::new(),
             size: 0,
@@ -1557,6 +1602,63 @@ mod tests {
         gtk::style_context_add_provider_for_display(
             &gtk::gdk::Display::default().unwrap(), &crate::application_style(), gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn flexible_columns_fit_the_visible_pane() {
+        init_list_test();
+        let list = MessageList::new();
+        for (key, column) in &list.columns {
+            column.set_visible(!crate::OPTIONAL_COLUMNS.contains(key));
+        }
+        let mut message = row(1);
+        message.subject = "A very long subject ".repeat(40);
+        message.sender = "A very long name ".repeat(40);
+        list.install(PreparedRows::build(vec![message], false, None, &HashMap::new()), &[]).discard();
+        let pane = list.scroller();
+        let win = gtk::Window::builder().child(&pane).default_width(1100).default_height(300).build();
+        let subject = list.column("subject").unwrap();
+        let from = list.column("from").unwrap();
+        let mailbox = list.column("mailbox").unwrap();
+        let adj = list.view.hadjustment().unwrap();
+        let settle = || {
+            let ctx = glib::MainContext::default();
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(180);
+            while std::time::Instant::now() < end {
+                ctx.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let total: i32 = list.columns.iter().filter(|(_, c)| c.is_visible()).map(|(_, c)| c.fixed_width()).sum();
+            assert_eq!(total, list.view.width());
+            assert_eq!(adj.upper(), adj.page_size());
+        };
+        win.present();
+        settle();
+        let wide = [subject.fixed_width(), from.fixed_width()];
+        win.set_default_size(810, 300);
+        settle();
+        assert!(subject.fixed_width() < wide[0] && from.fixed_width() < wide[1]);
+        let narrow = subject.fixed_width();
+        mailbox.set_visible(false);
+        settle();
+        assert!(subject.fixed_width() > narrow);
+        mailbox.set_fixed_width(110);
+        mailbox.set_visible(true);
+        settle();
+        subject.set_fixed_width(170);
+        settle();
+        assert_eq!(subject.fixed_width(), 170);
+        let other = from.fixed_width();
+        from.set_visible(false);
+        settle();
+        assert_eq!(subject.fixed_width(), 170 + other);
+        assert_eq!(list.preferred_width("subject", subject), 170);
+        from.set_visible(true);
+        settle();
+        assert_eq!(subject.fixed_width(), 170);
+        assert_eq!(from.fixed_width(), other);
+        win.close();
     }
 
     #[test]

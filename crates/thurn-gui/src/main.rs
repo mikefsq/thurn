@@ -2,7 +2,12 @@
 //! Uses thurn-core for mail operations and thurn-render for message display.
 
 mod addressbook;
+#[cfg(not(target_os = "macos"))]
 mod badge;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as badge;
 mod bulk;
 mod calact;
 mod calendar;
@@ -13,18 +18,20 @@ mod dispatch;
 mod contactform;
 mod compose;
 mod invitebar;
-#[cfg(feature = "webkit")]
+#[cfg(has_webkit)]
 mod compare;
 mod extra;
 mod folders;
 mod folder_cache;
 use folder_cache::{Key as FolderKey, Stamp};
 use theme::application_style;
-#[cfg(feature = "webkit")]
+#[cfg(has_html_view)]
+#[cfg_attr(target_os = "macos", path = "macos_html.rs")]
 mod htmlview;
 mod list;
 mod live;
 mod menus;
+mod marks;
 mod msgwin;
 mod preview;
 mod profile;
@@ -49,6 +56,12 @@ use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+// Accept Control as well as Command on macOS.
+#[cfg(target_os = "macos")]
+const SHORTCUT: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK.union(gdk::ModifierType::META_MASK);
+#[cfg(not(target_os = "macos"))]
+const SHORTCUT: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
+
 const MARK_READ_AFTER: Duration = Duration::from_secs(2);
 /// Sending waits this long, with Undo in the status bar.
 const UNDO_SEND: Duration = Duration::from_secs(10);
@@ -66,21 +79,36 @@ button, entry, menubutton > button, togglebutton { border-radius: 2px; min-heigh
 .toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
 .toolbar button { padding: 1px 6px; }
 .searchbar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, 0.12); }
-.folders row { min-height: 0; padding: 1px 6px; }
+.folders row { min-height: 0; padding: 4px 6px; }
+.folders row:first-child { margin-bottom: 8px; }
+.folders row.insert-before { box-shadow: inset 0 2px #0a84ff; }
+.folders row.insert-after { box-shadow: inset 0 -2px #0a84ff; }
 .folders .count { font-size: smaller; opacity: 0.85; }
 .folders .account { font-weight: bold; }
+columnview.messages, columnview.messages > listview { background-color: transparent; }
 columnview.messages row { min-height: 0; }
 .folders row:hover:not(:selected), columnview.messages row:hover:not(:selected) { background-color: alpha(#808080, 0.18); }
 columnview.messages row cell { padding: 2px 6px; }
-columnview.messages > header > button { padding: 2px 6px; border-radius: 0; }
+columnview.messages button.message-flag {
+    min-height: 0; min-width: 0; padding: 0; margin: 0; border: none; box-shadow: none;
+    background: transparent;
+}
+columnview.messages button.message-flag > label { font-size: 17px; }
+columnview.messages row:selected button.message-flag.marked > label { text-shadow: 0 0 2px white; }
+columnview.messages .flag-title > box > label { font-size: 19px; font-weight: normal; }
+columnview.messages button.message-flag:not(.marked) { opacity: 0; }
+columnview.messages button.message-flag:not(.marked):hover,
+columnview.messages button.message-flag:not(.marked):focus-visible { opacity: 0.65; }
+columnview.messages .priority-high { color: #ef5350; font-weight: bold; }
+columnview.messages row:selected .priority-high { color: inherit; }
 .unread { font-weight: bold; }
 .dim { opacity: 0.6; }
-.thread-arrow { opacity: 0.75; }
+.thread-arrow { -gtk-icon-size: 1.15em; min-width: 1.4em; }
 .monospace { font-family: monospace; }
 .warn { color: @warning_color; }
-.bad, .flagged { color: @error_color; }
+.bad, columnview.flags-hidden .flagged { color: @error_color; }
 .newsender { color: @theme_selected_bg_color; }
-row:selected .newsender, row:selected .warn, row:selected .bad, row:selected .flagged { color: inherit; }
+row:selected .newsender, row:selected .warn, row:selected .bad, columnview.flags-hidden row:selected .flagged { color: inherit; }
 .msg-header { padding: 8px 12px 6px 12px; }
 .msg-header .sender { font-weight: bold; }
 .msg-header .subject { font-size: 1.3em; font-weight: bold; margin-top: 4px; }
@@ -98,7 +126,30 @@ menubutton.warn > button { color: @warning_color; }
 textview.body, textview.body text { font-family: monospace; }
 .statusbar { padding: 2px 8px; border-top: 1px solid alpha(currentColor, 0.15); font-size: smaller; }
 columnview.messages > header { background-color: alpha(currentColor, 0.07); border-bottom: 1px solid alpha(currentColor, 0.3); }
-columnview.messages > header > button { padding-top: 3px; padding-bottom: 3px; }
+columnview.messages > header > button {
+    padding: 3px 6px;
+    border-radius: 0;
+    border-left-color: transparent;
+    border-right-color: transparent;
+    box-shadow: none;
+}
+columnview.messages .icon-column sort-indicator.unsorted {
+    -gtk-icon-size: 0;
+    min-width: 0;
+    margin: 0;
+}
+columnview.messages > header > button:not(:first-child), .column-grip {
+    background-image: linear-gradient(alpha(currentColor, 0.28), alpha(currentColor, 0.28));
+    background-repeat: no-repeat;
+    background-size: 1px 55%;
+    background-origin: border-box;
+    background-position: left center;
+}
+.column-grip { background-position: right center; }
+.column-grip:hover, .column-grip.dragging {
+    background-image: linear-gradient(#0a84ff, #0a84ff);
+    background-size: 3px 55%;
+}
 .statusbar.error { color: @error_color; }
 .links { padding: 8px; }
 .conversation { padding: 6px 12px 12px 12px; border-top: 1px solid alpha(currentColor, 0.15); }
@@ -132,6 +183,10 @@ struct UiState {
     hidden: Vec<String>,
     /// Message text size (1.0 = as the theme has it).
     zoom: f64,
+    interface_points: Option<i32>,
+    #[cfg(target_os = "macos")]
+    hide_menu_bar: bool,
+    account_order: Vec<String>,
     /// Optional columns switched on (Recipients, Size, Tags, Account).
     extra: Vec<String>,
     order: Vec<String>,
@@ -143,6 +198,7 @@ impl UiState {
     fn load(path: &std::path::Path) -> Self {
         let mut s = UiState { threads: true, zoom: 1.0, ..Default::default() };
         let Ok(text) = std::fs::read_to_string(path) else { return s };
+        let mut layout_version = 1;
         for line in text.lines() {
             let Some((k, v)) = line.split_once(" = ") else { continue };
             match k {
@@ -162,17 +218,39 @@ impl UiState {
                 "threads" => s.threads = v == "on",
                 "hidden" => s.hidden = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
                 "zoom" => s.zoom = v.parse::<f64>().ok().filter(|z| (0.5..=3.0).contains(z)).unwrap_or(1.0),
+                #[cfg(target_os = "macos")]
+                "interface_text_size" | "list_text_size" => s.interface_points = macos::legacy_points(v),
+                "interface_points" => s.interface_points = v.parse().ok().filter(|n| (theme::MIN_PT..=theme::MAX_PT).contains(n)),
+                #[cfg(target_os = "macos")]
+                "hide_menu_bar" => s.hide_menu_bar = v == "true",
+                "sidebar_account" => s.account_order.push(v.to_owned()),
                 "compose.headers" => s.compose_headers = v.split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
                 "columns" => s.extra = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
+                "column_layout" => layout_version = v.parse::<u32>().unwrap_or(1),
                 "order" => s.order = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
                 _ => {}
             }
+        }
+        // Migrate the old three-slot column once. Keep later manual rearrangements.
+        if layout_version < 2 {
+            s.widths.retain(|(key, _)| key != "status");
+            if !s.order.is_empty() {
+                s.order.retain(|key| key != "status" && key != "attach");
+                s.order.insert(0, "status".into());
+                s.order.push("attach".into());
+            }
+        }
+        // Bookend the saved layout without moving any user-arranged columns.
+        if layout_version < 3 && !s.order.is_empty() {
+            s.order.retain(|key| key != "flag" && key != "priority");
+            s.order.insert(0, "flag".into());
+            s.order.push("priority".into());
         }
         s
     }
 
     fn save(&self, path: &std::path::Path) {
-        let mut t = String::new();
+        let mut t = String::from("column_layout = 3\n");
         for (k, w) in &self.widths {
             t.push_str(&format!("width.{k} = {w}\n"));
         }
@@ -199,6 +277,14 @@ impl UiState {
         t.push_str(&format!("threads = {}\n", if self.threads { "on" } else { "off" }));
         t.push_str(&format!("hidden = {}\n", self.hidden.join(",")));
         t.push_str(&format!("zoom = {:.2}\n", self.zoom));
+        if let Some(points) = self.interface_points {
+            t.push_str(&format!("interface_points = {points}\n"));
+        }
+        #[cfg(target_os = "macos")]
+        t.push_str(&format!("hide_menu_bar = {}\n", self.hide_menu_bar));
+        for name in &self.account_order {
+            t.push_str(&format!("sidebar_account = {name}\n"));
+        }
         t.push_str(&format!("compose.headers = {}\n", self.compose_headers.join(",")));
         t.push_str(&format!("columns = {}\n", self.extra.join(",")));
         if !self.order.is_empty() {
@@ -209,6 +295,41 @@ impl UiState {
             log::warn!("cannot save {}", path.display());
         }
     }
+}
+
+#[test]
+fn migrate_message_columns_once() -> std::io::Result<()> {
+    let path = std::env::temp_dir().join(format!("thurn-columns-{}", glib::uuid_string_random()));
+    std::fs::write(&path, "order = attach,from,status,subject,date\nwidth.status = 76\nwidth.from = 170\nhidden = attach\n")?;
+    let mut state = UiState::load(&path);
+    assert_eq!(state.order, ["flag", "status", "from", "subject", "date", "attach", "priority"]);
+    assert_eq!(state.widths, [("from".into(), 170)]);
+    assert_eq!(state.hidden, ["attach"]);
+    state.order.swap(0, 6);
+    state.widths.push(("status".into(), 42));
+    state.save(&path);
+    let saved = UiState::load(&path);
+    std::fs::remove_file(path)?;
+    assert_eq!(saved.order, state.order);
+    assert_eq!(saved.widths, state.widths);
+    Ok(())
+}
+
+#[test]
+fn desktop_layout_round_trips_independently_of_reader_zoom() -> std::io::Result<()> {
+    let path = std::env::temp_dir().join(format!("thurn-layout-{}", glib::uuid_string_random()));
+    let mut state = UiState::load(&path);
+    assert_eq!(state.interface_points, None);
+    state.account_order = vec!["Personal".into(), "Work, Studio".into()];
+    state.interface_points = Some(14);
+    state.zoom = 1.25;
+    state.save(&path);
+    let saved = UiState::load(&path);
+    std::fs::remove_file(path)?;
+    assert_eq!(saved.account_order, state.account_order);
+    assert_eq!(saved.interface_points, Some(14));
+    assert_eq!(saved.zoom, 1.25);
+    Ok(())
 }
 
 struct RowLoad {
@@ -234,6 +355,10 @@ struct Gui {
     calendar_sync: connectivity::Refresh,
     rx: mpsc::Receiver<Event>,
     window: gtk::ApplicationWindow,
+    #[cfg(target_os = "macos")]
+    menubar: gtk::PopoverMenuBar,
+    interface_points: Cell<Option<i32>>,
+    mailbox_override: Cell<Option<bool>>,
     folders: folders::FolderPane,
     list: list::MessageList,
     preview: preview::Preview,
@@ -276,9 +401,9 @@ struct Gui {
     /// Time the status display independently of the activity history.
     status_at: Cell<Instant>,
     /// the message pane's measured background color (Clean is drawn on it)
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     pane_bg: Cell<Option<gdk::RGBA>>,
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     theme_timer: Cell<Option<glib::SourceId>>,
     /// Zero delegates message-list wheel scrolling to GTK.
     pub(crate) scroll_lines: Cell<f64>,
@@ -329,7 +454,7 @@ struct Gui {
     quit_after_compose: Cell<bool>,
     message_windows: RefCell<Vec<std::rc::Weak<msgwin::MessageWindow>>>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     html: htmlview::HtmlView,
 }
 
@@ -441,19 +566,14 @@ impl Gui {
         self.notified_upto.set(max);
         let Some((id, sender, subject)) = new.first() else { return };
         let Some(app) = self.window.application() else { return };
-        let n = if new.len() == 1 {
-            let n = gio::Notification::new(&format!("New mail from {sender}"));
-            n.set_body(Some(subject));
-            n
+        let (title, body) = if new.len() == 1 {
+            (format!("New mail from {sender}"), subject.to_string())
         } else {
             let count = if new.len() == 51 { "More than 50".into() } else { new.len().to_string() };
-            let n = gio::Notification::new(&format!("{count} new messages"));
             let names: Vec<&str> = new.iter().take(4).map(|(_, s, _)| s.as_str()).collect();
-            n.set_body(Some(&format!("From {}{}", names.join(", "), if new.len() > 4 { ", …" } else { "" })));
-            n
+            (format!("{count} new messages"), format!("From {}{}", names.join(", "), if new.len() > 4 { ", …" } else { "" }))
         };
-        n.set_default_action_and_target_value("app.show-message", Some(&id.to_variant()));
-        app.send_notification(Some(&format!("mail-{id}")), &n);
+        notify(&app, &format!("mail-{id}"), &title, &body, Some(*id));
     }
 
     /// Only activating a notification navigates. Use the message's current
@@ -506,22 +626,23 @@ impl Gui {
         compose::Compose::open(self, d, None, None);
     }
 
-    fn show_sent_copies(self: &Rc<Self>, id: i64, action: thurn_core::compose::SentAction, anchor: &gtk::Widget, rect: &gdk::Rectangle) {
-        let copies = match self.store.sent_copies(id, action) {
-            Ok(rows) => rows.into_iter().filter(|r| self.account_of(r.folder_id)
+    fn show_sent_copies(self: &Rc<Self>, id: i64, anchor: &gtk::Widget) {
+        use thurn_core::compose::SentAction;
+        let copies = match self.store.sent_history(id) {
+            Ok(rows) => rows.into_iter().filter(|(_, r)| self.account_of(r.folder_id)
                 .is_some_and(|account| self.cfg().mail_accounts().any(|a| a.name == account))).collect::<Vec<_>>(),
             Err(e) => return self.set_status(&format!("Could not look up sent messages: {e}"), true),
         };
         let popover = gtk::Popover::new();
         // Return focus to this row when the picker closes so GTK keeps its scroll position.
         popover.set_parent(anchor);
-        popover.set_pointing_to(Some(rect));
         let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
         if copies.is_empty() {
             choices.append(&gtk::Label::new(Some("No matching sent copy is available.")));
         }
-        for row in copies {
-            let label = gtk::Label::builder().label(format!("{}  ·  {}", full_date(row.date), row.recipients))
+        for (action, row) in copies {
+            let kind = match action { SentAction::Reply => "Reply", SentAction::Forward => "Forward" };
+            let label = gtk::Label::builder().label(format!("{kind}  ·  {}  ·  {}", full_date(row.date), row.recipients))
                 .xalign(0.0).max_width_chars(64).ellipsize(gtk::pango::EllipsizeMode::End).build();
             let choice = gtk::Button::builder().child(&label).tooltip_text(&row.subject).build();
             let (gui, pop) = (self.weak.clone(), popover.downgrade());
@@ -564,12 +685,15 @@ impl Gui {
             flags: store::SEEN,
             draft_schedule: None,
             sent_actions: 0,
+            latest_sent_action: None,
             has_body: true,
             message_id: msg.as_ref().and_then(|m| m.message_id()).map(str::to_string),
             refs: String::new(),
             check: 0,
             new_sender: false,
             attachment: false,
+            flag_color: Default::default(),
+            priority: Default::default(),
             keywords: String::new(),
             recipients: msg.as_ref().and_then(|m| m.to()).and_then(|a| a.first()).and_then(|a| a.address()).unwrap_or("").to_string(),
             size: 0,
@@ -624,7 +748,7 @@ impl Gui {
         }
         let everywhere = q.split_whitespace().any(|w| w.starts_with("in:") || w.starts_with("account:"));
         if let Some(c) = self.list.column("mailbox") {
-            c.set_visible(everywhere || self.view.get() == View::AllInboxes);
+            c.set_visible(self.mailbox_override.get().unwrap_or(everywhere || self.view.get() == View::AllInboxes));
         }
         let spec = self.folder_key(self.view_folders());
         let key = (q.is_empty() && hide.is_empty()).then(|| spec.clone());
@@ -796,10 +920,24 @@ impl Gui {
     }
 
     fn apply_zoom(&self) {
-        let z = self.zoom.get();
-        self.zoom_css.load_from_string(&format!("textview.body, .conversation textview {{ font-size: {:.0}%; }}", z * 100.0));
-        #[cfg(feature = "webkit")]
-        self.html.set_zoom(z);
+        self.apply_text_sizes();
+        #[cfg(has_html_view)]
+        self.html.set_zoom(self.zoom.get());
+    }
+
+    fn apply_text_sizes(&self) {
+        let zoom = (self.zoom.get() * 100.0).round_ties_even();
+        // Leave the desktop font untouched until the user chooses a size.
+        // Reader zoom always follows the theme font, independent of that choice.
+        let (interface, reader) = if let Some(points) = self.interface_points.get() {
+            let body = f64::from(theme::font_points()) * zoom / 100.0;
+            (format!("window {{ font-size: {points}pt; }}"), format!("{body}pt"))
+        } else {
+            (String::new(), format!("{zoom}%"))
+        };
+        self.zoom_css.load_from_string(&format!(
+            "{interface}\ntextview.body, .conversation textview {{ font-size: {reader}; }}"
+        ));
     }
 
     /// Toggle the selected tag as a group. Clear it only when all selected messages already carry
@@ -940,8 +1078,14 @@ impl Gui {
     /// or a WebKit editing command on a focused message page. False if
     /// nothing focused can do it.
     pub(crate) fn edit_focused(&self, action: &str, web: Option<&str>) -> bool {
+        #[cfg(all(target_os = "macos", has_html_view))]
+        if self.html.edit(action) || self.message_windows.borrow().iter()
+            .filter_map(std::rc::Weak::upgrade).any(|window| window.pane().html.edit(action))
+        {
+            return true;
+        }
         let Some(w) = self.focus_widget() else { return false };
-        #[cfg(feature = "webkit")]
+        #[cfg(has_webkit)]
         if let Some(cmd) = web {
             let mut x = Some(w.clone());
             while let Some(c) = x {
@@ -952,7 +1096,7 @@ impl Gui {
                 x = c.parent();
             }
         }
-        #[cfg(not(feature = "webkit"))]
+        #[cfg(not(has_webkit))]
         let _ = web;
         let text = w.is::<gtk::Text>() || w.is::<gtk::TextView>();
         text && w.activate_action(action, None).is_ok()
@@ -1042,7 +1186,28 @@ impl Gui {
             self.shown.set(None);
             self.shown_at.set(None);
             let n = self.list.selection.selection().size();
-            self.preview.show_status(&if n > 1 { format!("{n} messages selected") } else if n == 1 { "Loading message…".into() } else { "No message selected".to_string() });
+            #[cfg(target_os = "macos")]
+            if n <= 1 {
+                // select_ids clears the selection before setting it. A new
+                // row may also need to page in its headers asynchronously.
+                self.preview.job.cancel();
+                self.preview.hold_content();
+                if n == 1 {
+                    return;
+                }
+                let weak = self.weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(g) = weak.upgrade() && g.list.selection.selection().is_empty() {
+                        g.preview.show_status("No message selected");
+                    }
+                });
+                return;
+            }
+            if n == 1 {
+                self.main_pane().show_loading();
+            } else {
+                self.preview.show_status(&if n > 1 { format!("{n} messages selected") } else { "No message selected".to_string() });
+            }
             return;
         };
         let (choice, delay) = match self.shown.get() {
@@ -1053,8 +1218,13 @@ impl Gui {
                 (c, Duration::ZERO)
             }
             _ => {
-                self.preview.show_status("Loading message…");
-                self.preview.scroll_to_top();
+                #[cfg(target_os = "macos")]
+                self.preview.hold_content();
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.main_pane().show_loading();
+                    self.preview.scroll_to_top();
+                }
                 self.preview.arm_read.set(true);
                 self.shown_at.set(None);
                 let (choice, original) = self.default_view().choice();
@@ -1069,7 +1239,7 @@ impl Gui {
     fn main_pane(&self) -> Pane<'_> {
         Pane {
             p: &self.preview,
-            #[cfg(feature = "webkit")]
+            #[cfg(has_html_view)]
             html: &self.html,
             original: self.original.get(),
             conversation: true,
@@ -1086,19 +1256,21 @@ impl Gui {
             self.engine.send(&acct, Cmd::Complete(row.id));  // Verify signatures against the complete message bytes.
         }
         let mut lines = report.lines();
-        let mut verified = String::new();
         let mut spam_warning = None;
         if row.id < 0 {
             lines.push((thurn_core::crypto::Tone::Warn, "Opened from a file: not checked like your mail".into()));
+        }
+        if row.id >= 0 && !matches!(ready.special.as_deref(), Some("sent" | "drafts" | "outbox"))
+            && ready.checks.as_ref().map_or(true, |report| report.needs_dmarc_notice())
+        {
+            lines.push((thurn_core::crypto::Tone::Warn, "No trusted DMARC result is available for this message.".into()));
         }
         match ready.checks {
             Ok(c) => {
                 for f in c.findings {
                     if f.bogofilter_spam {
                         spam_warning = Some(f.text);
-                    } else if f.level == 0 {
-                        verified = f.text.split_once(" (").map(|(_, r)| format!("✔ {}", r.trim_end_matches(')'))).unwrap_or(format!("✔ {}", f.text));
-                    } else {
+                    } else if f.level > 0 {
                         lines.push((f.tone, f.text));
                     }
                 }
@@ -1146,7 +1318,6 @@ impl Gui {
                 if let Err(e) = result { g.set_status(&format!("{e:#}"), true); }
             });
         }
-        p.verified.set_text(&verified);
         self.set_invite(p, self.account_of(row.folder_id), ready.invite);
         p.sender.set_text(&ready.name);
         p.sender.set_tooltip_text(Some(&ready.name));
@@ -1156,7 +1327,7 @@ impl Gui {
         p.date.set_text(&full_date(row.date));
         p.subject.set_text(&ready.subject);
         let s = ready.body;
-        let webkit_html = cfg!(feature = "webkit") && ready.has_html;
+        let webkit_html = cfg!(has_html_view) && ready.has_html;
         p.text_btn.set_visible(s.both);
         p.html_btn.set_visible(s.both || webkit_html);
         p.original_btn.set_visible(webkit_html);
@@ -1172,12 +1343,14 @@ impl Gui {
         self.set_unsubscribe(p, row.folder_id, ready.list);
         let mine: Vec<&str> = row.keywords.split_whitespace().collect();
         p.set_tags(&self.cfg().tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         let page = ready.page;
-        #[cfg(not(feature = "webkit"))]
+        #[cfg(not(has_html_view))]
         let page: Option<String> = None;
         if let Some(_page) = page {
-            #[cfg(feature = "webkit")]
+            #[cfg(all(target_os = "macos", has_html_view))]
+            pane.html.fallback(p, &s.rendered);
+            #[cfg(has_webkit)]
             if pane.original {
                 pane.html.load_original(&_page);
             } else {
@@ -1208,14 +1381,14 @@ impl Gui {
     /// Lines of the message per wheel step, in the text and HTML views.
     pub(crate) fn set_message_lines(&self, n: f64) {
         self.message_lines.set(n);
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         htmlview::set_wheel_lines(n);
     }
 
     /// Animated scrolling (Settings → General): the message views, and the
     /// list and folder panes (GTK's kinetic scrolling).
     pub(crate) fn set_smooth_scrolling(&self, on: bool) {
-        #[cfg(feature = "webkit")]
+        #[cfg(has_webkit)]
         htmlview::set_smooth_scrolling(on);
         for w in [self.list.view.upcast_ref::<gtk::Widget>(), self.folders.view.upcast_ref(), self.preview.text.upcast_ref()] {
             if let Some(sw) = w.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {
@@ -1282,7 +1455,7 @@ impl Gui {
         p.unsub_btn.set_popover(Some(&gtk::Popover::builder().child(&b).build()));
     }
 
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     fn hover_link(&self, uri: Option<&str>, label: &str) {
         if let Some(uri) = uri {
             let link = thurn_render::links::inspect(0, label, uri);
@@ -1642,7 +1815,7 @@ impl Gui {
     fn start_compose(self: &Rc<Self>, mode: &str) {
         let pane = Pane {
             p: &self.preview,
-            #[cfg(feature = "webkit")]
+            #[cfg(has_html_view)]
             html: &self.html,
             original: self.original.get(),
             conversation: false,
@@ -1711,7 +1884,12 @@ impl Gui {
 
     /// Text selected in the message view (text or rendered HTML), if any.
     fn selected_text(pane: &Pane, done: impl FnOnce(Option<String>) + 'static) {
-        #[cfg(feature = "webkit")]
+        #[cfg(target_os = "macos")]
+        if pane.p.holding_content() {
+            // A reply to the new selection mustn't quote the previous message.
+            return done(None);
+        }
+        #[cfg(has_html_view)]
         if pane.p.stack.visible_child_name().as_deref() == Some("html") {
             return pane.html.selected_text(done);
         }
@@ -2060,12 +2238,22 @@ impl Gui {
     }
 
     fn save_state(&self) {
-        let hidden = ["attach", "status", "from", "date"]
-            .iter()
-            .filter(|k| self.list.column(k).is_some_and(|c| !c.is_visible()))
-            .map(|k| k.to_string())
-            .collect();
-        let extra = OPTIONAL_COLUMNS.iter().filter(|k| self.list.column(k).is_some_and(|c| c.is_visible())).map(|k| k.to_string()).collect();
+        let mut hidden = Vec::new();
+        let mut extra = Vec::new();
+        for &(key, _) in menus::COLUMNS {
+            let visible = self.list.column(key).is_some_and(|col| col.is_visible());
+            if key == "mailbox" {
+                match self.mailbox_override.get() {
+                    Some(true) => extra.push(key.to_owned()),
+                    Some(false) => hidden.push(key.to_owned()),
+                    None => {}
+                }
+            } else if OPTIONAL_COLUMNS.contains(&key) {
+                if visible { extra.push(key.to_owned()); }
+            } else if !visible {
+                hidden.push(key.to_owned());
+            }
+        }
         let cols = self.list.view.columns();
         let order = (0..cols.n_items())
             .filter_map(|i| cols.item(i).and_downcast::<gtk::ColumnViewColumn>())
@@ -2079,10 +2267,14 @@ impl Gui {
             extra,
             order,
             zoom: self.zoom.get(),
+            interface_points: self.interface_points.get(),
+            #[cfg(target_os = "macos")]
+            hide_menu_bar: !self.menubar.get_visible(),
+            account_order: self.folders.account_order.borrow().clone(),
             ..Default::default()
         };
         for (k, c) in &self.list.columns {
-            st.widths.push((k.to_string(), c.fixed_width()));
+            st.widths.push((k.to_string(), self.list.preferred_width(k, c)));
         }
         if let Some(sorter) = self.list.view.sorter().and_downcast::<gtk::ColumnViewSorter>()
             && let Some(col) = sorter.primary_sort_column()
@@ -2220,10 +2412,21 @@ pub(crate) struct UndoMove {
 /// Where a message is shown: the main window's message pane, or a message window.
 pub(crate) struct Pane<'a> {
     pub p: &'a preview::Preview,
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     pub html: &'a htmlview::HtmlView,
     pub original: bool,
     pub conversation: bool,
+}
+
+impl Pane<'_> {
+    fn show_loading(&self) {
+        #[cfg(all(target_os = "macos", has_html_view))]
+        if self.html.begin_loading() {
+            self.p.show_html_loading();
+            return;
+        }
+        self.p.show_status("Loading message…");
+    }
 }
 
 fn full_date(ts: i64) -> String {
@@ -2274,7 +2477,24 @@ fn close_popovers(w: &gtk::Widget) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn notify(app: &gtk::Application, key: &str, title: &str, body: &str, message: Option<i64>) {
+    let n = gio::Notification::new(title);
+    n.set_body(Some(body));
+    if let Some(id) = message {
+        n.set_default_action_and_target_value("app.show-message", Some(&id.to_variant()));
+    } else {
+        n.set_priority(gio::NotificationPriority::High);
+    }
+    app.send_notification(Some(key), &n);
+}
+
+#[cfg(target_os = "macos")]
+use macos::notify;
+
 fn menus(app: &gtk::Application) {
+    #[cfg(target_os = "macos")]
+    macos::follow_appearance();
     gtk::Window::set_default_icon_name("dev.thurn.Mail");
     menus::build(app);
 }
@@ -2361,13 +2581,14 @@ fn build(
     }
 
     let folders = folders::FolderPane::new();
+    folders.account_order.replace(st.account_order);
     let list = list::MessageList::new();
     for (k, w) in &st.widths {
         if *w < 0 {
             continue;  // Replace the legacy stretch width with the default column width.
         }
         if let Some(c) = list.column(k) {
-            c.set_fixed_width(if k == "status" { (*w).max(76) } else { *w });
+            c.set_fixed_width(*w);
         }
     }
     for (i, k) in st.order.iter().enumerate() {
@@ -2383,13 +2604,17 @@ fn build(
 
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     list_box.append(&searchbar);
-    list_box.append(&gtk::ScrolledWindow::builder().child(&list.view).vexpand(true).build());
+    list_box.append(&list.scroller());
+    let folder_scroll = gtk::ScrolledWindow::builder()
+        .child(&folders.view)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
     let preview_paned = gtk::Paned::builder().orientation(gtk::Orientation::Vertical).start_child(&list_box).end_child(&preview.root).build();
     preview_paned.set_position(st.preview_pane.unwrap_or(330));
     preview_paned.set_wide_handle(true);
     let folders_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .start_child(&gtk::ScrolledWindow::builder().child(&folders.view).hscrollbar_policy(gtk::PolicyType::Never).build())
+        .start_child(&folder_scroll)
         .end_child(&preview_paned)
         .resize_start_child(false)
         .build();
@@ -2422,6 +2647,9 @@ fn build(
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let menubar = gtk::PopoverMenuBar::from_model(app.menubar().as_ref());
+    marks::color_flags(menubar.upcast_ref());
+    #[cfg(target_os = "macos")]
+    menubar.set_visible(!st.hide_menu_bar);
     root.append(&menubar);
     {
         let close = gtk::GestureClick::new();
@@ -2452,7 +2680,7 @@ fn build(
             }
         }
     };
-    Store::start_sent_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), mark_dirty.clone());
+    Store::start_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), mark_dirty.clone());
     let contacts = thurn_core::contacts::Book::default();
     let checks = thurn_core::checks::start_background(contacts.clone(), &paths, mark_dirty);
 
@@ -2482,6 +2710,11 @@ fn build(
         calendar_sync: Default::default(),
         rx,
         window: window.clone(),
+        #[cfg(target_os = "macos")]
+        menubar,
+        interface_points: Cell::new(st.interface_points),
+        mailbox_override: Cell::new(if st.hidden.iter().any(|k| k == "mailbox") { Some(false) }
+            else if st.extra.iter().any(|k| k == "mailbox") { Some(true) } else { None }),
         folders,
         list,
         preview,
@@ -2503,9 +2736,9 @@ fn build(
         default_view_action,
         scroll_lines: Cell::new(0.0),
         message_lines: Cell::new(0.0),
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         pane_bg: Cell::new(None),
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         theme_timer: Cell::new(None),
         status_at: Cell::new(Instant::now()),
         activity: RefCell::new(Default::default()),
@@ -2548,7 +2781,7 @@ fn build(
         archive_request: RefCell::new(None),
         quit_after_compose: Cell::new(false),
         message_windows: RefCell::default(),
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         html: {
             let on_link: htmlview::OnLink = Rc::new(|uri, label, x, y| {
                 if let Some(g) = GUI.with(|g| g.borrow().clone()) {
@@ -2563,7 +2796,7 @@ fn build(
             htmlview::HtmlView::new(on_link, on_hover)
         },
     });
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     gui.preview.stack.add_named(&gui.html.widget, Some("html"));
     gui.preview.stack.connect_visible_child_name_notify(|s| log::debug!("message pane shows {:?}", s.visible_child_name()));
     let g = Rc::downgrade(&gui);
@@ -2670,6 +2903,14 @@ fn build(
     }
 
     let g = Rc::downgrade(&gui);
+    gui.folders.enable_account_drag(move |source, target, after| {
+        let Some(g) = g.upgrade() else { return };
+        g.restoring_folder.set(true);
+        let changed = g.folders.move_account(source, target, after);
+        g.restoring_folder.set(false);
+        if changed { g.save_state(); }
+    });
+    let g = Rc::downgrade(&gui);
     gui.folders.selection.connect_selected_notify(move |_| {
         let Some(g) = g.upgrade() else { return };
         if g.restoring_folder.get() { return; }
@@ -2763,9 +3004,9 @@ fn build(
         g.edit_focused("clipboard.cut", None);
     }));
     add("edit-copy", Box::new(|g| {
-        #[cfg(feature = "webkit")]
+        #[cfg(has_webkit)]
         let web = Some(webkit6::EDITING_COMMAND_COPY.as_str());
-        #[cfg(not(feature = "webkit"))]
+        #[cfg(not(has_webkit))]
         let web = None;
         g.edit_focused("clipboard.copy", web);
     }));
@@ -2773,9 +3014,9 @@ fn build(
         g.edit_focused("clipboard.paste", None);
     }));
     add("edit-select-all", Box::new(|g| {
-        #[cfg(feature = "webkit")]
+        #[cfg(has_webkit)]
         let web = Some(webkit6::EDITING_COMMAND_SELECT_ALL.as_str());
-        #[cfg(not(feature = "webkit"))]
+        #[cfg(not(has_webkit))]
         let web = None;
         if g.focus_in_list() && !g.whole_list_ready() { return; }
         if !g.edit_focused("selection.select-all", web) && g.focus_in_list() {
@@ -2821,6 +3062,7 @@ fn build(
     add("junk", Box::new(|g| g.act(thurn_core::actions::Target::Junk)));
     add("toggle-read", Box::new(|g| g.toggle_flag(store::SEEN)));
     add("toggle-flag", Box::new(|g| g.toggle_flag(store::FLAGGED)));
+    marks::install(&gui);
     for (name, read) in [("mark-selection-read", true), ("mark-selection-unread", false)] {
         add(name, Box::new(move |g| {
             if g.large_selection() || g.list.large_thread_selected() {
@@ -2869,23 +3111,30 @@ fn build(
             g.save_state();
         }
     });
-    // Subject is required. Mailbox visibility follows the current view.
-    for key in ["attach", "status", "from", "date", "to", "size", "tags", "account"] {
-        // Hide newly introduced columns until the user selects them.
-        let visible = if OPTIONAL_COLUMNS.contains(&key) { st.extra.iter().any(|h| h == key) } else { !st.hidden.iter().any(|h| h == key) };
-        if let Some(c) = gui.list.column(key) {
-            c.set_visible(visible);
-        }
-        let a = gio::SimpleAction::new_stateful(&format!("col-{key}"), None, &visible.to_variant());
+    // Keep the subject (including thread controls) visible. Mailbox follows the
+    // view until the user explicitly chooses its visibility in either menu.
+    for &(key, _) in menus::COLUMNS {
+        let Some(column) = gui.list.column(key) else { continue };
+        let visible = if key == "mailbox" {
+            gui.mailbox_override.get().unwrap_or(gui.view.get() == View::AllInboxes)
+        } else if OPTIONAL_COLUMNS.contains(&key) {
+            st.extra.iter().any(|h| h == key)
+        } else {
+            !st.hidden.iter().any(|h| h == key)
+        };
+        column.set_visible(visible);
+        let action = gio::SimpleAction::new_stateful(&format!("col-{key}"), None, &visible.to_variant());
         let g = Rc::downgrade(&gui);
-        a.connect_activate(move |a, _| {
+        action.connect_activate(move |_, _| {
             let Some(g) = g.upgrade() else { return };
             let Some(c) = g.list.column(key) else { return };
-            c.set_visible(!c.is_visible());
-            a.set_state(&c.is_visible().to_variant());
+            let visible = !c.is_visible();
+            if key == "mailbox" { g.mailbox_override.set(Some(visible)); }
+            c.set_visible(visible);
             g.save_state();
         });
-        window.add_action(&a);
+        window.add_action(&action);
+        column.connect_visible_notify(move |c| action.set_state(&c.is_visible().to_variant()));
     }
 
     let tag_menu = gio::Menu::new();
@@ -2938,13 +3187,15 @@ fn build(
     menu.append_section(None, &section(&[("Reply", "win.reply"), ("Reply All", "win.reply-all"), ("Reply to List", "win.reply-list"), ("Forward", "win.forward")]));
     menu.append_section(None, &section(&[("Forward as Attachment", "win.forward-attached"), ("Redirect…", "win.redirect"), ("Edit as New / Edit Draft", "win.edit-new")]));
     menu.append_submenu(Some("Tag"), &tag_menu);
-    let flags = section(&[("Flag / Unflag", "win.toggle-flag")]);
+    let flags = gio::Menu::new();
     menu.append_section(None, &flags);
+    menu.append_section(None, &marks::menu());
     menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
     menu.append_section(None, &section(&[("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
     menu.append_section(None, &section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]));
     menu.append_section(None, &section(&[("Save As…", "win.save-messages"), ("Print…", "win.print")]));
-    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    let popover = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
+    marks::color_flags(popover.upcast_ref());
     popover.set_parent(&gui.list.view);
     let p2 = popover.clone();
     gui.list.view.connect_destroy(move |_| p2.unparent());
@@ -2955,7 +3206,7 @@ fn build(
         if !g.list.selection.is_selected(pos) {
             g.list.selection.select_item(pos, true);
         }
-        while flags.n_items() > 1 { flags.remove(0); }
+        flags.remove_all();
         if g.large_selection() {
             flags.prepend(Some("Mark Selection Unread"), Some("win.mark-selection-unread"));
             flags.prepend(Some("Mark Selection Read"), Some("win.mark-selection-read"));
@@ -3037,7 +3288,7 @@ fn build(
     f.connect_stop_search(move |_| {
         if let Some(g) = g.upgrade() {
             g.preview.find_bar.set_visible(false);
-            #[cfg(feature = "webkit")]
+            #[cfg(has_html_view)]
             g.html.find("", |_| {});
         }
     });
@@ -3052,7 +3303,7 @@ fn build(
         {
             return glib::Propagation::Proceed;
         }
-        if m.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
+        if m.intersects(SHORTCUT | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK) {
             return glib::Propagation::Proceed;
         }
         if let Some(d) = k.to_unicode().and_then(|c| c.to_digit(10)) {
@@ -3183,6 +3434,10 @@ fn build(
 
     gui.wake_at(Instant::now() + Duration::from_millis(100));
     window.present();
+    #[cfg(target_os = "macos")]
+    if let Some(renderer) = window.renderer() {
+        log::info!("GTK renderer: {}", renderer.type_().name());
+    }
     profile::startup();
     if let Some(result) = archive {
         let (title, detail) = match result {
@@ -3201,9 +3456,14 @@ fn build(
     }
     if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg(), &gui.paths).startup_notice(&gui.cfg()) {
         gui.set_status(&notice, true);
-        let n = gio::Notification::new("Mail filters");
-        n.set_body(Some(&notice));
-        if let Some(app) = window.application() { app.send_notification(Some("filter-availability"), &n); }
+        // Keep the startup warning in the status bar on macOS. Only request
+        // notification permission for actual mail or calendar alerts.
+        #[cfg(not(target_os = "macos"))]
+        if let Some(app) = window.application() {
+            let n = gio::Notification::new("Mail filters");
+            n.set_body(Some(&notice));
+            app.send_notification(Some("filter-availability"), &n);
+        }
     }
     if let Some(dir) = demo {
         compose::demo(&gui, dir);
@@ -3583,7 +3843,7 @@ fn build(
                                             }
                                         });
                                     }
-                                    #[cfg(feature = "webkit")]
+                                    #[cfg(has_html_view)]
                                     'J' => {
                                         let g3 = Rc::downgrade(&g);
                                         glib::timeout_add_local_once(Duration::from_millis(1000), move || {
@@ -3678,20 +3938,40 @@ fn build(
             let paintable = gtk::WidgetPaintable::new(Some(&w));
             let snap = gtk::Snapshot::new();
             paintable.snapshot(&snap, w.width() as f64, w.height() as f64);
-            let saved = snap
-                .to_node()
-                .and_then(|node| w.native().and_then(|n| n.renderer()).map(|r| r.render_texture(&node, None)))
-                .map(|tex| tex.save_to_png(&path));
-            match saved {
-                Some(Ok(())) => eprintln!("screenshot: {}", path.display()),
-                _ => eprintln!("screenshot failed"),
+            let finish = move |snap: gtk::Snapshot| {
+                let saved = snap
+                    .to_node()
+                    .and_then(|node| w.native().and_then(|n| n.renderer()).map(|r| r.render_texture(&node, None)))
+                    .map(|tex| tex.save_to_png(&path));
+                match saved {
+                    Some(Ok(())) => eprintln!("screenshot: {}", path.display()),
+                    _ => eprintln!("screenshot failed"),
+                }
+                // The first-run setup dialog may still hold the screenshot
+                // application open after the main window closes.
+                let app = w.application();
+                w.close();
+                if let Some(app) = app {
+                    app.quit();
+                }
+            };
+            #[cfg(all(target_os = "macos", has_html_view))]
+            if let Some(g) = gd.upgrade() && g.html.widget.is_mapped() {
+                return g.html.snapshot(&g.window, snap, finish);
             }
-            w.close();
+            finish(snap);
         });
     }
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn register() -> std::io::Result<()> {
+    println!("Run scripts/install-local.py and open Thurn.app to register file types and mailto links with macOS.");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 /// `thurn --register`: a desktop entry in ~/.local/share/applications,
 /// so the desktop offers thurn for mail links, messages, calendars, and contacts (choose it in
 /// Settings → Default Applications, or `xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto`).
@@ -3740,11 +4020,18 @@ fn finish_archive(requested: bool) -> anyhow::Result<Option<anyhow::Result<Strin
 }
 
 fn main() -> glib::ExitCode {
+    // Reduce GTK's graphics allocations on macOS. Native WKWebView handles
+    // HTML independently. Keep explicit renderer overrides for profiling.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: Set the process default before GTK or worker threads start.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
     profile::enable();
     thurn_core::configure_allocator();
     // Prefer shared memory because DMA-BUF can leave WebKit pages blank on NVIDIA X11 and remote
     // desktops. Set WEBKIT_DISABLE_DMABUF_RENDERER=0 to test GPU rendering.
-    #[cfg(feature = "webkit")]
+    #[cfg(has_webkit)]
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         // SAFETY: This runs before any threads start.
         unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
@@ -3774,7 +4061,7 @@ fn main() -> glib::ExitCode {
         let _ = thurn_core::logging::init(&paths);
     }
     log::info!("thurn {} started", thurn_core::build::describe());
-    #[cfg(feature = "webkit")]
+    #[cfg(has_webkit)]
     if let Some(i) = args.iter().position(|a| a == "--compare-clean") {
         let (list, out) = (args.get(i + 1).cloned().unwrap_or_default(), args.get(i + 2).cloned().unwrap_or_else(|| "clean-report.txt".into()));
         let app = gtk::Application::builder().application_id("dev.thurn.Compare").flags(gio::ApplicationFlags::NON_UNIQUE).build();
@@ -3786,6 +4073,10 @@ fn main() -> glib::ExitCode {
     let dev = screenshot.is_some() || demo.is_some() || demo_settings.is_some() || args.iter().any(|a| a.starts_with("--demo"));
     let flags = if dev { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::HANDLES_OPEN };
     let app = gtk::Application::builder().application_id("dev.thurn.Mail").flags(flags).build();
+    #[cfg(target_os = "macos")]
+    if !dev {
+        macos::init_notifications();
+    }
     app.connect_startup(menus);
     let start = {
         let (screenshot, demo, demo_settings) = (screenshot.clone(), demo.clone(), demo_settings.clone());

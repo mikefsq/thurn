@@ -5034,6 +5034,7 @@ dependencies = [
  "async-imap",
  "base64 0.23.1",
  "calcard-next",
+ "core-foundation",
  "directories",
  "futures",
  "gpgme",
@@ -5050,6 +5051,8 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "secret-service",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5084,6 +5087,7 @@ name = "thurn-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "gio",
  "gtk4",
  "jiff",

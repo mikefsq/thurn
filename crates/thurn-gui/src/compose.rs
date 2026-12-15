@@ -387,7 +387,7 @@ impl Compose {
         let keys = gtk::EventControllerKey::new();
         let w = Rc::downgrade(&c);
         keys.connect_key_pressed(move |_, key, _, mods| {
-            if mods.contains(gdk::ModifierType::CONTROL_MASK) && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
+            if mods.intersects(crate::SHORTCUT) && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
                 if let Some(c) = w.upgrade() {
                     c.send();
                 }

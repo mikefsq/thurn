@@ -131,9 +131,16 @@ struct SigEdit {
 #[derive(Default)]
 struct FormData {
     values: accounts::AccountSettings,
+    appearance: Option<AppearanceForm>,
     folders: Vec<String>,
     signatures: Vec<String>,
     calendars: Vec<thurn_core::calendar::Calendar>,
+}
+
+struct AppearanceForm {
+    points: gtk::SpinButton,
+    #[cfg(target_os = "macos")]
+    hide_menu_bar: gtk::CheckButton,
 }
 
 pub struct Settings {
@@ -626,6 +633,65 @@ impl Settings {
         grid.attach(&e, 1, row, 1, 1);
     }
 
+    fn appearance_section(&self, tab: &gtk::Box) {
+        use crate::theme;
+        let Some(gui) = self.gui.upgrade() else { return };
+        let grid = self.section(tab, "Appearance");
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let points = gtk::SpinButton::with_range(theme::MIN_PT.into(), theme::MAX_PT.into(), 1.0);
+        points.set_numeric(true);
+        points.set_value(gui.interface_points.get().unwrap_or_else(theme::font_points).into());
+        let label = Self::field_label("Interface text size");
+        label.set_mnemonic_widget(Some(&points));
+        grid.attach(&label, 0, 0, 1, 1);
+        row.append(&points);
+        row.append(&gtk::Label::new(Some("pt")));
+        let reset = gtk::Button::with_label("Default");
+        let size = points.clone();
+        reset.connect_clicked(move |_| size.set_value(theme::font_points().into()));
+        row.append(&reset);
+        grid.attach(&row, 1, 0, 1, 1);
+
+        #[cfg(target_os = "macos")]
+        let hide_menu_bar = {
+            let hide = gtk::CheckButton::with_label("Hide the menu bar inside the window");
+            hide.set_active(!gui.menubar.get_visible());
+            hide.set_tooltip_text(Some("The macOS menu bar stays available at the top of the screen."));
+            grid.attach(&hide, 1, 1, 1, 1);
+            self.field(&grid, 2, "", "", &["view", "unread_badge"], Kind::CheckOn, "Show unread count on the Dock icon");
+            hide
+        };
+        self.data.borrow_mut().appearance = Some(AppearanceForm {
+            points,
+            #[cfg(target_os = "macos")]
+            hide_menu_bar,
+        });
+    }
+
+    // These window preferences live in gui-state. Apply them only after the
+    // other settings have validated, so Save and Revert work together.
+    fn save_appearance(&self) -> bool {
+        let Some(gui) = self.gui.upgrade() else { return false };
+        let data = self.data.borrow();
+        let Some(form) = &data.appearance else { return false };
+        form.points.update();
+        let points = form.points.value_as_int();
+        let size = (points != crate::theme::font_points()).then_some(points);
+        let changed = gui.interface_points.replace(size) != size;
+        if changed {
+            gui.apply_text_sizes();
+        }
+        #[cfg(target_os = "macos")]
+        let changed = {
+            let visible = !form.hide_menu_bar.is_active();
+            let menu_changed = visible != gui.menubar.get_visible();
+            gui.menubar.set_visible(visible);
+            changed || menu_changed
+        };
+        if changed { gui.save_state(); }
+        changed
+    }
+
     fn show_account(self: &Rc<Self>, name: &str) {
         if self.page.n_pages() > 0 {
             self.tab.set(self.page.current_page().unwrap_or(0));
@@ -664,12 +730,14 @@ impl Settings {
         }
         if name.is_empty() {
             let t = self.tab("Reading and Writing");
+            self.appearance_section(&t);
             let g = self.section(&t, "Reading");
             self.field(&g, 0, "", "HTML mail opens as", &["view", "default"], Kind::Choice(&["clean", "original", "text"]), "Clean: the desktop's look; Original: as designed; Text: the sender's text version");
             self.field(&g, 1, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
             self.field(&g, 2, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
             self.field(&g, 3, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
             self.field(&g, 4, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
+            #[cfg(not(target_os = "macos"))]
             self.field(&g, 5, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
             let g = self.section(&t, "Mail filters");
             self.field(&g, 0, "", "ClamAV attachment scanning", &["filters", "virus"], Kind::FilterToggle, "Require a clean scan before opening or saving attachments");
@@ -713,7 +781,12 @@ impl Settings {
                 mv.connect_clicked(move |b| {
                     let Some(s) = w.upgrade() else { return };
                     if !thurn_core::secrets::available() {
-                        return s.say("No keyring is running (GNOME Keyring, KeePassXC or KWallet with Secret Service).", true);
+                        let message = if cfg!(target_os = "macos") {
+                            "The login Keychain is unavailable."
+                        } else {
+                            "No keyring is running (GNOME Keyring, KeePassXC or KWallet with Secret Service)."
+                        };
+                        return s.say(message, true);
                     }
                     match accounts::move_passwords_to_keyring(&s.config_file()) {
                         Ok(moved) => {
@@ -1233,7 +1306,7 @@ impl Settings {
                 edits.push((f.path.clone(), v));
             }
         }
-        let sig_saved = if name.is_empty() {
+        let other_saved = if name.is_empty() {
             match self.save_signature() {
                 Ok(saved) => saved,
                 Err(e) => return self.say(&format!("Not saved: {e:#}"), true),
@@ -1253,10 +1326,11 @@ impl Settings {
             });
         }
         if edits.is_empty() {
+            let other_saved = self.save_appearance() || other_saved;
             if credential_changed {
                 self.fill_list(Some(&name));
                 self.reconnect();
-            } else if sig_saved {
+            } else if other_saved {
                 self.saved();
             } else if !asking {
                 self.say("nothing changed", false);
@@ -1281,6 +1355,7 @@ impl Settings {
         let refs: Vec<(Vec<&str>, Value)> = edits.iter().map(|(p, v)| (p.iter().map(String::as_str).collect(), v.clone())).collect();
         match accounts::update(&self.config_file(), &name, &refs) {
             Ok(cfg) => {
+                self.save_appearance();
                 self.fill_list(Some(&name));
                 self.archives.clear();
                 self.say("Settings applied.", false);
@@ -1874,13 +1949,13 @@ impl Settings {
         if matches!(acct.auth, thurn_core::config::Auth::Oauth2 { provider: thurn_core::config::Provider::Fastmail, .. }) {
             return self.sign_in_browser(acct);
         }
-        #[cfg(feature = "webkit")]
+        #[cfg(has_webkit)]
         return self.sign_in_here(acct);
-        #[cfg(not(feature = "webkit"))]
+        #[cfg(not(has_webkit))]
         self.sign_in_browser(acct)
     }
 
-    #[cfg(feature = "webkit")]
+    #[cfg(has_webkit)]
     fn sign_in_here(self: &Rc<Self>, acct: &Account) {
         use webkit6::prelude::*;
         let Some(g) = self.gui.upgrade() else { return };

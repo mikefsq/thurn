@@ -282,7 +282,7 @@ impl HtmlView {
         let view = self.view();
         // WebKit can keep painting the previous document until the new load commits.
         view.set_visible(false);
-        self.set_style(clean.then(|| self.theme_css(self.bg.get())));
+        self.set_style(clean.then(|| crate::theme::theme_css(&self.widget, self.bg.get())));
         view.set_background_color(&if clean { self.bg.get() } else { gtk::gdk::RGBA::WHITE });
         view.load_html(page, Some("about:blank"));
     }
@@ -292,7 +292,7 @@ impl HtmlView {
         if self.style.borrow().is_some() {
             self.bg.set(bg);
             self.view().set_background_color(&bg);
-            self.set_style(Some(self.theme_css(bg)));
+            self.set_style(Some(crate::theme::theme_css(&self.widget, bg)));
         }
     }
 
@@ -310,17 +310,6 @@ impl HtmlView {
             ));
         }
         self.style.replace(css);
-    }
-
-    /// Translate the GTK theme into CSS for Clean view.
-    fn theme_css(&self, bg: gtk::gdk::RGBA) -> String {
-        let fg = self.widget.color();
-        #[allow(deprecated)]
-        let link = self.widget.style_context().lookup_color("theme_selected_bg_color").unwrap_or(gtk::gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
-        let font = gtk::Settings::default().and_then(|s| s.gtk_font_name()).map(|f| gtk::pango::FontDescription::from_string(&f));
-        let family = font.as_ref().and_then(|f| f.family()).map(|f| f.replace('"', "")).unwrap_or_else(|| "sans-serif".into());
-        let size = font.as_ref().map(|f| f.size() / gtk::pango::SCALE).filter(|s| *s > 0).unwrap_or(10);
-        format!("html,body{{background:{bg}}}body{{color:{fg};font-family:\"{family}\",sans-serif;font-size:{size}pt}}a{{color:{link}}}blockquote{{border-color:{link}}}")
     }
 }
 

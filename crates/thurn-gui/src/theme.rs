@@ -1,6 +1,22 @@
 //! Follow GTK settings and Plasma's live Breeze palette.
 use super::*;
 
+pub(super) const MIN_PT: i32 = 9;
+pub(super) const MAX_PT: i32 = 24;
+
+// Read the desktop font before applying any window CSS.
+pub(super) fn font_points() -> i32 {
+    if gtk::is_initialized_main_thread()
+        && let Some(name) = gtk::Settings::default().and_then(|s| s.gtk_font_name())
+    {
+        let size = gtk::pango::FontDescription::from_string(&name).size() / gtk::pango::SCALE;
+        if size > 0 {
+            return size;
+        }
+    }
+    12
+}
+
 pub(super) fn application_style() -> gtk::CssProvider {
     let provider = gtk::CssProvider::new();
     load_style(&provider);
@@ -14,7 +30,13 @@ fn load_style(provider: &gtk::CssProvider) {
         .is_some_and(|name| name.to_ascii_lowercase().starts_with("breeze")) {
         "scrollbar.vertical slider { min-width: 8px; } scrollbar.horizontal slider { min-height: 8px; }"
     } else { "" };
-    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{}", folders::ROLE_CSS));
+    // Reserve space for the expanded thumb even when it fades. In the folder
+    // tree inset only the counts so row highlights extend to the pane edge.
+    let overlay_space = if gtk::Settings::default().is_some_and(|s| s.is_gtk_overlay_scrolling()) {
+        ".folders .count:dir(ltr), columnview.messages:dir(ltr) { margin-right: 16px; }
+         .folders .count:dir(rtl), columnview.messages:dir(rtl) { margin-left: 16px; }"
+    } else { "" };
+    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{overlay_space}{}", folders::ROLE_CSS));
 }
 
 impl Gui {
@@ -23,11 +45,12 @@ impl Gui {
         let weak = self.weak.clone();
         let id = settings.connect_notify_local(None, move |_, prop| {
             match prop.name() {
-                "gtk-theme-name" => load_style(&provider),
+                "gtk-theme-name" | "gtk-overlay-scrolling" => load_style(&provider),
                 "gtk-application-prefer-dark-theme" | "gtk-interface-color-scheme" | "gtk-font-name" => {}
                 _ => return,
             }
             if let Some(gui) = weak.upgrade() {
+                if prop.name() == "gtk-font-name" { gui.apply_text_sizes(); }
                 gui.theme_changed();
             }
         });
@@ -38,7 +61,7 @@ impl Gui {
             }
         });
         self.watch_palette(&glib::user_config_dir().join("gtk-4.0"));
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         {
             let weak = self.weak.clone();
             self.preview.root.connect_map(move |_| {
@@ -76,7 +99,7 @@ impl Gui {
     }
 
     fn theme_changed(&self) {
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         {
             // A settings notification precedes GTK's redraw. Sample after the
             // transition, falling back to named colors for hidden panes.
@@ -100,7 +123,7 @@ impl Gui {
     }
 }
 
-#[cfg(feature = "webkit")]
+#[cfg(has_html_view)]
 impl Gui {
     /// Fall back to theme colors until the pane has been measured.
     pub(super) fn pane_color(&self, p: &preview::Preview) -> gdk::RGBA {
@@ -135,4 +158,20 @@ impl Gui {
         let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
         (a > 200).then(|| gdk::RGBA::new(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, 1.0))
     }
+}
+
+#[cfg(has_html_view)]
+/// Translate the GTK theme into CSS for Clean view.
+pub(super) fn theme_css(widget: &impl IsA<gtk::Widget>, bg: gtk::gdk::RGBA) -> String {
+    let fg = widget.color();
+    #[allow(deprecated)]
+    let link = widget.style_context().lookup_color("theme_selected_bg_color").unwrap_or(gtk::gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+    // The macOS GTK theme's selection background is too dark for link text
+    // against a dark message pane. Use a lighter blue for Clean view.
+    #[cfg(target_os = "macos")]
+    let link = if bg.green() < 0.5 { gdk::RGBA::new(0.48, 0.74, 1.0, 1.0) } else { link };
+    let font = gtk::Settings::default().and_then(|s| s.gtk_font_name()).map(|f| gtk::pango::FontDescription::from_string(&f));
+    let family = font.as_ref().and_then(|f| f.family()).map(|f| f.replace('"', "")).unwrap_or_else(|| "sans-serif".into());
+    let size = font.as_ref().map(|f| f.size() / gtk::pango::SCALE).filter(|s| *s > 0).unwrap_or(10);
+    format!("html,body{{background:{bg}}}body{{color:{fg};font-family:\"{family}\",sans-serif;font-size:{size}pt}}a{{color:{link}}}blockquote{{border-color:{link}}}")
 }

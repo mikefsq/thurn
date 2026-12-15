@@ -394,6 +394,17 @@ pub(crate) async fn store_reply(acct: &Account, paths: &Paths, o: &Object, root:
 /// slot.
 pub const VIEW_SELECT: &str = "id,iCalUId,type,seriesMasterId,originalStart,start,end,originalStartTimeZone,originalEndTimeZone,isAllDay,subject,location,body,bodyPreview,isCancelled,showAs,sensitivity,isReminderOn,reminderMinutesBeforeStart,attendees,isOrganizer,organizer,onlineMeeting,onlineMeetingUrl,hasAttachments,webLink";
 
+pub(crate) async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<calendar::AvailableCalendar>> {
+    let g = graph(acct, paths).await?;
+    let b = base();
+    let calendars = all(&g, format!("{b}/me/calendars?$top=100")).await?;
+    Ok(calendars.into_iter().map(|c| calendar::AvailableCalendar {
+        url: format!("{b}/me/calendars/{}", s(&c, "id")),
+        name: s(&c,"name").into(), owner: s(&c["owner"],"address").into(),
+        readonly: c["canEdit"] == false, subscribed: true, may_share: false,
+    }).collect())
+}
+
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     let g = graph(acct, paths).await?;
     let b = base();

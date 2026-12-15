@@ -7,6 +7,7 @@ pub(super) const BATCH: usize = 128;
 pub(super) enum Change {
     Tag(Option<usize>),
     Flag(u8, Option<bool>),
+    Mark(store::Mark),
     Move(Target),
 }
 
@@ -211,6 +212,9 @@ impl Gui {
                                 *flag,
                                 on.unwrap_or(selection.common_flags & flag == 0),
                             ),
+                            // Refresh once after all local priority changes, especially when sorted by priority.
+                            Change::Mark(mark @ store::Mark::Priority(_)) => g.store.set_mark(&rows, *mark)?,
+                            Change::Mark(mark) => g.apply_mark(rows, *mark)?,
                             Change::Tag(_) => g.apply_tags(rows, &tags),
                             Change::Move(target) => {
                                 for w in g
@@ -235,7 +239,9 @@ impl Gui {
                             ),
                             false,
                         );
-                        g.wait_for_batch(accounts).await?;
+                        if !matches!(change, Change::Mark(store::Mark::Priority(_))) {
+                            g.wait_for_batch(accounts).await?;
+                        }
                     }
                     Ok(())
                 }
@@ -247,8 +253,12 @@ impl Gui {
                         *g.last_act.borrow_mut() =
                             (!undo.is_empty()).then(|| (undo, Instant::now()));
                     }
-                    g.reload_folders();
-                    g.refresh_rows();
+                    if matches!(change, Change::Mark(store::Mark::Priority(_))) {
+                        g.reload_rows();
+                    } else {
+                        g.reload_folders();
+                        g.refresh_rows();
+                    }
                     match result {
                         Ok(()) => {
                             g.set_status(&format!("Processed {} messages", messages.len()), false)
@@ -331,6 +341,17 @@ fn bulk_local_maildir() -> anyhow::Result<()> {
         );
     }
     wait("refresh", &|| g.row_load.borrow().is_none());
+    for (action, value) in [("flag-color", "Purple"), ("set-priority", "high")] {
+        g.list.selection.select_all();
+        g.set_status("Testing selection", false);
+        g.window.lookup_action(action).unwrap().activate(Some(&value.to_variant()));
+        wait(action, &|| g.status.text() == format!("Processed {n} messages") && g.row_load.borrow().is_none());
+    }
+    for batch in ids.chunks(BATCH) {
+        assert!(g.store.selected_rows(batch)?.iter().all(|row|
+            row.flag_color == store::FlagColor::Purple && row.priority == thurn_core::compose::Priority::High
+                && row.flags & store::FLAGGED != 0));
+    }
     g.list.selection.select_all();
     g.act(Target::Archive);
     wait("moving", &|| {

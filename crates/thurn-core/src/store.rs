@@ -2,6 +2,22 @@
 //! rebuilt from Maildir and the server.
 
 pub mod outbox;
+mod marks;
+pub use marks::{FlagColor, Mark};
+
+// Both search and folder queries alias the message and its folder as m and f.
+macro_rules! local_mark {
+    ($field:literal) => {
+        concat!("(SELECT ", $field, " FROM message_marks WHERE account=f.account
+            AND message_key=coalesce(nullif(m.message_id,''),m.id))")
+    };
+}
+macro_rules! effective_priority {
+    () => { concat!("coalesce(", local_mark!("priority"), ",m.priority)") };
+}
+macro_rules! mark_columns {
+    () => { concat!(", ", effective_priority!(), ", ", local_mark!("color")) };
+}
 pub mod browse;
 pub mod local;
 pub mod local_pim;
@@ -12,6 +28,7 @@ pub(crate) mod deletion;
 mod scan;
 mod downloads;
 mod sent_actions;
+mod header_backfill;
 
 macro_rules! action_bits {
     () => { "(EXISTS(SELECT 1 FROM sent_actions a WHERE a.source_account=f.account AND a.source_id=m.message_id AND a.kind=1)
@@ -23,7 +40,7 @@ mod history;
 pub(crate) use history::MailHistory;
 
 use crate::Paths;
-use crate::compose::{DraftSchedule, draft_schedule};
+use crate::compose::{DraftSchedule, Priority, draft_schedule};
 use crate::maildir::{self, Entry};
 use anyhow::{Context, Result};
 use mail_parser::{MessageParser, MimeHeaders};
@@ -129,6 +146,7 @@ CREATE TABLE IF NOT EXISTS messages (
     message_id TEXT,
     refs TEXT NOT NULL DEFAULT '',           -- References + In-Reply-To, oldest first
     size INTEGER NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
     flags INTEGER NOT NULL DEFAULT 0,        -- current local flags
     synced_flags INTEGER NOT NULL DEFAULT 0, -- flags as last agreed with the server
     file TEXT,                               -- Maildir path relative to the folder dir
@@ -576,6 +594,8 @@ pub struct Row {
     pub subject: String,
     pub draft_schedule: Option<DraftSchedule>,
     pub sent_actions: u8,
+    /// Newest linked reply or forward by sent date. Server flags alone are undated.
+    pub latest_sent_action: Option<crate::compose::SentAction>,
     pub flags: u8,
     pub has_body: bool,
     pub message_id: Option<String>,
@@ -587,6 +607,8 @@ pub struct Row {
     pub new_sender: bool,
     /// Has attachments (from the structure; known before download).
     pub attachment: bool,
+    pub flag_color: FlagColor,
+    pub priority: Priority,
     /// Keywords (tags), space separated.
     pub keywords: String,
     /// To and Cc as written ("Ann <ann@x>, bob@y").
@@ -624,6 +646,7 @@ pub struct Header {
     pub sender: String,
     pub sender_addr: String,
     pub attachments: Vec<AttInfo>,
+    pub priority: Priority,
     pub recipients: String,
     pub subject: String,
     pub message_id: Option<String>,
@@ -1150,13 +1173,13 @@ impl Store {
         self.transaction(|s| {
             let mut update = s.db.prepare_cached(
                 "UPDATE messages SET subject=?3, sender=?4, sender_addr=?5, recipients=?6, date=?7,
-                    received=?8, message_id=?9, refs=?10, size=coalesce(nullif(?11,0),size)
-                 WHERE folder_id=?1 AND uid=?2 AND (subject,sender,sender_addr,recipients,date,received,message_id,refs,size)
-                    IS NOT (?3,?4,?5,?6,?7,?8,?9,?10,coalesce(nullif(?11,0),size)) RETURNING id",
+                    received=?8, message_id=?9, refs=?10, size=coalesce(nullif(?11,0),size), priority=?12
+                 WHERE folder_id=?1 AND uid=?2 AND (subject,sender,sender_addr,recipients,date,received,message_id,refs,size,priority)
+                    IS NOT (?3,?4,?5,?6,?7,?8,?9,?10,coalesce(nullif(?11,0),size),?12) RETURNING id",
             )?;
             for h in headers {
                 let fields = params![folder, h.uid, h.subject, h.sender, h.sender_addr, h.recipients,
-                    h.date, h.received, h.message_id, h.refs, h.size];
+                    h.date, h.received, h.message_id, h.refs, h.size, h.priority as i8];
                 if let Some(id) = update.query_row(fields, |r| r.get(0)).optional()? {
                     if let Some(raw) = s.load_body(id)? {
                         s.index_body(id, &raw)?;
@@ -1179,8 +1202,8 @@ impl Store {
             let mut ins = tx.prepare_cached(
                 "INSERT OR IGNORE INTO messages
                    (folder_id, uid, date, sender, sender_addr, recipients, subject, message_id, size, flags, synced_flags, refs, received,
-                    keywords, synced_keywords)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                    keywords, synced_keywords, priority)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15)",
             )?;
             let mut att = tx.prepare_cached("INSERT INTO attachments (message, name, type, size) VALUES (?1, ?2, ?3, ?4)")?;
             for h in headers {
@@ -1196,7 +1219,7 @@ impl Store {
                 }
                 if ins.execute(params![
                     folder, h.uid, h.date, h.sender, h.sender_addr, h.recipients, h.subject, h.message_id, h.size, flags, h.flags,
-                    h.refs, h.received, h.keywords
+                    h.refs, h.received, h.keywords, h.priority as i8
                 ])? == 1
                 {
                     let id = tx.last_insert_rowid();
@@ -1730,6 +1753,11 @@ impl Store {
         }
         let mut body = String::new();
         if let Some(msg) = msg {
+            let priority = Priority::from_message(&msg);
+            if priority != Priority::Normal {
+                self.db.prepare_cached("UPDATE messages SET priority=?2 WHERE id=?1 AND priority=0")?
+                    .execute(params![id, priority as i8])?;
+            }
             for i in 0..msg.text_body_count() {
                 if let Some(t) = msg.body_text(i) {
                     body.push_str(&t);
@@ -2255,6 +2283,7 @@ impl Store {
         self.db.execute("DELETE FROM outbox WHERE account=?1", [account])?;
         self.db.execute("UPDATE outbox SET parent_account=NULL,parent_digest=NULL WHERE parent_account=?1", [account])?;
         self.db.execute("UPDATE outbox SET answer_account=NULL,answer_folder=NULL,answer_id=NULL WHERE answer_account=?1", [account])?;
+        self.db.execute("DELETE FROM message_marks WHERE account=?1", [account])?;
         self.db.execute("DELETE FROM sent_actions WHERE source_account=?1 OR sent_account=?1", [account])?;
         self.db.execute("DELETE FROM spam_feedback WHERE account=?1", [account])?;
         self.db.execute("DELETE FROM applied WHERE file IN (SELECT file FROM invite_sources WHERE account=?1)", [account])?;
@@ -2717,14 +2746,25 @@ impl Store {
             }
             None => None,
         };
+        use crate::compose::SentAction::{Forward, Reply};
+        let id = r.get(0)?;
+        let sent_actions = r.get(19)?;
+        // Only mixed histories need a date comparison while paging through headers.
+        let latest_sent_action = match sent_actions {
+            1 => Some(Reply),
+            2 => Some(Forward),
+            3 => self.latest_sent_action(id)?,
+            _ => None,
+        };
         Ok(Row {
-            id: r.get(0)?,
+            id,
             folder_id: r.get(1)?,
             date: r.get(2)?,
             sender: r.get(3)?,
             subject: r.get(4)?,
             draft_schedule: schedule,
-            sent_actions: r.get(19)?,
+            sent_actions,
+            latest_sent_action,
             flags: r.get(5)?,
             has_body: r.get(6)?,
             message_id: r.get(7)?,
@@ -2732,6 +2772,12 @@ impl Store {
             check: r.get::<_, Option<u8>>(9)?.unwrap_or(0),
             new_sender: r.get::<_, Option<bool>>(10)?.unwrap_or(false),
             attachment: r.get(11)?,
+            flag_color: r.get::<_, Option<String>>(21)?.as_deref().and_then(FlagColor::named).unwrap_or_default(),
+            priority: match r.get::<_, i8>(20)? {
+                1 => Priority::High,
+                -1 => Priority::Low,
+                _ => Priority::Normal,
+            },
             keywords: r.get(12)?,
             recipients: r.get(13)?,
             size: r.get(14)?,
@@ -2768,7 +2814,7 @@ impl Store {
                         (SELECT level FROM checks c WHERE c.message = m.id),
                         (SELECT new_sender FROM checks c WHERE c.message = m.id),
                         EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
-                        CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), "
+                        CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!(), "
                  FROM messages m JOIN folders f ON f.id = m.folder_id");
 
     pub fn sender_addr(&self, id: i64) -> Result<Option<String>> {
@@ -3078,13 +3124,14 @@ impl Store {
     pub(crate) fn visit_jmap_events(
         &self,
         account: &str,
+        prefix: &str,
         mut visit: impl FnMut(i64, &str, &str, Option<&str>, &str),
     ) -> Result<()> {
         let mut stmt = self.db.prepare(
             "SELECT e.id, e.url, e.etag, e.jmap_json, e.data FROM calendars c JOIN events e ON e.calendar=c.id
-             WHERE c.account=?1 AND c.url GLOB 'jmap-calendar:*'",
+             WHERE c.account=?1 AND substr(c.url,1,length(?2))=?2",
         )?;
-        let mut rows = stmt.query([account])?;
+        let mut rows = stmt.query([account, prefix])?;
         while let Some(row) = rows.next()? {
             visit(
                 row.get(0)?,
@@ -3274,7 +3321,7 @@ impl Store {
         let mut stmt = self.db.prepare_cached(
             concat!("SELECT m.id, m.folder_id, m.date, m.sender, m.subject, m.flags, m.body_state IN (1, 3), m.message_id, m.refs,
                     c.level, c.new_sender, EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
-                    CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), "
+                    CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!(), "
              FROM messages m JOIN folders f ON f.id = m.folder_id LEFT JOIN checks c ON c.message = m.id WHERE m.folder_id = ?1 ORDER BY m.date DESC"),
         )?;
         for f in folders {
@@ -3311,7 +3358,7 @@ impl Store {
                     (SELECT level FROM checks c WHERE c.message = m.id),
                     (SELECT new_sender FROM checks c WHERE c.message = m.id),
                     EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
-                    CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!()),
+                    CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!()),
             ids.map(<[i64]>::len),
             self.has_body_index(&q)?,
         );
@@ -3433,6 +3480,11 @@ fn update_schema(db: &Connection) -> Result<()> {
             |r| r.get(0),
         )?)
     };
+    if !has("messages", "priority")? {
+        db.execute_batch("ALTER TABLE messages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+            INSERT OR REPLACE INTO meta(key,value) SELECT 'priority_cursor',coalesce(max(id),0) FROM messages;
+            DROP TRIGGER IF EXISTS changes_update;")?;
+    }
     // Keep tied dates in row-id order in either scan direction.
     if db.query_row("SELECT count(*) FROM pragma_index_info('messages_by_date')", [], |r| r.get::<_, i64>(0))? == 2 {
         db.execute_batch("DROP INDEX messages_by_date;
@@ -3623,7 +3675,7 @@ fn update_schema(db: &Connection) -> Result<()> {
          CREATE TRIGGER IF NOT EXISTS changes_update AFTER UPDATE ON messages
            WHEN old.flags IS NOT new.flags OR old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date
              OR old.sender IS NOT new.sender OR old.sender_addr IS NOT new.sender_addr OR old.subject IS NOT new.subject OR old.body_state IS NOT new.body_state
-             OR old.refs IS NOT new.refs OR old.message_id IS NOT new.message_id OR old.keywords IS NOT new.keywords
+             OR old.refs IS NOT new.refs OR old.message_id IS NOT new.message_id OR old.keywords IS NOT new.keywords OR old.priority IS NOT new.priority
            BEGIN INSERT INTO changes (message,old_sender,old_folder,old_date,kind) VALUES (new.id,
              CASE WHEN old.sender_addr IS NOT new.sender_addr THEN lower(old.sender_addr) END,
              CASE WHEN old.folder_id IS NOT new.folder_id OR old.date IS NOT new.date THEN old.folder_id END,
@@ -3632,7 +3684,8 @@ fn update_schema(db: &Connection) -> Result<()> {
                   WHEN old.refs IS NOT new.refs OR old.message_id IS NOT new.message_id THEN 'thread'
                   WHEN old.sender IS NOT new.sender OR old.sender_addr IS NOT new.sender_addr OR old.subject IS NOT new.subject
                   THEN 'layout'
-                  WHEN (old.flags & 1) != (new.flags & 1) OR old.keywords IS NOT new.keywords THEN 'flags'
+                  WHEN old.priority IS NOT new.priority THEN 'priority'
+                  WHEN (old.flags & 5) != (new.flags & 5) OR old.keywords IS NOT new.keywords THEN 'flags'
                   ELSE 'row' END); END;
          CREATE TRIGGER IF NOT EXISTS changes_delete AFTER DELETE ON messages
            BEGIN INSERT INTO changes (message,kind,old_folder,old_date,old_sender)
@@ -3685,6 +3738,7 @@ fn update_schema(db: &Connection) -> Result<()> {
          WHERE m.body_state IN (1, 3) AND NOT EXISTS (SELECT 1 FROM checks c WHERE c.message = m.id)
          ON CONFLICT(message) DO NOTHING",
     )?;
+    db.execute_batch(marks::SCHEMA)?;
     db.execute_batch(sent_actions::SCHEMA)?;
     if !has("sent_actions", "recorded")? {
         sent_actions::upgrade_legacy_index(db)?;
@@ -3776,6 +3830,7 @@ pub fn parse_header(uid: u32, raw: &[u8], internal_date: Option<i64>, size: u32,
         sender,
         sender_addr,
         attachments: vec![],
+        priority: msg.as_ref().map(Priority::from_message).unwrap_or_default(),
         recipients,
         subject,
         message_id,
@@ -3913,6 +3968,16 @@ mod tests {
         let origin = MessageOrigin { account: "home".into(), message_id: original.into(), action: SentAction::Forward };
         for _ in 0..2 { store.record_sent_action(&origin, "work", "m9@example.com")?; }
         assert_eq!(store.row(id)?.unwrap().sent_actions, 3);
+        // Arrival order and folder duplicates must not determine the arrow or menu order.
+        store.db.execute("UPDATE messages SET date=CASE message_id WHEN 'one@home' THEN 300
+            WHEN 'two@home' THEN 100 ELSE 200 END", [])?;
+        assert_eq!(store.row(id)?.unwrap().latest_sent_action, Some(SentAction::Reply));
+        let history = store.sent_history(id)?;
+        assert_eq!(history.iter().map(|(action, row)| (*action, row.date)).collect::<Vec<_>>(),
+            [(SentAction::Reply, 300), (SentAction::Forward, 200), (SentAction::Reply, 100)]);
+        store.db.execute("UPDATE messages SET date=400 WHERE message_id='m9@example.com'", [])?;
+        assert_eq!(store.row(id)?.unwrap().latest_sent_action, Some(SentAction::Forward));
+        assert_eq!(store.sent_history(id)?[0].0, SentAction::Forward);
         let copies = store.sent_copies(id, SentAction::Forward)?;
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].folder_id, work);
@@ -4029,6 +4094,87 @@ mod tests {
         assert_eq!(cache.read(&store,&[a,b],false)?.rows[0].subject,"Revised");
         assert_eq!(cache.read(&store,&[a,b],true)?.rows[0].date,1);
         drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_marks_follow_copies_and_restore_current_server_priority() -> Result<()> {
+        use browse::{Browse, SortKey};
+        let (mut store, dir) = temp_store("local-marks");
+        let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
+        let inbox = store.upsert_folder("home", "INBOX", None, Some("inbox"), true)?;
+        let archive = store.upsert_folder("home", "Archive", None, None, true)?;
+        let work = store.upsert_folder("work", "INBOX", None, Some("inbox"), true)?;
+        let mut h = parse_header(1, b"Subject: delivery\r\nMessage-ID: <one@demo>\r\nImportance: high\r\n\r\n", Some(50), 20, SEEN);
+        let low = parse_header(2, b"Subject: delivery\r\nImportance: low\r\n\r\n", Some(60), 20, 0);
+        store.insert_headers(inbox, &[h.clone(), low.clone()])?;
+        store.insert_headers(work, &[h.clone()])?;
+        let first = store.selected_rows(&[1])?;
+        store.set_mark(&first, Mark::Priority(Some(Priority::Normal)))?;
+        store.set_mark(&first, Mark::Flag(Some(FlagColor::Blue)))?;
+        let row = store.row(1)?.unwrap();
+        assert_eq!((row.flags, row.flag_color, row.priority), (SEEN, FlagColor::Blue, Priority::Normal));
+        let other = store.row(3)?.unwrap();
+        assert_eq!((other.flag_color, other.priority), (FlagColor::Orange, Priority::High));
+        store.insert_headers(archive, &[h.clone()])?;
+        assert_eq!(store.row(4)?.unwrap().flag_color, FlagColor::Blue);
+        store.set_mark(&store.selected_rows(&[2])?, Mark::Priority(Some(Priority::High)))?;
+        let order = Browse::new(Store::open_reader(&paths)?, &[inbox], false, Some((SortKey::Priority, false)), &[])?;
+        assert_eq!(order.message_ids()?, [2, 1]);
+        assert_eq!(store.search("delivery", Some(&[inbox]), 10)?.iter().find(|r| r.id==1).unwrap().priority, Priority::Normal);
+        h.priority = Priority::Low;
+        store.refresh_graph_headers(inbox, &[h])?;
+        assert_eq!(store.row(1)?.unwrap().priority, Priority::Normal);
+        drop((store, order));
+        let store = Store::open(&paths)?;
+        assert_eq!(store.row(1)?.unwrap().flag_color, FlagColor::Blue);
+        store.set_mark(&first, Mark::Priority(None))?;
+        assert_eq!(store.row(1)?.unwrap().priority, Priority::Low);
+        assert_eq!(store.row(4)?.unwrap().priority, Priority::High);
+        store.set_mark(&first, Mark::Flag(None))?;
+        assert_eq!(store.row(1)?.unwrap().flag_color, FlagColor::Orange);
+        store.forget_account("home")?;
+        assert_eq!(store.db.query_row("SELECT count(*) FROM message_marks", [], |r|r.get::<_, i64>(0))?, 0);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn priority_survives_index_upgrade_and_sorts_with_flags() -> Result<()> {
+        use browse::{Browse, SortKey};
+        let (mut store, dir) = temp_store("message-priority");
+        let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
+        let folder = store.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        for (uid, header, flags) in [(1, "Importance: low", FLAGGED), (2, "X-Priority: 1 (Highest)", 0),
+            (3, "Priority: normal", 0)] {
+            let raw = format!("{header}\r\nSubject: delivery {uid}\r\nMessage-ID: <p{uid}@example.com>\r\n\r\nPriority: urgent");
+            add(&mut store, folder, uid, raw.as_bytes(), flags);
+        }
+        assert_eq!(store.row(2)?.unwrap().priority, Priority::High);
+        assert_eq!(store.row(3)?.unwrap().priority, Priority::Normal);
+        assert_eq!(store.search("delivery", None, 10)?.len(), 3);
+        store.db.execute_batch("DROP TRIGGER changes_update; ALTER TABLE messages DROP COLUMN priority")?;
+        initialize_schema(&mut store.db)?;
+        assert_eq!(store.row(1)?.unwrap().priority, Priority::Normal);
+        assert_eq!(store.backfill_priorities()?, Some(true));
+        assert_eq!(store.backfill_priorities()?, None);
+        assert_eq!(store.row(1)?.unwrap().priority, Priority::Low);
+        assert_eq!(store.row(2)?.unwrap().priority, Priority::High);
+        let sorted = |key| Browse::new(Store::open_reader(&paths)?, &[folder], false, Some((key, false)), &[]);
+        let mut priority = sorted(SortKey::Priority)?;
+        let mut flags = sorted(SortKey::Flag)?;
+        assert_eq!(priority.message_ids()?, [2, 3, 1]);
+        assert_eq!(flags.message_ids()?[0], 1);
+        let seq = store.change_seq()?;
+        store.db.execute("UPDATE messages SET flags=4 WHERE id=2", [])?;
+        assert!(flags.refresh_since(seq, &Default::default())?.is_none());
+        assert!(priority.refresh_since(seq, &Default::default())?.is_some());
+        let seq = store.change_seq()?;
+        store.db.execute("UPDATE messages SET priority=-1 WHERE id=2", [])?;
+        assert!(priority.refresh_since(seq, &Default::default())?.is_none());
+        drop((store, priority, flags));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

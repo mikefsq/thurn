@@ -160,6 +160,7 @@ impl Snapshot {
         self.0[0].mtime.max(self.0[1].mtime)
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn same_dirs(self, other: Self) -> bool {
         self.0.iter().zip(other.0).all(|(a,b)| (a.dev, a.ino) == (b.dev, b.ino))
     }

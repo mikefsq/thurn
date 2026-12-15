@@ -1,68 +1,55 @@
-//! One stable allocation for the marker and both sent-copy targets. Rebinding
-//! a row changes only the drawing, never the number or size of its children.
-use super::{Arrow, ContextFn, Item, SentAction, bind_cell, store, with_context};
-use SentAction::{Forward, Reply};
+//! A single keyboard and pointer target opens the history for a message.
+use super::{ContextFn, DOT_SIZE, Item, bind_cell, store, unread, with_context};
 use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 use std::cell::Cell;
+use thurn_core::compose::SentAction::{self, Forward, Reply};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Status {
     id: Option<i64>,
-    marker: &'static str,
-    reply: Arrow,
-    forward: Arrow,
+    unread: bool,
+    action: Option<SentAction>,
+    linked: bool,
 }
 
 impl Status {
     fn from_item(item: Option<&Item>) -> Self {
-        let Some(row) = item.map(|i| &i.row) else {
+        let Some(item) = item else {
             return Self::default();
         };
-        let reply = Arrow::for_row(Some(row), Reply);
-        let forward = Arrow::for_row(Some(row), Forward);
-        let marker = if row.flags & store::FLAGGED != 0 {
-            "⚑"
-        } else if row.flags & store::SEEN == 0 {
-            "●"
-        } else if reply == Arrow::Hidden && forward == Arrow::Hidden {
-            "·"
-        } else {
-            ""
-        };
+        let row = &item.row;
+        let style = unread(item);
+        // Flags have no chronology. Prefer a dated copy, then reply if both flags are set.
+        let action = row.latest_sent_action.or_else(|| {
+            if row.sent_actions & Reply as u8 != 0 || row.flags & store::ANSWERED != 0 {
+                Some(Reply)
+            } else if row.sent_actions & Forward as u8 != 0
+                || row.flags & store::FORWARDED != 0
+                || row
+                    .keywords
+                    .split_whitespace()
+                    .any(|k| k.eq_ignore_ascii_case("$forwarded"))
+            {
+                Some(Forward)
+            } else {
+                None
+            }
+        });
         Self {
             id: Some(row.id),
-            marker,
-            reply,
-            forward,
+            unread: style.unread,
+            action,
+            linked: row.sent_actions != 0,
         }
     }
 
-    fn tip(self, action: SentAction) -> Option<&'static str> {
-        match (action, if action == Reply { self.reply } else { self.forward }) {
-            (_, Arrow::Hidden) => None,
-            (Reply, Arrow::Marked) => Some("Replied · sent copy unavailable"),
-            (Forward, Arrow::Marked) => Some("Forwarded · sent copy unavailable"),
-            (Reply, Arrow::Linked) => Some("Show sent replies"),
-            (Forward, Arrow::Linked) => Some("Show sent forwards"),
+    fn tip(self) -> Option<&'static str> {
+        match (self.action?, self.linked) {
+            (Reply, true) => Some("Replied · Show replies and forwards"),
+            (Forward, true) => Some("Forwarded · Show replies and forwards"),
+            (Reply, false) => Some("Replied · Sent copy unavailable"),
+            (Forward, false) => Some("Forwarded · Sent copy unavailable"),
         }
-    }
-
-    fn hit(self, width: i32, x: f64) -> Option<SentAction> {
-        [Reply, Forward].into_iter().find(|&action| {
-            let (start, end) = bounds(width, action);
-            x >= start as f64 && x < end as f64 && self.tip(action).is_some()
-        })
-    }
-}
-
-// The marker takes the first quarter of the content width. Limit the
-// spacing in wide columns while keeping all three slots centered.
-fn bounds(width: i32, action: SentAction) -> (i32, i32) {
-    let w = width.min(64);
-    let left = (width - w) / 2;
-    match action {
-        Reply => (left + w / 4, left + w * 5 / 8),
-        Forward => (left + w * 5 / 8, left + w),
     }
 }
 
@@ -72,9 +59,7 @@ mod imp {
     #[derive(Default)]
     pub struct StatusCell {
         pub(super) state: Cell<Status>,
-        pub(super) hover: Cell<Option<SentAction>>,
-        pub(super) focus: Cell<Option<SentAction>>,
-        pub(super) pressed: Cell<Option<(i64, SentAction)>>,
+        pub(super) pressed: Cell<Option<i64>>,
     }
 
     #[glib::object_subclass]
@@ -95,7 +80,9 @@ mod imp {
     impl ObjectImpl for StatusCell {
         fn signals() -> &'static [glib::subclass::Signal] {
             static SIGNALS: std::sync::LazyLock<Vec<glib::subclass::Signal>> =
-                std::sync::LazyLock::new(|| vec![glib::subclass::Signal::builder("activate").action().build()]);
+                std::sync::LazyLock::new(|| {
+                    vec![glib::subclass::Signal::builder("activate").action().build()]
+                });
             &SIGNALS
         }
         fn dispose(&self) {
@@ -108,7 +95,7 @@ mod imp {
     impl WidgetImpl for StatusCell {
         fn measure(&self, orientation: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
             if orientation == gtk::Orientation::Horizontal {
-                (0, 64, -1, -1)
+                (0, 26, -1, -1)
             } else {
                 (18, 18, -1, -1)
             }
@@ -120,83 +107,65 @@ mod imp {
             }
         }
 
-        fn focus(&self, direction: gtk::DirectionType) -> bool {
-            let obj = self.obj();
-            let backwards = direction == gtk::DirectionType::TabBackward;
-            if obj.is_focus() {
-                if !matches!(
-                    direction,
-                    gtk::DirectionType::TabForward | gtk::DirectionType::TabBackward
-                ) {
-                    return false;
-                }
-                let next = if backwards { Reply } else { Forward };
-                if self.focus.get() == Some(next) || self.state.get().tip(next).is_none() {
-                    return false;
-                }
-                obj.choose(next);
-                return true;
-            }
-            let preferred = if backwards { Forward } else { Reply };
-            if self.state.get().tip(preferred).is_some() {
-                obj.choose(preferred);
-            }
-            self.parent_focus(direction)
-        }
-
-        fn query_tooltip(&self, x: i32, _: i32, keyboard: bool, tooltip: &gtk::Tooltip) -> bool {
-            let obj = self.obj();
-            let action = if keyboard {
-                self.focus.get()
-            } else {
-                self.state.get().hit(obj.width(), x as f64)
-            };
-            let Some(action) = action else { return false };
-            let (x, end) = bounds(obj.width(), action);
-            tooltip.set_tip_area(&gdk::Rectangle::new(x, 0, end - x, obj.height()));
-            tooltip.set_text(self.state.get().tip(action));
-            true
-        }
-
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            use gtk::graphene::{Point, Rect};
+            use gtk::graphene::Rect;
             let obj = self.obj();
             let state = self.state.get();
             let (w, h) = (obj.width(), obj.height());
             let fg = obj.color();
-            let draw = |text: &str, x: i32, color: &gdk::RGBA| {
-                let layout = obj.create_pango_layout(Some(text));
-                let (tw, th) = layout.pixel_size();
-                snapshot.save();
-                snapshot.translate(&Point::new((x - tw / 2) as f32, ((h - th) / 2) as f32));
-                snapshot.append_layout(&layout, color);
-                snapshot.restore();
-            };
-            if !state.marker.is_empty() {
-                let mut color = fg;
-                if state.marker == "⚑" {
-                    #[allow(deprecated)]
-                    if !obj.state_flags().contains(gtk::StateFlags::SELECTED) {
-                        color = obj.style_context().lookup_color("error_color").unwrap_or(fg);
-                    }
-                } else {
-                    color.set_alpha(fg.alpha() * 0.6);
-                }
-                draw(state.marker, (w - w.min(64)) / 2 + w.min(64) / 8, &color);
+            let selected = obj.state_flags().contains(gtk::StateFlags::SELECTED);
+            let bounds = Rect::new(0., 0., w as f32, h as f32);
+            if state.action.is_some()
+                && (obj.has_visible_focus()
+                    || obj.state_flags().contains(gtk::StateFlags::PRELIGHT))
+            {
+                let mut highlight = fg;
+                highlight.set_alpha(if obj.has_visible_focus() { 0.28 } else { 0.12 });
+                snapshot.append_color(&highlight, &bounds);
             }
-            for (action, glyph) in [(Reply, "↩"), (Forward, "↪")] {
-                if state.tip(action).is_none() {
-                    continue;
+            // Center single indicators. Leave room for the arrow if a message is marked unread again.
+            let paired = state.unread && state.action.is_some() && w >= 22;
+            let (x, y) = (w / 2, h / 2);
+            let marker_x = if paired { x - 7 } else { x };
+            if state.unread {
+                let cr = snapshot.append_cairo(&bounds);
+                cr.arc(marker_x as f64, y as f64, DOT_SIZE as f64 / 2., 0., std::f64::consts::TAU);
+                cr.set_source_rgb(0.24, 0.56, 0.98);
+                let _ = cr.fill_preserve();
+                if selected {
+                    cr.set_source_rgba(1., 1., 1., 0.8);
+                    cr.set_line_width(1.);
+                    let _ = cr.stroke();
                 }
-                let (x, end) = bounds(w, action);
-                let focus = obj.has_visible_focus() && self.focus.get() == Some(action);
-                if focus || self.hover.get() == Some(action) {
-                    let mut color = fg;
-                    color.set_alpha(if focus { 0.28 } else { 0.15 });
-                    snapshot.append_color(&color, &Rect::new(x as f32, 0., (end - x) as f32, h as f32));
-                }
-                draw(glyph, (x + end) / 2, &fg);
             }
+            let Some(action) = state.action else { return };
+            if state.unread && !paired {
+                return;
+            }
+            let cr = snapshot.append_cairo(&bounds);
+            cr.translate((if paired { x + 5 } else { x }) as f64, y as f64);
+            if action == Forward {
+                cr.scale(-1., 1.);
+            }
+            cr.set_source_rgba(
+                fg.red().into(),
+                fg.green().into(),
+                fg.blue().into(),
+                if selected { 0.95 } else { 0.58 },
+            );
+            // A filled, curved arrow, mirrored for forwards.
+            cr.move_to(-5.5, -0.8);
+            cr.line_to(-1.2, -5.);
+            cr.curve_to(-0.6, -5.6, 0., -5.3, 0., -4.6);
+            cr.line_to(0., -2.5);
+            cr.curve_to(4., -2.3, 5.5, 0.3, 5.5, 4.1);
+            cr.curve_to(5.5, 4.8, 5., 5., 4.6, 4.4);
+            cr.curve_to(3.3, 2.5, 2., 1.8, 0., 1.8);
+            cr.line_to(0., 4.);
+            cr.curve_to(0., 4.7, -0.6, 5., -1.2, 4.4);
+            cr.line_to(-5.5, 0.2);
+            cr.close_path();
+            let _ = cr.fill();
         }
     }
 }
@@ -209,27 +178,25 @@ glib::wrapper! {
 impl StatusCell {
     fn new() -> Self {
         let cell: Self = glib::Object::new();
-        cell.set_has_tooltip(true);
         cell.connect_local("activate", false, |args| {
             let cell = args[0].get::<Self>().unwrap();
             let state = cell.imp().state.get();
-            if let (Some(id), Some(action)) = (state.id, cell.imp().focus.get())
-                && state.tip(action).is_some()
+            if let Some(id) = state.id
+                && state.action.is_some()
+                && cell.first_child().is_none()
                 && let Some(gui) = crate::GUI.with(|g| g.borrow().clone())
             {
-                let (x, end) = bounds(cell.width(), action);
-                let rect = gdk::Rectangle::new(x, 0, end - x, cell.height());
-                gui.show_sent_copies(id, action, cell.upcast_ref(), &rect);
+                gui.show_sent_copies(id, cell.upcast_ref());
             }
             None
         });
         let click = gtk::GestureClick::builder().button(1).build();
-        click.connect_pressed(|gesture, _, x, _| {
+        click.connect_pressed(|gesture, _, _, _| {
             let Some(cell) = gesture.widget().and_downcast::<Self>() else {
                 return;
             };
             let state = cell.imp().state.get();
-            let target = state.id.zip(state.hit(cell.width(), x));
+            let target = state.id.filter(|_| state.action.is_some());
             cell.imp().pressed.set(target);
             if target.is_some() {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
@@ -240,52 +207,19 @@ impl StatusCell {
                 return;
             };
             let state = cell.imp().state.get();
-            if let Some((id, action)) = cell.imp().pressed.take()
+            if let Some(id) = cell.imp().pressed.take()
                 && state.id == Some(id)
                 && y >= 0.
                 && y < cell.height() as f64
-                && state.hit(cell.width(), x) == Some(action)
+                && state.action.is_some()
+                && x >= 0.
+                && x < cell.width() as f64
             {
-                cell.choose(action);
                 cell.activate();
             }
         });
         cell.add_controller(click);
-        let motion = gtk::EventControllerMotion::new();
-        motion.connect_motion(|m, x, _| {
-            if let Some(cell) = m.widget().and_downcast::<Self>() {
-                cell.hover(cell.imp().state.get().hit(cell.width(), x));
-            }
-        });
-        motion.connect_leave(|m| {
-            if let Some(cell) = m.widget().and_downcast::<Self>() {
-                cell.hover(None);
-            }
-        });
-        cell.add_controller(motion);
         cell
-    }
-
-    fn hover(&self, action: Option<SentAction>) {
-        if self.imp().hover.replace(action) != action {
-            self.set_cursor_from_name(action.map(|_| "pointer"));
-            self.queue_draw();
-        }
-    }
-
-    fn choose(&self, action: SentAction) {
-        let state = self.imp().state.get();
-        self.imp().focus.set(Some(action));
-        let description = match action {
-            Reply if state.forward != Arrow::Hidden => "Tab for sent forwards",
-            Forward if state.reply != Arrow::Hidden => "Shift+Tab for sent replies",
-            _ => "",
-        };
-        self.update_property(&[
-            gtk::accessible::Property::Label(state.tip(action).unwrap()),
-            gtk::accessible::Property::Description(description),
-        ]);
-        self.queue_draw();
     }
 
     fn bind(&self, state: Status) {
@@ -296,32 +230,20 @@ impl StatusCell {
         }
         if old.id != state.id {
             imp.pressed.take();
-            self.hover(None);
             if let Some(pop) = self.first_child().and_downcast::<gtk::Popover>() {
                 pop.popdown();
             }
         }
-        let target = imp
-            .focus
-            .get()
-            .filter(|&a| old.id == state.id && state.tip(a).is_some())
-            .or_else(|| [Reply, Forward].into_iter().find(|&a| state.tip(a).is_some()));
-        self.set_focusable(target.is_some());
-        self.update_state(&[gtk::accessible::State::Disabled(target.is_none())]);
-        if let Some(action) = target {
-            self.choose(action);
-        } else {
-            imp.focus.take();
-            self.update_property(&[
-                gtk::accessible::Property::Description(""),
-                gtk::accessible::Property::Label(match state.marker {
-                    "⚑" => "Flagged",
-                    "●" => "Unread",
-                    "·" => "Read",
-                    _ => "",
-                }),
-            ]);
-        }
+        let active = state.action.is_some();
+        self.set_focusable(active);
+        self.set_cursor_from_name(active.then_some("pointer"));
+        self.set_tooltip_text(state.tip());
+        self.update_state(&[gtk::accessible::State::Disabled(!active)]);
+        let label = if state.unread { "Unread" } else { "Read" };
+        self.update_property(&[
+            gtk::accessible::Property::Label(label),
+            gtk::accessible::Property::Description(state.tip().unwrap_or("")),
+        ]);
         self.queue_draw();
     }
 }
@@ -334,9 +256,19 @@ pub(super) fn column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
         let cell = StatusCell::new();
         with_context(&cell, li, &ctx);
         li.set_child(Some(&cell));
+        // GTK marks the row selected, but custom children don't inherit that state.
+        li.connect_selected_notify(|li| {
+            if let Some(cell) = li.child() {
+                if li.is_selected() {
+                    cell.set_state_flags(gtk::StateFlags::SELECTED, false);
+                } else {
+                    cell.unset_state_flags(gtk::StateFlags::SELECTED);
+                }
+            }
+        });
         bind_cell(li, move |item| cell.bind(Status::from_item(item)));
     });
-    gtk::ColumnViewColumn::new(Some("●"), Some(factory))
+    gtk::ColumnViewColumn::new(Some("○"), Some(factory))
 }
 
 #[cfg(test)]
@@ -344,25 +276,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sent_targets_have_distinct_hit_areas() {
-        let mut state = Status {
-            id: Some(42),
-            marker: "⚑",
-            reply: Arrow::Marked,
-            forward: Arrow::Linked,
-        };
-        for w in [32, 64, 120] {
-            let (left, middle) = bounds(w, Reply);
-            let (_, right) = bounds(w, Forward);
-            assert_eq!(state.hit(w, (left - 1) as f64), None);
-            assert_eq!(state.hit(w, left as f64), Some(Reply));
-            assert_eq!(state.hit(w, middle as f64), Some(Forward));
-            assert_eq!(state.hit(w, right as f64), None);
-        }
-        assert!(state.tip(Reply).unwrap().contains("unavailable"));
-        state.reply = Arrow::Hidden;
-        assert_eq!(state.hit(64, 28.), None);
-        assert_eq!(state.hit(64, 52.), Some(Forward));
+    fn status_uses_thread_unread_and_prefers_dated_actions() {
+        let mut item = Item::new(crate::list::tests::row(7), 0);
+        let status = |item: &Item| Status::from_item(Some(item));
+        assert!(status(&item).unread);
+        assert_eq!(status(&item).action, None);
+        item.row.flags = store::SEEN;
+        assert!(!status(&item).unread);
+        item.count = 3;
+        item.thread_unread = true;
+        item.row.keywords = "$Forwarded".into();
+        assert!(status(&item).unread);
+        assert_eq!(status(&item).action, Some(Forward));
+        assert!(status(&item).tip().unwrap().contains("unavailable"));
+        item.row.flags |= store::ANSWERED;
+        assert_eq!(status(&item).action, Some(Reply));
+        item.row.sent_actions = Reply as u8 | Forward as u8;
+        item.row.latest_sent_action = Some(Forward);
+        assert_eq!(status(&item).action, Some(Forward));
+        assert!(
+            status(&item)
+                .tip()
+                .unwrap()
+                .contains("replies and forwards")
+        );
     }
 
     #[test]
@@ -372,14 +309,14 @@ mod tests {
         let cell = StatusCell::new();
         let window = gtk::Window::builder()
             .child(&cell)
-            .default_width(76)
+            .default_width(38)
             .default_height(30)
             .build();
         let state = Status {
             id: Some(1),
-            marker: "●",
-            reply: Arrow::Linked,
-            forward: Arrow::Marked,
+            action: Some(Reply),
+            linked: true,
+            ..Default::default()
         };
         cell.bind(state);
         window.present();
@@ -387,38 +324,24 @@ mod tests {
         let captured = events.clone();
         cell.connect_local("activate", false, move |args| {
             let c = args[0].get::<StatusCell>().unwrap();
-            captured
-                .borrow_mut()
-                .push((c.imp().state.get().id, c.imp().focus.get()));
+            captured.borrow_mut().push(c.imp().state.get().id);
             None
         });
         assert!(cell.grab_focus());
         assert!(cell.activate());
-        assert!(cell.child_focus(gtk::DirectionType::TabForward));
-        assert!(cell.activate());
-        cell.bind(Status { marker: "⚑", ..state });
-        assert_eq!(cell.imp().focus.get(), Some(Forward));
-        assert!(cell.child_focus(gtk::DirectionType::TabBackward));
-        assert_eq!(cell.imp().focus.get(), Some(Reply));
-        cell.imp().pressed.set(Some((1, Reply)));
+        assert!(!cell.child_focus(gtk::DirectionType::TabForward));
+        cell.imp().pressed.set(Some(1));
         cell.bind(Status {
             id: Some(2),
-            reply: Arrow::Hidden,
+            action: Some(Forward),
             ..state
         });
         assert!(cell.imp().pressed.get().is_none());
         assert!(cell.activate());
-        assert_eq!(
-            *events.borrow(),
-            [
-                (Some(1), Some(Reply)),
-                (Some(1), Some(Forward)),
-                (Some(2), Some(Forward))
-            ]
-        );
+        assert_eq!(*events.borrow(), [Some(1), Some(2)]);
         cell.bind(Status::default());
         assert!(!cell.is_focusable());
-        assert!(cell.imp().focus.get().is_none());
+        assert!(cell.tooltip_text().is_none());
         window.close();
     }
 }

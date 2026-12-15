@@ -67,7 +67,7 @@ impl Finding {
             return crate::filters::spam_finding(score.strip_prefix(", ").and_then(|s| s.parse().ok()));
         }
         let text = if let Some(domain) = text.strip_prefix("Your mail server couldn't confirm this email really came from ") {
-            format!("Your mail server couldn't verify the sender domain {domain}")
+            format!("{UNCONFIRMED}{domain}")
         } else if let Some(attachment) = text.strip_prefix("The attachment ") {
             let old_name = attachment.strip_suffix(" contains macros (programs inside an Office file)")
                 .or_else(|| attachment.strip_suffix(" is a disk image, often used to sneak in programs"))
@@ -110,6 +110,26 @@ pub struct Report {
     pub level: u8,
     /// First message from this sender, or from anyone at their domain.
     pub new_sender: bool,
+}
+
+// Existing caches store only the level and sentence for these findings.
+// Keep the prefixes shared with authentication() so cached and fresh mail
+// follow the same display rules without rechecking a whole mailbox.
+const DMARC_PASS: &str = "Sender verified by your server (DMARC pass for ";
+const DMARC_FAILURE: &str = "This email failed the sender check (DMARC)";
+const UNCONFIRMED: &str = "Your mail server couldn't verify the sender domain ";
+
+impl Report {
+    /// A trusted pass is silent. A failed or unconfirmed check has its own
+    /// warning. A DKIM, SPF or Microsoft result alone isn't a DMARC pass.
+    pub fn needs_dmarc_notice(&self) -> bool {
+        !self.findings.iter().any(|f| match f.level {
+            0 => f.text.starts_with(DMARC_PASS),
+            1 => f.text.starts_with(UNCONFIRMED),
+            3 => f.text.starts_with(DMARC_FAILURE),
+            _ => false,
+        })
+    }
 }
 
 /// Local message history used to evaluate senders.
@@ -404,14 +424,14 @@ pub(crate) fn message_sender(msg: &mail_parser::Message) -> Option<String> {
 fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, out: &mut Vec<Finding>) {
     let Some(verdict) = verdict(msg, trust, About::Site(from_site)) else { return };
     out.push(match verdict {
-        Verdict::Dmarc => found(0, format!("Sender verified by your server (DMARC pass for {from_site})")),
+        Verdict::Dmarc => found(0, format!("{DMARC_PASS}{from_site})")),
         Verdict::Failed => {
-            found(3, format!("This email failed the sender check (DMARC): it may not really be from {from_site}, or it was changed on the way"))
+            found(3, format!("{DMARC_FAILURE}: it may not really be from {from_site}, or it was changed on the way"))
         }
         Verdict::Dkim => found(0, format!("Signed by {from_site} (DKIM, checked by your server)")),
         Verdict::Compauth { .. } => found(0, "Sender checked by Microsoft (compauth pass)".into()),
         Verdict::Spf => found(0, format!("Sent from a server {from_site} allows (SPF)")),
-        Verdict::Unconfirmed => found(1, format!("Your mail server couldn't verify the sender domain {from_site}")),
+        Verdict::Unconfirmed => found(1, format!("{UNCONFIRMED}{from_site}")),
     });
     if matches!(trust, Trust::Exchange)
         && let Some(scl) = msg.header("X-MS-Exchange-Organization-SCL").and_then(|v| v.as_text()).and_then(|t| t.trim().parse::<i32>().ok())
@@ -774,6 +794,26 @@ mod tests {
         // Display checks permit a broader domain match.
         let r = check(&msg("Authentication-Results: mx.test.example; dkim=pass header.d=bank.example\r\nFrom: a@mail.bank.example"), &trust, &History::default(), seen(3));
         assert!(r.findings[0].text.starts_with("Signed by bank.example"), "{r:?}");
+    }
+
+    #[test]
+    fn missing_dmarc_notice_does_not_duplicate_sender_warnings() {
+        let trust = Trust::Server("mailhost.example".into());
+        for (result, missing) in [
+            ("", true),
+            ("mx.evil.example; dmarc=pass header.from=shop.example", true),
+            ("mailhost.example; dkim=pass header.d=shop.example", true),
+            ("mailhost.example; dmarc=pass header.from=shop.example", false),
+            ("mailhost.example; dmarc=fail header.from=shop.example", false),
+            ("mailhost.example; dmarc=none", false),
+        ] {
+            let raw = msg(&format!("Authentication-Results: {result}\r\nFrom: Studio Shop <service@shop.example>"));
+            let r = check(&raw, &trust, &History::default(), seen(3));
+            assert_eq!(r.needs_dmarc_notice(), missing, "{result}: {r:?}");
+            if !missing && !result.contains("dmarc=pass") {
+                assert!(r.findings.iter().any(|f| f.level > 0));
+            }
+        }
     }
 
     #[test]

@@ -63,7 +63,7 @@ struct Request {
     row: Row,
     account: String,
     choice: Choice,
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     original: bool,
     cancelled: Arc<AtomicBool>,
 }
@@ -87,7 +87,7 @@ pub(super) struct Ready {
     pub list: Option<compose::ListInfo>,
     pub body: Shown,
     pub has_html: bool,
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     pub page: Option<String>,
     pub items: Vec<Attachment>,
     pub images: Vec<(String, gtk::gdk::Texture)>,
@@ -232,7 +232,7 @@ impl Request {
                 .unwrap_or_default()
         };
         self.check()?;
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         let page = if body.html
             && let Some(html) = bodies.and_then(|b| b.html)
             && let Some(m) = visible
@@ -251,9 +251,9 @@ impl Request {
         let items = visible.map(|m| mime.attachments(m)).unwrap_or_default();
         // WebKit already handles the approved inline parts in its own page.
         // Never decode a second set for the hidden text pane.
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         let text_pane = page.is_none();
-        #[cfg(not(feature = "webkit"))]
+        #[cfg(not(has_html_view))]
         let text_pane = true;
         let mut images = Vec::new();
         if let Some(m) = visible.filter(|_| allow_images && text_pane) {
@@ -295,7 +295,7 @@ impl Request {
             list,
             body,
             has_html,
-            #[cfg(feature = "webkit")]
+            #[cfg(has_html_view)]
             page,
             items,
             images,
@@ -324,7 +324,7 @@ impl Gui {
             choice,
             file: self.files.borrow().get(&row.id).cloned(),
             cancelled: cancelled.clone(),
-            #[cfg(feature = "webkit")]
+            #[cfg(has_html_view)]
             original: pane.original,
         };
         let row = row.clone();
@@ -336,23 +336,49 @@ impl Gui {
                 return;
             }
             let result = gio::spawn_blocking(move || req.prepare()).await;
-            if cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            let Some(g) = weak.upgrade() else { return };
-            let win = window.as_ref().and_then(Weak::upgrade);
-            let pane = match win.as_ref() {
-                Some(w) => w.pane(),
-                None if window.is_none() && g.shown.get() == Some((row.id, choice)) => g.main_pane(),
-                None => return,
+            // Recheck the job after each asynchronous stage without keeping
+            // the GUI or a closed message window alive.
+            let target = move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return None;
+                }
+                let g = weak.upgrade()?;
+                let win = match &window {
+                    Some(w) => Some(w.upgrade()?),
+                    None if g.shown.get() == Some((row.id, choice)) => None,
+                    None => return None,
+                };
+                Some((g, win))
             };
+            let Some((g, win)) = target() else { return };
+            let pane = win.as_ref().map_or_else(|| g.main_pane(), |w| w.pane());
             match result {
-                Ok(Ok(Some(ready))) => g.display_ready(&pane, &row, ready),
+                Ok(Ok(Some(ready))) => {
+                    #[cfg(all(target_os = "macos", has_html_view))]
+                    let mut ready = ready;
+                    #[cfg(all(target_os = "macos", has_html_view))]
+                    if let Some(page) = ready.page.as_mut().map(std::mem::take) {
+                        // Keep the headers unchanged through WebKit layout.
+                        // Only retain the HTML/text choice once WebKit owns the bytes.
+                        let bg = (!pane.original).then(|| g.pane_color(pane.p));
+                        pane.html.prepare(&page, bg, move |success| {
+                            let Some((g, win)) = target() else { return false };
+                            let pane = win.as_ref().map_or_else(|| g.main_pane(), |w| w.pane());
+                            if !success {
+                                ready.page = None;
+                            }
+                            g.display_ready(&pane, &row, ready);
+                            true
+                        });
+                        return;
+                    }
+                    g.display_ready(&pane, &row, ready);
+                }
                 Ok(Ok(None)) => {
                     if !g.connectivity.network.online() {
                         pane.p.show_status("Offline · This message hasn’t been downloaded");
                     } else {
-                        pane.p.show_status("Loading message…");
+                        pane.show_loading();
                         if let Some(acct) = g.account_of(row.folder_id) {
                             g.engine.send(&acct, thurn_core::sync::Cmd::FetchBody(row.id));
                         }
@@ -533,9 +559,14 @@ spam="off"
         g.show_selected(true);
         wait(|| g.preview.attachments.is_sensitive());
         g.list.go_to(600);
+        #[cfg(target_os = "macos")]
+        assert!(!p.empty.is_visible() && p.subject.text() == "Files");
         wait(|| g.preview.subject.text() == "Previous");
         g.list.go_to(599);
+        #[cfg(not(target_os = "macos"))]
         assert!(g.preview.empty.is_visible());
+        #[cfg(target_os = "macos")]
+        assert!(!g.preview.empty.is_visible() && g.preview.subject.text() == "Previous");
         wait(|| g.preview.empty.text().contains("Offline"));
         assert!(g.preview.empty.is_visible());
         check_invitation_switching(&g);
@@ -580,7 +611,7 @@ spam="off"
                 paths: paths.clone(), cfg: g.cfg(), history: g.contacts.history(),
                 file: Some(image.clone()), row: db.row(200)?.unwrap(), account: "test".into(),
                 choice, cancelled: Arc::default(),
-                #[cfg(feature = "webkit")]
+                #[cfg(has_html_view)]
                 original: true,
             };
             Ok(std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap())
@@ -588,7 +619,7 @@ spam="off"
         assert!(prepare(Choice::Text)?.images.is_empty());
         db.record_malware_scan(200, &store::digest(&image), None)?;
         assert_eq!(prepare(Choice::Text)?.images.len(), 1);
-        #[cfg(feature = "webkit")]
+        #[cfg(has_html_view)]
         {
             let html = prepare(Choice::Html)?;
             assert!(html.page.is_some() && html.images.is_empty());

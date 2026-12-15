@@ -16,6 +16,7 @@ from test_paths import CLI
 CORE = "urn:ietf:params:jmap:core"
 CAL = "urn:ietf:params:jmap:calendars"
 MAIL = "urn:ietf:params:jmap:mail"
+PRINCIPALS = "urn:ietf:params:jmap:principals"
 
 
 class Server(BaseHTTPRequestHandler):
@@ -40,8 +41,12 @@ class Server(BaseHTTPRequestHandler):
         if self.server.supported:
             caps[CAL] = {}
             primary[CAL] = "schedule"
+            caps[PRINCIPALS] = {}
+            primary[PRINCIPALS] = "directory"
         accounts = {key: dict(name=key, isPersonal=True, isReadOnly=self.server.readonly, accountCapabilities={cap: {}})
                     for cap, key in primary.items()}
+        if self.server.shared:
+            accounts["team"] = dict(name="Team", isPersonal=False, isReadOnly=False, accountCapabilities={CAL: {}})
         self.reply(dict(capabilities=caps, accounts=accounts, primaryAccounts=primary, username="test",
                         apiUrl=base+"/api", downloadUrl=base+"/d", uploadUrl=base+"/u",
                         eventSourceUrl=base+"/events", state="session"))
@@ -49,12 +54,43 @@ class Server(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         (method, args, tag), = request["methodCalls"]
+        if args["accountId"] == "directory":
+            assert PRINCIPALS in request["using"]
+            if self.server.no_directory:
+                self.reply({"methodResponses": [["error", {"type": "unknownMethod"}, tag]]})
+                return
+            if method == "Principal/get":
+                result = dict(accountId="directory", list=[dict(id=i, name="Alex", email="alex@example.org",
+                                                               type="individual") for i in args["ids"]])
+            else:
+                assert method == "Principal/query"
+                result = dict(accountId="directory", ids=["person"])
+            self.reply({"methodResponses": [[method, result, tag]]})
+            return
+        if args["accountId"] == "team":
+            assert self.server.shared and CAL in request["using"]
+            result = dict(accountId="team", state="same")
+            if method == "Calendar/get":
+                result["list"] = [dict(id="Work", name="Team calendar", isSubscribed=self.server.subscribed, myRights={"mayWriteOwn": True}),
+                                  dict(id="Other", name="Optional", isSubscribed=False, myRights={"mayReadItems": True})]
+            elif method == "CalendarEvent/get":
+                assert self.server.subscribed
+                result["list"] = [dict(id="series", uid="team", title="Shared event", calendarIds={"Work": True},
+                                       start="2026-10-20T09:00:00", duration="PT30M")] if args["ids"] else []
+            elif method == "CalendarEvent/query":
+                result.update(queryState="same", ids=[] if args.get("position") else ["series"], position=args.get("position", 0))
+            else:
+                raise AssertionError(method)
+            self.reply({"methodResponses": [[method, result, tag]]})
+            return
         assert CAL in request["using"] and args["accountId"] == "schedule"
         s = self.server
         s.calls.append(method)
         result = dict(accountId="schedule", state=str(s.version))
         if method == "Calendar/get":
-            result.update(state=s.books, list=[dict(id=x, name=s.names[x], myRights={"mayWriteAll": x != "Home" or not s.home_readonly}) for x in s.names])
+            result.update(state=s.books, list=[
+                dict(id=x, name=s.names[x], myRights={"mayShare": True, "mayWriteAll": x != "Home" or not s.home_readonly},
+                     shareWith=s.shares) for x in args.get("ids", s.names)])
         elif method == "Calendar/set":
             if "create" in args:
                 s.names["extra"] = args["create"]["calendar"]["name"]
@@ -120,6 +156,9 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
         assert (r.returncode == 0) == success, out
         return out
 
+    server.shared = False
+    server.no_directory = False
+    server.shares = {"person": {"mayReadItems": True}}
     server.names = {"Work":"Work", "Home":"Home"}
     server.books = "books"
     server.home_readonly = False
@@ -144,6 +183,26 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
         "--auth", "token", "--password-cmd", "printf fixture", "--no-test")
     assert "2 events in 2 calendars" in run("calendar", "sync")
     assert "read only" in run("calendar", "list")
+    # IDs and sync states are scoped to each JMAP account. Discover a new
+    # owner even when the primary account is unchanged, then revoke access.
+    server.shared = True
+    server.subscribed = False
+    assert "2 events in 2 calendars" in run("calendar", "sync", "local")
+    server.subscribed = True
+    choices = run("calendar", "browse", "local")
+    assert "Optional [Team] available" in choices and "Team calendar [Team] subscribed" in choices, choices
+    assert "3 events in 3 calendars" in run("calendar", "sync", "local")
+    assert "Shared event" in run("calendar", "show", "team", "--calendar", "Team calendar")
+    assert "Weekly check-in" in run("calendar", "show", "uid-series", "--calendar", "Work")
+    assert "Optional" not in run("calendar", "list")
+    run("calendar", "delete-calendar", "Team calendar", success=False)
+    server.subscribed = False
+    assert "2 events in 2 calendars" in run("calendar", "sync")
+    server.subscribed = True
+    for active in [True, False, True, False]:
+        server.shared = active
+        expected = "3 events in 3 calendars" if active else "2 events in 2 calendars"
+        assert expected in run("calendar", "sync")
     # Simulate a pre-upgrade cache with the right revision but no usable RRULE.
     database = next(Path(home).rglob("thurn.db"))
     state_key = "jmap.calendar.snapshot"
@@ -256,6 +315,9 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
     server.books = "new books"
     run("calendar", "sync")
     assert "read only" not in run("calendar", "list")
+    assert "Alex <alex@example.org> · View Only" in run("calendar", "sharing", "local", "Work")
+    server.no_directory = True
+    assert "person" in run("calendar", "sharing", "local", "Work")
     run("calendar", "add", "Writable series", "2026-10-20 09:00", "--tz", "Europe/Paris",
         "--repeat", "weekly", "--calendar", "Work")
     item = server.events["new"]

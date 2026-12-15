@@ -119,23 +119,34 @@ pub struct Draft {
 }
 
 /// X-Priority / Importance.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(i8)]
 pub enum Priority {
+    Low = -1,
     #[default]
-    Normal,
-    High,
-    Low,
+    Normal = 0,
+    High = 1,
 }
 
 impl Priority {
     pub fn of(raw: &[u8]) -> Self {
         let Some(m) = MessageParser::default().parse_headers(raw) else { return Self::Normal };
-        let x = m.header_raw("X-Priority").map(|v| v.trim().chars().next().unwrap_or('3'));
-        let imp = m.header_raw("Importance").map(|v| v.trim().to_ascii_lowercase());
-        match (x, imp.as_deref()) {
-            (Some('1' | '2'), _) | (_, Some("high")) => Self::High,
-            (Some('4' | '5'), _) | (_, Some("low")) => Self::Low,
-            _ => Self::Normal,
+        Self::from_message(&m)
+    }
+
+    pub(crate) fn from_message(m: &mail_parser::Message<'_>) -> Self {
+        Self::from_fields(m.header_raw("X-Priority"), m.header_raw("Importance"), m.header_raw("Priority"))
+    }
+
+    pub(crate) fn from_fields(x: Option<&str>, importance: Option<&str>, priority: Option<&str>) -> Self {
+        let x = x.and_then(|v| v.trim_start().chars().next());
+        let level = importance.or(priority).unwrap_or_default().trim();
+        if matches!(x, Some('1' | '2')) || level.eq_ignore_ascii_case("high") || level.eq_ignore_ascii_case("urgent") {
+            Self::High
+        } else if matches!(x, Some('4' | '5')) || level.eq_ignore_ascii_case("low") || level.eq_ignore_ascii_case("non-urgent") {
+            Self::Low
+        } else {
+            Self::Normal
         }
     }
 

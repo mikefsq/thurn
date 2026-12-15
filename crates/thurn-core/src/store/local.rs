@@ -407,7 +407,11 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let a = CString::new(from.as_os_str().as_bytes())?;
     let b = CString::new(to.as_os_str().as_bytes())?;
-    if unsafe {
+    // Both APIs atomically fail if the destination already exists.
+    #[cfg(target_os = "macos")]
+    let status = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(target_os = "macos"))]
+    let status = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
             a.as_ptr(),
@@ -415,8 +419,8 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> Result<()> {
             b.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
-    } != 0
-    {
+    };
+    if status != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
@@ -528,6 +532,20 @@ mod tests {
     };
 
     #[test]
+    fn rename_preserves_an_existing_delivery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::write(&from, "original")?;
+        std::fs::write(&to, "delivery")?;
+        let err = rename_new(&from, &to).unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(from)?, "original");
+        assert_eq!(std::fs::read_to_string(to)?, "delivery");
+        Ok(())
+    }
+
+    #[test]
     fn purge_and_relocation_protect_an_existing_archive() -> Result<()> {
         let home = tempfile::tempdir()?;
         let paths = Paths { config_file: home.path().join("config.toml"), data_dir: home.path().join("data") };
@@ -594,7 +612,7 @@ mod tests {
             config_file: home.path().join("config.toml"),
             data_dir: home.path().join("data"),
         };
-        let root = home.path().join("Maildir");
+        let root = home.path().canonicalize()?.join("Maildir");
         maildir::create(&root)?;
         maildir::create(&root.join(".Saved"))?;
         let raw=b"From: Test <person@example.org>\r\nSubject: Archive test\r\nMessage-ID: <test@example.org>\r\n\r\nSearchable fixture body";

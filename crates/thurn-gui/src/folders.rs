@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+mod account_order;
+
 pub const ROLE_CSS: &str = "
 .role-inbox { color: #0a84ff; }
 .role-drafts { color: #9059ff; }
@@ -49,6 +51,7 @@ pub struct FolderPane {
     pub selection: gtk::SingleSelection,
     tree: gtk::TreeListModel,
     root: gio::ListStore,
+    pub account_order: RefCell<Vec<String>>,
     structure: RefCell<Vec<Node>>,
     counts: Rc<RefCell<HashMap<Vec<String>, i64>>>,
     labels: Rc<RefCell<Vec<CountLabels>>>,
@@ -237,7 +240,10 @@ impl FolderPane {
         });
         let view = gtk::ListView::new(Some(selection.clone()), Some(factory));
         view.add_css_class("folders");
-        Self { view, on_drop, on_hover, context, selection, tree, root, children, structure: RefCell::default(), counts, labels }
+        Self {
+            view, on_drop, on_hover, context, selection, tree, root, children, structure: RefCell::default(), counts, labels,
+            account_order: RefCell::default(),
+        }
     }
 
     /// Keys of folded nodes, to remember them.
@@ -276,19 +282,22 @@ impl FolderPane {
         });
         drop(current);
         if *self.structure.borrow() == nodes { return; }
-        *self.structure.borrow_mut() = nodes.clone();
         let mut kids: HashMap<Vec<String>, Vec<Node>> = HashMap::new();
-        let mut top = vec![];
         for n in &nodes {
             // Derive parent keys by removing the final path component.
-            if n.depth == 0 {
-                top.push(n.clone());
-            } else {
+            if n.depth > 0 {
                 let parent = n.key[..n.key.len() - 1].to_vec();
                 kids.entry(parent).or_default().push(n.clone());
             }
         }
+        *self.structure.borrow_mut() = nodes;
         *self.children.borrow_mut() = kids;
+        self.rebuild_roots(collapsed, select);
+    }
+
+    fn rebuild_roots(&self, collapsed: &HashSet<Vec<String>>, select: Option<&Vec<String>>) {
+        let top: Vec<_> = self.structure.borrow().iter().filter(|n| n.depth == 0).cloned().collect();
+        let top = account_order::sorted_roots(top, &self.account_order.borrow());
         let objs: Vec<glib::BoxedAnyObject> = top.into_iter().map(glib::BoxedAnyObject::new).collect();
         self.root.splice(0, self.root.n_items(), &objs);
         // Collapse descendants first so remaining row indices stay valid.

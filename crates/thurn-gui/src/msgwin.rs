@@ -11,7 +11,7 @@ use std::rc::Rc;
 pub struct MessageWindow {
     pub window: gtk::Window,
     preview: preview::Preview,
-    #[cfg(feature = "webkit")]
+    #[cfg(has_html_view)]
     html: crate::htmlview::HtmlView,
     row: Row,
     choice: Cell<thurn_render::Choice>,
@@ -38,8 +38,8 @@ impl MessageWindow {
         window.set_application(gui.window.application().as_ref());
         window.set_transient_for(Some(&gui.window));
         window.set_destroy_with_parent(true);
-        let preview = preview::Preview::new();
-        #[cfg(feature = "webkit")]
+        let preview = preview::Preview::standalone();
+        #[cfg(has_html_view)]
         let html = {
             let g = Rc::downgrade(gui);
             // The container owns the WebView which holds this link callback.
@@ -67,7 +67,7 @@ impl MessageWindow {
         let w = Rc::new(MessageWindow {
             window: window.clone(),
             preview,
-            #[cfg(feature = "webkit")]
+            #[cfg(has_html_view)]
             html,
             row,
             choice: Cell::new(gui.default_view().choice().0),
@@ -141,7 +141,7 @@ impl MessageWindow {
     pub(crate) fn pane(&self) -> Pane<'_> {
         Pane {
             p: &self.preview,
-            #[cfg(feature = "webkit")]
+            #[cfg(has_html_view)]
             html: &self.html,
             original: self.original.get(),
             conversation: self.conversation,
@@ -158,7 +158,7 @@ impl MessageWindow {
             let message_action = name.starts_with("tag-") || matches!(name.as_str(),
                 "reply" | "reply-all" | "reply-list" | "forward" | "browser" | "archive" | "delete" | "junk" |
                 "links" | "source" | "headers" | "print" | "save-messages" |
-                "forward-attached" | "edit-new" | "redirect" | "add-sender" | "toggle-read" | "toggle-flag" |
+                "forward-attached" | "edit-new" | "redirect" | "add-sender" | "toggle-read" | "toggle-flag" | "flag-color" | "set-priority" |
                 "move" | "move-again" | "mute" | "block" | "copy" | "send-again" | "save-attachments" |
                 "export-pdf" | "select-thread" | "open-window" | "open-conversation" | "rule-from-message" | "apply-rules"
             );
@@ -181,6 +181,17 @@ impl MessageWindow {
                 }
                 match name.as_str() {
                     "reply" | "reply-all" | "reply-list" | "forward" => g.compose_for_row(&name, Some(row), &w.pane()),
+                    "flag-color" | "set-priority" => {
+                        if let Some(mark) = crate::marks::parse(&name, arg)
+                            && let Err(e) = g.apply_mark(vec![row], mark)
+                        {
+                            g.set_status(&format!("Could not update message: {e:#}"), true);
+                        }
+                    }
+                    "toggle-flag" => {
+                        let on = row.flags & thurn_core::store::FLAGGED == 0;
+                        g.set_flags(vec![row], thurn_core::store::FLAGGED, on);
+                    }
                     "browser" => g.view_row_in_browser(&row),
                     "archive" => g.act_rows(vec![row], Target::Archive),
                     "delete" => g.act_rows(vec![row], Target::Trash),

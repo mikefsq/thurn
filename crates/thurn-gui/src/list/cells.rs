@@ -1,14 +1,14 @@
 //! Column factories. Keep the widgets and their display state with the
 //! recycled cell, never with all the headers in a folder.
 use super::{ContextFn, Item, Tags, bind_cell, current_model, with_context};
-use gtk::{glib, prelude::*};
+use gtk::{gdk, glib, prelude::*};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
 };
-use thurn_core::{compose::SentAction, store};
+use thurn_core::store;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Style {
@@ -128,34 +128,70 @@ pub(super) fn label_column(
     gtk::ColumnViewColumn::new(Some(title), Some(factory))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Arrow {
-    #[default]
-    Hidden,
-    Marked,
-    Linked,
-}
-
-impl Arrow {
-    fn for_row(row: Option<&store::Row>, action: SentAction) -> Self {
-        let Some(r) = row else { return Self::Hidden };
-        if r.sent_actions & action as u8 != 0 {
-            return Self::Linked;
-        }
-        let marked = match action {
-            SentAction::Reply => r.flags & store::ANSWERED != 0,
-            SentAction::Forward => {
-                r.flags & store::FORWARDED != 0
-                    || r.keywords
-                        .split_whitespace()
-                        .any(|k| k.eq_ignore_ascii_case("$forwarded"))
+pub(super) fn flag_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
+    let factory = gtk::SignalListItemFactory::new();
+    let ctx = ctx.clone();
+    factory.connect_setup(move |_, li| {
+        let li = li.downcast_ref::<gtk::ListItem>().unwrap();
+        let button = gtk::Button::builder().css_classes(["flat", "message-flag"]).build();
+        let icon = gtk::Label::new(None);
+        button.set_child(Some(&icon));
+        button.set_cursor_from_name(Some("pointer"));
+        with_context(&button, li, &ctx);
+        let weak = li.downgrade();
+        button.connect_clicked(move |_| {
+            let Some(item) = weak.upgrade().and_then(|li| li.item()).and_then(|o| super::item_of(&o)) else { return };
+            if let Some(gui) = crate::GUI.with(|g| g.borrow().clone()) {
+                gui.set_flags(vec![item.row.clone()], store::FLAGGED, item.row.flags & store::FLAGGED == 0);
             }
-        };
-        if marked { Self::Marked } else { Self::Hidden }
-    }
+        });
+        li.set_child(Some(&button));
+        bind_cell(li, move |item| {
+            let label = if let Some(i) = item.filter(|i| i.row.flags & store::FLAGGED != 0) {
+                button.add_css_class("marked");
+                let color = i.row.flag_color;
+                icon.set_markup(&format!(r#"<span foreground="{}">⚑</span>"#, crate::marks::color_hex(color)));
+                format!("Remove {} flag", color.name().to_lowercase())
+            } else {
+                button.remove_css_class("marked");
+                icon.set_text("⚐");
+                "Flag message".into()
+            };
+            button.set_tooltip_text(Some(&label));
+            button.update_property(&[gtk::accessible::Property::Label(&label)]);
+        });
+    });
+    gtk::ColumnViewColumn::new(Some("⚐"), Some(factory))
 }
 
 mod status;
+
+// Keep the status ring, unread dots and mailbox colors independent of the UI font.
+const DOT_SIZE: i32 = 8;
+
+fn dot_area() -> gtk::DrawingArea {
+    gtk::DrawingArea::builder()
+        .content_width(DOT_SIZE)
+        .content_height(DOT_SIZE)
+        .valign(gtk::Align::Center)
+        .can_target(false)
+        .build()
+}
+
+pub(super) fn status_title(content: &gtk::Widget) {
+    let Some(group) = content.downcast_ref::<gtk::Box>() else { return };
+    let Some(label) = group.first_child().and_downcast::<gtk::Label>() else { return };
+    let ring = dot_area();
+    ring.set_draw_func(|area, cr, w, h| {
+        cr.set_source_color(&area.color());
+        cr.set_line_width(1.);
+        // Inset the stroke so its outside edge matches the filled dots.
+        cr.arc((w / 2) as f64, (h / 2) as f64, (DOT_SIZE - 1) as f64 / 2., 0., std::f64::consts::TAU);
+        let _ = cr.stroke();
+    });
+    label.set_visible(false);
+    group.insert_child_after(&ring, Some(&label));
+}
 
 pub(super) fn status_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
     status::column(ctx)
@@ -196,11 +232,8 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        let arrow = gtk::Label::builder()
-            .single_line_mode(true)
-            .width_chars(2)
-            .css_classes(["thread-arrow"])
-            .build();
+        let arrow = gtk::Image::new();
+        arrow.add_css_class("thread-arrow");
         let click = gtk::GestureClick::new();
         let selection = selection.clone();
         let weak = li.downgrade();
@@ -221,24 +254,17 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
         with_context(&row, li, &ctx);
         li.set_child(Some(&row));
         let tags = tags.clone();
-        let previous = Cell::new(("", 0));
+        let previous = Cell::new((None, 0));
         bind_cell(li, move |item| {
-            let glyph = match item {
-                Some(i) if i.depth == 0 && i.count > 1 => {
-                    if i.open {
-                        "▾"
-                    } else {
-                        "▸"
-                    }
-                }
-                _ => "",
-            };
+            let glyph = item
+                .filter(|i| i.depth == 0 && i.count > 1)
+                .map(|i| if i.open { "pan-down-symbolic" } else { "pan-end-symbolic" });
             let margin = item
                 .filter(|i| i.depth > 0)
                 .map_or(0, |i| 4 + 10 * i.depth.min(6) as i32);
             let (old_glyph, old_margin) = previous.replace((glyph, margin));
             if glyph != old_glyph {
-                arrow.set_text(glyph);
+                arrow.set_icon_name(glyph);
             }
             if margin != old_margin {
                 arrow.set_margin_start(margin);
@@ -260,23 +286,32 @@ pub(super) fn mailbox_column(
     let (ctx, names) = (ctx.clone(), names.clone());
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        let dot = dot_area();
+        let color = Rc::new(Cell::new(None::<gdk::RGBA>));
+        let paint = color.clone();
+        dot.set_draw_func(move |_, cr, w, h| {
+            if let Some(color) = paint.get() {
+                cr.set_source_color(&color);
+                cr.arc((w / 2) as f64, (h / 2) as f64, DOT_SIZE as f64 / 2., 0., std::f64::consts::TAU);
+                let _ = cr.fill();
+            }
+        });
         let label = TextCell::new(0.0);
-        with_context(&label.widget, li, &ctx);
-        li.set_child(Some(&label.widget));
+        label.widget.set_hexpand(true);
+        row.append(&dot);
+        row.append(&label.widget);
+        with_context(&row, li, &ctx);
+        li.set_child(Some(&row));
         let names = names.clone();
         bind_cell(li, move |item| {
-            let markup = item.and_then(|i| {
-                names.borrow().get(&i.row.folder_id).map(|(name, color)| {
-                    format!(
-                        "<span foreground=\"{color}\">●</span> {}",
-                        glib::markup_escape_text(name)
-                    )
-                })
-            });
-            match markup {
-                Some(text) => label.marked_up(text, Style::default()),
-                None => label.clear(),
+            let names = names.borrow();
+            let mailbox = item.and_then(|i| names.get(&i.row.folder_id));
+            let next = mailbox.and_then(|(_, value)| gdk::RGBA::parse(value).ok());
+            if color.replace(next) != next {
+                dot.queue_draw();
             }
+            label.plain(mailbox.map_or("", |(name, _)| name.as_str()), Style::default());
         });
     });
     gtk::ColumnViewColumn::new(Some("Mailbox"), Some(factory))

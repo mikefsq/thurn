@@ -184,14 +184,12 @@ impl Gui {
                         o.end.strftime(hm())
                     )
                 };
-                let n = gio::Notification::new(&o.summary);
-                n.set_body(Some(&if o.location.is_empty() {
+                let body = if o.location.is_empty() {
                     when
                 } else {
                     format!("{when} · {}", o.location)
-                }));
-                n.set_priority(gio::NotificationPriority::High);
-                app.send_notification(Some(&format!("event-{key:?}")), &n);
+                };
+                crate::notify(&app, &format!("event-{key:?}"), &o.summary, &body, None);
                 self.record_activity(
                     &format!("calendar: alert: {} at {}", o.summary, o.start.strftime(hm())),
                     false,

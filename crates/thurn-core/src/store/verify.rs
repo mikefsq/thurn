@@ -604,6 +604,7 @@ fn convert_locked(
         "DELETE FROM folders WHERE account=?1 AND selectable=0",
         [key],
     )?;
+    s.db.execute("UPDATE message_marks SET account=?2 WHERE account=?1", params![key, new])?;
     s.db.execute(
         "UPDATE sent_actions SET source_account=?2 WHERE source_account=?1",
         params![key, new],
@@ -634,7 +635,8 @@ mod tests {
 
     const RAW: &[u8] = b"From: a@example.org\r\nSubject: Archive this\r\n\r\nFull text";
     fn fixture(pim: bool) -> Result<(tempfile::TempDir, Paths, Store, i64)> {
-        let tmp = tempfile::tempdir()?;
+        // Local archives use canonical paths, including when TMPDIR is a symlink.
+        let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
         let paths = Paths {
             config_file: tmp.path().join("config.toml"),
             data_dir: tmp.path().join("data"),

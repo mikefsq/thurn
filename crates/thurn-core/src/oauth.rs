@@ -137,7 +137,7 @@ fn key(path: &std::path::Path) -> String {
 
 pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
     let path = token_path(acct, paths);
-    path.exists() || crate::secrets::get("oauth", &key(&path)).is_some()
+    path.exists() || crate::secrets::contains("oauth", &key(&path))
 }
 
 /// Store the token in the keyring and remove its file after success. Fall back to a private file.
@@ -162,7 +162,7 @@ pub fn kept_where(acct: &Account, paths: &Paths) -> String {
     let path = token_path(acct, paths);
     if path.exists() {
         format!("{} (private, unencrypted file)", path.display())
-    } else if crate::secrets::get("oauth", &key(&path)).is_some() {
+    } else if crate::secrets::contains("oauth", &key(&path)) {
         "the keyring".into()
     } else {
         "nowhere".into()
@@ -175,7 +175,7 @@ fn load(path: &PathBuf) -> Result<Token> {
     let data = match std::fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let Some(text) = crate::secrets::get("oauth", &key(path)) else { return Err(e.into()) };
+            let Some(text) = crate::secrets::lookup("oauth", &key(path))? else { return Err(e.into()) };
             return Ok(serde_json::from_str(&text)?);
         }
         Err(e) => return Err(e.into()),
