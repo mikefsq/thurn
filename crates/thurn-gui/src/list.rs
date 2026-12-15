@@ -1622,42 +1622,44 @@ mod tests {
         let from = list.column("from").unwrap();
         let mailbox = list.column("mailbox").unwrap();
         let adj = list.view.hadjustment().unwrap();
-        let settle = || {
+        // Column fitting runs on idle after GTK allocates the viewport.
+        let settle = |ready: &dyn Fn() -> bool| {
             let ctx = glib::MainContext::default();
-            let end = std::time::Instant::now() + std::time::Duration::from_millis(180);
-            while std::time::Instant::now() < end {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
                 ctx.iteration(false);
+                let total: i32 = list.columns.iter().filter(|(_, c)| c.is_visible()).map(|(_, c)| c.fixed_width()).sum();
+                let width = list.view.width();
+                if width > 0 && total == width && adj.page_size() > 0.0 && adj.upper() == adj.page_size() && ready() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end,
+                    "columns {total}, view {width}, adjustment {}/{}, subject {}, from {}",
+                    adj.page_size(), adj.upper(), subject.fixed_width(), from.fixed_width());
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let total: i32 = list.columns.iter().filter(|(_, c)| c.is_visible()).map(|(_, c)| c.fixed_width()).sum();
-            assert_eq!(total, list.view.width());
-            assert_eq!(adj.upper(), adj.page_size());
         };
         win.present();
-        settle();
+        settle(&|| true);
         let wide = [subject.fixed_width(), from.fixed_width()];
-        win.set_default_size(810, 300);
-        settle();
-        assert!(subject.fixed_width() < wide[0] && from.fixed_width() < wide[1]);
+        // Shrink the pane directly. Windows can ignore a change to the
+        // default window size after the window has been presented.
+        pane.set_margin_end(290);
+        settle(&|| subject.fixed_width() < wide[0] && from.fixed_width() < wide[1]);
         let narrow = subject.fixed_width();
         mailbox.set_visible(false);
-        settle();
-        assert!(subject.fixed_width() > narrow);
+        settle(&|| subject.fixed_width() > narrow);
         mailbox.set_fixed_width(110);
         mailbox.set_visible(true);
-        settle();
+        settle(&|| true);
         subject.set_fixed_width(170);
-        settle();
-        assert_eq!(subject.fixed_width(), 170);
+        settle(&|| subject.fixed_width() == 170);
         let other = from.fixed_width();
         from.set_visible(false);
-        settle();
-        assert_eq!(subject.fixed_width(), 170 + other);
+        settle(&|| subject.fixed_width() == 170 + other);
         assert_eq!(list.preferred_width("subject", subject), 170);
         from.set_visible(true);
-        settle();
-        assert_eq!(subject.fixed_width(), 170);
-        assert_eq!(from.fixed_width(), other);
+        settle(&|| subject.fixed_width() == 170 && from.fixed_width() == other);
         win.close();
     }
 
@@ -1991,8 +1993,12 @@ mod tests {
             assert!(list.lines().line(1).unwrap().open);
             assert!((adj.value() - before - height).abs() < 2.0, "{before} + {height} vs {}", adj.value());
         }
+        // Detach the paged model before deleting its SQLite files. GTK can
+        // keep the view alive after close, and Windows locks open files.
+        list.switch_view(None, false);
         win.close();
-        drop((writer, list));
+        scroll.set_child(gtk::Widget::NONE);
+        drop((writer, list, win, scroll));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

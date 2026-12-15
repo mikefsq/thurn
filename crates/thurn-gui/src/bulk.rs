@@ -284,19 +284,20 @@ impl Gui {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires a display and an empty THURN_HOME"]
+#[ignore = "requires a display and a new or empty THURN_HOME"]
 fn bulk_local_maildir() -> anyhow::Result<()> {
     let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
-    assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+    assert!(home.is_absolute() && (!home.try_exists()? || home.read_dir()?.next().is_none()));
     let paths = Paths::discover()?;
     assert_eq!(paths.config_file, home.join("config.toml"));
     let dir = home.join("Maildir");
     thurn_core::maildir::create(&dir)?;
     let n = BATCH * 2 + 1;
     for i in 0..n {
-        let flags = if i < BATCH { "F" } else { "" };
+        let flags = if i < BATCH { store::FLAGGED } else { 0 };
+        let entry = thurn_core::maildir::Entry::parse("cur", &i.to_string()).with_flags(flags);
         std::fs::write(
-            dir.join(format!("cur/{i}:2,{flags}")),
+            dir.join(entry.rel()),
             format!(
                 "From: Fixture <test@example.org>\r\nMessage-ID: <{i}@example.org>\r\nSubject: Test {i}\r\n\r\nBody {i}"
             ),

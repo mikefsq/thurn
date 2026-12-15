@@ -27,6 +27,13 @@ cargo check --locked "${packages[@]}" --all-targets
 bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/debug"
 export PATH="$PWD/$CARGO_TARGET_DIR/debug:$PATH"
 cargo test --locked "${packages[@]}" --no-fail-fast
+# Run GTK tests in separate processes so each owns the GTK main thread.
+for test_name in bulk::bulk_local_maildir \
+    list::tests::flexible_columns_fit_the_visible_pane \
+    list::tests::paged_swaps_and_deltas_keep_live_rows; do
+    THURN_HOME="$(cygpath -aw "$profile/${test_name##*::}")" GSK_RENDERER=cairo \
+        cargo test --locked -p thurn-gui "$test_name" -- --ignored --exact
+done
 # Fail if the native renderer silently falls back to text.
 GSK_RENDERER=cairo cargo test --locked -p thurn-gui htmlview::tests::webview2_reader -- --ignored --exact
 for TZ in UTC America/New_York Europe/Berlin; do
