@@ -871,6 +871,15 @@ fn watch_events(own: Vec<(std::path::PathBuf, UnboundedSender<Kick>)>) -> Result
             // After cur/ or new/ the remaining component is a message filename.
             let staged = relative.iter().take_while(|c| *c != "cur" && *c != "new").any(|c| c == "tmp");
             if staged { continue; }
+            // Windows reports FILE_ACTION_MODIFIED on cur/new and their
+            // ancestors during delivery. Keep in-place message edits and
+            // let the create, rename and remove events track membership.
+            if cfg!(windows)
+                && matches!(ev.kind, EventKind::Modify(ModifyKind::Any))
+                && !relative.parent().is_some_and(|d| d.ends_with("cur") || d.ends_with("new"))
+            {
+                continue;
+            }
             // Ignore only the destination of our own publication. A move out
             // of cur/new, flag rename or deletion must still trigger a scan.
             let published = match ev.kind {

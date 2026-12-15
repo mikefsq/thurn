@@ -114,6 +114,8 @@ async fn watcher_detects_delivery_under_tmp() -> Result<()> {
     let account = ctx.acct.name.clone();
     let folder = paths.mail().join(maildir::folder_dir(&account, "Lists/Work", Some("/")));
     maildir::create(&folder)?;
+    let existing = folder.join("new/cur");
+    std::fs::write(&existing, b"original")?;
     let mut cfg: Config = toml::from_str("")?;
     cfg.accounts.push(ctx.acct);
     let (kick, mut kicks) = unbounded_channel();
@@ -127,7 +129,13 @@ async fn watcher_detects_delivery_under_tmp() -> Result<()> {
     maildir::deliver_download(&folder, &second, b"download", Some(&path))?;
     assert!(tokio::time::timeout(Duration::from_millis(200), kicks.recv()).await.is_err(),
             "our own downloads woke the watcher");
-    // An external edit of that same file must still wake it immediately.
+
+    // A message named "cur" must still report in-place edits.
+    std::fs::write(&existing, b"external edit")?;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(3), kicks.recv()).await?, Some(Kick::Local));
+    while tokio::time::timeout(Duration::from_millis(100), kicks.recv()).await.is_ok() {}
+
+    // External flag changes to a fresh download must wake the watcher immediately.
     maildir::rename(&folder, &entry, &entry.with_flags(store::SEEN))?;
     assert_eq!(tokio::time::timeout(Duration::from_secs(3), kicks.recv()).await?, Some(Kick::Local));
     while tokio::time::timeout(Duration::from_millis(100), kicks.recv()).await.is_ok() {}
