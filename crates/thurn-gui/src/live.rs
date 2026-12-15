@@ -359,7 +359,7 @@ password="unused"
         let js = |view: &webkit6::WebView, script: &str| {
             glib::MainContext::default().block_on(view.evaluate_javascript_future(script, None, None)).unwrap().to_str().to_string()
         };
-        wait(|| [&g.preview, w.pane().p].iter().all(|p| p.stack.visible_child_name().as_deref() == Some("html"))
+        wait(|| [&g.preview, w.pane().p].iter().all(|p| !p.holding_content() && p.stack.visible_child_name().as_deref() == Some("html"))
             && views.iter().all(|v| !v.is_loading()) && g.pane_bg.get().is_some());
         for view in &views {
             js(view, "window.scrollTo(0, 120); window.testPage = true");
@@ -416,43 +416,40 @@ password="unused"
         let (_app, g, db, folder, _) = test_mailboxes()?;
         g.window.set_opacity(1.0);
         for (uid, name) in [(100, "First"), (101, "Second")] {
-            let raw = format!("Subject: {name}\r\nContent-Type: text/html\r\n\r\n<p>{name} body</p>");
+            let raw = format!("Subject: {name}\r\nContent-Type: text/html\r\n\r\n<style>body{{background:#ff00ff}}</style><p>{name} body</p>");
             db.store_body(folder, uid, raw.as_bytes())?;
         }
         wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
         g.list.go_to(100);
         let view = g.html.view();
         let p = &g.preview;
-        // Mapping and finishing the load can both precede WebKit's first frame.
         let painted = gtk::WidgetPaintable::new(Some(&view));
-        wait(|| {
-            if p.subject.text() != "First" || !view.is_mapped() || view.width() <= 0 {
-                return false;
-            }
-            let snap = gtk::Snapshot::new();
-            painted.current_image().snapshot(&snap, view.width() as f64, view.height() as f64);
-            snap.to_node().is_some()
-        });
-        let held = Rc::new(Cell::new(None));
+        wait(|| p.subject.text() == "First" && view.is_mapped() && view.width() > 0);
+        // Even at load completion the header must still describe the covered page.
+        let held = Rc::new(Cell::new(false));
         let (observed, weak) = (held.clone(), Rc::downgrade(&g));
-        let handler = view.connect_load_changed(move |v, event| {
-            if event == webkit6::LoadEvent::Started && let Some(g) = weak.upgrade() {
+        let handler = view.connect_load_changed(move |_, event| {
+            if event == webkit6::LoadEvent::Finished && let Some(g) = weak.upgrade() {
                 let p = &g.preview;
-                let frame = g.html.widget.last_child().and_downcast::<gtk::Picture>()
-                    .filter(|picture| picture.is_visible()).and_then(|picture| picture.paintable());
-                let snap = gtk::Snapshot::new();
-                if let Some(frame) = frame {
-                    frame.snapshot(&snap, v.width() as f64, v.height() as f64);
-                }
-                observed.set(Some((p.holding_content(), p.empty.is_visible(), p.subject.text() == "First", snap.to_node().is_some())));
+                observed.set(p.holding_content() && !p.empty.is_visible() && p.subject.text() == "First");
             }
         });
         g.apply_default_view(DefaultView::Original);
         g.list.go_to(101);
         wait(|| p.subject.text() == "Second");
         view.disconnect(handler);
-        assert_eq!(held.get(), Some((true, false, true, true)));
-        assert!(!p.empty.is_visible() && !p.holding_content() && view.opacity() == 1.0);
+        assert!(held.get());
+        assert!(!p.empty.is_visible() && !p.holding_content());
+        // Inspect the frame already painted when the subject changed, without
+        // waiting for another event loop iteration or asking the DOM to render.
+        let snap = gtk::Snapshot::new();
+        painted.current_image().snapshot(&snap, view.width() as f64, view.height() as f64);
+        let node = snap.to_node().expect("HTML frame");
+        let renderer = g.window.native().unwrap().renderer().unwrap();
+        let tex = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(2., 2., 1., 1.)));
+        let mut pixel = [0u8; 4];
+        tex.download(&mut pixel, 4);
+        assert_eq!(pixel, [255, 0, 255, 255], "second body should already be painted");
         let body = glib::MainContext::default().block_on(view.evaluate_javascript_future("document.body.innerText", None, None))?;
         assert_eq!(body.to_str().trim(), "Second body");
         g.window.close();

@@ -1250,7 +1250,7 @@ impl Gui {
             lines.push((thurn_core::crypto::Tone::Warn, "Opened from a file: not checked like your mail".into()));
         }
         if row.id >= 0 && !matches!(ready.special.as_deref(), Some("sent" | "drafts" | "outbox"))
-            && ready.checks.as_ref().map_or(true, |report| report.needs_dmarc_notice())
+            && ready.missing_dmarc
         {
             lines.push((thurn_core::crypto::Tone::Warn, "No trusted DMARC result is available for this message.".into()));
         }
@@ -1308,13 +1308,6 @@ impl Gui {
             });
         }
         self.set_invite(p, self.account_of(row.folder_id), ready.invite);
-        p.sender.set_text(&ready.name);
-        p.sender.set_tooltip_text(Some(&ready.name));
-        p.address.set_text(&ready.email);
-        p.address.set_tooltip_text(Some(&ready.email));
-        p.to.set_text(&ready.to);
-        p.date.set_text(&full_date(row.date));
-        p.subject.set_text(&ready.subject);
         let s = ready.body;
         let webkit_html = cfg!(has_html_view) && ready.has_html;
         p.text_btn.set_visible(s.both);
@@ -1354,6 +1347,14 @@ impl Gui {
         if pane.conversation {
             self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
         }
+        // Publish the header only after the matching body has been installed.
+        p.sender.set_text(&ready.name);
+        p.sender.set_tooltip_text(Some(&ready.name));
+        p.address.set_text(&ready.email);
+        p.address.set_tooltip_text(Some(&ready.email));
+        p.to.set_text(&ready.to);
+        p.date.set_text(&full_date(row.date));
+        p.subject.set_text(&ready.subject);
         p.show_content();
         if std::ptr::eq(p, &self.preview) && p.arm_read.replace(false) && row.flags & store::SEEN == 0 {
             self.shown_at.set(Some(Instant::now()));

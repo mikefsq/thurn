@@ -2171,6 +2171,7 @@ impl CalendarWin {
                 Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                 r => {
                     me.reload();
+                    if let Some(g) = me.gui() { g.refresh_invitations(); }
                     match r {
                         Ok(Ok(msg)) => me.status.set_text(&msg),
                         Ok(Err(e)) => {
@@ -2218,7 +2219,7 @@ impl CalendarWin {
     }
 
     fn open(self: &Rc<Self>, o: &Occurrence, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
-        let Some(obj) = self.objects.borrow().iter().find(|x| x.url == o.url).cloned() else { return };
+        let Some(obj) = self.objects.borrow().iter().find(|x| x.calendar == o.calendar && x.url == o.url).cloned() else { return };
         // Show the event's own local time alongside the editor's zone selector.
         let tzv = o.tzid.as_deref().map(cal::zone).unwrap_or(self.tz.get());
         let (s, e) = (o.start.in_zone(tzv), o.end.in_zone(tzv));
@@ -3166,6 +3167,26 @@ fn describe(o: &Occurrence) -> String {
 }
 
 impl Gui {
+    pub(crate) fn show_calendar_invitation(self: &Rc<Self>, calendar: i64, id: i64, inv: &invite::Invite) {
+        let already_open = self.calwin.borrow().is_some();
+        let win = self.calendar_window();
+        if already_open { win.reload(); }
+        let event = win.objects.borrow().iter().find(|o| o.calendar == calendar && o.id == id)
+            .and_then(|o| invite::saved_occurrence(inv, o, win.tz.get()));
+        let Some(event) = event else {
+            win.status.set_text("This event is no longer available in the selected calendar.");
+            self.refresh_invitations();
+            return;
+        };
+        if win.hidden.borrow_mut().remove(&calendar) { win.fill_side(); }
+        win.search.set_text("");
+        win.anchor.set(event.start.date());
+        if win.view.get() == View::Year { win.view.set(View::Day); }
+        win.redraw();
+        let rect = gtk::gdk::Rectangle::new(win.body.width() / 2, 40, 1, 1);
+        win.open(&event, win.body.upcast_ref(), rect);
+    }
+
     pub(crate) fn calendar_window(self: &Rc<Self>) -> Rc<CalendarWin> {
         if let Some(w) = self.calwin.borrow().as_ref() {
             w.window.present();
@@ -3622,6 +3643,7 @@ impl Gui {
                             win.reload();
                             win.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
                         }
+                        g.refresh_invitations();
                         g.ask_elsewhere(elsewhere);
                     }
                     glib::ControlFlow::Break

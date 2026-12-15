@@ -186,23 +186,70 @@ pub fn recipient(cfg: &Config, msg_account: &str, raw: &[u8], inv: &Invite) -> R
     crate::compose::choose_identity(cfg, msg_account, &crate::compose::delivered_to(&msg))
 }
 
+fn associated(cfg: &Config, cal: &Calendar, account: &str) -> bool {
+    cfg.calendar_usable_for(account, &cal.account) && !cal.delegated && !cal.is_subscription() && cal.has_events()
+}
+
 /// A destination must belong to the receiving account or be associated with it.
 pub fn eligible(cfg: &Config, cal: &Calendar, account: &str) -> bool {
-    cfg.calendar_usable_for(account, &cal.account) && !cal.readonly && !cal.delegated && !cal.is_subscription() && cal.has_events()
+    !cal.readonly && associated(cfg, cal, account)
+}
+
+fn copies(store: &Store, cal: &Calendar, uid: &str) -> Result<Vec<Object>> {
+    let mut found = Vec::new();
+    if !uid.is_empty() {
+        calendar::visit_objects(store, Some(cal.id), |object| {
+            if object.ical.children_named("VEVENT").any(|e| e.text("UID") == uid) {
+                found.push(object);
+            }
+        })?;
+    }
+    Ok(found)
+}
+
+/// A saved invitation can be viewed even when its calendar isn't writable.
+/// Never offer to add an event there or to an unrelated account.
+pub fn destinations(cfg: &Config, store: &Store, account: &str, uid: &str) -> Result<Vec<(Calendar, Option<Object>)>> {
+    let mut result = Vec::new();
+    for cal in calendar::visible_calendars(store, cfg)?.into_iter().filter(|c| associated(cfg, c, account)) {
+        let saved = copies(store, &cal, uid)?;
+        if saved.is_empty() && !cal.readonly {
+            result.push((cal, None));
+        } else {
+            result.extend(saved.into_iter().map(|o| (cal.clone(), Some(o))));
+        }
+    }
+    Ok(result)
 }
 
 /// All writable, owned copies in the receiving account's calendars. Keep duplicate UIDs visible to the caller.
 pub fn existing(cfg: &Config, store: &Store, account: &str, uid: &str) -> Result<Vec<(Object, Calendar)>> {
-    let calendars = calendar::visible_calendars(store, cfg)?;
     let mut found = Vec::new();
-    for cal in calendars.into_iter().filter(|c| eligible(cfg, c, account)) {
-        for object in calendar::objects_in(store, Some(cal.id))? {
-            if !uid.is_empty() && object.ical.children_named("VEVENT").any(|e| e.text("UID") == uid) {
-                found.push((object, cal.clone()));
-            }
-        }
+    for cal in calendar::visible_calendars(store, cfg)?.into_iter().filter(|c| eligible(cfg, c, account)) {
+        found.extend(copies(store, &cal, uid)?.into_iter().map(|o| (o, cal.clone())));
     }
     Ok(found)
+}
+
+/// Resolve the stored occurrence, including an exception moved from its original slot.
+/// Never populate the editor from the email itself.
+pub fn saved_occurrence(inv: &Invite, object: &Object, tz: Tz) -> Option<calendar::Occurrence> {
+    if inv.ical.children_named("VEVENT").any(|e| e.get("RECURRENCE-ID").is_none()) {
+        return calendar::series_master(object, &inv.uid, tz);
+    }
+    let key = instance_of(inv.ical.children_named("VEVENT").next()?)?;
+    let time = object.ical.children_named("VEVENT")
+        .find(|e| e.text("UID") == inv.uid && instance_of(e) == Some(key))
+        .and_then(|e| e.get("DTSTART")).and_then(calendar::when_of).unwrap_or(key);
+    let at = tz.display(Timestamp::from_second(time).ok()?);
+    let pad = SignedDuration::from_hours(48);
+    calendar::occurrences(std::slice::from_ref(object), at.checked_sub(pad)?, at.checked_add(pad)?)
+        .into_iter().find(|o| o.uid == inv.uid && o.instance == Some(key))
+}
+
+/// Keep explicit updates available for newer revisions on user-managed calendars.
+pub fn can_update(inv: &Invite, cal: &Calendar, object: &Object) -> bool {
+    !cal.readonly && !crate::graph_calendar::is_graph(cal) && current_revision(inv, object, true).unwrap_or(false)
 }
 
 fn selected_event(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64) -> Result<(Object, Calendar)> {
@@ -258,12 +305,23 @@ fn set_partstat_where(root: &mut Component, me: &str, partstat: &str, which: imp
 /// the organizer a reply from that identity.
 #[allow(clippy::too_many_arguments)]
 pub async fn accept_into(cfg: &Config, paths: &Paths, inv: &Invite, mail_account: &str, me: &Addr, target: &Calendar, partstat: Option<&str>, comment: &str) -> Result<String> {
-    accept_into_as(cfg, paths, inv, mail_account, me, target, partstat, comment, None).await
+    accept_into_as(cfg, paths, inv, mail_account, me, target, partstat, comment, Save::Manual).await
 }
 
-/// `auto`: applied by auto-apply (from this invitation file).
+/// Recheck the displayed action against the latest calendar state before writing.
+pub async fn save_from_preview(cfg: &Config, paths: &Paths, inv: &Invite, mail_account: &str, me: &Addr, target: &Calendar, saved: Option<i64>) -> Result<String> {
+    accept_into_as(cfg, paths, inv, mail_account, me, target, None, "", Save::Preview(saved)).await
+}
+
+#[derive(Clone, Copy)]
+enum Save<'a> {
+    Manual,
+    Preview(Option<i64>),
+    Automatic(&'a str, &'a Object),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account: &str, me: &Addr, target: &Calendar, partstat: Option<&str>, comment: &str, auto: Option<(&str, &Object)>) -> Result<String> {
+async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account: &str, me: &Addr, target: &Calendar, partstat: Option<&str>, comment: &str, save: Save<'_>) -> Result<String> {
     let mut root = inv.ical.clone();
     root.remove("METHOD");
     for ev in root.children.iter_mut().filter(|c| c.name == "VEVENT") {
@@ -288,7 +346,12 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
         anyhow::ensure!(inv.attendees.iter().any(|p| p.email.eq_ignore_ascii_case(&me.email))
             && cfg.account(mail_account)?.is_me(&me.email), "No matching invited mail identity");
     }
-    if let Some((_, verified)) = auto {
+    if let Save::Preview(expected) = save {
+        anyhow::ensure!(expected == matched.as_ref().map(|(o, _)| o.id)
+            && matched.as_ref().is_none_or(|(o, c)| can_update(inv, c, o)),
+            "This calendar changed. Check the invitation again.");
+    }
+    if let Save::Automatic(_, verified) = save {
         anyhow::ensure!(matches.len() == 1 && matched.as_ref().is_some_and(|(o, _)|
             o.id == verified.id && o.url == verified.url && o.etag == verified.etag && o.ical == verified.ical),
             "The event changed during auto-apply. Retry after sync.");
@@ -356,7 +419,7 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
             store.set_answered(&inv.uid, instance_of(ev).unwrap_or(0), &me.email, &ps)?;
         }
     }
-    log_applied(paths, inv, mail_account, auto.map(|(file, _)| file), &what);
+    log_applied(paths, inv, mail_account, match save { Save::Automatic(file, _) => Some(file), _ => None }, &what);
     if let Some(ps) = partstat {
         let which = inv.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| inv.ical.children_named("VEVENT").next()).and_then(instance_of);
         reply(cfg, paths, mail_account, me, &inv.ical, ps, which, comment).await?;
@@ -1456,7 +1519,7 @@ async fn apply_one(cfg: &Config, paths: &Paths, inv: &Invite, file: &str, source
             log_applied(paths, inv, &account, Some(file), &done);
             Some(done)
         }
-        "REQUEST" if from_organizer && current_revision(inv, o, true)? => Some(accept_into_as(cfg, paths, inv, &account, &me, &c, None, "", Some((file, o))).await?),
+        "REQUEST" if from_organizer && current_revision(inv, o, true)? => Some(accept_into_as(cfg, paths, inv, &account, &me, &c, None, "", Save::Automatic(file, o)).await?),
         _ => None,
     })
 }
@@ -1689,6 +1752,49 @@ mod tests {
         inv.receiving_account = "b".into();
         assert!(selected_event(&cfg, &paths, &inv, alone).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn preview_distinguishes_saved_copies_and_never_overwrites_a_late_arrival() -> Result<()> {
+        let (cfg, paths, store) = two_accounts("destinations");
+        let id = store.upsert_calendar("a", "/mine", "Mine", "", false, false)?;
+        let other = store.upsert_calendar("b", "/other", "Other", "", false, false)?;
+        let shared = store.upsert_calendar("standalone", "/shared", "Shared", "", true, false)?;
+        let mut inv = parse(REQ).unwrap();
+        inv.receiving_account = "a".into();
+        store.put_event(other, "copy", "1", REQ)?;
+        store.put_event(id, "different", "1", &REQ.replace("UID:inv1", "UID:other"))?;
+        let targets = destinations(&cfg, &store, "a", &inv.uid)?;
+        assert!(matches!(targets.as_slice(), [(c, None)] if c.id == id));
+        store.put_event(shared, "copy", "1", REQ)?;
+        store.put_event(id, "copy", "1", &REQ.replace("Board meeting", "Saved title"))?;
+        let targets = destinations(&cfg, &store, "a", &inv.uid)?;
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|(c, o)| (c.id == id || c.id == shared) && o.is_some()));
+        let (cal, obj) = targets.iter().find(|(c, _)| c.id == id).unwrap();
+        let obj = obj.as_ref().unwrap();
+        assert_eq!(saved_occurrence(&inv, obj, Tz::UTC).unwrap().summary, "Saved title");
+        assert!(!can_update(&inv, cal, obj));
+        let me = Addr { name: None, email: "me@a.example".into() };
+        let err = crate::send::block_on(save_from_preview(&cfg, &paths, &inv, "a", &me, cal, None)).unwrap_err();
+        assert!(err.to_string().contains("calendar changed"));
+        let newer = parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:1")).unwrap();
+        assert!(can_update(&newer, cal, obj));
+        Ok(())
+    }
+
+    #[test]
+    fn opens_the_rescheduled_occurrence_by_its_original_slot() {
+        let master = REQ.replace("SUMMARY:Board meeting", "RRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Board meeting");
+        let moved = REQ.replace("DTSTART:", "RECURRENCE-ID:20261217T220000Z\r\nDTSTART:")
+            .replace("20261210", "20261219").replace("Board meeting", "Moved");
+        let inv = parse(&moved).unwrap();
+        let mut ical = calendar::parse_ical(&master).unwrap();
+        ical.children.push(inv.ical.children_named("VEVENT").next().unwrap().clone());
+        let object = Object { id: 1, calendar: 1, url: String::new(), etag: String::new(), ical };
+        let occ = saved_occurrence(&inv, &object, Tz::UTC).unwrap();
+        assert_eq!(occ.summary, "Moved");
+        assert_eq!(occ.start, inv.start.unwrap());
     }
 
     #[test]

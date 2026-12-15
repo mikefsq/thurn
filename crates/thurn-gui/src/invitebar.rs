@@ -7,7 +7,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use thurn_core::calendar::{self as cal, Calendar};
 use thurn_core::invite::{self, Invite};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 thread_local! {
@@ -26,6 +26,15 @@ fn when(inv: &Invite) -> String {
     }
 }
 
+struct Request {
+    inv: Invite,
+    account: String,
+    me: Option<(String, thurn_core::compose::Addr)>,
+    preferred: Cell<Option<i64>>,
+}
+
+type Destination = (Calendar, Option<cal::Object>);
+
 /// Allocate only when this preview first displays an invitation.
 pub(crate) struct Controls {
     head: gtk::Label,
@@ -36,6 +45,8 @@ pub(crate) struct Controls {
     comment: gtk::Entry,
     note: gtk::Label,
     choices: gtk::Box,
+    request: RefCell<Option<Rc<Request>>>,
+    changed: RefCell<Option<glib::SignalHandlerId>>,
 }
 
 impl Controls {
@@ -56,10 +67,12 @@ impl Controls {
         root.append(&row);
         root.append(&note);
         root.append(&choices);
-        Self { head, row, which, primary, secondary, comment, note, choices }
+        Self { head, row, which, primary, secondary, comment, note, choices, request: RefCell::default(), changed: RefCell::default() }
     }
 
     fn clear(&self) {
+        self.request.take();
+        if let Some(id) = self.changed.take() { self.which.disconnect(id); }
         for action in [&self.primary, &self.secondary] {
             action.reset();
             action.button.set_tooltip_text(None);
@@ -142,11 +155,17 @@ impl Gui {
             b.append(&row);
             return;
         }
+        if !matches!(inv.method.as_str(), "COUNTER" | "DECLINECOUNTER" | "REPLY" | "CANCEL") {
+            let me = invite::recipient(&self.cfg(), account, raw, &inv).ok();
+            let request = Rc::new(Request { inv, account: account.to_owned(), me, preferred: Cell::new(None) });
+            self.show_request(controls, request);
+            return;
+        }
         let matches = match invite::existing(&self.pim_config(), &self.store, account, &inv.uid) {
             Ok(list) => list,
             Err(e) => { head.set_text(&format!("Calendar lookup failed: {e}")); return; }
         };
-        if matches.len() > 1 && selected.is_none() && !matches!(inv.method.as_str(), "REQUEST" | "PUBLISH" | "") {
+        if matches.len() > 1 && selected.is_none() {
             head.set_text("Choose the calendar for this invitation.");
             b.set_visible(true);
             let raw: Rc<[u8]> = raw.into();
@@ -170,9 +189,7 @@ impl Gui {
             head.set_text(message);
             return;
         }
-        let account = account.to_owned();
         let what = glib::markup_escape_text(&inv.summary);
-        let place = if inv.location.is_empty() { String::new() } else { format!(" · {}", glib::markup_escape_text(&inv.location)) };
         let org = inv.organizer.as_ref().map(|o| o.name.clone().unwrap_or(o.email.clone())).unwrap_or_default();
         let comment = inv.ical.children_named("VEVENT").next().map(|e| e.text("COMMENT")).unwrap_or_default();
         let said = if comment.trim().is_empty() { String::new() } else { format!("\n“{}”", glib::markup_escape_text(comment.trim())) };
@@ -252,70 +269,122 @@ impl Gui {
                     None => note.set_text("Event not found in your calendars."),
                 }
             }
-            _ => {
-                let from = if org.is_empty() { String::new() } else { format!(" from <b>{}</b>", glib::markup_escape_text(&org)) };
-                let kind = if inv.method == "REQUEST" { "Invitation" } else { "Event" };
-                head.set_markup(&format!("{kind}{from}: <b>{what}</b> — {}{place}{}", when(&inv), if inv.recurring { " (repeats)" } else { "" }));
-                let me = invite::recipient(&self.cfg(), &account, raw, &inv).ok();
-                // Only writable event calendars can receive an invitation.
-                let cals: Vec<Calendar> = cal::visible_calendars(&self.store, &self.pim_config()).unwrap_or_default().into_iter().filter(|c| invite::eligible(&self.cfg(), c, &account)).collect();
-                if cals.is_empty() {
-                    note.set_text("Turn on calendars (Account Settings → Calendar) to add it.");
-                } else {
-                    let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, self.account_label(&c.account))).collect();
-                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                    let which = controls.which.clone();
-                    which.set_model(Some(&gtk::StringList::new(&refs)));
-                    which.set_selected(0);
-                    which.set_visible(true);
-                    // Prefer the event’s current calendar, then the recipient identity’s calendar, then the last selection.
-                    let for_me = me.as_ref().and_then(|(a, m)| self.cfg().account(a).ok()?.identity(&m.email)?.calendar.clone()).and_then(|want| {
-                        cals.iter().find(|c| format!("{}/{}", c.account, c.name) == want).or_else(|| cals.iter().find(|c| c.name == want)).map(|c| c.id)
-                    });
-                    let pick = existing.as_ref().map(|(_, c)| c.id).or(for_me).unwrap_or(LAST_CAL.with(Cell::get));
-                    if let Some(i) = cals.iter().position(|c| c.id == pick) {
-                        which.set_selected(i as u32);
-                    }
-                    which.set_tooltip_text(Some("Destination calendar"));
-                    let add = controls.primary.show("Add to Calendar");
-                    add.set_tooltip_text(Some("Save to the selected calendar without sending a response"));
-                    let (gui, invitation, received, identity) = (Rc::downgrade(self), inv.clone(), account.clone(), me.clone());
-                    controls.primary.bind(move |_| {
-                        let Some(g) = gui.upgrade() else { return };
-                        let Some(target) = cals.get(which.selected() as usize).cloned() else { return };
-                        LAST_CAL.with(|c| c.set(target.id));
-                        let (mail, from) = identity.clone().unwrap_or_else(|| (received.clone(), thurn_core::compose::Addr { name: None, email: String::new() }));
-                        let inv = invitation.clone();
-                        g.invite_job("Adding to the calendar", move |cfg, paths| {
-                            thurn_core::send::block_on(invite::accept_into(&cfg, &paths, &inv, &mail, &from, &target, None, ""))
-                        });
-                    });
-                    let mut lines = vec![];
-                    if let Some((_, c)) = &existing {
-                        let mine = me.as_ref().and_then(|(_, m)| inv.attendees.iter().find(|a| a.email.eq_ignore_ascii_case(&m.email)));
-                        let now = existing
-                            .as_ref()
-                            .and_then(|(o, _)| {
-                                let (_, people) = invite::people(o.ical.children_named("VEVENT").next()?);
-                                people.into_iter().find(|p| mine.is_some_and(|m| m.email.eq_ignore_ascii_case(&p.email)))
-                            })
-                            .map(|p| p.status().to_string());
-                        lines.push(format!("Already in {}{}.", c.name, now.map(|s| format!(" (your answer: {s})")).unwrap_or_default()));
-                    }
-                    if let Some((a, m)) = &me
-                        && inv.method == "REQUEST" && inv.attendees.iter().any(|p| p.email.eq_ignore_ascii_case(&m.email))
-                    {
-                        lines.push(format!("Adding sends no response. RSVP in the calendar to reply to {} from {} ({}).", org, m.email, self.account_label(a)));
-                    }
-                    if inv.attendees.len() > 1 {
-                        lines.push(format!("Invited: {}", inv.attendees.iter().map(|x| format!("{} ({})", x.name.clone().unwrap_or(x.email.clone()), x.status())).collect::<Vec<_>>().join(", ")));
-                    }
-                    note.set_text(&lines.join("\n"));
-                }
-            }
+            _ => unreachable!(),
         }
         controls.row.set_visible(controls.primary.button.get_visible());
         note.set_visible(!note.text().is_empty());
+    }
+
+    /// Calendar sync can finish after the mail preview. Refresh just the invitation,
+    /// leaving the body, scroll position and any reply/proposal edits alone.
+    pub(crate) fn refresh_invitations(self: &Rc<Self>) {
+        let refresh = |p: &Preview| {
+            if let Some(bar) = p.invite_controls.get() {
+                let request = bar.request.borrow().clone();
+                if let Some(request) = request {
+                    bar.clear();
+                    self.show_request(bar, request);
+                }
+            }
+        };
+        refresh(&self.preview);
+        for w in self.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+            refresh(w.pane().p);
+        }
+    }
+
+    fn show_request(self: &Rc<Self>, bar: &Rc<Controls>, request: Rc<Request>) {
+        bar.request.replace(Some(request.clone()));
+        let inv = &request.inv;
+        let org = inv.organizer.as_ref().map(|o| o.name.as_deref().unwrap_or(&o.email)).unwrap_or_default();
+        let from = if org.is_empty() { String::new() } else { format!(" from <b>{}</b>", glib::markup_escape_text(org)) };
+        let kind = if inv.method == "REQUEST" { "Invitation" } else { "Event" };
+        let what = glib::markup_escape_text(&inv.summary);
+        let place = if inv.location.is_empty() { String::new() } else { format!(" · {}", glib::markup_escape_text(&inv.location)) };
+        bar.head.set_markup(&format!("{kind}{from}: <b>{what}</b> — {}{place}{}", when(inv), if inv.recurring { " (repeats)" } else { "" }));
+        let targets = match invite::destinations(&self.pim_config(), &self.store, &request.account, &inv.uid) {
+            Ok(list) if list.is_empty() => {
+                bar.note.set_text("Turn on calendars (Account Settings → Calendar) to add it.");
+                bar.note.set_visible(true);
+                return;
+            }
+            Ok(list) => list,
+            Err(e) => { bar.head.set_text(&format!("Calendar lookup failed: {e}")); return; }
+        };
+        let names: Vec<String> = targets.iter().map(|(c, _)| format!("{} ({})", c.name, self.account_label(&c.account))).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let which = &bar.which;
+        which.set_model(Some(&gtk::StringList::new(&refs)));
+        let for_me = request.me.as_ref().and_then(|(a, m)| self.cfg().account(a).ok()?.identity(&m.email)?.calendar.clone());
+        let pick = targets.iter().position(|(c, _)| Some(c.id) == request.preferred.get())
+            .or_else(|| targets.iter().position(|(c, o)| o.is_some() && c.account == request.account))
+            .or_else(|| targets.iter().position(|(_, o)| o.is_some()))
+            .or_else(|| for_me.and_then(|want| targets.iter().position(|(c, _)| format!("{}/{}", c.account, c.name) == want)
+                .or_else(|| targets.iter().position(|(c, _)| c.name == want))))
+            .or_else(|| targets.iter().position(|(c, _)| c.id == LAST_CAL.with(Cell::get)))
+            .unwrap_or(0);
+        which.set_selected(pick as u32);
+        which.set_visible(true);
+        which.set_tooltip_text(Some("Calendar for this invitation"));
+        bar.row.set_visible(true);
+        self.request_action(bar, &request, &targets[pick]);
+        let (gui, weak) = (Rc::downgrade(self), Rc::downgrade(bar));
+        bar.changed.replace(Some(which.connect_selected_notify(move |which| {
+            let Some(target) = targets.get(which.selected() as usize) else { return };
+            if let (Some(g), Some(bar)) = (gui.upgrade(), weak.upgrade()) {
+                request.preferred.set(Some(target.0.id));
+                g.request_action(&bar, &request, target);
+            }
+        })));
+    }
+
+    fn request_action(self: &Rc<Self>, bar: &Controls, request: &Rc<Request>, (cal, saved): &Destination) {
+        bar.primary.reset();
+        bar.secondary.reset();
+        let inv = &request.inv;
+        let mut lines = Vec::new();
+        let mut people = inv.attendees.clone();
+        if let Some(obj) = saved {
+            let (gui, req, calendar, id) = (Rc::downgrade(self), request.clone(), cal.id, obj.id);
+            bar.primary.show("Show in Calendar").set_tooltip_text(Some("Open the saved event"));
+            bar.primary.bind(move |_| {
+                if let Some(g) = gui.upgrade() { g.show_calendar_invitation(calendar, id, &req.inv); }
+            });
+            if let Some(event) = obj.ical.children_named("VEVENT").find(|e| e.text("UID") == inv.uid) {
+                let (_, saved_people) = invite::people(event);
+                if !saved_people.is_empty() { people = saved_people; }
+            }
+            let answer = request.me.as_ref().and_then(|(_, m)| people.iter().find(|p| p.email.eq_ignore_ascii_case(&m.email)));
+            lines.push(format!("Already in {}{}.", cal.name, answer.map(|p| format!(" (your answer: {})", p.status())).unwrap_or_default()));
+        } else if let Some((a, m)) = &request.me
+            && inv.method == "REQUEST" && inv.attendees.iter().any(|p| p.email.eq_ignore_ascii_case(&m.email))
+        {
+            lines.push(format!("Adding sends no response. RSVP in the calendar to reply from {} ({}).", m.email, self.account_label(a)));
+        }
+        let save = match saved {
+            None => Some((&bar.primary, "Add to Calendar")),
+            Some(o) if invite::can_update(inv, cal, o) => Some((&bar.secondary, "Update Event")),
+            _ => None,
+        };
+        if let Some((action, label)) = save {
+            action.show(label).set_tooltip_text(Some("Save to the selected calendar without sending a response"));
+            let (gui, req, target, id) = (Rc::downgrade(self), request.clone(), cal.clone(), saved.as_ref().map(|o| o.id));
+            action.bind(move |button| {
+                let Some(g) = gui.upgrade() else { return };
+                button.set_sensitive(false);
+                LAST_CAL.with(|c| c.set(target.id));
+                let (mail, from) = req.me.clone().unwrap_or_else(|| (req.account.clone(), thurn_core::compose::Addr { name: None, email: String::new() }));
+                let (inv, target) = (req.inv.clone(), target.clone());
+                g.invite_job("Saving to the calendar", move |cfg, paths| {
+                    thurn_core::send::block_on(invite::save_from_preview(&cfg, &paths, &inv, &mail, &from, &target, id))
+                });
+            });
+        }
+        if people.len() > 1 {
+            lines.push(format!("Invited: {}", people.iter().map(|x| format!("{} ({})", x.name.as_deref().unwrap_or(&x.email), x.status())).collect::<Vec<_>>().join(", ")));
+        }
+        bar.note.set_text(&lines.join("\n"));
+        bar.note.set_visible(!lines.is_empty());
     }
 
     /// Run network work off the GTK thread and refresh the preview on completion.
@@ -339,7 +408,10 @@ impl Gui {
                         Ok(Err(e)) => g.set_status(&e, true),
                         Err(_) => {}
                     }
-                    g.show_selected_again();
+                    g.refresh_invitations();
+                    if g.preview.invite.get_visible() && g.preview.invite_controls.get().is_some_and(|bar| bar.request.borrow().is_none()) {
+                        g.show_selected_again();
+                    }
                     let w = g.calwin.borrow().clone();
                     if let Some(w) = w {
                         w.refresh();

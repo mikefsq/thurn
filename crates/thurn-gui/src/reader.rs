@@ -77,6 +77,7 @@ pub(super) enum ScanBanner {
 pub(super) struct Ready {
     pub report: crypto::Report,
     pub checks: anyhow::Result<checks::Report>,
+    pub missing_dmarc: bool,
     pub special: Option<String>,
     pub schedule: Option<compose::DraftSchedule>,
     pub name: String,
@@ -171,6 +172,17 @@ impl Request {
                 .and_then(|cached| cached.map_or_else(evaluate, Ok))
         };
         self.check()?;
+        // Use the delivery headers even when the displayed body was decrypted or
+        // the checks came from a cached report created by an older version.
+        let missing_dmarc = checks.as_ref().map_or(true, |r| r.needs_dmarc_notice())
+            && !self.cfg.account(&self.account).is_ok_and(|account| {
+                let internal = |m: &mail_parser::Message| checks::internal_exchange_delivery(account, m);
+                if opened.display.is_some() {
+                    parser.parse_headers(raw).as_ref().is_some_and(internal)
+                } else {
+                    msg.as_ref().is_some_and(internal)
+                }
+            });
         let special = store.folder_special(self.row.folder_id)?;
         let schedule = if special.as_deref() == Some("drafts") {
             store.row(self.row.id)?.and_then(|r| r.draft_schedule)
@@ -285,6 +297,7 @@ impl Request {
         Ok(Some(Ready {
             report,
             checks,
+            missing_dmarc,
             special,
             schedule,
             name,
@@ -361,6 +374,8 @@ impl Gui {
                         // Keep the headers unchanged through WebKit layout.
                         // Only retain the HTML/text choice once WebKit owns the bytes.
                         let bg = (!pane.original).then(|| g.pane_color(pane.p));
+                        #[cfg(has_webkit)]
+                        pane.p.stage_html(bg.unwrap_or_else(|| g.pane_color(pane.p)));
                         pane.html.prepare(&page, bg, move |success| {
                             let Some((g, win)) = target() else { return false };
                             let pane = win.as_ref().map_or_else(|| g.main_pane(), |w| w.pane());
@@ -558,13 +573,22 @@ spam="off"
         db.record_malware_scan(200, &hash, None)?;
         g.show_selected(true);
         wait(|| g.preview.attachments.is_sensitive());
+        let body_ready = std::rc::Rc::new(Cell::new(false));
+        let observed = body_ready.clone();
+        let text = buf.clone();
+        let handler = p.subject.connect_label_notify(move |subject| {
+            if subject.text() == "Previous" {
+                observed.set(text.text(&text.start_iter(), &text.end_iter(), false).contains("Previous message"));
+            }
+        });
         g.list.go_to(600);
         assert!(!p.empty.is_visible() && p.subject.text() == "Files");
         assert!(p.holding_content());
         assert!(buf.text(&buf.start_iter(), &buf.end_iter(), false).contains("latest message"));
         wait(|| g.preview.subject.text() == "Previous");
+        p.subject.disconnect(handler);
+        assert!(body_ready.get(), "the new text must be installed before its subject");
         assert!(!p.holding_content());
-        assert!(buf.text(&buf.start_iter(), &buf.end_iter(), false).contains("Previous message"));
         g.list.go_to(599);
         assert!(!g.preview.empty.is_visible() && g.preview.subject.text() == "Previous");
         wait(|| g.preview.empty.text().contains("Offline"));
@@ -595,8 +619,42 @@ spam="off"
         assert!(head.text().contains("First") && choices.first_child().is_some());
         p.show_status("Loading");
         assert!(!p.invite.get_visible() && choices.first_child().is_none());
+        let local = thurn_core::config::LOCAL_PIM;
+        let id = g.store.upsert_calendar(local, "/one", "One", "", false, false).unwrap();
+        g.store.upsert_calendar(local, "/two", "Two", "", false, false).unwrap();
+        event.receiving_account = "test".into();
+        g.set_invite(p, Some("test".into()), Some((invite::InvitationPreview::Complete(event.clone()), vec![])));
+        let row = head.next_sibling().unwrap();
+        let which = row.first_child().and_downcast::<gtk::DropDown>().unwrap();
+        let action = which.next_sibling().and_downcast::<gtk::Button>().unwrap();
+        assert_eq!(action.label().as_deref(), Some("Add to Calendar"));
+        g.store.put_event(id, "saved", "1", &event.ical.to_string().replace("First", "Saved title")).unwrap();
+        g.refresh_invitations();
+        assert_eq!(action.label().as_deref(), Some("Show in Calendar"));
+        let saved = which.selected();
+        which.set_selected(1 - saved);
+        assert_eq!(action.label().as_deref(), Some("Add to Calendar"));
+        which.set_selected(saved);
+        assert_eq!(action.label().as_deref(), Some("Show in Calendar"));
+        action.emit_clicked();
+        let window = g.calwin.borrow().as_ref().unwrap().window.clone();
+        fn shows_saved_title(w: &gtk::Widget) -> bool {
+            if w.downcast_ref::<gtk::Entry>().is_some_and(|e| e.text() == "Saved title") {
+                return true;
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                if c.get_visible() && shows_saved_title(&c) { return true; }
+                child = c.next_sibling();
+            }
+            false
+        }
+        assert!(window.get_visible() && shows_saved_title(window.upcast_ref()));
+        assert_eq!(g.store.events(Some(id)).unwrap().len(), 1);
+        window.close();
         event.summary = "Second".into();
         g.set_invite(p, Some("test".into()), Some((invite::InvitationPreview::Incomplete(event), vec![])));
+        g.refresh_invitations();
         assert_eq!(p.invite.first_child().unwrap(), head);
         assert!(head.text().contains("Second") && !choices.get_visible());
         g.set_invite(p, None, None);

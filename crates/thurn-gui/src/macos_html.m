@@ -176,16 +176,25 @@ static NSString *const events =
 
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
     if (navigation != _navigation || !_context) return;
-    // A system appearance switch may have raced this navigation. Keep the
-    // old document hidden until the new palette is in the initial HTML.
-    if (_css && ![_css isEqualToString:_loadingCSS]) {
-        [self start];
-        return;
-    }
-    // GTK accepts only the current job. Wait for its headers to be painted
-    // and its final bounds to arrive before uncovering the new document.
-    _prepared = _event(_context, "ready", "", "", 0, 0);
-    if (!_prepared) _page = nil;
+    // Navigation can finish before the new document paints. Request one
+    // point after the pending screen updates, including for a hidden reader.
+    WKSnapshotConfiguration *config = [WKSnapshotConfiguration new];
+    config.rect = NSMakeRect(0, 0, 1, 1);
+    config.afterScreenUpdates = YES;
+    [web takeSnapshotWithConfiguration:config completionHandler:^(NSImage *image, NSError *error) {
+        if (navigation != self.navigation || !self.context) return;
+        if (error || !image) {
+            [self fail];
+            return;
+        }
+        // The palette may have changed while WebKit was rendering.
+        if (self.css && ![self.css isEqualToString:self.loadingCSS]) {
+            [self start];
+            return;
+        }
+        self.prepared = self.event(self.context, "ready", "", "", 0, 0);
+        if (!self.prepared) self.page = nil;
+    }];
 }
 
 - (void)presentPage {

@@ -408,6 +408,28 @@ pub fn verified_sender(msg: &mail_parser::Message, trust: &Trust) -> Option<Stri
     }
 }
 
+/// Exchange can deliver mail within the organization without running DMARC.
+/// This only controls the missing-result notice. It never authorizes an action.
+pub fn internal_exchange_delivery(account: &Account, msg: &mail_parser::Message) -> bool {
+    if trust_for(account) != Trust::Exchange || msg.header("Authentication-Results").is_some() {
+        return false;
+    }
+    let unique = |name: &str| {
+        let mut fields = msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case(name));
+        let value = fields.next()?.value().as_text()?.trim();
+        fields.next().is_none().then_some(value)
+    };
+    if !unique("X-MS-Exchange-Organization-AuthAs").is_some_and(|v| v.eq_ignore_ascii_case("Internal"))
+        || !unique("X-MS-Exchange-Organization-AuthSource").is_some_and(|v| v.to_ascii_lowercase().ends_with(".prod.outlook.com"))
+    {
+        return false;
+    }
+    let Some((_, domain)) = account.user().trim().rsplit_once('@') else { return false };
+    !domain.is_empty() && message_sender(msg).is_some_and(|addr| {
+        addr.rsplit_once('@').is_some_and(|(_, from)| from.eq_ignore_ascii_case(domain))
+    })
+}
+
 /// The single mailbox named by the message's From header.
 pub(crate) fn message_sender(msg: &mail_parser::Message) -> Option<String> {
     // Require one unambiguous From address before trusting the server verdict.
@@ -794,6 +816,40 @@ mod tests {
         // Display checks permit a broader domain match.
         let r = check(&msg("Authentication-Results: mx.test.example; dkim=pass header.d=bank.example\r\nFrom: a@mail.bank.example"), &trust, &History::default(), seen(3));
         assert!(r.findings[0].text.starts_with("Signed by bank.example"), "{r:?}");
+    }
+
+    #[test]
+    fn internal_exchange_delivery_only_silences_missing_results() {
+        let cfg: crate::config::Config = toml::from_str(r#"
+            [[account]]
+            name="work"
+            [[account.identity]]
+            address="me@example.org"
+            [account.imap]
+            host="outlook.office365.com"
+            user="me@example.org"
+            [account.auth]
+            method="password"
+            password="unused"
+        "#).unwrap();
+        let mut account = cfg.accounts[0].clone();
+        let internal = "From: coworker@EXAMPLE.org\r\nX-MS-Exchange-Organization-AuthAs: Internal\r\nX-MS-Exchange-Organization-AuthSource: mx.prod.outlook.com";
+        let test = |account: &Account, headers: &str| {
+            let bytes = msg(headers);
+            let m = MessageParser::default().parse_headers(&bytes[..]).unwrap();
+            assert!(verified_sender(&m, &trust_for(account)).is_none());
+            internal_exchange_delivery(account, &m)
+        };
+        assert!(test(&account, internal));
+        assert!(!test(&account, "From: coworker@example.org"));
+        assert!(!test(&account, &internal.replace("Internal", "Anonymous")));
+        assert!(!test(&account, &internal.replace("EXAMPLE.org", "other.example.org")));
+        assert!(!test(&account, &internal.replace("mx.prod.outlook.com", "mx.example.org")));
+        assert!(!test(&account, &format!("{internal}\r\nX-MS-Exchange-Organization-AuthAs: Anonymous")));
+        assert!(!test(&account, &format!("{internal}\r\nFrom: other@example.org")));
+        assert!(!test(&account, &format!("{internal}\r\nAuthentication-Results: dmarc=fail header.from=example.org")));
+        account.trusted_auth = Some("mx.example.org".into());
+        assert!(!test(&account, internal));
     }
 
     #[test]
