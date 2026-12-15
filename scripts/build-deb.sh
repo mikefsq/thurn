@@ -27,9 +27,12 @@ for arg in "$@"; do
     esac
 done
 cd "$(dirname "$0")/.."
-# Key the build image by its Dockerfile contents.
-IMAGE=thurn-deb-build:$target-$(sha256sum packaging/Dockerfile.debian | cut -c1-12)
-docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --build-arg BASE_IMAGE="$base_image" -t "$IMAGE" -f packaging/Dockerfile.debian packaging
+# CI preloads the build image with BuildKit. Local builds reuse their own image.
+IMAGE=${THURN_DEB_IMAGE:-}
+if [ -z "$IMAGE" ]; then
+    IMAGE=thurn-deb-build:$target-$(sha256sum packaging/Dockerfile.debian | cut -c1-12)
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --build-arg BASE_IMAGE="$base_image" -t "$IMAGE" -f packaging/Dockerfile.debian packaging
+fi
 WORK=$(mktemp -d)
 WORK=$(cd "$WORK" && pwd)
 SRC="$WORK/src"
@@ -64,16 +67,24 @@ DATE=$(date -u '+%Y-%m-%d %H:%M UTC')
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # Debian sorts a ~git snapshot before the corresponding release.
 DEBVER="$VERSION~git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M).$(git rev-parse --short=7 HEAD)-$revision"
-# Reuse Cargo downloads and build artifacts across runs.
+# Hosted runners restore these directories on the host. Keep named volumes locally.
+registry_volume=thurn-deb-registry
+cache_deps=no
+if [ -n "${THURN_DEB_CACHE:-}" ]; then
+    mkdir -p "$THURN_DEB_CACHE/registry" "$THURN_DEB_CACHE/target"
+    registry_volume="$THURN_DEB_CACHE/registry"
+    target_volume="$THURN_DEB_CACHE/target"
+    cache_deps=yes
+fi
 docker run --rm \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e THURN_GIT_HASH="$HASH" -e THURN_GIT_TAG="$TAG" -e THURN_GIT_BRANCH="$BRANCH" -e THURN_BUILD_DATE="$DATE" \
     -e DEBVER="$DEBVER" \
     -v "$SRC":/src \
     -v "$WORK/packages":/out \
-    -v thurn-deb-registry:/opt/cargo/registry \
+    -v "$registry_volume":/opt/cargo/registry \
     -v "$target_volume":/target \
-    -e CARGO_TARGET_DIR=/target \
+    -e CARGO_TARGET_DIR=/target -e CACHE_DEPS="$cache_deps" \
     "$IMAGE" sh -euc '
         ln -sfn /target /src/target
         cargo build --release --locked --workspace
@@ -88,6 +99,10 @@ docker run --rm \
         lintian --fail-on error --no-tag-display-limit --suppress-tags appstream-metadata-validation-failed /out/*.deb
         chown "$HOST_UID:$HOST_GID" /out/*.deb
         ls -l /out
+        if [ "$CACHE_DEPS" = yes ]; then
+            cargo clean --locked --workspace --release
+            chown -R "$HOST_UID:$HOST_GID" /target/release /opt/cargo/registry/cache /opt/cargo/registry/index
+        fi
     '
 # Test the same source snapshot with the host's mail and crypto services.
 if [ "$run_e2e" = yes ]; then

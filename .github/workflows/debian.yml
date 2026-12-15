@@ -12,21 +12,27 @@ jobs:
   build:
     name: ${{ matrix.target }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    env:
+      THURN_DEB_IMAGE: thurn-deb-build:ci
+      THURN_DEB_CACHE: ${{ github.workspace }}/target/deb-cache
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: debian-13
+            base: debian:trixie
             arch: amd64
             runner: ubuntu-24.04
             args: ''
             output: dist
           - target: debian-13
+            base: debian:trixie
             arch: arm64
             runner: ubuntu-24.04-arm
             args: ''
             output: dist
           - target: ubuntu-26.04
+            base: ubuntu:26.04
             arch: amd64
             runner: ubuntu-24.04
             args: --ubuntu
@@ -36,6 +42,33 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Prepare the package build environment
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: packaging
+          file: packaging/Dockerfile.debian
+          build-args: BASE_IMAGE=${{ matrix.base }}
+          load: true
+          tags: ${{ env.THURN_DEB_IMAGE }}
+          cache-from: type=gha,scope=builder-${{ matrix.target }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=builder-${{ matrix.target }}-${{ matrix.arch }},mode=min,ignore-error=true
+
+      - name: Identify the container toolchain
+        id: toolchain
+        run: |
+          docker run --rm "$THURN_DEB_IMAGE" sh -ec 'rustc -vV; cargo -V; dpkg-query -W' > "$RUNNER_TEMP/versions"
+          echo "hash=$(sha256sum "$RUNNER_TEMP/versions" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo downloads and compiled dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/deb-cache/registry/cache
+            target/deb-cache/registry/index
+            target/deb-cache/target/release
+          key: cargo-v1-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian') }}
 
       - name: Build and test ${{ matrix.target }} packages
         run: scripts/build-deb.sh ${{ matrix.args }} --package-only

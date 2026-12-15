@@ -13,6 +13,7 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: '0'
+      CARGO_HOME: ${{ github.workspace }}/target/ci-cargo
       THURN_KEYRING: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,6 +26,24 @@ jobs:
           brew install pkgconf gtk4 libical librsvg gpgme libgpg-error gnupg \
             adwaita-icon-theme gsettings-desktop-schemas shared-mime-info
           echo "THURN_HOME=$RUNNER_TEMP/Thurn Test" >> "$GITHUB_ENV"
+
+      - name: Identify the Rust, Apple and Homebrew toolchains
+        id: toolchain
+        shell: bash
+        run: |
+          versions=$( { rustc -vV; cargo -V; xcodebuild -version; brew list --versions gtk4 glib libical gpgme libgpg-error librsvg; } | shasum -a 256)
+          echo "hash=${versions%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo downloads and compiled dependencies
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/ci-cargo/registry/cache
+            target/ci-cargo/registry/index
+            target/debug
+            target/release
+          key: cargo-v1-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
 
       - name: Test the workspace
         run: cargo test --locked --workspace --no-fail-fast
@@ -47,3 +66,9 @@ jobs:
           path: Thurn-macos-arm64.dmg
           if-no-files-found: error
           compression-level: 0
+
+      - name: Exclude Thurn binaries from the cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clean --locked --workspace
+          cargo clean --locked --workspace --release

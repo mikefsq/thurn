@@ -1604,6 +1604,42 @@ mod tests {
         );
     }
 
+    // A folder switch restores the adjustment on a later GTK frame. Let
+    // layout run and require the requested state on two consecutive frames.
+    #[track_caller]
+    fn wait_for_layout(view: &gtk::ColumnView, ready: impl Fn() -> bool) {
+        use std::time::{Duration, Instant};
+        let adj = view.vadjustment().unwrap();
+        let frames = Rc::new(std::cell::Cell::new(0));
+        let counter = frames.clone();
+        let tick = view.add_tick_callback(move |_, _| {
+            counter.set(counter.get() + 1);
+            glib::ControlFlow::Continue
+        });
+        let ctx = glib::MainContext::default();
+        let start = Instant::now();
+        let mut seen = 0;
+        let mut previous = None;
+        loop {
+            if !ctx.iteration(false) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(start.elapsed() < Duration::from_secs(5),
+                "layout timed out after {seen} frames: offset {}, upper {}, page {}",
+                adj.value(), adj.upper(), adj.page_size());
+            if frames.get() == seen { continue; }
+            seen = frames.get();
+            let state = (adj.value(), adj.upper(), adj.page_size());
+            if adj.page_size() > 0.0 && ready() {
+                if previous == Some(state) { break; }
+                previous = Some(state);
+            } else {
+                previous = None;
+            }
+        }
+        tick.remove();
+    }
+
     #[test]
     #[ignore = "requires a GTK display"]
     fn flexible_columns_fit_the_visible_pane() {
@@ -1737,25 +1773,19 @@ mod tests {
         let scroll = gtk::ScrolledWindow::builder().child(&list.view).build();
         let window = gtk::Window::builder().child(&scroll).default_width(600).default_height(320)
             .focusable(false).opacity(0.0).build();
-        let settle = || {
-            let end = std::time::Instant::now() + std::time::Duration::from_millis(180);
-            while std::time::Instant::now() < end {
-                glib::MainContext::default().iteration(false);
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        };
+        let adj = scroll.vadjustment();
         window.present();
-        settle();
+        wait_for_layout(&list.view, || adj.upper() > adj.page_size());
         let pos = list.lines().line_of(201).unwrap();
         list.lines().set_open(pos, true);
         list.go_to(201);
-        settle();
+        wait_for_layout(&list.view, || adj.value() > 0.0);
         // The newest message also appears as the last child in the expanded conversation.
         let child = (pos + 2) as u32;
         list.selection.select_item(child, true);
         assert_eq!(list.read_menu_action(), ("Mark Read", true));
         assert_eq!(list.selected_read_targets().len(), 1);
-        let before = scroll.vadjustment().value();
+        let before = adj.value();
         assert!(before > 0.0);
         let label = label_with_text(list.view.upcast_ref(), "Message 201").unwrap();
         assert!(label.has_css_class("unread"));
@@ -1763,23 +1793,23 @@ mod tests {
         let mut newest = list.selected().unwrap();
         newest.flags |= store::SEEN;
         list.update(newest);
-        settle();
+        wait_for_layout(&list.view, || !label.has_css_class("unread"));
         assert!(!label.has_css_class("unread"));
         assert_eq!(list.lines().item(child).unwrap(), unchanged);
         assert!(list.selection.is_selected(child));
-        assert_eq!(scroll.vadjustment().value(), before);
+        assert_eq!(adj.value(), before);
 
         let saved = list.save_view();
         let previous = list.lines();
         list.switch_view(None, false);
         assert_eq!(list.len(), 0);
-        settle();
+        wait_for_layout(&list.view, || adj.value() == 0.0);
         list.switch_view(Some(saved), true);
-        settle();
+        wait_for_layout(&list.view, || adj.value() == before);
         assert_eq!(list.lines(), previous);
         assert_eq!(list.lines().item(child).unwrap(), unchanged);
         assert!(list.selection.is_selected(child));
-        assert_eq!(scroll.vadjustment().value(), before);
+        assert_eq!(adj.value(), before);
         list.selection.select_item(pos as u32, true);
         assert_eq!(list.read_menu_action(), ("Mark Thread Read", true));
         for mut member in list.selected_read_targets() {
@@ -1822,15 +1852,10 @@ mod tests {
         let scroll = gtk::ScrolledWindow::builder().child(&list.view).build();
         let win = gtk::Window::builder().child(&scroll).default_width(600).default_height(320)
             .focusable(false).opacity(0.0).build();
-        let settle = || {
-            let end = std::time::Instant::now() + std::time::Duration::from_millis(180);
-            while std::time::Instant::now() < end {
-                glib::MainContext::default().iteration(false);
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-        };
+        let adj = scroll.vadjustment();
         win.present();
-        settle();
+        wait_for_layout(&list.view, || adj.upper() > adj.page_size());
+        let opening_height = adj.upper();
         let first = list.lines().item(0).unwrap();
         list.selection.select_item(2, true);
         let additions = Rc::new(RefCell::new(Vec::new()));
@@ -1839,7 +1864,7 @@ mod tests {
             capture.borrow_mut().push((pos, removed, added));
         });
         list.finish_opening(PreparedRows::paged(index, paths.clone(), &opening)?, &[1022]).discard();
-        settle();
+        wait_for_layout(&list.view, || adj.upper() > opening_height);
         list.lines().disconnect(signal);
         assert_eq!(*additions.borrow(), [(100, 0, 924)]);
         assert_eq!(list.lines().item(0).unwrap(), first);
@@ -1853,23 +1878,23 @@ mod tests {
         let placeholder = list.lines().item(640).unwrap();
         assert!(item_of(&placeholder).is_none());
         assert_eq!(list.lines().item(640).unwrap(), placeholder);
-        settle();
+        wait_for_layout(&list.view, || item_of(&placeholder).is_some());
         assert_eq!(item_of(&placeholder).unwrap().row.id, 384);
         drop(placeholder);
         list.go_to(824);
-        settle();
-        let before = scroll.vadjustment().value();
+        wait_for_layout(&list.view, || adj.value() > 0.0);
+        let before = adj.value();
         assert!(before > 0.0);
         let live = list.lines().item(200).unwrap();
         let parked = list.save_view();
         list.switch_view(None, false);
-        settle();
+        wait_for_layout(&list.view, || adj.value() == 0.0);
         writer.set_flag(824, store::SEEN, true)?;
         list.switch_view(Some(parked), true);
         seq = list.refresh_paged(seq)?.unwrap();
-        settle();
+        wait_for_layout(&list.view, || adj.value() == before);
         assert_eq!(list.lines().item(200).unwrap(), live);
-        assert_eq!(scroll.vadjustment().value(), before);
+        assert_eq!(adj.value(), before);
         assert!(list.selected().unwrap().flags & store::SEEN != 0);
         assert_eq!(item_of(&live).unwrap().row.flags & store::SEEN, store::SEEN);
 
@@ -1881,16 +1906,16 @@ mod tests {
         assert!(item_of(&shifted).is_none());
         writer.insert_headers(folder, &[parse_header(1025, raw, Some(1025), 100, 0)])?;
         seq = list.refresh_paged(seq)?.unwrap();
-        settle();
+        wait_for_layout(&list.view, || item_of(&shifted).is_some() && adj.value() > 0.0);
         assert_eq!(list.selected().unwrap().id, 824);
         assert_eq!(list.lines().item(897).unwrap(), shifted);
         assert_eq!(item_of(&shifted).unwrap().row.id, 128);
         assert_eq!(list.lines().item(201).unwrap(), live);
-        assert!(scroll.vadjustment().value() > 0.0);
+        assert!(adj.value() > 0.0);
         assert!(list.apply(vec![], &[1025], true));
         writer.discard(1025)?;
         assert!(list.refresh_paged(seq)?.is_some());
-        settle();
+        wait_for_layout(&list.view, || list.total() == 1024);
         assert_eq!(list.selected().unwrap().id, 824);
         assert_eq!(list.lines().item(200).unwrap(), live);
         assert_eq!(list.total(), 1024);
@@ -1922,7 +1947,7 @@ mod tests {
             assert!(index.uses_shared_order());
             let seq = index.snapshot().0;
             list.finish_opening(PreparedRows::paged(index, paths.clone(), &[])?, &[selected]).discard();
-            settle();
+            wait_for_layout(&list.view, || list.selected().is_some_and(|row| row.id == selected));
             assert_eq!(list.selected().unwrap().id, selected);
             assert_eq!(list.lines().item(6).unwrap(), retained);
             assert_eq!(item_of(&retained).unwrap().row.id, below);
@@ -1931,8 +1956,7 @@ mod tests {
             // reader is scrolled down. Only its summary and children change.
             let distant = list.lines().line(90).unwrap().row.id;
             list.go_to(distant);
-            settle();
-            let adj = scroll.vadjustment();
+            wait_for_layout(&list.view, || adj.value() > 0.0);
             let before = adj.value();
             assert!(before > 0.0);
             let height = adj.upper() / list.len() as f64;
@@ -1946,7 +1970,7 @@ mod tests {
             writer.transaction(|_| {
                 let err = list.refresh_paged(seq).expect_err("active writer");
                 assert!(store::browse::thread_patch_retry(&err, 0).is_some());
-                settle();
+                wait_for_layout(&list.view, || adj.value() == before);
                 assert!(signals.borrow().is_empty());
                 assert_eq!(list.selected().unwrap().id, distant);
                 let retained_thread = list.lines().line(1).unwrap();
@@ -1956,7 +1980,7 @@ mod tests {
                 Ok(())
             })?;
             let seq = list.refresh_paged(seq)?.expect("live shared order");
-            settle();
+            wait_for_layout(&list.view, || (adj.value() - before - height).abs() < 2.0);
             assert!(list.uses_shared_order());
             assert_eq!(*signals.borrow(), [(0, 4, 5)]);
             assert!(list.lines().line(0).unwrap().open);
@@ -1966,21 +1990,21 @@ mod tests {
 
             // The selected reply is inside the replaced range this time.
             list.go_to(selected);
-            settle();
+            wait_for_layout(&list.view, || adj.value() < before);
             let mut reply = parse_header(153, raw, Some(153), 100, 0);
             reply.refs = "older".into();
             writer.insert_headers(other, &[reply])?;
             let seq = list.refresh_paged(seq)?.unwrap();
-            settle();
+            wait_for_layout(&list.view, || list.selected().is_some_and(|row| row.id == selected));
             assert_eq!(list.selected().unwrap().id, selected);
             assert!(list.lines().line(0).unwrap().open);
             assert_eq!(list.lines().line(0).unwrap().count, 4);
 
             list.go_to(distant);
-            settle();
+            wait_for_layout(&list.view, || adj.value() > 0.0);
             writer.discard(list.lines().line(0).unwrap().row.id)?;
             let seq = list.refresh_paged(seq)?.unwrap();
-            settle();
+            wait_for_layout(&list.view, || list.selected().is_some_and(|row| row.id == distant));
             assert!(list.lines().line(0).unwrap().open);
             assert_eq!(list.lines().line(0).unwrap().count, 3);
             let before = adj.value();
@@ -1988,7 +2012,7 @@ mod tests {
             reply.refs = "far".into();
             writer.insert_headers(other, &[reply])?;
             assert!(list.refresh_paged(seq)?.is_some());
-            settle();
+            wait_for_layout(&list.view, || (adj.value() - before - height).abs() < 2.0);
             assert_eq!(list.selected().unwrap().id, distant);
             assert!(list.lines().line(1).unwrap().open);
             assert!((adj.value() - before - height).abs() < 2.0, "{before} + {height} vs {}", adj.value());

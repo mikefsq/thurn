@@ -2,7 +2,7 @@
 # Run from the repository root in a native MSYS2 UCRT64 shell.
 set -euo pipefail
 test "$MSYSTEM" = UCRT64
-for tool in rustc cargo gcc pkg-config gpg gpgsm; do
+for tool in rustc cargo gcc pkg-config gpg gpgsm jq; do
     case "$(command -v "$tool")" in
         /ucrt64/bin/*) ;;
         *) echo "Missing UCRT64 tool $tool" >&2; exit 1 ;;
@@ -26,24 +26,42 @@ packages=(-p thurn-core -p thurn-dav -p thurn-render -p thurn -p thurn-gui)
 cargo check --locked "${packages[@]}" --all-targets
 bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/debug"
 export PATH="$PWD/$CARGO_TARGET_DIR/debug:$PATH"
-cargo test --locked "${packages[@]}" --no-fail-fast
+# Keep Cargo's exact test paths. Reinvoking Cargo with different package
+# selections changes feature resolution and can rebuild the whole test graph.
+cargo test --locked "${packages[@]}" --no-fail-fast --message-format=json-render-diagnostics |
+    tee "$profile/tests.log" | sed -u '/^{"reason":/d'
+test_binary() {
+    local path
+    path=$(jq -berR --arg name "$1" '
+        fromjson? | select(.reason == "compiler-artifact" and .profile.test
+            and .target.name == $name and .executable) | .executable
+    ' "$profile/tests.log") || return 1
+    cygpath -u "$path"
+}
+gui_tests=$(test_binary thurn)
+core_tests=$(test_binary thurn_core)
+cli_tests=$(test_binary thurn-cli)
+credential_tests=$(test_binary windows_credentials)
+crypto_tests=$(test_binary crypto_roundtrip)
+
 # Run GTK tests in separate processes so each owns the GTK main thread.
 for test_name in bulk::bulk_local_maildir \
     list::tests::flexible_columns_fit_the_visible_pane \
     list::tests::paged_swaps_and_deltas_keep_live_rows; do
     THURN_HOME="$(cygpath -aw "$profile/${test_name##*::}")" GSK_RENDERER=cairo \
-        cargo test --locked -p thurn-gui "$test_name" -- --ignored --exact
+        "$gui_tests" "$test_name" --ignored --exact
 done
 # Fail if the native renderer silently falls back to text.
-GSK_RENDERER=cairo cargo test --locked -p thurn-gui htmlview::tests::webview2_reader -- --ignored --exact
+GSK_RENDERER=cairo "$gui_tests" htmlview::tests::webview2_reader --ignored --exact
 for TZ in UTC America/New_York Europe/Berlin; do
     export TZ
-    cargo test --locked -p thurn-core -p thurn calendar
+    "$core_tests" calendar
+    "$cli_tests" calendar
 done
 unset TZ
 rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/filter.exe"
-THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" cargo test --locked -p thurn-core --lib windows_filter_processes -- --ignored
-THURN_KEYRING=1 cargo test --locked -p thurn-core --test windows_credentials -- --ignored
+THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" "$core_tests" windows_filter_processes --ignored
+THURN_KEYRING=1 "$credential_tests" --ignored
 cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn
 bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/release"
 exe=target/windows/release/thurn-cli.exe
@@ -78,4 +96,4 @@ if [[ "$(cygpath -aw "$actual")" != "$GNUPGHOME" ]]; then
 fi
 trap 'gpgconf --kill all || true; rm -rf "$profile"' EXIT
 THURN_TEST_GNUPG="$keys" bash scripts/test_gnupg.sh
-cargo test --locked -p thurn-core --test crypto_roundtrip -- --ignored
+"$crypto_tests" --ignored
