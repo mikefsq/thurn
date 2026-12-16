@@ -265,7 +265,7 @@ mod tests {
             }
         }
         let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
-        assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+        assert!(home.is_absolute() && (!home.try_exists()? || home.read_dir()?.next().is_none()));
         let paths = Paths::discover()?;
         assert_eq!(paths.config_file, home.join("config.toml"));
         Config::load_for_setup(&paths.config_file)?;

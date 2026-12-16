@@ -6,7 +6,7 @@
 #   scripts/build-deb.sh --package-only      run package checks and skip host service tests
 #   scripts/build-deb.sh --ubuntu --package-only   build for Ubuntu 26.04 LTS
 #   THURN_DEB_DIRTY=1 scripts/build-deb.sh   include uncommitted changes
-# CI uses --compile-only with a fresh THURN_DEB_CACHE before --package-only.
+# CI uses --compile-only on cold or partial cache hits before --package-only.
 # Keep the same THURN_BUILD_DATE for both invocations to reuse the binaries.
 set -eu
 run_e2e=yes
@@ -98,13 +98,13 @@ docker run --rm \
         # A fresh runner has only the dependency snapshot. In the same job
         # the original build also exists and is ready for testing.
         if [ -d /target/ci-deps ] && [ ! -d "$CARGO_TARGET_DIR" ]; then
-            bash scripts/ci-cargo-cache.sh true /target/ci-deps
+            bash scripts/ci-cargo-cache.sh restore /target/ci-deps
         fi
         cargo build --release --locked --workspace
         if [ "$COMPILE_ONLY" = yes ]; then
             cargo test --release --locked --workspace --no-run
-            bash scripts/ci-cargo-cache.sh false /target/ci-deps
-            chown -R "$HOST_UID:$HOST_GID" /target/ci-deps /opt/cargo/registry/cache /opt/cargo/registry/index
+            bash scripts/ci-cargo-cache.sh snapshot /target/ci-deps
+            chown -R "$HOST_UID:$HOST_GID" /target/ci-deps
             exit 0
         fi
         cargo test --release --locked --workspace --quiet

@@ -17,18 +17,46 @@ jobs:
       CARGO_TARGET_DIR: target/macos
       THURN_KEYRING: '0'
       RELEASE_RUSTFLAGS: '-C link-arg=-Wl,-headerpad_max_install_names'
+      BREW_FORMULAE: >-
+        pkgconf gtk4 libical librsvg gpgme libgpg-error gnupg
+        adwaita-icon-theme gsettings-desktop-schemas shared-mime-info llvm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install build dependencies
+      - name: Identify Homebrew downloads
+        id: brew
+        shell: bash
         run: |
-          brew install pkgconf gtk4 libical librsvg gpgme libgpg-error gnupg \
-            adwaita-icon-theme gsettings-desktop-schemas shared-mime-info llvm
+          read -r -a formulae <<< "$BREW_FORMULAE"
+          files=$(brew --cache --formula "${formulae[@]}" | shasum -a 256)
+          echo "hash=${files%% *}" >> "$GITHUB_OUTPUT"
+          echo "downloads=$(brew --cache)/downloads" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Homebrew downloads
+        id: brew-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.brew.outputs.downloads }}
+          key: brew-v1-macos-15-${{ runner.arch }}-${{ steps.brew.outputs.hash }}
+          restore-keys: brew-v1-macos-15-${{ runner.arch }}-
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          read -r -a formulae <<< "$BREW_FORMULAE"
+          brew install "${formulae[@]}"
           echo "THURN_INSTALL_NAME_TOOL=$(brew --prefix llvm)/bin/llvm-install-name-tool" >> "$GITHUB_ENV"
           echo "THURN_HOME=$RUNNER_TEMP/Thurn Test" >> "$GITHUB_ENV"
+
+      - name: Save Homebrew downloads
+        if: steps.brew-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.brew.outputs.downloads }}
+          key: ${{ steps.brew-cache.outputs.cache-primary-key }}
 
       - name: Identify the Rust, Apple and Homebrew toolchains
         id: toolchain
@@ -37,15 +65,19 @@ jobs:
           versions=$( { rustc -vV; cargo -V; xcodebuild -version; brew list --versions gtk4 glib libical gpgme libgpg-error librsvg; } | shasum -a 256)
           echo "hash=${versions%% *}" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Cargo downloads and compiled dependencies
+      - uses: ./.github/actions/cargo-downloads
+
+      - name: Restore compiled dependencies
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: &cargo-paths |
-            target/ci-cargo/registry/cache
-            target/ci-cargo/registry/index
-            target/ci-deps
-          key: cargo-v1-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          path: target/ci-deps
+          key: deps-v2-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: deps-v2-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-
+
+      - name: Use the restored dependencies, including partial matches
+        if: steps.cargo-cache.outputs.cache-matched-key != ''
+        run: bash scripts/ci-cargo-cache.sh restore
 
       - name: Compile tests and release binaries on a cache miss
         if: steps.cargo-cache.outputs.cache-hit != 'true'
@@ -53,14 +85,15 @@ jobs:
           cargo test --locked --workspace --no-run
           RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --locked --workspace --release
 
-      - name: Restore or stage compiled dependencies
-        run: bash scripts/ci-cargo-cache.sh "${{ steps.cargo-cache.outputs.cache-hit }}"
+      - name: Stage updated compiled dependencies
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        run: bash scripts/ci-cargo-cache.sh snapshot
 
-      - name: Save Cargo downloads and compiled dependencies
+      - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: *cargo-paths
+          path: target/ci-deps
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Test the workspace
@@ -74,7 +107,7 @@ jobs:
           python3 scripts/install-local.py --prefix "$RUNNER_TEMP/thurn"
           packaging/macos/dmg.sh build "$RUNNER_TEMP/thurn" Thurn-macos-arm64.dmg
 
-      - name: Run the packaged app and CLI with Homebrew access disabled
+      - name: Install from the DMG and test the app and CLI without Homebrew access
         timeout-minutes: 5
         run: packaging/macos/test-dmg.sh Thurn-macos-arm64.dmg
 

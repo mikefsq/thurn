@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test the contents of the final image from a different, read-only location.
+# Exercise the installed copy without the disk image or build dependencies.
 set -euo pipefail
 work=$(mktemp -d)
 mount="$work/Thurn test"
@@ -13,7 +13,12 @@ cleanup() {
 trap cleanup EXIT
 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$1"
 mounted=yes
-app="$mount/Thurn.app"
+home="$work/Test User"
+app="$home/Applications/Thurn.app"
+mkdir -p "$home/Applications"
+ditto "$mount/Thurn.app" "$app"
+hdiutil detach "$mount"
+mounted=no
 codesign --verify --strict --deep "$app"
 gui="$app/Contents/MacOS/thurn"
 cli="$app/Contents/Helpers/thurn-cli"
@@ -23,11 +28,19 @@ cat > "$work/no-brew.sb" <<'EOF'
 (allow default)
 (deny file-read* (subpath "/opt/homebrew") (subpath "/usr/local"))
 EOF
-run() {
-    /usr/bin/env -i HOME="$work" TMPDIR="$work/" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-        THURN_HOME="$work/Thurn Test" THURN_KEYRING=0 \
+run() (
+    cd "$home"
+    /usr/bin/env -i HOME="$home" TMPDIR="$work/" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+        THURN_HOME="$home/Thurn Test" THURN_KEYRING=0 \
         /usr/bin/sandbox-exec -f "$work/no-brew.sb" "$@"
-}
+)
+# On the build host, verify that the sandbox really blocks Homebrew.
+for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [[ -r "$brew" ]] && run /bin/cat "$brew" >/dev/null 2>&1; then
+        echo "Homebrew is visible to the installed app: $brew" >&2
+        exit 1
+    fi
+done
 run "$gui" --version
 run "$cli" --version
 archive="$work/Local archive"

@@ -311,6 +311,8 @@ fn bulk_local_maildir() -> anyhow::Result<()> {
     app.register(gio::Cancellable::NONE)?;
     crate::build(&app, None, None, None, None)?;
     let g = GUI.with(|gui| gui.borrow().clone()).unwrap();
+    // This test application has no notification ID. Keep fixture mail off the desktop.
+    Arc::make_mut(&mut *g.cfg.borrow_mut()).view.notify = false;
     let wait = |stage: &str, ready: &dyn Fn() -> bool| {
         let start = Instant::now();
         while !ready() {

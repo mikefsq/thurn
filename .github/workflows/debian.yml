@@ -61,15 +61,17 @@ jobs:
           docker run --rm "$THURN_DEB_IMAGE" sh -ec 'rustc -vV; cargo -V; dpkg-query -W' > "$RUNNER_TEMP/versions"
           echo "hash=$(sha256sum "$RUNNER_TEMP/versions" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore Cargo downloads and compiled dependencies
+      - uses: ./.github/actions/cargo-downloads
+        with:
+          registry: target/deb-cache/registry
+
+      - name: Restore compiled dependencies
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: &cargo-paths |
-            target/deb-cache/registry/cache
-            target/deb-cache/registry/index
-            target/deb-cache/target/ci-deps
-          key: cargo-v1-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian') }}
+          path: target/deb-cache/target/ci-deps
+          key: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian') }}
+          restore-keys: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-
 
       - name: Compile release binaries and tests on a cache miss
         if: steps.cargo-cache.outputs.cache-hit != 'true'
@@ -79,11 +81,11 @@ jobs:
           echo "THURN_BUILD_DATE=$THURN_BUILD_DATE" >> "$GITHUB_ENV"
           scripts/build-deb.sh ${{ matrix.args }} --compile-only
 
-      - name: Save Cargo downloads and compiled dependencies
+      - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: *cargo-paths
+          path: target/deb-cache/target/ci-deps
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Build and test ${{ matrix.target }} packages

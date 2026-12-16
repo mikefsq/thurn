@@ -55,7 +55,7 @@ for test_name in bulk::bulk_local_maildir \
     calendar::reminders::tests::local_calendar_replaces_and_cancels_queued_alerts \
     list::tests::flexible_columns_fit_the_visible_pane \
     list::tests::paged_swaps_and_deltas_keep_live_rows; do
-    mkdir -p "$profile/${test_name##*::}"
+    # Let Thurn create the profile with its private Windows ACL.
     THURN_HOME="$(cygpath -aw "$profile/${test_name##*::}")" GSK_RENDERER=cairo \
         "$gui_tests" "$test_name" --ignored --exact
 done

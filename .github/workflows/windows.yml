@@ -33,35 +33,75 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          versions=$( { rustc -vV; cargo -V; pacman -Q; } | sha256sum)
+          # Only compiler and native build inputs should invalidate Rust artifacts.
+          versions=$( {
+            rustc -vV
+            cargo -V
+            pacman -Q mingw-w64-ucrt-x86_64-{rust,gcc,binutils,pkgconf,gtk4,gpgme,libgpg-error,libical}
+            pkg-config --modversion glib-2.0 gio-2.0 cairo pango gdk-pixbuf-2.0 graphene-1.0
+          } | sha256sum)
           echo "hash=${versions%% *}" >> "$(cygpath -u "$GITHUB_OUTPUT")"
 
-      - name: Restore Cargo downloads and compiled dependencies
+      - uses: ./.github/actions/cargo-downloads
+
+      - name: Restore compiled dependencies
         id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: &cargo-paths |
-            target/ci-cargo/registry/cache
-            target/ci-cargo/registry/index
-            target/ci-deps
-          key: cargo-v1-windows-2025-ucrt64-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          path: target/ci-deps
+          key: deps-v2-windows-2025-ucrt64-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: deps-v2-windows-2025-ucrt64-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-
+
+      - name: Use the restored dependencies, including partial matches
+        if: steps.cargo-cache.outputs.cache-matched-key != ''
+        shell: msys2 {0}
+        run: bash scripts/ci-cargo-cache.sh restore
 
       - name: Compile tests and release binaries on a cache miss
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         shell: msys2 {0}
         run: bash scripts/windows-build.sh --compile-only
 
-      - name: Restore or stage compiled dependencies
+      - name: Stage updated compiled dependencies
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
         shell: msys2 {0}
-        run: bash scripts/ci-cargo-cache.sh "${{ steps.cargo-cache.outputs.cache-hit }}"
+        run: bash scripts/ci-cargo-cache.sh snapshot
 
-      - name: Save Cargo downloads and compiled dependencies
+      - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: *cargo-paths
+          path: target/ci-deps
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Build and test in a disposable Windows profile
         shell: msys2 {0}
         run: bash scripts/windows-build.sh
+
+      - name: Collect Windows dependency metadata
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          echo "THURN_UCRT64=$(cygpath -aw /ucrt64)" >> "$(cygpath -u "$GITHUB_ENV")"
+          pacman -Q | grep '^mingw-w64-ucrt-x86_64-' > target/windows/packages.txt
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-gnu > target/windows/metadata.json
+
+      - name: Assemble standalone Windows ZIP
+        shell: pwsh
+        run: |
+          python packaging/windows/bundle.py --prefix "$env:THURN_UCRT64" --objdump "$env:THURN_UCRT64\bin\objdump.exe" --commit "$env:GITHUB_SHA"
+
+      - name: Test extracted desktop and CLI without MSYS2 on PATH
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./packaging/windows/test-zip.ps1 -Archive dist/windows/Thurn-windows-x64.zip
+
+      - name: Upload standalone Windows package and checksum
+        uses: actions/upload-artifact@v7
+        with:
+          name: thurn-windows-x64
+          path: |
+            dist/windows/Thurn-windows-x64.zip
+            dist/windows/Thurn-windows-x64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
