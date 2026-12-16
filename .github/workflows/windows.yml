@@ -117,14 +117,12 @@ jobs:
         timeout-minutes: 5
         run: ./packaging/windows/test-msi.ps1 -Installer dist/windows/Thurn-windows-x64.msi -PerMachine
 
-      - name: Upload Windows installer, standalone ZIP and checksums
-        uses: actions/upload-artifact@v7
+      - name: Upload Windows installer and checksum
+        uses: ./.github/actions/upload-package
         with:
-          name: thurn-windows-x64
-          path: |
-            dist/windows/Thurn-windows-x64.msi
-            dist/windows/Thurn-windows-x64.msi.sha256
-            dist/windows/Thurn-windows-x64.zip
-            dist/windows/Thurn-windows-x64.zip.sha256
-          if-no-files-found: error
-          compression-level: 0
+          path: dist/windows/Thurn-windows-x64.msi
+
+      - name: Upload portable Windows ZIP and checksum
+        uses: ./.github/actions/upload-package
+        with:
+          path: dist/windows/Thurn-windows-x64.zip

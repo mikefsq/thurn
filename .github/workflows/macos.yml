@@ -111,9 +111,10 @@ jobs:
         timeout-minutes: 5
         run: packaging/macos/test-dmg.sh Thurn-macos-arm64.dmg
 
-      - uses: actions/upload-artifact@v7
+      - name: Write the disk image checksum
+        run: shasum -a 256 Thurn-macos-arm64.dmg > Thurn-macos-arm64.dmg.sha256
+
+      - name: Upload macOS disk image and checksum
+        uses: ./.github/actions/upload-package
         with:
-          name: thurn-macos-arm64
           path: Thurn-macos-arm64.dmg
-          if-no-files-found: error
-          compression-level: 0

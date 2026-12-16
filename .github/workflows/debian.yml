@@ -91,28 +91,34 @@ jobs:
       - name: Build and test ${{ matrix.target }} packages
         run: scripts/build-deb.sh ${{ matrix.args }} --package-only
 
-      - name: Verify desktop and CLI package architectures
+      - name: Verify desktop and CLI packages and write checksums
+        id: packages
         shell: bash
+        working-directory: ${{ matrix.output }}
         env:
           ARCH: ${{ matrix.arch }}
-          OUTPUT: ${{ matrix.output }}
         run: |
           shopt -s nullglob
           for package in thurn thurn-cli; do
-            files=("$OUTPUT/${package}_"*"_${ARCH}.deb")
+            files=("${package}_"*"_${ARCH}.deb")
             if (( ${#files[@]} != 1 )); then
-              echo "::error::Expected one $package package for $ARCH in $OUTPUT"
+              echo "::error::Expected one $package package for $ARCH in $PWD"
               exit 1
             fi
-            dpkg-deb -f "${files[0]}" Package Architecture
-            test "$(dpkg-deb -f "${files[0]}" Package)" = "$package"
-            test "$(dpkg-deb -f "${files[0]}" Architecture)" = "$ARCH"
+            file=${files[0]}
+            dpkg-deb -f "$file" Package Architecture
+            test "$(dpkg-deb -f "$file" Package)" = "$package"
+            test "$(dpkg-deb -f "$file" Architecture)" = "$ARCH"
+            sha256sum "$file" > "$file.sha256"
+            echo "$package=$file" >> "$GITHUB_OUTPUT"
           done
 
-      - name: Upload desktop and CLI packages
-        uses: actions/upload-artifact@v7
+      - name: Upload desktop package and checksum
+        uses: ./.github/actions/upload-package
         with:
-          name: thurn-${{ matrix.target }}-${{ matrix.arch }}
-          path: ${{ matrix.output }}/*_${{ matrix.arch }}.deb
-          if-no-files-found: error
-          compression-level: 0
+          path: ${{ matrix.output }}/${{ steps.packages.outputs.thurn }}
+
+      - name: Upload CLI package and checksum
+        uses: ./.github/actions/upload-package
+        with:
+          path: ${{ matrix.output }}/${{ steps.packages.outputs.thurn-cli }}
