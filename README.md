@@ -8,6 +8,8 @@ Thurn is privacy focused. It renders HTML mail without remote images and scripts
 
 [View desktop screenshots](screenshots.md)
 
+[Privacy Statement](PRIVACY.md) · [Terms of Service](TERMS.md) · [License](LICENSE)
+
 ## Build and run
 
 ### Linux
