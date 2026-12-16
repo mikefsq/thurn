@@ -6,8 +6,11 @@
 #   scripts/build-deb.sh --package-only      run package checks and skip host service tests
 #   scripts/build-deb.sh --ubuntu --package-only   build for Ubuntu 26.04 LTS
 #   THURN_DEB_DIRTY=1 scripts/build-deb.sh   include uncommitted changes
+# CI uses --compile-only with a fresh THURN_DEB_CACHE before --package-only.
+# Keep the same THURN_BUILD_DATE for both invocations to reuse the binaries.
 set -eu
 run_e2e=yes
+compile_only=no
 target=debian-13
 base_image=debian:trixie
 revision=1
@@ -15,6 +18,7 @@ target_volume=thurn-deb-target
 OUT=dist
 for arg in "$@"; do
     case "$arg" in
+        --compile-only) compile_only=yes ;;
         --package-only) run_e2e=no ;;
         --ubuntu)
             target=ubuntu-26.04
@@ -23,9 +27,13 @@ for arg in "$@"; do
             target_volume=thurn-deb-target-ubuntu-26.04
             OUT=dist/ubuntu-26.04
             ;;
-        *) echo "Usage: $0 [--ubuntu] [--package-only]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--ubuntu] [--package-only | --compile-only]" >&2; exit 2 ;;
     esac
 done
+if [ "$compile_only" = yes ] && [ -z "${THURN_DEB_CACHE:-}" ]; then
+    echo "--compile-only requires a dedicated THURN_DEB_CACHE directory" >&2
+    exit 2
+fi
 cd "$(dirname "$0")/.."
 # CI preloads the build image with BuildKit. Local builds reuse their own image.
 IMAGE=${THURN_DEB_IMAGE:-}
@@ -63,18 +71,18 @@ HASH=$(git rev-parse --short=12 HEAD)
 [ -n "${THURN_DEB_DIRTY:-}" ] && [ -n "$(git status --porcelain --untracked-files=no)" ] && HASH="$HASH+changes"
 TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo none)
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
-DATE=$(date -u '+%Y-%m-%d %H:%M UTC')
+DATE=${THURN_BUILD_DATE:-$(date -u '+%Y-%m-%d %H:%M UTC')}
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # Debian sorts a ~git snapshot before the corresponding release.
 DEBVER="$VERSION~git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M).$(git rev-parse --short=7 HEAD)-$revision"
 # Hosted runners restore these directories on the host. Keep named volumes locally.
 registry_volume=thurn-deb-registry
-cache_deps=no
+build_dir=/target
 if [ -n "${THURN_DEB_CACHE:-}" ]; then
     mkdir -p "$THURN_DEB_CACHE/registry" "$THURN_DEB_CACHE/target"
     registry_volume="$THURN_DEB_CACHE/registry"
     target_volume="$THURN_DEB_CACHE/target"
-    cache_deps=yes
+    build_dir=/target/build
 fi
 docker run --rm \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
@@ -84,13 +92,24 @@ docker run --rm \
     -v "$WORK/packages":/out \
     -v "$registry_volume":/opt/cargo/registry \
     -v "$target_volume":/target \
-    -e CARGO_TARGET_DIR=/target -e CACHE_DEPS="$cache_deps" \
+    -e CARGO_TARGET_DIR="$build_dir" -e COMPILE_ONLY="$compile_only" \
     "$IMAGE" sh -euc '
-        ln -sfn /target /src/target
+        ln -sfn "$CARGO_TARGET_DIR" /src/target
+        # A fresh runner has only the dependency snapshot. In the same job
+        # the original build also exists and is ready for testing.
+        if [ -d /target/ci-deps ] && [ ! -d "$CARGO_TARGET_DIR" ]; then
+            bash scripts/ci-cargo-cache.sh true /target/ci-deps
+        fi
         cargo build --release --locked --workspace
+        if [ "$COMPILE_ONLY" = yes ]; then
+            cargo test --release --locked --workspace --no-run
+            bash scripts/ci-cargo-cache.sh false /target/ci-deps
+            chown -R "$HOST_UID:$HOST_GID" /target/ci-deps /opt/cargo/registry/cache /opt/cargo/registry/index
+            exit 0
+        fi
         cargo test --release --locked --workspace --quiet
-        mkdir -p /target/man
-        sh packaging/manpages.sh /target/release /target/man
+        mkdir -p "$CARGO_TARGET_DIR/man"
+        sh packaging/manpages.sh "$CARGO_TARGET_DIR/release" "$CARGO_TARGET_DIR/man"
         # Match the changelog version to the generated snapshot package.
         printf "thurn (%s) unstable; urgency=medium\n\n  * Built from %s (branch %s, tag %s).\n\n -- Thurn contributors <thurn@users.invalid>  %s\n" \
             "$DEBVER" "$THURN_GIT_HASH" "$THURN_GIT_BRANCH" "$THURN_GIT_TAG" "$(date -R)" > packaging/debian/changelog
@@ -99,11 +118,10 @@ docker run --rm \
         lintian --fail-on error --no-tag-display-limit --suppress-tags appstream-metadata-validation-failed /out/*.deb
         chown "$HOST_UID:$HOST_GID" /out/*.deb
         ls -l /out
-        if [ "$CACHE_DEPS" = yes ]; then
-            cargo clean --locked --workspace --release
-            chown -R "$HOST_UID:$HOST_GID" /target/release /opt/cargo/registry/cache /opt/cargo/registry/index
-        fi
     '
+if [ "$compile_only" = yes ]; then
+    exit 0
+fi
 # Test the same source snapshot with the host's mail and crypto services.
 if [ "$run_e2e" = yes ]; then
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" "$SRC/scripts/e2e.sh" --release

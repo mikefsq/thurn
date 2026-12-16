@@ -23,7 +23,13 @@ export THURN_HOME="$(cygpath -aw "$profile/Thurn Résumé")"
 unset THURN_KEYRING
 trap 'rm -rf "$profile"' EXIT
 packages=(-p thurn-core -p thurn-dav -p thurn-render -p thurn -p thurn-gui)
+release_build=(cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn)
 cargo check --locked "${packages[@]}" --all-targets
+if [[ ${1:-} == --compile-only ]]; then
+    cargo test --locked "${packages[@]}" --no-run
+    "${release_build[@]}"
+    exit 0
+fi
 bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/debug"
 export PATH="$PWD/$CARGO_TARGET_DIR/debug:$PATH"
 # Keep Cargo's exact test paths. Reinvoking Cargo with different package
@@ -64,7 +70,7 @@ unset TZ
 rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/filter.exe"
 THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" "$core_tests" windows_filter_processes --ignored
 THURN_KEYRING=1 "$credential_tests" --ignored
-cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn
+"${release_build[@]}"
 bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/release"
 exe=target/windows/release/thurn-cli.exe
 "$exe" --version

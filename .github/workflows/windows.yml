@@ -36,26 +36,32 @@ jobs:
           versions=$( { rustc -vV; cargo -V; pacman -Q; } | sha256sum)
           echo "hash=${versions%% *}" >> "$(cygpath -u "$GITHUB_OUTPUT")"
 
-      - name: Cache Cargo downloads and compiled dependencies
+      - name: Restore Cargo downloads and compiled dependencies
         id: cargo-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &cargo-paths |
             target/ci-cargo/registry/cache
             target/ci-cargo/registry/index
-            target/windows/debug
-            target/windows/release
+            target/ci-deps
           key: cargo-v1-windows-2025-ucrt64-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+
+      - name: Compile tests and release binaries on a cache miss
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: bash scripts/windows-build.sh --compile-only
+
+      - name: Restore or stage compiled dependencies
+        shell: msys2 {0}
+        run: bash scripts/ci-cargo-cache.sh "${{ steps.cargo-cache.outputs.cache-hit }}"
+
+      - name: Save Cargo downloads and compiled dependencies
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *cargo-paths
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Build and test in a disposable Windows profile
         shell: msys2 {0}
         run: bash scripts/windows-build.sh
-
-      - name: Exclude Thurn binaries from the cache
-        if: steps.cargo-cache.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        run: |
-          set -e
-          cargo clean --locked --workspace
-          cargo clean --locked --workspace --release
-          rm -f target/windows/{debug,release}/WebView2Loader.dll
