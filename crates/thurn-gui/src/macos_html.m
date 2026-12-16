@@ -206,7 +206,6 @@ static NSString *const events =
     _ready = YES;
     _loading.hidden = YES;
     _web.hidden = NO;
-    if (self.parentWindow) [self orderFront:nil];
 }
 
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
@@ -307,8 +306,9 @@ void thurn_html_position(void *handle, NSWindow *parent, double x, double y, dou
     rect = NSIntegralRect([parent convertRectToScreen:rect]);
     if (!NSEqualRects(reader.frame, rect)) [reader setFrame:rect display:YES];
     if (!reader.parentWindow) {
+        // AppKit inserts the child immediately above its owner. Never raise
+        // it on page completion: another window or popup may already be open.
         [parent addChildWindow:reader ordered:NSWindowAbove];
-        if (reader.ready) [reader orderFront:nil];
     }
     [reader presentPage];
 }

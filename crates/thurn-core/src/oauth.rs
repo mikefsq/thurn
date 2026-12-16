@@ -24,8 +24,6 @@ struct TokenResponse {
     access_token: Option<String>,
     refresh_token: Option<String>,
     expires_in: Option<i64>,
-    error: Option<String>,
-    error_description: Option<String>,
 }
 
 struct Endpoints {
@@ -249,20 +247,44 @@ fn unpct(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// Interactive sign-in is synchronous. The sync workers refresh tokens in
+// spawn_blocking, under the refresh lock. Never forward credentials on a redirect.
+fn oauth_client() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(crate::webpki_tls_config())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?)
+}
+
+fn oauth_response(response: reqwest::blocking::Response) -> Result<serde_json::Value> {
+    const LIMIT: u64 = 10 * 1024 * 1024;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    response.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "OAuth response too large");
+    // Microsoft returns consent and sign-in diagnostics in HTTP 400 responses.
+    let json = serde_json::from_slice::<serde_json::Value>(&bytes);
+    if let Ok(body) = &json && let Some(error) = body["error"].as_str() {
+        bail!("{error}: {}", body["error_description"].as_str().unwrap_or_default());
+    }
+    anyhow::ensure!(status.is_success(), "OAuth request failed: {status}");
+    Ok(json?)
+}
+
 fn post_token(cfg: &OAuthCfg, mut form: Vec<(&str, String)>) -> Result<Token> {
     form.push(("client_id", cfg.client_id.to_string()));
     if let Some(s) = cfg.client_secret {
         form.push(("client_secret", s.to_string()));
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-    let mut resp = agent
+    let body = form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+    let response = oauth_client()?
         .post(&cfg.ep.token)
-        .send_form(form.iter().map(|(k, v)| (*k, v.as_str())))
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
         .context("token request failed")?;
-    let r: TokenResponse = resp.body_mut().read_json()?;
-    if let Some(err) = r.error {
-        bail!("{err}: {}", r.error_description.unwrap_or_default());
-    }
+    let r: TokenResponse = serde_json::from_value(oauth_response(response)?)?;
     Ok(Token {
         client_id: None,
         access_token: r.access_token.context("no access_token in response")?,
@@ -289,6 +311,10 @@ pub struct SignIn {
 /// deployment with an existing client registration can set auth.client_id.
 fn register_fastmail(scope: &str) -> Result<String> {
     let metadata = FASTMAIL_METADATA.context("This build has no Thurn OAuth metadata for Fastmail. Set Thurn’s published client metadata URL in Account Settings, or use a JMAP API token or an IMAP app password.")?;
+    register_client("https://api.fastmail.com/oauth/register", metadata, scope)
+}
+
+fn register_client(endpoint: &str, metadata: &str, scope: &str) -> Result<String> {
     let mut request: serde_json::Value = serde_json::from_str(metadata)?;
     anyhow::ensure!(request.is_object(), "invalid Fastmail client metadata");
     request["client_name"] = "Thurn".into();
@@ -299,8 +325,7 @@ fn register_fastmail(scope: &str) -> Result<String> {
     request["grant_types"] = serde_json::json!(["authorization_code", "refresh_token"]);
     request["response_types"] = serde_json::json!(["code"]);
     request["scope"] = scope.into();
-    let result: serde_json::Value = ureq::post("https://api.fastmail.com/oauth/register")
-        .send_json(request)?.body_mut().read_json()?;
+    let result = oauth_response(oauth_client()?.post(endpoint).json(&request).send()?)?;
     let allowed = result["scope"].as_str().context("missing registered scopes")?;
     anyhow::ensure!(scope.split_whitespace().all(|s| allowed.split_whitespace().any(|a| a == s)), "Fastmail declined required scopes");
     anyhow::ensure!(result["redirect_uris"].as_array().is_some_and(|a| a.iter().any(|v| v == "http://127.0.0.1/oauth/fastmail")), "Fastmail declined loopback redirect");
@@ -612,6 +637,86 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
         Ok(new.access_token)
     })
     .await?
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+
+    fn endpoint(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<(String, String)>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/oauth", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /oauth "));
+            let mut length = None;
+            let mut content_type = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" { break; }
+                let (name, value) = line.split_once(':').unwrap();
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = Some(value.trim().parse::<usize>().unwrap()),
+                    "content-type" => content_type = value.trim().to_owned(),
+                    _ => {}
+                }
+            }
+            let mut request = vec![0; length.unwrap()];
+            reader.read_exact(&mut request).unwrap();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            (content_type, String::from_utf8(request).unwrap())
+        });
+        (url, server)
+    }
+
+    fn config(token: String) -> OAuthCfg<'static> {
+        let mut ep = endpoints(Provider::Google, "");
+        ep.token = token;
+        OAuthCfg { ep, client_id: "desktop", client_secret: Some("a+b&c=d"), borrowed: false, paste: false }
+    }
+
+    #[tokio::test]
+    async fn refresh_encodes_form_and_returns_rotated_token() {
+        let (url, server) = endpoint("200 OK", r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#);
+        let token = tokio::task::spawn_blocking(move || post_token(&config(url), vec![
+            ("grant_type", "refresh_token".into()), ("refresh_token", "ré +/%".into()),
+        ])).await.unwrap().unwrap();
+        assert_eq!(token.bearer(), "new");
+        assert_eq!(token.refresh_token, "rotated");
+        let (mime, body) = server.join().unwrap();
+        assert_eq!(mime, "application/x-www-form-urlencoded");
+        assert_eq!(body, "grant_type=refresh_token&refresh_token=r%C3%A9+%2B%2F%25&client_id=desktop&client_secret=a%2Bb%26c%3Dd");
+    }
+
+    #[test]
+    fn token_errors_keep_consent_codes_and_reject_redirects() {
+        let (url, server) = endpoint("400 Bad Request", r#"{"error":"invalid_grant","error_description":"AADSTS65001"}"#);
+        let err = post_token(&config(url), vec![("code", "test".into())]).err().unwrap();
+        assert_eq!(err.to_string(), "invalid_grant: AADSTS65001");
+        server.join().unwrap();
+
+        let (url, server) = endpoint("307 Temporary Redirect\r\nLocation: /other", r#"{"access_token":"unexpected"}"#);
+        let err = post_token(&config(url), vec![("code", "test".into())]).err().unwrap();
+        assert!(err.to_string().contains("307"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fastmail_registration_sends_metadata_as_json() {
+        let (url, server) = endpoint("201 Created", r#"{"scope":"mail offline_access","client_id":"registered","redirect_uris":["http://127.0.0.1/oauth/fastmail"]}"#);
+        assert_eq!(register_client(&url, "{}", "mail offline_access").unwrap(), "registered");
+        let (mime, body) = server.join().unwrap();
+        assert_eq!(mime, "application/json");
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(request["scope"], "mail offline_access");
+        assert_eq!(request["token_endpoint_auth_method"], "none");
+        assert_eq!(request["redirect_uris"][0], "http://127.0.0.1/oauth/fastmail");
+    }
 }
 
 #[test]

@@ -1696,6 +1696,25 @@ mod tests {
         assert_eq!(list.preferred_width("subject", subject), 170);
         from.set_visible(true);
         settle(&|| subject.fixed_width() == 170 && from.fixed_width() == other);
+
+        // Keep the divider at the last column while the header spans the
+        // scrollbar. A non-overlay scrollbar guarantees a gutter on any theme.
+        let scroll = pane.child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
+        scroll.set_overlay_scrolling(false);
+        scroll.set_vscrollbar_policy(gtk::PolicyType::Always);
+        wait_for_layout(&list.view, || list.view.width() < pane.width());
+        settle(&|| true);
+        let grip = pane.last_child().unwrap();
+        let gutter = grip.prev_sibling().unwrap();
+        assert!(!gutter.can_target());
+        let cap = gutter.compute_bounds(&pane).unwrap();
+        let header = list.view.first_child().unwrap().compute_bounds(&pane).unwrap();
+        let divider = grip.compute_bounds(&pane).unwrap();
+        assert_eq!(cap.y(), header.y());
+        assert_eq!(cap.height(), header.height());
+        assert_eq!(cap.x(), header.x() + header.width());
+        assert_eq!(cap.x(), divider.x() + divider.width());
+        assert_eq!(cap.x() + cap.width(), pane.width() as f32);
         win.close();
     }
 

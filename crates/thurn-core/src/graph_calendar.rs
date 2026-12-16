@@ -440,24 +440,30 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
                 }
             }
         }
-        let have = store.events(Some(id))?;
-        let mut seen = vec![];
+        let mut remaining: std::collections::HashMap<_, _> = store.events(Some(id))?
+            .into_iter().map(|h| (h.url, (h.etag, h.data))).collect();
+        let mut updates = Vec::new();
         for e in events.iter().filter(|e| s(e, "type") != "occurrence" && s(e, "type") != "exception") {
             let series_id = s(e, "id");
             let root = series_root(e, &view, lo, hi);
             let obj_url = format!("{b}/me/events/{series_id}");
             let data = root.to_string();
-            seen.push(obj_url.clone());
             let etag = e["@odata.etag"].as_str().unwrap_or(s(e, "changeKey"));
-            if !have.iter().any(|h| h.url == obj_url && h.data == data && h.etag == etag) {
-                store.put_event(id, &obj_url, etag, &data)?;
-                changed += 1;
+            if !remaining.remove(&obj_url).is_some_and(|(tag, old)| tag == etag && old == data) {
+                updates.push((obj_url, etag, data));
             }
         }
-        for h in have.iter().filter(|h| !seen.contains(&h.url)) {
-            changed += store.delete_event(id, &h.url)? as usize;
-        }
-        store.set_calendar_state(id, "", "")?;
+        // Publish both sides of an invitation match and their UID index together.
+        store.transaction(|store| {
+            for (url, etag, data) in updates {
+                store.put_event(id, &url, etag, &data)?;
+                changed += 1;
+            }
+            for url in remaining.keys() {
+                changed += store.delete_event(id, url)? as usize;
+            }
+            store.set_calendar_state(id, "", "")
+        })?;
     }
     store.drop_calendars(&acct.name, &keep)?;
     Ok(changed)
@@ -859,6 +865,10 @@ pub async fn schedule(acct: &Account, paths: &Paths, who: &[String], from: Times
     Ok(out)
 }
 
+mod duplicates;
+pub use duplicates::{imported_copies, remove_imported_copy};
+pub(crate) use duplicates::hidden_import;
+
 /// Imported invitations for other identities retain client-managed scheduling.
 pub fn exchange_meeting(o: &Object) -> bool {
     o.ical.children_named("VEVENT").any(|e| e.get("ORGANIZER").is_some() && e.get(crate::invite::X_ACCOUNT).is_none())
@@ -867,6 +877,13 @@ pub fn exchange_meeting(o: &Object) -> bool {
 /// Store imported iCalendar as a plain Exchange appointment. Preserve its invitation data
 /// privately and omit server attendees to prevent scheduling mail.
 pub async fn put_ical(acct: &Account, paths: &Paths, cal: &Calendar, root: &Component, existing: Option<&Object>) -> Result<String> {
+    // A move must never remove its source if the destination already existed.
+    write_ical(acct, paths, cal, root, existing).await?
+        .context("This event already exists in Microsoft 365. The calendar has been refreshed.")
+}
+
+/// None means the server already had the UID and no appointment was created.
+pub(crate) async fn write_ical(acct: &Account, paths: &Paths, cal: &Calendar, root: &Component, existing: Option<&Object>) -> Result<Option<String>> {
     let g = graph(acct, paths).await?;
     let ev = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).context("no event")?;
     let occ = calendar::occurrences(
@@ -908,12 +925,21 @@ pub async fn put_ical(acct: &Account, paths: &Paths, cal: &Calendar, root: &Comp
             o.url.clone()
         }
         None => {
+            let uid = ev.text("UID");
+            anyhow::ensure!(!uid.trim().is_empty(), "Missing event UID");
+            if duplicates::on_server(&g, cal, &uid).await? {
+                sync(acct, paths).await?;
+                let store = Store::open_reader(paths)?;
+                anyhow::ensure!(!store.calendar_matches(cal.id, &calendar::Lookup::Uid(&uid))?.is_empty(),
+                    "The event changed during sync. Check the calendar again before importing.");
+                return Ok(None);
+            }
             let (_, made) = g.call(Method::POST, &format!("{}/events", cal.url), Some(&v), None).await?;
             format!("{}/me/events/{}", base(), s(&made, "id"))
         }
     };
     sync(acct, paths).await?;
-    Ok(url)
+    Ok(Some(url))
 }
 
 /// Invites people to (or uninvites them from) one of your Exchange events:

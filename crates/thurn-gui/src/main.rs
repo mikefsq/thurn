@@ -128,7 +128,14 @@ menubutton.warn > button { color: @warning_color; }
 .attachment { padding: 3px 8px; border: 1px solid alpha(currentColor, 0.2); }
 textview.body, textview.body text { font-family: monospace; }
 .statusbar { padding: 2px 8px; border-top: 1px solid alpha(currentColor, 0.15); font-size: smaller; }
-columnview.messages > header { background-color: alpha(currentColor, 0.07); border-bottom: 1px solid alpha(currentColor, 0.3); }
+columnview.messages > header, .message-header-gutter {
+    background: alpha(currentColor, 0.07);
+    border-bottom: 1px solid alpha(currentColor, 0.3);
+}
+columnview.messages > header > button:not(:hover):not(:active) {
+    background-color: transparent;
+    border-color: transparent;
+}
 columnview.messages > header > button {
     padding: 3px 6px;
     border-radius: 0;

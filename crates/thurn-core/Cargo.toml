@@ -14,12 +14,13 @@ async-imap = { version = "0.12.0", default-features = false, features = ["runtim
 base64 = "0.23.1"
 jiff.workspace = true
 directories = "6.0.0"
+form_urlencoded = "1.2.3"
 futures = "0.3.34"
 getrandom = { version = "0.4", features = ["std"] }
 gpgme = "0.11.0"
 idna = "1.1.0"
 jmap-client = { version = "0.4.5", default-features = false, features = ["async", "ring"] }
-lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "smtp-transport", "builder"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "smtp-transport"] }
 libc = "0.2.191"
 log = { version = "0.4.35", features = ["std", "kv"] }
 mail-builder = "2.0.1"
@@ -27,7 +28,7 @@ mail-parser = "0.11.9"
 thurn-dav = { version = "0.1.0", path = "../thurn-dav" }
 thurn-render = { version = "0.1.0", path = "../thurn-render" }
 notify = "9.0.0"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "blocking"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -37,10 +38,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "1.2.3"
 toml_edit = "0.25.21"
-ureq = { version = "3.5.2", features = ["json"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 webpki-roots = "1.0.12"
-zstd = "0.14.5"
 calcard-next = "3.0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -2367,6 +2367,52 @@ impl CalendarWin {
         list.append(&load);
     }
 
+    fn duplicate_notice(self: &Rc<Self>, g: &Gui, panel: &gtk::Box, native: &Object) {
+        let Some(cal) = self.calendar(native.calendar).filter(graph_calendar::is_graph) else { return };
+        let copies = match graph_calendar::imported_copies(&g.store, native) {
+            Ok(copies) => copies,
+            Err(e) => {
+                self.status.set_text(&format!("Could not check for duplicate invitations: {e}"));
+                return;
+            }
+        };
+        for copy in copies {
+            let Some(master) = copy.ical.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_none()) else { continue };
+            let title = master.text("SUMMARY");
+            let series = master.get("RRULE").is_some();
+            let note = gtk::Label::builder()
+                .label(format!("Showing the Microsoft 365 meeting. Hidden imported copy: {title}"))
+                .wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(55).xalign(0.0).build();
+            panel.append(&note);
+            if cal.readonly || cal.delegated { continue; }
+            let remove = gtk::Button::with_label("Remove Imported Copy…");
+            remove.set_halign(gtk::Align::Start);
+            let (weak, native, cal) = (Rc::downgrade(self), native.clone(), cal.clone());
+            remove.connect_clicked(move |_| {
+                let Some(me) = weak.upgrade() else { return };
+                let Some(g) = me.gui() else { return };
+                let Ok(acct) = g.pim_config().pim_account(&cal.account) else { return };
+                let detail = if series {
+                    "This deletes the entire imported series from Microsoft 365 on all devices. The original meeting and your response stay unchanged."
+                } else {
+                    "This deletes the imported appointment from Microsoft 365 on all devices. The original meeting and your response stay unchanged."
+                };
+                let ask = gtk::AlertDialog::builder().message(format!("Remove the imported copy of “{title}”?"))
+                    .detail(detail).buttons(["Cancel", "Remove Imported Copy"]).cancel_button(0).default_button(0).build();
+                let (weak, paths, cal, native, copy) = (weak.clone(), g.paths.clone(), cal.clone(), native.clone(), copy.clone());
+                ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
+                    let (Ok(1), Some(me)) = (r, weak.upgrade()) else { return };
+                    dismiss_editor(&me.editor);
+                    me.run("Removing imported copy", move || {
+                        thurn_core::send::block_on(graph_calendar::remove_imported_copy(&acct, &paths, &cal, &native, &copy))
+                            .map(|_| "Removed imported copy".to_owned()).map_err(|e| format!("{e:#}"))
+                    });
+                });
+            });
+            panel.append(&remove);
+        }
+    }
+
     /// An absent event opens the editor in creation mode.
     fn inspector(self: &Rc<Self>, existing: Option<(Object, Occurrence)>, e: Edit, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
         let Some(g) = self.gui() else { return };
@@ -2388,6 +2434,9 @@ impl CalendarWin {
         b.append(&title);
         b.append(&location);
         b.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        if let Some((obj, _)) = &existing {
+            self.duplicate_notice(&g, &b, obj);
+        }
         let link_button = |label: &str, uri: &str| {
             let button = gtk::Button::with_label(label);
             button.add_css_class("flat");
@@ -3200,9 +3249,13 @@ impl Gui {
         let win = self.calendar_window();
         if already_open { win.reload(); }
         let event = win.calendar(calendar).and_then(|c| {
-            let objects = cal::lookup(&self.store, &[c], cal::Lookup::Uid(&inv.uid)).ok()?;
-            let obj = objects.into_iter().find(|o| o.id == id)?;
-            invite::saved_occurrence(inv, &obj, win.tz.get())
+            let objects = cal::lookup(&self.store, std::slice::from_ref(&c), cal::Lookup::Uid(&inv.uid)).ok()?;
+            // Exchange may have supplied the original since the mail banner was drawn.
+            let obj = objects.iter().find(|o| o.id == id).or_else(|| {
+                objects.iter().find(|o| graph_calendar::is_graph(&c) && graph_calendar::imported_copies(&self.store, o)
+                    .is_ok_and(|copies| copies.iter().any(|copy| copy.id == id)))
+            })?;
+            invite::saved_occurrence(inv, obj, win.tz.get())
         });
         let Some(event) = event else {
             win.status.set_text("This event is no longer available in the selected calendar.");

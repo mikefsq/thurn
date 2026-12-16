@@ -192,16 +192,25 @@ impl Graph {
     /// A malformed page invalidates the entire listing.
     pub async fn pages(&self, first: String) -> Result<Vec<Value>> {
         let mut out = vec![];
+        self.visit_pages(first, |items| {
+            out.extend(items);
+            Ok(false)
+        }).await?;
+        Ok(out)
+    }
+
+    /// Return early on a match, retaining only one page during a lookup.
+    pub(crate) async fn visit_pages(&self, first: String, mut matched: impl FnMut(Vec<Value>) -> Result<bool>) -> Result<bool> {
         let mut visited = std::collections::HashSet::new();
         let mut next = Some(first);
         while let Some(url) = next {
             anyhow::ensure!(visited.insert(url.clone()), "Graph listing repeated a page");
             let (_, v) = self.call(reqwest::Method::GET, &url, None, None).await?;
             let (items, more) = page(v).with_context(|| format!("GET {url}"))?;
-            out.extend(items);
+            if matched(items)? { return Ok(true); }
             next = more;
         }
-        Ok(out)
+        Ok(false)
     }
 
     /// List the default contacts folder first. Display names may be absent.

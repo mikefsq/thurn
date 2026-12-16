@@ -197,7 +197,7 @@ pub fn eligible(cfg: &Config, cal: &Calendar, account: &str) -> bool {
 
 fn copies(store: &Store, cal: &Calendar, uid: &str) -> Result<Vec<Object>> {
     if uid.is_empty() { return Ok(Vec::new()); }
-    store.calendar_matches(cal.id, &calendar::Lookup::Uid(uid))
+    calendar::lookup(store, std::slice::from_ref(cal), calendar::Lookup::Uid(uid))
 }
 
 /// A saved invitation can be viewed even when its calendar isn't writable.
@@ -215,7 +215,7 @@ pub fn destinations(cfg: &Config, store: &Store, account: &str, uid: &str) -> Re
     Ok(result)
 }
 
-/// All writable, owned copies in the receiving account's calendars. Keep duplicate UIDs visible to the caller.
+/// All writable, owned copies in the receiving account's calendars. Keep ambiguous matches visible to the caller.
 pub fn existing(cfg: &Config, store: &Store, account: &str, uid: &str) -> Result<Vec<(Object, Calendar)>> {
     let mut found = Vec::new();
     for cal in calendar::visible_calendars(store, cfg)?.into_iter().filter(|c| eligible(cfg, c, account)) {
@@ -395,7 +395,10 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
             } else if acct.jmap_calendars() {
                 crate::jmap_calendar::put(acct, paths, target, &root, None, None).await?;
             } else if crate::graph_calendar::is_graph(target) {
-                crate::graph_calendar::put_ical(acct, paths, target, &root, None).await?;
+                if crate::graph_calendar::write_ical(acct, paths, target, &root, None).await?.is_none() {
+                    // Refresh the invitation banner without recording an import or an RSVP.
+                    return Ok(format!("Already in {}. Open the event to respond.", target.name));
+                }
             } else {
                 let c = calendar::client(acct, paths).await?;
                 let url = c.new_url(thurn_dav::Kind::Calendars, &target.url, &inv.uid)?;

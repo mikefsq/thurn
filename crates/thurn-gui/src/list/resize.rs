@@ -32,6 +32,25 @@ fn edge(view: &gtk::ColumnView, overlay: &gtk::Widget) -> Option<(gdk::Rectangle
     Some((rect, width))
 }
 
+// The gutter can be a CSS inset for an overlay scrollbar or space GTK
+// reserved for a regular scrollbar. Neither belongs to the last column.
+fn header_gutter(view: &gtk::ColumnView, overlay: &gtk::Overlay) -> Option<gdk::Rectangle> {
+    let header = view.first_child()?.compute_bounds(overlay)?;
+    let (left, right) = if view.direction() == gtk::TextDirection::Rtl {
+        (0, header.x() as i32)
+    } else {
+        ((header.x() + header.width()) as i32, overlay.width())
+    };
+    (right > left).then(|| {
+        gdk::Rectangle::new(
+            left,
+            header.y() as i32,
+            right - left,
+            header.height() as i32,
+        )
+    })
+}
+
 const TEXT_COLUMNS: [&str; 2] = ["subject", "from"];
 const MIN_TEXT: i32 = 64;
 
@@ -137,6 +156,12 @@ impl MessageList {
             .build();
         self.fit_columns(&scroll);
         let overlay = gtk::Overlay::builder().child(&scroll).vexpand(true).build();
+        let gutter = gtk::Box::builder()
+            .css_classes(["message-header-gutter"])
+            .can_target(false)
+            .build();
+        overlay.add_overlay(&gutter);
+        overlay.set_clip_overlay(&gutter, true);
         let grip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         grip.add_css_class("column-grip");
         grip.set_cursor_from_name(Some("col-resize"));
@@ -144,11 +169,13 @@ impl MessageList {
         overlay.set_clip_overlay(&grip, true);
 
         let view = self.view.clone();
-        overlay.connect_get_child_position(move |overlay, _| {
-            Some(
-                edge(&view, overlay.upcast_ref())
-                    .map_or(gdk::Rectangle::new(-GRIP, 0, GRIP, 1), |e| e.0),
-            )
+        overlay.connect_get_child_position(move |overlay, child| {
+            let rect = if child == &gutter {
+                header_gutter(&view, overlay)
+            } else {
+                edge(&view, overlay.upcast_ref()).map(|e| e.0)
+            };
+            Some(rect.unwrap_or_else(|| gdk::Rectangle::new(-GRIP, 0, GRIP, 1)))
         });
         let weak = overlay.downgrade();
         let reposition = move || {

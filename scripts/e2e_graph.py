@@ -229,6 +229,25 @@ check(sum(x[0] == "DELETE" for x in log[created:shorten]) == 2, "both future can
 code, out = run("calendar", "edit", "Holiday party", "--title", "Mine")
 check(code != 0 and "read only" in out, f"the shared calendar is read only → {out!r}")
 
+print("== Exchange receives the meeting after the last sync")
+g("/_seed", {"events": [{
+    "id": "late-meeting", "_cal": "cal-main", "iCalUId": "late-uid", "subject": "New meeting",
+    "type": "singleInstance", "changeKey": "1", "isOrganizer": False,
+    "organizer": {"emailAddress": {"address": "host@example.org"}},
+    "start": {"dateTime": "2026-12-16T20:00:00", "timeZone": "UTC"},
+    "end": {"dateTime": "2026-12-16T21:00:00", "timeZone": "UTC"},
+}]})
+ics = os.path.join(home, "forwarded.ics")
+with open(ics, "w") as f:
+    f.write("BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:late-uid\nSUMMARY:Fw: New meeting\n"
+            "ORGANIZER:mailto:host@example.org\nDTSTART:20261216T200000Z\nDTEND:20261216T210000Z\nEND:VEVENT\nEND:VCALENDAR\n")
+before_import = g("/_log")
+code, out = run("calendar", "import", ics, "--calendar", "Calendar")
+check(code != 0 and "already exists in Microsoft 365" in out and before_import == g("/_log"),
+      f"uncached meeting prevents a duplicate or an update → {out!r}")
+code, out = run("calendar", "show", "late-uid")
+check(code == 0 and "SUMMARY:New meeting" in out, "original meeting now cached")
+
 print("== a meeting sent to the Microsoft 365 address: answered through Exchange")
 code, out = run("calendar", "answer", "Budget review", "accept")
 check(code == 0 and "sent by Microsoft 365" in out, f"accept → {out!r}")

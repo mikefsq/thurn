@@ -912,6 +912,17 @@ mod tests {
     }
 
     #[test]
+    fn microsoft_display_name_on_unrelated_authenticated_domain() {
+        let raw = msg("From: Microsoft <noreply@microsoft-suppport.com>\r\nAuthentication-Results: spf=pass smtp.mailfrom=microsoft-suppport.com; dkim=pass header.d=microsoft-suppport.com; dmarc=pass action=none header.from=microsoft-suppport.com; compauth=pass reason=100");
+        let report = check(&raw, &Trust::Exchange, &History::default(), seen(0));
+        assert!(!report.needs_dmarc_notice());
+        assert_eq!(report.findings.iter().filter(|f| f.level > 0).map(|f| f.text.as_str()).collect::<Vec<_>>(), [
+            "The sender's name says microsoft, but this email comes from microsoft-suppport.com, not a microsoft address",
+            "This is the first email from anyone at microsoft-suppport.com",
+        ]);
+    }
+
+    #[test]
     fn names_lookalikes_reply_to_attachments_first_time() {
         let mut h = History::default();
         h.names.insert("david rowan".into(), vec!["david@north.example".into()]);

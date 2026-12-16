@@ -1,4 +1,4 @@
-//! Windowed WebView2 hosted by the GTK toplevel. All COM calls and callbacks
+//! Windowed WebView2 inside a child HWND. All COM calls and callbacks
 //! run on GTK's STA thread. Never pump a nested message loop to wait for Edge.
 use gtk::{gdk, glib, prelude::*};
 use std::{
@@ -11,6 +11,11 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetParent, HWND_BOTTOM, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SetWindowPos, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        },
     },
     core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result, w},
 };
@@ -42,7 +47,58 @@ impl Drop for Apartment {
 // WebView2 handles native wheel input using the Windows scrolling preference.
 pub fn set_wheel_lines(_: f64) {}
 
+// Give each controller its own clipping and stacking boundary. Edge can
+// reorder its children inside this host without reordering GTK surfaces.
+struct Host {
+    hwnd: HWND,
+    parent: HWND,
+}
+
+impl Host {
+    fn new(parent: HWND) -> Result<Self> {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE, w!("STATIC"), PCWSTR::null(),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                0, 0, 800, 600, Some(parent), None, None, None,
+            )?
+        };
+        Ok(Self { hwnd, parent })
+    }
+
+    fn position(&self, bounds: Option<RECT>) -> Result<()> {
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | if bounds.is_some() {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE
+        };
+        let rect = bounds.unwrap_or_default();
+        unsafe {
+            SetWindowPos(
+                self.hwnd, Some(HWND_BOTTOM), rect.left, rect.top,
+                rect.right - rect.left, rect.bottom - rect.top, flags,
+            )
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Windows also destroys child HWNDs when GTK closes the toplevel.
+        unsafe {
+            if GetParent(self.hwnd).ok() == Some(self.parent) {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn local_bounds(rect: RECT) -> RECT {
+    RECT { left: 0, top: 0, right: rect.right - rect.left, bottom: rect.bottom - rect.top }
+}
+
 struct View {
+    host: Host,
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
     pending_page: Rc<RefCell<Option<String>>>,
@@ -60,14 +116,21 @@ impl Drop for View {
 
 impl View {
     fn position(&self, bounds: Option<RECT>) {
-        if self.bounds.replace(bounds) == bounds {
+        let previous = self.bounds.get();
+        if previous == bounds {
             return;
         }
         unsafe {
             if let Some(rect) = bounds {
-                let _ = self.controller.SetBounds(rect);
+                let _ = self.controller.SetBounds(local_bounds(rect));
             }
-            let _ = self.controller.SetIsVisible(bounds.is_some());
+            if previous.is_some() != bounds.is_some() {
+                let _ = self.controller.SetIsVisible(bounds.is_some());
+            }
+            if self.host.position(bounds).is_ok() {
+                self.bounds.set(bounds);
+                let _ = self.controller.NotifyParentWindowPositionChanged();
+            }
         }
     }
 
@@ -78,7 +141,7 @@ impl View {
         let mut token = 0;
         unsafe {
             self.controller.SetIsVisible(false)?;
-            self.controller.SetBounds(reader.bounds().unwrap_or(RECT {
+            self.controller.SetBounds(reader.bounds().map(local_bounds).unwrap_or(RECT {
                 left: 0,
                 top: 0,
                 right: 800,
@@ -449,6 +512,8 @@ impl Reader {
             self.fail();
             return Ok(());
         };
+        let host = Host::new(unsafe { gdk_win32_surface_get_handle(surface.as_ptr()) })?;
+        let parent = host.hwnd;
         let weak = Rc::downgrade(self);
         let cb = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
             let Some(r) = weak.upgrade() else {
@@ -464,6 +529,7 @@ impl Reader {
                 && let Ok(web) = unsafe { controller.CoreWebView2() }
             {
                 let view = View {
+                    host,
                     controller,
                     web,
                     pending_page: Rc::default(),
@@ -488,7 +554,6 @@ impl Reader {
                 .cast::<ICoreWebView2Environment10>()?;
             let options = env.CreateCoreWebView2ControllerOptions()?;
             options.SetIsInPrivateModeEnabled(true)?;
-            let parent = gdk_win32_surface_get_handle(surface.as_ptr());
             env.CreateCoreWebView2ControllerWithOptions(parent, &options, &cb)
         }
     }
@@ -742,6 +807,37 @@ impl HtmlView {
 mod tests {
     use super::*;
     use std::time::Instant;
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetWindowRect, IsWindowVisible, WindowFromPoint,
+        },
+    };
+
+    fn native_window(widget: &impl IsA<gtk::Native>) -> HWND {
+        unsafe { gdk_win32_surface_get_handle(widget.surface().unwrap().as_ptr()) }
+    }
+
+    fn check_overlap(view: &HtmlView, owner: &gtk::Window, above: HWND) {
+        let front = view.reader.front.borrow();
+        let front = front.as_ref().unwrap();
+        let host = front.host.hwnd;
+        unsafe {
+            let mut parent = HWND::default();
+            front.controller.ParentWindow(&mut parent).unwrap();
+            assert_eq!(parent, host);
+            assert_eq!(GetAncestor(host, GA_ROOT), native_window(owner));
+            assert!(IsWindowVisible(host).as_bool());
+            let (mut a, mut b) = (RECT::default(), RECT::default());
+            GetWindowRect(host, &mut a).unwrap();
+            GetWindowRect(above, &mut b).unwrap();
+            let (x, y) = (a.left.max(b.left), a.top.max(b.top));
+            let (right, bottom) = (a.right.min(b.right), a.bottom.min(b.bottom));
+            assert!(x < right && y < bottom, "no overlap: {a:?} {b:?}");
+            let point = POINT { x: (x + right) / 2, y: (y + bottom) / 2 };
+            assert_eq!(GetAncestor(WindowFromPoint(point), GA_ROOT), above);
+        }
+    }
 
     #[track_caller]
     fn wait_for(mut ready: impl FnMut() -> bool) {
@@ -830,6 +926,45 @@ mod tests {
         wait_for(|| !clicked.borrow().is_empty());
         assert_eq!(clicked.take(), "Review https://example.invalid/");
         assert_eq!(evaluate(&view, "location.href"), r#""about:blank""#);
+
+        // Finish a real navigation behind each surface. The new page must
+        // be visible already, and Windows must hit the covering surface.
+        let model = gio::Menu::new();
+        model.append(Some("Copy"), Some("clipboard.copy"));
+        let popup = gtk::PopoverMenu::from_model(Some(&model));
+        popup.set_parent(&view.widget);
+        popup.set_pointing_to(Some(&gdk::Rectangle::new(140, 100, 1, 1)));
+        let other = gtk::Window::builder()
+            .transient_for(&window)
+            .title("Message")
+            .default_width(500)
+            .default_height(300)
+            .build();
+        for menu in [true, false] {
+            let ready = Rc::new(Cell::new(false));
+            let done = ready.clone();
+            let body = if menu { "Behind menu" } else { "Behind message" };
+            view.prepare(body, None, move |success| {
+                done.set(success);
+                true
+            });
+            if menu {
+                popup.popup();
+            } else {
+                other.present();
+            }
+            wait_for(|| ready.get());
+            assert_eq!(evaluate(&view, "document.body.innerText"), format!(r#""{body}""#));
+            if menu {
+                check_overlap(&view, &window, native_window(&popup));
+                popup.popdown();
+                wait_for(|| !popup.is_mapped());
+            } else {
+                check_overlap(&view, &window, native_window(&other));
+                other.close();
+            }
+        }
+        popup.unparent();
 
         let clean = thurn_render::browser::for_clean(
             r#"<p><a href="https://example.invalid/preview?a=1&amp;b=2">Clean reader</a></p>"#, &[], "",

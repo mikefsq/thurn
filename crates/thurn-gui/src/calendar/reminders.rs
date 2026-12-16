@@ -50,7 +50,7 @@ fn upcoming(
         .into_iter()
         .filter(|c| !c.is_subscription())
     {
-        cal::visit_objects(&store, Some(calendar.id), |object| {
+        cal::visit_calendar_objects(&store, &calendar, |object| {
             for (o, trigger) in
                 cal::due_reminders(&object, &calendar.account, cfg, fallback, lo, hi)
             {

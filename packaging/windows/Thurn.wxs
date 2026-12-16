@@ -1,0 +1,71 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Thurn" Manufacturer="Thurn contributors" Version="$(Version)"
+           UpgradeCode="5299f836-e749-49e9-912d-978e7f232dc2"
+           Scope="perUserOrMachine" InstallerVersion="500" Compressed="yes">
+    <!-- CI snapshots can share a Cargo version. Remove the old files inside the
+         transaction so a failed upgrade restores the previous installation. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Thurn is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(License)" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(Artwork)\dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(Artwork)\banner.bmp" />
+    <Icon Id="Thurn.ico" SourceFile="$(AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="Thurn.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/mikefsq/thurn" />
+
+    <!-- Windows Installer redirects ProgramFiles64Folder, ProgramMenuFolder
+         and HKMU according to the chosen installation scope. -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Thurn" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Application" Title="Thurn" Level="1">
+      <ComponentGroupRef Id="Payload" />
+      <ComponentRef Id="DesktopIntegration" />
+    </Feature>
+    <ComponentGroup Id="Payload" Directory="INSTALLFOLDER">
+      <Files Include="$(Payload)\**" />
+    </ComponentGroup>
+    <Component Id="DesktopIntegration" Directory="INSTALLFOLDER"
+               Guid="59a14e26-f386-4be7-86fe-3704a97bdd51">
+      <File Id="AppIcon" Source="$(AppIcon)" />
+      <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Thurn"
+                Target="[INSTALLFOLDER]bin\thurn.exe" WorkingDirectory="INSTALLFOLDER"
+                Icon="Thurn.ico" />
+      <RegistryValue Root="HKMU" Key="Software\RegisteredApplications" Name="Thurn"
+                     Type="string" Value="Software\Thurn\Capabilities" KeyPath="yes" />
+      <RegistryKey Root="HKMU" Key="Software\Thurn\Capabilities">
+        <RegistryValue Name="ApplicationName" Type="string" Value="Thurn" />
+        <RegistryValue Name="ApplicationDescription" Type="string" Value="Email, contacts and calendars" />
+        <RegistryValue Name="ApplicationIcon" Type="string" Value="&quot;[#AppIcon]&quot;,0" />
+        <RegistryKey Key="FileAssociations">
+          <RegistryValue Name=".eml" Type="string" Value="Thurn.Message" />
+          <RegistryValue Name=".ics" Type="string" Value="Thurn.Calendar" />
+          <RegistryValue Name=".vcs" Type="string" Value="Thurn.Calendar" />
+          <RegistryValue Name=".vcf" Type="string" Value="Thurn.Contact" />
+        </RegistryKey>
+        <RegistryValue Key="URLAssociations" Name="mailto" Type="string" Value="Thurn.Mailto" />
+      </RegistryKey>
+
+      <!-- Offer handlers through Default Apps and Open With. Windows owns UserChoice. -->
+      <?foreach kind in Message;Calendar;Contact;Mailto ?>
+        <RegistryKey Root="HKMU" Key="Software\Classes\Thurn.$(kind)">
+          <RegistryValue Type="string" Value="Thurn $(kind)" />
+          <?if $(kind) = Mailto ?>
+            <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <?endif?>
+          <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[#AppIcon]&quot;,0" />
+          <RegistryValue Key="shell\open\command" Type="string"
+                         Value="&quot;[INSTALLFOLDER]bin\thurn.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+      <?endforeach?>
+      <RegistryValue Root="HKMU" Key="Software\Classes\.eml\OpenWithProgids" Name="Thurn.Message" Type="string" Value="" />
+      <RegistryValue Root="HKMU" Key="Software\Classes\.ics\OpenWithProgids" Name="Thurn.Calendar" Type="string" Value="" />
+      <RegistryValue Root="HKMU" Key="Software\Classes\.vcs\OpenWithProgids" Name="Thurn.Calendar" Type="string" Value="" />
+      <RegistryValue Root="HKMU" Key="Software\Classes\.vcf\OpenWithProgids" Name="Thurn.Contact" Type="string" Value="" />
+    </Component>
+  </Package>
+</Wix>

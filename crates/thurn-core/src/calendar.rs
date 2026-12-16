@@ -131,7 +131,13 @@ pub enum Lookup<'a> {
 pub fn lookup(store: &Store, calendars: &[Calendar], query: Lookup<'_>) -> Result<Vec<Object>> {
     let mut objects = Vec::new();
     for cal in calendars {
-        objects.extend(store.calendar_matches(cal.id, &query)?);
+        let graph = crate::graph_calendar::is_graph(cal);
+        for o in store.calendar_matches(cal.id, &query)? {
+            // Explicit resource URLs still address the exact stored object.
+            if graph && !matches!(query, Lookup::Url(_)) && !matches!(query, Lookup::Key(k) if k == o.url)
+                && crate::graph_calendar::hidden_import(store, &o)? { continue; }
+            objects.push(o);
+        }
     }
     Ok(objects)
 }
@@ -139,7 +145,7 @@ pub fn lookup(store: &Store, calendars: &[Calendar], query: Lookup<'_>) -> Resul
 pub fn calendar_objects(store: &Store, calendars: &[Calendar]) -> Result<Vec<Object>> {
     let mut objects = Vec::new();
     for calendar in calendars {
-        objects.extend(objects_in(store, Some(calendar.id))?);
+        visit_calendar_objects(store, calendar, |o| objects.push(o))?;
     }
     Ok(objects)
 }
@@ -166,6 +172,17 @@ pub(crate) fn objects_in(store: &Store, calendar: Option<i64>) -> Result<Vec<Obj
     let mut objects = Vec::new();
     visit_objects(store, calendar, |object| objects.push(object))?;
     Ok(objects)
+}
+
+/// Use the same display choice for reminders and full-calendar views. Exports
+/// and archive conversion still read all original resources via objects_in.
+pub fn visit_calendar_objects(store: &Store, cal: &Calendar, mut visit: impl FnMut(Object)) -> Result<()> {
+    let graph = crate::graph_calendar::is_graph(cal);
+    visit_objects(store, Some(cal.id), |o| {
+        if !graph || !crate::graph_calendar::hidden_import(store, &o).unwrap_or(false) {
+            visit(o);
+        }
+    })
 }
 
 /// Parse one item at a time so reminder scheduling need not retain a calendar.

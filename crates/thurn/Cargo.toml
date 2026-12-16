@@ -17,7 +17,7 @@ log = "0.4.35"
 anyhow = "1.0.105"
 jiff.workspace = true
 mail-parser = "0.11.9"
-ratatui = "0.30.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
 ratatui-textarea = "0.9.5"
 unicode-width = "0.2.3"
 thurn-core = { version = "0.1.0", path = "../thurn-core" }

@@ -96,11 +96,34 @@ jobs:
         timeout-minutes: 5
         run: ./packaging/windows/test-zip.ps1 -Archive dist/windows/Thurn-windows-x64.zip
 
-      - name: Upload standalone Windows package and checksum
+      - name: Cache pinned WiX packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/wix
+          key: wix-windows-x64-${{ hashFiles('packaging/windows/build-msi.ps1') }}
+
+      - name: Build the x64 MSI from the tested ZIP
+        shell: powershell
+        timeout-minutes: 8
+        run: ./packaging/windows/build-msi.ps1 -Archive dist/windows/Thurn-windows-x64.zip
+
+      - name: Test per-user installation, upgrade and removal
+        shell: powershell
+        timeout-minutes: 5
+        run: ./packaging/windows/test-msi.ps1 -Installer dist/windows/Thurn-windows-x64.msi
+
+      - name: Test all-users installation, upgrade and removal
+        shell: powershell
+        timeout-minutes: 5
+        run: ./packaging/windows/test-msi.ps1 -Installer dist/windows/Thurn-windows-x64.msi -PerMachine
+
+      - name: Upload Windows installer, standalone ZIP and checksums
         uses: actions/upload-artifact@v7
         with:
           name: thurn-windows-x64
           path: |
+            dist/windows/Thurn-windows-x64.msi
+            dist/windows/Thurn-windows-x64.msi.sha256
             dist/windows/Thurn-windows-x64.zip
             dist/windows/Thurn-windows-x64.zip.sha256
           if-no-files-found: error

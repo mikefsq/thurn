@@ -115,6 +115,15 @@ pub fn ensure_crypto() {
     });
 }
 
+/// IMAP and OAuth use the bundled WebPKI roots on all platforms.
+fn webpki_tls_config() -> tokio_rustls::rustls::ClientConfig {
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    ensure_crypto();
+    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()
+}
+
 /// `THURN_<name>` from the environment: HOME, LOG, KEYRING.
 pub fn env(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(format!("THURN_{name}"))
