@@ -1,0 +1,22 @@
+name: Upload package and SHA-256 checksum
+description: Publish the package and its checksum as independent, unwrapped downloads.
+inputs:
+  path:
+    description: Path to the tested package with an adjacent .sha256 file
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Upload package
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ inputs.path }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Upload checksum
+      uses: actions/upload-artifact@v7
+      with:
+        path: ${{ inputs.path }}.sha256
+        archive: false
+        if-no-files-found: error
