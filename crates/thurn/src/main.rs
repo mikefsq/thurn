@@ -861,14 +861,13 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, rest: &[&str]) -> Result<
         compose_ui::Decision::Abort => None,
     };
     if let Some((d, action)) = operation {
-        let account = cfg.account(&d.account)?;
-        let message = send::block_on(send::finish(account, paths, &mut store, d, action))
-            .with_context(|| format!("Draft text retained in {}", editor_file.display()))?;
+        let message = cfg.account(&d.account)
+            .and_then(|account| send::block_on(send::finish(account, paths, &mut store, d, action)))
+            .with_context(|| format!("Draft text retained in {}", editor_file.keep().display()))?;
         println!("  {message}");
     } else {
         println!("  Discarded.");
     }
-    std::fs::remove_file(editor_file)?;
     Ok(())
 }
 

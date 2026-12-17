@@ -58,6 +58,22 @@ pub(crate) fn mode(meta: &fs::Metadata) -> u32 {
     meta.permissions().mode()
 }
 
+/// Validate the directory itself before tightening permissions on an existing one.
+pub(crate) fn private_temp_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    private_dir().recursive(true).create(path)?;
+    let dir = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?;
+    let meta = dir.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if mode(&meta) & 0o777 != 0o700 {
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

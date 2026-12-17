@@ -3,11 +3,10 @@
 
 use anyhow::{Context, Result, bail};
 use crate::terminal::{print, println};
-use thurn_core::Paths;
-use thurn_core::compose::{Draft, random_hex};
-use thurn_core::config::Config;
+use thurn_core::{Paths, PrivateText, compose::Draft, config::Config};
+use thurn_dav::vcard::Card;
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub enum Decision {
     Send(Draft),
@@ -20,6 +19,8 @@ pub(crate) fn run_editor(path: &Path) -> Result<()> {
     // Pass the filename as a shell argument so spaces and metacharacters stay literal.
     #[cfg(windows)]
     let status = thurn_core::configured_command(&editor)?.arg(path).status().context("starting editor")?;
+    #[cfg(unix)]
+    let _signals = [EditorSignal::catch(libc::SIGINT)?, EditorSignal::catch(libc::SIGQUIT)?];
     #[cfg(unix)]
     let status = std::process::Command::new("sh")
         .arg("-c")
@@ -47,17 +48,56 @@ pub(crate) fn ask(prompt: &str) -> String {
     line.trim().to_string()
 }
 
-pub(crate) fn private_file(dir: &Path) -> Result<PathBuf> {
-    #[cfg(windows)]
-    thurn_core::private_draft_directory(dir)?;
-    #[cfg(unix)]
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+/// Let the editor handle terminal interrupts. A caught signal resets to its
+/// default disposition on exec, unlike SIG_IGN which the editor would inherit.
+#[cfg(unix)]
+struct EditorSignal(libc::c_int, libc::sigaction);
+
+#[cfg(unix)]
+impl EditorSignal {
+    fn catch(signal: libc::c_int) -> std::io::Result<Self> {
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: both actions live through sigaction, and the handler is a
+        // static C function that performs no work. Only the UI launches editors.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_sigaction = ignore as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            if libc::sigaction(signal, &action, &mut old) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self(signal, old))
+        }
     }
-    Ok(dir.join(format!("draft-{}.txt", random_hex(6)?)))
+}
+
+#[cfg(unix)]
+impl Drop for EditorSignal {
+    fn drop(&mut self) {
+        // SAFETY: restore the action returned by sigaction for this signal.
+        unsafe { libc::sigaction(self.0, &self.1, std::ptr::null_mut()); }
+    }
+}
+
+fn edit(file: &PrivateText) -> Result<String> {
+    run_editor(file.path())?;
+    Ok(file.read()?)
+}
+
+pub(crate) fn edit_text(paths: &Paths, ext: &str, text: &str) -> Result<String> {
+    edit(&PrivateText::create(paths, "edit", ext, text)?)
+}
+
+pub(crate) fn edit_contact(paths: &Paths, old: &Card) -> Result<Option<Card>> {
+    let text = edit_text(paths, "vcf", &old.to_string().replace("\r\n", "\n"))?;
+    edited_card(old, &text)
+}
+
+fn edited_card(old: &Card, text: &str) -> Result<Option<Card>> {
+    let card = thurn_dav::vcard::parse(text).context("that isn't a vCard any more; nothing saved")?;
+    Ok((&card != old).then_some(card))
 }
 
 fn summary(d: &Draft) {
@@ -123,13 +163,17 @@ fn find_keys(cfg: &Config, draft: &mut Draft) {
 }
 
 /// Keep the draft editable until the user sends, postpones or discards it.
-pub fn edit_loop(cfg: &Config, paths: &Paths, mut draft: Draft) -> Result<(Decision, PathBuf)> {
-    let path = private_file(&paths.tmp())?;
-    let mut text = draft.to_text();
+pub fn edit_loop(cfg: &Config, paths: &Paths, mut draft: Draft) -> Result<(Decision, PrivateText)> {
+    let file = PrivateText::create(paths, "draft", "txt", &draft.to_text())?;
     let result = loop {
-        std::fs::write(&path, &text)?;
-        run_editor(&path).with_context(|| format!("Draft text retained in {}", path.display()))?;
-        text = std::fs::read_to_string(&path)?;
+        // Reopen the editor's last version without truncating or recreating it.
+        let text = match edit(&file) {
+            Ok(text) => text,
+            Err(e) if file.path().symlink_metadata().is_ok_and(|m| m.is_file()) => {
+                return Err(e.context(format!("Draft text retained in {}", file.keep().display())));
+            }
+            Err(e) => return Err(e),
+        };
         if let Err(e) = draft.apply_text(cfg, &text) {
             println!();
             println!("  Problem: {e:#}");
@@ -172,5 +216,21 @@ pub fn edit_loop(cfg: &Config, paths: &Paths, mut draft: Draft) -> Result<(Decis
             break d;
         }
     };
-    Ok((result, path))
+    Ok((result, file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_card_classifies() -> Result<()> {
+        let old = Card::new("person", "Original");
+        let editor_text = old.to_string().replace("\r\n", "\n");
+        assert!(edited_card(&old, &editor_text)?.is_none());
+        assert!(edited_card(&old, "garbage").is_err());
+        let changed = edited_card(&old, &editor_text.replace("Original", "Updated"))?.unwrap();
+        assert_eq!(changed.name(), "Updated");
+        Ok(())
+    }
 }

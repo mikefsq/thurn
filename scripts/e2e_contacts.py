@@ -4,6 +4,7 @@ against Radicale. Calendar discovery is read-only.
 Usage: python3 -I -u scripts/e2e_contacts.py
 """
 import base64, os, shutil, subprocess, sys, tempfile, urllib.request
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_paths import CACHE, CLI as THURN
@@ -18,11 +19,12 @@ def check(cond, what):
     failures += 0 if cond else 1
 
 
-def run(home, *args, editor=None):
+def run(home, *args, editor=None, umask=-1):
     env = dict(os.environ, THURN_HOME=home)
     if editor:
         env["EDITOR"] = editor
-    p = subprocess.run([THURN, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+        env.pop("VISUAL", None)
+    p = subprocess.run([THURN, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, umask=umask)
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
@@ -96,6 +98,46 @@ check(out.startswith("Seed Renamed"), f"edit made elsewhere arrives → {out!r}"
 dav("DELETE", "/test/contacts/other.vcf")
 code, out = run(home, "contacts", "sync")
 check("3 contacts" in out, f"delete made elsewhere arrives → {out!r}")
+
+print("== private editor files")
+tmp = Path(home, "data", "tmp")
+(tmp / "keep").mkdir(parents=True, exist_ok=True)
+for sibling in (tmp / "other.txt", tmp / "keep" / "file"):
+    sibling.write_text("keep")
+before = set(tmp.iterdir())
+editor = Path(home, "contact-editor")
+for name, command, expected in [
+    ("cancel", "exit 0", "no change"),
+    ("failure", 'echo garbage > "$1"; exit 3', "exited"),
+    ("invalid", 'echo garbage > "$1"', "isn't a vCard"),
+    ("interrupt", "kill -INT $PPID; kill -INT $$", "exited"),
+    ("replace", """sed 's/^FN:.*/FN:Seed Replaced/' "$1" > "$1.new" && mv "$1.new" "$1" """, "saved Seed Replaced"),
+]:
+    status, original = dav("GET", "/test/contacts/seed.vcf")
+    editor.write_text("""#!/bin/sh
+set -e
+python3 -I - "$1" > "$THURN_HOME/modes" <<'PY'
+from pathlib import Path
+import sys
+file = Path(sys.argv[1]).resolve()
+for p in (file, file.parent):
+    info = p.stat()
+    print(oct(info.st_mode & 0o777), info.st_uid)
+print(file)
+PY
+cp "$1" "$1~"
+""" + command + "\n")
+    editor.chmod(0o700)
+    code, out = run(home, "contacts", "edit", "seed@dav.example", editor='exec "$THURN_HOME/contact-editor"', umask=0)
+    check((code == 0) == (name in ("cancel", "replace")) and expected in out, f"{name} → {out!r}")
+    mode, parent, filename = Path(home, "modes").read_text().splitlines()
+    check(mode == f"0o600 {os.getuid()}" and parent == f"0o700 {os.getuid()}" and Path(filename).parent == tmp.resolve(),
+          f"{name} uses a private file inside the profile")
+    check(set(tmp.iterdir()) == before and (tmp / "keep" / "file").read_text() == "keep"
+          and (tmp / "other.txt").read_text() == "keep", f"{name} cleans only editor files")
+    after, current = dav("GET", "/test/contacts/seed.vcf")
+    check(status == after == 200 and ("FN:Seed Replaced" in current if name == "replace" else original == current),
+          f"{name} preserves the expected server card")
 
 print("== edit here (in $EDITOR), conflict")
 ed = os.path.join(home, "ed.sh")

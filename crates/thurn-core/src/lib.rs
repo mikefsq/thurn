@@ -310,7 +310,109 @@ pub fn format_local(seconds: i64, format: &str) -> String {
 #[cfg(windows)]
 pub use platform::launch::configured_command;
 
-#[cfg(windows)]
-pub fn private_draft_directory(dir: &std::path::Path) -> std::io::Result<()> {
-    platform::permissions::private_dir().recursive(true).create(dir)
+/// An editor or browser file in the profile's private temporary directory.
+/// TempPath owns cleanup even if the editor replaces the file by renaming.
+pub struct PrivateText(tempfile::TempPath);
+
+impl PrivateText {
+    pub fn create(paths: &Paths, stem: &str, ext: &str, text: &str) -> std::io::Result<Self> {
+        use platform::permissions;
+        use std::io::Write;
+        if !stem.bytes().chain(ext.bytes()).all(|b| b.is_ascii_alphanumeric()) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let dir = paths.tmp();
+        #[cfg(unix)]
+        permissions::private_temp_dir(&dir)?;
+        #[cfg(windows)]
+        permissions::profile(&dir)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(&format!("{stem}-")).suffix(&format!(".{ext}")).rand_bytes(16)
+            .make_in(dir, |p| permissions::private_file().create_new(true).open(p))?;
+        file.write_all(text.as_bytes())?;
+        Ok(Self(file.into_temp_path()))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    pub fn read(&self) -> std::io::Result<String> {
+        std::io::read_to_string(platform::permissions::open_regular(self.path())?)
+    }
+
+    pub fn keep(mut self) -> PathBuf {
+        self.0.disable_cleanup(true);
+        self.path().to_owned()
+    }
+}
+
+impl Drop for PrivateText {
+    fn drop(&mut self) {
+        let mut backup = self.path().as_os_str().to_owned();
+        backup.push("~");
+        let _ = std::fs::remove_file(backup);
+    }
+}
+
+#[cfg(test)]
+mod private_text_tests {
+    use super::*;
+    use std::{fs, io};
+
+    fn profile(dir: &tempfile::TempDir) -> Paths {
+        Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().to_owned() }
+    }
+
+    #[test]
+    fn editor_replacement_and_cleanup_leave_other_files_alone() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let paths = profile(&home);
+        let draft = PrivateText::create(&paths, "draft", "txt", "original")?;
+        let kept = PrivateText::create(&paths, "draft", "txt", "retain")?.keep();
+        let path = draft.path().to_owned();
+        assert_ne!(path, kept);
+        let sibling = paths.tmp().join("other");
+        fs::create_dir(&sibling)?;
+        let backup = path.with_extension("txt~");
+        fs::rename(&path, &backup)?;
+        fs::write(&path, "replacement")?;
+        assert_eq!(draft.read()?, "replacement");
+        drop(draft);
+        assert!(!path.exists() && !backup.exists());
+        assert!(sibling.is_dir());
+        assert_eq!(fs::read_to_string(kept)?, "retain");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_text_rejects_links_and_secures_existing_directory() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = tempfile::tempdir()?;
+        let paths = profile(&home);
+        let dir = paths.tmp();
+        let other = home.path().join("other");
+        fs::create_dir(&other)?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755))?;
+        symlink(&other, &dir)?;
+        let create = || PrivateText::create(&paths, "edit", "vcf", "private");
+        assert!(create().is_err());
+        assert_eq!(other.metadata()?.permissions().mode() & 0o777, 0o755);
+        fs::remove_file(&dir)?;
+        fs::rename(other, &dir)?;
+        let file = create()?;
+        assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(file.path().metadata()?.permissions().mode() & 0o777, 0o600);
+        let collision = platform::permissions::private_file().create_new(true).open(file.path());
+        assert_eq!(collision.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(file.read()?, "private");
+        fs::remove_file(file.path())?;
+        symlink(home.path().join("config.toml"), file.path())?;
+        fs::write(&paths.config_file, "other")?;
+        assert!(file.read().is_err());
+        drop(file);
+        assert_eq!(fs::read_to_string(paths.config_file)?, "other");
+        Ok(())
+    }
 }

@@ -1763,20 +1763,11 @@ impl Store {
 
     /// Path of an existing local file with this content (for hard links).
     fn same_content(&self, sha: &str) -> Result<Option<PathBuf>> {
-        let hit: Option<(String, String)> = self
-            .db
-            .query_row(
-                "SELECT f.account || '/' || f.dir, m.file FROM messages m JOIN folders f ON f.id = m.folder_id
-                 WHERE m.sha256 = ?1 AND m.file IS NOT NULL LIMIT 1",
-                [sha],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        Ok(hit.map(|(ad, f): (String, String)| {
-            let (account, d) = ad.split_once('/').unwrap_or(("", &ad));
-            self.root(account).join(d).join(f)
-        })
-        .filter(|p| p.exists()))
+        Ok(self.db.query_row(
+            "SELECT f.account, f.dir, m.file FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.sha256 = ?1 AND m.file IS NOT NULL LIMIT 1",
+            [sha], |r| self.message_path(r).map(|(path, _)| path),
+        ).optional()?.filter(|p| p.exists()))
     }
 
     fn index_body(&self, id: i64, raw: &[u8]) -> Result<()> {
@@ -1998,18 +1989,13 @@ impl Store {
     }
 
     fn read_cached_body(&self, id: i64, include_partial: bool, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Option<(Vec<u8>, String)>> {
-        let hit: Option<(String, String, Option<String>)> = self
-            .db
-            .query_row(
-                "SELECT f.account || '/' || f.dir, m.file, m.sha256 FROM messages m JOIN folders f ON f.id = m.folder_id
-                 WHERE m.id = ?1 AND (m.body_state = 1 OR (?2 AND m.body_state = 3)) AND m.file IS NOT NULL",
-                params![id, include_partial],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((ad, file, sha)) = hit else { return Ok(None) };
-        let (account, dir) = ad.split_once('/').unwrap_or(("", ad.as_str()));
-        let path = self.root(account).join(dir).join(&file);
+        let hit = self.db.query_row(
+            "SELECT f.account, f.dir, m.file, m.sha256 FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.id = ?1 AND (m.body_state = 1 OR (?2 AND m.body_state = 3)) AND m.file IS NOT NULL",
+            params![id, include_partial],
+            |r| Ok((self.message_path(r)?, r.get::<_, Option<String>>(3)?)),
+        ).optional()?;
+        let Some(((path, file), sha)) = hit else { return Ok(None) };
         let read = || -> std::io::Result<(Vec<u8>, String)> {
             use std::io::Read;
             let Some(cancel) = cancel else {
@@ -2652,16 +2638,20 @@ impl Store {
     }
 
 
+    /// The first three columns are account key, folder directory and relative filename.
+    fn message_path(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<(PathBuf, String)> {
+        let account: String = row.get(0)?;
+        let file: String = row.get(2)?;
+        Ok((self.root(&account).join(row.get::<_, String>(1)?).join(&file), file))
+    }
+
     /// Return the local Maildir file when the message body is available.
     pub fn file_path(&self, id: i64) -> Result<Option<PathBuf>> {
-        let r: Option<(i64, Option<String>)> = self
-            .db
-            .query_row("SELECT folder_id, file FROM messages WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        Ok(match r {
-            Some((fid, Some(file))) => Some(self.dir(fid)?.join(file)),
-            _ => None,
-        })
+        Ok(self.db.query_row(
+            "SELECT f.account, f.dir, m.file FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.id = ?1 AND m.file IS NOT NULL",
+            [id], |r| self.message_path(r).map(|(path, _)| path),
+        ).optional()?)
     }
 
     /// Recent messages not yet run through the filters: (id, has attachments).
@@ -4583,6 +4573,36 @@ mod tests {
         assert_eq!(s.search("board", None, 10).unwrap().len(), 0);
         assert_eq!(std::fs::read_dir(dir.join("mail/a/INBOX/cur")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_body_reads_for_account_with_slash() -> Result<()> {
+        let (mut s, dir) = temp_store("slash-read");
+        let inbox = s.upsert_folder("older/account", "INBOX", Some("/"), None, true)?;
+        let raw = msg(1, "legacy");
+        add(&mut s, inbox, 1, &raw, SEEN);
+        let id = s.ids_for_uids(inbox, &[1])?[0];
+        assert_eq!(s.read_cached_body(id, false, None)?.unwrap().0, raw);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn duplicates_hard_link_for_account_with_slash() -> Result<()> {
+        let (mut s, dir) = temp_store("slash-dedup");
+        let inbox = s.upsert_folder("a/b", "INBOX", Some("/"), None, true)?;
+        let archive = s.upsert_folder("a/b", "Archive", Some("/"), None, true)?;
+        let raw = msg(1, "legacy");
+        add(&mut s, inbox, 1, &raw, SEEN);
+        add(&mut s, archive, 9, &raw, SEEN);
+        let original = s.file_path(s.ids_for_uids(inbox, &[1])?[0])?.unwrap();
+        let copy = s.file_path(s.ids_for_uids(archive, &[9])?[0])?.unwrap();
+        assert_ne!(original, copy);
+        assert_eq!(filesystem::file_id(&original)?, filesystem::file_id(&copy)?);
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

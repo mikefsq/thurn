@@ -4,6 +4,7 @@ fake_editor.py as the draft editor.
 Usage: scripts/testserver.sh seed 2000 && python3 -I -u scripts/e2e_send.py
 """
 import imaplib, json, os, subprocess, sys, time, urllib.request
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_paths import CACHE, ROOT, CLI as THURN
@@ -59,8 +60,23 @@ print("0. sync")
 sync()
 mailpit("/messages", "DELETE")
 
+print("0a. draft recovery")
+tmp = Path(HOME, "data", "tmp")
+drafts = set(tmp.glob("draft-*"))
+failed = subprocess.run(
+    [THURN, "compose"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+    env=dict(os.environ, THURN_HOME=HOME, VISUAL="""sh -c 'echo recovery >> "$1"; exit 3' sh"""),
+)
+retained = (failed.stdout + failed.stderr).partition("Draft text retained in ")[2].splitlines()
+saved = set(tmp.glob("draft-*")) - drafts
+check(failed.returncode != 0 and len(saved) == 1 and retained and Path(retained[0]) in saved
+      and "recovery" in Path(retained[0]).read_text(), "failed editor reports and retains the edited draft")
+for path in saved:
+    path.unlink()
+
 print("1. reply with Bcc")
 out = run(["reply", "m1991@example.com"], body="Thanks, noted.\n", bcc="secret@x.example")
+check(set(tmp.glob("draft-*")) == drafts, "successful send cleans up the draft")
 check("sent to 2 recipients from test@example.com" in out, f"reply sent ({out.strip().splitlines()[-2] if out.strip() else out!r})")
 m, raw = last_sent()
 check(m["From"]["Address"] == "test@example.com", "From is the account's identity")

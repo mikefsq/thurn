@@ -481,15 +481,9 @@ impl App {
                 p.tick();
                 if let Some(e) = p.take_editor() {
                     term_restore();
-                    let text = (|| -> Result<String> {
-                        let path = crate::compose_ui::private_file(&self.paths.tmp())?.with_extension("vcf");
-                        std::fs::write(&path, e.card.to_string().replace("\r\n", "\n"))?;
-                        let r = crate::compose_ui::run_editor(&path).and_then(|()| Ok(std::fs::read_to_string(&path)?));
-                        let _ = std::fs::remove_file(&path);
-                        r
-                    })();
+                    let result = crate::compose_ui::edit_contact(&self.paths, &e.card);
                     *term = term_init();
-                    p.edited(e, text);
+                    p.edited(e, result);
                 }
             }
             if std::mem::take(&mut self.external_edit)
@@ -497,12 +491,9 @@ impl App {
             {
                 term_restore();
                 let result = (|| -> Result<thurn_core::compose::Draft> {
-                    let path = crate::compose_ui::private_file(&self.paths.tmp())?;
                     let mut d = c.draft();
-                    std::fs::write(&path, d.to_text())?;
-                    let edited = crate::compose_ui::run_editor(&path).and_then(|()| Ok(std::fs::read_to_string(&path)?));
-                    let _ = std::fs::remove_file(&path);
-                    d.apply_text(&self.cfg, &edited?)?;
+                    let edited = crate::compose_ui::edit_text(&self.paths, "txt", &d.to_text())?;
+                    d.apply_text(&self.cfg, &edited)?;
                     Ok(d)
                 })();
                 *term = term_init();
@@ -1281,20 +1272,15 @@ impl App {
             let subject = self.cur().map(|r| r.subject.clone()).unwrap_or_default();
             let page = thurn_render::browser::sanitize(&html, &subject, &thurn_render::inline_parts(&raw));
             let dir = self.paths.tmp();
-            let path = crate::compose_ui::private_file(&dir)?.with_file_name(format!("view-{}.html", thurn_core::compose::random_hex(6)?));
+            let file = thurn_core::PrivateText::create(&self.paths, "view", "html", &page)?;
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(3600));
                 if old && e.file_name().to_string_lossy().ends_with(".html") {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-            std::io::Write::write_all(&mut o.open(&path)?, page.as_bytes())?;
-            thurn_core::attachments::open_path(&path)?;
-            Ok(path)
+            thurn_core::attachments::open_path(file.path())?;
+            Ok(file.keep())
         })();
         match result {
             Ok(_) => (self.status, self.error) = ("Opened a local copy in your browser.".into(), false),

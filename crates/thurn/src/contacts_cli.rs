@@ -122,18 +122,10 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let store = Store::open(paths)?;
             let e = find(&store, &selected_books(&store)?, &arg(1)?)?;
             let book = book_of(cfg, paths, &e)?;
-            let dir = std::env::temp_dir().join(format!("thurn-card-{}", std::process::id()));
-            std::fs::create_dir_all(&dir)?;
-            let file = dir.join("contact.vcf");
-            std::fs::write(&file, e.card.to_string().replace("\r\n", "\n"))?;
-            let r = crate::compose_ui::run_editor(&file).and_then(|_| Ok(std::fs::read_to_string(&file)?));
-            let _ = std::fs::remove_dir_all(&dir);
-            let text = r?;
-            let card = vcard::parse(&text).ok_or_else(|| anyhow!("that isn't a vCard any more; nothing saved"))?;
-            if card == e.card {
+            let Some(card) = crate::compose_ui::edit_contact(paths, &e.card)? else {
                 println!("no change");
                 return Ok(());
-            }
+            };
             block_on(addressbook::save(&cfg.pim_account(&book.account)?, paths, &book, Some(&e), &card))?;
             println!("saved {}", card.name());
             Ok(())

@@ -13,7 +13,7 @@ use thurn_core::compose::Addr;
 use thurn_core::config::Config;
 use thurn_core::send::block_on;
 use thurn_core::store::Store;
-use thurn_dav::vcard::{self, Card};
+use thurn_dav::vcard::Card;
 
 pub enum Outcome {
     Stay,
@@ -148,20 +148,17 @@ impl ContactsView {
         self.jobs.busy().then_some(self.jobs)
     }
 
-    /// Prepare contact text for the external editor. Pass the returned text to `edited`.
+    /// Prepare a contact for the external editor. Pass the result to `edited`.
     pub fn take_editor(&mut self) -> Option<Entry> {
         self.editor.take()
     }
 
-    pub fn edited(&mut self, e: Entry, text: anyhow::Result<String>) {
-        let text = match text {
-            Ok(t) => t,
+    pub fn edited(&mut self, e: Entry, result: anyhow::Result<Option<Card>>) {
+        let card = match result {
+            Ok(Some(card)) => card,
+            Ok(None) => return self.say("no change", false),
             Err(err) => return self.say(format!("{err:#}"), true),
         };
-        let Some(card) = vcard::parse(&text) else { return self.say("that isn't a vCard any more; nothing saved", true) };
-        if card == e.card {
-            return self.say("no change", false);
-        }
         let Some(book) = self.book_of(&e) else { return self.say("its address book is gone; sync first", true) };
         self.run("Saving", move |cfg, paths| {
             block_on(addressbook::save(&cfg.pim_account(&book.account)?, &paths, &book, Some(&e), &card))?;
