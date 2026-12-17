@@ -34,6 +34,7 @@ struct Expected {
 
 #[derive(Default)]
 pub(super) struct Downloads {
+    pub(super) incoming: Option<std::sync::mpsc::Sender<i64>>,
     #[cfg(target_os = "linux")]
     watching: HashMap<i64, Watch>,
 }
@@ -238,5 +239,45 @@ impl Downloads {
             return true;
         }
         cacheable && snapshot.mtime() == last
+    }
+}
+
+/// One receiver per running sync engine. Never retain MIME bytes in the queue.
+pub(crate) struct Incoming {
+    profile: Shared,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    once: bool,
+}
+
+impl Incoming {
+    pub(crate) fn start(store: &Store, paths: &Paths, once: bool, events: crate::sync::EventSender) -> Self {
+        let profile = store.downloads.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = stop.clone();
+        let paths = paths.clone();
+        let worker = std::thread::spawn(move || crate::filters::scan_incoming(&paths, rx, &cancel, events));
+        profile.lock().unwrap().incoming = Some(tx);
+        Self {
+            profile,
+            stop,
+            worker: Some(worker),
+            once,
+        }
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.profile.lock().unwrap().incoming.take();
+        // A one-shot CLI sync waits for its deliveries. Interactive shutdown
+        // leaves unprocessed messages available for a later manual scan.
+        if !self.once {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }

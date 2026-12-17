@@ -24,6 +24,15 @@ pub fn list(raw: &[u8]) -> Vec<Attachment> {
 mod preview;
 pub use preview::PreviewMime;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod executable;
+#[cfg(target_os = "linux")]
+pub use executable::save_only;
+#[cfg(not(target_os = "linux"))]
+pub fn save_only(_name: &str, _content_type: &str) -> bool { false }
+
+pub const SAVE_ONLY: &str = "This attachment could run code. You can save it, but Thurn won't open it.";
+
 pub(crate) fn list_parsed(msg: &mail_parser::Message, raw: &[u8]) -> Vec<Attachment> {
     let mut out: Vec<Attachment> = msg
         .attachments()
@@ -96,9 +105,20 @@ pub fn safe_name(name: &str) -> String {
 
 /// Choose an unused filename if another attachment already exists in the directory.
 pub fn save(raw: &[u8], index: usize, dir: &Path) -> Result<PathBuf> {
+    write_copy(raw, index, dir, false)
+}
+
+fn write_copy(raw: &[u8], index: usize, dir: &Path, for_desktop: bool) -> Result<PathBuf> {
     let msg = MessageParser::default().parse(raw).context("cannot parse message")?;
     let part = msg.attachments().nth(index).filter(|p| !p.is_content_type("message", "external-body")).context("attachment unavailable")?;
-    let name = file_name(part.attachment_name(), &part_type(part));
+    let content_type = part_type(part);
+    let name = file_name(part.attachment_name(), &content_type);
+    #[cfg(target_os = "linux")]
+    if for_desktop {
+        executable::check(part.attachment_name().unwrap_or(""), &name, &content_type, part.contents())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = for_desktop;
     std::fs::create_dir_all(dir)?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -124,7 +144,12 @@ pub fn bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
 /// Write to the exact destination chosen in Save As.
 pub fn save_as(raw: &[u8], index: usize, path: &Path) -> Result<()> {
     let data = bytes(raw, index).context("no such attachment")?;
-    std::fs::write(path, data).with_context(|| format!("writing {}", path.display()))
+    // Replacing an existing executable must not preserve its execute bits.
+    #[cfg(target_os = "linux")]
+    let result = crate::platform::filesystem::replace_private(path, &data);
+    #[cfg(not(target_os = "linux"))]
+    let result = std::fs::write(path, data);
+    result.with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn download_dir() -> PathBuf {
@@ -135,10 +160,19 @@ pub fn download_dir() -> PathBuf {
 
 /// Open a private temporary copy in the desktop’s default application.
 pub fn open(raw: &[u8], index: usize, tmp_root: &Path) -> Result<PathBuf> {
+    desktop_copy(raw, index, tmp_root, true)
+}
+
+/// Drag targets can launch files just like the desktop opener.
+pub fn drag(raw: &[u8], index: usize, tmp_root: &Path) -> Result<PathBuf> {
+    desktop_copy(raw, index, tmp_root, false)
+}
+
+fn desktop_copy(raw: &[u8], index: usize, tmp_root: &Path, launch: bool) -> Result<PathBuf> {
     std::fs::create_dir_all(tmp_root)?;
-    let dir = crate::platform::permissions::temp_dir(tmp_root, "open-")?;
-    let path = save(raw, index, dir.path())?;
-    open_path(&path)?;
+    let dir = crate::platform::permissions::temp_dir(tmp_root, if launch { "open-" } else { "drag-" })?;
+    let path = write_copy(raw, index, dir.path(), true)?;
+    if launch { open_path(&path)?; }
     // The desktop handler may still be starting when the launcher exits.
     let _ = dir.keep();
     Ok(path)
@@ -180,6 +214,26 @@ mod tests {
         assert_eq!(std::fs::read(saved).unwrap(), b"PDFDATA");
         assert!(bytes(raw, 0).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn disguised_script_is_save_only_and_never_inherits_execute_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let raw = String::from_utf8_lossy(MSG).replace("PDFDATA", "#!/bin/sh");
+        let dir = tempfile::tempdir().unwrap();
+        let err = drag(raw.as_bytes(), 0, dir.path()).unwrap_err();
+        assert_eq!(err.to_string(), SAVE_ONLY);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+
+        let path = dir.path().join("existing");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        save_as(raw.as_bytes(), 0, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o111, 0);
+        let pdf = drag(MSG, 0, dir.path()).unwrap();
+        assert_eq!(std::fs::read(pdf).unwrap(), b"PDFDATA");
     }
 
     #[test]

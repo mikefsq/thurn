@@ -53,7 +53,7 @@ impl Gui {
             include(self.last_reload.get() + Duration::from_secs(5));
         }
         if let Some(at) = self.shown_at.get() {
-            include(at + MARK_READ_AFTER);
+            include(at + self.cfg().view.mark_read_delay());
         }
         if !self.status.text().is_empty() {
             include(self.status_at.get() + status_lifetime);

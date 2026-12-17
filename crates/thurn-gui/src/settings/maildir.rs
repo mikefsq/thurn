@@ -309,6 +309,43 @@ password="unused"
         assert_eq!(g.cfg().calendar.timezone_support, enabled);
     }
 
+    let delay = || {
+        s.fields.borrow().iter().find(|f| f.path == ["view", "mark_read_seconds"])
+            .unwrap().widget.clone().downcast::<gtk::SpinButton>().unwrap()
+    };
+    assert_eq!(delay().value_as_int(), 1);
+    delay().set_value(3.0);
+    s.save();
+    assert!(!g.engine.applying.get());
+    assert_eq!(g.cfg().view.mark_read_seconds, 3);
+    assert_eq!(delay().value_as_int(), 3);
+
+    let filter = |key: &str| {
+        s.fields.borrow().iter().find(|f| f.path == ["filters", key]).unwrap().widget.clone()
+    };
+    let mode = filter("virus").downcast::<gtk::DropDown>().unwrap();
+    let incoming = filter("autoscan").downcast::<gtk::CheckButton>().unwrap();
+    let count = filter("batch_messages").downcast::<gtk::Entry>().unwrap();
+    assert_eq!(mode.selected(), 3);
+    assert!(!incoming.is_sensitive() && !count.is_sensitive());
+    mode.set_selected(0);
+    assert!(incoming.is_sensitive() && count.is_sensitive());
+    incoming.set_active(true);
+    count.set_text("17");
+    s.save();
+    wait(|| !g.engine.applying.get());
+    assert!(g.cfg().filters.scan_incoming());
+    assert_eq!(g.cfg().filters.batch_size(), 17);
+    let mode = filter("virus").downcast::<gtk::DropDown>().unwrap();
+    let incoming = filter("autoscan").downcast::<gtk::CheckButton>().unwrap();
+    mode.set_selected(2);
+    assert!(!incoming.is_sensitive() && !incoming.is_active());
+    mode.set_selected(3);
+    s.save();
+    wait(|| !g.engine.applying.get());
+    assert!(!g.cfg().filters.scan_incoming());
+    assert_eq!(g.cfg().filters.virus, thurn_core::config::ClamMode::Off);
+
     // Force a recoverable removal error after the durable mark and directory
     // rename. The retry button must finish deletion before starting workers.
     let blocked = paths.mail().join("test/blocked");

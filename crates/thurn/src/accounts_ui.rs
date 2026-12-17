@@ -202,6 +202,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).context("not an email address")?;
     let default_name = domain.split('.').next().unwrap_or("mail").to_string();
     let mut spec = Spec {
+        enable_clamd: false,
         name: ask_or("name", "Account display name", &default_name)?.trim().to_owned(),
         email: email.clone(),
         display_name: args.get("display-name").or_else(|| interactive().then(|| ask("Your name (optional)", "")).filter(|s| !s.is_empty())),

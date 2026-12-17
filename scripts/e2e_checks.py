@@ -53,7 +53,7 @@ c.logout()
 shutil.rmtree(HOME, ignore_errors=True)
 os.makedirs(HOME)
 with open(os.path.join(HOME, "config.toml"), "w") as fh:
-    fh.write('[[account]]\nname = "checks"\ntrusted_auth = "test.example"\n[[account.identity]]\naddress = "test@example.com"\n'
+    fh.write('[filters]\nvirus="console"\n[[account]]\nname = "checks"\ntrusted_auth = "test.example"\n[[account.identity]]\naddress = "test@example.com"\n'
              '[account.imap]\nhost = "127.0.0.1"\nport = 31143\nsecurity = "plain"\nuser = "checks"\n'
              '[account.auth]\nmethod = "password"\npassword = "pass"\n')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
@@ -119,18 +119,18 @@ c.logout()
 fenv = dict(env, PATH=fake)
 subprocess.run([THURN, "sync", "--once"], env=fenv, capture_output=True, timeout=120)
 out = subprocess.run([THURN, "check"], env=fenv, capture_output=True, text=True, timeout=120).stdout
-check(out.startswith("filtered ") and "no spam/virus filter" not in out, f"thurn check runs the filters ({out.strip()})")
+check(out.startswith("filtered ") and "no active filters" not in out, f"thurn check runs the filters ({out.strip()})")
 trained = open(os.path.join(HOME, "data/bogofilter/trained.log")).read() if os.path.exists(os.path.join(HOME, "data/bogofilter/trained.log")) else ""
 check("-s Subject: junk one" in trained and "-n Subject: old read" in trained and "cheap pills" not in trained,
       f"trained on Junk (spam) and old read mail (ham) only: {trained.splitlines()}")
 check("cheap pills" in run("search", "is:spam") and "lunch" not in run("search", "is:spam"), "is:spam")
 check("scan me" in run("search", "is:virus"), "is:virus")
 out = subprocess.run([THURN, "show", "virus@x"], env=fenv, capture_output=True, text=True, timeout=60).stdout
-check("[BAD] Virus found: Test-Signature (ClamAV)" in out, "virus shown with the other findings")
+check("[BAD] Virus found: " in out and "ClamAV detected Test-Signature" in out, "virus shown with the other findings")
 out = subprocess.run([THURN, "show", "spam1@x"], env=fenv, capture_output=True, text=True, timeout=60).stdout
 check("[!]   Bogofilter marked this message as spam. Score: 1.00" in out, f"spam verdict shown ({[l for l in out.splitlines() if l.startswith('[')]})")
 out = subprocess.run([THURN, "check"], env=dict(env, PATH=os.path.join(fake, "absent")), capture_output=True, text=True, timeout=120).stdout
-check("no spam/virus filter installed" in out, "without the programs: nothing to do, no error")
+check("no active filters" in out, "without the programs: nothing to do, no error")
 shutil.rmtree(fake)
 
 print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")

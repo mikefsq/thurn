@@ -200,6 +200,7 @@ pub struct Preview {
     pub unsub_btn: gtk::MenuButton,
     pub browser_btn: gtk::Button,
     pub attachments: gtk::FlowBox,
+    pub(crate) rescan: Action,
     /// the attachments, folded to one line ("28 attachments · 1.1 MB: …")
     pub attach_bar: Section,
     pub text: gtk::TextView,
@@ -300,6 +301,9 @@ impl Preview {
         let warnings = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let spam = Banner::new();
         let scan = Banner::new();
+        scan.label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        scan.label.set_lines(3);
+        scan.label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         banners.append(&warnings);
         banners.append(&spam.root);
         banners.append(&scan.root);
@@ -349,7 +353,14 @@ impl Preview {
             .column_spacing(4)
             .css_classes(["attachments"])
             .build();
-        let attach_bar = Section::new(&attachments, "attach-bar");
+        let tray = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let rescan = Action::default();
+        rescan.button.set_visible(false);
+        rescan.button.set_halign(gtk::Align::Start);
+        rescan.button.set_tooltip_text(Some("Check all attachments in this message with the current ClamAV signatures"));
+        tray.append(&attachments);
+        tray.append(&rescan.button);
+        let attach_bar = Section::new(&tray, "attach-bar");
 
         let text = gtk::TextView::builder()
             .editable(false)
@@ -463,6 +474,7 @@ impl Preview {
             unsub_btn,
             browser_btn,
             attachments,
+            rescan,
             attach_bar,
             text,
             images,
@@ -739,10 +751,16 @@ pub fn attachment_tile(
     tile.add_css_class("attachment");
     let icon = gio::content_type_get_icon(&gio::content_type_from_mime_type(content_type).unwrap_or_else(|| content_type.into()));
     tile.append(&gtk::Image::from_gicon(&icon));
-    let size = size_text(size);
+    let save_only = thurn_core::attachments::save_only(name, content_type);
+    let mut size = size_text(size);
+    if save_only { size.push_str(" · Save only"); }
     let label = gtk::Label::builder().label(format!("{name}\n{size}{}", if on_server { " · on the server" } else { "" })).xalign(0.0).build();
     tile.append(&label);
-    tile.set_tooltip_text(Some("Double-click to open, right-click to save, or drag to a folder"));
+    tile.set_tooltip_text(Some(if save_only {
+        "This file could run code. Right-click to save it."
+    } else {
+        "Double-click to open, right-click to save, or drag to a folder"
+    }));
 
     let open = std::rc::Rc::new(open);
     let click = gtk::GestureClick::new();
@@ -752,14 +770,14 @@ pub fn attachment_tile(
             o();
         }
     });
-    tile.add_controller(click);
+    if !save_only { tile.add_controller(click); }
 
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let open_b = gtk::Button::with_label("Open");
     let save_b = gtk::Button::with_label("Save As…");
     open_b.add_css_class("flat");
     save_b.add_css_class("flat");
-    menu.append(&open_b);
+    if !save_only { menu.append(&open_b); }
     menu.append(&save_b);
     let pop = gtk::Popover::builder().child(&menu).has_arrow(false).build();
     pop.set_parent(&tile);
@@ -784,6 +802,7 @@ pub fn attachment_tile(
         pop.popup();
     });
     tile.add_controller(right);
+    if save_only { return tile.upcast(); }
 
     // Materialize the private temporary file only when a drag starts.
     let drag = gtk::DragSource::new();
@@ -824,6 +843,7 @@ pub type Jump = std::rc::Rc<dyn Fn(i64)>;
 
 impl Preview {
     pub fn clear_attachments(&self) {
+        self.rescan.reset();
         self.attach_bar.reset();
         while let Some(c) = self.attachments.first_child() {
             self.attachments.remove(&c);
@@ -998,6 +1018,29 @@ mod layout_tests {
         assert_eq!(button.label().as_deref(), Some("No links"));
         assert!(button.popover().is_none() && !button.is_sensitive());
         window.close();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn attachment_tiles_only_offer_safe_actions() {
+        gtk::init().unwrap();
+        for (name, mime, can_open) in [
+            ("photo.png", "image/png", true),
+            ("report.pdf", "application/pdf", true),
+            ("link.desktop", "text/plain", false),
+            ("report.pdf", "application/x-shellscript", false),
+        ] {
+            let tile = attachment_tile(name, mime, 128, false, || {}, || {}, || None);
+            let popover = tile.last_child().unwrap().downcast::<gtk::Popover>().unwrap();
+            let menu = popover.child().unwrap();
+            let save = menu.last_child().unwrap().downcast::<gtk::Button>().unwrap();
+            assert_eq!(save.label().as_deref(), Some("Save As…"));
+            assert_eq!(save.prev_sibling().is_some(), can_open);
+            let controllers = tile.observe_controllers();
+            let has_drag = (0..controllers.n_items()).any(|i| controllers.item(i).unwrap().is::<gtk::DragSource>());
+            assert_eq!(has_drag, can_open);
+        }
     }
 
     #[test]

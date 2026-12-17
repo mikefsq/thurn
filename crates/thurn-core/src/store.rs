@@ -29,6 +29,7 @@ pub(crate) mod rename;
 pub(crate) mod deletion;
 mod scan;
 mod downloads;
+pub(crate) use downloads::Incoming;
 mod sent_actions;
 mod header_backfill;
 mod event_index;
@@ -185,7 +186,8 @@ WHEN OLD.body_state = 0 AND NEW.body_state != 0 BEGIN
 END;
 CREATE TABLE IF NOT EXISTS malware_scans (
     digest TEXT PRIMARY KEY,
-    signature TEXT
+    signature TEXT,
+    detections TEXT
 );
 CREATE TABLE IF NOT EXISTS spam_feedback (
     account TEXT NOT NULL, digest TEXT NOT NULL, spam INTEGER NOT NULL, trained INTEGER,
@@ -569,6 +571,7 @@ impl MailMove {
 
 pub struct Store {
     downloads: downloads::Shared,
+    incoming: RefCell<Vec<i64>>,
     db: Connection,
     calendar_changed: std::cell::Cell<bool>,
     /// Parsed draft headers by content hash, shared by list and search refreshes.
@@ -746,7 +749,7 @@ impl Store {
         let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         check_schema(&db, false)?;
         let roots = paths.mail_roots();
-        Ok(Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
     }
 
     /// A list worker may publish reusable thread membership. Ordinary readers
@@ -758,7 +761,7 @@ impl Store {
         check_schema(&db, false)?;
         db.busy_timeout(std::time::Duration::from_millis(100))?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: RefCell::new(paths.mail_roots()), invites: paths.invites() })
     }
 
@@ -774,7 +777,7 @@ impl Store {
     /// Use an existing index without touching any Maildirs or starting migrations.
     fn index_only(paths: &Paths, db: Connection) -> Result<Self> {
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: Default::default(), invites: paths.invites() })
     }
 
@@ -823,7 +826,7 @@ impl Store {
         }
         initialize_schema(&mut db)?;
         let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
-        let s = Self { db, downloads: downloads::shared(paths), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
+        let s = Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
         if maintain_mail {
             s.move_mail(paths)?;
             s.resume_jmap_renames()?;
@@ -1787,6 +1790,11 @@ impl Store {
         let mime = crate::attachments::PreviewMime::for_index(raw);
         let msg = MessageParser::default().parse(mime.raw());
         let attachments = msg.as_ref().map(|m| mime.attachments(m)).unwrap_or_default();
+        // Only complete deliveries, never header sync, deferred files or an
+        // index rebuild. Publish IDs after commit so the worker can read them.
+        if index != TextIndex::Rebuild && !attachments.is_empty() && !attachments.iter().any(|a| a.on_server) {
+            self.incoming.borrow_mut().push(id);
+        }
         for a in attachments.into_iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
             self.db.execute(
                 "INSERT INTO attachments (message, name, type, size, on_server) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1935,11 +1943,19 @@ impl Store {
     pub fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
         self.calendar_changed.set(false);
+        self.incoming.borrow_mut().clear();
         let value = f(self)?;
         if self.calendar_changed.get() {
             event_index::flush(&tx)?;
         }
         tx.commit()?;
+        if !self.incoming.borrow().is_empty() {
+            let mut ids = self.incoming.borrow_mut();
+            if let Some(tx) = &self.downloads.lock().unwrap().incoming {
+                for id in ids.drain(..) { let _ = tx.send(id); }
+            }
+            ids.clear();
+        }
         if self.calendar_changed.replace(false) {
             self.signal(Self::CALENDAR_SIGNAL);
         }
@@ -2665,9 +2681,36 @@ impl Store {
         Ok(self.db.query_row("SELECT signature FROM malware_scans WHERE digest=?1", [digest], |r| r.get(0)).optional()?)
     }
 
+    /// A failed or interrupted rescan must never clear a known detection or
+    /// leave an old clean result authorizing a file that is being rechecked.
+    pub(crate) fn begin_malware_rescan(&self, digest: &str) -> Result<()> {
+        if self.db.execute("DELETE FROM malware_scans WHERE digest=?1 AND signature IS NULL", [digest])? != 0 {
+            self.signal(Self::SCAN_SIGNAL);
+        }
+        Ok(())
+    }
+
+    /// The preview supplies the digest of the displayed bytes (possibly decrypted).
+    /// Sender checks use the indexed digest of the original message.
+    pub(crate) fn malware_detections(&self, id: i64, digest: Option<&str>) -> Result<Vec<crate::filters::Detection>> {
+        let details: Option<String> = self.db.query_row(
+            "SELECT detections FROM malware_scans WHERE digest=coalesce(?1,(SELECT sha256 FROM messages WHERE id=?2))",
+            params![digest, id], |r| r.get(0)).optional()?.flatten();
+        Ok(details.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default())
+    }
+
     pub fn record_malware_scan(&self, id: i64, digest: &str, signature: Option<&str>) -> Result<()> {
+        self.save_scan(id, digest, signature, None)
+    }
+
+    pub(crate) fn record_detections(&self, id: i64, digest: &str, hits: &[crate::filters::Detection]) -> Result<()> {
+        let Some(first) = hits.first() else { return self.record_malware_scan(id, digest, None) };
+        self.save_scan(id, digest, Some(&first.signature), Some(&serde_json::to_string(hits)?))
+    }
+
+    fn save_scan(&self, id: i64, digest: &str, signature: Option<&str>, details: Option<&str>) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        tx.execute("INSERT OR REPLACE INTO malware_scans(digest,signature) VALUES(?1,?2)", params![digest,signature])?;
+        tx.execute("INSERT OR REPLACE INTO malware_scans(digest,signature,detections) VALUES(?1,?2,?3)", params![digest,signature,details])?;
         if id > 0 {
             tx.execute("INSERT INTO filters(message,virus) SELECT id,?2 FROM messages WHERE id=?1
                         ON CONFLICT(message) DO UPDATE SET virus=excluded.virus", params![id, signature])?;
@@ -2678,12 +2721,29 @@ impl Store {
         Ok(())
     }
 
-    pub fn pending_malware(&self, since: i64) -> Result<Vec<(i64, u64)>> {
-        let mut q = self.db.prepare("SELECT m.id,(SELECT coalesce(sum(a.size),0) FROM attachments a WHERE a.message=m.id) FROM messages m WHERE m.body_state=1 AND m.received>=?1
-            AND EXISTS(SELECT 1 FROM attachments a WHERE a.message=m.id)
-            AND NOT EXISTS(SELECT 1 FROM malware_scans s WHERE s.digest=m.sha256)
-            ORDER BY m.id DESC LIMIT 200")?;
-        Ok(q.query_map([since], |r| Ok((r.get(0)?,r.get::<_, i64>(1)?.max(0) as u64)))?.collect::<rusqlite::Result<_>>()?)
+    // The complete-body predicate matches messages_local_received. Keep the
+    // date index for scoped pages too, avoiding a full sort per 200 messages.
+    const SCAN_CANDIDATES: &str = "
+        FROM messages m INDEXED BY messages_local_received
+        WHERE m.body_state IN (1,3) AND m.body_state != 3
+          AND (?1 IS NULL OR m.folder_id = ?1)
+          AND (?2 IS NULL OR m.folder_id IN (SELECT id FROM folders WHERE account=?2))
+          AND EXISTS(SELECT 1 FROM attachments a WHERE a.message=m.id)
+          AND (?3 OR NOT EXISTS(SELECT 1 FROM malware_scans s WHERE s.digest=m.sha256))";
+
+    pub(crate) fn scan_count(&self, folder: Option<i64>, account: Option<&str>, rescan: bool) -> Result<usize> {
+        let sql = format!("SELECT count(*) {}", Self::SCAN_CANDIDATES);
+        Ok(self.db.query_row(&sql, params![folder,account,rescan], |row| row.get::<_, i64>(0))? as usize)
+    }
+
+    /// Do not hold a SQLite reader open while waiting for the scanner.
+    pub(crate) fn scan_candidates(&self, folder: Option<i64>, account: Option<&str>, rescan: bool,
+                                  before: (i64, i64)) -> Result<Vec<(i64, i64)>> {
+        let sql = format!("SELECT m.received,m.id {} AND (m.received,m.id) < (?4,?5)
+                           ORDER BY m.received DESC,m.id DESC LIMIT 200", Self::SCAN_CANDIDATES);
+        let mut q = self.db.prepare_cached(&sql)?;
+        Ok(q.query_map(params![folder,account,rescan,before.0,before.1],
+            |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn save_filtered(&self, id: i64, spam: Option<(&str, f64)>, virus: Option<&str>) -> Result<()> {
@@ -3531,6 +3591,9 @@ fn update_schema(db: &Connection) -> Result<()> {
             |r| r.get(0),
         )?)
     };
+    if !has("malware_scans", "detections")? {
+        db.execute_batch("ALTER TABLE malware_scans ADD COLUMN detections TEXT")?;
+    }
     for column in ["root_identity", "parent_identity"] {
         if !has("pending_conversions", column)? {
             db.execute_batch(&format!("ALTER TABLE pending_conversions ADD COLUMN {column} BLOB"))?;
@@ -4331,6 +4394,10 @@ mod tests {
         add(&mut store, f, 1, &raw, 0);
         let id = store.search("meeting", None, 10).unwrap()[0].id;
         store.record_malware_scan(id, &digest(&raw), Some("test")).unwrap();
+        store.db.execute_batch("ALTER TABLE malware_scans DROP COLUMN detections").unwrap();
+        initialize_schema(&mut store.db).unwrap();
+        assert!(store.malware_detections(id, None).unwrap().is_empty());
+        assert_eq!(store.malware_scan(&digest(&raw)).unwrap(), Some(Some("test".into())));
         add(&mut store, f, 2, &raw, 0);
         let hits = store.search("is:virus", None, 10).unwrap();
         assert_eq!(hits.len(), 2);

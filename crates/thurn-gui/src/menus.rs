@@ -824,21 +824,9 @@ impl Gui {
             let Some(raw) = g.confirm_attachment_access(raw, g.window.upcast_ref(), &selection, "Save").await else { return };
             let mut saved = 0;
             for a in &items {
-                let Some(bytes) = thurn_core::attachments::bytes(&raw, a.index) else { continue };
-                // Choose a numbered filename when the destination already exists.
-                let safe = a.name.replace(['/', '\\'], "_");
-                let mut path = dir.join(&safe);
-                let mut n = 2;
-                while path.exists() {
-                    let p = std::path::Path::new(&safe);
-                    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-                    path = dir.join(format!("{stem} ({n}){ext}"));
-                    n += 1;
-                }
-                match std::fs::write(&path, bytes) {
-                    Ok(()) => saved += 1,
-                    Err(e) => return g.set_status(&format!("{}: {e}", path.display()), true),
+                match thurn_core::attachments::save(&raw, a.index, &dir) {
+                    Ok(_) => saved += 1,
+                    Err(e) => return g.set_status(&format!("{}: {e}", a.name), true),
                 }
             }
             g.set_status(&format!("saved {saved} attachment{} in {}", if saved == 1 { "" } else { "s" }, dir.display()), false);

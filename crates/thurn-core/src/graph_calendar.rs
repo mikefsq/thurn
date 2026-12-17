@@ -84,6 +84,9 @@ pub async fn fetch_file(acct: &Account, cfg: &Config, paths: &Paths, event: &str
         std::io::copy(&mut std::fs::File::open(&path)?, &mut output)?;
         output.persist(dest)?;
     } else {
+        #[cfg(target_os = "linux")]
+        crate::attachments::executable::check(&attachment.name, &name, attachment.content_type.as_deref().unwrap_or(""),
+            crate::platform::permissions::open_regular(&path)?)?;
         crate::attachments::open_path(&path)?;
         let _ = dir.keep(); // The desktop application may open the file after we return.
     }

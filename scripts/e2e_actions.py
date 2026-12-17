@@ -74,8 +74,17 @@ def suite(label, home, account, port, trash):
     code, out = run(home, "attachments", "invite1@example.com")
     check(code == 0 and "text/calendar" in out, f"attachments listed: {out.splitlines()[:1]}")
     d = tempfile.mkdtemp(prefix="thurn-att-")
-    scan_message(THURN, home, "invite1@example.com")
-    code, out = run(home, "attachments", "invite1@example.com", "--save", "1", d)
+    config = os.path.join(home, "config.toml")
+    with open(config) as fh:
+        original = fh.read()
+    with open(config, "w") as fh:
+        fh.write('[filters]\nvirus="auto"\n' + original)
+    try:
+        scan_message(THURN, home, "invite1@example.com")
+        code, out = run(home, "attachments", "invite1@example.com", "--save", "1", d)
+    finally:
+        with open(config, "w") as fh:
+            fh.write(original)
     check(code == 0 and os.listdir(d) == ["attachment.ics"], f"attachment saved: {os.listdir(d)}")
     shutil.rmtree(d)
 

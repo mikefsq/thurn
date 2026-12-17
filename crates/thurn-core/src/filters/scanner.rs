@@ -1,15 +1,17 @@
-//! All ClamAV subprocess and verdict handling. The caller owns batch limits
+//! Scanner selection and standalone clamscan process handling. The caller owns batch limits
 //! and decides when a complete message can be recorded as clean.
+use super::Detection;
+use crate::config::ClamMode;
 use crate::platform::launch::which;
 use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub(super) enum Scanner {
-    Daemon(PathBuf),
+    Daemon(std::cell::RefCell<super::clamd::Session>),
     Standalone(PathBuf),
 }
 
@@ -19,41 +21,31 @@ fn standalone(exe: &Path) -> Command {
     cmd
 }
 
-// A configured daemon may be unreachable. Bound the probe even if the
-// client stalls during connection, and always reap the probe process.
-fn daemon_ready(exe: &Path) -> bool {
-    let Ok(mut probe) = Command::new(exe)
-        .arg("--ping=1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let start = Instant::now();
-    loop {
-        match probe.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if start.elapsed() < Duration::from_millis(500) => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            _ => {
-                let _ = probe.kill();
-                let _ = probe.wait();
-                return false;
-            }
+impl Scanner {
+    pub(super) fn detect(mode: ClamMode) -> Option<Self> {
+        if matches!(mode, ClamMode::Auto | ClamMode::Daemon)
+            && let Some(session) = super::clamd::Session::detect()
+        {
+            return Some(Self::Daemon(session.into()));
+        }
+        match mode {
+            ClamMode::Auto | ClamMode::Console => which("clamscan").map(Self::Standalone),
+            _ => None,
         }
     }
-}
 
-impl Scanner {
-    pub(super) fn detect() -> Option<Self> {
-        // Let the installed client resolve its own clamd configuration.
-        if let Some(exe) = which("clamdscan").filter(|p| daemon_ready(p)) {
-            return Some(Self::Daemon(exe));
+    pub(super) fn scan_bytes(
+        &self,
+        data: &[u8],
+        session: &mut Option<ScannerSession>,
+    ) -> Result<Option<String>> {
+        use std::io::Write;
+        if let Self::Daemon(daemon) = self {
+            return daemon.borrow_mut().scan(data);
         }
-        which("clamscan").map(Self::Standalone)
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(data)?;
+        self.scan(file.path(), session)
     }
 
     pub(super) fn scan(
@@ -61,36 +53,120 @@ impl Scanner {
         path: &Path,
         session: &mut Option<ScannerSession>,
     ) -> Result<Option<String>> {
+        let exe = match self {
+            Self::Daemon(daemon) => return daemon.borrow_mut().scan(std::fs::File::open(path)?),
+            Self::Standalone(exe) => exe,
+        };
         // File lists and verdicts are line-oriented. Never submit a second
         // path through a control character in a filename or temp directory.
         let name = path.to_str().context("Scanner path must be UTF-8")?;
         anyhow::ensure!(!name.contains(['\r', '\n']), "Invalid scanner path");
-        let mut cmd = match self {
-            Self::Daemon(exe) => {
-                let mut cmd = Command::new(exe);
-                cmd.arg("--no-summary");
-                #[cfg(unix)]
-                cmd.arg("--fdpass");
-                cmd
-            }
-            Self::Standalone(exe) => {
-                // clamscan needs a filename for --file-list. Reuse its loaded
-                // signatures when the system exposes a pathname for stdin.
-                if let Some(active) = session {
-                    return active.scan(path);
-                }
-                #[cfg(unix)]
-                if let Some(list) = ["/dev/fd/0", "/dev/stdin"]
-                    .into_iter()
-                    .find(|p| Path::new(p).exists())
-                {
-                    let active = session.insert(ScannerSession::start(exe, list)?);
-                    return active.scan(path);
-                }
-                standalone(exe)
-            }
-        };
+        if let Some(active) = session {
+            return active.scan(path);
+        }
+        let mut cmd = standalone(exe);
+        // Reuse the standalone signature database across files.
+        if let Some(list) = stream_name() {
+            let active = session.insert(ScannerSession::start(&mut cmd, list)?);
+            return active.scan(path);
+        }
         scan_once(&mut cmd, path)
+    }
+}
+
+fn stream_name() -> Option<&'static str> {
+    ["/dev/fd/0", "/dev/stdin"]
+        .into_iter()
+        .find(|p| cfg!(unix) && Path::new(p).exists())
+}
+
+/// Windows and Unix hosts without a file descriptor filesystem cannot
+/// stream file names to clamscan. Close each temporary file before scanning
+/// and submit a bounded list instead of loading signatures for every file.
+pub(super) struct FileBatch<'a> {
+    exe: &'a Path,
+    messages: Vec<(i64, String, Vec<tempfile::TempPath>)>,
+}
+
+impl Scanner {
+    pub(super) fn file_batch(&self) -> Option<FileBatch<'_>> {
+        match self {
+            Self::Standalone(exe) if stream_name().is_none() => Some(FileBatch {
+                exe,
+                messages: vec![],
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl FileBatch<'_> {
+    pub(super) fn push(
+        &mut self,
+        id: i64,
+        hash: &str,
+        msg: &mail_parser::Message<'_>,
+    ) -> Result<()> {
+        use std::io::Write;
+        let mut files = vec![];
+        for part in msg.attachments() {
+            let mut file = tempfile::NamedTempFile::new()?;
+            file.write_all(part.contents())?;
+            files.push(file.into_temp_path());
+        }
+        self.messages.push((id, hash.to_owned(), files));
+        Ok(())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub(super) fn finish(&mut self) -> Result<Vec<(i64, String, Vec<Detection>)>> {
+        use std::io::Write;
+        if self.messages.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut list = tempfile::NamedTempFile::new()?;
+        for (_, _, paths) in &self.messages {
+            for path in paths {
+                let name = path.to_str().context("Scanner path must be UTF-8")?;
+                anyhow::ensure!(!name.contains(['\r', '\n']), "Invalid scanner path");
+                writeln!(list, "{name}")?;
+            }
+        }
+        let list = list.into_temp_path();
+        let out = standalone(self.exe)
+            .arg("--file-list")
+            .arg(&list)
+            .stdin(Stdio::null())
+            .output()?;
+        anyhow::ensure!(
+            matches!(out.status.code(), Some(0 | 1)),
+            "ClamAV scan failed"
+        );
+        let text = String::from_utf8(out.stdout)?;
+        let mut lines = text.lines();
+        let mut results = vec![];
+        for (id, hash, paths) in self.messages.drain(..) {
+            let mut hits = vec![];
+            for (index, path) in paths.into_iter().enumerate() {
+                let result = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix(&format!("{}: ", path.display())))
+                    .context("Missing or mismatched ClamAV verdict")?;
+                if let Some(signature) = verdict(result)? {
+                    hits.push(Detection { index, signature });
+                }
+            }
+            results.push((id, hash, hits));
+        }
+        anyhow::ensure!(
+            lines.next().is_none()
+                && out.status.success() == results.iter().all(|r| r.2.is_empty()),
+            "Inconsistent ClamAV results"
+        );
+        Ok(results)
     }
 }
 
@@ -115,21 +191,20 @@ fn scan_once(cmd: &mut Command, path: &Path) -> Result<Option<String>> {
     Ok(detection)
 }
 
-/// Wait for each verdict before submitting another path to the standalone scanner.
+/// Wait for each verdict before submitting another path to ClamAV.
 pub(super) struct ScannerSession {
     child: std::process::Child,
     output: std::sync::mpsc::Receiver<std::io::Result<String>>,
 }
 
 impl ScannerSession {
-    #[cfg(unix)]
-    fn start(exe: &Path, list: &str) -> Result<Self> {
-        let mut child = standalone(exe)
+    fn start(cmd: &mut Command, list: &str) -> Result<Self> {
+        let mut child = cmd
             .arg(format!("--file-list={list}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .context("starting clamscan")?;
+            .context("starting ClamAV scanner")?;
         // A scanner that buffers its output until EOF must not leave the
         // caller and the child waiting for each other indefinitely.
         use std::io::BufRead;
@@ -198,6 +273,58 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn batch_file_list_checks_every_verdict() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("scanner");
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+echo start >> "$0.starts"
+while IFS= read -r path; do echo "$path: OK"; done < "$5"
+"#,
+        )?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        let mut batch = FileBatch {
+            exe: &exe,
+            messages: vec![],
+        };
+        let msg=mail_parser::MessageParser::default().parse(b"Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: application/octet-stream\n\nfile\n--b--\n").unwrap();
+        assert_eq!(msg.attachments().count(), 1);
+        batch.push(1, "a", &msg)?;
+        batch.push(2, "b", &msg)?;
+        assert_eq!(
+            batch.finish()?,
+            vec![(1, "a".into(), vec![]), (2, "b".into(), vec![])]
+        );
+        assert_eq!(
+            std::fs::read_to_string(exe.with_extension("starts"))?,
+            "start\n"
+        );
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+while IFS= read -r path; do echo "$path: Test FOUND"; done < "$5"
+exit 1
+"#,
+        )?;
+        batch.push(1, "a", &msg)?;
+        let results = batch.finish()?;
+        assert_eq!(
+            results[0].2,
+            [Detection {
+                index: 0,
+                signature: "Test".into()
+            }]
+        );
+        std::fs::write(&exe, "#!/bin/sh\necho 'wrong: OK'\n")?;
+        batch.push(3, "c", &msg)?;
+        assert!(batch.finish().is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn standalone_fallback_requires_a_matching_file_and_exit_code() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sample file");
@@ -220,7 +347,8 @@ mod tests {
         let exe = PathBuf::from(std::env::var_os("THURN_TEST_FILTER").unwrap());
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sample & file");
-        for scanner in [Scanner::Standalone(exe.clone()), Scanner::Daemon(exe.clone())] {
+        {
+            let scanner = Scanner::Standalone(exe.clone());
             std::fs::write(&path, "clean")?;
             assert_eq!(scanner.scan(&path, &mut None)?, None);
             std::fs::write(&path, "infected")?;
@@ -230,7 +358,11 @@ mod tests {
                 assert!(scanner.scan(&path, &mut None).is_err());
             }
         }
-        assert!(Scanner::Standalone(dir.path().join("absent.exe")).scan(&path, &mut None).is_err());
+        assert!(
+            Scanner::Standalone(dir.path().join("absent.exe"))
+                .scan(&path, &mut None)
+                .is_err()
+        );
         let filters = super::super::Filters {
             bogofilter: Some(exe),
             clam: None,

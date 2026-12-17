@@ -138,7 +138,7 @@ impl Request {
         let hash = digest.filter(|_| opened.display.is_none()).unwrap_or_else(|| store::digest(shown));
         // An inline image is still an attachment. Don't pass it to either
         // WebKit or GTK's image decoder until this exact message is cleared.
-        let verdict = if sealed || self.cfg.filters.virus == thurn_core::config::FilterMode::Off {
+        let verdict = if sealed || self.cfg.filters.virus == thurn_core::config::ClamMode::Off {
             Some(None)
         } else {
             store.malware_scan(&hash)?
@@ -496,6 +496,7 @@ method="password"
 password="unused"
 [filters]
 spam="off"
+virus="auto"
 "#,
         )?;
         #[cfg(unix)]
@@ -545,6 +546,7 @@ spam="off"
         assert!(p.conversation_bar.bar.is_visible() && p.conversation.first_child().is_none());
         p.attach_bar.bar.set_expanded(true);
         let tile = p.attachments.first_child().expect("attachment tile");
+        assert!(!p.rescan.button.get_visible());
         assert_eq!(tile.is_sensitive(), !has_scanner);
         p.attach_bar.bar.set_expanded(false);
         p.attach_bar.bar.set_expanded(true);
@@ -560,6 +562,8 @@ spam="off"
         assert_eq!(db.malware_scan(&pending_hash)?, None);
         db.record_malware_scan(201, &pending_hash, None)?;
         wait(|| !banner.is_visible() && g.preview.attachments.is_sensitive());
+        assert!(p.rescan.button.get_visible() && p.rescan.button.is_sensitive());
+        assert_eq!(p.rescan.button.label().as_deref(), Some("Rescan Attachments"));
         assert!(g.drag_file(201, 0, false).is_some());
         g.list.go_to(600);
         g.list.go_to(200);
@@ -571,11 +575,25 @@ spam="off"
         );
         assert!(!g.preview.attachments.is_sensitive());
         assert!(banner.is_visible() && !button.get_visible());
+        assert!(banner.has_css_class("bad"));
+        assert!(p.scan.label.text().contains("All attachments blocked"));
+        assert!(p.scan.label.text().contains("Test verdict"));
+        assert!(!p.scan.label.text().contains("test.pdf"), "legacy results have no known filename");
+        assert!(p.rescan.button.get_visible() && p.rescan.button.is_sensitive());
         assert!(p.conversation.first_child().is_none() && !p.conversation_bar.bar.get_visible());
         assert!(p.attachments.first_child().is_none() && !p.attach_bar.bar.is_expanded());
-        db.record_malware_scan(200, &hash, None)?;
-        g.show_selected(true);
+        if std::env::var_os("THURN_TEST_CLAMAV").is_some() {
+            p.attach_bar.bar.set_expanded(true);
+            p.rescan.button.emit_clicked();
+            assert!(!p.rescan.button.is_sensitive() && !p.attachments.is_sensitive());
+            wait(|| db.malware_scan(&hash).unwrap() == Some(None) && g.manual_scan.borrow().is_none());
+            assert!(g.activity.borrow().iter().any(|e| e.text.contains("rescan finished")));
+        } else {
+            db.record_malware_scan(200, &hash, None)?;
+            g.show_selected(true);
+        }
         wait(|| g.preview.attachments.is_sensitive());
+        assert!(p.rescan.button.is_sensitive());
         let body_ready = std::rc::Rc::new(Cell::new(false));
         let observed = body_ready.clone();
         let text = buf.clone();
@@ -603,6 +621,15 @@ spam="off"
         assert!(!p.empty.is_visible() && p.subject.text() == "Previous");
         wait(|| p.empty.is_visible() && p.empty.text() == "Loading message…");
         g.connectivity.network.set_online(false);
+        if std::env::var_os("THURN_TEST_CLAMAV").is_some() {
+            assert!(g.folders.select_folder(folder));
+            let section = gio::Menu::new();
+            g.scan_menu(&section, false);
+            assert_eq!(section.n_items(), 1);
+            gtk::prelude::WidgetExt::activate_action(&g.window, "win.rescan-account", None)?;
+            wait(|| g.manual_scan.borrow().is_none());
+            assert!(g.activity.borrow().iter().any(|e| e.text.contains("rescan finished") && e.text.contains("2 of 2")));
+        }
         check_invitation_switching(&g);
         check_inline_images(&g, &paths, &db)?;
         g.window.close();

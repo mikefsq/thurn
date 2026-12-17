@@ -40,6 +40,8 @@ pub struct PresetServices {
 
 #[derive(Clone, Debug, Default)]
 pub struct Spec {
+    /// First-run opt-in, committed with the new mail account.
+    pub enable_clamd: bool,
     /// User-visible account label. Creation generates the storage key separately.
     pub name: String,
     pub email: String,
@@ -900,7 +902,14 @@ fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
     if existing.account_key(spec.name.trim()).is_ok() {
         bail!("an account named {:?} already exists", spec.name);
     }
-    let mut text = text;
+    let mut text = if spec.enable_clamd && existing.accounts.is_empty() && existing.dav.is_empty() && existing.local.is_empty() {
+        let mut doc: toml_edit::DocumentMut = text.parse()?;
+        let filters = doc.entry("filters").or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_like_mut().context("Invalid filters settings")?;
+        filters.insert("virus", toml_edit::value("daemon"));
+        filters.insert("autoscan", toml_edit::value(true));
+        doc.to_string()
+    } else { text };
     if !text.ends_with('\n') {
         text.push('\n');
     }
@@ -1630,6 +1639,21 @@ fn restore_secret(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn first_account_can_enable_incoming_daemon_scans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[filters]\nspam='off'\n")?;
+        let spec = Spec { enable_clamd: true, name: "work".into(), email: "test@example.org".into(),
+            jmap_url: Some("https://mail.example.org".into()), password_cmd: Some("example-command".into()),
+            ..Default::default() };
+        let cfg = add(&path, &spec)?;
+        assert_eq!(cfg.filters.virus, crate::config::ClamMode::Daemon);
+        assert!(cfg.filters.scan_incoming());
+        assert_eq!(cfg.filters.spam, crate::config::FilterMode::Off);
+        Ok(())
+    }
+
+    #[test]
     fn can_fix_one_insecure_account_at_a_time_without_saving_a_downgrade() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
@@ -2353,6 +2377,15 @@ auth = {method="password", password="synthetic-secret"}
         assert_eq!(Config::load(&f).unwrap().view.default, crate::config::DefaultView::Clean, "Clean unless chosen");
         let c = update(&f, "", &[(vec!["view", "default"], Value::Str("original".into()))]).unwrap();
         assert_eq!(c.view.default, crate::config::DefaultView::Original);
+        assert_eq!(c.view.mark_read_delay(), std::time::Duration::from_secs(1));
+        let key = vec!["view", "mark_read_seconds"];
+        for seconds in [3, 0] {
+            let c = update(&f, "", &[(key.clone(), Value::Int(seconds))]).unwrap();
+            assert_eq!(c.view.mark_read_delay().as_secs(), seconds as u64);
+        }
+        assert!(update(&f, "", &[(key.clone(), Value::Int(-1))]).is_err());
+        let c = update(&f, "", &[(key, Value::Remove)]).unwrap();
+        assert_eq!(c.view.mark_read_seconds, 1);
         assert_eq!(get(&f, "", &["view", "default"]).as_deref(), Some("original"));
         let c = update(
             &f,

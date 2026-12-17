@@ -55,6 +55,10 @@ pub struct Finding {
 }
 
 impl Finding {
+    pub fn is_malware(&self) -> bool {
+        self.text.starts_with("Virus found: ")
+    }
+
     pub(crate) fn from_cache(tag: &str, text: &str) -> Self {
         if let Some(level) = tag.strip_suffix(":bogofilter") {
             return Self { bogofilter_spam: true, ..found(level.parse().unwrap_or(2), text.into()) };
@@ -632,7 +636,7 @@ pub fn start_background(book: crate::contacts::Book, paths: &crate::Paths, dirty
             let pass = (|| -> anyhow::Result<usize> {
                 let store = crate::store::Store::open(&paths)?;
                 let (cfg, history) = book.refresh(&store, &paths)?;
-                // Only spam classification runs on arrival. Attachment scans require a user action.
+                // The sync engine handles optional daemon scans independently.
                 let filters = crate::filters::Filters::spam_only(&cfg, &paths);
                 while !reload.load(std::sync::atomic::Ordering::Acquire) && crate::filters::pass(&store, &filters, 200)? == 200 {}
                 let mut done = 0;
@@ -686,7 +690,7 @@ pub fn cached(
     id: i64,
     evaluate: impl FnOnce() -> anyhow::Result<Report>,
 ) -> anyhow::Result<Option<Report>> {
-    let Some((report, version)) = store.versioned_checks(id)? else { return Ok(None) };
+    let Some((mut report, version)) = store.versioned_checks(id)? else { return Ok(None) };
     if version == 0
         && let Some(account) = store.account_of(id)?
         && cfg.account(&account).is_ok_and(|a| trust_for(a) == Trust::Exchange)
@@ -697,6 +701,10 @@ pub fn cached(
             log::debug!("could not cache refreshed sender checks: {e}");
         }
         return Ok(Some(report));
+    }
+    if cfg.filters.virus == crate::config::ClamMode::Off {
+        report.findings.retain(|f| !f.is_malware());
+        report.level = report.findings.iter().map(|f| f.level).max().unwrap_or(0);
     }
     Ok(Some(report))
 }
@@ -734,7 +742,7 @@ pub fn evaluate_parsed(store: &crate::store::Store, cfg: &crate::config::Config,
         None => Seen::default(),
     };
     let mut report = msg.map(|msg| check_parsed(msg, &trust, history, seen)).unwrap_or_default();
-    for f in crate::filters::findings(store, id)? {
+    for f in crate::filters::findings(store, id, cfg.filters.virus, msg)? {
         report.level = report.level.max(f.level);
         report.findings.push(f);
     }

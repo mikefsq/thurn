@@ -79,6 +79,19 @@ Use \fBthurn-cli account keyring\fR to move passwords, API tokens and custom OAu
 client secrets from config.toml to the active store. Client IDs and tenant names
 remain in config.toml. Thurn refuses to save new credentials if secure storage
 fails. The vault covers credentials only.
+.SH ATTACHMENT SCANNING
+In [filters], virus defaults to "off". Set it to "daemon" for a local clamd,
+"console" for clamscan, or "auto" to prefer the daemon and fall back to
+clamscan for manual scans. Set autoscan to true to scan incoming downloads
+when the daemon is running in daemon or automatic mode.
+Thurn streams each decoded attachment over a local socket. Set
+THURN_CLAMD_CONFIG to the path of clamd.conf if it is in a custom location.
+.PP
+\fBthurn-cli check --message MESSAGE-ID\fR checks the selected message first.
+Use \fBcheck --rescan MESSAGE-ID\fR to replace its cached verdict.
+Thurn fills the remaining slots with unscanned messages with attachments,
+newest first. The batch_messages setting defaults to 200, including the
+selected message. Set it to 1 to check only the selected message.
 .SH DATABASE MAINTENANCE
 \fBthurn-cli db permissions\fR restricts access to the profile, SQLite files,
 and indexed mail on Linux and macOS. This repeats the one-time background

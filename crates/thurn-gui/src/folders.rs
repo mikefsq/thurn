@@ -22,7 +22,7 @@ pub const ROLE_CSS: &str = "
 const ROLES: [&str; 6] = ["inbox", "drafts", "sent", "archive", "junk", "trash"];
 
 type HoverFn = Rc<RefCell<Option<Rc<dyn Fn(i64)>>>>;
-pub type FolderMenuFn = Rc<RefCell<Option<Rc<dyn Fn(Option<i64>, &gtk::Widget, f64, f64)>>>>;
+pub type FolderMenuFn = Rc<RefCell<Option<Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>>>>;
 /// The negotiated drag action distinguishes Copy from Move.
 pub type DropFn = Rc<RefCell<Option<Rc<dyn Fn(i64, Vec<i64>, bool)>>>>;
 
@@ -188,9 +188,10 @@ impl FolderPane {
             let click = gtk::GestureClick::new();
             click.set_button(3);
             let cx = cx.clone();
+            let clicked = item.downgrade();
             click.connect_pressed(move |gesture, _, x, y| {
-                if let (Some(f), Some(row)) = (cx.borrow().clone(), gesture.widget()) {
-                    f(row.widget_name().parse::<i64>().ok(), &row, x, y);
+                if let (Some(f), Some(row), Some(item)) = (cx.borrow().clone(), gesture.widget(), clicked.upgrade()) {
+                    f(item.position(), &row, x, y);
                 }
             });
             row.add_controller(click);

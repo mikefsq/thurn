@@ -25,7 +25,6 @@ const FOLDER_PANE: u16 = 30;
 const FROM_W: usize = 26;
 const DATE_W: usize = 16;
 const MAILBOX_W: usize = 14;
-const MARK_READ_AFTER: Duration = Duration::from_millis(1500);
 const SEARCH_LIMIT: usize = 5000;
 
 pub fn fmt_date(ts: i64) -> String {
@@ -270,6 +269,13 @@ enum View {
 
 use thurn_core::folder_tree::Node;
 
+#[derive(Clone, Copy)]
+enum ReadTimer {
+    WaitingForBody,
+    Shown(Instant),
+    Suppressed,
+}
+
 struct Preview {
     id: i64,
     /// Encrypted and needs the passphrase (D asks for it).
@@ -291,7 +297,7 @@ struct Preview {
     switch_row: Option<usize>,
     lines: Vec<Line<'static>>,
     scroll: u16,
-    shown_at: Instant,
+    read_timer: ReadTimer,
 }
 
 /// A send or save still running after Esc.
@@ -379,6 +385,7 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
     #[cfg(unix)]
     thurn_core::store::privacy::upgrade_in_background(&paths);
     let setup = cfg.accounts.is_empty() && cfg.dav.is_empty() && cfg.local.is_empty();
+    let notice = thurn_core::filters::Filters::detect(&cfg, &paths).startup_notice(&cfg);
     let mut app = App {
         store: Store::open(&paths)?,
         cfg,
@@ -424,8 +431,8 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
         hit: Hit::default(),
         overlay: None,
         query: None,
-        status: "starting sync…".into(),
-        error: false,
+        error: notice.is_some(),
+        status: notice.unwrap_or_else(|| "starting sync…".into()),
         list_h: 20,
         preview_h: 20,
     };
@@ -1219,10 +1226,13 @@ impl App {
             _ => thurn_render::Shown::default(),
         };
         let (lines, switch_line) = render_message(&row, mime.as_ref(), &report, sealed, &self.folder_label(row.folder_id), &body, verified.as_deref());
-        let (scroll, shown_at) = match (&self.preview, same) {
-            (Some(p), true) => (p.scroll, p.shown_at),
-            _ => (0, Instant::now()),
+        let (scroll, mut read_timer) = match (&self.preview, same) {
+            (Some(p), true) => (p.scroll, p.read_timer),
+            _ => (0, ReadTimer::WaitingForBody),
         };
+        if matches!(read_timer, ReadTimer::WaitingForBody) && shown.is_some() {
+            read_timer = ReadTimer::Shown(Instant::now());
+        }
         let locked = opened.as_ref().is_some_and(|o| o.report.locked);
         let unknown_keys = opened.as_ref().map(|o| o.report.unknown_pgp_keys()).unwrap_or_default();
         let decrypted = opened.as_ref().is_some_and(|o| o.report.encrypted.is_some());
@@ -1240,7 +1250,7 @@ impl App {
             switch_row: None,
             lines,
             scroll,
-            shown_at,
+            read_timer,
         });
         Ok(())
     }
@@ -1313,7 +1323,8 @@ impl App {
 
     fn maybe_mark_read(&mut self) {
         let Some(p) = &self.preview else { return };
-        if p.shown_at.elapsed() < MARK_READ_AFTER {
+        let ReadTimer::Shown(at) = p.read_timer else { return };
+        if at.elapsed() < self.cfg.view.mark_read_delay() {
             return;
         }
         let id = p.id;
@@ -1341,7 +1352,7 @@ impl App {
             && let Some(p) = &mut self.preview
         {
             // Suppress automatic read marking after an explicit mark-unread action.
-            p.shown_at = Instant::now() + Duration::from_secs(3600);
+            p.read_timer = ReadTimer::Suppressed;
         }
     }
 
@@ -1639,8 +1650,12 @@ impl App {
                 Some(Overlay::Links { items, sel })
             }
             Overlay::Attach { id, items, mut sel } => {
+                if k.code == KeyCode::Char('o') && attachments::save_only(&items[sel].name, &items[sel].content_type) {
+                    (self.status, self.error) = (attachments::SAVE_ONLY.to_owned(), true);
+                    return Ok(Some(Overlay::Attach { id, items, sel }));
+                }
                 if matches!(k.code, KeyCode::Enter | KeyCode::Char('s') | KeyCode::Char('o')) && (items[sel].on_server
-                    || (self.cfg.filters.virus != thurn_core::config::FilterMode::Off && items.iter().any(|a| a.on_server))) {
+                    || (self.cfg.filters.virus != thurn_core::config::ClamMode::Off && items.iter().any(|a| a.on_server))) {
                     if let Some(loc) = self.store.location(id)? {
                         self.engine.send(&loc.account, Cmd::Complete(id));
                     }
@@ -2101,7 +2116,8 @@ impl App {
                     .map(|(i, a)| {
                         let style = if i == *sel { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
                         let note = if a.on_server { "  on server" } else { "" };
-                        Line::styled(format!(" {:<40} {:<28} {:>7} KB{note}", fit(&a.name, 40), fit(&a.content_type, 28), a.size.div_ceil(1024)), style)
+                        let restriction = if thurn_core::attachments::save_only(&a.name, &a.content_type) { "  save only" } else { "" };
+                        Line::styled(format!(" {:<40} {:<28} {:>7} KB{note}{restriction}", fit(&a.name, 40), fit(&a.content_type, 28), a.size.div_ceil(1024)), style)
                     })
                     .collect();
                 lines.push(Line::raw(""));

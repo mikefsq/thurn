@@ -1,14 +1,14 @@
 //! Run installed local filters on Maildir files unless disabled in [filters]. Filters
 //! record verdicts without modifying messages. Bogofilter trains a separate word list on
-//! Junk and previously read mail. Virus scanning uses clamdscan with a running daemon
-//! and clamscan otherwise.
+//! Junk and previously read mail. Only the daemon may scan mail on arrival.
 
+mod clamd;
 mod scanner;
 
 use crate::Paths;
 use crate::platform::launch::which;
 use scanner::{Scanner, ScannerSession};
-use crate::config::{Config, FilterMode};
+use crate::config::{ClamMode, Config, FilterMode};
 use crate::store::Store;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -31,8 +31,12 @@ impl Filters {
     }
 
     pub fn detect(cfg: &Config, paths: &Paths) -> Self {
-        let clam = (cfg.filters.virus != FilterMode::Off).then(Scanner::detect).flatten();
+        let clam = Scanner::detect(cfg.filters.virus);
         Self { clam, ..Self::spam_only(cfg, paths) }
+    }
+
+    pub fn daemon_available() -> bool {
+        Scanner::detect(ClamMode::Daemon).is_some()
     }
 
     pub fn has_scanner(&self) -> bool {
@@ -103,12 +107,39 @@ pub enum AttachmentAccess {
     ConfirmUnscanned,
 }
 
+/// Index into Message::attachments(), bound to the exact bytes by the scan
+/// digest. Resolve names at display time so decrypted filenames stay out of SQLite.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Detection {
+    pub index: usize,
+    pub signature: String,
+}
+
+pub fn malware_warning(store: &Store, id: i64, digest: Option<&str>, signature: &str,
+                       items: &[crate::attachments::Attachment]) -> String {
+    let hits = store.malware_detections(id, digest).unwrap_or_default();
+    let mut text = String::from("All attachments blocked. ");
+    if hits.is_empty() {
+        // Older results identify only the signature. Never guess which part matched.
+        return format!("{text}ClamAV detected {signature}.");
+    }
+    for (n, hit) in hits.iter().enumerate() {
+        if n != 0 { text.push(' '); }
+        let number = hit.index.saturating_add(1);
+        let file = items.iter().find(|a| a.index == hit.index)
+            .map(|a| format!("“{}” (attachment {number})", a.name))
+            .unwrap_or_else(|| format!("attachment {number}"));
+        text.push_str(&format!("ClamAV detected {} in {file}.", hit.signature));
+    }
+    text
+}
+
 pub const UNSCANNED_WARNING: &str = "ClamAV is unavailable. This attachment has not been checked for malware.";
 
-/// Only an explicit scan may submit attachments to ClamAV. Check the
+/// Opening or saving never starts a scan. Check the
 /// verdict for the exact bytes the caller will expose, including after a prompt.
 pub fn attachment_access(cfg: &Config, paths: &Paths, store: &Store, raw: &[u8]) -> Result<AttachmentAccess> {
-    if cfg.filters.virus == FilterMode::Off { return Ok(AttachmentAccess::Allowed); }
+    if cfg.filters.virus == ClamMode::Off { return Ok(AttachmentAccess::Allowed); }
     match store.malware_scan(&crate::store::digest(raw))? {
         Some(None) => Ok(AttachmentAccess::Allowed),
         Some(Some(signature)) => anyhow::bail!("Attachment blocked: {signature}"),
@@ -117,11 +148,62 @@ pub fn attachment_access(cfg: &Config, paths: &Paths, store: &Store, raw: &[u8])
     }
 }
 
+/// A message batch prioritizes one explicit selection. Folder and account
+/// scans have no batch limit and only visit complete, indexed local mail.
+pub enum ScanScope<'a> {
+    Message { id: i64, file: Option<&'a [u8]>, count: usize },
+    Pending(usize),
+    Folder(i64),
+    Account(&'a str),
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ScanProgress {
+    pub scanned: usize,
+    pub blocked: usize,
+    pub skipped: usize,
+    /// A snapshot for whole folders/accounts. Batches can run out of work early.
+    pub total: Option<usize>,
+}
+
+#[derive(Default)]
+struct ScanRun<'a> {
+    stream: Option<ScannerSession>,
+    files: Option<scanner::FileBatch<'a>>,
+    state: ScanProgress,
+}
+
+impl ScanRun<'_> {
+    fn record(&mut self, blocked: bool) {
+        self.state.scanned += 1;
+        self.state.blocked += usize::from(blocked);
+    }
+
+    fn report(&mut self, store: &Store, finish: bool, progress: &mut impl FnMut(ScanProgress)) -> Result<()> {
+        if let Some(files) = &mut self.files {
+            if !finish && files.len() < 200 { return Ok(()); }
+            for (id, hash, hits) in files.finish()? {
+                store.record_detections(id, &hash, &hits)?;
+                self.record(!hits.is_empty());
+                progress(self.state);
+            }
+        } else if !finish {
+            progress(self.state);
+        }
+        Ok(())
+    }
+}
+
 impl Filters {
     pub fn startup_notice(&self, cfg: &Config) -> Option<String> {
         let mut missing = vec![];
-        if cfg.filters.virus == FilterMode::Auto && self.clam.is_none() {
-            missing.push("ClamAV is unavailable. Opening or saving an unscanned attachment requires confirmation.");
+        if self.clam.is_none() {
+            match cfg.filters.virus {
+                ClamMode::Off => {}
+                ClamMode::Auto => missing.push("ClamAV is enabled but neither the daemon nor clamscan is available."),
+                ClamMode::Daemon => missing.push("ClamAV is in daemon mode but clamd is unavailable. Check the daemon and its socket settings."),
+                ClamMode::Console => missing.push("ClamAV is in console mode but clamscan is unavailable."),
+            }
         }
         if cfg.filters.spam == FilterMode::Auto && self.bogofilter.is_none() {
             missing.push("Bogofilter is unavailable. Spam filtering is temporarily disabled.");
@@ -131,7 +213,7 @@ impl Filters {
 
     /// Check a downloaded calendar file before passing it to the desktop or exporting it.
     pub fn check_download(cfg: &Config, paths: &Paths, file: &Path, confirmed_unscanned: bool) -> Result<()> {
-        if cfg.filters.virus == FilterMode::Off { return Ok(()); }
+        if cfg.filters.virus == ClamMode::Off { return Ok(()); }
         let filters = Self::detect(cfg, paths);
         let Some(scanner) = filters.clam else {
             anyhow::ensure!(confirmed_unscanned, "{UNSCANNED_WARNING}");
@@ -145,81 +227,158 @@ impl Filters {
 
     /// The input to ClamAV is decoded attachment data, never the enclosing email.
     fn scan_parts(&self, store: &Store, id: i64, raw: &[u8], hash: &str,
-                  session: &mut Option<ScannerSession>, budget: u64) -> Result<Option<u64>> {
-        use std::io::Write;
+                  run: &mut ScanRun<'_>) -> Result<bool> {
         let scanner = self.clam.as_ref().context("ClamAV is unavailable")?;
         anyhow::ensure!(crate::partial::omitted(raw).is_empty(), "Download the complete message before scanning");
         let msg = mail_parser::MessageParser::default().parse(raw).context("invalid message")?;
-        let size = msg.attachments().map(|part| part.contents().len() as u64).sum::<u64>();
-        if size > budget { return Ok(None); }
-
-        // Publish a detection immediately, but only publish clean after the
-        // last file passes. A later scanner failure must not erase a detection.
-        let mut blocked = false;
-        for part in msg.attachments() {
-            let mut file = tempfile::NamedTempFile::new()?;
-            file.write_all(part.contents())?;
-            if let Some(signature) = scanner.scan(file.path(), session)? && !blocked {
-                store.record_malware_scan(id, hash, Some(&signature))?;
-                blocked = true;
+        if msg.attachments().next().is_none() { return Ok(false); }
+        if let Some(files) = &mut run.files {
+            files.push(id, hash, &msg)?;
+            return Ok(true);
+        }
+        // Block on the first hit. Keep checking siblings, even after a hit.
+        // Save any further detections even if a later file fails to scan.
+        let mut hits = vec![];
+        let result = msg.attachments().enumerate().try_for_each(|(index, part)| -> Result<()> {
+            if let Some(signature) = scanner.scan_bytes(part.contents(), &mut run.stream)? {
+                hits.push(Detection { index, signature });
+                if hits.len() == 1 { store.record_detections(id, hash, &hits)?; }
             }
-        }
-        if !blocked {
-            store.record_malware_scan(id, hash, None)?;
-        }
-        Ok(Some(size))
+            Ok(())
+        });
+        if hits.len() > 1 { store.record_detections(id, hash, &hits)?; }
+        result?;
+        if hits.is_empty() { store.record_detections(id, hash, &hits)?; }
+        run.record(!hits.is_empty());
+        Ok(true)
     }
 
-    pub fn scan_batch(&self, store: &Store, first: Option<(i64, Vec<u8>)>, batch_mib: u32) -> Result<usize> {
-        let since = jiff::Timestamp::now().as_second() - RECENT_DAYS * 86_400;
-        let first_id = first.as_ref().map(|(id, _)| *id);
-        let mut session = None;
-        let mut remaining = u64::from(batch_mib) << 20;
-        let mut done = 0;
-        let mut automatic_first = first_id.is_none();
-        // Commit the requested verdict before querying or preparing other mail.
-        let mut scan = |id, raw: Vec<u8>, hash: String, budget: u64| -> Result<u64> {
-            if store.malware_scan(&hash)?.is_some() {
-                return Ok(0);
+    /// Check the selected message before doing any other work. A message
+    /// rescan forces only that verdict. The remainder always skips known mail.
+    pub fn scan(&self, store: &Store, scope: ScanScope<'_>, rescan: bool,
+                stop: &std::sync::atomic::AtomicBool, mut progress: impl FnMut(ScanProgress)) -> Result<ScanProgress> {
+        use std::sync::atomic::Ordering;
+        if !matches!(scope, ScanScope::Message { .. }) {
+            anyhow::ensure!(self.has_scanner(), "ClamAV is unavailable or disabled");
+        }
+        let mut run = ScanRun { files: self.clam.as_ref().and_then(Scanner::file_batch), ..Default::default() };
+        let mut first = None;
+        let mut folder = None;
+        let mut account = None;
+        let mut limit = usize::MAX;
+        match scope {
+            ScanScope::Folder(id) => folder = Some(id),
+            ScanScope::Account(name) => account = Some(name),
+            ScanScope::Pending(count) => limit = count,
+            ScanScope::Message { id, file, count } => {
+                first = Some(id);
+                limit = count.saturating_sub(1);
+                let local;
+                let raw = if let Some(file) = file {
+                    file
+                } else {
+                    local = store.load_complete_body(id)?.context("Download the complete message before scanning")?;
+                    &local
+                };
+                let opened = crate::crypto::open_quiet(raw);
+                anyhow::ensure!(!opened.report.locked && opened.report.decrypt_error.is_none(), "Unlock the message before scanning");
+                let shown = opened.display.as_deref().unwrap_or(raw);
+                let hash = crate::store::digest(shown);
+                if rescan { store.begin_malware_rescan(&hash)?; }
+                if rescan || store.malware_scan(&hash)?.is_none() {
+                    anyhow::ensure!(self.scan_parts(store, id, shown, &hash, &mut run)?, "This message has no attachments");
+                } else {
+                    run.state.skipped = 1;
+                }
+                run.report(store, false, &mut progress)?;
             }
-            if let Some(size) = self.scan_parts(store, id, &raw, &hash, &mut session, budget)? {
-                done += 1;
-                Ok(size)
-            } else {
-                Ok(0)
+        }
+        let full = folder.is_some() || account.is_some();
+        let force = full && rescan;
+        if full {
+            run.state.total = Some(store.scan_count(folder, account, force)?);
+            progress(run.state);
+        }
+        let mut cursor = (i64::MAX, i64::MAX);
+        while limit > 0 && !stop.load(Ordering::Acquire) {
+            let page = store.scan_candidates(folder, account, force, cursor)?;
+            if page.is_empty() { break; }
+            for (received, id) in page {
+                if limit == 0 || stop.load(Ordering::Acquire) { break; }
+                cursor = (received, id);
+                if first == Some(id) { continue; }
+                let mut submitted = false;
+                if let Some((raw, hash)) = store.load_for_scan(id)?
+                    && (force || store.malware_scan(&hash)?.is_none()) {
+                    if force { store.begin_malware_rescan(&hash)?; }
+                    submitted = self.scan_parts(store, id, &raw, &hash, &mut run)?;
+                }
+                if submitted {
+                    limit -= 1;
+                } else {
+                    run.state.skipped += 1;
+                }
+                run.report(store, false, &mut progress)?;
             }
+        }
+        if !stop.load(Ordering::Acquire) { run.report(store, true, &mut progress)?; }
+        Ok(run.state)
+    }
+}
+
+/// The sync worker never falls back to loading the standalone signature
+/// database. Reuse a daemon selection during a burst and back off on failure.
+pub(crate) fn scan_incoming(paths: &Paths, rx: std::sync::mpsc::Receiver<i64>, stop: &std::sync::atomic::AtomicBool, events: crate::sync::EventSender) {
+    use std::time::{Duration, Instant};
+    use crate::sync::Event;
+    let mut next_probe = Instant::now();
+    while let Ok(id) = rx.recv() {
+        if stop.load(std::sync::atomic::Ordering::Acquire) { break; }
+        if Instant::now() < next_probe { continue; }
+        let Some(clam) = Scanner::detect(ClamMode::Daemon) else {
+            next_probe = Instant::now() + Duration::from_secs(15);
+            continue;
         };
-        if let Some((id, raw)) = first {
-            // A manually supplied message may have been decrypted.
-            let hash = crate::store::digest(&raw);
-            scan(id, raw, hash, u64::MAX)?;
-        }
-        if batch_mib > 0 || first_id.is_none() {
-            let started = std::time::Instant::now();
-            for (id, estimate) in store.pending_malware(since)? {
-                if started.elapsed().as_secs() >= 55 || (!automatic_first && remaining == 0) {
-                    break;
-                }
-                if !automatic_first && estimate > remaining {
-                    continue;
-                }
-                if Some(id) == first_id {
-                    continue;
-                }
-                if let Some((raw, hash)) = store.load_for_scan(id)? {
-                    let first_auto = std::mem::take(&mut automatic_first);
-                    let budget = if first_auto { u64::MAX } else { remaining };
-                    let used = scan(id, raw, hash, budget)?;
-                    if !first_auto {
-                        remaining -= used;
+        let filters = Filters { clam: Some(clam), bogofilter: None, wordlist: paths.data_dir.join("bogofilter") };
+        let result = (|| -> Result<()> {
+            let db = Store::open(paths)?;
+            let mut run = ScanRun::default();
+            let mut current = id;
+            let mut reported = 0;
+            let mut last = Instant::now();
+            loop {
+                if stop.load(std::sync::atomic::Ordering::Acquire) { break; }
+                let blocked = run.state.blocked;
+                if let Some((raw, hash)) = db.load_for_scan(current)?
+                    && db.malware_scan(&hash)?.is_none()
+                    && filters.scan_parts(&db, current, &raw, &hash, &mut run)? {
+                    let scanned = run.state.scanned;
+                    if run.state.blocked != blocked {
+                        let _ = events.send(Event::Error("ClamAV: Blocked an incoming attachment.".into()));
                     }
-                    if batch_mib == 0 {
-                        break;
+                    if scanned > 1 && last.elapsed() >= Duration::from_secs(3) {
+                        let _ = events.send(Event::Status(format!("ClamAV: incoming mail · {scanned} messages scanned")));
+                        reported = scanned;
+                        last = Instant::now();
                     }
                 }
+                // Release the scanner and database connection between deliveries.
+                let Ok(id) = rx.recv_timeout(Duration::from_secs(5)) else { break };
+                current = id;
             }
+            let scanned = run.state.scanned;
+            if scanned == 1 && reported == 0 {
+                let _ = events.send(Event::Status("ClamAV: incoming mail · 1 message scanned".into()));
+            } else if scanned > reported {
+                let _ = events.send(Event::Status(format!("ClamAV: incoming mail · {scanned} messages scanned")));
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            log::warn!("Incoming attachment scan failed: {e:#}");
+            let _ = events.send(Event::Error("ClamAV: Incoming scan interrupted. Unchecked attachments can be scanned manually.".into()));
+            next_probe = Instant::now() + Duration::from_secs(15);
         }
-        Ok(done)
     }
 }
 
@@ -261,14 +420,13 @@ pub(crate) fn spam_finding(score: Option<f64>) -> crate::checks::Finding {
 }
 
 /// Convert stored filter verdicts into findings for the message report.
-pub fn findings(store: &Store, id: i64) -> Result<Vec<crate::checks::Finding>> {
+pub fn findings(store: &Store, id: i64, mode: ClamMode, msg: Option<&mail_parser::Message>) -> Result<Vec<crate::checks::Finding>> {
     let mut out = vec![];
     if let Some((spam, score, virus)) = store.filtered(id)? {
-        if let Some(sig) = virus {
-            out.push(crate::checks::finding(
-                3,
-                format!("Virus found: {sig} (ClamAV) — don't open the attachments"),
-            ));
+        if mode != ClamMode::Off && let Some(sig) = virus {
+            let items = msg.map(|m| crate::attachments::list_parsed(m, m.raw_message())).unwrap_or_default();
+            let warning = malware_warning(store, id, None, &sig, &items);
+            out.push(crate::checks::finding(3, format!("Virus found: {warning}")));
         }
         if spam.as_deref() == Some("S") {
             out.push(spam_finding(score));
@@ -276,3 +434,6 @@ pub fn findings(store: &Store, id: i64) -> Result<Vec<crate::checks::Finding>> {
     }
     Ok(out)
 }
+
+#[cfg(all(test, unix))]
+mod tests;

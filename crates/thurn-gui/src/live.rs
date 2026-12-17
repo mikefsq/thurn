@@ -122,13 +122,19 @@ impl Gui {
         let cfg = Arc::new(cfg);
         let old = self.cfg.replace(cfg.clone());
         let accounts_changed = old.accounts != cfg.accounts || old.local != cfg.local;
-        let workers_changed = accounts_changed && mail_changed(&old, &cfg);
+        let workers_changed = (accounts_changed && mail_changed(&old, &cfg))
+            || old.filters.scan_incoming() != cfg.filters.scan_incoming();
         if let Some(engine) = self.engine.current.borrow().as_ref() {
             engine.update_outgoing(cfg.clone());
         }
         #[cfg(unix)]
         if old.view.unread_badge != cfg.view.unread_badge {
             self.badge.update(cfg.view.unread_badge, self.folders.inbox_unread());
+        }
+        if old.view.mark_read_seconds != cfg.view.mark_read_seconds
+            && let Some(at) = self.shown_at.get()
+        {
+            self.wake_at(at + cfg.view.mark_read_delay());
         }
         if self.default_view() != cfg.view.default {
             self.apply_default_view(cfg.view.default);
@@ -174,7 +180,14 @@ impl Gui {
         if let Some(w) = self.calwin.borrow().as_ref() {
             w.refresh();
         }
-        self.show_selected_again();
+        if accounts_changed || old.filters.virus != cfg.filters.virus {
+            self.cancel_scan();
+        }
+        if old.filters.virus != cfg.filters.virus {
+            self.refresh_scan_views();
+        } else {
+            self.show_selected_again();
+        }
         self.refresh_reminders();
         self.checks.reload();
         workers_changed
@@ -511,6 +524,37 @@ password="unused"
             g.engine.tx.send(Event::Changed(folder))?;
             wait(|| g.badge.count() == remaining);
         }
+        g.window.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn preview_read_delay_tracks_selection_and_live_changes() -> anyhow::Result<()> {
+        let (_app, g, mut db, first, _) = test_mailboxes()?;
+        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        for uid in [201, 202] {
+            let raw = format!("Subject: Unread {uid}\r\n\r\nBody");
+            db.insert_headers(first, &[store::parse_header(uid, raw.as_bytes(), Some(uid as i64), 50, 0)])?;
+            db.store_body(first, uid, raw.as_bytes())?;
+        }
+        let last = db.max_message_id()?;
+        g.engine.tx.send(Event::Changed(first))?;
+        g.engine.tx.send(Event::Folders)?;
+        wait(|| g.list.total() == 402);
+        let mut cfg = (*g.cfg()).clone();
+        cfg.view.mark_read_seconds = 30;
+        g.refresh_settings(cfg.clone(), false);
+        g.list.go_to(last - 1);
+        wait(|| g.preview.subject.text() == "Unread 201" && g.shown_at.get().is_some());
+        g.list.go_to(last);
+        wait(|| g.preview.subject.text() == "Unread 202" && g.shown_at.get().is_some());
+        let start = g.shown_at.get().unwrap();
+        cfg.view.mark_read_seconds = 1;
+        g.refresh_settings(cfg, false);
+        wait(|| g.list.selected().is_some_and(|r| r.id == last && r.flags & store::SEEN != 0));
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(db.row(last - 1)?.unwrap().flags & store::SEEN, 0);
         g.window.close();
         Ok(())
     }

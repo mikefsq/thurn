@@ -27,7 +27,8 @@ General
   thurn-cli config check|edit      Validate the settings or edit a private copy in $VISUAL or $EDITOR
   thurn-cli doctor                 Test mail, contact, and calendar connections
   thurn-cli sync [--once]          Sync continuously or stop when up to date with --once
-  thurn-cli check [--message MESSAGE-ID]   Check recent mail or scan one message first
+  thurn-cli check [--message MESSAGE-ID]   Run checks and scan a batch, selected message first
+  thurn-cli check --rescan MESSAGE-ID      Rescan this message first with current ClamAV signatures
 
 Database
   thurn-cli db check               Check SQLite and list orphaned accounts and saved sign-ins
@@ -441,14 +442,32 @@ fn run() -> Result<()> {
             let cfg = Config::load(&paths.config_file)?;
             let store = Store::open(&paths)?;
             let filters = thurn_core::filters::Filters::detect(&cfg, &paths);
-            let requested = if args.get(1).is_some_and(|a| a == "--message") {
-                let msgid = args.get(2).context("supply a Message-ID")?;
-                let (id, _) = store.find_message_id(msgid)?.context("message not found")?;
-                anyhow::ensure!(filters.has_scanner(), "ClamAV is unavailable or disabled");
-                Some((id, store.load_body(id)?.context("message is not downloaded")?))
-            } else { None };
-            let mut filtered = if filters.has_scanner() {
-                filters.scan_batch(&store, requested, cfg.filters.batch_mib.unwrap_or(500))?
+            if let Some(notice) = filters.startup_notice(&cfg) { eprintln!("{notice}"); }
+            use thurn_core::filters::ScanScope;
+            let rescan = args.get(1).is_some_and(|a| a == "--rescan");
+            let count = cfg.filters.batch_size();
+            let scope = if rescan || args.get(1).is_some_and(|a| a == "--message") {
+                anyhow::ensure!(args.len() == 3, "Usage: thurn-cli check [--message | --rescan] MESSAGE-ID");
+                anyhow::ensure!(cfg.filters.virus != thurn_core::config::ClamMode::Off, "ClamAV scanning is disabled");
+                let (id, _) = store.find_message_id(&args[2])?.context("message not found")?;
+                ScanScope::Message { id, file: None, count }
+            } else {
+                anyhow::ensure!(args.len() == 1, "Usage: thurn-cli check [--message | --rescan] MESSAGE-ID");
+                ScanScope::Pending(count)
+            };
+            let mut filtered = if filters.has_scanner() || args.len() > 1 {
+                let mut selected = None;
+                let stats = filters.scan(&store, scope, rescan, &Default::default(), |s| {
+                    if rescan && selected.is_none() {
+                        selected = Some(s.blocked);
+                        if s.blocked == 0 { println!("Attachments rescanned. ClamAV found no threats."); }
+                    }
+                })?;
+                if rescan {
+                    anyhow::ensure!(selected == Some(0), "ClamAV detected a threat in the selected message");
+                    return Ok(());
+                }
+                stats.scanned
             } else { 0 };
             loop {
                 let n = thurn_core::filters::pass(&store, &filters, 200)?;
@@ -466,7 +485,7 @@ fn run() -> Result<()> {
                     break;
                 }
             }
-            println!("filtered {filtered}, checked {checked} messages{}", if filters.any() { "" } else { " (no spam/virus filter installed)" });
+            println!("filtered {filtered}, checked {checked} messages{}", if filters.any() { "" } else { " (no active filters)" });
             Ok(())
         }
         Some("key") if matches!(args.get(1).map(String::as_str), Some("list" | "import" | "export" | "delete")) => {
@@ -564,6 +583,7 @@ fn run() -> Result<()> {
                 let saving = args[i] == "--save";
                 let n: usize = args.get(i + 1).context("Choose an attachment number")?.parse()?;
                 let a = n.checked_sub(1).and_then(|pos| attachments::list(&raw).into_iter().nth(pos)).context("No such attachment")?;
+                anyhow::ensure!(saving || !attachments::save_only(&a.name, &a.content_type), "{}", attachments::SAVE_ONLY);
                 let cfg = Config::load(&paths.config_file)?;
                 if attachment_access(&cfg, &paths, &store, &raw)? == AttachmentAccess::ConfirmUnscanned {
                     anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
@@ -586,7 +606,8 @@ fn run() -> Result<()> {
             } else {
                 for (n, a) in attachments::list(&raw).iter().enumerate() {
                     let note = if a.on_server { "  (on the server)" } else { "" };
-                    println!("{:>3}  {:<40} {:<30} {} KB{note}", n + 1, a.name, a.content_type, a.size.div_ceil(1024));
+                    let restriction = if attachments::save_only(&a.name, &a.content_type) { "  (save only)" } else { "" };
+                    println!("{:>3}  {:<40} {:<30} {} KB{note}{restriction}", n + 1, a.name, a.content_type, a.size.div_ceil(1024));
                 }
             }
             Ok(())

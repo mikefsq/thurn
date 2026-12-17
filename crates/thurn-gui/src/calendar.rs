@@ -2282,6 +2282,10 @@ impl CalendarWin {
             list.append(&row);
             if !file.is_file() { continue; }
             for (caption, save) in [("Open", false), ("Save As…", true)] {
+                if !save && thurn_core::attachments::save_only(&name, file.content_type.as_deref().unwrap_or("")) {
+                    row.append(&gtk::Label::new(Some("Save only")));
+                    continue;
+                }
                 let button = gtk::Button::with_label(caption);
                 let (win, weak_row) = (Rc::downgrade(self), row.downgrade());
                 let (account, event, file) = (account.to_owned(), event.to_owned(), file.clone());
@@ -2313,7 +2317,7 @@ impl CalendarWin {
             Some(path)
         } else { None };
         let (cfg, paths) = (g.pim_config(), g.paths.clone());
-        let confirmed_unscanned = cfg.filters.virus != thurn_core::config::FilterMode::Off
+        let confirmed_unscanned = cfg.filters.virus != thurn_core::config::ClamMode::Off
             && !thurn_core::filters::Filters::detect(&cfg, &paths).has_scanner();
         if confirmed_unscanned && !crate::extra::confirm_unscanned(self.window.upcast_ref(), &name, if save { "Save" } else { "Open" }).await {
             return;

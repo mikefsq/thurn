@@ -122,6 +122,7 @@ impl From<mpsc::Sender<Event>> for EventSender {
 }
 
 pub struct Engine {
+    incoming: Option<store::Incoming>,
     _outbox_watch: Option<SignalWatcher>,
     outgoing: tokio::sync::watch::Sender<Arc<Config>>,
     rt: Option<tokio::runtime::Runtime>,
@@ -161,6 +162,7 @@ impl Engine {
         };
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let activity = (!once).then(|| trim::Activity::new(rt.handle()));
+        let incoming = cfg.filters.scan_incoming().then(|| store::Incoming::start(store, paths, once, ev.clone()));
         for acct in cfg.mail_accounts() {
             if let Err(e) = store.check_graph_cache(acct) {
                 let _ = ev.send(Event::Error(format!("{e:#}")));
@@ -235,7 +237,7 @@ impl Engine {
             accounts.insert(mailbox.name.clone(), Handles { cmd, kick });
         }
         Ok(Self {
-            rt: Some(rt), accounts, rewatch, stop, drain, profile: Some(profile),
+            rt: Some(rt), accounts, rewatch, stop, drain, incoming, profile: Some(profile),
             _outbox_watch: outbox_watch, outgoing,
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             activity,
@@ -253,6 +255,7 @@ impl Engine {
             });
             drop(rt);
         }
+        self.incoming.take();
         self.profile.take();
     }
 

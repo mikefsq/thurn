@@ -24,4 +24,5 @@ def scan_message(cli, home, msgid):
     with tempfile.TemporaryDirectory() as tools:
         install_scanner(tools)
         subprocess.run([cli, "check", "--message", msgid], check=True, capture_output=True,
-                       env=dict(os.environ, THURN_HOME=home, PATH=tools), timeout=120)
+                       env=dict(os.environ, THURN_HOME=home, PATH=tools,
+                                THURN_CLAMD_CONFIG=str(Path(tools) / "missing-clamd.conf")), timeout=120)

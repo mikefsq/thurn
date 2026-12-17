@@ -6,9 +6,50 @@ The calendar integration works on all protocols. So CalDAV, Google Calendar, Mic
 
 Thurn is privacy focused. It renders HTML mail without remote images and scripts in text format. It displays URLs for inspection before allowing copying or opening in a browser. It can optionally use ClamAV to scan attachments, and can filter mail locally with Bogofilter. It also allows more control over the automated messaging that happen with ical events.
 
+On Linux, Thurn marks recognized executables, scripts and launchers **Save only**.
+Right-click the attachment and choose **Save As** to keep a copy. Thurn also
+checks for disguised executables before opening or dragging a file. Documents
+and images open in your usual viewers.
+
 [View desktop screenshots](screenshots.md)
 
 [Privacy Statement](docs/PRIVACY.md) · [Terms of Service](docs/TERMS.md) · [License](LICENSE)
+
+## Attachment scanning
+
+ClamAV is disabled by default. Under **Reading and Writing → Mail filters**,
+choose **Automatic** to prefer the daemon and fall back to `clamscan` for
+manual scans. **Daemon** and **Console** use only the selected scanner.
+Thurn warns at startup if the selected scanner is unavailable.
+
+Daemon mode streams each decoded attachment directly to a local `clamd`,
+reusing one connection for the scan. Thurn looks for the Unix socket or
+loopback TCP port in `clamd.conf`. For a nonstandard configuration, set
+`THURN_CLAMD_CONFIG` to the file path. Each attachment must fit the daemon's
+`StreamMaxLength`. An interrupted or rejected scan leaves the file unchecked.
+
+**Scan incoming attachments** uses the daemon only. It applies as complete
+messages arrive, including the initial download. You can enable it when
+adding your first mail account if Thurn detects the daemon.
+
+**Scan** checks every attachment in the selected message first. Thurn fills
+the rest of the batch with the newest fully downloaded messages with unchecked
+attachments across accounts, in order of receipt. **Messages per scan** defaults
+to 200 including the selected message. Set it to 1 to check only that message.
+**Rescan Attachments** checks the selected message again with the current
+signatures, then fills any remaining slots the same way.
+
+For a different scope, right-click a message or mailbox and choose **ClamAV**.
+The message command checks just that message. Folder and account commands
+cover all fully downloaded mail with attachments in that folder or account.
+**Scan** skips cached results. **Rescan** checks again even when the message
+is unchanged. Follow progress in **Activity** or choose **Cancel Scan** in the
+same menu. Completed results are retained.
+
+If ClamAV finds a threat, Thurn keeps the message readable and blocks all its
+attachments. The warning names each flagged file and its position in the message.
+Rescan older detections to identify the files. Search for `is:virus` to find
+flagged messages.
 
 ## Saved sign-ins
 

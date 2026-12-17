@@ -97,6 +97,7 @@ enum Kind {
     GraphSend(bool),
     Number,
     Int,
+    Seconds(u16),
     List,
     MailAccounts,
     OAuthAccount,
@@ -498,10 +499,21 @@ impl Settings {
     #[allow(clippy::too_many_arguments)]
     fn field(&self, grid: &gtk::Grid, row: i32, account: &str, label: &str, p: &[&str], kind: Kind, hint: &str) {
         let data = self.data.borrow();
-        let original = data.values.get(p).or_else(|| (p == ["display_name"]).then(|| account.to_owned()));
+        let original = data.values.get(p)
+            .or_else(|| (p == ["display_name"]).then(|| account.to_owned()))
+            .or_else(|| (p == ["filters", "virus"]).then(|| "off".to_owned()))
+            .or_else(|| (p == ["filters", "batch_messages"] && data.values.get(&["filters", "batch_mib"]).as_deref() == Some("0")).then(|| "1".to_owned()));
         let mut options = vec![];
         let mut sources = vec![];
         let widget: gtk::Widget = match kind {
+            Kind::Seconds(seconds) => {
+                let spin = gtk::SpinButton::with_range(0.0, f64::from(u16::MAX), 1.0);
+                spin.set_numeric(true);
+                spin.set_value(seconds.into());
+                spin.set_halign(gtk::Align::Start);
+                spin.set_tooltip_text(Some(hint));
+                spin.upcast()
+            }
             Kind::Color => {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
                 let pick = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::builder().title("Account Color").with_alpha(false).build()));
@@ -755,16 +767,32 @@ impl Settings {
             self.field(&g, 0, "", "Message format", &["view", "default"], Kind::Choice(&["clean", "text"]), "Clean shows HTML as text. Text uses the plain text part when available.");
             #[cfg(has_html_view)]
             self.field(&g, 0, "", "HTML mail opens as", &["view", "default"], Kind::Choice(&["clean", "original", "text"]), "Clean: the desktop's look; Original: as designed; Text: the sender's text version");
-            self.field(&g, 1, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
-            self.field(&g, 2, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
-            self.field(&g, 3, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
-            self.field(&g, 4, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
+            self.field(&g, 1, "", "Mark as read after (seconds)", &["view", "mark_read_seconds"],
+                Kind::Seconds(cfg.view.mark_read_seconds), "Use 0 to mark messages as read immediately.");
+            self.field(&g, 2, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
+            self.field(&g, 3, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
+            self.field(&g, 4, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
+            self.field(&g, 5, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
             #[cfg(all(unix, not(target_os = "macos")))]
-            self.field(&g, 5, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
+            self.field(&g, 6, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
             let g = self.section(&t, "Mail filters");
-            self.field(&g, 0, "", "ClamAV attachment scanning", &["filters", "virus"], Kind::FilterToggle, "Require a clean scan before opening or saving attachments");
-            self.field(&g, 1, "", "Bogofilter spam filtering", &["filters", "spam"], Kind::FilterToggle, "Check messages for spam");
-            self.field(&g, 2, "", "Manual scan batch (MiB)", &["filters", "batch_mib"], Kind::Int, "Extra mail to check when you click Scan. Default 500. Use 0 for this message only.");
+            self.field(&g, 0, "", "ClamAV mode", &["filters", "virus"],
+                Kind::LabeledChoice(&["auto", "daemon", "console", "off"], &["Automatic", "Daemon", "Console", "Disabled"]),
+                "Automatic prefers the daemon and uses clamscan for manual scans if the daemon is unavailable.");
+            self.field(&g, 1, "", "Incoming mail", &["filters", "autoscan"], Kind::Check, "Scan attachments when the ClamAV daemon is running");
+            self.field(&g, 2, "", "Messages per scan", &["filters", "batch_messages"], Kind::Int, "200 by default. Use 1 for the selected message only.");
+            let mode = g.child_at(1, 0).unwrap().downcast::<gtk::DropDown>().unwrap();
+            let incoming = g.child_at(1, 1).unwrap().downcast::<gtk::CheckButton>().unwrap();
+            let batch = g.child_at(1, 2).unwrap();
+            let update = move |mode: &gtk::DropDown| {
+                let can_auto = mode.selected() < 2;
+                if !can_auto { incoming.set_active(false); }
+                incoming.set_sensitive(can_auto);
+                batch.set_sensitive(mode.selected() != 3);
+            };
+            update(&mode);
+            mode.connect_selected_notify(update);
+            self.field(&g, 3, "", "Bogofilter spam filtering", &["filters", "spam"], Kind::FilterToggle, "Check messages for spam");
             let g = self.section(&t, "Writing");
             self.field(&g, 0, "", "New messages in", &["compose", "format"], Kind::Choice(&["plain", "rich"]), "Replies use the original message format");
             self.field(&g, 1, "", "Spelling", &["compose", "spell"], Kind::Text, "Use a language code such as en_US, or off to disable. Defaults to your language.");
@@ -779,12 +807,12 @@ impl Settings {
             self.field(&g, 5, "", "New events last", &["calendar", "default_minutes"], Kind::Port, "minutes (default 60)");
             self.field(&g, 6, "", "New event reminder", &["calendar", "default_alert"], Kind::Port, "minutes before (empty: no alert)");
             self.field(&g, 7, "", "Alerts", &["calendar", "reminders"], Kind::CheckOn, "as desktop notifications");
-            self.field(&g, 11, "", "Default alert", &["calendar", "notify_minutes"], Kind::Port, "Minutes before events without an alert. Leave blank to disable local notifications.");
+            self.field(&g, 11, "", "Default alert", &["calendar", "notify_minutes"], Kind::Port, "Minutes before event (blank to disable)");
             self.field(&g, 8, "", "Sync every", &["calendar", "sync_minutes"], Kind::Port, "minutes (default 15)");
             self.field(&g, 9, "", "Invitation mail", &["calendar", "auto_apply"], Kind::Check, "apply changes from confirmed senders automatically");
             let g = self.section(&t, "Log file");
             self.field(&g, 0, "", "Detail", &["logging", "level"], Kind::Choice(&["info", "debug", "trace", "warn", "error"]), "Log level for thurn.log. Use debug or trace for troubleshooting.");
-            self.field(&g, 1, "", "Personal details", &["logging", "redact"], Kind::CheckOn, "Use account numbers in logs and hide addresses, sender names and quoted subjects. Thurn always masks HTTP URLs and recognized credential fields.");
+            self.field(&g, 1, "", "Personal details", &["logging", "redact"], Kind::CheckOn, "Hide sender names, address, subjects in logs.");
             // Offer migration for credentials still stored in config.toml.
             let plain = cfg.plain_passwords();
             let g = self.section(&t, "Passwords");
@@ -1201,6 +1229,12 @@ impl Settings {
         self.fields.borrow_mut().sort_by_key(|f| f.path != ["cal", "password"]);
         for f in self.fields.borrow().iter() {
             let now: Option<Value> = match f.kind {
+                Kind::Seconds(original) => {
+                    let spin = f.widget.downcast_ref::<gtk::SpinButton>().unwrap();
+                    spin.update();
+                    let seconds = spin.value_as_int();
+                    (seconds != i32::from(original)).then_some(Value::Int(seconds.into()))
+                }
                 Kind::Dir => {
                     let t = f.widget.first_child().and_downcast::<gtk::Entry>().map(|e| e.text().trim().to_string()).unwrap_or_default();
                     if Some(&t) == f.original.as_ref() || (t.is_empty() && f.original.is_none()) {
@@ -1242,6 +1276,9 @@ impl Settings {
                                     return;
                                 }
                             },
+                            Kind::Int if f.path == ["filters", "batch_messages"] && t.parse::<std::num::NonZeroU32>().is_err() => {
+                                return self.say("Enter at least 1 message per scan.", true);
+                            }
                             Kind::Int => match t.parse::<i64>() {
                                 Ok(n) => Some(Value::Int(n)),
                                 Err(_) => {
@@ -2191,7 +2228,24 @@ impl Settings {
         let privacy = google_privacy_notice();
         grid.attach(&privacy, 0, 27, 2, 1);
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
-        grid.attach(&msg, 0, 28, 2, 1);
+        let clam = gtk::CheckButton::with_label("Scan incoming attachments with the ClamAV daemon");
+        clam.set_sensitive(false);
+        if self.config().is_some_and(|c| c.accounts.is_empty() && c.dav.is_empty() && c.local.is_empty()) {
+            let notice = gtk::Label::builder().label("Checking for the ClamAV daemon…").xalign(0.0).css_classes(["dim"]).build();
+            let group = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            group.append(&clam);
+            group.append(&notice);
+            grid.attach(&group, 1, 28, 1, 1);
+            use_mail.connect_toggled(move |mail| group.set_visible(mail.is_active()));
+            let check = clam.clone();
+            glib::spawn_future_local(async move {
+                let running = gio::spawn_blocking(thurn_core::filters::Filters::daemon_available).await.unwrap_or(false);
+                check.set_sensitive(running);
+                notice.set_text("ClamAV daemon not detected.");
+                notice.set_visible(!running);
+            });
+        }
+        grid.attach(&msg, 0, 29, 2, 1);
         let chosen = {
             let selected = selected.clone();
             move || match selected() {
@@ -2333,7 +2387,7 @@ impl Settings {
         google_mode.connect_selected_notify(move |_| u());
         let ok = gtk::Button::with_label("Add Account");
         ok.add_css_class("suggested-action");
-        grid.attach(&ok, 1, 29, 1, 1);
+        grid.attach(&ok, 1, 31, 1, 1);
         let top = gtk::Grid::builder().row_spacing(6).column_spacing(10).margin_start(12).margin_end(12).margin_top(12).build();
         top.attach(&gtk::Label::builder().label("Account type").xalign(1.0).css_classes(["dim"]).build(), 0, 0, 1, 1);
         kind.set_hexpand(true);
@@ -2385,6 +2439,7 @@ impl Settings {
             let mut spec = accounts::Spec {
                 name: if display.text().trim().is_empty() { addr.clone() } else { display.text().trim().to_owned() },
                 email: addr.clone(),
+                enable_clamd: clam.is_active() && use_mail.is_active(),
                 mail_disabled: !use_mail.is_active(),
                 display_name: Some(name.text().trim().to_string()).filter(|n| !n.is_empty()),
                 imap_host: imap.text().trim().to_string(),
@@ -2871,4 +2926,47 @@ pub fn demo(gui: &Rc<Gui>, dir: std::path::PathBuf) {
             }
         });
     }
+}
+
+#[test]
+#[ignore = "requires GTK and an empty temporary THURN_HOME"]
+fn first_account_clamav_probe() -> anyhow::Result<()> {
+    fn find(widget: &gtk::Widget) -> Option<gtk::CheckButton> {
+        if let Some(check) = widget.downcast_ref::<gtk::CheckButton>()
+            && check.label().is_some_and(|text| text.contains("ClamAV")) {
+            return Some(check.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(w) = child {
+            if let Some(check) = find(&w) { return Some(check); }
+            child = w.next_sibling();
+        }
+        None
+    }
+    let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+    assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+    assert_eq!(thurn_core::Paths::discover()?.config_file, home.join("config.toml"));
+    let available = thurn_core::filters::Filters::daemon_available();
+    gtk::init()?;
+    let app = gtk::Application::builder().flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.register(gio::Cancellable::NONE)?;
+    crate::build(&app, None, None, None, None)?;
+    let start = std::time::Instant::now();
+    loop {
+        assert!(start.elapsed().as_secs() < 10, "first account probe timed out");
+        glib::MainContext::default().iteration(false);
+        if let Some(check) = gtk::Window::list_toplevels().iter().find_map(find)
+            && let Some(label) = check.next_sibling().and_downcast::<gtk::Label>()
+            && label.text().contains("not detected") {
+            assert!(!check.is_active());
+            assert_eq!(check.is_sensitive(), available);
+            assert_eq!(label.get_visible(), !available);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for window in gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()) {
+        window.close();
+    }
+    Ok(())
 }

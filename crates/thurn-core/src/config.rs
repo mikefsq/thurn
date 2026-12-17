@@ -324,26 +324,30 @@ impl Config {
 }
 
 #[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ViewPrefs {
     /// HTML mail opens as: "clean" (default), "original" or "text".
-    #[serde(default)]
     pub default: DefaultView,
+    /// Seconds after the preview appears. Zero marks it read immediately.
+    pub mark_read_seconds: u16,
     /// Animate wheel scrolling by default. Disable for immediate scrolling on remote
     /// desktops.
-    #[serde(default = "yes")]
     pub smooth_scrolling: bool,
     /// Message list lines per mouse-wheel step (None: GTK's own step).
     pub list_scroll_lines: Option<f64>,
     /// A desktop notification for new mail in the inboxes (default on).
-    #[serde(default = "yes")]
     pub notify: bool,
     /// Show the All Inboxes unread count on the application icon.
-    #[serde(default = "yes")]
     pub unread_badge: bool,
     /// Message lines per wheel step. Accepts fractional values. Unset uses the default
     /// step.
     pub message_scroll_lines: Option<f64>,
+}
+
+impl ViewPrefs {
+    pub fn mark_read_delay(&self) -> Duration {
+        Duration::from_secs(self.mark_read_seconds.into())
+    }
 }
 
 fn yes() -> bool {
@@ -352,7 +356,7 @@ fn yes() -> bool {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { default: DefaultView::Clean, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true }
+        ViewPrefs { default: DefaultView::Clean, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true }
     }
 }
 
@@ -423,22 +427,53 @@ pub enum Format {
     Rich,
 }
 
-/// `[filters]`: "auto" uses a filter if it's installed, "off" never.
+/// Local filters. Attachment scanning requires an explicit opt-in.
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Filters {
     /// bogofilter: learns from your Junk folders and the mail you read.
     #[serde(default)]
     pub spam: FilterMode,
-    /// ClamAV (clamdscan if the daemon runs, else clamscan).
     #[serde(default)]
-    pub virus: FilterMode,
-    /// Older profiles may still specify when to scan incoming mail.
-    #[serde(default, rename = "autoscan")]
-    _legacy_autoscan: Option<String>,
-    /// Additional decoded bytes for an explicit batch scan. Zero limits scanning to the requested
-    /// message.
-    pub batch_mib: Option<u32>,
+    pub virus: ClamMode,
+    /// Only an explicit boolean opts into scanning new downloads. Older
+    /// profiles used strings here for a discontinued scan schedule.
+    #[serde(default, deserialize_with = "autoscan_setting")]
+    pub autoscan: bool,
+    /// Total messages per manual batch, including the selected message.
+    pub batch_messages: Option<std::num::NonZeroU32>,
+    /// Keep old profiles readable and preserve their single-message opt-out.
+    #[serde(rename = "batch_mib")]
+    pub legacy_batch_mib: Option<u32>,
+}
+
+fn autoscan_setting<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    match toml::Value::deserialize(d)? {
+        toml::Value::Boolean(on) => Ok(on),
+        toml::Value::String(_) => Ok(false),
+        _ => Err(serde::de::Error::custom("autoscan must be true or false")),
+    }
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClamMode {
+    Auto,
+    Daemon,
+    Console,
+    #[default]
+    Off,
+}
+
+impl Filters {
+    pub fn batch_size(&self) -> usize {
+        self.batch_messages.map(|n| n.get() as usize)
+            .unwrap_or(if self.legacy_batch_mib == Some(0) { 1 } else { 200 })
+    }
+
+    pub fn scan_incoming(&self) -> bool {
+        self.autoscan && matches!(self.virus, ClamMode::Daemon | ClamMode::Auto)
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -1497,6 +1532,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamav_is_opt_in_and_only_daemon_modes_scan_downloads() {
+        let defaults: Filters = toml::from_str("").unwrap();
+        assert_eq!(defaults.virus, ClamMode::Off);
+        assert_eq!(defaults.batch_size(), 200);
+        for mode in ["auto", "daemon", "console", "off"] {
+            let cfg: Filters = toml::from_str(&format!("virus='{mode}'\nautoscan=true\nbatch_messages=4")).unwrap();
+            assert_eq!(cfg.scan_incoming(), matches!(mode, "auto" | "daemon"));
+            assert_eq!(cfg.batch_size(), 4);
+        }
+        let old: Filters = toml::from_str("virus='auto'\nautoscan='all'\nbatch_mib=0").unwrap();
+        assert!(!old.scan_incoming());
+        assert_eq!(old.batch_size(), 1);
+        assert!(toml::from_str::<Filters>("batch_messages=0").is_err());
+    }
 
     #[test]
     fn only_loopback_mail_servers_can_use_plain() {

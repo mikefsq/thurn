@@ -42,6 +42,7 @@ mod profile;
 mod reader;
 mod richtext;
 mod settings;
+mod scans;
 mod spell;
 mod theme;
 mod tools;
@@ -68,7 +69,6 @@ const SHORTCUT: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK.union(gdk::M
 #[cfg(not(target_os = "macos"))]
 const SHORTCUT: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
 
-const MARK_READ_AFTER: Duration = Duration::from_secs(2);
 /// Sending waits this long, with Undo in the status bar.
 const UNDO_SEND: Duration = Duration::from_secs(10);
 
@@ -407,6 +407,7 @@ struct Gui {
     /// Negative IDs identify .eml files opened outside the store.
     pub(crate) files: RefCell<std::collections::HashMap<i64, Arc<Vec<u8>>>>,
     /// what thurn has done, for Tools → Activity (and the window while open)
+    manual_scan: RefCell<Option<Arc<AtomicBool>>>,
     pub(crate) activity: RefCell<std::collections::VecDeque<tools::Entry>>,
     pub(crate) activity_win: RefCell<Option<tools::ActivityWindow>>,
     pub(crate) calact_win: RefCell<Option<Rc<calact::CalActivity>>>,
@@ -1275,6 +1276,9 @@ impl Gui {
                 for f in c.findings {
                     if f.bogofilter_spam {
                         spam_warning = Some(f.text);
+                    } else if f.is_malware() && matches!(&ready.scan, Some((_, reader::ScanBanner::Blocked(_)))) {
+                        // The attachment banner already names the detected files.
+                        continue;
                     } else if f.level > 0 {
                         lines.push((f.tone, f.text));
                     }
@@ -1361,11 +1365,7 @@ impl Gui {
         }
         p.set_links(s.rendered.links);
         p.set_images(&ready.images);
-        p.attachments.set_sensitive(true);
-        if let Some((hash, banner)) = ready.scan {
-            self.scan_banner(p, row.id, hash, banner, &ready.items);
-        }
-        self.set_attachments(p, row.id, ready.items, report.encrypted.is_some());
+        self.set_attachments(p, row.id, ready.items, report.encrypted.is_some(), ready.scan);
         if pane.conversation {
             self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
         }
@@ -1379,8 +1379,9 @@ impl Gui {
         p.subject.set_text(&ready.subject);
         p.show_content();
         if std::ptr::eq(p, &self.preview) && p.arm_read.replace(false) && row.flags & store::SEEN == 0 {
-            self.shown_at.set(Some(Instant::now()));
-            self.wake_at(Instant::now() + MARK_READ_AFTER);
+            let now = Instant::now();
+            self.shown_at.set(Some(now));
+            self.wake_at(now + self.cfg().view.mark_read_delay());
         }
     }
 
@@ -1553,9 +1554,20 @@ impl Gui {
         if window { p.conversation_bar.bar.set_expanded(true); }
     }
 
-    fn set_attachments(&self, p: &preview::Preview, id: i64, items: Vec<thurn_core::attachments::Attachment>, decrypted: bool) {
+    fn set_attachments(&self, p: &preview::Preview, id: i64, items: Vec<thurn_core::attachments::Attachment>,
+                       decrypted: bool, scan: Option<(String, reader::ScanBanner)>) {
         p.clear_attachments();
+        p.attachments.set_sensitive(true);
         if items.is_empty() { return; }
+        let partial = items.iter().any(|a| a.on_server);
+        if !partial && self.cfg().filters.virus != thurn_core::config::ClamMode::Off {
+            let has_verdict = matches!(scan, None | Some((_, reader::ScanBanner::Blocked(_))));
+            self.bind_rescan(p, id, has_verdict);
+        }
+        let items = Rc::new(items);
+        if let Some((hash, banner)) = scan {
+            self.scan_banner(p, id, hash, banner, partial, items.clone());
+        }
         let total: usize = items.iter().map(|a| a.size).sum();
         let mut files: Vec<_> = items.iter().filter(|a| !a.content_type.to_ascii_lowercase().starts_with("image/")).collect();
         files.sort_by_key(|a| std::cmp::Reverse(a.size));
@@ -1568,11 +1580,11 @@ impl Gui {
         let weak = self.weak.clone();
         p.attach_bar.prepare(&summary, move || {
             let Some(g) = weak.upgrade() else { return };
-            g.populate_attachments(&fb, id, items, decrypted);
+            g.populate_attachments(&fb, id, &items, decrypted);
         });
     }
 
-    fn populate_attachments(&self, fb: &gtk::FlowBox, id: i64, items: Vec<thurn_core::attachments::Attachment>, decrypted: bool) {
+    fn populate_attachments(&self, fb: &gtk::FlowBox, id: i64, items: &[thurn_core::attachments::Attachment], decrypted: bool) {
         let parent = fb.root().and_downcast::<gtk::Window>().unwrap_or_else(|| self.window.clone().upcast());
         for a in items {
             let (g1, g2, g3) = (self.weak.clone(), self.weak.clone(), self.weak.clone());
@@ -1608,14 +1620,35 @@ impl Gui {
         }
     }
 
-    fn scan_banner(&self, p: &preview::Preview, id: i64, hash: String, banner: reader::ScanBanner, items: &[thurn_core::attachments::Attachment]) {
-        let partial = items.iter().any(|a| a.on_server);
+    fn bind_rescan(&self, p: &preview::Preview, id: i64, visible: bool) {
+        p.rescan.show("Rescan Attachments").set_visible(visible);
+        let weak = self.weak.clone();
+        let tiles = p.attachments.downgrade();
+        p.rescan.bind(move |button| {
+            let Some(g) = weak.upgrade() else { return };
+            if g.start_scan(scans::Target::Message { id, fetch: false, batch: true }, true) {
+                button.set_sensitive(false);
+                button.set_label("Rescanning…");
+                if let Some(tiles) = tiles.upgrade() { tiles.set_sensitive(false); }
+            }
+        });
+    }
+
+    fn scan_banner(&self, p: &preview::Preview, id: i64, hash: String, banner: reader::ScanBanner, partial: bool,
+                   items: Rc<Vec<thurn_core::attachments::Attachment>>) {
         let has_images = items.iter().any(|a| a.content_type.starts_with("image/"));
-        use thurn_core::filters::Filters;
         p.scan.show("Attachments haven’t been scanned.", if partial { "Fetch and scan" } else { "Scan" });
         let bar = &p.scan.root;
+        bar.set_css_classes(&["banner", "warn"]);
         let label = p.scan.label.clone();
+        label.set_tooltip_text(None);
         let button = &p.scan.action.button;
+        let blocked = move |store: &Store, hash: &str, sig: &str, bar: &gtk::Box, label: &gtk::Label| {
+            let warning = thurn_core::filters::malware_warning(store, id, Some(hash), sig, &items);
+            bar.set_css_classes(&["banner", "bad"]);
+            label.set_text(&format!("✘  {warning}"));
+            label.set_tooltip_text(Some(&warning));
+        };
         p.banners.set_visible(true);
         let tiles = p.attachments.clone();
         match banner {
@@ -1625,9 +1658,8 @@ impl Gui {
             }
             reader::ScanBanner::Blocked(signature) => {
                 tiles.set_sensitive(false);
-                label.set_text(&format!("Attachment blocked: {signature}"));
+                blocked(&self.store, &hash, &signature, bar, &label);
                 button.set_visible(false);
-                return;
             }
         }
         // Subscribe before checking the verdict again. Another window, the CLI
@@ -1636,6 +1668,7 @@ impl Gui {
         let active = Rc::downgrade(&watch);
         let refresh = {
             let (weak, bar, button) = (self.weak.clone(), bar.downgrade(), button.downgrade());
+            let rescan = p.rescan.button.downgrade();
             let label = label.clone();
             Rc::new(move || {
                 if active.upgrade().is_none() { return true; }
@@ -1648,12 +1681,17 @@ impl Gui {
                         if has_images { g.refresh_scanned_message(id); }
                     }
                     Ok(Some(Some(sig))) => {
-                        label.set_text(&format!("Attachment blocked: {sig}"));
+                        blocked(&g.store, &hash, &sig, &bar, &label);
                         tiles.set_sensitive(false);
                         button.set_visible(false);
+                        if !partial && let Some(b) = rescan.upgrade() { b.set_visible(true); }
+                        // A later attachment may also match. Keep listening until
+                        // the user leaves this message or a rescan clears it.
+                        return false;
                     }
                     _ => return false,
                 }
+                if !partial && let Some(b) = rescan.upgrade() { b.set_visible(true); }
                 true
             })
         };
@@ -1663,47 +1701,10 @@ impl Gui {
         let weak = self.weak.clone();
         p.scan.action.bind(move |button| {
             let Some(g) = weak.upgrade() else { return };
-            let raw = if partial { None } else {
-                let Some(raw) = g.message_bytes(id, false) else { return };
-                Some(raw)
-            };
-            let paths = g.paths.clone();
-            button.set_sensitive(false);
-            label.set_text("Scanning attachments…");
-            let (button, label) = (button.downgrade(), label.downgrade());
-            let (weak, refresh) = (weak.clone(), refresh.clone());
-            glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
-                    let cfg = Config::load(&paths.config_file)?;
-                    let filters = Filters::detect(&cfg, &paths);
-                    anyhow::ensure!(filters.has_scanner(), "ClamAV is unavailable or disabled");
-                    let store = Store::open(&paths)?;
-                    let raw = match raw {
-                        Some(raw) => raw,
-                        None => {
-                            let account = store.account_of(id)?.ok_or_else(|| anyhow::anyhow!("No account for this message"))?;
-                            thurn_core::send::block_on(thurn_core::actions::complete(cfg.account(&account)?, &paths, id))?;
-                            let raw = store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("Message download failed"))?;
-                            glib::idle_add_once(move || {
-                                if let Some(g) = GUI.with(|g| g.borrow().clone()) { g.refresh_scanned_message(id); }
-                            });
-                            thurn_core::crypto::open_quiet(&raw).display.unwrap_or(raw)
-                        }
-                    };
-                    filters.scan_batch(&store, Some((id, raw)), cfg.filters.batch_mib.unwrap_or(500))?;
-                    Ok(())
-                }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Scanner stopped")));
-                let Some(g) = weak.upgrade() else { return };
-                g.checks.notify();
-                let done = refresh();
-                if let Err(e) = result {
-                    g.set_status(&format!("Scan failed: {e:#}"), true);
-                    if !done && let (Some(b), Some(l)) = (button.upgrade(), label.upgrade()) {
-                        l.set_text(&format!("Scan failed: {e:#}"));
-                        b.set_sensitive(true);
-                    }
-                }
-            });
+            if g.start_scan(scans::Target::Message { id, fetch: partial, batch: true }, false) {
+                button.set_sensitive(false);
+                label.set_text("Scanning attachments…");
+            }
         });
     }
 
@@ -1728,7 +1729,7 @@ impl Gui {
         if let Some(raw) = self.files.borrow().get(&id) {
             return Some(raw.as_ref().clone());
         }
-        if on_server || (self.cfg().filters.virus != thurn_core::config::FilterMode::Off && self.store.is_partial(id).unwrap_or(false)) {
+        if on_server || (self.cfg().filters.virus != thurn_core::config::ClamMode::Off && self.store.is_partial(id).unwrap_or(false)) {
             if let Some(acct) = self.store.account_of(id).ok().flatten() {
                 self.engine.send(&acct, Cmd::Complete(id));
             }
@@ -1796,15 +1797,10 @@ impl Gui {
             }
             Err(e) => { self.set_status(&format!("{e:#}"), true); return None; }
         }
-        let dir = self.paths.tmp().join(format!("drag-{}", thurn_core::compose::random_hex(6).ok()?));
-        std::fs::create_dir_all(&dir).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        match thurn_core::attachments::drag(&raw, index, &self.paths.tmp()) {
+            Ok(path) => Some(gio::File::for_path(path)),
+            Err(e) => { self.set_status(&format!("{e:#}"), true); None }
         }
-        let path = thurn_core::attachments::save(&raw, index, &dir).ok()?;
-        Some(gio::File::for_path(path))
     }
 
     /// New message, reply or forward of the selected message, in a compose window.
@@ -2363,7 +2359,7 @@ impl Gui {
             self.undo_act.set_visible(false);
         }
         // Delay marking a message read until it has been displayed briefly.
-        if self.shown_at.get().is_some_and(|at| at.elapsed() >= MARK_READ_AFTER) {
+        if self.shown_at.get().is_some_and(|at| at.elapsed() >= self.cfg().view.mark_read_delay()) {
             self.shown_at.set(None);
             if let Some(row) = self.list.preview_selection()
                 && self.shown.get().is_some_and(|(id, _)| id == row.id)
@@ -2449,7 +2445,7 @@ fn tool_button(icon: &str, label: &str, action: &str, tip: &str) -> gtk::Button 
     b
 }
 
-fn folder_menu() -> gio::Menu {
+fn folder_menu(scans: &gio::Menu) -> gio::Menu {
     let m = gio::Menu::new();
     let s1 = gio::Menu::new();
     for (l, a) in [("New Folder…", "win.folder-new"), ("Rename Folder…", "win.folder-rename"), ("Delete Folder…", "win.folder-delete")] {
@@ -2463,6 +2459,7 @@ fn folder_menu() -> gio::Menu {
     s3.append(Some("Subscriptions…"), Some("win.subscriptions"));
     m.append_section(None, &s1);
     m.append_section(None, &s2);
+    m.append_section(None, scans);
     m.append_section(None, &s3);
     m
 }
@@ -2747,6 +2744,7 @@ fn build(
         #[cfg(has_html_view)]
         theme_timer: Cell::new(None),
         status_at: Cell::new(Instant::now()),
+        manual_scan: RefCell::default(),
         activity: RefCell::new(Default::default()),
         activity_win: RefCell::new(None),
         calact_win: RefCell::new(None),
@@ -3043,6 +3041,11 @@ fn build(
     add("go-prev", Box::new(|g| g.go(false, false)));
     add("go-next-unread", Box::new(|g| g.go(true, true)));
     add("go-prev-unread", Box::new(|g| g.go(false, true)));
+    for kind in ["message", "folder", "account"] {
+        add(&format!("scan-{kind}"), Box::new(move |g| g.scan_selection(kind, false)));
+        add(&format!("rescan-{kind}"), Box::new(move |g| g.scan_selection(kind, true)));
+    }
+    add("scan-cancel", Box::new(|g| g.cancel_scan()));
     add("folder-new", Box::new(|g| g.folder_new()));
     add("folder-rename", Box::new(|g| g.folder_rename()));
     add("folder-delete", Box::new(|g| g.folder_delete()));
@@ -3196,6 +3199,8 @@ fn build(
     menu.append_submenu(Some("Tag"), &tag_menu);
     let flags = gio::Menu::new();
     menu.append_section(None, &flags);
+    let message_scans = gio::Menu::new();
+    menu.append_section(None, &message_scans);
     menu.append_section(None, &marks::menu());
     menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
     menu.append_section(None, &section(&[("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
@@ -3213,6 +3218,7 @@ fn build(
         if !g.list.selection.is_selected(pos) {
             g.list.selection.select_item(pos, true);
         }
+        g.scan_menu(&message_scans, true);
         flags.remove_all();
         if g.large_selection() {
             flags.prepend(Some("Mark Selection Unread"), Some("win.mark-selection-unread"));
@@ -3225,22 +3231,17 @@ fn build(
         popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
         popover.popup();
     }));
-    let fpop = gtk::PopoverMenu::from_model(Some(&folder_menu()));
+    let folder_scans = gio::Menu::new();
+    let fpop = gtk::PopoverMenu::from_model_full(&folder_menu(&folder_scans), gtk::PopoverMenuFlags::NESTED);
     fpop.set_parent(&gui.folders.view);
     let p2 = fpop.clone();
     gui.folders.view.connect_destroy(move |_| p2.unparent());
     fpop.set_has_arrow(false);
     let g = Rc::downgrade(&gui);
-    *gui.folders.context.borrow_mut() = Some(Rc::new(move |folder, w, x, y| {
+    *gui.folders.context.borrow_mut() = Some(Rc::new(move |pos, w, x, y| {
         let Some(g) = g.upgrade() else { return };
-        let sel = &g.folders.selection;
-        for p in 0..sel.n_items() {
-            let node = sel.item(p).and_downcast::<gtk::TreeListRow>().and_then(|r| r.item()).and_downcast::<glib::BoxedAnyObject>().map(|o| o.borrow::<thurn_core::folder_tree::Node>().folder);
-            if node == Some(folder) {
-                sel.set_selected(p);
-                break;
-            }
-        }
+        g.folders.selection.set_selected(pos);
+        g.scan_menu(&folder_scans, false);
         let at = w.compute_point(&g.folders.view, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
         fpop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
         fpop.popup();
@@ -3434,7 +3435,7 @@ fn build(
                     s.close();
                 }
             }
-
+            g.cancel_scan();
         }
         glib::Propagation::Proceed
     });
@@ -3463,6 +3464,7 @@ fn build(
     }
     if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg(), &gui.paths).startup_notice(&gui.cfg()) {
         gui.set_status(&notice, true);
+        gui.record_activity(&notice, true);
         // Only send startup filter notifications to the Unix desktop.
         #[cfg(all(unix, not(target_os = "macos")))]
         if let Some(app) = window.application() {

@@ -28,7 +28,9 @@ def config(attachments):
     os.makedirs(HOME, exist_ok=True)
     path = os.path.join(HOME, "config.toml")
     with open(path, "w") as fh:
-        fh.write(f'''[[account]]
+        fh.write(f'''[filters]
+virus = "auto"
+[[account]]
 name = "att"
 [[account.identity]]
 address = "att@example.com"
@@ -130,7 +132,9 @@ subprocess.run([os.path.join(CACHE, "stalwart-cli"), "-u", "http://127.0.0.1:318
                 "-f", "maildir", user, os.path.join(CACHE, "vmail/att/mail")], check=True, capture_output=True)
 shutil.rmtree(os.path.join(HOME, "data"), ignore_errors=True)
 with open(os.path.join(HOME, "config.toml"), "w") as fh:
-    fh.write(f'''[[account]]
+    fh.write(f'''[filters]
+virus = "auto"
+[[account]]
 name = "att"
 [[account.identity]]
 address = "{user}@example.com"
