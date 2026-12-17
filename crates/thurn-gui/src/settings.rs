@@ -3,13 +3,15 @@
 
 mod archive;
 mod maildir;
+mod registration;
 mod sync;
 
+use registration::OAuthRegistration;
 use crate::Gui;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use thurn_core::accounts::{self, Value};
-use thurn_core::config::{Account, Config};
+use thurn_core::config::{Account, Config, Provider};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -37,6 +39,8 @@ impl AcctType {
         match &a.auth {
             _ if a.jmap.is_some() => AcctType::Jmap,
             Auth::Oauth2 { provider: Provider::Google, .. } => AcctType::Gmail,
+            Auth::Password { .. } if a.google_server()
+                && [&a.cal, &a.dav].iter().all(|d| d.as_ref().is_none_or(|d| d.enabled == Some(false))) => AcctType::Gmail,
             Auth::Oauth2 { provider: Provider::Microsoft, .. } => AcctType::Microsoft,
             _ => AcctType::Imap,
         }
@@ -77,7 +81,6 @@ const MICROSOFT_SEND_ROUTES: [&str; 2] = ["Graph", "SMTP"];
 #[derive(Clone, Copy)]
 enum Kind {
     Text,
-    MaskedText,
     Port,
     Secret,
     Check,
@@ -135,6 +138,7 @@ struct SigEdit {
 struct FormData {
     values: accounts::AccountSettings,
     appearance: Option<AppearanceForm>,
+    registration: Option<OAuthRegistration>,
     folders: Vec<String>,
     signatures: Vec<String>,
     calendars: Vec<thurn_core::calendar::Calendar>,
@@ -588,8 +592,8 @@ impl Settings {
                 row.append(&pick);
                 row.upcast()
             }
-            Kind::Text | Kind::MaskedText | Kind::Port | Kind::List | Kind::Number | Kind::Int => {
-                gtk::Entry::builder().text(original.clone().unwrap_or_default()).visibility(!matches!(kind, Kind::MaskedText)).placeholder_text(hint).hexpand(true).build().upcast()
+            Kind::Text | Kind::Port | Kind::List | Kind::Number | Kind::Int => {
+                gtk::Entry::builder().text(original.clone().unwrap_or_default()).placeholder_text(hint).hexpand(true).build().upcast()
             }
             Kind::Secret => {
                 let entry = gtk::PasswordEntry::builder().placeholder_text(if original.is_some() { "(unchanged)" } else { hint })
@@ -821,6 +825,7 @@ impl Settings {
         let g = self.section(&t, "");
         self.field(&g, 0, name, "Display name", &["display_name"], Kind::Text, "");
         let kind = AcctType::of(&acct);
+        let google_password = kind == AcctType::Gmail && matches!(acct.auth, thurn_core::config::Auth::Password { .. });
         Self::account_detail(&g, 1, "Type", kind.label());
         self.field(&g, 2, name, "Color", &["color"], Kind::Color, &cfg.account_color(name));
         self.field(&g, 3, name, "Trusted server", &["trusted_auth"], Kind::Text, "automatic for Fastmail, Microsoft 365, Gmail");
@@ -830,7 +835,9 @@ impl Settings {
             self.field(&g, 4, name, "Mail", &["mail_enabled"], Kind::CheckOn, "Send and receive mail");
         }
         if kind == AcctType::Gmail {
-            g.attach(&gtk::Label::builder().label("After enabling a service, save and sign in again on the Servers tab.").wrap(true).max_width_chars(55).xalign(0.0).css_classes(["dim"]).build(), 1, 5, 1, 1);
+            let note = if google_password { "App passwords are for mail only. Use Google sign-in on the Servers tab for calendars and contacts." }
+                else { "After enabling a service, save and sign in again on the Servers tab." };
+            g.attach(&gtk::Label::builder().label(note).wrap(true).max_width_chars(55).xalign(0.0).css_classes(["dim"]).build(), 1, 5, 1, 1);
         }
 
         let storage = self.section(&t, "Local storage");
@@ -898,6 +905,9 @@ impl Settings {
                 let a2 = acct.clone();
                 b.connect_clicked(move |_| {
                     if let Some(s) = w.upgrade() {
+                        if s.data.borrow().registration.as_ref().is_some_and(OAuthRegistration::changed) {
+                            return s.say("Save the OAuth registration changes before signing in again.", true);
+                        }
                         // Include the route selected on this page when requesting consent.
                         let mut a = s.config().and_then(|c| c.accounts.into_iter().find(|x| x.name == a2.name)).unwrap_or_else(|| a2.clone());
                         if let Some(d) = s.fields.borrow().iter().find(|f| matches!(f.kind, Kind::GraphSend(_)))
@@ -910,31 +920,20 @@ impl Settings {
                 });
                 row.append(&b);
                 g.attach(&row, 1, 0, 1, 1);
-                if *provider == thurn_core::config::Provider::Google {
-                    self.field(&g, 1, name, "Client ID", &["auth", "client_id"], Kind::Text, "optional: your own Google OAuth app (default: Thunderbird's)");
-                    self.field(&g, 2, name, "Client secret", &["auth", "client_secret"], Kind::Text, "with your own Client ID only");
-                } else if *provider == thurn_core::config::Provider::Fastmail {
-                    self.field(&g, 1, name, "Client ID or metadata URL", &["auth", "client_id"], Kind::Text, thurn_core::oauth::fastmail_client_id());
-                } else {
-                    self.field(&g, 1, name, "Application ID", &["auth", "client_id"], Kind::Text, thurn_core::oauth::THUNDERBIRD_MICROSOFT_CLIENT_ID);
-                    self.field(&g, 2, name, "Client secret", &["auth", "client_secret"], Kind::MaskedText, "Optional for a custom registration");
-                    self.field(&g, 3, name, "Tenant", &["auth", "tenant"], Kind::Text, "common (default), organizations, or a tenant ID");
-                    let note = gtk::Label::builder().label("Leave Application ID empty to use Mozilla Thunderbird’s registration. Save registration changes before signing in again.")
-                        .xalign(0.0).wrap(true).max_width_chars(60).css_classes(["dim"]).build();
-                    g.attach(&note, 1, 4, 1, 1);
-                }
+                let mut data = self.data.borrow_mut();
+                data.registration = Some(OAuthRegistration::attach(&g, 1, *provider, Some(&data.values)));
             }
             thurn_core::config::Auth::Token { .. } => {
                 self.field(&g, 0, name, "Token", &["auth", "token"], Kind::Secret, SECRET_HINT);
                 self.field(&g, 1, name, "Or a command", &["auth", "token_cmd"], Kind::Text, "e.g. pass show mail/fastmail-token  (preferred)");
             }
             thurn_core::config::Auth::Password { .. } => {
-                self.field(&g, 0, name, "Password", &["auth", "password"], Kind::Secret, SECRET_HINT);
+                self.field(&g, 0, name, if google_password { "App password" } else { "Password" }, &["auth", "password"], Kind::Secret, SECRET_HINT);
                 self.field(&g, 1, name, "Or a command", &["auth", "password_cmd"], Kind::Text, "e.g. pass show mail/work  (preferred)");
             }
         }
 
-        if acct.is_jmap() || acct.fastmail_server() {
+        if acct.is_jmap() || acct.fastmail_server() || kind == AcctType::Gmail && acct.google_server() && !acct.mail_archived {
             let button = gtk::Button::with_label("Change authentication…");
             let (weak, account) = (Rc::downgrade(self), acct.clone());
             button.connect_clicked(move |_| {
@@ -1077,7 +1076,9 @@ impl Settings {
 
         let t = self.tab("Address Book");
         let microsoft = kind == AcctType::Microsoft;
-        if acct.jmap_contacts() {
+        if google_password {
+            Self::account_detail(&self.section(&t, "Google contacts"), 0, "Contacts", "Use Google sign-in on the Servers tab to sync contacts.");
+        } else if acct.jmap_contacts() {
             let g = self.section(&t, "JMAP contacts");
             self.field(&g, 0, name, "Use", &["dav", "enabled"], Kind::CheckOn, "address books");
         } else if microsoft {
@@ -1103,7 +1104,9 @@ impl Settings {
 
         let t = self.tab("Calendar");
         let g = self.section(&t, if acct.jmap_calendars() { "JMAP calendars (experimental)" } else if microsoft { "Microsoft 365 calendars" } else { "Calendars on the server (CalDAV)" });
-        if acct.jmap_calendars() {
+        if google_password {
+            Self::account_detail(&g, 0, "Calendars", "Use Google sign-in on the Servers tab to sync calendars.");
+        } else if acct.jmap_calendars() {
             self.field(&g, 0, name, "Use", &["cal", "enabled"], Kind::CheckOn, "calendars");
         } else if microsoft {
             self.field(&g, 0, name, "Use", &["cal", "enabled"], if acct.cal.is_some() { Kind::CheckOn } else { Kind::Check }, "calendars");
@@ -1124,7 +1127,7 @@ impl Settings {
             self.field(&g, 5, name, "Allowed origins", &["cal", "allowed_origins"], Kind::List, "Additional trusted origins, comma separated");
         }
 
-        if !acct.jmap_calendars() {
+        if !google_password && !acct.jmap_calendars() {
             self.field(&g, 6, name, "Invitations from", &["cal", "mail_accounts"], Kind::MailAccounts, "");
         }
 
@@ -1136,6 +1139,8 @@ impl Settings {
         let shown: Vec<Vec<String>> = self.fields.borrow().iter().map(|f| f.path.clone()).collect();
         let rest: Vec<(Vec<String>, Kind)> = self.data.borrow().values.leaves()
             .into_iter()
+            .filter(|(p, _)| !google_password || !matches!(p[0].as_str(), "cal" | "dav"))
+            .filter(|(p, _)| !matches!(acct.auth, thurn_core::config::Auth::Oauth2 { .. }) || !OAuthRegistration::manages(p))
             // Skip fields already managed by the identity editor or account type selector.
             .filter(|(p, _)| !matches!(p[0].as_str(), "mail_archived" | "maildir_name") && !(acct.mail_archived && matches!(p[0].as_str(), "mail_enabled" | "mail_dir")))
             .filter(|(p, _)| p[0] != "id" && p[0] != "name" && p[0] != "identity" && p[0] != "sync" && p.as_slice() != ["dav", "jmap"] && p.as_slice() != ["cal", "jmap"] && !shown.contains(p) && !(p[0] == "auth" && matches!(p.get(1).map(String::as_str), Some("method" | "provider"))))
@@ -1169,6 +1174,11 @@ impl Settings {
             Ok(edits) => edits.unwrap_or_default(),
             Err(e) => return self.say(&e.to_string(), true),
         };
+        if let Some(registration) = &self.data.borrow().registration
+            && let Err(e) = registration.append_edits(&mut edits)
+        {
+            return self.say(&e.to_string(), true);
+        }
         // Collect keyring failures for a single plaintext-storage prompt.
         let mut credential_changed = false;
         #[cfg(unix)]
@@ -1196,7 +1206,7 @@ impl Settings {
                         Some(Value::Str(t))
                     }
                 }
-                Kind::Text | Kind::MaskedText | Kind::Port | Kind::List | Kind::Number | Kind::Int => {
+                Kind::Text | Kind::Port | Kind::List | Kind::Number | Kind::Int => {
                     let t = f.widget.downcast_ref::<gtk::Entry>().map(|e| e.text().trim().to_string()).unwrap_or_default();
                     if Some(&t) == f.original.as_ref() || (t.is_empty() && f.original.is_none()) {
                         None
@@ -1961,108 +1971,7 @@ impl Settings {
         });
     }
 
-    /// Capture the OAuth redirect in WebKit. Use the desktop browser when requested or when
-    /// WebKit is unavailable.
     fn sign_in(self: &Rc<Self>, acct: &Account) {
-        if matches!(acct.auth, thurn_core::config::Auth::Oauth2 { provider: thurn_core::config::Provider::Fastmail, .. }) {
-            return self.sign_in_browser(acct);
-        }
-        #[cfg(has_webkit)]
-        return self.sign_in_here(acct);
-        #[cfg(not(has_webkit))]
-        self.sign_in_browser(acct)
-    }
-
-    #[cfg(has_webkit)]
-    fn sign_in_here(self: &Rc<Self>, acct: &Account) {
-        use webkit6::prelude::*;
-        let Some(g) = self.gui.upgrade() else { return };
-        let s = match thurn_core::oauth::begin(acct, false, self.config().as_ref().unwrap_or(&g.cfg())) {
-            Ok(s) => s,
-            Err(e) => return self.say(&format!("{e:#}"), true),
-        };
-        let redirect = s.redirect().to_string();
-        let url = s.url.clone();
-        let who = if s.borrowed { " — the sign-in page will show “Mozilla Thunderbird”" } else { "" };
-        let dlg = gtk::Window::builder()
-            .title(format!("Sign In — {}", acct.user()))
-            .transient_for(&self.window)
-            .modal(true)
-            .default_width(560)
-            .default_height(720)
-            .build();
-        // Discard sign-in cookies and cache when the window closes.
-        let session = webkit6::NetworkSession::new_ephemeral();
-        let view = webkit6::WebView::builder().network_session(&session).build();
-        if let Some(st) = WebViewExt::settings(&view) {
-            st.set_enable_javascript(true);  // The provider's sign-in page requires JavaScript.
-            st.set_javascript_can_open_windows_automatically(false);
-            st.set_enable_developer_extras(false);
-        }
-        view.set_vexpand(true);
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        top.set_margin_start(8);
-        top.set_margin_end(8);
-        top.set_margin_top(6);
-        top.set_margin_bottom(6);
-        // Show the live URL so the user can verify the sign-in origin.
-        let at = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).css_classes(["dim"]).build();
-        top.append(&at);
-        let outside = gtk::Button::with_label("Use My Browser Instead");
-        top.append(&outside);
-        let msg = gtk::Label::builder().xalign(0.0).wrap(true).margin_start(8).margin_end(8).build();
-        msg.set_text(&format!("Sign in as {}{who}.", acct.user()));
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        b.append(&top);
-        b.append(&msg);
-        b.append(&view);
-        dlg.set_child(Some(&b));
-        let a2 = at.clone();
-        view.connect_uri_notify(move |v| {
-            let u = v.uri().map(|u| u.to_string()).unwrap_or_default();
-            // Show the host first so it remains visible in a narrow window.
-            let host = u.split_once("://").map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or("").to_string()).unwrap_or_default();
-            a2.set_text(&format!("🔒 {host}   {u}"));
-        });
-        let pending = Rc::new(RefCell::new(Some(s)));
-        let (w, d2, m2, acct2, paths) = (Rc::downgrade(self), dlg.clone(), msg.clone(), acct.clone(), g.paths.clone());
-        let p2 = pending.clone();
-        view.connect_decide_policy(move |_, decision, kind| {
-            if kind != webkit6::PolicyDecisionType::NavigationAction && kind != webkit6::PolicyDecisionType::NewWindowAction {
-                return false;
-            }
-            let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() else { return false };
-            let uri = nav.navigation_action().and_then(|mut a| a.request()).and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
-            if !uri.starts_with(&redirect) {
-                return false;
-            }
-            // Capture the OAuth response before WebKit navigates to the redirect URI.
-            decision.ignore();
-            let Some(sign) = p2.borrow_mut().take() else { return true };
-            match thurn_core::oauth::finish(&acct2, &paths, sign, Some(&uri)) {
-                Ok(()) => {
-                    d2.close();
-                    if let Some(s) = w.upgrade() {
-                        s.say(&format!("Signed in as {}. Credentials stored in {}.", acct2.user(), s.gui.upgrade().map(|g| thurn_core::oauth::kept_where(&acct2, &g.paths)).unwrap_or_default()), false);
-                        s.reconnect();
-                    }
-                }
-                Err(e) => m2.set_text(&format!("Not signed in: {e:#}")),
-            }
-            true
-        });
-        let (w, d2, acct3) = (Rc::downgrade(self), dlg.clone(), acct.clone());
-        outside.connect_clicked(move |_| {
-            d2.close();
-            if let Some(s) = w.upgrade() {
-                s.sign_in_browser(&acct3);
-            }
-        });
-        view.load_uri(&url);
-        dlg.present();
-    }
-
-    fn sign_in_browser(self: &Rc<Self>, acct: &Account) {
         let Some(g) = self.gui.upgrade() else { return };
         let s = match thurn_core::oauth::begin(acct, false, self.config().as_ref().unwrap_or(&g.cfg())) {
             Ok(s) => s,
@@ -2075,8 +1984,7 @@ impl Settings {
         b.set_margin_end(12);
         b.set_margin_top(12);
         b.set_margin_bottom(12);
-        let who = if s.borrowed { " (the sign-in page will show “Mozilla Thunderbird”)" } else { "" };
-        b.append(&gtk::Label::builder().label(format!("Sign in as {} in the browser window that opened{who}.", acct.user())).wrap(true).xalign(0.0).build());
+        b.append(&gtk::Label::builder().label(format!("Sign in as {} in the browser window that opened.", acct.user())).wrap(true).xalign(0.0).build());
         let url = gtk::Label::builder().label(&s.url).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).xalign(0.0).css_classes(["dim"]).build();
         b.append(&url);
         let reopen = gtk::Button::with_label("Open the Page Again");
@@ -2086,58 +1994,28 @@ impl Settings {
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let acct2 = acct.clone();
         let paths = g.paths.clone();
-        if s.paste {
-            b.append(
-                &gtk::Label::builder()
-                    .label("After signing in, copy the full https://localhost/… address from the browser and paste it here, even if the page shows an error.")
-                    .wrap(true)
-                    .xalign(0.0)
-                    .build(),
-            );
-            let entry = gtk::Entry::builder().placeholder_text("https://localhost/?code=…").build();
-            b.append(&entry);
-            let finish = gtk::Button::with_label("Finish Signing In");
-            finish.add_css_class("suggested-action");
-            b.append(&finish);
-            let pending = Rc::new(RefCell::new(Some(s)));
-            let (w, d2, m2) = (Rc::downgrade(self), dlg.clone(), msg.clone());
-            finish.connect_clicked(move |_| {
-                let Some(sign) = pending.borrow_mut().take() else { return };
-                match thurn_core::oauth::finish(&acct2, &paths, sign, Some(&entry.text())) {
-                    Ok(()) => {
-                        d2.close();
-                        if let Some(s) = w.upgrade() {
-                            s.say(&format!("Signed in as {}. Credentials stored in {}.", acct2.user(), s.gui.upgrade().map(|g| thurn_core::oauth::kept_where(&acct2, &g.paths)).unwrap_or_default()), false);
-                            s.reconnect();
-                        }
-                    }
-                    Err(e) => m2.set_text(&format!("{e:#}  (start again with Sign In Again…)")),
+        b.append(&gtk::Label::builder().label("Waiting for the browser to come back…").xalign(0.0).build());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(thurn_core::oauth::finish(&acct2, &paths, s, None).map_err(|e| format!("{e:#}")));
+        });
+        let (w, d2, m2) = (Rc::downgrade(self), dlg.clone(), msg.clone());
+        glib::timeout_add_local(std::time::Duration::from_millis(300), move || match rx.try_recv() {
+            Ok(Ok(())) => {
+                d2.close();
+                if let Some(s) = w.upgrade() {
+                    s.say("Signed in.", false);
+                    s.reconnect();
                 }
-            });
-        } else {
-            b.append(&gtk::Label::builder().label("Waiting for the browser to come back…").xalign(0.0).build());
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(thurn_core::oauth::finish(&acct2, &paths, s, None).map_err(|e| format!("{e:#}")));
-            });
-            let (w, d2, m2) = (Rc::downgrade(self), dlg.clone(), msg.clone());
-            glib::timeout_add_local(std::time::Duration::from_millis(300), move || match rx.try_recv() {
-                Ok(Ok(())) => {
-                    d2.close();
-                    if let Some(s) = w.upgrade() {
-                        s.say("Signed in.", false);
-                        s.reconnect();
-                    }
-                    glib::ControlFlow::Break
-                }
-                Ok(Err(e)) => {
-                    m2.set_text(&e);
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(_) => glib::ControlFlow::Break,
-            });
-        }
+                glib::ControlFlow::Break
+            }
+            Ok(Err(e)) => {
+                m2.set_text(&e);
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(_) => glib::ControlFlow::Break,
+        });
         b.append(&msg);
         dlg.set_child(Some(&b));
         dlg.present();
@@ -2172,31 +2050,61 @@ impl Settings {
     }
 
     fn change_mail_auth(self: &Rc<Self>, acct: &Account) {
+        let google = acct.google_server();
+        let google_oauth = google && matches!(acct.auth, thurn_core::config::Auth::Oauth2 { .. });
         let mut choices = Vec::new();
-        if acct.fastmail_server() { choices.push(("Sign in with Fastmail", "oauth2")); }
-        if !acct.fastmail_server() || (!acct.is_jmap() && !acct.jmap_contacts() && !acct.jmap_calendars()) { choices.push(("Password or app password", "password")); }
-        if acct.is_jmap() && acct.smtp.is_none() { choices.push(("API token", "token")); }
-        let dialog = gtk::Window::builder().title("Change authentication").modal(true).transient_for(&self.window).build();
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        if google {
+            choices.extend([("Google sign-in", "oauth2"), ("App password (mail only)", "password")]);
+        } else {
+            if acct.fastmail_server() { choices.push(("Sign in with Fastmail", "oauth2")); }
+            if !acct.fastmail_server() || (!acct.is_jmap() && !acct.jmap_contacts() && !acct.jmap_calendars()) { choices.push(("Password or app password", "password")); }
+            if acct.is_jmap() && acct.smtp.is_none() { choices.push(("API token", "token")); }
+        }
+        let dialog = gtk::Window::builder().title("Change authentication").modal(true).transient_for(&self.window).default_width(460).build();
+        let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8)
+            .margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
         let labels: Vec<_> = choices.iter().map(|c| c.0).collect();
         let method = gtk::DropDown::from_strings(&labels);
+        if google_oauth { method.set_selected(1); }
         let credential = gtk::PasswordEntry::builder().show_peek_icon(true).build();
-        let label = gtk::Label::builder().xalign(0.0).build();
-        let update = {
-            let (method, choices, label) = (method.clone(), choices.clone(), label.clone());
-            move || label.set_text(match choices[method.selected() as usize].1 {
-                "oauth2" => "Client ID override (optional)",
-                "token" => "API token",
-                _ => "Password or app password",
-            })
-        };
-        update();
-        method.connect_selected_notify(move |_| update());
-        let message = gtk::Label::new(None);
+        let label = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let message = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let save = gtk::Button::with_label("Save");
+        let grid = gtk::Grid::builder().column_spacing(8).row_spacing(6).build();
+        let registration = if acct.fastmail_server() {
+            Some(OAuthRegistration::attach(&grid, 0, Provider::Fastmail, Some(&self.data.borrow().values)))
+        } else if google && !google_oauth {
+            Some(OAuthRegistration::attach(&grid, 0, Provider::Google, None))
+        } else {
+            None
+        };
+        let (was_enabled, grid_for_method) = (acct.mail_enabled, grid.clone());
+        let update = {
+            let (choices, label, credential, save) = (choices.clone(), label.clone(), credential.clone(), save.clone());
+            move |method: &gtk::DropDown| {
+                let auth = choices[method.selected() as usize].1;
+                let oauth = auth == "oauth2";
+                grid_for_method.set_visible(oauth && !google_oauth);
+                credential.set_visible(!oauth);
+                save.set_sensitive(!google || oauth != google_oauth && (oauth || was_enabled));
+                label.set_text(match auth {
+                    "oauth2" if google_oauth => "This account already uses Google sign-in.",
+                    "oauth2" if google => "Sign in with Google in your browser. You can then enable contacts and calendars in Account Settings.",
+                    "oauth2" => "Sign in with Fastmail in your browser.",
+                    "token" => "API token",
+                    _ if google && !google_oauth => "This account already uses an app password.",
+                    _ if google && !was_enabled => "Enable mail and save the account before switching to an app password.",
+                    _ if google => "Enter a Google app password. This will turn off contact and calendar sync for this account.",
+                    _ => "Password or app password",
+                });
+            }
+        };
+        update(&method);
+        method.connect_selected_notify(update);
         body.append(&method);
         body.append(&label);
         body.append(&credential);
+        body.append(&grid);
         body.append(&message);
         body.append(&save);
         dialog.set_child(Some(&body));
@@ -2204,7 +2112,15 @@ impl Settings {
         save.connect_clicked(move |_| {
             let Some(s) = w.upgrade() else { return };
             let auth = choices[method.selected() as usize].1;
-            match accounts::change_mail_auth(&s.config_file(), &name, auth, credential.text().as_str()) {
+            let (value, secret) = if let Some(registration) = &registration && auth == "oauth2" {
+                match registration.values() {
+                    Ok([id, secret]) => (id.unwrap_or_default(), secret),
+                    Err(e) => return message.set_text(&e.to_string()),
+                }
+            } else {
+                (credential.text().to_string(), None)
+            };
+            match accounts::change_mail_auth(&s.config_file(), &name, auth, &value, secret.as_deref()) {
                 Ok(cfg) => {
                     d.close();
                     s.show_account(&name);
@@ -2233,9 +2149,6 @@ impl Settings {
         let imap = gtk::Entry::builder().placeholder_text("imap.example.com").build();
         let smtp = gtk::Entry::builder().placeholder_text("smtp.example.com").build();
         let google_mode = gtk::DropDown::from_strings(&["Google sign-in", "App password (mail only)"]);
-        // An empty client ID selects the default Thunderbird registration.
-        let app_id = gtk::Entry::builder().placeholder_text("empty: Thunderbird's registration").build();
-        let app_secret = gtk::Entry::builder().placeholder_text("with your own Google application ID").build();
         let transport = gtk::DropDown::from_strings(&["JMAP", "IMAP"]);
         let fast_auth = gtk::DropDown::from_strings(&["Sign in with Fastmail", "API token"]);
         let generic_auth = gtk::DropDown::from_strings(&["Password", "API token"]);
@@ -2245,9 +2158,6 @@ impl Settings {
         let outgoing = gtk::DropDown::from_strings(&["JMAP submission", "SMTP"]);
         let ms_receive = gtk::DropDown::from_strings(&["Graph", "IMAP"]);
         let ms_send = gtk::DropDown::from_strings(&MICROSOFT_SEND_ROUTES);
-        let ms_id = gtk::Entry::builder().placeholder_text(thurn_core::oauth::THUNDERBIRD_MICROSOFT_CLIENT_ID).build();
-        let ms_tenant = gtk::Entry::builder().placeholder_text("common (default), organizations, or a tenant ID").build();
-        let ms_secret = gtk::PasswordEntry::builder().placeholder_text("Optional for a custom registration").show_peek_icon(true).build();
         let services = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let use_mail = gtk::CheckButton::with_label("Mail");
         let use_contacts = gtk::CheckButton::with_label("Contacts");
@@ -2259,7 +2169,6 @@ impl Settings {
         use_mail.set_active(true);
         for check in [&use_mail, &use_contacts, &use_calendars, &ms_contacts, &ms_calendars] { services.append(check); }
         let (sources, source_checks) = self.invitation_sources();
-        let fast_id = gtk::Entry::builder().text(thurn_core::oauth::fastmail_client_id()).hexpand(true).build();
         let contacts_protocols = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let native_contacts = gtk::CheckButton::with_label("JMAP");
         let dav_contacts = gtk::CheckButton::with_label("CardDAV");
@@ -2277,22 +2186,18 @@ impl Settings {
         let enable_calendars = gtk::CheckButton::with_label("Enable calendars");
         for button in [&dav_cal, &native_cal, &enable_calendars] { calendar_protocols.append(button); }
         enable_calendars.set_active(true);
-        let id_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        id_row.append(&app_id);
-        id_row.append(&fast_id);
         let contacts_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
         contacts_row.append(&contacts_protocols);
         contacts_row.append(&carddav);
         let calendars_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
         calendars_row.append(&calendar_protocols);
         calendars_row.append(&caldav);
-        let rows: [(&str, gtk::Widget); 22] = [
+        let rows: [(&str, gtk::Widget); 18] = [
             ("Email", email.clone().upcast()),
+            ("Display name", display.clone().upcast()),
             ("Your name", name.clone().upcast()),
             ("Sign in with", google_mode.clone().upcast()),
             ("Password", password.clone().upcast()),
-            ("Application ID", id_row.clone().upcast()),
-            ("Client secret", app_secret.clone().upcast()),
             ("IMAP server", imap.clone().upcast()),
             ("Send using", outgoing.clone().upcast()),
             ("SMTP server", smtp.clone().upcast()),
@@ -2304,9 +2209,6 @@ impl Settings {
             ("Calendars", calendars_row.clone().upcast()),
             ("Receive via", ms_receive.clone().upcast()),
             ("Send via", ms_send.clone().upcast()),
-            ("Application ID", ms_id.clone().upcast()),
-            ("Tenant", ms_tenant.clone().upcast()),
-            ("Client secret", ms_secret.clone().upcast()),
             ("Use for", services.clone().upcast()),
             ("Invitations from", sources.clone().upcast()),
         ];
@@ -2317,14 +2219,17 @@ impl Settings {
             grid.attach(w, 1, i as i32, 1, 1);
             labels.push(label);
         }
-        grid.insert_row(1);
-        grid.attach(&Self::field_label("Display name"), 0, 1, 1, 1);
-        grid.attach(&display, 1, 1, 1, 1);
+        // Put each override next to the corresponding sign-in choices.
+        for _ in 0..6 { grid.insert_row(16); }
+        let registration = OAuthRegistration::attach(&grid, 16, Provider::Microsoft, None);
+        let google_registration = OAuthRegistration::attach(&grid, 19, Provider::Google, None);
+        for _ in 0..2 { grid.insert_row(10); }
+        let fast_registration = OAuthRegistration::attach(&grid, 10, Provider::Fastmail, None);
         // Show manual server fields only when the provider has no preset.
         let hint = gtk::Label::builder().xalign(0.0).wrap(true).use_markup(true).css_classes(["dim"]).build();
-        grid.attach(&hint, 1, 23, 1, 1);
+        grid.attach(&hint, 1, 26, 1, 1);
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
-        grid.attach(&msg, 0, 24, 2, 1);
+        grid.attach(&msg, 0, 27, 2, 1);
         let chosen = {
             let selected = selected.clone();
             move || match selected() {
@@ -2334,26 +2239,26 @@ impl Settings {
         };
         let update = {
             let (chosen, password, imap, smtp, hint, google_mode) = (chosen.clone(), password.clone(), imap.clone(), smtp.clone(), hint.clone(), google_mode.clone());
-            let (fast_id, enable_contacts, enable_calendars) = (fast_id.clone(), enable_contacts.clone(), enable_calendars.clone());
+            let (enable_contacts, enable_calendars) = (enable_contacts.clone(), enable_calendars.clone());
             let (native_cal, dav_cal) = (native_cal.clone(), dav_cal.clone());
             let (native_contacts, dav_contacts) = (native_contacts.clone(), dav_contacts.clone());
-            let (app_id, app_secret) = (app_id.clone(), app_secret.clone());
             let (selected, transport, fast_auth, generic_auth, jmap_url) = (selected.clone(), transport.clone(), fast_auth.clone(), generic_auth.clone(), jmap_url.clone());
-            let extra = labels[9..15].to_vec();
+            let extra = labels[8..14].to_vec();
             let (google_contacts, google_calendars) = (use_contacts.clone(), use_calendars.clone());
-            let (source_label, sources) = (labels[21].clone(), sources.clone());
+            let (source_label, sources) = (labels[17].clone(), sources.clone());
             let (mail, ms_contacts, ms_calendars) = (use_mail.clone(), ms_contacts.clone(), ms_calendars.clone());
-            let ms_routes = [labels[15].clone().upcast::<gtk::Widget>(), ms_receive.clone().upcast(), labels[16].clone().upcast(), ms_send.clone().upcast()];
-            let ms_rows = [labels[17].clone().upcast::<gtk::Widget>(), ms_id.clone().upcast(),
-                labels[18].clone().upcast(), ms_tenant.clone().upcast(), labels[19].clone().upcast(), ms_secret.clone().upcast()];
-            let (outgoing, outgoing_label) = (outgoing.clone(), labels[7].clone());
+            let ms_routes = [labels[14].clone().upcast::<gtk::Widget>(), ms_receive.clone().upcast(), labels[15].clone().upcast(), ms_send.clone().upcast()];
+            let ms_override = registration.toggle.clone();
+            let google_override = google_registration.toggle.clone();
+            let fast_override = fast_registration.toggle.clone();
+            let (outgoing, outgoing_label) = (outgoing.clone(), labels[6].clone());
             let (carddav, caldav) = (carddav.clone(), caldav.clone());
-            let (mode_label, pw_label, id_label, secret_label, imap_label, smtp_label) =
-                (labels[2].clone(), labels[3].clone(), labels[4].clone(), labels[5].clone(), labels[6].clone(), labels[8].clone());
+            let (mode_label, pw_label, imap_label, smtp_label) =
+                (labels[3].clone(), labels[4].clone(), labels[5].clone(), labels[7].clone());
             move || {
                 let preset = chosen();
                 let microsoft = preset == Some(accounts::Preset::Microsoft);
-                for widget in &ms_rows { widget.set_visible(microsoft); }
+                ms_override.set_visible(microsoft);
                 for widget in &ms_routes { widget.set_visible(microsoft && mail.is_active()); }
                 ms_contacts.set_visible(microsoft);
                 ms_calendars.set_visible(microsoft);
@@ -2406,17 +2311,21 @@ impl Settings {
                 password.set_visible(!no_password);
                 pw_label.set_visible(!no_password);
                 let fast_oauth = fast && fast_auth.selected() == 0;
-                app_id.set_visible(google_sign_in);
-                fast_id.set_visible(fast_oauth);
-                id_row.set_visible(google_sign_in || fast_oauth);
-                id_label.set_visible(google_sign_in || fast_oauth);
-                for w in [app_secret.clone().upcast::<gtk::Widget>(), secret_label.clone().upcast()] {
-                    w.set_visible(google_sign_in);
+                google_override.set_visible(google_sign_in);
+                fast_override.set_visible(fast_oauth);
+                mail.set_sensitive(!google || google_sign_in);
+                if google && !google_sign_in {
+                    mail.set_active(true);
+                    pw_label.set_text("App password");
+                    password.set_placeholder_text(Some("Google app password"));
                 }
-                id_label.set_text(if fast { "Client ID or metadata URL" } else { "Application ID" });
 
                 hint.set_markup(&match preset {
-                    Some(accounts::Preset::Google) if google_sign_in => "Google will show ‘Thunderbird’ unless you use your own client ID.".into(),
+                    Some(accounts::Preset::Microsoft) if thurn_core::oauth::default_client_id(Provider::Microsoft).is_none() =>
+                        "This build has no Microsoft registration. Use your own OAuth registration to sign in.".into(),
+                    Some(accounts::Preset::Google) if google_sign_in && thurn_core::oauth::default_client_id(Provider::Google).is_none() =>
+                        "This build has no Google registration. Use your own OAuth registration or an app password for mail.".into(),
+                    Some(accounts::Preset::Google) if google_sign_in => String::new(),
                     Some(accounts::Preset::Google) => format!(
                         "Create an <b>app password</b> at <a href=\"{0}\">{0}</a> (2-Step Verification must be on). Calendars and contacts need Google sign-in.",
                         accounts::GOOGLE_APP_PASSWORDS
@@ -2426,10 +2335,9 @@ impl Settings {
                     Some(accounts::Preset::Fastmail) if jmap && native_contacts.is_active() && enable_contacts.is_active() => "Use a token with mail, submission, and contacts access. To enable DAV sync, add an app password in Account Settings.".into(),
                     Some(accounts::Preset::Fastmail) if jmap => "Use a token with mail and submission access. To enable DAV sync, add an app password in Account Settings.".into(),
                     Some(accounts::Preset::Fastmail) => "Use a Fastmail app password.".into(),
-                    Some(accounts::Preset::Microsoft) => "Leave Application ID empty to sign in as Mozilla Thunderbird. A custom desktop registration uses a local browser callback.".into(),
-                    None => String::new(),
+                    Some(accounts::Preset::Microsoft) | None => String::new(),
                 });
-                hint.set_visible(preset.is_some());
+                hint.set_visible(!hint.text().is_empty());
             }
         };
         let fa = fast_auth.clone();
@@ -2462,7 +2370,7 @@ impl Settings {
         google_mode.connect_selected_notify(move |_| u());
         let ok = gtk::Button::with_label("Add Account");
         ok.add_css_class("suggested-action");
-        grid.attach(&ok, 1, 25, 1, 1);
+        grid.attach(&ok, 1, 28, 1, 1);
         let top = gtk::Grid::builder().row_spacing(6).column_spacing(10).margin_start(12).margin_end(12).margin_top(12).build();
         top.attach(&gtk::Label::builder().label("Account type").xalign(1.0).css_classes(["dim"]).build(), 0, 0, 1, 1);
         kind.set_hexpand(true);
@@ -2567,17 +2475,22 @@ impl Settings {
                 if gtk::prelude::WidgetExt::is_visible(&sources) && spec.preset_services.is_none_or(|s| s.calendars) {
                     spec.calendar_mail_accounts = source_checks.iter().filter(|c| c.is_active()).map(|c| c.widget_name().to_string()).collect();
                 }
-                let own_id = if preset == Some(accounts::Preset::Microsoft) {
-                    spec.microsoft_tenant = Some(ms_tenant.text().trim().to_owned()).filter(|s| !s.is_empty());
-                    spec.client_secret = Some(ms_secret.text().to_string()).filter(|s| !s.is_empty());
-                    let id = Some(ms_id.text().trim().to_owned()).filter(|s| !s.is_empty());
-                    anyhow::ensure!(spec.client_secret.is_none() || id.is_some(), "Enter the application ID for this client secret.");
-                    id
-                } else if fast && fast_auth.selected() == 0 {
-                    Some(fast_id.text().trim().to_owned()).filter(|id| !id.is_empty())
-                } else {
-                    spec.client_secret = gtk::prelude::WidgetExt::is_visible(&app_secret).then(|| app_secret.text().trim().to_string()).filter(|i| !i.is_empty());
-                    gtk::prelude::WidgetExt::is_visible(&app_id).then(|| app_id.text().trim().to_string()).filter(|i| !i.is_empty())
+                let own_id = match preset {
+                    Some(accounts::Preset::Microsoft) => {
+                        let [id, tenant] = registration.values()?;
+                        spec.microsoft_tenant = tenant;
+                        id
+                    }
+                    Some(accounts::Preset::Google) if google_mode.selected() == 0 => {
+                        let [id, secret] = google_registration.values()?;
+                        spec.client_secret = secret;
+                        id
+                    }
+                    Some(accounts::Preset::Fastmail) if fast_auth.selected() == 0 => {
+                        let [id, _] = fast_registration.values()?;
+                        id
+                    }
+                    _ => None,
                 };
                 if let Some(p) = preset {
                     spec.apply_preset(p, own_id)?;

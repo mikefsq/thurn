@@ -763,6 +763,14 @@ impl Account {
         })
     }
 
+    /// Offer switching Gmail credentials only for secure Google mail endpoints.
+    pub fn google_server(&self) -> bool {
+        self.imap.as_ref().is_some_and(|i| i.security != Security::Plain
+            && (i.host.eq_ignore_ascii_case("imap.gmail.com") || i.host.eq_ignore_ascii_case("imap.googlemail.com")))
+            && self.smtp.as_ref().is_none_or(|s| s.security != Security::Plain
+                && (s.host.eq_ignore_ascii_case("smtp.gmail.com") || s.host.eq_ignore_ascii_case("smtp.googlemail.com")))
+    }
+
     pub fn fastmail_server(&self) -> bool {
         self.imap.as_ref().is_some_and(|i| i.host.eq_ignore_ascii_case("imap.fastmail.com") && i.security != Security::Plain)
             || self.jmap.as_ref().is_some_and(|j| j.url.trim_end_matches('/') == "https://api.fastmail.com")
@@ -921,8 +929,7 @@ pub enum Auth {
     },
     Oauth2 {
         provider: Provider,
-        /// Your own app registration. Microsoft: defaults to Thunderbird's
-        /// public registration (see oauth::THUNDERBIRD_MICROSOFT_CLIENT_ID).
+        /// Optional override for the registration supplied at build time.
         #[serde(default)]
         client_id: Option<String>,
         client_secret: Option<String>,
@@ -1157,7 +1164,7 @@ pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per ma
 # [account.auth]
 # method = "oauth2"
 # provider = "microsoft"
-# # client_id = "<your Azure app id>"  # default: Thunderbird's registration
+# # client_id = "<your Azure app id>"  # default: build-time registration, if set
 # # tenant = "common"
 # Then run: thurn-cli auth work
 "#;

@@ -80,6 +80,10 @@ jobs:
         run: bash scripts/ci-cargo-cache.sh restore
 
       - name: Compile tests and release binaries on a cache miss
+        env:
+          THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
+          THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
+          THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         run: |
           cargo test --locked --workspace --no-run
@@ -101,6 +105,9 @@ jobs:
 
       - name: Build a self-contained app and disk image
         env:
+          THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
+          THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
+          THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
           THURN_CODESIGN_IDENTITY: '-'
           RUSTFLAGS: ${{ env.RELEASE_RUSTFLAGS }}
         run: |

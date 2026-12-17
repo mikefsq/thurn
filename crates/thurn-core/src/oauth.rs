@@ -52,14 +52,29 @@ fn endpoints(provider: Provider, tenant: &str) -> Endpoints {
     }
 }
 
-/// Default to Thunderbird’s public registration so tenants that already allow it can sign in.
-/// Microsoft displays “Mozilla Thunderbird” unless the account supplies its own client ID.
-pub const THUNDERBIRD_MICROSOFT_CLIENT_ID: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
-/// Google’s default client identifies itself as Thunderbird and redirects to a local port.
-pub const THUNDERBIRD_GOOGLE_CLIENT_ID: &str = "406964657835-aq8lmia8j95dhl1a2bvharmfk3t1hgqj.apps.googleusercontent.com";
-const THUNDERBIRD_GOOGLE_CLIENT_SECRET: &str = "kSmqreRr0qwBWJgbf5Y-PjSU";
-/// Redirect URI registered for Thunderbird’s Microsoft client.
-const THUNDERBIRD_REDIRECT: &str = "https://localhost";
+// Defaults belong to the build, never to the account file. A custom ID
+// must never receive the built-in Google secret, even if it matches our ID.
+fn build_registration(provider: Provider) -> Option<(&'static str, Option<&'static str>)> {
+    let value = |s: Option<&'static str>| s.map(str::trim).filter(|s| !s.is_empty());
+    match provider {
+        Provider::Microsoft => Some((value(option_env!("THURN_MICROSOFT_CLIENT_ID"))?, None)),
+        Provider::Google => Some((
+            value(option_env!("THURN_GOOGLE_CLIENT_ID"))?,
+            Some(value(option_env!("THURN_GOOGLE_CLIENT_SECRET"))?),
+        )),
+        Provider::Fastmail => Some((fastmail_client_id(), None)),
+    }
+}
+
+pub fn default_client_id(provider: Provider) -> Option<&'static str> {
+    build_registration(provider).map(|(id, _)| id)
+}
+
+pub fn require_registration(provider: Provider) -> Result<()> {
+    anyhow::ensure!(build_registration(provider).is_some(),
+        "This build has no {provider:?} OAuth registration. Enter your own OAuth credentials.");
+    Ok(())
+}
 
 /// Publisher-supplied Fastmail client identity. A metadata document's HTTPS URL
 /// is itself the OAuth client ID. Inline metadata uses dynamic registration.
@@ -78,10 +93,6 @@ struct OAuthCfg<'a> {
     ep: Endpoints,
     client_id: &'a str,
     client_secret: Option<&'a str>,
-    /// The provider displays Thunderbird as the application name.
-    borrowed: bool,
-    /// Microsoft’s Thunderbird registration redirects to HTTPS localhost, requiring redirect capture.
-    paste: bool,
 }
 
 fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
@@ -95,14 +106,13 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
             } else if acct.receives_graph() {
                 ep.scope = format!("{GRAPH_MAIL_RW} offline_access");
             }
-            Ok(match (client_id.as_deref(), provider) {
-                (Some(id), _) => OAuthCfg { ep, client_id: id, client_secret: client_secret.as_deref(), borrowed: false, paste: false },
-                (None, Provider::Fastmail) => OAuthCfg { ep, client_id: fastmail_client_id(), client_secret: None, borrowed: false, paste: false },
-                (None, Provider::Microsoft) => OAuthCfg { ep, client_id: THUNDERBIRD_MICROSOFT_CLIENT_ID, client_secret: None, borrowed: true, paste: true },
-                (None, Provider::Google) => {
-                    OAuthCfg { ep, client_id: THUNDERBIRD_GOOGLE_CLIENT_ID, client_secret: Some(THUNDERBIRD_GOOGLE_CLIENT_SECRET), borrowed: true, paste: false }
-                }
-            })
+            let (client_id, client_secret) = match client_id.as_deref().filter(|id| !id.trim().is_empty()) {
+                Some(id) => (id, client_secret.as_deref()),
+                None => build_registration(*provider).with_context(|| format!(
+                    "This build has no {provider:?} OAuth registration. Set your credentials in Account Settings → Servers → Sign-in."
+                ))?,
+            };
+            Ok(OAuthCfg { ep, client_id, client_secret })
         }
         _ => bail!("account {} does not use oauth2", acct.name),
     }
@@ -298,8 +308,6 @@ pub struct SignIn {
     pub url: String,
     /// True when the caller must supply the redirect URL. Otherwise a loopback listener receives it.
     pub paste: bool,
-    /// The provider’s consent screen identifies this client as Thunderbird.
-    pub borrowed: bool,
     client_id: String,
     listener: Option<std::net::TcpListener>,
     redirect: String,
@@ -332,18 +340,16 @@ fn register_client(endpoint: &str, metadata: &str, scope: &str) -> Result<String
     Ok(result["client_id"].as_str().context("missing registered client ID")?.to_owned())
 }
 
-/// Begin a PKCE sign-in. The client registration determines whether a loopback listener
-/// can receive the redirect or the caller must capture it.
+/// Begin a PKCE sign-in with a loopback listener unless manual redirect capture was requested.
 pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Result<SignIn> {
     let cfg = oauth_cfg(acct)?;
     let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
     anyhow::ensure!(!fastmail || !paste, "Fastmail uses a loopback callback; omit --paste");
-    let paste = paste || cfg.paste;
     let listener = if paste { None } else { Some(std::net::TcpListener::bind("127.0.0.1:0")?) };
     let redirect = match &listener {
         Some(l) if fastmail => format!("http://127.0.0.1:{}/oauth/fastmail", l.local_addr()?.port()),
         Some(l) => format!("http://localhost:{}/", l.local_addr()?.port()),
-        None => THUNDERBIRD_REDIRECT.to_string(),
+        None => "https://localhost".to_string(),
     };
     let verifier = random_b64(48)?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -374,11 +380,11 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
     } else {
         url += "&prompt=select_account&access_type=offline";
     }
-    Ok(SignIn { client_id, url, paste, borrowed: cfg.borrowed, listener, redirect, verifier, state })
+    Ok(SignIn { client_id, url, paste, listener, redirect, verifier, state })
 }
 
 impl SignIn {
-    /// An embedded browser intercepts this redirect and passes it to `finish`.
+    /// Redirect URI sent to the provider for this sign-in.
     pub fn redirect(&self) -> &str {
         &self.redirect
     }
@@ -404,8 +410,11 @@ impl Token {
 }
 
 pub(crate) fn exchange(acct: &Account, s: SignIn, pasted: Option<&str>) -> Result<Token> {
-    let mut cfg = oauth_cfg(acct)?;
-    cfg.client_id = &s.client_id;
+    exchange_with_config(acct, oauth_cfg(acct)?, s, pasted)
+}
+
+fn exchange_with_config(acct: &Account, cfg: OAuthCfg<'_>, s: SignIn, pasted: Option<&str>) -> Result<Token> {
+    let cfg = OAuthCfg { client_id: &s.client_id, ..cfg };
     let code = match (pasted, s.listener) {
         (Some(p), _) => code_from_redirect(p, &s.state)?,
         (None, None) => bail!("paste the address the browser ended on"),
@@ -440,9 +449,6 @@ pub(crate) fn exchange(acct: &Account, s: SignIn, pasted: Option<&str>) -> Resul
 pub fn authorize(acct: &Account, paths: &Paths, paste: bool) -> Result<()> {
     let config = crate::config::Config::load(&paths.config_file)?;
     let s = begin(acct, paste, &config)?;
-    if s.borrowed {
-        println!("The sign-in page identifies the application as \"Mozilla Thunderbird\".");
-    }
     println!("Open this URL to sign in as {}:\n\n{}\n", crate::terminal_text(acct.user(), false), crate::terminal_text(&s.url, false));
     open_browser(&s.url);
     let pasted = if s.paste {
@@ -677,7 +683,7 @@ mod http_tests {
     fn config(token: String) -> OAuthCfg<'static> {
         let mut ep = endpoints(Provider::Google, "");
         ep.token = token;
-        OAuthCfg { ep, client_id: "desktop", client_secret: Some("a+b&c=d"), borrowed: false, paste: false }
+        OAuthCfg { ep, client_id: "desktop", client_secret: Some("a+b&c=d") }
     }
 
     #[tokio::test]
@@ -691,6 +697,75 @@ mod http_tests {
         let (mime, body) = server.join().unwrap();
         assert_eq!(mime, "application/x-www-form-urlencoded");
         assert_eq!(body, "grant_type=refresh_token&refresh_token=r%C3%A9+%2B%2F%25&client_id=desktop&client_secret=a%2Bb%26c%3Dd");
+    }
+
+    #[test]
+    fn microsoft_browser_callback_uses_localhost_and_listener_port() {
+        let mut config: crate::config::Config = toml::from_str(r#"[[account]]
+name="work"
+[[account.identity]]
+address="me@example.org"
+[account.graph]
+receive=true
+[account.auth]
+method="oauth2"
+provider="microsoft"
+"#).unwrap();
+        for id in [None, Some("custom")] {
+            if let Auth::Oauth2 { client_id, .. } = &mut config.accounts[0].auth { *client_id = id.map(str::to_owned); }
+            if let Some(expected) = id.or_else(|| default_client_id(Provider::Microsoft)) {
+                check_browser_callback(&config, expected, None);
+            } else {
+                assert!(begin(&config.accounts[0], false, &config).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn google_browser_callback_uses_localhost_and_listener_port() {
+        let config: crate::config::Config = toml::from_str(r#"[[account]]
+name="gmail"
+[[account.identity]]
+address="me@example.org"
+[account.imap]
+host="imap.gmail.com"
+user="me@example.org"
+[account.auth]
+method="oauth2"
+provider="google"
+client_id="desktop-client"
+client_secret="test-secret"
+"#).unwrap();
+        check_browser_callback(&config, "desktop-client", Some("test-secret"));
+    }
+
+    fn check_browser_callback(config: &crate::config::Config, expected_id: &str, expected_secret: Option<&str>) {
+        let acct = &config.accounts[0];
+        let sign = begin(acct, false, config).unwrap();
+        assert!(!sign.paste);
+        let addr = sign.listener.as_ref().unwrap().local_addr().unwrap();
+        assert!(addr.ip().is_loopback() && addr.port() != 0);
+        let redirect = format!("http://localhost:{}/", addr.port());
+        let url = reqwest::Url::parse(&sign.url).unwrap();
+        assert!(url.query_pairs().any(|(k, v)| k == "redirect_uri" && v == redirect));
+        assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == expected_id));
+
+        assert!(!url.query_pairs().any(|(k, _)| k == "client_secret"));
+        let (token_url, server) = endpoint("200 OK", r#"{"access_token":"access","refresh_token":"refresh","expires_in":3600}"#);
+        let mut cfg = oauth_cfg(acct).unwrap();
+        cfg.ep.token = token_url;
+        let mut browser = std::net::TcpStream::connect(addr).unwrap();
+        write!(browser, "GET /?code=sample&state={} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n", sign.state, addr.port()).unwrap();
+        let token = exchange_with_config(acct, cfg, sign, None).unwrap();
+        assert_eq!(token.bearer(), "access");
+        let (_, body) = server.join().unwrap();
+        let form: std::collections::HashMap<_, _> = form_urlencoded::parse(body.as_bytes()).collect();
+        assert_eq!(form["redirect_uri"], redirect);
+        assert_eq!(form["code"], "sample");
+        assert_eq!(form.get("client_secret").map(|v| v.as_ref()), expected_secret);
+        assert_eq!(form["client_id"], expected_id);
+        assert_eq!(URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),
+            url.query_pairs().find(|(k, _)| k == "code_challenge").unwrap().1);
     }
 
     #[test]
@@ -740,6 +815,41 @@ fn token_refresh_replaces_private_file_without_following_links() -> Result<()> {
 }
 
 #[test]
+fn google_accounts_without_an_override_use_only_complete_build_credentials() {
+    let cfg: crate::config::Config = toml::from_str(r#"[[account]]
+name="gmail"
+[[account.identity]]
+address="me@example.org"
+[account.imap]
+host="imap.gmail.com"
+user="me@example.org"
+[account.auth]
+method="oauth2"
+provider="google"
+"#).unwrap();
+    let mut acct = cfg.accounts[0].clone();
+    let built_in = option_env!("THURN_GOOGLE_CLIENT_ID").is_some_and(|s| !s.trim().is_empty())
+        && option_env!("THURN_GOOGLE_CLIENT_SECRET").is_some_and(|s| !s.trim().is_empty());
+    assert_eq!(default_client_id(Provider::Google).is_some(), built_in);
+    for id in [None, Some("  ")] {
+        if let Auth::Oauth2 { client_id, .. } = &mut acct.auth { *client_id = id.map(str::to_owned); }
+        let resolved = oauth_cfg(&acct);
+        if let Some(id) = default_client_id(Provider::Google) {
+            let resolved = resolved.unwrap();
+            assert!(resolved.client_id == id);
+            assert!(resolved.client_secret == option_env!("THURN_GOOGLE_CLIENT_SECRET").map(str::trim));
+        } else {
+            assert!(resolved.is_err());
+        }
+    }
+    // A custom ID can never borrow the build's client secret.
+    if let Auth::Oauth2 { client_id, .. } = &mut acct.auth { *client_id = Some("custom".into()); }
+    let custom = oauth_cfg(&acct).unwrap();
+    assert_eq!(custom.client_id, "custom");
+    assert!(custom.client_secret.is_none());
+}
+
+#[test]
 fn fastmail_sign_in_uses_loopback_pkce_and_enabled_resources() {
     let cfg: crate::config::Config = toml::from_str(r#"[[account]]
 name="fm"
@@ -760,7 +870,7 @@ enabled=true
     let url = reqwest::Url::parse(&signin.url).unwrap();
     assert_eq!(url.host_str(), Some("api.fastmail.com"));
     let get = |k: &str| url.query_pairs().find(|(key, _)| key == k).unwrap().1.into_owned();
-    assert!(!signin.borrowed);
+    assert!(!signin.paste);
     assert_eq!(get("client_id"), "https://thurn.example/oauth/client.json");
     assert_eq!(get("redirect_uri"), signin.redirect());
     assert_eq!(get("code_challenge_method"), "S256");
@@ -771,7 +881,7 @@ enabled=true
     let mut account = cfg.accounts[0].clone();
     if let Auth::Oauth2 { client_id, .. } = &mut account.auth { *client_id = None; }
     let defaults = oauth_cfg(&account).unwrap();
-    assert!(!defaults.borrowed && !defaults.paste && defaults.client_secret.is_none());
+    assert!(defaults.client_secret.is_none());
     let metadata_url = fastmail_client_id();
     if FASTMAIL_METADATA.is_none() && FASTMAIL_METADATA_URL.is_none() {
         let published: serde_json::Value = serde_json::from_str(include_str!("../../../oauth/fastmail.json")).unwrap();
@@ -803,7 +913,7 @@ fn percent_roundtrip() {
 
 #[test]
 fn graph_sending_is_asked_for_when_on() {
-    let toml = |send: bool| format!("[[account]]\nname = 'r'\n[[account.identity]]\naddress = 'm@r.example'\n[account.imap]\nhost = 'outlook.office365.com'\nuser = 'm@r.example'\n[account.smtp]\nhost = 'smtp.office365.com'\n[account.auth]\nmethod = 'oauth2'\nprovider = 'microsoft'\n[account.graph]\nsend = {send}\n");
+    let toml = |send: bool| format!("[[account]]\nname = 'r'\n[[account.identity]]\naddress = 'm@r.example'\n[account.imap]\nhost = 'outlook.office365.com'\nuser = 'm@r.example'\n[account.smtp]\nhost = 'smtp.office365.com'\n[account.auth]\nmethod = 'oauth2'\nprovider = 'microsoft'\nclient_id = 'test-client'\n[account.graph]\nsend = {send}\n");
     for on in [true, false] {
         let mut cfg: crate::config::Config = toml::from_str(&toml(on)).unwrap();
         let url = begin(&cfg.accounts[0], true, &cfg).unwrap().url;

@@ -87,6 +87,7 @@ fi
 docker run --rm \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e THURN_GIT_HASH="$HASH" -e THURN_GIT_TAG="$TAG" -e THURN_GIT_BRANCH="$BRANCH" -e THURN_BUILD_DATE="$DATE" \
+    -e THURN_GOOGLE_CLIENT_ID -e THURN_GOOGLE_CLIENT_SECRET -e THURN_MICROSOFT_CLIENT_ID \
     -e DEBVER="$DEBVER" \
     -v "$SRC":/src \
     -v "$WORK/packages":/out \

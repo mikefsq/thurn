@@ -74,6 +74,10 @@ jobs:
           restore-keys: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-
 
       - name: Compile release binaries and tests on a cache miss
+        env:
+          THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
+          THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
+          THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         run: |
           # Keep the embedded build date identical across both container runs.
@@ -89,6 +93,10 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Build and test ${{ matrix.target }} packages
+        env:
+          THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
+          THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
+          THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
         run: scripts/build-deb.sh ${{ matrix.args }} --package-only
 
       - name: Verify desktop and CLI packages and write checksums

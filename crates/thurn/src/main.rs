@@ -85,6 +85,9 @@ Accounts and keys
     --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
     --smtp-host HOST|none  --smtp-port PORT  --smtp-security tls|starttls|plain
     --client-id ID  --client-secret SECRET  --password-cmd COMMAND | --password PASSWORD  --no-test
+    Google and Microsoft use the build’s OAuth registration when available.
+    Override Microsoft with --client-id. For Google, supply both --client-id and --client-secret.
+    A Google app password supports mail only.
     Fastmail OAuth uses Thurn’s registration. Override it with --client-id ID.
   thurn-cli account add-local NAME PATH [--create]  Attach a Maildir or create one in a new or empty directory
   thurn-cli account add-dav NAME carddav|caldav URL USER

@@ -107,8 +107,9 @@ impl Spec {
             && self.password_cmd.is_none()
             && self.password.is_none()
         {
-            // A password selects mail-only access. Otherwise use browser sign-in with the
-            // configured or default client registration.
+            if client_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                crate::oauth::require_registration(provider)?;
+            }
             self.oauth = Some((provider, client_id));
         }
         Ok(())
@@ -231,15 +232,11 @@ impl Spec {
                 if *provider == crate::config::Provider::Microsoft && let Some(tenant) = &self.microsoft_tenant {
                     t += &format!("tenant = {}\n", q(tenant));
                 }
-                match id {
-                    Some(id) => {
-                        t += &format!("client_id = {}\n", q(id));
-                        if let Some(secret) = self.client_secret.as_deref().filter(|s| !s.is_empty()) {
-                            t += &format!("client_secret = {}\n", q(secret));
-                        }
+                if let Some(id) = id {
+                    t += &format!("client_id = {}\n", q(id));
+                    if let Some(secret) = self.client_secret.as_deref().filter(|s| !s.is_empty()) {
+                        t += &format!("client_secret = {}\n", q(secret));
                     }
-                    None if *provider == crate::config::Provider::Fastmail => {},
-                    None => t += "# no client_id: signs in with Thunderbird's app registration; set your own to change\n",
                 }
             }
             (None, Some(cmd), _) => t += &format!("method = \"password\"\npassword_cmd = {}\n", q(cmd)),
@@ -901,11 +898,22 @@ pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
 }
 
 /// Replace just the credentials. Keep the incoming server, sync state and Maildir.
-pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str) -> Result<Config> {
+pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str, client_secret: Option<&str>) -> Result<Config> {
     let mut edits = vec![(vec!["auth"], Value::Remove), (vec!["auth", "method"], Value::Str(method.into()))];
-    let account = Config::load(path)?;
-    let account = account.account(name)?;
+    let config = Config::load(path)?;
+    let account = config.account(name)?;
     match method {
+        "oauth2" if account.google_server() => {
+            edits.push((vec!["auth", "provider"], Value::Str("google".into())));
+            if credential.is_empty() {
+                crate::oauth::require_registration(crate::config::Provider::Google)?;
+            } else {
+                let secret = client_secret.filter(|v| !v.trim().is_empty()).context("Enter the Google client secret.")?;
+                edits.push((vec!["auth", "client_id"], Value::Str(credential.into())));
+                edits.push((vec!["auth", "client_secret"], Value::Str(secret.into())));
+            }
+            update(path, name, &edits)
+        }
         "oauth2" if account.fastmail_server() => {
             edits.push((vec!["auth", "provider"], Value::Str("fastmail".into())));
             if !credential.is_empty() { edits.push((vec!["auth", "client_id"], Value::Str(credential.into()))); }
@@ -914,7 +922,18 @@ pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str)
         "token" | "password" => {
             anyhow::ensure!(method != "token" || account.is_jmap() && account.smtp.is_none(), "API tokens require JMAP submission");
             anyhow::ensure!(method != "password" || !account.is_jmap() || !account.fastmail_server(), "Fastmail JMAP requires a token or OAuth");
-            anyhow::ensure!(!credential.is_empty(), "enter the new credential");
+            anyhow::ensure!(!credential.trim().is_empty(), "enter the new credential");
+            if account.google_server() {
+                account.require_mail()?;
+                let linked = config.dav.iter().any(|d| d.enabled != Some(false) && d.oauth_account.as_deref() == Some(name))
+                    || config.accounts.iter().filter(|a| a.name != name).any(|a| {
+                        [&a.dav, &a.cal].into_iter().flatten().any(|d| d.enabled != Some(false) && d.oauth_account.as_deref() == Some(name))
+                    });
+                anyhow::ensure!(!linked, "Another calendar or address book uses this Google sign-in. Change its sign-in first.");
+                // Stop DAV workers in the same config update. Keep their settings and cached data.
+                if account.dav.is_some() { edits.push((vec!["dav", "enabled"], Value::Bool(false))); }
+                if account.cal.is_some() { edits.push((vec!["cal", "enabled"], Value::Bool(false))); }
+            }
             #[cfg(windows)]
             return publish_credential(&account.name, credential, || update(path, name, &edits));
             #[cfg(unix)]
@@ -1694,6 +1713,48 @@ mod tests {
     }
 
     #[test]
+    fn google_auth_switch_keeps_mail_and_disables_dav_until_reenabled() {
+        let paths = tmp("google-auth");
+        let path = &paths.config_file;
+        let mut spec = Spec {
+            name: "google".into(), email: "me@example.org".into(),
+            preset_services: Some(PresetServices { contacts: true, calendars: true }),
+            client_secret: Some("original-secret".into()),
+            ..Default::default()
+        };
+        spec.apply_preset(Preset::Google, Some("original-id".into())).unwrap();
+        let cfg = add(path, &spec).unwrap();
+        let key = &cfg.accounts[0].name;
+        let leaf = cfg.accounts[0].maildir_leaf();
+        let cfg = change_mail_auth(path, key, "password", "test-password", None).unwrap();
+        let mail = cfg.account(key).unwrap();
+        assert!(mail.mail_enabled && mail.google_server());
+        assert!(matches!(mail.auth, crate::config::Auth::Password { .. }));
+        assert!(crate::addressbook::accounts(&cfg).is_empty());
+        assert!(crate::calendar::accounts(&cfg).is_empty());
+        let before = std::fs::read_to_string(path).unwrap();
+        assert!(!before.contains("original-secret"));
+        assert!(change_mail_auth(path, key, "oauth2", "id", None).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+        let cfg = change_mail_auth(path, key, "oauth2", "id", Some("secret")).unwrap();
+        let mail = cfg.account(key).unwrap();
+        assert_eq!(mail.maildir_leaf(), leaf);
+        assert!(matches!(&mail.auth, crate::config::Auth::Oauth2 { client_id: Some(id), client_secret: Some(secret), .. }
+            if id == "id" && secret == "secret"));
+        assert_eq!(mail.cal.as_ref().unwrap().enabled, Some(false));
+        assert_eq!(mail.dav.as_ref().unwrap().enabled, Some(false));
+        assert!(!std::fs::read_to_string(path).unwrap().contains("test-password"));
+        let result = change_mail_auth(path, key, "oauth2", "", None);
+        assert_eq!(result.is_ok(), crate::oauth::default_client_id(crate::config::Provider::Google).is_some());
+        if let Ok(cfg) = result {
+            assert!(matches!(cfg.account(key).unwrap().auth, crate::config::Auth::Oauth2 {
+                client_id: None, client_secret: None, ..
+            }));
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn google_calendar_only_uses_calendar_consent_without_a_mail_worker() {
         let paths = tmp("google-calendar-only");
         let mut spec = Spec {
@@ -1702,13 +1763,16 @@ mod tests {
             preset_services: Some(PresetServices { contacts: false, calendars: true }),
             ..Default::default()
         };
-        spec.apply_preset(Preset::Google, None).unwrap();
+        spec.apply_preset(Preset::Google, Some("test-client".into())).unwrap();
+        spec.client_secret = Some("test-secret".into());
         let cfg = add(&paths.config_file, &spec).unwrap();
         assert_eq!(cfg.mail_accounts().count(), 0);
         assert!(crate::addressbook::accounts(&cfg).is_empty());
         assert_eq!(crate::calendar::accounts(&cfg).len(), 1);
         let signup = crate::oauth::begin(&cfg.accounts[0], true, &cfg).unwrap();
         let url = reqwest::Url::parse(&signup.url).unwrap();
+        assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == "test-client"));
+        assert!(!signup.url.contains("test-secret"));
         let (_, scope) = url.query_pairs().find(|(k, _)| k == "scope").unwrap();
         assert_eq!(scope, "https://www.googleapis.com/auth/calendar");
         assert_eq!(doctor_plan(&cfg).len(), 1);
@@ -1730,7 +1794,7 @@ mod tests {
                         preset_services: Some(PresetServices { contacts, calendars }),
                         ..Default::default()
                     };
-                    spec.apply_preset(Preset::Microsoft, None).unwrap();
+                    spec.apply_preset(Preset::Microsoft, Some("test-client".into())).unwrap();
                     if !(mail || contacts || calendars) {
                         assert!(spec.to_toml().unwrap_err().to_string().contains("Choose Mail, Contacts, or Calendars"));
                         continue;
@@ -1903,18 +1967,18 @@ mod tests {
         s.password_cmd = None;
         s.imap_host.clear();
         s.smtp_host.clear();
-        // Google app passwords support mail only. Browser sign-in uses the default registration.
+        // Google app passwords support mail only. Browser sign-in requires a registration.
         let mut g = s.clone();
-        g.apply_preset(Preset::Google, None).unwrap();
-        assert_eq!(g.oauth, Some((crate::config::Provider::Google, None)));
+        assert_eq!(g.apply_preset(Preset::Google, None).is_ok(), crate::oauth::default_client_id(crate::config::Provider::Google).is_some());
         let mut g = Spec { password: Some("app".into()), ..s.clone() };
         g.apply_preset(Preset::Google, None).unwrap();
         assert!(g.oauth.is_none() && g.imap_host == "imap.gmail.com" && g.smtp_host == "smtp.gmail.com");
         let mut g = s.clone();
         g.apply_preset(Preset::Google, Some("id".into())).unwrap();
         assert_eq!(g.oauth, Some((crate::config::Provider::Google, Some("id".into()))));
-        s.apply_preset(Preset::Microsoft, None).unwrap();
-        assert_eq!(s.oauth, Some((crate::config::Provider::Microsoft, None)));
+        let built_in = crate::oauth::default_client_id(crate::config::Provider::Microsoft).is_some();
+        assert_eq!(s.apply_preset(Preset::Microsoft, None).is_ok(), built_in);
+        if !built_in { s.apply_preset(Preset::Microsoft, Some("test-client".into())).unwrap(); }
         assert!(!validate_text(&s.to_toml().unwrap()).unwrap().accounts[0].sends_through_graph());
         s.graph_send = true;
         s.microsoft_tenant = Some("organizations".into());

@@ -79,6 +79,7 @@ struct Pending {
 
 const CSS: &str = r#"
 button, entry, menubutton > button, togglebutton { border-radius: 2px; min-height: 24px; padding: 1px 8px; }
+text > placeholder { font-style: italic; opacity: 0.65; }
 .toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
 .toolbar button { padding: 1px 6px; }
 .searchbar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, 0.12); }

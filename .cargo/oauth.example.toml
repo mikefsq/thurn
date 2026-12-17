@@ -1,0 +1,5 @@
+# Copy to .cargo/oauth.local.toml and fill in the desktop registrations.
+[env]
+THURN_MICROSOFT_CLIENT_ID = ""
+THURN_GOOGLE_CLIENT_ID = ""
+THURN_GOOGLE_CLIENT_SECRET = ""

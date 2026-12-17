@@ -264,13 +264,28 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     }
     if let Some(p) = preset {
         println!("Using {p:?} server settings.");
-        let id = args.get("client-id").filter(|s| !s.is_empty());
+        let mut id = args.get("client-id").filter(|s| !s.is_empty());
         // Google app passwords cover mail only. OAuth also grants access to enabled DAV services.
         if method.is_none() && p == Preset::Google && id.is_none() && spec.password_cmd.is_none() && spec.password.is_none() && interactive()
             && !yes("Sign in on Google's page (mail, calendars and contacts)? No: an app password, for mail only", true)
         {
             println!("Create an app password at {} (2-Step Verification must be on).", accounts::GOOGLE_APP_PASSWORDS);
             spec.password = Some(rpassword::prompt_password("App password: ")?);
+        }
+        if p == Preset::Google && spec.password_cmd.is_none() && spec.password.is_none() && interactive()
+            && (id.is_some() || thurn_core::oauth::default_client_id(thurn_core::config::Provider::Google).is_none())
+        {
+            if id.is_none() {
+                id = Some(ask("Google OAuth desktop client ID", ""));
+            }
+            if spec.client_secret.is_none() {
+                spec.client_secret = Some(rpassword::prompt_password("Google OAuth client secret: ")?);
+            }
+        }
+        if p == Preset::Microsoft && id.is_none() && spec.password_cmd.is_none() && spec.password.is_none()
+            && thurn_core::oauth::default_client_id(thurn_core::config::Provider::Microsoft).is_none() && interactive()
+        {
+            id = Some(ask("Microsoft application ID", ""));
         }
         spec.apply_preset(p, id)?;
     }

@@ -167,7 +167,7 @@ def main():
             assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
             return result.stdout
 
-        cli("account","add","me@example.test","--name","exchange","--provider","microsoft","--no-test")
+        cli("account","add","me@example.test","--name","exchange","--provider","microsoft","--client-id","test-app","--no-test")
         config = Path(home)/"config.toml"
         text = config.read_text()
         assert "receive = true" in text and "send = true" in text and "\n[account.imap]" not in text
@@ -304,7 +304,7 @@ def main():
         assert not any(path.endswith("/$value") for path, _ in Mailbox.requests)
         config.unlink()
         cli("account", "add", "me@example.test", "--name", "exchange", "--provider", "microsoft",
-            "--incoming", "imap", "--no-test")
+            "--client-id", "test-app", "--incoming", "imap", "--no-test")
         assert "[account.imap]" in config.read_text() and "receive = true" not in config.read_text()
         cli("sync", "--once", ok=False)
         db.close()

@@ -28,3 +28,6 @@ __pycache__/
 /data/
 **/data/tokens/
 /tokens/
+
+# Local desktop OAuth registrations for cargo --config
+/.cargo/oauth.local.toml
