@@ -911,7 +911,7 @@ fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
 
 /// Verify the selected calendar protocol before fixing it in a new account.
 /// Keep any new OAuth grant in memory until the user finishes adding the account.
-pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crate::oauth::Token>> {
+pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec, cancellation: crate::oauth::Cancellation) -> Result<Option<crate::oauth::Token>> {
     let mut cfg = validate_edit(&paths.config_file, &with_new_account(&paths.config_file, spec)?)?;
     // The connection test needs the proposed credential only in memory.
     let acct = cfg.accounts.last_mut().context("Missing new account")?;
@@ -923,10 +923,14 @@ pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crat
     }
     let acct = cfg.accounts.last().unwrap();
     if matches!(&acct.auth, crate::config::Auth::Oauth2 { .. }) {
-        let signin = crate::oauth::begin(acct, false, &cfg)?;
+        cancellation.check()?;
+        let mut signin = crate::oauth::begin(acct, false, &cfg)?;
+        cancellation.check()?;
+        signin.cancellation = cancellation.clone();
         anyhow::ensure!(!signin.paste, "Calendar setup requires a loopback sign-in");
         crate::oauth::open_browser(&signin.url);
         let token = crate::oauth::exchange(acct, signin, None)?;
+        cancellation.check()?;
         crate::send::block_on(crate::jmap_calendar::test_bearer(acct, token.bearer()))?;
         Ok(Some(token))
     } else {

@@ -7,8 +7,12 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::Instant;
+
+mod callback;
 
 #[derive(Serialize, Deserialize)]
 pub struct Token {
@@ -150,22 +154,6 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
     }
 }
 
-/// Validate the OAuth state and extract the code from a redirect URL or query string.
-fn code_from_redirect(redirect: &str, state: &str) -> Result<String> {
-    let query = redirect.trim().split_once('?').map_or(redirect.trim(), |(_, q)| q);
-    let query = query.split('#').next().unwrap_or("");
-    let params: Vec<(String, String)> =
-        query.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (unpct(k), unpct(v))).collect();
-    let get = |k: &str| params.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
-    if let Some(err) = get("error") {
-        bail!("{err}: {}", get("error_description").unwrap_or_default());
-    }
-    if get("state").as_deref() != Some(state) {
-        bail!("this doesn't match the sign-in thurn started (state differs); try again");
-    }
-    get("code").context("no code in the redirect address")
-}
-
 fn token_path(acct: &Account, paths: &Paths) -> PathBuf {
     paths.tokens().join(format!("{}.json", acct.name))
 }
@@ -220,11 +208,12 @@ fn load(path: &Path) -> Result<Token> {
         #[cfg(unix)]
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let Some(text) = crate::secrets::lookup("oauth", &key(path))? else { return Err(e.into()) };
-            return Ok(serde_json::from_str(&text)?);
+            return serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid saved OAuth credentials"));
         }
         Err(e) => return Err(e.into()),
     };
-    let tok: Token = serde_json::from_slice(&decode_token(&data)?)?;
+    let tok: Token = serde_json::from_slice(&decode_token(&data)?)
+        .map_err(|_| anyhow::anyhow!("Invalid saved OAuth credentials"))?;
     #[cfg(unix)]
     save(path, &tok)?;
     Ok(tok)
@@ -258,31 +247,6 @@ fn pct(s: &str) -> String {
         .collect()
 }
 
-fn unpct(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'%' if i + 2 < b.len() => {
-                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
-                match u8::from_str_radix(hex, 16) {
-                    Ok(v) => {
-                        out.push(v);
-                        i += 3;
-                        continue;
-                    }
-                    Err(_) => out.push(b'%'),
-                }
-            }
-            b'+' => out.push(b' '),
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 // Interactive sign-in is synchronous. The sync workers refresh tokens in
 // spawn_blocking, under the refresh lock. Never forward credentials on a redirect.
 fn oauth_client() -> Result<reqwest::blocking::Client> {
@@ -302,7 +266,7 @@ fn oauth_response(response: reqwest::blocking::Response) -> Result<serde_json::V
     // Microsoft returns consent and sign-in diagnostics in HTTP 400 responses.
     let json = serde_json::from_slice::<serde_json::Value>(&bytes);
     if let Ok(body) = &json && let Some(error) = body["error"].as_str() {
-        bail!("{error}: {}", body["error_description"].as_str().unwrap_or_default());
+        return Err(callback::provider_error(error, body["error_description"].as_str().unwrap_or_default()));
     }
     anyhow::ensure!(status.is_success(), "OAuth request failed: {status}");
     Ok(json?)
@@ -320,13 +284,29 @@ fn post_token(cfg: &OAuthCfg, mut form: Vec<(&str, String)>) -> Result<Token> {
         .body(body)
         .send()
         .context("token request failed")?;
-    let r: TokenResponse = serde_json::from_value(oauth_response(response)?)?;
+    let r: TokenResponse = serde_json::from_value(oauth_response(response)?)
+        .map_err(|_| anyhow::anyhow!("Invalid OAuth token response"))?;
     Ok(Token {
         client_id: None,
         access_token: r.access_token.context("no access_token in response")?,
         refresh_token: r.refresh_token.unwrap_or_default(),
         expires_at: jiff::Timestamp::now().as_second() + r.expires_in.unwrap_or(3600),
     })
+}
+
+/// Shared with the UI while a worker is waiting for the browser.
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.0.load(Ordering::Acquire), "Sign-in cancelled");
+        Ok(())
+    }
 }
 
 /// Pending sign-in. Open `url` in a browser, then call `finish`.
@@ -339,6 +319,10 @@ pub struct SignIn {
     redirect: String,
     verifier: String,
     state: String,
+    deadline: Instant,
+    pub(crate) cancellation: Cancellation,
+    account: String,
+    provider: Provider,
 }
 
 /// A published native build can supply its public registration metadata. A
@@ -371,7 +355,8 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
     let cfg = oauth_cfg(acct)?;
     #[cfg(unix)]
     anyhow::ensure!(crate::secrets::available(), "Secure token storage is unavailable. Unlock the keyring or create a credential vault before signing in.");
-    let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
+    let Auth::Oauth2 { provider, .. } = acct.auth else { bail!("Expected an OAuth account") };
+    let fastmail = provider == Provider::Fastmail;
     anyhow::ensure!(!fastmail || !paste, "Fastmail uses a loopback callback; omit --paste");
     let listener = if paste { None } else { Some(std::net::TcpListener::bind("127.0.0.1:0")?) };
     let redirect = match &listener {
@@ -408,10 +393,20 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
     } else {
         url += "&prompt=select_account&access_type=offline";
     }
-    Ok(SignIn { client_id, url, paste, listener, redirect, verifier, state })
+    Ok(SignIn {
+        client_id, url, paste, listener, redirect, verifier, state,
+        deadline: Instant::now() + callback::SIGN_IN_TIMEOUT,
+        cancellation: Cancellation::default(),
+        account: acct.name.clone(), provider,
+    })
 }
 
 impl SignIn {
+    /// Closing the sign-in dialog invalidates its pending browser callback.
+    pub fn cancellation(&self) -> Cancellation {
+        self.cancellation.clone()
+    }
+
     /// Redirect URI sent to the provider for this sign-in.
     pub fn redirect(&self) -> &str {
         &self.redirect
@@ -426,7 +421,10 @@ pub fn open_browser(url: &str) {
 
 /// Exchange the captured redirect or loopback response for tokens and save them.
 pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) -> Result<()> {
-    exchange(acct, s, pasted)?.store(acct, paths)
+    let cancellation = s.cancellation();
+    let token = exchange(acct, s, pasted)?;
+    cancellation.check()?;
+    token.store(acct, paths)
 }
 
 impl Token {
@@ -442,25 +440,19 @@ pub(crate) fn exchange(acct: &Account, s: SignIn, pasted: Option<&str>) -> Resul
 }
 
 fn exchange_with_config(acct: &Account, cfg: OAuthCfg<'_>, s: SignIn, pasted: Option<&str>) -> Result<Token> {
-    anyhow::ensure!(cfg.client_secret.is_none() || cfg.client_id == s.client_id, "OAuth registration changed during sign-in. Sign in again.");
+    let dynamic = s.provider == Provider::Fastmail && cfg.client_id.is_empty() && cfg.client_secret.is_none();
+    anyhow::ensure!(s.account == acct.name
+        && matches!(acct.auth, Auth::Oauth2 { provider, .. } if provider == s.provider)
+        && (cfg.client_id == s.client_id || dynamic),
+        "OAuth registration changed during sign-in. Sign in again.");
     let cfg = OAuthCfg { client_id: &s.client_id, ..cfg };
     let code = match (pasted, s.listener) {
-        (Some(p), _) => code_from_redirect(p, &s.state)?,
-        (None, None) => bail!("paste the address the browser ended on"),
-        (None, Some(listener)) => loop {
-            let (mut sock, _) = listener.accept()?;
-            let mut line = String::new();
-            BufReader::new(&sock).read_line(&mut line)?;
-            let Some(target) = line.split_whitespace().nth(1).filter(|p| p.contains('?')) else {
-                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-                continue;
-            };
-            let result = code_from_redirect(target, &s.state);
-            let body = if result.is_ok() { "Signed in. You can close this tab." } else { "Sign-in failed. See thurn." };
-            let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            break result?;
-        },
+        (Some(p), None) => callback::pasted(p, &s.state)?,
+        (Some(_), Some(_)) => bail!("This sign-in requires a browser callback"),
+        (None, None) => bail!("Paste the address the browser ended on"),
+        (None, Some(listener)) => callback::receive(listener, &s.redirect, &s.state, s.deadline, &s.cancellation.0)?,
     };
+    callback::check_active(s.deadline, &s.cancellation.0)?;
     let mut form = vec![
         ("grant_type", "authorization_code".into()), ("code", code),
         ("redirect_uri", s.redirect), ("code_verifier", s.verifier),
@@ -484,7 +476,7 @@ pub fn authorize(acct: &Account, paths: &Paths, paste: bool) -> Result<()> {
         println!("After signing in, the browser redirects to https://localhost/….");
         println!("Paste the full redirect URL here, even if the browser shows an error:");
         let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
+        std::io::stdin().lock().take(callback::MAX_REQUEST as u64 + 1).read_line(&mut line)?;
         Some(line)
     } else {
         None
@@ -680,6 +672,7 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
 #[cfg(test)]
 mod http_tests {
     use super::*;
+    use std::io::{BufReader, Write};
 
     fn endpoint(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<(String, String)>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -962,18 +955,11 @@ enabled=true
 #[test]
 fn redirect_parsing() {
     let ok = "https://localhost/?code=M.C5%2Bxyz&state=abc&session_state=1";
-    assert_eq!(code_from_redirect(ok, "abc").unwrap(), "M.C5+xyz");
-    assert_eq!(code_from_redirect("  code=k&state=abc\n", "abc").unwrap(), "k");
-    assert!(code_from_redirect(ok, "other").is_err(), "state must match");
+    assert_eq!(callback::pasted(ok, "abc").unwrap(), "M.C5+xyz");
+    assert_eq!(callback::pasted("  code=k&state=abc\n", "abc").unwrap(), "k");
+    assert!(callback::pasted(ok, "other").is_err(), "state must match");
     let denied = "https://localhost/?error=access_denied&error_description=AADSTS65004%3A+declined&state=abc";
-    assert!(code_from_redirect(denied, "abc").unwrap_err().to_string().contains("AADSTS65004"));
-}
-
-#[test]
-fn percent_roundtrip() {
-    let s = "a b/c?d=é&x";
-    assert_eq!(unpct(&pct(s)), s);
-    assert_eq!(unpct("code=M.R3%2Bx"), "code=M.R3+x");
+    assert!(callback::pasted(denied, "abc").unwrap_err().to_string().contains("AADSTS65004"));
 }
 
 #[test]

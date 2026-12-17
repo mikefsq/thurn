@@ -22,7 +22,7 @@ fn owner(meta: &fs::Metadata) -> bool {
 }
 
 // Never grant access that the owner did not already have.
-fn restrict(file: &File, meta: &fs::Metadata) -> Result<bool> {
+pub(crate) fn restrict(file: &File, meta: &fs::Metadata) -> Result<bool> {
     ensure!(owner(meta), "Thurn storage belongs to another user");
     let mode = meta.mode() & if meta.is_dir() { 0o700 } else { 0o600 };
     if meta.mode() & 0o7777 == mode {
@@ -32,7 +32,7 @@ fn restrict(file: &File, meta: &fs::Metadata) -> Result<bool> {
     Ok(true)
 }
 
-fn directory(path: &Path) -> Result<Option<File>> {
+pub(crate) fn directory(path: &Path) -> Result<Option<File>> {
     let file = match openat(
         rustix::fs::CWD,
         path,
@@ -82,6 +82,7 @@ pub fn prepare(paths: &Paths) -> Result<()> {
     for path in [
         paths.config_file.clone(),
         paths.config_file.with_extension("toml.bak"),
+        log.with_file_name("log-key"),
         log.with_extension("log.1"),
         log,
         paths.data_dir.join("gui-state"),

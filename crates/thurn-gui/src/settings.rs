@@ -784,7 +784,7 @@ impl Settings {
             self.field(&g, 9, "", "Invitation mail", &["calendar", "auto_apply"], Kind::Check, "apply changes from confirmed senders automatically");
             let g = self.section(&t, "Log file");
             self.field(&g, 0, "", "Detail", &["logging", "level"], Kind::Choice(&["info", "debug", "trace", "warn", "error"]), "Log level for thurn.log. Use debug or trace for troubleshooting.");
-            self.field(&g, 1, "", "Personal details", &["logging", "redact"], Kind::CheckOn, "Use account numbers in logs and hide addresses, sender names and quoted subjects.");
+            self.field(&g, 1, "", "Personal details", &["logging", "redact"], Kind::CheckOn, "Use account numbers in logs and hide addresses, sender names and quoted subjects. Thurn always masks HTTP URLs and recognized credential fields.");
             // Offer migration for credentials still stored in config.toml.
             let plain = cfg.plain_passwords();
             let g = self.section(&t, "Passwords");
@@ -1951,6 +1951,8 @@ impl Settings {
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let acct2 = acct.clone();
         let paths = g.paths.clone();
+        let cancel = s.cancellation();
+        dlg.connect_unmap(move |_| cancel.cancel());
         b.append(&gtk::Label::builder().label("Waiting for the browser to come back…").xalign(0.0).build());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2479,10 +2481,15 @@ impl Settings {
             }
             glib::spawn_future_local(async move {
                 let result = async {
+                    if !dialog.is_visible() { return Ok(()); }
                     let token = if check_calendar {
                         let (paths, spec) = (paths.clone(), spec.clone());
-                        gio::spawn_blocking(move || accounts::check_new_jmap_calendar(&paths, &spec))
-                            .await.map_err(|_| anyhow::anyhow!("Calendar check interrupted"))??
+                        let cancellation = thurn_core::oauth::Cancellation::default();
+                        let cancel = cancellation.clone();
+                        let handler = dialog.connect_unmap(move |_| cancel.cancel());
+                        let result = gio::spawn_blocking(move || accounts::check_new_jmap_calendar(&paths, &spec, cancellation)).await;
+                        dialog.disconnect(handler);
+                        result.map_err(|_| anyhow::anyhow!("Calendar check interrupted"))??
                     } else { None };
                     if !dialog.is_visible() { return Ok(()); }
                     let cfg = accounts::add(&paths.config_file, &spec)?;

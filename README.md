@@ -37,6 +37,19 @@ stay in the configuration file. The Google registration supplied at build time
 remains part of the executable. Mail, indexes, and logs remain separate. Explicit
 `password_cmd` and `token_cmd` settings still work.
 
+## Browser sign-in and diagnostics
+
+For OAuth sign-in, Thurn listens on a random loopback port for up to ten
+minutes. Closing the Sign In dialog cancels the pending callback. If it
+expires, start a new sign-in in Thurn.
+
+By default, Thurn uses account numbers in the log and masks email addresses
+and quoted subjects. Setting `[logging]` `redact = false` allows personal
+details. Thurn still masks HTTP URLs and recognized credential fields and
+omits raw IMAP parser input. Request references help identify repeated
+errors within a profile. Review logs before sharing them. They can still
+contain folder names, local paths and server diagnostics.
+
 ## Connection security
 
 Remote IMAP and SMTP servers require TLS or STARTTLS. Thurn stops if the

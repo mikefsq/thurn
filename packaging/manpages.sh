@@ -40,6 +40,8 @@ Use config.toml and data/ under this directory. The log is written to data/thurn
 .TP
 .B THURN_LOG
 Set the log level to error, warn, info, debug, or trace.
+HTTP URLs and recognized credential fields are masked at every level.
+Review logs for personal information before sharing.
 MAN
 }
 help=$("$BIN/thurn-cli" help)

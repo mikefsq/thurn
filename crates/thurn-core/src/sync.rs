@@ -377,12 +377,12 @@ impl Ctx {
     pub(crate) fn status(&self, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
         log::info!(account = self.acct.name.as_str(); "{msg}");
-        let _ = self.ev.send(Event::Status(format!("{}: {}", self.acct.label(), crate::logging::mask_urls(&msg))));
+        let _ = self.ev.send(Event::Status(format!("{}: {}", self.acct.label(), crate::logging::diagnostic(&msg))));
     }
     pub(crate) fn error(&self, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
         log::error!(account = self.acct.name.as_str(); "{msg}");
-        let _ = self.ev.send(Event::Error(format!("{}: {}", self.acct.label(), crate::logging::mask_urls(&msg))));
+        let _ = self.ev.send(Event::Error(format!("{}: {}", self.acct.label(), crate::logging::diagnostic(&msg))));
     }
     pub(crate) fn send(&self, e: Event) {
         let _ = self.ev.send(e);
@@ -897,15 +897,11 @@ fn watch_events(own: Vec<(std::path::PathBuf, UnboundedSender<Kick>)>) -> Result
     Ok(w)
 }
 
-/// Decode and truncate IMAP parser byte dumps for readable logs.
+/// Parser input may contain entire messages. Keep only a private reference.
 pub(crate) fn brief(e: &anyhow::Error) -> String {
     let full = format!("{e:#}");
-    let Some(start) = full.find("input: [") else { return full };
-    let rest = &full[start + 8..];
-    let Some(end) = rest.find(']') else { return full };
-    let bytes: Vec<u8> = rest[..end].split(',').filter_map(|n| n.trim().parse().ok()).collect();
-    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).replace("\r\n", " ").replace('\r', "").replace('\n', " ");
-    format!("server response the IMAP parser can't read: \"{text}…\"")
+    let Some((_, input)) = full.split_once("input: [") else { return full };
+    format!("Unreadable IMAP response [reference {}]", crate::logging::request_ref(input))
 }
 
 pub(crate) fn backoff(attempt: u32) -> Duration {

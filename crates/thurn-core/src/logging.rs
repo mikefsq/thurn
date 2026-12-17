@@ -1,5 +1,5 @@
 //! Write private rotating logs under the configured state path. THURN_LOG overrides the default
-//! info level. Redact addresses, associated names and quoted text by default.
+//! info level. Credential protection remains active when personal details are enabled.
 
 use crate::Paths;
 use std::io::{Read, Write};
@@ -48,10 +48,24 @@ fn level() -> log::LevelFilter {
 // A private salt keeps request references stable across restarts of this profile.
 static LOG_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 
+fn private_log_file(file: std::fs::File) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(std::io::Error::other("Expected a regular log file without other links"));
+        }
+        crate::store::privacy::restrict(&file, &meta).map_err(std::io::Error::other)?;
+    }
+    Ok(file)
+}
+
 fn load_key(directory: &std::path::Path) -> std::io::Result<[u8; 32]> {
     let path = directory.join("log-key");
     let mut key = [0; 32];
-    match crate::platform::permissions::open_regular(&path) {
+    let read = || crate::platform::permissions::open_regular(&path).and_then(private_log_file);
+    match read() {
         Ok(mut file) => { file.read_exact(&mut key)?; return Ok(key); }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -60,7 +74,7 @@ fn load_key(directory: &std::path::Path) -> std::io::Result<[u8; 32]> {
     match crate::platform::filesystem::publish_new(directory, &path, &key) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            crate::platform::permissions::open_regular(&path)?.read_exact(&mut key)?;
+            read()?.read_exact(&mut key)?;
         }
         Err(e) => return Err(e),
     }
@@ -79,7 +93,7 @@ pub(crate) fn request_ref(value: &str) -> String {
     format!("{:016x}", PROCESS_KEY.hash_one(value))
 }
 
-pub(crate) fn mask_urls(text: &str) -> String {
+fn mask_urls(text: &str) -> String {
     let mut rest = text;
     let mut out = String::with_capacity(text.len());
     while let Some(start) = rest.as_bytes().windows(7).position(|s|
@@ -87,7 +101,7 @@ pub(crate) fn mask_urls(text: &str) -> String {
     {
         out.push_str(&rest[..start]);
         rest = &rest[start..];
-        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`')).unwrap_or(rest.len());
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"')).unwrap_or(rest.len());
         let url = rest[..end].trim_end_matches([')', ']', ',', '.', ';', ':']);
         let host = reqwest::Url::parse(url).ok();
         let provider = match host.as_ref().and_then(|u| u.host_str()) {
@@ -102,12 +116,58 @@ pub(crate) fn mask_urls(text: &str) -> String {
     out
 }
 
+// Keep one physical line per record. Drop the rest of a diagnostic at a
+// credential field: quoted values, commands and cookies may contain spaces.
+pub(crate) fn diagnostic(text: &str) -> String {
+    if text.len() > 16 * 1024 {
+        return format!("[oversized diagnostic {}]", request_ref(text));
+    }
+    let text = text.replace(|c: char| c.is_control() || matches!(c,
+        '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'), " ");
+    let text = mask_urls(&text);
+    // Parser errors can include a complete source line or an IMAP byte dump.
+    let mut end = text.len();
+    for marker in ["TOML parse error", "input: ["] {
+        if let Some(pos) = text.find(marker) {
+            end = end.min(pos + marker.len());
+        }
+    }
+    let lower = text[..end].to_ascii_lowercase();
+    let separator = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-');
+    let mut rest = lower.as_str();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(separator);
+        let (word, tail) = rest.split_at(rest.find(separator).unwrap_or(rest.len()));
+        rest = tail;
+        let key = word.trim_start_matches('-');
+        let sensitive = match key {
+            "bearer" | "basic" | "xoauth2" | "oauthbearer" | "authenticate" =>
+                tail.starts_with([' ', ':', '=']),
+            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+            | "x-api-key" | "api_key" | "apikey" | "api-key" | "password" | "password_cmd"
+            | "password-cmd" | "passwd" | "token" | "token_cmd" | "token-cmd" | "secret"
+            | "access_token" | "refresh_token" | "id_token" | "client_secret" | "client-secret"
+            | "access-token" | "refresh-token" | "code_verifier" | "code_challenge" | "api_token"
+            | "accesstoken" | "refreshtoken" | "clientsecret" | "idtoken" | "codeverifier"
+            | "code" | "state" | "login_hint" | "error_description" | "assertion" | "client_assertion" =>
+                tail.trim_start_matches([' ', '"', '\'', '\\']).starts_with([':', '='])
+                    || (word.starts_with("--") && tail.starts_with(' ')),
+            _ => false,
+        };
+        if sensitive {
+            end = lower.len() - tail.len();
+            break;
+        }
+    }
+    if end == text.len() { text } else { format!("{} [redacted]", &text[..end]) }
+}
+
 /// Mask addresses, preceding display names and curly-quoted subjects or event titles in log
 /// output.
 pub fn redact(line: &str) -> String {
-    let line = mask_urls(line);
+    let line = diagnostic(line);
     let c: Vec<char> = line.chars().collect();
-    let local = |x: char| x.is_alphanumeric() || "._%+-'".contains(x);
+    let local = |x: char| x.is_alphanumeric() || "._%+-'!#$&*=/^{}|`~?".contains(x);
     let host = |x: char| x.is_alphanumeric() || ".-".contains(x);
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
@@ -127,7 +187,7 @@ pub fn redact(line: &str) -> String {
             }
             let domain: String = c[i + 1..end].iter().collect();
             let domain = domain.trim_end_matches(['.', '-']);
-            if start > 0 && domain.contains('.') {
+            if start > 0 && !domain.is_empty() {
                 for _ in 0..start {
                     out.pop();
                 }
@@ -183,8 +243,8 @@ struct FileLog {
 fn record_text(message: String, account: Option<&str>, private: bool, accounts: &Mutex<Vec<String>>) -> String {
     if !private {
         return match account {
-            Some(name) => format!("{name}: {message}"),
-            None => message,
+            Some(name) => diagnostic(&format!("{name}: {message}")),
+            None => diagnostic(&message),
         };
     }
     let text = redact(&message);
@@ -198,7 +258,7 @@ fn record_text(message: String, account: Option<&str>, private: bool, accounts: 
 }
 
 fn open(path: &PathBuf) -> std::io::Result<std::fs::File> {
-    crate::platform::permissions::private_file().create(true).append(true).open(path)
+    private_log_file(crate::platform::permissions::private_file().create(true).append(true).open(path)?)
 }
 
 impl log::Log for FileLog {
@@ -214,7 +274,7 @@ impl log::Log for FileLog {
         }
         let account = r.key_values().get(log::kv::Key::from_str("account")).and_then(|v| v.to_borrowed_str());
         let text = record_text(r.args().to_string(), account, REDACT.load(Ordering::Relaxed), &self.accounts);
-        let line = format!("{} {:<5} {}: {}\n", jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f"), r.level(), r.target(), text);
+        let line = format!("{} {:<5} {}: {}\n", jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f"), r.level(), diagnostic(r.target()), text);
         let Ok(mut g) = self.out.lock() else { return };
         if g.1 + line.len() as u64 > MAX {
             let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
@@ -239,6 +299,10 @@ pub fn init(paths: &Paths) -> std::io::Result<PathBuf> {
     let path = paths.log();
     if let Some(dir) = path.parent() {
         crate::platform::permissions::private_dir().recursive(true).create(dir)?;
+        #[cfg(unix)]
+        crate::store::privacy::directory(dir).map_err(std::io::Error::other)?;
+        #[cfg(windows)]
+        crate::platform::permissions::profile(dir)?;
     }
     if let Some(dir) = path.parent() && let Ok(key) = load_key(dir) {
         let _ = LOG_KEY.set(key);
@@ -271,8 +335,11 @@ pub fn init(paths: &Paths) -> std::io::Result<PathBuf> {
         // Record panics before chaining the default hook because the TUI hides stderr.
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let bt = std::backtrace::Backtrace::force_capture();
-            log::error!(target: "thurn::panic", "{info}\n{bt}");
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let bt = &bt[..bt.floor_char_boundary(bt.len().min(12 * 1024))];
+            // A panic payload may contain a message body or configuration.
+            let at = info.location().map(|l| l.to_string()).unwrap_or_default();
+            log::error!(target: "thurn::panic", "panic at {at} {bt}");
             log::logger().flush();
             previous(info);
         }));
@@ -313,6 +380,97 @@ mod tests {
         assert_eq!(redact("rule Bills: “Invoice 42 from ACME”: move to Bills"), "rule Bills: “***”: move to Bills");
         assert_eq!(redact("sent to bob.smith+x@mail.example.com from Alice Smith <alice@example.org>"), "sent to *** from *** <***>");
         assert_eq!(redact("work: imap.example.com:993 connected"), "work: imap.example.com:993 connected");
-        assert_eq!(redact("user@localhost"), "user@localhost");
+        assert_eq!(redact("user@localhost"), "***");
+    }
+
+    #[test]
+    fn credentials_never_depend_on_personal_detail_preferences() {
+        let accounts = std::sync::Mutex::new(Vec::new());
+        for private in [true, false] {
+            for raw in [
+                "Authorization: Bearer private-value",
+                "Proxy-Authorization: Basic private-value",
+                "Cookie: session=private-value",
+                "Set-Cookie: session=private-value",
+                "rejected bEaReR\tprivate-value",
+                "échec: Basic private-value",
+                "AUTHENTICATE XOAUTH2 private-value",
+                r#"{"refresh_token": "private-value"}"#,
+                r#"{"accessToken":"private-value"}"#,
+                "client_secret = 'private-value with spaces'",
+                "password_cmd = \"echo private-value\"",
+                "Token { token: Some(\"private-value\") }",
+                "command --password private-value",
+                "/?code=private-value&state=s",
+                "state=private-value&error=access_denied",
+                "code_verifier=private-value",
+                "TOML parse error at line 3\n3 | private-value",
+                "https://server.example.org/stuff/private-value?sign=private-value",
+                "https://user:private-value@graph.microsoft.com/path",
+                "https://host.example.org/search?filter='private-value'",
+            ] {
+                let output = super::record_text(raw.into(), Some("account"), private, &accounts);
+                assert!(!output.contains("private-value"), "{output}");
+            }
+        }
+        assert_eq!(super::diagnostic("token request failed: invalid_grant: AADSTS65001"),
+                   "token request failed: invalid_grant: AADSTS65001");
+    }
+
+    #[test]
+    fn log_records_stay_on_one_line_and_exclude_raw_input() {
+        use log::Log;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thurn.log");
+        let logger = super::FileLog {
+            out: std::sync::Mutex::new((super::open(&path).unwrap(), super::MAX)),
+            path: path.clone(), accounts: Default::default(),
+        };
+        logger.log(&log::Record::builder().target("thurn\r\nspoof").level(log::Level::Error)
+            .args(format_args!("failure\r\n\u{202e}bogus\u{2028}\x1b[31m Authorization: Bearer private-value")).build());
+        logger.flush();
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(path.with_extension("log.1").exists());
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains("failure") && !log.contains("private-value"));
+        assert!(!log.trim_end().contains(['\r','\n','\u{202e}','\u{2028}','\x1b']));
+        let parser = crate::sync::brief(&anyhow::anyhow!("input: [65, 66, 67]"));
+        assert!(parser.contains("reference") && !parser.contains("ABC") && !parser.contains("65, 66"));
+        let large = super::diagnostic(&"x".repeat(20000));
+        assert!(large.len() < 100 && large.contains("oversized"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logs_and_keys_reject_links_before_changing_permissions() -> std::io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("thurn.log");
+        let key = dir.path().join("log-key");
+        let other = dir.path().join("other");
+        std::fs::write(&other, [42; 32])?;
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::hard_link(&other, &path)?;
+        std::fs::hard_link(&other, &key)?;
+        assert!(super::open(&path).is_err());
+        assert!(super::load_key(dir.path()).is_err());
+        assert_eq!(std::fs::metadata(&other)?.permissions().mode() & 0o777, 0o644);
+        for p in [&key, &path] {
+            std::fs::remove_file(p)?;
+            symlink(&other, p)?;
+        }
+        assert!(super::open(&path).is_err());
+        assert!(super::load_key(dir.path()).is_err());
+        for p in [&key, &path] {
+            std::fs::remove_file(p)?;
+            std::fs::write(p, [1;32])?;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644))?;
+        }
+        super::open(&path)?;
+        super::load_key(dir.path())?;
+        for p in [&key, &path] {
+            assert_eq!(std::fs::metadata(p)?.permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
     }
 }

@@ -108,7 +108,8 @@ odd = [p for p in files if b"odd one" in open(p, "rb").read()]
 check(len(files) == 120 and odd, f"all bodies downloaded, the odd one whole ({len(files)} files)")
 check("UID 60: structure unreadable" in log and log.count("downloading it whole") == 1,
       "only the bad message is downloaded whole (the rest still leave attachments on the server)")
-check("can't read: \"* 60 FETCH" in log, "the log shows the server's response as text")
+check("Unreadable IMAP response [reference " in log and "* 60 FETCH" not in log and "NextPart_1623449011576" not in log,
+      "IMAP diagnostics retain a reference without the server response")
 code, out = run("search", "unique-q61")
 check("q 61" in out, "messages after the bad one are searchable")
 

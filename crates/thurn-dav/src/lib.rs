@@ -667,7 +667,7 @@ fn check(r: &Reply) -> Result<()> {
         401 => bail!("the server refused the sign-in ({}): check the user name and app password", r.url),
         403 => bail!("not allowed: {}", r.url),
         404 => bail!("not found: {}", r.url),
-        s => bail!("{} {s}: {}", r.url, r.body.chars().take(300).collect::<String>()),
+        _ => bail!("{}: DAV request failed ({})", r.url, r.status),
     }
 }
 

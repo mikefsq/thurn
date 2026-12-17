@@ -314,7 +314,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         }
     }
     let checked = spec.jmap_calendars && !args.has("no-test") && (spec.oauth.is_none() || interactive());
-    let grant = if checked { accounts::check_new_jmap_calendar(paths, &spec)? } else { None };
+    let grant = if checked { accounts::check_new_jmap_calendar(paths, &spec, Default::default())? } else { None };
     let cfg = accounts::add(&paths.config_file, &spec)?;
     println!("Added account {:?} to {}", spec.name, paths.config_file.display());
     let acct = cfg.account(cfg.account_key(&spec.name)?)?;

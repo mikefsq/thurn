@@ -181,8 +181,10 @@ impl Graph {
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                let msg = v["error"]["message"].as_str().unwrap_or(&text);
-                return Err(http_error(&method, url, status, msg));
+                // Error descriptions and proxy pages can echo private request data.
+                let code = v["error"]["code"].as_str().filter(|s| s.len() <= 80
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')));
+                return Err(http_error(&method, url, status, code.unwrap_or_default()));
             }
             return Ok(resp);
         }
