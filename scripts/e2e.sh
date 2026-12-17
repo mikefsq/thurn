@@ -1,18 +1,19 @@
 #!/bin/sh
 # Run end-to-end tests against local servers, reseeding mailboxes as needed.
-set -e
+# THURN_TEST_CLI is production. THURN_FIXTURE_CLI uses --features graph-fixture
+# --target-dir target/fixture. Build missing slots and verify both before seeding.
+set -eu
 cd "$(dirname "$0")/.."
 case "$#" in
-    0) profile=dev; output_dir=debug ;;
+    0) profile=dev ;;
     1) [ "$1" = --release ] || { echo "Usage: $0 [--release]" >&2; exit 2; }
-       profile=release; output_dir=release ;;
+       profile=release ;;
     *) echo "Usage: $0 [--release]" >&2; exit 2 ;;
 esac
-if [ "$profile" = release ] || [ -z "${THURN_TEST_CLI:-}" ]; then
-    cargo build --locked -p thurn --profile "$profile"
-    target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-    export THURN_TEST_CLI="$target_dir/$output_dir/thurn-cli"
-fi
+assignments=$(python3 -I scripts/fixture.py env --profile "$profile")
+eval "$assignments"
+export THURN_TEST_CLI THURN_FIXTURE_CLI
+python3 -I scripts/test_fixture.py
 python3 -I -u scripts/e2e_attachment_scan.py
 python3 -I -u scripts/e2e_local_archive.py
 python3 -I -u scripts/e2e_local_pim.py

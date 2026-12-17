@@ -48,7 +48,7 @@ impl Calendar {
 }
 
 /// One stored calendar object (an event series with its exceptions).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub id: i64,
     pub calendar: i64,

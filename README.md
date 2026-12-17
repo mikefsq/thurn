@@ -183,3 +183,21 @@ Run the script again after updating the source to rebuild and replace the
 installed files. It preserves your mail settings and default applications.
 `--prefix /path/to/prefix` selects a different installation location; custom
 prefixes may need additional desktop and manpage search-path configuration.
+
+### Testing Graph locally
+
+Run `cargo test --locked --workspace` with the default features. The full
+`scripts/e2e.sh [--release]` suite uses disposable test servers and reseeds
+their mailboxes. It builds and verifies two programs before running any tests.
+Set `THURN_TEST_CLI` to reuse an ordinary CLI and `THURN_FIXTURE_CLI` to reuse
+a Graph test CLI. Both paths are checked even with `--release`.
+
+To run the Graph mail test alone, use
+
+```sh
+cargo build --locked -p thurn --features graph-fixture --target-dir target/fixture
+THURN_FIXTURE_CLI=target/fixture/debug/thurn-cli python3 -I scripts/e2e_graph_mail.py
+```
+
+The runner supplies a temporary profile, loopback URL and test token.
+Distribution builds refuse Graph test overrides.

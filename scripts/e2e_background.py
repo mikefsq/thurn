@@ -1,6 +1,7 @@
 """Test a Linux desktop build with a private D-Bus and a loopback Graph server.
 
 Run with python3 -I scripts/e2e_background.py [--release] [--gtk-tests] [--profile SECONDS].
+Builds both programs with --features graph-fixture --target-dir target/fixture.
 Only the disposable Thurn process sees the simulated desktop and power events.
 """
 import argparse
@@ -26,7 +27,8 @@ from gi.repository import GLib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from e2e_graph_mail import Mailbox, message
 from profile_thurn import sample, TICKS
-from test_paths import ROOT
+import fixture
+from fixture import ROOT
 
 # No activation of desktop portals, real keyrings or system daemons.
 BUS = """<busconfig>
@@ -140,7 +142,7 @@ graph_inbox_interval = "2s"
 """
 
 
-def run(args, home, server, address):
+def run(args, home, server, address, cli):
     DBusGMainLoop(set_as_default=True)
     bus = dbus.bus.BusConnection(address)
     names = [dbus.service.BusName(n, bus, do_not_queue=True)
@@ -149,13 +151,11 @@ def run(args, home, server, address):
     power = Power(bus, "/org/freedesktop/login1")
     watcher = Watcher(bus, "/StatusNotifierWatcher")
     notifications = Notifications(bus)
-    bindir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / ("release" if args.release else "debug")
-    gui, cli = bindir / "thurn", bindir / "thurn-cli"
-    env = dict(os.environ, THURN_HOME=str(home), THURN_KEYRING="0", GTK_A11Y="none",
+    gui = cli.with_name("thurn")
+    env = fixture.environment(home, server.server_port, GTK_A11Y="none",
                XDG_CONFIG_HOME=str(home/"config"), XDG_DATA_HOME=str(home/"share"),
                DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
-               GIO_USE_NETWORK_MONITOR="networkmanager", GIO_USE_NOTIFICATION_BACKEND="fdo",
-               THURN_GRAPH_TOKEN="fixture", THURN_GRAPH_URL=f"http://127.0.0.1:{server.server_port}/v1.0")
+               GIO_USE_NETWORK_MONITOR="networkmanager", GIO_USE_NOTIFICATION_BACKEND="fdo")
 
     def command(*argv):
         subprocess.run(argv, env=env, check=True, timeout=10, stdin=subprocess.DEVNULL)
@@ -367,15 +367,16 @@ END:VCALENDAR
         bus.close()
 
 
-def gtk_tests(home, address):
+def gtk_tests(home, address, profile):
     """Run each display test in its own process, including WebKit teardown."""
-    build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run",
+    build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run", *fixture.OPTIONS, "--profile", profile,
                             "--message-format=json-render-diagnostics"], cwd=ROOT,
                            check=True, stdout=subprocess.PIPE, text=True)
     binary, = (msg["executable"] for msg in map(json.loads, build.stdout.splitlines())
                if msg.get("executable") and msg["target"]["name"] == "thurn"
                and msg["profile"]["test"])
     tests = [
+        "reader::tests::rapid_preview_changes_keep_latest_body_and_scan_gate",
         "background::tests::background_windows_and_settings",
         "live::tests::live_theme_preserves_open_message",
         "live::tests::cached_html_keeps_previous_frame_and_header_until_ready",
@@ -404,7 +405,9 @@ def main():
     args = parser.parse_args()
     if args.profile < 0 or not __debug__:
         parser.error("Use a nonnegative profile duration and run Python with assertions enabled")
-    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Inbox) as server:
+    profile = "release" if args.release else "dev"
+    cli = fixture.build(profile, gui=True)
+    with fixture.fixture_profile() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Inbox) as server:
         home = Path(tmp)
         server.reads, server.mail = [], []
         Thread(target=server.serve_forever, daemon=True).start()
@@ -415,9 +418,9 @@ def main():
             try:
                 address = daemon.stdout.readline().strip()
                 assert address.startswith("unix:")
-                run(args, home, server, address)
+                run(args, home, server, address, cli)
                 if args.gtk_tests:
-                    gtk_tests(home, address)
+                    gtk_tests(home, address, profile)
             finally:
                 daemon.terminate()
                 server.shutdown()

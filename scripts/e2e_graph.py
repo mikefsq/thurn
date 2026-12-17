@@ -3,12 +3,16 @@ calendars, Windows time zones, recurrence exceptions, and Exchange meeting repli
 Verify that invitations to another identity retain that identity when answered.
 Send mail through Graph: when set up for it, and when Microsoft refuses SMTP.
 
-Usage: python3 -I -u scripts/e2e_graph.py
+Usage: python3 -I -u scripts/e2e_graph.py. Uses THURN_FIXTURE_CLI or builds
+with --features graph-fixture --target-dir target/fixture.
 """
-import imaplib, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time, urllib.request
+import imaplib, json, os, socket, socketserver, subprocess, sys, threading, time, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import ROOT, CLI as THURN
+import fixture
+from fixture import ROOT
+
+THURN = fixture.fixture_cli()
 
 MAILPIT = "http://127.0.0.1:31080/api/v1"
 failures = 0
@@ -44,7 +48,8 @@ def mailpit(path, method="GET"):
     return json.loads(b) if b[:1] in (b"{", b"[") else b.decode()
 
 
-home = tempfile.mkdtemp(prefix="thurn-graph-")
+profile = fixture.fixture_profile()
+home = profile.name
 
 
 class RefusingSmtp(socketserver.StreamRequestHandler):
@@ -72,7 +77,7 @@ threading.Thread(target=stub.serve_forever, daemon=True).start()
 
 def compose(account, **edits):
     """Write and send a message with the test editor (answers y to Send)."""
-    env = dict(os.environ, THURN_HOME=home, TZ="UTC", THURN_GRAPH_URL=GRAPH + "/v1.0", THURN_GRAPH_TOKEN="test-token",
+    env = fixture.environment(home, port, "test-token", TZ="UTC",
                EDITOR=f"{sys.executable} -I {os.path.join(ROOT, 'scripts/fake_editor.py')}", **{f"FAKE_{k.upper()}": v for k, v in edits.items()})
     env.pop("VISUAL", None)
     p = subprocess.run([THURN, "compose", account], env=env, input="y\n", capture_output=True, text=True, timeout=120)
@@ -81,7 +86,7 @@ def compose(account, **edits):
 
 
 def run(*args):
-    env = dict(os.environ, THURN_HOME=home, TZ="UTC", THURN_GRAPH_URL=GRAPH + "/v1.0", THURN_GRAPH_TOKEN="test-token")
+    env = fixture.environment(home, port, "test-token", TZ="UTC")
     p = subprocess.run([THURN, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
     return p.returncode, (p.stdout + p.stderr).strip()
 
@@ -327,6 +332,6 @@ check("CalDAV" not in out and "CardDAV" not in out and ".well-known" not in out,
 
 stub.shutdown()
 fake.terminate()
-shutil.rmtree(home)
+profile.cleanup()
 print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
 sys.exit(1 if failures else 0)

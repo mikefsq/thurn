@@ -566,7 +566,7 @@ pub async fn graph_send_token(acct: &Account, paths: &Paths) -> Result<String> {
 }
 
 async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str>, what: &'static str) -> Result<String> {
-    if let Ok(t) = std::env::var("THURN_GRAPH_TOKEN") {
+    if let Some(t) = crate::graph_contacts::fixture_token()? {
         return Ok(t);
     }
     let acct = acct.clone();
@@ -673,6 +673,56 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
 mod http_tests {
     use super::*;
     use std::io::{BufReader, Write};
+
+    #[test]
+    fn graph_overrides_precede_credential_io() -> Result<()> {
+        // Each case needs a fresh process for the immutable endpoint. Poll with no Tokio
+        // runtime: entering the blocking token loader (file/keyring/vault/refresh) would panic.
+        const CASE: &str = "THURN_TEST_GRAPH_CASE";
+        let Ok(case) = std::env::var(CASE) else {
+            let home = tempfile::tempdir()?;
+            std::fs::write(home.path().join(".thurn-fixture-profile"), [])?;
+            for case in ["url", "token", "both"] {
+                let mut cmd = std::process::Command::new(std::env::current_exe()?);
+                cmd.args(["--exact", "oauth::http_tests::graph_overrides_precede_credential_io"])
+                    .env(CASE, case).env("THURN_HOME", home.path())
+                    .env_remove("THURN_GRAPH_URL").env_remove("THURN_GRAPH_TOKEN");
+                if case != "token" { cmd.env("THURN_GRAPH_URL", "http://localhost:8888/v1.0"); }
+                if case != "url" { cmd.env("THURN_GRAPH_TOKEN", "test-only"); }
+                let run = cmd.output()?;
+                assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+            }
+            return Ok(());
+        };
+        let cfg: crate::config::Config = toml::from_str(r#"
+            [[account]]
+            name = "test"
+            [[account.identity]]
+            address = "me@example.test"
+            [account.graph]
+            receive = true
+            [account.auth]
+            method = "oauth2"
+            provider = "microsoft"
+            client_id = "test-client"
+        "#)?;
+        let acct = &cfg.accounts[0];
+        let paths = Paths::discover()?;
+        fn immediate<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
+            use std::task::{Context, Poll, Waker};
+            match std::pin::pin!(f).poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(r) => r, Poll::Pending => panic!("unexpected credential I/O"),
+            }
+        }
+        let valid = cfg!(feature = "graph-fixture") && case == "both";
+        for result in [immediate(graph_token(acct, &paths)), immediate(graph_mail_token(acct, &paths)),
+                       immediate(graph_send_token(acct, &paths)), immediate(access_token(acct, &paths))] {
+            if valid { assert_eq!(result?, "test-only"); } else { assert!(result.is_err()); }
+        }
+        assert_eq!(crate::graph_contacts::Graph::new("unused".into()).is_ok(), valid);
+        assert_eq!(immediate(crate::graph_contacts::Graph::for_mail(acct, &paths)).is_ok(), valid);
+        Ok(())
+    }
 
     fn endpoint(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<(String, String)>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

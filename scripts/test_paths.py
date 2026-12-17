@@ -1,9 +1,9 @@
 """Paths shared by the standalone end-to-end scenarios."""
 import os
 from pathlib import Path
+from fixture import ROOT, require
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = Path(os.environ.get("THURN_TEST_CLI") or ROOT / "target/debug/thurn-cli").resolve()
+CLI = require(Path(os.environ.get("THURN_TEST_CLI", ROOT / "target/debug/thurn-cli")).resolve(), "production", version=True)
 CACHE = Path(os.environ.get("THURN_TESTSERVER_DIR") or Path.home() / ".cache/thurn-testserver").resolve()
 
 # Isolated account tests use a password command without a desktop keyring.

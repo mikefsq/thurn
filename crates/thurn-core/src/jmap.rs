@@ -1908,7 +1908,8 @@ mod submission_tests {
         let task = tokio::spawn(async move {
             for _ in 0..2 {
                 let (mut sock, _) = server.accept().await?;
-                sock.read(&mut [0; 4096]).await?;
+                let n = sock.read(&mut [0; 4096]).await?;
+                assert!(n > 0, "client closed before sending a request");
                 sock.write_all(response.as_bytes()).await?;
             }
             std::io::Result::Ok(())

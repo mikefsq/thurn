@@ -188,12 +188,16 @@ fn run() -> Result<()> {
     #[cfg(unix)]
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V")) {
+        for line in thurn_core::build::version("thurn-cli").lines() { println!("{line}"); }
+        return Ok(());
+    }
     let paths = Paths::discover()?;
     if let Err(e) = thurn_core::logging::init(&paths) {
         eprintln!("thurn: no log file ({e})");
     }
     log::info!("thurn-cli {} started: {}", thurn_core::build::describe(), args.first().map(String::as_str).unwrap_or("tui"));
-    if !matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h")) {
+    if !matches!(args.first().map(String::as_str), Some("paths" | "help" | "--help" | "-h")) {
         #[cfg(unix)]
         if args.first().is_none_or(|cmd| cmd != "db") {
             thurn_core::store::privacy::prepare(&paths)?;
@@ -220,13 +224,13 @@ fn run() -> Result<()> {
     }
     // Recover before anything can read the previous account or start syncing.
     // Diagnostics and database maintenance must never publish filesystem changes.
-    if !matches!(args.first().map(String::as_str), Some("db" | "version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h"))
+    if !matches!(args.first().map(String::as_str), Some("db" | "paths" | "help" | "--help" | "-h"))
         && let Some(message) = thurn_core::store::verify::recover(&paths)?
     {
         eprintln!("{message}");
     }
     // Warn about plaintext passwords unless warnings are disabled in the account configuration.
-    if !matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h"))
+    if !matches!(args.first().map(String::as_str), Some("paths" | "help" | "--help" | "-h"))
         && let Ok(text) = std::fs::read_to_string(&paths.config_file)
         && let Ok(cfg) = toml::from_str::<Config>(&text)
         && cfg.security.warn_plain_passwords()
@@ -611,14 +615,6 @@ fn run() -> Result<()> {
                     println!("{:>3}  {:<40} {:<30} {} KB{note}{restriction}", n + 1, a.name, a.content_type, a.size.div_ceil(1024));
                 }
             }
-            Ok(())
-        }
-        Some("version" | "--version" | "-V") => {
-            println!("thurn-cli {}", thurn_core::build::VERSION);
-            println!("  commit  {}", thurn_core::build::HASH);
-            println!("  tag     {}", thurn_core::build::TAG);
-            println!("  branch  {}", thurn_core::build::BRANCH);
-            println!("  built   {}", thurn_core::build::DATE);
             Ok(())
         }
         Some("account") if args.get(1).map(String::as_str) == Some("keyring") => {

@@ -192,6 +192,8 @@ def main(prefix, app):
             if path.is_file() and path.name.upper().startswith(('COPYING', 'LICENSE', 'NOTICE', 'COPYRIGHT')):
                 shutil.copyfile(path, licenses / f'{keg.parent.name}-{path.name}')
     (licenses / 'dependencies.txt').write_text(''.join(f'{p.parent.name} {p.name}\n' for p in sorted(kegs)))
+    subprocess.run([sys.executable, '-I', ROOT / 'scripts/fixture.py', 'check', '--expect', 'production',
+                    contents / 'MacOS/thurn', helpers / 'thurn-cli'], check=True)
     check(contents)
 
 

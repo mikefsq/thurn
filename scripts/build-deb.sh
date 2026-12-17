@@ -116,6 +116,12 @@ docker run --rm \
             "$DEBVER" "$THURN_GIT_HASH" "$THURN_GIT_BRANCH" "$THURN_GIT_TAG" "$(date -R)" > packaging/debian/changelog
         cargo deb --no-build --locked -p thurn-gui --deb-version "$DEBVER" -o /out
         cargo deb --no-build --locked -p thurn --deb-version "$DEBVER" -o /out
+        # cargo-deb strips its own copies. Verify the actual package contents.
+        stage=$(mktemp -d)
+        dpkg-deb -x /out/thurn_*.deb "$stage/gui"
+        dpkg-deb -x /out/thurn-cli_*.deb "$stage/cli"
+        python3 -I scripts/fixture.py check --expect production "$stage/gui/usr/bin/thurn" "$stage/cli/usr/bin/thurn-cli"
+        rm -rf "$stage"
         lintian --fail-on error --no-tag-display-limit --suppress-tags appstream-metadata-validation-failed /out/*.deb
         chown "$HOST_UID:$HOST_GID" /out/*.deb
         ls -l /out
@@ -125,6 +131,8 @@ if [ "$compile_only" = yes ]; then
 fi
 # Test the same source snapshot with the host's mail and crypto services.
 if [ "$run_e2e" = yes ]; then
+    # The container's /target link cannot host the separate fixture build on the host.
+    if [ -L "$SRC/target" ]; then unlink "$SRC/target"; fi
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" "$SRC/scripts/e2e.sh" --release
 fi
 cp "$WORK/packages/"*.deb "$OUT/"

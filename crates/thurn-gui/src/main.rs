@@ -4039,6 +4039,11 @@ fn wait_for_exit(pid: u32) -> std::io::Result<()> {
 }
 
 fn main() -> glib::ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", thurn_core::build::version("thurn"));
+        return glib::ExitCode::SUCCESS;
+    }
     #[cfg(all(windows, has_html_view))]
     let _apartment = htmlview::init();
     #[cfg(windows)]
@@ -4069,15 +4074,6 @@ fn main() -> glib::ExitCode {
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         // SAFETY: This runs before any threads start.
         unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
-    }
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("thurn {}", thurn_core::build::VERSION);
-        println!("  commit  {}", thurn_core::build::HASH);
-        println!("  tag     {}", thurn_core::build::TAG);
-        println!("  branch  {}", thurn_core::build::BRANCH);
-        println!("  built   {}", thurn_core::build::DATE);
-        return glib::ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--register") {
         return match register() {

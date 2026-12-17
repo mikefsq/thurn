@@ -3,7 +3,7 @@ ARG BASE_IMAGE=debian:trixie
 FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential pkg-config curl ca-certificates git dpkg-dev lintian mold \
+        build-essential python3 pkg-config curl ca-certificates git dpkg-dev lintian mold \
         libgtk-4-dev libwebkitgtk-6.0-dev libgpgme-dev libical-dev libclang-dev clang \
     && rm -rf /var/lib/apt/lists/*
 # The workspace requires a newer compiler than Debian 13 provides.

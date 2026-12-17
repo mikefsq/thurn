@@ -225,7 +225,10 @@ impl Request {
         let visible = msg.as_ref().filter(|_| !sealed);
         self.check()?;
         let invite = visible.and_then(|m| {
-            let invite = invite::parsed_calendar_part(m, &self.account, true)?;
+            let mut invite = invite::parsed_calendar_part(m, &self.account, true)?;
+            if self.file.is_none() && let invite::InvitationPreview::Complete(inv) = &mut invite {
+                inv.check_message(&self.cfg, &store, self.row.id);
+            }
             let end = m.parts.first()?.raw_body_offset() as usize;
             Some((invite, mime.raw().get(..end)?.to_vec()))
         });
@@ -683,6 +686,13 @@ virus="auto"
         assert!(window.get_visible() && shows_saved_title(window.upcast_ref()));
         assert_eq!(g.store.events(Some(id)).unwrap().len(), 1);
         window.close();
+        for method in ["CANCEL", "REPLY"] {
+            event.method = method.into();
+            g.set_invite(p, Some("test".into()), Some((invite::InvitationPreview::Complete(event.clone()), vec![])));
+            let note = row.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            assert!(note.text().contains("Saved title") && note.text().contains("original message"));
+            assert!(!action.get_visible() && !row.get_visible());
+        }
         event.summary = "Second".into();
         g.set_invite(p, Some("test".into()), Some((invite::InvitationPreview::Incomplete(event), vec![])));
         g.refresh_invitations();

@@ -165,8 +165,8 @@ pub fn server_url(base: &str) -> Result<Url> {
 pub fn service_http(base: &Url) -> Result<reqwest::ClientBuilder> {
     require_https(base)?;
     let builder = reqwest::Client::builder();
-    Ok(if base.scheme() == "http" {
-        builder.no_proxy().resolve_to_addrs("localhost", &[
+    Ok(if base.host_str().is_some_and(loopback_host) {
+        builder.https_only(base.scheme() == "https").no_proxy().resolve_to_addrs("localhost", &[
             ([127, 0, 0, 1], 0).into(), ([0, 0, 0, 0, 0, 0, 0, 1], 0).into(),
         ])
     } else {

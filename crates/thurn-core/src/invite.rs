@@ -8,7 +8,7 @@ use crate::calendar_activity::{self as activity, Record};
 use crate::compose::{Addr, Built};
 use crate::config::Config;
 use mail_parser::MimeHeaders;
-use crate::store::Store;
+use crate::store::{Store, InviteSource};
 use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp};
 use crate::calendar::CalendarTime;
@@ -68,6 +68,9 @@ pub struct Busy {
 
 #[derive(Clone, Debug)]
 pub struct Invite {
+    // Only complete calendar parts in stored mail can authorize a change.
+    part: Option<InviteSource>,
+    checked: Option<Result<(i64, Source), String>>,
     pub receiving_account: String,
     pub sender: Option<String>,
     /// REQUEST, REPLY, CANCEL, PUBLISH, …
@@ -116,7 +119,7 @@ pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str,
         inv
     };
     let mut incomplete = None;
-    for part in &msg.parts {
+    for (index, part) in msg.parts.iter().enumerate() {
         let is_cal = part.is_content_type("text", "calendar")
             || part.is_content_type("application", "ics")
             || part.attachment_name().is_some_and(|n| n.to_ascii_lowercase().ends_with(".ics"));
@@ -124,7 +127,13 @@ pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str,
             continue;
         }
         let text = String::from_utf8_lossy(part.contents());
-        if let Some(inv) = parse(&text) {
+        if let Some(mut inv) = parse(&text) {
+            if matches!(inv.method.as_str(), "REPLY" | "CANCEL") {
+                inv.part = msg.message_id().map(|mid| InviteSource {
+                    account: receiving_account.to_owned(), message_id: mid.into(),
+                    part: index, sha256: crate::store::digest(part.contents()),
+                });
+            }
             return Some(InvitationPreview::Complete(identify(inv)));
         }
         if allow_preview && incomplete.is_none() {
@@ -155,6 +164,7 @@ pub fn parse(text: &str) -> Option<Invite> {
         calendar::occurrences(std::slice::from_ref(&obj), from, to).into_iter().find(|o| o.uid == ev.text("UID"))
     });
     Some(Invite {
+        part: None, checked: None,
         receiving_account: String::new(),
         sender: None,
         method: root.text("METHOD").to_ascii_uppercase(),
@@ -245,13 +255,14 @@ pub fn can_update(inv: &Invite, cal: &Calendar, object: &Object) -> bool {
     !cal.readonly && !crate::graph_calendar::is_graph(cal) && current_revision(inv, object, true).unwrap_or(false)
 }
 
-fn selected_event(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64) -> Result<(Object, Calendar)> {
-    let store = Store::open(paths)?;
-    let mut matches = existing(cfg, &store, &inv.receiving_account, &inv.uid)?.into_iter().filter(|(_, c)| c.id == calendar);
-    let entry = matches.next().context("Event not found in the selected calendar")?;
-    anyhow::ensure!(matches.next().is_none(), "Multiple objects in this calendar have the same UID");
-    validate_events(inv, &entry.0)?;
-    Ok(entry)
+fn selected_event(cfg: &Config, store: &Store, inv: &Invite, calendar: i64) -> Result<(Object, Calendar)> {
+    let cal = calendar::visible_calendars(store, cfg)?.into_iter().find(|c| c.id == calendar && eligible(cfg, c, &inv.receiving_account))
+        .context("Select a writable calendar associated with the receiving account")?;
+    let mut events = copies(store, &cal, &inv.uid)?;
+    let event = events.pop().context("Event not found in the selected calendar")?;
+    anyhow::ensure!(events.is_empty(), "Multiple objects in this calendar have the same UID");
+    validate_events(inv, &event)?;
+    Ok((event, cal))
 }
 
 fn validate_events(inv: &Invite, object: &Object) -> Result<()> {
@@ -345,8 +356,7 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
             "This calendar changed. Check the invitation again.");
     }
     if let Save::Automatic(_, verified) = save {
-        anyhow::ensure!(matches.len() == 1 && matched.as_ref().is_some_and(|(o, _)|
-            o.id == verified.id && o.url == verified.url && o.etag == verified.etag && o.ical == verified.ical),
+        anyhow::ensure!(matches.len() == 1 && matched.as_ref().is_some_and(|(o, _)| o == verified),
             "The event changed during auto-apply. Retry after sync.");
     }
     if let Some((object, _)) = &matched {
@@ -749,11 +759,55 @@ fn html_of(text: &str) -> String {
     out + "</body></html>"
 }
 
-/// Apply the attendee's reply to the organizer's stored event.
-pub async fn apply_reply(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64) -> Result<String> {
-    let sender = inv.sender.as_deref().context("The reply must have one From address")?;
-    let (o, c) = selected_event(cfg, paths, inv, calendar)?;
-    let done = apply_reply_as(cfg, paths, inv, sender, &o, &c).await?;
+impl Invite {
+    /// Called by the reader worker, never for an external file.
+    pub fn check_message(&mut self, cfg: &Config, store: &Store, row: i64) {
+        if matches!(self.method.as_str(), "CANCEL" | "REPLY") {
+            self.checked = Some(self.verify_selected(cfg, store, row).map(|source| (row, source)).map_err(|e| e.to_string()));
+        }
+    }
+
+    fn verify_selected(&self, cfg: &Config, store: &Store, row: i64) -> Result<Source, SourceError> {
+        let src = self.part.as_ref().ok_or("Missing complete invitation or Message-ID")?;
+        if src.account != self.receiving_account || store.account_of(row).map_err(retry)?.as_ref() != Some(&src.account) {
+            return Err("The receiving account changed".into());
+        }
+        verify_message(cfg, store, src, Some((row, self)))
+    }
+
+    fn evidence(&self) -> Result<&(i64, Source)> {
+        self.checked.as_ref().context("Open the original message in the receiving account")?
+            .as_ref().map_err(|reason| anyhow::anyhow!("{reason}"))
+    }
+
+    pub fn check_change(&self, cfg: &Config, object: &Object) -> Result<()> {
+        let (_, source) = self.evidence()?;
+        agreement(cfg, object, self, source)?;
+        match self.method.as_str() {
+            "REPLY" => { reply_update(object, self, &source.sender)?; }
+            "CANCEL" => anyhow::ensure!(current_revision(self, object, false)?, "This cancellation is older than the stored event"),
+            _ => bail!("Expected a cancellation or reply"),
+        }
+        Ok(())
+    }
+}
+
+/// Recheck both the message and the selected event after any delay in the reader.
+pub async fn apply_change(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64, preview: Option<&Object>) -> Result<String> {
+    let (row, previous) = inv.evidence()?;
+    let store = Store::open(paths)?;
+    let source = inv.verify_selected(cfg, &store, *row).map_err(|e| anyhow::anyhow!("{e}"))?;
+    anyhow::ensure!(&source == previous, "The sender changed");
+    let (o, c) = selected_event(cfg, &store, inv, calendar)?;
+    anyhow::ensure!(preview.is_none_or(|old| old == &o), "This calendar changed. Check the invitation again.");
+    inv.check_change(cfg, &o)?;
+    anyhow::ensure!(selected_event(cfg, &store, inv, calendar)?.0 == o, "This calendar changed. Check the invitation again.");
+    drop(store);
+    let done = if inv.method == "REPLY" {
+        apply_reply_as(cfg, paths, inv, &source.sender, &o, &c).await?
+    } else {
+        apply_cancel_as(cfg, paths, inv, &o, &c).await?
+    };
     log_applied(paths, inv, &c.account, None, &done);
     Ok(done)
 }
@@ -815,14 +869,6 @@ pub(crate) fn reply_update(o: &Object, inv: &Invite, sender: &str) -> Result<(Co
         changed.push(format!("{} {}", person.name.as_deref().unwrap_or(&person.email), person.status()));
     }
     Ok((root, changed))
-}
-
-pub async fn apply_cancel(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64) -> Result<String> {
-    let (o, c) = selected_event(cfg, paths, inv, calendar)?;
-    anyhow::ensure!(current_revision(inv, &o, false)?, "This cancellation is older than the stored event");
-    let done = apply_cancel_as(cfg, paths, inv, &o, &c).await?;
-    log_applied(paths, inv, &c.account, None, &done);
-    Ok(done)
 }
 
 async fn apply_cancel_as(cfg: &Config, paths: &Paths, inv: &Invite, o: &Object, c: &Calendar) -> Result<String> {
@@ -1062,7 +1108,7 @@ pub fn proposer(inv: &Invite) -> Option<(Person, String)> {
 
 /// Find the event named in the counterproposal and require a local organizer identity.
 fn countered(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64) -> Result<(Object, Calendar, String, Addr)> {
-    let (o, c) = selected_event(cfg, paths, inv, calendar)?;
+    let (o, c) = selected_event(cfg, &Store::open(paths)?, inv, calendar)?;
     if crate::graph_calendar::is_graph(&c) && crate::graph_calendar::exchange_meeting(&o) {
         bail!("Microsoft 365 handles proposals for its meetings (answer it in Outlook on the web)");
     }
@@ -1406,8 +1452,8 @@ pub async fn auto_apply(cfg: &Config, paths: &Paths) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Receiving account and server-authenticated sender of a verified queued invitation.
-#[derive(Debug, PartialEq)]
+/// Receiving account and server-authenticated sender of a verified invitation.
+#[derive(Clone, Debug, PartialEq)]
 struct Source {
     account: String,
     /// Lower case.
@@ -1424,17 +1470,22 @@ impl From<&str> for SourceError {
     fn from(reason: &str) -> Self { Self::Manual(reason.into()) }
 }
 
+fn retry(e: anyhow::Error) -> SourceError { SourceError::Retry(format!("{e:#}")) }
+
 /// Verify the exact queued bytes against the recorded digest and original MIME part in the
 /// receiving account. Require an authenticated sender and exclude Junk, Trash, Sent and Drafts.
 fn verify_source(cfg: &Config, store: &Store, file: &str, queued: &[u8]) -> std::result::Result<Source, SourceError> {
-    let failed = |e: anyhow::Error| SourceError::Retry(format!("{e:#}"));
-    let src = store.invite_source(file).map_err(failed)?.ok_or("it was queued before sources were recorded")?;
+    let src = store.invite_source(file).map_err(retry)?.ok_or("it was queued before sources were recorded")?;
     if crate::store::digest(queued) != src.sha256 {
         return Err("the queued file is not what was recorded for it".into());
     }
+    verify_message(cfg, store, &src, None)
+}
+
+fn verify_message(cfg: &Config, store: &Store, src: &InviteSource, mut selected: Option<(i64, &Invite)>) -> Result<Source, SourceError> {
     let acct = cfg.account(&src.account).map_err(|_| format!("its account {:?} is gone", src.account))?;
     let trust = crate::checks::trust_for(acct);
-    let found = store.messages_with_id(&src.account, &src.message_id).map_err(failed)?;
+    let found = store.messages_with_id(&src.account, &src.message_id).map_err(retry)?;
     if found.is_empty() {
         return Err("its message is no longer in the account".into());
     }
@@ -1444,11 +1495,21 @@ fn verify_source(cfg: &Config, store: &Store, file: &str, queued: &[u8]) -> std:
             return Err(format!("its message is in the {role} folder").into());
         }
         // A missing local body cannot establish the invitation's provenance.
-        let Some(raw) = store.load_body(id).map_err(failed)? else { continue };
-        let msg = mail_parser::MessageParser::default().parse(&raw[..]).ok_or("its message can't be read")?;
+        let Some(raw) = store.load_body(id).map_err(retry)? else { continue };
+        let mime = crate::attachments::PreviewMime::for_index(&raw);
+        let msg = mail_parser::MessageParser::default().parse(mime.raw()).ok_or("its message can't be read")?;
         let part = msg.parts.get(src.part).ok_or("its message doesn't have the recorded part")?;
         if crate::store::digest(part.contents()) != src.sha256 {
             return Err("the calendar part of its message is not what was recorded".into());
+        }
+        if let Some((_, inv)) = selected.filter(|(row, _)| *row == id) {
+            let Some(InvitationPreview::Complete(original)) = parsed_calendar_part(&msg, &src.account, false) else {
+                return Err("The original invitation is incomplete".into());
+            };
+            if original.part.as_ref() != Some(src) || original.ical != inv.ical || original.method != inv.method || original.uid != inv.uid {
+                return Err("The invitation changed".into());
+            }
+            selected = None;
         }
         let from = crate::checks::verified_sender(&msg, &trust).ok_or("the account's server didn't confirm who sent its message")?;
         match &sender {
@@ -1456,7 +1517,8 @@ fn verify_source(cfg: &Config, store: &Store, file: &str, queued: &[u8]) -> std:
             _ => sender = Some(from),
         }
     }
-    Ok(Source { account: src.account, sender: sender.ok_or_else(|| SourceError::Retry("Its message is not downloaded".into()))? })
+    if selected.is_some() { return Err("The selected message is no longer available".into()); }
+    Ok(Source { account: src.account.clone(), sender: sender.ok_or_else(|| SourceError::Retry("Its message is not downloaded".into()))? })
 }
 
 /// Compare each component with its stored occurrence, or with the master for a new exception.
@@ -1484,6 +1546,24 @@ pub(crate) fn current_revision(inv: &Invite, object: &Object, require_newer: boo
     Ok(!require_newer || newer)
 }
 
+fn agreement(cfg: &Config, o: &Object, inv: &Invite, source: &Source) -> Result<()> {
+    let organizer = organizer_of(o);
+    let saved = o.ical.children_named("VEVENT").filter(|e| e.text("UID") == inv.uid);
+    anyhow::ensure!(!organizer.is_empty() && saved.chain(inv.ical.children_named("VEVENT")).all(|e| {
+        let mut organizers = e.all("ORGANIZER").map(Person::of);
+        organizers.next().is_some_and(|p| p.email.eq_ignore_ascii_case(&organizer)) && organizers.next().is_none()
+    }), "The organizer differs from the saved invitation");
+    let mine = cfg.mail_accounts().any(|a| a.is_me(&organizer));
+    if inv.method == "REPLY" {
+        anyhow::ensure!(mine && inv.ical.children_named("VEVENT").all(|e| e.all("ATTENDEE").map(Person::of)
+            .filter(|p| p.email.eq_ignore_ascii_case(&source.sender)).count() == 1),
+            "The verified sender must be an attendee replying to your event");
+    } else {
+        anyhow::ensure!(!mine && source.sender.eq_ignore_ascii_case(&organizer), "Sender not confirmed as the organizer ({organizer})");
+    }
+    Ok(())
+}
+
 /// Apply a verified organizer update, cancellation or attendee response to an existing event.
 /// Verify provenance before looking up the target.
 async fn apply_one(cfg: &Config, paths: &Paths, inv: &Invite, file: &str, source: &Source) -> Result<Option<String>> {
@@ -1491,7 +1571,7 @@ async fn apply_one(cfg: &Config, paths: &Paths, inv: &Invite, file: &str, source
     let matches = existing(cfg, &store, &source.account, &inv.uid)?;
     let [(o, c)] = matches.as_slice() else { return Ok(None) };
     validate_events(inv, o)?;
-    if c.is_local() || c.readonly || (crate::graph_calendar::is_graph(&c) && crate::graph_calendar::exchange_meeting(&o)) {
+    if c.is_local() || c.readonly || (crate::graph_calendar::is_graph(c) && crate::graph_calendar::exchange_meeting(o)) {
         return Ok(None);
     }
     let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| o.ical.children_named("VEVENT").next()).context("no event")?;
@@ -1500,24 +1580,19 @@ async fn apply_one(cfg: &Config, paths: &Paths, inv: &Invite, file: &str, source
         return Ok(None);
     }
     let organizer = master.get("ORGANIZER").map(Person::of).map(|p| p.email).unwrap_or_default();
-    // Require agreement between the saved organizer, incoming organizer and authenticated sender.
-    let from_organizer = inv.ical.children_named("VEVENT").all(|e| e.get("ORGANIZER").is_some_and(|p| Person::of(p).email.eq_ignore_ascii_case(&organizer)))
-        && !organizer.eq_ignore_ascii_case(&me.email)
-        && source.sender.eq_ignore_ascii_case(&organizer);
-    // An attendee can change only their own response.
-    let own_answer = inv.attendees.iter().any(|p| p.email.eq_ignore_ascii_case(&source.sender));
+    if agreement(cfg, o, inv, source).is_err() { return Ok(None); }
     Ok(match inv.method.as_str() {
-        "REPLY" if organizer.eq_ignore_ascii_case(&me.email) && own_answer => {
+        "REPLY" if organizer.eq_ignore_ascii_case(&me.email) => {
             let done = apply_reply_as(cfg, paths, inv, &source.sender, o, c).await?;
             log_applied(paths, inv, &account, Some(file), &done);
             Some(done)
         }
-        "CANCEL" if from_organizer && current_revision(inv, o, false)? => {
+        "CANCEL" if current_revision(inv, o, false)? => {
             let done = apply_cancel_as(cfg, paths, inv, o, c).await?;
             log_applied(paths, inv, &account, Some(file), &done);
             Some(done)
         }
-        "REQUEST" if from_organizer && current_revision(inv, o, true)? => Some(accept_into_as(cfg, paths, inv, &account, &me, &c, None, "", Save::Automatic(file, o)).await?),
+        "REQUEST" if current_revision(inv, o, true)? => Some(accept_into_as(cfg, paths, inv, &account, &me, c, None, "", Save::Automatic(file, o)).await?),
         _ => None,
     })
 }
@@ -1720,6 +1795,78 @@ mod tests {
     }
 
     #[test]
+    fn manual_changes_require_the_original_verified_message_and_eligible_target() -> Result<()> {
+        let (mut cfg, paths, mut store) = two_accounts("manual");
+        let local = store.upsert_calendar(crate::config::LOCAL_PIM, "/local", "Local", "", false, false)?;
+        let other = store.upsert_calendar("b", "/other", "Other", "", false, false)?;
+        for cal in [local, other] { store.put_event(cal, "event", "1", REQ)?; }
+        let cancel = REQ.replace("METHOD:REQUEST", "METHOD:CANCEL");
+        let raw = invitation_mail("cancel@x", "alice@example.com", true, &[&cancel]);
+        let folder = receive(&mut store, "a", "INBOX", None, 1, &raw);
+        let row = store.ids_for_uids(folder, &[1])?[0];
+        let mut inv = find(&raw, "a").unwrap();
+        let apply = |cfg: &Config, inv: &Invite, cal, expected| crate::send::block_on(apply_change(cfg, &paths, inv, cal, expected));
+        assert!(apply(&cfg, &inv, local, None).is_err());
+        inv.check_message(&cfg, &store, row);
+        let original = selected_event(&cfg, &store, &inv, local)?.0;
+        inv.check_change(&cfg, &original)?;
+        assert!(apply(&cfg, &inv, other, None).is_err());
+        cfg.accounts[1].cal.as_mut().unwrap().mail_accounts.push("a".into());
+        let associated = selected_event(&cfg, &store, &inv, other)?.0;
+        inv.check_change(&cfg, &associated)?;
+        cfg.accounts[1].cal.as_mut().unwrap().mail_accounts.clear();
+        assert!(apply(&cfg, &inv, other, None).is_err());
+        let mut wrong = inv.clone();
+        wrong.receiving_account = "b".into();
+        assert!(apply(&cfg, &wrong, local, None).is_err());
+        let mut changed = inv.clone();
+        changed.ical = parse(REQ).unwrap().ical;
+        assert!(apply(&cfg, &changed, local, None).is_err());
+        let mut incomplete = match preview(&invitation_mail("cancel@x", "alice@example.com", true,
+            &[cancel.split("END:VCALENDAR").next().unwrap()]), "a").unwrap() {
+            InvitationPreview::Incomplete(i) => i, _ => panic!("expected incomplete"),
+        };
+        incomplete.check_message(&cfg, &store, row);
+        assert!(apply(&cfg, &incomplete, local, None).is_err());
+        store.put_event(local, "event", "2", REQ)?;
+        assert!(apply(&cfg, &inv, local, Some(&original)).unwrap_err().to_string().contains("calendar changed"));
+        store.put_event(local, "event", "3", &REQ.replace("SEQUENCE:0", "SEQUENCE:1"))?;
+        assert!(apply(&cfg, &inv, local, None).unwrap_err().to_string().contains("older"));
+        store.put_event(local, "event", "4", REQ)?;
+        let forged = invitation_mail("cancel@x", "alice@example.com", true, &[&cancel.replace("Board", "Changed")]);
+        store.store_body(folder, 1, &forged)?;
+        assert!(apply(&cfg, &inv, local, None).is_err());
+        assert_eq!(selected_event(&cfg, &store, &inv, local)?.0.ical, original.ical);
+        store.store_body(folder, 1, &raw)?;
+        apply(&cfg, &inv, local, None)?;
+        assert!(store.events(Some(local))?.is_empty());
+        assert_eq!(store.events(Some(other))?.len(), 1);
+        drop(store);
+        std::fs::remove_dir_all(&paths.data_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_authenticated_second_identity_cannot_cancel_our_meeting() -> Result<()> {
+        let (cfg, paths, mut store) = two_accounts("own-organizer");
+        let cal = store.upsert_calendar("a", "/mine", "Mine", "", false, false)?;
+        let own = REQ.replace("alice@example.com", "me@b.example").replace("me@gmail.example", "me@a.example");
+        store.put_event(cal, "event", "1", &own)?;
+        let cancel = own.replace("METHOD:REQUEST", "METHOD:CANCEL");
+        let raw = invitation_mail("mine@x", "me@b.example", true, &[&cancel]);
+        let f = receive(&mut store, "a", "INBOX", None, 1, &raw);
+        let mut inv = find(&raw, "a").unwrap();
+        inv.check_message(&cfg, &store, store.ids_for_uids(f, &[1])?[0]);
+        let source = &inv.evidence()?.1;
+        assert!(crate::send::block_on(apply_one(&cfg, &paths, &inv, "test", source))?.is_none());
+        assert!(crate::send::block_on(apply_change(&cfg, &paths, &inv, cal, None)).unwrap_err().to_string().contains("organizer"));
+        assert_eq!(selected_event(&cfg, &store, &inv, cal)?.0.ical, parse(&own).unwrap().ical);
+        drop(store);
+        std::fs::remove_dir_all(&paths.data_dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn receiving_account_and_calendar_ownership_limit_matching() -> Result<()> {
         let (cfg, paths, store) = two_accounts("matching");
         let make = |account, url, readonly, delegated| -> Result<i64> {
@@ -1737,18 +1884,20 @@ mod tests {
         assert_eq!(existing(&cfg, &store, "a", "inv1")?.len(), 2);
         let mut inv = parse(REQ).unwrap();
         inv.receiving_account = "a".into();
-        assert_eq!(selected_event(&cfg, &paths, &inv, one)?.1.id, one);
-        assert_eq!(selected_event(&cfg, &paths, &inv, two)?.1.id, two);
+        assert_eq!(selected_event(&cfg, &store, &inv, one)?.1.id, one);
+        assert_eq!(selected_event(&cfg, &store, &inv, two)?.1.id, two);
         inv.receiving_account = "b".into();
-        assert!(selected_event(&cfg, &paths, &inv, one).is_err());
+        assert!(selected_event(&cfg, &store, &inv, one).is_err());
         // Standalone DAV calendars can share an identity with a mail account.
         let alone = make("standalone", "/standalone", false, false)?;
         assert_eq!(existing(&cfg, &store, "a", "inv1")?.len(), 3);
         assert!(existing(&cfg, &store, "b", "inv1")?.iter().all(|(_, c)| c.account == "b"));
         inv.receiving_account = "a".into();
-        assert_eq!(selected_event(&cfg, &paths, &inv, alone)?.1.id, alone);
+        assert_eq!(selected_event(&cfg, &store, &inv, alone)?.1.id, alone);
         inv.receiving_account = "b".into();
-        assert!(selected_event(&cfg, &paths, &inv, alone).is_err());
+        assert!(selected_event(&cfg, &store, &inv, alone).is_err());
+        drop(store);
+        std::fs::remove_dir_all(&paths.data_dir)?;
         Ok(())
     }
 
@@ -1847,6 +1996,7 @@ mod tests {
     fn auto_apply_retries_and_records_terminal_outcomes() -> Result<()> {
         let (mut cfg, paths, mut store) = two_accounts("retry");
         cfg.calendar.auto_apply = true;
+        cfg.accounts[1].cal.as_mut().unwrap().mail_accounts.push("a".into());
         let run = || crate::send::block_on(auto_apply(&cfg, &paths));
         let state = |file: &str| -> rusqlite::Result<(String, i64, String)> {
             rusqlite::Connection::open(paths.db())?.query_row("SELECT outcome, tries, reason FROM applied WHERE file=?1", [file],
@@ -1856,7 +2006,7 @@ mod tests {
         std::fs::write(paths.invites().join("old.ics"), REQ)?;
         run()?;
         assert_eq!(state("old.ics")?.0, "baseline");
-        let cal = store.upsert_calendar("a", "/mine", "Mine", "", false, false)?;
+        let cal = store.upsert_calendar("b", "/associated", "Associated", "", false, false)?;
         let old = REQ.replace("alice@example.com", "me@a.example");
         store.put_event(cal, "event", "1", &old)?;
         let response = old.replace("METHOD:REQUEST", "METHOD:REPLY").replace("PARTSTAT=ACCEPTED:mailto:bob", "PARTSTAT=DECLINED:mailto:bob");

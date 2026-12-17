@@ -3032,8 +3032,8 @@ impl Store {
 
     pub fn save_checks(&self, id: i64, r: &crate::checks::Report) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO checks (message, level, findings, new_sender, auth_version) VALUES (?1, ?2, ?3, ?4, 1)",
-            params![id, r.level, Self::encode_findings(r), r.new_sender],
+            "INSERT OR REPLACE INTO checks (message, level, findings, new_sender, auth_version) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, r.level, Self::encode_findings(r), r.new_sender, crate::checks::AUTH_VERSION],
         )?;
         Ok(())
     }
@@ -3041,8 +3041,8 @@ impl Store {
     pub(crate) fn refresh_legacy_checks(&self, id: i64, r: &crate::checks::Report) -> Result<()> {
         // Don't resurrect a cache entry invalidated by a concurrent scan or spam correction.
         self.db.execute(
-            "UPDATE checks SET level=?2, findings=?3, new_sender=?4, auth_version=1 WHERE message=?1 AND auth_version=0",
-            params![id, r.level, Self::encode_findings(r), r.new_sender],
+            "UPDATE checks SET level=?2, findings=?3, new_sender=?4, auth_version=?5 WHERE message=?1 AND auth_version<?5",
+            params![id, r.level, Self::encode_findings(r), r.new_sender, crate::checks::AUTH_VERSION],
         )?;
         Ok(())
     }
@@ -5363,6 +5363,26 @@ mod tests {
         s.save_filtered(id, Some(("S", 1.0)), None).unwrap();
         assert!(s.search("is:spam", None, 10).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_authentication_is_refreshed_once_on_access() -> Result<()> {
+        let (mut store, dir) = temp_store("auth-refresh");
+        let folder = store.upsert_folder("a", "INBOX", Some("/"), None, true)?;
+        store.insert_headers(folder, &[parse_header(1, &msg(1, "test"), None, 10, 0)])?;
+        let id = store.ids_for_uids(folder, &[1])?[0];
+        store.save_checks(id, &Default::default())?;
+        let cfg = toml::from_str("")?;
+        for version in [0, 1] {
+            store.db.execute("UPDATE checks SET auth_version=?1, level=0", [version])?;
+            let report = crate::checks::cached(&store, &cfg, id, || Ok(crate::checks::Report { level: 2, ..Default::default() }))?;
+            assert_eq!(report.unwrap().level, 2);
+            crate::checks::cached(&store, &cfg, id, || panic!("should reuse the refreshed report"))?;
+            assert_eq!(store.load_checks(id)?.unwrap().level, 2);
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

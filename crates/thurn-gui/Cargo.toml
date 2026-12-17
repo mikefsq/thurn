@@ -12,6 +12,7 @@ name = "thurn"
 path = "src/main.rs"
 
 [features]
+graph-fixture = ["thurn-core/graph-fixture"]
 # WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows.
 default = ["webkit", "webview2"]
 webview2 = ["dep:webview2-com", "dep:windows", "dep:serde_json"]

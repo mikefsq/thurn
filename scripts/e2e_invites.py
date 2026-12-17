@@ -207,11 +207,42 @@ msgs = sent()
 check(len(msgs) == 1 and msgs[0][0]["From"]["Address"] == "test@example.com" and "PARTSTAT=TENTATIVE" in msgs[0][1].replace("\r\n ", ""), "from the address it was sent to")
 check("PARTSTAT=TENTATIVE" in dav("GET", hrefs()[0])[1].replace("\r\n ", "") if hrefs() else False, "and in the event")
 
+def refuse_change(message):
+    run("sync", "--once")
+    mailpit("/messages", "DELETE")
+    before = {h: dav("GET", h)[1] for h in hrefs()}
+    code, out = run("invite", "apply", message)
+    check(code != 0 and "confirm" in out and before and before == {h: dav("GET", h)[1] for h in hrefs()} and not sent(),
+          f"unverified {message} leaves all events intact without sending mail → {out!r}")
+
+
 print("== a cancellation from the organizer")
+deliver("test", "fake-inv2@example.com", "e2e-invite Canceled: Board meeting", "Alice <alice@example.com>", "test@example.com",
+        ics("CANCEL", "board-e2e", 1, "Board meeting", ["CN=Test User:mailto:test@example.com"], extra="STATUS:CANCELLED"), "CANCEL", vouched=False)
+refuse_change("fake-inv2@example.com")
 deliver("test", "inv2@example.com", "e2e-invite Canceled: Board meeting", "Alice <alice@example.com>", "test@example.com",
         ics("CANCEL", "board-e2e", 1, "Board meeting", ["CN=Test User:mailto:test@example.com"], extra="STATUS:CANCELLED"), "CANCEL")
 run("sync", "--once")
 mailpit("/messages", "DELETE")
+# Both calendars have the same UID. Only mail from gmail has this trusted server.
+saved = hrefs()[0]
+before = dav("GET", saved)[1]
+other = "/other/calendar/same.ics"
+check(dav("PUT", other, before, {"Content-Type": "text/calendar"})[0] == 201, "same UID in Work")
+run("calendar", "sync")
+code, out = run("invite", "apply", "inv2@example.com", "--calendar", "Work")
+check(code != 0 and other in hrefs(), "cannot remove an event from an unrelated calendar")
+config = os.path.join(home, "config.toml")
+with open(config) as f:
+    original = f.read()
+with open(config, "w") as f:
+    f.write(original.replace('name = "primary"\ntrusted_auth = "test.example"', 'name = "primary"\ntrusted_auth = "other.example"')
+            + 'mail_accounts = ["gmail"]\n')
+code, out = run("invite", "apply", "inv2@example.com", "--calendar", "Work")
+check(code == 0 and other not in hrefs() and dav("GET", saved)[1] == before and not sent(),
+      f"verified in the receiving account and removed only from the associated calendar → {out!r}")
+with open(config, "w") as f:
+    f.write(original)
 code, out = run("invite", "apply", "inv2@example.com")
 check(code == 0 and "removed from Calendar" in out, f"apply cancel → {out!r}")
 check(not hrefs(), "gone from the calendar")
@@ -302,6 +333,9 @@ check(ev and "SCHEDULE-AGENT=CLIENT" in ev[0], "stored so the server sends nothi
 
 print("== an answer comes back")
 uid = re.search(r"UID:(\S+)", ev[0]).group(1) if ev else "x"
+deliver("other", "fake-rep1@example.com", "e2e-invite Accepted: Planning", "Bob <bob@example.com>", "boss@second.example",
+        ics("REPLY", uid, 0, "Planning", ["CN=Bob;PARTSTAT=ACCEPTED:mailto:bob@example.com"], organizer="mailto:boss@second.example"), "REPLY", vouched=False)
+refuse_change("fake-rep1@example.com")
 deliver("other", "rep1@example.com", "e2e-invite Accepted: Planning", "Bob <bob@example.com>", "boss@second.example",
         ics("REPLY", uid, 0, "Planning", ["CN=Bob;PARTSTAT=ACCEPTED:mailto:bob@example.com"], organizer="mailto:boss@second.example"), "REPLY")
 run("sync", "--once")
@@ -331,8 +365,11 @@ def event_text(summary):
 
 print("== an answer with a comment (and an HTML version)")
 mailpit("/messages", "DELETE")
+# The response tracker deliberately ignores past events.
+review_date = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 7 * 86400))
+review_day = review_date.replace("-", "")
 deliver("test", "rev1@example.com", "e2e-invite Review", "Alice <alice@example.com>", "test@example.com",
-        ics("REQUEST", "review-e2e", 0, "Review", ["CN=Test User;RSVP=TRUE;PARTSTAT=NEEDS-ACTION:mailto:test@example.com"]).replace("20261210T2", "20261211T1"), "REQUEST")
+        ics("REQUEST", "review-e2e", 0, "Review", ["CN=Test User;RSVP=TRUE;PARTSTAT=NEEDS-ACTION:mailto:test@example.com"]).replace("20261210T2", review_day + "T1"), "REQUEST")
 run("sync", "--once")
 code, out = run("invite", "add", "rev1@example.com", "--calendar", "Calendar")
 check(code == 0, f"save invitation before answering → {out!r}")
@@ -362,14 +399,14 @@ check(code == 0 and out == "", f"asked once → {out!r}")
 
 print("== proposing a new time")
 mailpit("/messages", "DELETE")
-code, out = run("calendar", "propose", "Review", "2026-12-11T15:00", "2026-12-11T16:00", "--comment", "Afternoon works better")
+code, out = run("calendar", "propose", "Review", f"{review_date}T15:00", f"{review_date}T16:00", "--comment", "Afternoon works better")
 check(code == 0 and "new time proposed to alice@example.com from test@example.com" in out, f"propose → {out!r}")
 msgs = sent()
 flat = msgs[0][1].replace("\r\n ", "") if msgs else ""
 check(len(msgs) == 1 and ("method=\"COUNTER\"" in flat or "method=COUNTER" in flat) and "METHOD:COUNTER" in flat, "an iTIP COUNTER")
-check("DTSTART:20261211T150000Z" in flat and "DTEND:20261211T160000Z" in flat and "COMMENT:Afternoon works better" in flat, "with the proposed time and comment")
+check(f"DTSTART:{review_day}T150000Z" in flat and f"DTEND:{review_day}T160000Z" in flat and "COMMENT:Afternoon works better" in flat, "with the proposed time and comment")
 _, t = event_text("Review")
-check("DTSTART:20261211T120000Z" in t, "your copy keeps its time until the organizer moves it")
+check(f"DTSTART:{review_day}T120000Z" in t, "your copy keeps its time until the organizer moves it")
 
 print("== delegating")
 mailpit("/messages", "DELETE")

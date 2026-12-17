@@ -9,10 +9,55 @@ use std::time::Duration;
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 
-/// THURN_GRAPH_URL overrides the service endpoint for tests.
-pub fn base() -> String {
-    std::env::var("THURN_GRAPH_URL").unwrap_or_else(|_| BASE.to_string())
+struct Fixture {
+    base: String,
+    token: String,
 }
+
+// Resolve the pair once. A malformed override must never fall back to real credentials.
+static ENDPOINT: std::sync::LazyLock<Result<Option<Fixture>, &'static str>> = std::sync::LazyLock::new(|| {
+    let endpoint = resolve(std::env::var_os("THURN_GRAPH_URL"), std::env::var_os("THURN_GRAPH_TOKEN"),
+        std::env::var_os("THURN_HOME").map(std::path::PathBuf::from).as_deref())?;
+    if endpoint.is_some() { log::warn!("Graph fixture mode active"); }
+    Ok(endpoint)
+});
+
+fn resolve(url: Option<std::ffi::OsString>, token: Option<std::ffi::OsString>, home: Option<&std::path::Path>)
+    -> Result<Option<Fixture>, &'static str>
+{
+    if url.is_none() && token.is_none() { return Ok(None); }
+    #[cfg(not(feature = "graph-fixture"))]
+    {
+        let _ = home;
+        Err("THURN_GRAPH_URL/THURN_GRAPH_TOKEN need a fixture build")
+    }
+    #[cfg(feature = "graph-fixture")]
+    {
+        if !home.is_some_and(|h| !h.as_os_str().is_empty() && h.join(".thurn-fixture-profile").is_file()) {
+            return Err("Graph tests require a marked THURN_HOME");
+        }
+        let base = url.and_then(|s| s.into_string().ok()).ok_or("Missing Graph fixture URL")?;
+        let token = token.and_then(|s| s.into_string().ok()).filter(|t| !t.trim().is_empty()).ok_or("Missing Graph fixture token")?;
+        let url = reqwest::Url::parse(&base).map_err(|_| "Invalid Graph fixture URL")?;
+        if !url.host_str().is_some_and(thurn_dav::loopback_host) || thurn_dav::require_https(&url).is_err()
+            || url.query().is_some() || url.fragment().is_some() {
+            return Err("Graph fixtures require a loopback HTTP or HTTPS URL without credentials");
+        }
+        Ok(Some(Fixture { base: url.as_str().trim_end_matches('/').into(), token }))
+    }
+}
+
+pub(crate) fn fixture_token() -> Result<Option<String>> {
+    Ok(ENDPOINT.as_ref().map_err(|e| anyhow::anyhow!(*e))?.as_ref().map(|f| f.token.clone()))
+}
+
+pub fn base() -> String {
+    match &*ENDPOINT {
+        Ok(Some(f)) => f.base.clone(),
+        _ => BASE.into(),
+    }
+}
+
 const SELECT: &str = "id,displayName,givenName,middleName,surname,emailAddresses,businessPhones,homePhones,mobilePhone,companyName,department,jobTitle,personalNotes,homeAddress,businessAddress,otherAddress,title,generation,nickName,birthday,businessHomePage,spouseName,children,manager,assistantName,imAddresses,yomiGivenName,yomiSurname";
 
 pub struct Graph {
@@ -98,6 +143,7 @@ fn folder_entries(items: &[Value], base: &str) -> Vec<(String, Option<String>)> 
 
 impl Graph {
     pub fn new(token: String) -> Result<Graph> {
+        let token = fixture_token()?.unwrap_or(token);
         Ok(Graph {
             http: client(&base())?,
             token: token.into(),
@@ -423,6 +469,32 @@ pub fn from_card(card: &Card) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_resolution() {
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path();
+        let pair = |url: &str, token: &str| resolve(Some(url.into()), Some(token.into()), Some(dir));
+        let local = "http://127.0.0.1:1234/v1.0";
+        assert!(matches!(resolve(None, None, None), Ok(None)));
+        assert!(pair(local, "fixture").is_err());
+        std::fs::write(dir.join(".thurn-fixture-profile"), []).unwrap();
+        assert!(resolve(Some(local.into()), None, Some(dir)).is_err());
+        assert!(resolve(None, Some("fixture".into()), Some(dir)).is_err());
+        assert!(pair(local, " ").is_err());
+        for url in ["https://evil.example/", "http://graph.microsoft.com.evil/", "http://user:pw@127.0.0.1/",
+                    "file://localhost/a", "http://localhost:8080/?query", "http://localhost@evil.example"] {
+            assert!(pair(url, "fixture").is_err());
+        }
+        for url in [local, "https://localhost:8000", "http://[::1]", "http://127.2.3.4"] {
+            if cfg!(feature = "graph-fixture") {
+                let fixture = pair(url, "fixture").unwrap().unwrap();
+                assert_eq!((fixture.base.as_str(), fixture.token.as_str()), (url, "fixture"));
+            } else {
+                assert!(pair(url, "fixture").is_err());
+            }
+        }
+    }
 
     #[test]
     fn deletion_requires_an_actual_not_found_status() {

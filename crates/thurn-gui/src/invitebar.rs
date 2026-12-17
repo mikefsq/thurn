@@ -230,43 +230,37 @@ impl Gui {
                 head.set_markup(&format!("<b>{}</b> keeps the time of <b>{what}</b> ({}){said}", glib::markup_escape_text(&org), when(&inv)));
                 note.set_text("Your proposed time was declined. Nothing to do.");
             }
-            "REPLY" => {
-                let who: Vec<String> = inv.attendees.iter().filter(|a| inv.sender.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&a.email))).map(|a| format!("{} {}", a.name.clone().unwrap_or(a.email.clone()), a.status())).collect();
-                head.set_markup(&format!("<b>{}</b> — your invitation <b>{what}</b>{said}", glib::markup_escape_text(&who.join(", "))));
-                match &existing {
-                    Some((_, c)) => {
-                        let calendar = c.id;
-                        let up = controls.primary.show("Update Event");
-                        up.set_tooltip_text(Some("Record the response in your calendar without sending mail"));
-                        note.set_text(&format!("In {}.", c.name));
-                        let (g, inv2) = (Rc::downgrade(self), inv.clone());
-                        controls.primary.bind(move |_| {
-                            if let Some(g) = g.upgrade() {
-                                let inv3 = inv2.clone();
-                                g.invite_job("Updating the event", move |cfg, paths| thurn_core::send::block_on(invite::apply_reply(&cfg, &paths, &inv3, calendar)));
-                            }
-                        });
-                    }
-                    None => note.set_text("Event not found in your calendars."),
+            "REPLY" | "CANCEL" => {
+                let cancel = inv.method == "CANCEL";
+                if cancel {
+                    head.set_markup(&format!("Cancellation request for <b>{what}</b> ({})", when(&inv)));
+                } else {
+                    head.set_markup(&format!("Response to <b>{what}</b>{said}"));
                 }
-            }
-            "CANCEL" => {
-                head.set_markup(&format!("<b>{}</b> canceled <b>{what}</b> ({})", glib::markup_escape_text(&org), when(&inv)));
-                match &existing {
-                    Some((_, c)) => {
-                        let calendar = c.id;
-                        let rm = controls.primary.show("Remove from Calendar");
-                        rm.add_css_class("destructive-action");
-                        note.set_text(&format!("It's in {}. Nothing is sent.", c.name));
-                        let (g, inv2) = (Rc::downgrade(self), inv.clone());
-                        controls.primary.bind(move |_| {
-                            if let Some(g) = g.upgrade() {
-                                let inv3 = inv2.clone();
-                                g.invite_job("Removing the event", move |cfg, paths| thurn_core::send::block_on(invite::apply_cancel(&cfg, &paths, &inv3, calendar)));
-                            }
-                        });
-                    }
+                match existing {
                     None => note.set_text("Event not found in your calendars."),
+                    Some((o, c)) => match inv.check_change(&self.cfg(), &o) {
+                        Err(reason) => note.set_text(&format!("{} in {}. {reason}", o.ical.children_named("VEVENT").next().map(|e| e.text("SUMMARY")).unwrap_or_default(), c.name)),
+                        Ok(()) => {
+                            if cancel {
+                                controls.primary.show("Remove from Calendar").add_css_class("destructive-action");
+                            } else {
+                                let who: Vec<_> = inv.attendees.iter().filter(|a| inv.sender.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&a.email)))
+                                    .map(|a| format!("{} {}", a.name.as_ref().unwrap_or(&a.email), a.status())).collect();
+                                head.set_markup(&format!("<b>{}</b> — your invitation <b>{what}</b>{said}", glib::markup_escape_text(&who.join(", "))));
+                                controls.primary.show("Update Event");
+                            }
+                            note.set_text(&format!("In {}. Nothing is sent.", c.name));
+                            let g = Rc::downgrade(self);
+                            controls.primary.bind(move |_| {
+                                if let Some(g) = g.upgrade() {
+                                    let (inv, o) = (inv.clone(), o.clone());
+                                    g.invite_job(if cancel { "Removing the event" } else { "Updating the event" },
+                                        move |cfg, paths| thurn_core::send::block_on(invite::apply_change(&cfg, &paths, &inv, c.id, Some(&o))));
+                                }
+                            });
+                        }
+                    }
                 }
             }
             _ => unreachable!(),

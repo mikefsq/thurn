@@ -106,6 +106,8 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: |
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
           shopt -s nullglob
           for package in thurn thurn-cli; do
             files=("${package}_"*"_${ARCH}.deb")
@@ -117,9 +119,12 @@ jobs:
             dpkg-deb -f "$file" Package Architecture
             test "$(dpkg-deb -f "$file" Package)" = "$package"
             test "$(dpkg-deb -f "$file" Architecture)" = "$ARCH"
+            dpkg-deb -x "$file" "$stage/$package"
             sha256sum "$file" > "$file.sha256"
             echo "$package=$file" >> "$GITHUB_OUTPUT"
           done
+          python3 -I "$GITHUB_WORKSPACE/scripts/fixture.py" check --expect production \
+            "$stage/thurn/usr/bin/thurn" "$stage/thurn-cli/usr/bin/thurn-cli"
 
       - name: Upload desktop package and checksum
         uses: ./.github/actions/upload-package

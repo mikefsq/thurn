@@ -22,6 +22,7 @@ mounted=no
 codesign --verify --strict --deep "$app"
 gui="$app/Contents/MacOS/thurn"
 cli="$app/Contents/Helpers/thurn-cli"
+python3 -I "$(dirname "$0")/../../scripts/fixture.py" check --expect production "$gui" "$cli"
 # Removing Homebrew from PATH alone would leave absolute dylib paths working.
 cat > "$work/no-brew.sb" <<'EOF'
 (version 1)

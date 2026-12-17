@@ -19,6 +19,8 @@ pub enum Trust {
     Unknown,
 }
 
+/// Configure trusted_auth for the receiving service. Its topmost result is
+/// meaningful only if the service strips incoming headers claiming its ID.
 pub fn trust_for(acct: &Account) -> Trust {
     if let Some(t) = &acct.trusted_auth {
         return if t.eq_ignore_ascii_case("exchange") { Trust::Exchange } else { Trust::Server(t.to_ascii_lowercase()) };
@@ -300,33 +302,21 @@ fn parse_ar(v: &str) -> (Option<String>, Vec<AuthResult>) {
     (id, out)
 }
 
-/// The authentication results your server recorded, if any.
-fn trusted_results(msg: &mail_parser::Message, trust: &Trust) -> Option<Vec<AuthResult>> {
-    let mut all = vec![];
-    let mut found = false;
-    for h in msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case("Authentication-Results")) {
-        let HeaderValue::Text(v) = h.value() else {
-            if matches!(trust, Trust::Exchange) { return None; }
-            continue;
-        };
-        let (id, results) = parse_ar(v);
-        let ours = match (trust, &id) {
-            (Trust::Server(suffix), Some(id)) => id == suffix || id.ends_with(&format!(".{suffix}")),
-            (Trust::Exchange, None) => true,
-            (Trust::Exchange, Some(id)) => id == "mx.microsoft.com",
-            _ => false,
-        };
-        // Exchange reports all methods together, with either no authserv-id
-        // or "mx.microsoft.com 1". Never supplement it from upstream headers.
-        if matches!(trust, Trust::Exchange) {
-            return ours.then_some(results);
-        }
-        if ours {
-            found = true;
-            all.extend(results);
-        }
-    }
-    found.then_some(all)
+/// Keep each header independent. Exchange owns only the first header, even
+/// when it is malformed or names another server.
+fn verdicts<'a>(msg: &'a mail_parser::Message, trust: &'a Trust, about: About<'a>) -> impl Iterator<Item = Verdict> + 'a {
+    let limit = if matches!(trust, Trust::Exchange) { 1 } else { usize::MAX };
+    msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case("Authentication-Results"))
+        .take(limit).filter_map(move |h| {
+            let HeaderValue::Text(v) = h.value() else { return None };
+            let (id, results) = parse_ar(v);
+            let ours = match (trust, id.as_deref()) {
+                (Trust::Server(suffix), Some(id)) => id == suffix || id.ends_with(&format!(".{suffix}")),
+                (Trust::Exchange, None | Some("mx.microsoft.com")) => true,
+                _ => false,
+            };
+            ours.then(|| verdict(&results, about))
+        })
 }
 
 /// What the account's own server said about a message's From domain.
@@ -374,9 +364,7 @@ impl About<'_> {
     }
 }
 
-/// None: no results from a server we trust for this account.
-fn verdict(msg: &mail_parser::Message, trust: &Trust, about: About) -> Option<Verdict> {
-    let results = trusted_results(msg, trust)?;
+fn verdict(results: &[AuthResult], about: About) -> Verdict {
     let get = |m: &'static str| results.iter().filter(move |(method, ..)| method == m);
     let dmarc = get("dmarc").map(|(_, r, _)| r.as_str()).next();
     let compauth = get("compauth").map(|(_, r, _)| r.as_str()).next();
@@ -389,7 +377,7 @@ fn verdict(msg: &mail_parser::Message, trust: &Trust, about: About) -> Option<Ve
         Some(d) => about.names(d),
         None => matches!(about, About::Site(_)),
     });
-    Some(match (dmarc, compauth) {
+    match (dmarc, compauth) {
         (Some("pass"), _) if dmarc_about_from => Verdict::Dmarc,
         (Some("pass"), _) => Verdict::Unconfirmed,
         (Some("fail"), _) | (_, Some("fail")) => Verdict::Failed,
@@ -398,7 +386,7 @@ fn verdict(msg: &mail_parser::Message, trust: &Trust, about: About) -> Option<Ve
         (_, Some("softpass")) => Verdict::Compauth { soft: true },
         _ if spf_ok => Verdict::Spf,
         _ => Verdict::Unconfirmed,
-    })
+    }
 }
 
 /// Automatic actions require one From address and an exact domain match from the trusted server.
@@ -406,10 +394,14 @@ fn verdict(msg: &mail_parser::Message, trust: &Trust, about: About) -> Option<Ve
 /// or SPF. Exact matching avoids trusting unrelated tenants on shared domains.
 pub fn verified_sender(msg: &mail_parser::Message, trust: &Trust) -> Option<String> {
     let address = message_sender(msg)?;
-    match verdict(msg, trust, About::Exact(address.rsplit_once('@')?.1))? {
-        Verdict::Dmarc | Verdict::Dkim | Verdict::Spf | Verdict::Compauth { soft: false } => Some(address),
-        Verdict::Failed | Verdict::Unconfirmed | Verdict::Compauth { soft: true } => None,
+    let mut confirmed = false;
+    for result in verdicts(msg, trust, About::Exact(address.rsplit_once('@')?.1)) {
+        match result {
+            Verdict::Dmarc | Verdict::Dkim | Verdict::Spf | Verdict::Compauth { soft: false } => confirmed = true,
+            _ => return None,
+        }
     }
+    confirmed.then_some(address)
 }
 
 /// Exchange can deliver mail within the organization without running DMARC.
@@ -448,7 +440,8 @@ pub(crate) fn message_sender(msg: &mail_parser::Message) -> Option<String> {
 }
 
 fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, out: &mut Vec<Finding>) {
-    let Some(verdict) = verdict(msg, trust, About::Site(from_site)) else { return };
+    let mut checks = verdicts(msg, trust, About::Site(from_site));
+    let Some(verdict) = checks.next() else { return };
     out.push(match verdict {
         Verdict::Dmarc => found(0, format!("{DMARC_PASS}{from_site})")),
         Verdict::Failed => {
@@ -459,6 +452,9 @@ fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, ou
         Verdict::Spf => found(0, format!("Sent from a server {from_site} allows (SPF)")),
         Verdict::Unconfirmed => found(1, format!("{UNCONFIRMED}{from_site}")),
     });
+    if checks.any(|other| other != verdict) {
+        out.push(found(2, "Your server reported conflicting authentication results.".into()));
+    }
     if matches!(trust, Trust::Exchange)
         && let Some(scl) = msg.header("X-MS-Exchange-Organization-SCL").and_then(|v| v.as_text()).and_then(|t| t.trim().parse::<i32>().ok())
         && scl >= 5
@@ -681,9 +677,10 @@ pub fn get(store: &crate::store::Store, cfg: &crate::config::Config, history: &H
     }
 }
 
-/// Older Graph and Exchange reports missed Microsoft authentication results.
-/// Refresh them on access using the already loaded message. Avoid a bulk
-/// invalidation that would queue every attachment-heavy message for backfill.
+pub(crate) const AUTH_VERSION: i64 = 2;
+
+/// Old reports may have merged authentication headers. Refresh on access
+/// without queuing a mailbox-wide backfill.
 pub fn cached(
     store: &crate::store::Store,
     cfg: &crate::config::Config,
@@ -691,10 +688,7 @@ pub fn cached(
     evaluate: impl FnOnce() -> anyhow::Result<Report>,
 ) -> anyhow::Result<Option<Report>> {
     let Some((mut report, version)) = store.versioned_checks(id)? else { return Ok(None) };
-    if version == 0
-        && let Some(account) = store.account_of(id)?
-        && cfg.account(&account).is_ok_and(|a| trust_for(a) == Trust::Exchange)
-    {
+    if version < AUTH_VERSION {
         let report = evaluate()?;
         // A read-only preview or another writer must not block display.
         if let Err(e) = store.refresh_legacy_checks(id, &report) {
@@ -877,6 +871,26 @@ mod tests {
             if !missing && !result.contains("dmarc=pass") {
                 assert!(r.findings.iter().any(|f| f.level > 0));
             }
+        }
+    }
+
+    #[test]
+    fn matching_headers_must_each_verify_the_sender() {
+        let trust = Trust::Server("test.example".into());
+        let mail = |a, b| msg(&format!("Authentication-Results: mx.test.example; {a}\r\nAuthentication-Results: mx.test.example; {b}\r\nFrom: alice@bank.example"));
+        let verify = |raw: &[u8]| verified_sender(&MessageParser::default().parse(raw).unwrap(), &trust);
+        let pass = "dkim=pass header.d=bank.example";
+        let dmarc = "dmarc=pass header.from=bank.example";
+        for bad in ["dmarc=none; dkim=fail header.d=bank.example", "none", "dmarc=fail", "dkim=pass header.d=elsewhere.example"] {
+            assert_eq!(verify(&mail(bad, pass)), None);
+            assert_eq!(verify(&mail(dmarc, bad)), None);
+        }
+        assert_eq!(verify(&mail(dmarc, dmarc)).as_deref(), Some("alice@bank.example"));
+        assert!(verify(&mail(pass, dmarc)).is_some());
+        for (first, second, expected) in [(dmarc, "dmarc=fail", DMARC_PASS), ("dmarc=fail", dmarc, DMARC_FAILURE)] {
+            let r = check(&mail(first, second), &trust, &History::default(), seen(3));
+            assert!(r.findings[0].text.starts_with(expected));
+            assert!(r.findings.iter().any(|f| f.text.contains("conflicting authentication results")));
         }
     }
 

@@ -29,12 +29,13 @@ fn load(cfg: &Config, paths: &Paths, msgid: &str, selected: Option<String>) -> R
     let mut bytes = None;
     for (id, _) in messages {
         if let Some(raw) = store.load_body(id)? {
-            anyhow::ensure!(bytes.as_ref().is_none_or(|prior| prior == &raw), "Conflicting messages have this Message-ID. Open the message directly.");
-            bytes = Some(raw);
+            anyhow::ensure!(bytes.as_ref().is_none_or(|(_, prior)| prior == &raw), "Conflicting messages have this Message-ID. Open the message directly.");
+            bytes = Some((id, raw));
         }
     }
-    let raw = bytes.ok_or_else(|| anyhow!("Download this message before opening its invitation"))?;
-    let inv = invite::find(&raw, &account).ok_or_else(|| anyhow!("No calendar invitation in this message"))?;
+    let (id, raw) = bytes.ok_or_else(|| anyhow!("Download this message before opening its invitation"))?;
+    let mut inv = invite::find(&raw, &account).ok_or_else(|| anyhow!("No calendar invitation in this message"))?;
+    inv.check_message(cfg, &store, id);
     Ok((account, raw, inv))
 }
 
@@ -109,8 +110,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let (_, _, inv) = load(cfg, paths, msgid, opts.get("account"))?;
             let calendar = destination(cfg, paths, &inv, opts.get("calendar"), None, false)?.id;
             let msg = match inv.method.as_str() {
-                "REPLY" => block_on(invite::apply_reply(cfg, paths, &inv, calendar))?,
-                "CANCEL" => block_on(invite::apply_cancel(cfg, paths, &inv, calendar))?,
+                "REPLY" | "CANCEL" => block_on(invite::apply_change(cfg, paths, &inv, calendar, None))?,
                 "COUNTER" => bail!("a proposed new time: thurn-cli invite take-time or keep-time"),
                 m => bail!("this is a {} (use thurn-cli invite accept/decline)", m.to_lowercase()),
             };

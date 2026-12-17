@@ -1,13 +1,14 @@
 """Exercise Graph receive through thurn-cli with an isolated mailbox and loopback Graph server.
 
-Run cargo build --locked -p thurn, then python3 -I scripts/e2e_graph_mail.py.
+Run python3 -I scripts/e2e_graph_mail.py. Uses THURN_FIXTURE_CLI or builds
+with --features graph-fixture --target-dir target/fixture.
 """
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
-import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI
+import fixture
 
 DATE = "2026-12-11T12:00:00Z"
 MIME = b"From: Sender <sender@example.test>\r\nTo: me@example.test\r\nSubject: Offline\r\nMessage-ID: <one@example.test>\r\n\r\nUnique offline text.\r\n"
@@ -143,7 +144,7 @@ class Mailbox(BaseHTTPRequestHandler):
             if self.mode == "quiet":
                 return self.reply(200, {"value": [], "@odata.deltaLink": link+"saved-cursor"})
             if self.mode == "bad-page":
-                return self.reply(200, {"value": [], "@odata.nextLink": "https://example.invalid/token"})
+                return self.reply(200, {"value": [], "@odata.nextLink": self.server.foreign_page})
             return self.reply(200, {"value": [message("one", "Renamed", True), {"id": "two", "@removed": {"reason":"deleted"}}],
                                     "@odata.deltaLink": link+"saved-cursor"})
         if path == "messages/new/attachments":
@@ -157,11 +158,11 @@ class Mailbox(BaseHTTPRequestHandler):
 
 
 def main():
-    with ThreadingHTTPServer(("127.0.0.1", 0), Mailbox) as server, tempfile.TemporaryDirectory() as home:
+    CLI = fixture.fixture_cli()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Mailbox) as server, fixture.fixture_profile() as home:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        env = dict(os.environ, THURN_HOME=home, THURN_GRAPH_TOKEN="fixture", TOKIO_WORKER_THREADS="2",
-                   THURN_GRAPH_URL=f"http://127.0.0.1:{server.server_port}/v1.0")
+        env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2")
         def cli(*args, ok=True):
             result = subprocess.run([CLI, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=25)
             assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
@@ -210,7 +211,18 @@ def main():
         cli("folder", "new", "exchange", "Example", "--in", "INBOX")
         assert ("POST", "mailFolders/F/childFolders", {"displayName": "Example"}) in Mailbox.writes
         Mailbox.mode = "bad-page"
-        cli("sync","--once",ok=False)
+        # A second loopback port is a different origin. Reject it before connecting.
+        with socket.create_server(("127.0.0.1", 0)) as foreign:
+            server.foreign_page = f"http://127.0.0.1:{foreign.getsockname()[1]}/token"
+            cli("sync", "--once", ok=False)
+            foreign.setblocking(False)
+            try:
+                connection, _ = foreign.accept()
+            except BlockingIOError:
+                pass
+            else:
+                connection.close()
+                raise AssertionError("Graph followed a cross-origin continuation")
         assert rows()==[("Renamed",1)]
         Mailbox.mode = "reset-interrupted"
         config.write_text(config.read_text()+'attachments = "1K"\n')
