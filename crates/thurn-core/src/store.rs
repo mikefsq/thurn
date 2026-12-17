@@ -23,6 +23,8 @@ pub mod local;
 pub mod local_pim;
 pub mod verify;
 pub mod maintenance;
+#[cfg(unix)]
+pub mod privacy;
 pub(crate) mod rename;
 pub(crate) mod deletion;
 mod scan;
@@ -393,7 +395,7 @@ pub type KeywordChange = (u32, Vec<String>, Vec<String>);
 /// Return false across filesystems so the caller can switch to resumable copy.
 fn rename_tree(from: &Path, to: &Path) -> Result<bool> {
     if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)?;
+        permissions::private_dir().recursive(true).create(parent)?;
     }
     if to.is_dir() {
         std::fs::remove_dir(to)?;
@@ -417,13 +419,11 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
         if e.file_type()?.is_dir() {
             n += copy_tree(&src, &dst)?;
         } else {
-            #[cfg(unix)]
-            let len = std::fs::copy(&src, &dst)?;
-            #[cfg(windows)]
             let len = {
                 let mut source = permissions::open_regular(&src)?;
                 let mut target = permissions::private_file().create(true).truncate(true).open(&dst)?;
                 let count = std::io::copy(&mut source, &mut target)?;
+                #[cfg(windows)]
                 target.sync_all()?;
                 count
             };
@@ -492,7 +492,7 @@ fn carry_over(src: &Path, dst: &Path) -> Result<bool> {
     if maildir::list(folder)?.iter().any(|e| e.base == base) {
         return Ok(false);
     }
-    std::fs::create_dir_all(dir)?;
+    permissions::private_dir().recursive(true).create(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut source = permissions::open_regular(src)?;
     let len = std::io::copy(&mut source, &mut tmp)?;
@@ -781,6 +781,8 @@ impl Store {
     /// Detaching an account needs only its index, even if its mail paths conflict.
     pub(crate) fn open_index(paths: &Paths, maintain_mail: bool) -> Result<Self> {
         permissions::private_dir().recursive(true).create(&paths.data_dir)?;
+        #[cfg(unix)]
+        privacy::protect_index(paths)?;
         if !paths.db().exists() {
             // Leftover WAL/SHM of a deleted database must not be replayed into a new one.
             for ext in ["db-wal", "db-shm"] {
@@ -791,6 +793,15 @@ impl Store {
         // conflict.
         static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = SETUP.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        if !paths.db().try_exists()? {
+            // SQLite inherits the database mode for its WAL and SHM files.
+            match permissions::private_file().create_new(true).open(paths.db()) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         let mut db = Connection::open(paths.db())?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         // Reject unsupported files before changing their journal mode. Keep
@@ -926,6 +937,8 @@ impl Store {
             let (from, to) = (was.join(own), now.join(own));
             local::protect_archives(&to, &archives)?;
             if was == now {
+                #[cfg(unix)]
+                privacy::protect_account(&to)?;
                 if now != self.mail && self.state(&account, "mail_root")?.is_none() {
                     self.set_state(&account, "mail_root", Some(&now.to_string_lossy()))?;
                 }
@@ -933,6 +946,8 @@ impl Store {
             }
             if from.is_dir() {
                 local::protect_archives(&from, &archives)?;
+                #[cfg(unix)]
+                privacy::protect_account(&from)?;
                 if !absent_or_empty(&to)? {
                     anyhow::bail!("{account}: can't move its mail to {}: there's already a folder with mail there", to.display());
                 }
@@ -1041,7 +1056,7 @@ impl Store {
             std::fs::remove_dir_all(&stage)?;
         }
         if let Some(parent) = m.to.parent() {
-            std::fs::create_dir_all(parent)?;
+            permissions::private_dir().recursive(true).create(parent)?;
         }
         copy_tree(&m.from, &stage)?;
         flush(&stage)?;
@@ -1833,13 +1848,13 @@ impl Store {
                 continue;
             }
             if account.is_none() { account = self.account_of(id)?; }
-            std::fs::create_dir_all(&self.invites)?;
+            permissions::private_dir().recursive(true).create(&self.invites)?;
             let legacy = self.invites.join(format!("{key}-{i}.ics"));
             // Keep legacy queue entries in place. A second file would trigger a duplicate new-mail
             // notification.
             let (Some(account), Some(message_id), false) = (&account, message_id, legacy.exists()) else {
                 if !legacy.exists() {
-                    std::fs::write(legacy, part.contents())?;  // Further lookup requires a Message-ID.
+                    filesystem::replace_private(&legacy, part.contents())?;  // Further lookup requires a Message-ID.
                 }
                 continue;
             };
@@ -1847,7 +1862,7 @@ impl Store {
             let name = format!("{key}-{i}.{tag}.ics");
             let path = self.invites.join(&name);
             if !path.exists() {
-                std::fs::write(path, part.contents())?;
+                filesystem::replace_private(&path, part.contents())?;
             }
             self.db.execute(
                 "INSERT OR IGNORE INTO invite_sources (file, account, message_id, part, sha256) VALUES (?1, ?2, ?3, ?4, ?5)",

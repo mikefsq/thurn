@@ -47,7 +47,7 @@ impl Filters {
 
     fn bogo(&self) -> Option<Command> {
         let p = self.bogofilter.as_ref()?;
-        let _ = std::fs::create_dir_all(&self.wordlist);
+        let _ = crate::platform::permissions::private_dir().recursive(true).create(&self.wordlist);
         let mut c = Command::new(p);
         c.arg("-d")
             .arg(&self.wordlist)

@@ -32,8 +32,9 @@ General
 Database
   thurn-cli db check               Check SQLite and list orphaned accounts and saved sign-ins
   thurn-cli db clean               Review and remove orphaned records and saved sign-ins
+  thurn-cli db permissions         Repair private storage permissions on Linux and macOS
   thurn-cli db vacuum              Compact SQLite to reclaim disk space
-    Close Thurn and stop syncing before clean or vacuum. All three commands leave Maildir files alone.
+    Close Thurn and stop syncing before clean or vacuum. Neither command removes Maildir files.
 
 Messages
   thurn-cli search [--server] [--ids] QUERY        Search local mail. Include server results with --server.
@@ -191,6 +192,10 @@ fn run() -> Result<()> {
     }
     log::info!("thurn-cli {} started: {}", thurn_core::build::describe(), args.first().map(String::as_str).unwrap_or("tui"));
     if !matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h")) {
+        #[cfg(unix)]
+        if args.first().is_none_or(|cmd| cmd != "db") {
+            thurn_core::store::privacy::prepare(&paths)?;
+        }
         use thurn_core::secrets;
         let create = args == ["account", "vault"];
         let exists = secrets::has_vault(&paths)?;
@@ -711,6 +716,8 @@ fn run() -> Result<()> {
 fn sync(cfg: Config, paths: Paths, once: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let _engine = Engine::start(&cfg, &paths, tx, once)?;
+    #[cfg(unix)]
+    thurn_core::store::privacy::upgrade_in_background(&paths);
     let mut remaining: std::collections::BTreeSet<_> = cfg.mailbox_names().collect();
     let mut failed = false;
     for ev in rx {

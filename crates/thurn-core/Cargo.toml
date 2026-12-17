@@ -45,6 +45,9 @@ zeroize = "1.9"
 webpki-roots = "1.0.12"
 calcard-next = "3.0.1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
 security-framework-sys = "2.17"

@@ -62,7 +62,7 @@ pub(crate) fn restore_maildirs(paths: &Paths, cfg: &Config) -> Result<()> {
     // The importer already locks the configuration directory. Some profiles
     // put the database and config in the same directory.
     let _location = if managed.iter().any(|(a, _)| a.maildir_name.is_some()) {
-        fs::create_dir_all(&paths.data_dir)?;
+        crate::platform::permissions::private_dir().recursive(true).create(&paths.data_dir)?;
         let config_dir = paths
             .config_file
             .parent()
@@ -138,7 +138,7 @@ pub(crate) fn restore_maildirs(paths: &Paths, cfg: &Config) -> Result<()> {
     }
     for (key, dest) in create {
         let parent = dest.parent().context("Missing Maildir parent")?;
-        fs::create_dir_all(parent)?;
+        crate::platform::permissions::private_dir().recursive(true).create(parent)?;
         // Publish a complete, private account root without replacing anything.
         // Sync creates the individual Maildirs beneath it as folders arrive.
         let staged = crate::platform::permissions::temp_dir(parent, ".thurn-restore-")?;

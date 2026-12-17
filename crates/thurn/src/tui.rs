@@ -376,6 +376,8 @@ struct App {
 pub fn run(cfg: Config, paths: Paths) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let engine = Engine::start(&cfg, &paths, tx, false)?;
+    #[cfg(unix)]
+    thurn_core::store::privacy::upgrade_in_background(&paths);
     let setup = cfg.accounts.is_empty() && cfg.dav.is_empty() && cfg.local.is_empty();
     let mut app = App {
         store: Store::open(&paths)?,
@@ -793,8 +795,7 @@ impl App {
             t.push_str(&format!("view = {}\u{1f}{}\n", f.account, f.name));
         }
         let path = self.ui_state_path();
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, t).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
+        if thurn_core::save_ui_state(&path, &t).is_err() {
             log::warn!("cannot save {}", path.display());
         }
     }

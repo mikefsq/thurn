@@ -305,8 +305,7 @@ impl UiState {
         if !self.order.is_empty() {
             t.push_str(&format!("order = {}\n", self.order.join(",")));
         }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, t).and_then(|()| std::fs::rename(&tmp, path)).is_err() {
+        if thurn_core::save_ui_state(path, &t).is_err() {
             log::warn!("cannot save {}", path.display());
         }
     }
@@ -2522,6 +2521,8 @@ fn build(
     let (tx, rx) = mpsc::channel();
     let tx = thurn_core::sync::EventSender::notifying(tx, dispatch::wake);
     let store = Store::open(&paths)?;
+    #[cfg(unix)]
+    thurn_core::store::privacy::upgrade_in_background(&paths);
     let launched = jiff::Timestamp::now().as_second();
     let notified_upto = store.max_message_id()?;
     let synced_inboxes = store.synced_inbox_ids()?;
@@ -4161,6 +4162,13 @@ fn main() -> glib::ExitCode {
             let hold = app.hold();
             glib::spawn_future_local(async move {
                 let _hold = hold;
+                #[cfg(unix)]
+                if let Err(error) = Paths::discover().and_then(|paths| thurn_core::store::privacy::prepare(&paths)) {
+                    let dialog = gtk::AlertDialog::builder().message("Cannot protect Thurn’s private storage")
+                        .detail(format!("{error:#}")).buttons(["Quit"]).build();
+                    let _ = dialog.choose_future(gtk::Window::NONE).await;
+                    return app.quit();
+                }
                 match vault::prepare(&app).await {
                     Ok(true) => {}
                     Ok(false) => return app.quit(),

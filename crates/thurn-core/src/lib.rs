@@ -270,6 +270,19 @@ impl Paths {
     }
 }
 
+/// Replace a private UI state file without a predictable staging pathname.
+pub fn save_ui_state(path: &std::path::Path, state: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(state.as_bytes())?;
+    #[cfg(windows)]
+    platform::filesystem::move_file(&file.into_temp_path(), path, true)?;
+    #[cfg(unix)]
+    file.persist(path)?;
+    Ok(())
+}
+
 /// Format a Unix timestamp in the system time zone. Invalid message dates display as blank.
 pub fn format_local(seconds: i64, format: &str) -> String {
     jiff::Timestamp::from_second(seconds)

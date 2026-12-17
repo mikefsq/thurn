@@ -74,6 +74,11 @@ client secrets from config.toml to the active store. Client IDs and tenant names
 remain in config.toml. Thurn refuses to save new credentials if secure storage
 fails. The vault covers credentials only.
 .SH DATABASE MAINTENANCE
+\fBthurn-cli db permissions\fR restricts access to the profile, SQLite files,
+and indexed mail on Linux and macOS. This repeats the one-time background
+upgrade. Attached archives, custom parent folders, and files with hard links
+outside the managed folders retain their permissions.
+.PP
 \fBthurn-cli db check\fR opens the existing SQLite database read-only.
 It checks integrity and foreign keys, reports reusable space, and lists
 accounts and saved sign-ins eligible for cleanup. Orphaned accounts alone do not indicate corruption.

@@ -397,7 +397,7 @@ async fn sync_mailboxes(ctx: &Ctx, client: &Client, store: &mut Store) -> Result
 
 fn mirror_mailboxes(ctx: &Ctx, store: &Store, boxes: Vec<jmap_client::mailbox::Mailbox<Get>>) -> Result<Vec<(i64, String, String)>> {
     let locks = ctx.paths.data_dir.join("maildir-sync");
-    std::fs::create_dir_all(&locks)?;
+    crate::platform::permissions::private_dir().recursive(true).create(&locks)?;
     let _lock = store::lock_account(&locks, &ctx.acct.name)?.context("Another Maildir update is in progress")?;
     store.resume_jmap_renames()?;
     let by_id: HashMap<&str, &jmap_client::mailbox::Mailbox<Get>> = boxes.iter().filter_map(|m| Some((m.id()?, m))).collect();

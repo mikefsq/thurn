@@ -53,7 +53,7 @@ fn show(report: &Report) {
 
 pub fn run(paths: &Paths, args: &[String]) -> Result<()> {
     let [command] = args else {
-        bail!("usage: thurn-cli db check|clean|vacuum")
+        bail!("usage: thurn-cli db check|clean|vacuum|permissions")
     };
     match command.as_str() {
         "check" => {
@@ -97,6 +97,15 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<()> {
                 println!("Run thurn-cli db vacuum to return unused space to disk.");
             }
         }
+        "permissions" => {
+            #[cfg(unix)]
+            {
+                let count = thurn_core::store::privacy::repair(paths)?;
+                println!("Protected private storage. Updated {count} message and invitation files.");
+            }
+            #[cfg(windows)]
+            bail!("Windows uses access control lists for Thurn storage.");
+        }
         "vacuum" => {
             println!("Compacting {}", paths.db().display());
             let (before, after) = maintenance::vacuum(paths)?;
@@ -106,7 +115,7 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<()> {
                 mib(after.bytes)
             );
         }
-        _ => bail!("usage: thurn-cli db check|clean|vacuum"),
+        _ => bail!("usage: thurn-cli db check|clean|vacuum|permissions"),
     }
     Ok(())
 }

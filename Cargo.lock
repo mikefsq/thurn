@@ -4987,6 +4987,7 @@ dependencies = [
  "notify",
  "reqwest",
  "rusqlite",
+ "rustix",
  "scrypt",
  "secret-service",
  "security-framework",

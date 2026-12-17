@@ -180,7 +180,7 @@ impl Store {
 }
 
 fn move_parts(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir_all(to)?;
+    crate::platform::permissions::private_dir().recursive(true).create(to)?;
     for part in PARTS {
         let source = from.join(part);
         let dest = to.join(part);

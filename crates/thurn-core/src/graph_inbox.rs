@@ -970,7 +970,7 @@ async fn sync_once(
     progress: &mut sync::OfflineProgress,
 ) -> Result<Option<Check>> {
     let locks = ctx.paths.data_dir.join("graph-mail-sync");
-    std::fs::create_dir_all(&locks)?;
+    crate::platform::permissions::private_dir().recursive(true).create(&locks)?;
     let _lock = loop {
         ctx.network.check()?;
         if let Some(lock) = store::lock_account(&locks, &ctx.acct.name)? {

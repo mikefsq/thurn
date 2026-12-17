@@ -37,6 +37,18 @@ stay in the configuration file. The Google registration supplied at build time
 remains part of the executable. Mail, indexes, and logs remain separate. Explicit
 `password_cmd` and `token_cmd` settings still work.
 
+## Local file permissions
+
+On Linux and macOS, Thurn creates private directories with mode `0700` and
+message files with mode `0600`. It restricts access to the profile and SQLite
+files at startup. A background pass updates older managed mail after an upgrade.
+Run `thurn-cli db permissions` to repeat the check.
+
+Thurn leaves attached archives and custom parent directories alone. A message
+with a hard link outside the managed folders keeps its existing file permissions.
+The private account directory still protects the cached path. File permissions
+do not encrypt the mail or prevent access by other programs running as you.
+
 ## Build and run
 
 ### Linux

@@ -33,7 +33,7 @@ pub struct Report {
     pub credentials: accounts::credentials::Cleanup,
 }
 
-fn open(paths: &Paths, flags: OpenFlags) -> Result<Store> {
+pub(super) fn open(paths: &Paths, flags: OpenFlags) -> Result<Store> {
     let db = Connection::open_with_flags(paths.db(), flags)
         .with_context(|| format!("Opening existing database {}", paths.db().display()))?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;

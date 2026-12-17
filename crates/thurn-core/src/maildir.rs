@@ -184,10 +184,7 @@ pub fn mtime(dir: &Path) -> i64 {
 
 pub fn create(dir: &Path) -> std::io::Result<()> {
     for sub in ["cur", "new", "tmp"] {
-        #[cfg(windows)]
         permissions::private_dir().recursive(true).create(dir.join(sub))?;
-        #[cfg(unix)]
-        fs::create_dir_all(dir.join(sub))?;
     }
     Ok(())
 }
@@ -233,20 +230,24 @@ pub(crate) fn just_downloaded(path: &Path) -> bool {
 pub fn deliver(dir: &Path, e: &Entry, raw: &[u8], link_from: Option<&Path>) -> std::io::Result<PathBuf> {
     let dest = dir.join(e.rel());
     if let Some(src) = link_from
+        && permissions::can_link_private(src)
         && fs::hard_link(src, &dest).is_ok()
     {
         return Ok(dest);
     }
-    let tmp = dir.join("tmp").join(&e.base);
-    let mut file = permissions::private_file().create(true).truncate(true).open(&tmp)?;
+    // Never reuse a temporary inode left by an older writer. It could
+    // have broader permissions or another link outside the cache.
+    #[cfg(windows)]
+    permissions::check_path(&dir.join("tmp"))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir.join("tmp"))?;
     file.write_all(raw)?;
     #[cfg(windows)]
-    file.sync_all()?;
-    drop(file);
-    #[cfg(windows)]
-    filesystem::move_file(&tmp, &dest, true)?;
+    {
+        file.as_file().sync_all()?;
+        filesystem::move_file(&file.into_temp_path(), &dest, true)?;
+    }
     #[cfg(unix)]
-    fs::rename(&tmp, &dest)?;
+    file.persist(&dest)?;
     Ok(dest)
 }
 

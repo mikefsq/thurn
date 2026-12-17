@@ -834,7 +834,7 @@ fn watch_maildir(cfg: &Config, paths: &Paths, accounts: &HashMap<String, Handles
         })
         .collect();
     for (dir, _) in &own {
-        std::fs::create_dir_all(dir)?;
+        crate::platform::permissions::private_dir().recursive(true).create(dir)?;
     }
     #[cfg(target_os = "macos")]
     let fallback = macos::watch(&own)?;
@@ -1367,7 +1367,7 @@ pub(crate) async fn push_keywords<R: Remote>(
 /// new files. Returns folders that need a flag push / resync.
 pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut Store) -> Result<Vec<i64>> {
     let locks = ctx.paths.data_dir.join("maildir-sync");
-    std::fs::create_dir_all(&locks)?;
+    crate::platform::permissions::private_dir().recursive(true).create(&locks)?;
     let Some(_lock) = crate::store::lock_account(&locks, &ctx.acct.name)? else { return Ok(Vec::new()); };
     if let Err(e) = store.prune_changes(50_000) {
         log::warn!("Could not prune the message change log: {e:#}");
