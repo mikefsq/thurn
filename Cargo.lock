@@ -4968,6 +4968,7 @@ dependencies = [
  "async-imap",
  "base64 0.23.1",
  "calcard-next",
+ "chacha20poly1305",
  "core-foundation",
  "directories",
  "form_urlencoded",
@@ -4986,6 +4987,7 @@ dependencies = [
  "notify",
  "reqwest",
  "rusqlite",
+ "scrypt",
  "secret-service",
  "security-framework",
  "security-framework-sys",
@@ -5002,6 +5004,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -95,7 +95,8 @@ Accounts and keys
   thurn-cli account remove NAME [--purge]  Remove an account, its saved sign-ins, database records and scheduled sends.
     --purge also deletes its managed Maildir. Server data stays intact.
     Removing a local Maildir detaches it and clears its index. Its files stay on disk, including with --purge.
-  thurn-cli account keyring                Move passwords from config.toml to the keyring
+  thurn-cli account vault                  Create an encrypted credential vault for this profile
+  thurn-cli account keyring                Move credentials from config.toml to secure storage
   thurn-cli account test [NAME]            Test the configured mail, contact, and calendar services
   thurn-cli export FILE                    Encrypt configuration and sign-in tokens with a passphrase
   thurn-cli import FILE [--force]          Restore an encrypted export
@@ -189,6 +190,27 @@ fn run() -> Result<()> {
         eprintln!("thurn: no log file ({e})");
     }
     log::info!("thurn-cli {} started: {}", thurn_core::build::describe(), args.first().map(String::as_str).unwrap_or("tui"));
+    if !matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h")) {
+        use thurn_core::secrets;
+        let create = args == ["account", "vault"];
+        let exists = secrets::has_vault(&paths)?;
+        if create || exists {
+            anyhow::ensure!(!(create && exists), "This profile already has a credential vault");
+            if create {
+                eprintln!("Thurn will use a master password at launch. Existing system keyring entries stay there. You may need to sign in again.");
+            }
+            let prompt = |label| rpassword::prompt_password(label).map(secrets::MasterPassword::new);
+            let password = prompt(if create { "New master password (at least 12 characters): " } else { "Master password: " })?;
+            if create {
+                anyhow::ensure!(password == prompt("Repeat master password: ")?, "Master passwords differ");
+            }
+            secrets::open_vault(&paths, password, create)?;
+            if create {
+                println!("Created encrypted credential vault. Run thurn-cli account keyring to move any credentials in config.toml.");
+                return Ok(());
+            }
+        }
+    }
     // Recover before anything can read the previous account or start syncing.
     // Diagnostics and database maintenance must never publish filesystem changes.
     if !matches!(args.first().map(String::as_str), Some("db" | "version" | "--version" | "-V" | "paths" | "help" | "--help" | "-h"))
@@ -572,13 +594,13 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("account") if args.get(1).map(String::as_str) == Some("keyring") => {
-            anyhow::ensure!(thurn_core::secrets::available(), "system keyring unavailable");
+            anyhow::ensure!(thurn_core::secrets::available(), "Unlock the system keyring or create a vault with thurn-cli account vault");
             let moved = thurn_core::accounts::move_passwords_to_keyring(&paths.config_file)?;
             if moved.is_empty() {
-                println!("No passwords in {}.", paths.config_file.display());
+                println!("No plaintext credentials in {}.", paths.config_file.display());
             }
             for m in moved {
-                println!("moved to the keyring: {m}");
+                println!("Stored securely: {m}");
             }
             Ok(())
         }

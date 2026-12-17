@@ -15,8 +15,10 @@ impl Entry {
     }
 }
 thread_local! {
+    static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DATA:RefCell<BTreeMap<Entry,(String,bool)>>=const{RefCell::new(BTreeMap::new())};
 }
+pub(crate) fn fail_next_write() { FAIL.set(true); }
 pub fn available() -> bool {
     true
 }
@@ -27,6 +29,7 @@ pub(crate) fn lookup_entry(kind: &str, name: &str) -> Result<Option<(String, boo
     Ok(DATA.with_borrow(|db| db.get(&Entry::new(kind, name)).cloned()))
 }
 pub(crate) fn set_entry(kind: &str, name: &str, secret: &str, legacy: bool) -> Result<()> {
+    anyhow::ensure!(!FAIL.replace(false), "mock credential store unavailable");
     DATA.with_borrow_mut(|db| db.insert(Entry::new(kind, name), (secret.to_string(), legacy)));
     Ok(())
 }

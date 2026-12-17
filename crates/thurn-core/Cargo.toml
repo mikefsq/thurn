@@ -12,6 +12,7 @@ age = "0.13.0"
 anyhow = "1.0.105"
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
 base64 = "0.23.1"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 jiff.workspace = true
 directories = "6.0.0"
 form_urlencoded = "1.2.3"
@@ -30,6 +31,7 @@ thurn-render = { version = "0.1.0", path = "../thurn-render" }
 notify = "9.0.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "blocking"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+scrypt = { version = "0.12", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -39,6 +41,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 toml = "1.2.3"
 toml_edit = "0.25.21"
 uuid = { version = "1", features = ["v4", "v5"] }
+zeroize = "1.9"
 webpki-roots = "1.0.12"
 calcard-next = "3.0.1"
 

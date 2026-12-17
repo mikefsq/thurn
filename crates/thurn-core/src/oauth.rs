@@ -1,4 +1,4 @@
-//! Sign in to mail providers with PKCE. Store refresh tokens in the keyring or a private file.
+//! Sign in to mail providers with PKCE. Require secure storage for refresh tokens.
 
 use crate::Paths;
 use crate::config::{Account, Auth, Provider};
@@ -92,12 +92,40 @@ pub fn fastmail_client_id() -> &'static str {
 struct OAuthCfg<'a> {
     ep: Endpoints,
     client_id: &'a str,
-    client_secret: Option<&'a str>,
+    client_secret: Option<String>,
+}
+
+// Bind saved secrets to a registration so a manual config edit cannot
+// forward one provider's secret to a different provider or client ID.
+fn registration(acct: &Account) -> Result<(Provider, &str)> {
+    match &acct.auth {
+        Auth::Oauth2 { provider, client_id: Some(id), .. } if !id.trim().is_empty() => Ok((*provider, id)),
+        _ => bail!("An OAuth client secret requires a custom client ID."),
+    }
+}
+
+pub(crate) fn encode_client_secret(acct: &Account, secret: &str) -> Result<String> {
+    anyhow::ensure!(!secret.trim().is_empty(), "Enter the OAuth client secret.");
+    Ok(serde_json::to_string(&(registration(acct)?, secret))?)
+}
+
+pub(crate) fn decode_client_secret(acct: &Account, value: &str) -> Result<String> {
+    let ((provider, id), secret): ((Provider, String), String) = serde_json::from_str(value)
+        .map_err(|_| anyhow::anyhow!("Invalid stored OAuth client secret."))?;
+    anyhow::ensure!((provider, id.as_str()) == registration(acct)? && !secret.trim().is_empty(),
+        "OAuth registration changed. Enter the client secret again.");
+    Ok(secret)
+}
+
+pub(crate) fn stored_client_secret(acct: &Account) -> Result<String> {
+    let value = crate::secrets::lookup("client_secret", &acct.name)?
+        .context("OAuth client secret unavailable. Unlock secure storage or enter the secret again.")?;
+    decode_client_secret(acct, &value)
 }
 
 fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
     match &acct.auth {
-        Auth::Oauth2 { provider, client_id, client_secret, tenant } => {
+        Auth::Oauth2 { provider, client_id, client_secret, client_secret_stored, tenant } => {
             let mut ep = endpoints(*provider, tenant);
             if *provider == Provider::Microsoft && !acct.mail_enabled {
                 let mut scopes = graph_scopes(acct);
@@ -107,8 +135,12 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
                 ep.scope = format!("{GRAPH_MAIL_RW} offline_access");
             }
             let (client_id, client_secret) = match client_id.as_deref().filter(|id| !id.trim().is_empty()) {
-                Some(id) => (id, client_secret.as_deref()),
-                None => build_registration(*provider).with_context(|| format!(
+                Some(id) => (id, match client_secret {
+                    Some(secret) => Some(secret.clone()),
+                    None if *client_secret_stored => Some(stored_client_secret(acct)?),
+                    None => None,
+                }),
+                None => build_registration(*provider).map(|(id, secret)| (id, secret.map(str::to_owned))).with_context(|| format!(
                     "This build has no {provider:?} OAuth registration. Set your credentials in Account Settings → Servers → Sign-in."
                 ))?,
             };
@@ -152,22 +184,17 @@ pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
 fn save(path: &Path, tok: &Token) -> Result<()> { save_file(path, tok) }
 
 #[cfg(unix)]
-/// Store the token in the keyring and remove its file after success. Fall back to a private file.
 fn save(path: &Path, tok: &Token) -> Result<()> {
-    match crate::secrets::set("oauth", &key(path), &serde_json::to_string(tok)?) {
-        Ok(()) => {
-            if let Err(e) = std::fs::remove_file(path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e).with_context(|| format!("Could not remove the previous token at {}", path.display()));
-            }
-            Ok(())
-        }
-        Err(e) => {
-            log::warn!("sign-in for {} kept in {} (unencrypted): no keyring: {e:#}", key(path), path.display());
-            save_file(path, tok)
-        }
+    let name = key(path);
+    let value = serde_json::to_string(tok)?;
+    crate::secrets::set("oauth", &name, &value)?;
+    anyhow::ensure!(crate::secrets::lookup("oauth", &name)?.as_ref() == Some(&value), "Cannot verify the saved sign-in");
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).with_context(|| format!("Could not remove the previous token at {}", path.display()));
     }
+    Ok(())
 }
 
 pub fn kept_where(acct: &Account, paths: &Paths) -> String {
@@ -178,7 +205,7 @@ pub fn kept_where(acct: &Account, paths: &Paths) -> String {
         #[cfg(unix)]
         format!("{} (private, unencrypted file)", path.display())
     } else if crate::secrets::contains("oauth", &key(&path)) {
-        "the keyring".into()
+        if crate::secrets::using_vault() { "the encrypted vault".into() } else { "the keyring".into() }
     } else {
         "nowhere".into()
     }
@@ -199,19 +226,18 @@ fn load(path: &Path) -> Result<Token> {
     };
     let tok: Token = serde_json::from_slice(&decode_token(&data)?)?;
     #[cfg(unix)]
-    if crate::secrets::set("oauth", &key(path), &serde_json::to_string(&tok)?).is_ok() {
-        let _ = std::fs::remove_file(path);
-    }
+    save(path, &tok)?;
     Ok(tok)
 }
 
 #[cfg(windows)]
 pub(crate) use crate::platform::dpapi::{encode as encode_token, decode as decode_token};
 #[cfg(unix)]
-pub(crate) fn encode_token(bytes: &[u8]) -> std::io::Result<&[u8]> { Ok(bytes) }
-#[cfg(unix)]
-pub(crate) use encode_token as decode_token;
+pub(crate) fn decode_token(bytes: &[u8]) -> std::io::Result<&[u8]> { Ok(bytes) }
+#[cfg(all(unix, test))]
+pub(crate) use decode_token as encode_token;
 
+#[cfg(any(windows, test))]
 fn save_file(path: &Path, tok: &Token) -> Result<()> {
     crate::platform::filesystem::replace_private(path, &encode_token(&serde_json::to_vec_pretty(tok)?)?)?;
     Ok(())
@@ -284,7 +310,7 @@ fn oauth_response(response: reqwest::blocking::Response) -> Result<serde_json::V
 
 fn post_token(cfg: &OAuthCfg, mut form: Vec<(&str, String)>) -> Result<Token> {
     form.push(("client_id", cfg.client_id.to_string()));
-    if let Some(s) = cfg.client_secret {
+    if let Some(s) = &cfg.client_secret {
         form.push(("client_secret", s.to_string()));
     }
     let body = form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
@@ -343,6 +369,8 @@ fn register_client(endpoint: &str, metadata: &str, scope: &str) -> Result<String
 /// Begin a PKCE sign-in with a loopback listener unless manual redirect capture was requested.
 pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Result<SignIn> {
     let cfg = oauth_cfg(acct)?;
+    #[cfg(unix)]
+    anyhow::ensure!(crate::secrets::available(), "Secure token storage is unavailable. Unlock the keyring or create a credential vault before signing in.");
     let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
     anyhow::ensure!(!fastmail || !paste, "Fastmail uses a loopback callback; omit --paste");
     let listener = if paste { None } else { Some(std::net::TcpListener::bind("127.0.0.1:0")?) };
@@ -414,6 +442,7 @@ pub(crate) fn exchange(acct: &Account, s: SignIn, pasted: Option<&str>) -> Resul
 }
 
 fn exchange_with_config(acct: &Account, cfg: OAuthCfg<'_>, s: SignIn, pasted: Option<&str>) -> Result<Token> {
+    anyhow::ensure!(cfg.client_secret.is_none() || cfg.client_id == s.client_id, "OAuth registration changed during sign-in. Sign in again.");
     let cfg = OAuthCfg { client_id: &s.client_id, ..cfg };
     let code = match (pasted, s.listener) {
         (Some(p), _) => code_from_redirect(p, &s.state)?,
@@ -627,7 +656,10 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
             return Ok(tok.access_token);
         }
         let mut cfg = oauth_cfg(&acct)?;
-        if let Some(id) = &tok.client_id { cfg.client_id = id; }
+        if let Some(id) = &tok.client_id {
+            anyhow::ensure!(cfg.client_secret.is_none() || cfg.client_id == id, "OAuth registration changed. Sign in again.");
+            cfg.client_id = id;
+        }
         let mut form = vec![("grant_type", "refresh_token".to_string()), ("refresh_token", tok.refresh_token.clone())];
         // Omit scopes on Google refresh to retain prior grants. Microsoft needs a resource-specific scope.
         if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) {
@@ -683,7 +715,7 @@ mod http_tests {
     fn config(token: String) -> OAuthCfg<'static> {
         let mut ep = endpoints(Provider::Google, "");
         ep.token = token;
-        OAuthCfg { ep, client_id: "desktop", client_secret: Some("a+b&c=d") }
+        OAuthCfg { ep, client_id: "desktop", client_secret: Some("a+b&c=d".into()) }
     }
 
     #[tokio::test]
@@ -737,6 +769,26 @@ client_id="desktop-client"
 client_secret="test-secret"
 "#).unwrap();
         check_browser_callback(&config, "desktop-client", Some("test-secret"));
+        let mut config = config;
+        let acct = &mut config.accounts[0];
+        crate::secrets::set("client_secret", &acct.name, &encode_client_secret(acct, "stored-secret").unwrap()).unwrap();
+        if let Auth::Oauth2 { client_secret, client_secret_stored, .. } = &mut acct.auth {
+            *client_secret = None;
+            *client_secret_stored = true;
+        }
+        check_browser_callback(&config, "desktop-client", Some("stored-secret"));
+        let acct = &mut config.accounts[0];
+        if let Auth::Oauth2 { client_id, .. } = &mut acct.auth {
+            *client_id = Some("other-client".into());
+        }
+        assert!(oauth_cfg(acct).is_err());
+        if let Auth::Oauth2 { client_id, provider, .. } = &mut acct.auth {
+            *client_id = Some("desktop-client".into());
+            *provider = Provider::Microsoft;
+        }
+        assert!(oauth_cfg(acct).is_err());
+        crate::secrets::delete("client_secret", &acct.name).unwrap();
+        assert!(oauth_cfg(acct).is_err());
     }
 
     fn check_browser_callback(config: &crate::config::Config, expected_id: &str, expected_secret: Option<&str>) {
@@ -809,7 +861,20 @@ fn token_refresh_replaces_private_file_without_following_links() -> Result<()> {
     save_file(&path, &token)?;
     #[cfg(unix)]
     assert_eq!(crate::platform::permissions::mode(&std::fs::metadata(&path)?) & 0o077, 0);
+    #[cfg(unix)]
+    {
+        crate::secrets::fail_next_write();
+        assert!(load(&path).is_err());
+        assert!(path.exists());
+    }
     assert_eq!(load(&path)?.bearer(), "fixture");
+    #[cfg(unix)]
+    {
+        assert!(!path.exists());
+        crate::secrets::fail_next_write();
+        assert!(save(&path, &token).is_err());
+        assert!(!path.exists());
+    }
     assert_eq!(std::fs::read(other)?, b"keep");
     Ok(())
 }
@@ -837,7 +902,7 @@ provider="google"
         if let Some(id) = default_client_id(Provider::Google) {
             let resolved = resolved.unwrap();
             assert!(resolved.client_id == id);
-            assert!(resolved.client_secret == option_env!("THURN_GOOGLE_CLIENT_SECRET").map(str::trim));
+            assert!(resolved.client_secret.as_deref() == option_env!("THURN_GOOGLE_CLIENT_SECRET").map(str::trim));
         } else {
             assert!(resolved.is_err());
         }

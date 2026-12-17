@@ -217,7 +217,7 @@ impl Spec {
             if let Some(cmd) = &self.password_cmd {
                 t += &format!("token_cmd = {}\n", q(cmd));
             } else {
-                t += &format!("token = {}\n", q(self.password.as_deref().context("enter an API token")?));
+                self.password.as_deref().filter(|s| !s.is_empty()).context("enter an API token")?;
             }
             return Ok(t);
         }
@@ -234,13 +234,13 @@ impl Spec {
                 }
                 if let Some(id) = id {
                     t += &format!("client_id = {}\n", q(id));
-                    if let Some(secret) = self.client_secret.as_deref().filter(|s| !s.is_empty()) {
-                        t += &format!("client_secret = {}\n", q(secret));
+                    if self.client_secret.is_some() {
+                        t += "client_secret_stored = true\n";
                     }
                 }
             }
             (None, Some(cmd), _) => t += &format!("method = \"password\"\npassword_cmd = {}\n", q(cmd)),
-            (None, None, Some(pw)) => t += &format!("method = \"password\"\npassword = {}\n", q(pw)),
+            (None, None, Some(_)) => t += "method = \"password\"\n",
             (None, None, None) => bail!("account needs --password-cmd, --password, or OAuth (--provider + --client-id)"),
         }
         Ok(t)
@@ -399,9 +399,6 @@ pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
     t["kind"] = toml_edit::value(spec.kind.as_str());
     t["url"] = toml_edit::value(spec.url.trim());
     t["user"] = toml_edit::value(spec.user.trim());
-    if let Some(p) = spec.password.as_deref().filter(|p| !p.is_empty()) {
-        t["password"] = toml_edit::value(p);
-    }
     if let Some(c) = spec.password_cmd.as_deref().filter(|p| !p.is_empty()) {
         t["password_cmd"] = toml_edit::value(c);
     }
@@ -416,20 +413,11 @@ pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
         toml_edit::Item::ArrayOfTables(a) => a.push(t),
         _ => bail!("dav is not a list of [[dav]] sections"),
     }
-    #[cfg(windows)]
-    if let Some(pw) = spec.password.as_deref().filter(|p| !p.is_empty()) {
+    if let Some(pw) = spec.password.as_deref().filter(|p| !p.is_empty() && spec.password_cmd.as_deref().is_none_or(str::is_empty)) {
         let key = validate_text(&doc.to_string())?.dav.last().unwrap().name.clone();
-        find_account(&mut doc, &key)?.remove("password");
-        return publish_credential(&key, pw, || check_and_write(config_file, &doc.to_string()));
+        return publish_credential("password", &key, pw, || check_and_write(config_file, &doc.to_string()));
     }
-    let cfg = check_and_write(config_file, &doc.to_string())?;
-    match spec.password.as_deref().filter(|p| !p.is_empty() && spec.password_cmd.as_deref().is_none_or(str::is_empty)) {
-        Some(pw) => {
-            let key = cfg.dav.last().unwrap().name.clone();
-            into_keyring(config_file, &key, pw, &["password"], cfg)
-        }
-        None => Ok(cfg),
-    }
+    check_and_write(config_file, &doc.to_string())
 }
 
 /// Apply path-based edits and validate the resulting configuration before writing. Numeric
@@ -438,6 +426,10 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
     let text = read_config_text(config_file)?;
     let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
     let acct = find_account(&mut doc, account)?;
+    let had_secret = acct.get("auth").and_then(|auth| auth.get("client_secret_stored"))
+        .and_then(|v| v.as_bool()) == Some(true);
+    let mut secret = None;
+    let mut reset_secret = false;
     for (path, value) in edits {
         if !account.is_empty() {
             anyhow::ensure!(!matches!(path.as_slice(), ["name"] | ["id"] | ["maildir_name"]), "Use the Maildir rename action to change storage");
@@ -447,7 +439,7 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
         }
         let (last, parents) = path.split_last().context("empty setting path")?;
         // A numeric path segment selects an entry in a TOML array of tables.
-        let mut table: &mut toml_edit::Table = acct;
+        let mut table: &mut dyn toml_edit::TableLike = acct;
         let mut k = 0;
         while k < parents.len() {
             let seg = parents[k];
@@ -461,6 +453,10 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
                     k += 1;
                     t
                 }
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(t)) => {
+                    k += 1;
+                    t
+                }
                 toml_edit::Item::ArrayOfTables(a) => {
                     let idx: usize = parents.get(k + 1).and_then(|n| n.parse().ok()).with_context(|| format!("{seg}: which one?"))?;
                     k += 2;
@@ -469,24 +465,63 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
                 _ => bail!("{seg} is not a section"),
             };
         }
-        match value {
+        match path.as_slice() {
+            ["auth", "client_secret_stored"] => bail!("The credential store manages this field."),
+            ["auth", "client_secret"] => {
+                secret = match value {
+                    Value::Str(s) => Some(s.as_str()),
+                    Value::Remove => None,
+                    _ => bail!("Invalid OAuth client secret."),
+                };
+                reset_secret = true;
+                continue;
+            }
+            ["auth"] if matches!(value, Value::Remove) => {
+                secret = None;
+                reset_secret = true;
+            }
+            ["auth", "client_id" | "provider"] => {
+                let old = table.get(last).and_then(|v| v.as_str());
+                reset_secret |= !matches!(value, Value::Str(v) if old == Some(v.as_str()));
+            }
+            _ => {}
+        }
+        let item = match value {
             Value::Remove => {
                 table.remove(last);
+                continue;
             }
-            Value::Str(v) => table[*last] = toml_edit::value(v.as_str()),
-            Value::Int(v) => table[*last] = toml_edit::value(*v),
-            Value::Float(v) => table[*last] = toml_edit::value(*v),
-            Value::Bool(v) => table[*last] = toml_edit::value(*v),
+            Value::Str(v) => toml_edit::value(v.as_str()),
+            Value::Int(v) => toml_edit::value(*v),
+            Value::Float(v) => toml_edit::value(*v),
+            Value::Bool(v) => toml_edit::value(*v),
             Value::List(v) => {
                 let mut arr = toml_edit::Array::new();
                 for x in v {
                     arr.push(x.as_str());
                 }
-                table[*last] = toml_edit::value(arr);
+                toml_edit::value(arr)
             }
+        };
+        table.insert(last, item);
+    }
+    if reset_secret && let Some(auth) = acct.get_mut("auth").and_then(|a| a.as_table_like_mut()) {
+        auth.remove("client_secret");
+        auth.remove("client_secret_stored");
+        if secret.is_some() {
+            auth.insert("client_secret_stored", toml_edit::value(true));
         }
     }
-    check_and_write(config_file, &doc.to_string())
+    let text = doc.to_string();
+    if let Some(secret) = secret {
+        let cfg = validate_text(&text)?;
+        return publish_client_secret(cfg.account(account)?, secret, || check_and_write(config_file, &text));
+    }
+    let cfg = check_and_write(config_file, &text)?;
+    if reset_secret && had_secret && crate::secrets::delete("client_secret", account).is_err() {
+        log::warn!("Could not remove the previous OAuth client secret. Unlock secure storage and run thurn-cli db clean.");
+    }
+    Ok(cfg)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -506,6 +541,14 @@ impl AccountSettings {
     pub fn read(config_file: &Path, account: &str) -> Result<Self> {
         let mut doc: toml_edit::DocumentMut = read_config_text(config_file)?.parse()?;
         Ok(Self(std::mem::take(find_account(&mut doc, account)?)))
+    }
+
+    /// Settings should never need to load a saved client secret into a widget.
+    pub fn has_client_secret(&self) -> bool {
+        self.0.get("auth").is_some_and(|auth| {
+            auth.get("client_secret").and_then(|s| s.as_str()).is_some_and(|s| !s.is_empty())
+                || auth.get("client_secret_stored").and_then(|v| v.as_bool()) == Some(true)
+        })
     }
 
     /// Nested settings, excluding arrays of tables such as identities.
@@ -861,8 +904,16 @@ fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
 /// Verify the selected calendar protocol before fixing it in a new account.
 /// Keep any new OAuth grant in memory until the user finishes adding the account.
 pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crate::oauth::Token>> {
-    let cfg = validate_text(&with_new_account(&paths.config_file, spec)?)?;
-    let acct = cfg.accounts.last().context("Missing new account")?;
+    let mut cfg = validate_text(&with_new_account(&paths.config_file, spec)?)?;
+    // The connection test needs the proposed credential only in memory.
+    let acct = cfg.accounts.last_mut().context("Missing new account")?;
+    match &mut acct.auth {
+        crate::config::Auth::Password { password, password_cmd: None } => *password = spec.password.clone(),
+        crate::config::Auth::Token { token, token_cmd: None } => *token = spec.password.clone(),
+        crate::config::Auth::Oauth2 { client_secret, .. } => *client_secret = spec.client_secret.clone(),
+        _ => {}
+    }
+    let acct = cfg.accounts.last().unwrap();
     if matches!(&acct.auth, crate::config::Auth::Oauth2 { .. }) {
         let signin = crate::oauth::begin(acct, false, &cfg)?;
         anyhow::ensure!(!signin.paste, "Calendar setup requires a loopback sign-in");
@@ -879,22 +930,15 @@ pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crat
 /// Preserve formatting outside the new account block.
 pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
     let text = with_new_account(config_file, spec)?;
-    #[cfg(windows)]
+    if let Some(secret) = spec.client_secret.as_deref() {
+        let cfg = validate_text(&text)?;
+        return publish_client_secret(cfg.accounts.last().unwrap(), secret, || check_and_write(config_file, &text));
+    }
     if let Some(pw) = spec.password.as_deref().filter(|_| spec.oauth.is_none() && spec.password_cmd.is_none()) {
         let key = validate_text(&text)?.accounts.last().unwrap().name.clone();
-        let mut doc = text.parse::<toml_edit::DocumentMut>()?;
-        let auth = find_account(&mut doc, &key)?["auth"].as_table_mut().context("Missing authentication")?;
-        auth.remove(if spec.api_token { "token" } else { "password" });
-        return publish_credential(&key, pw, || check_and_write(config_file, &doc.to_string()));
+        return publish_credential("password", &key, pw, || check_and_write(config_file, &text));
     }
-    let cfg = check_and_write(config_file, &text)?;
-    match spec.password.as_deref().filter(|_| spec.oauth.is_none() && spec.password_cmd.is_none()) {
-        Some(pw) => {
-            let key = cfg.accounts.last().unwrap().name.clone();
-            into_keyring(config_file, &key, pw, &["auth", if spec.api_token { "token" } else { "password" }], cfg)
-        }
-        None => Ok(cfg),
-    }
+    check_and_write(config_file, &text)
 }
 
 /// Replace just the credentials. Keep the incoming server, sync state and Maildir.
@@ -934,48 +978,32 @@ pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str,
                 if account.dav.is_some() { edits.push((vec!["dav", "enabled"], Value::Bool(false))); }
                 if account.cal.is_some() { edits.push((vec!["cal", "enabled"], Value::Bool(false))); }
             }
-            #[cfg(windows)]
-            return publish_credential(&account.name, credential, || update(path, name, &edits));
-            #[cfg(unix)]
-            {
-                edits.push((vec!["auth", method], Value::Str(credential.into())));
-                let cfg = update(path, name, &edits)?;
-                into_keyring(path, name, credential, &["auth", method], cfg)
-            }
+            publish_credential("password", &account.name, credential, || update(path, name, &edits))
         }
         _ => bail!("unsupported authentication method for this account"),
     }
 }
 
-#[cfg(windows)]
-fn publish_credential(key: &str, password: &str, publish: impl FnOnce() -> Result<Config>) -> Result<Config> {
+fn publish_client_secret(acct: &Account, secret: &str, publish: impl FnOnce() -> Result<Config>) -> Result<Config> {
+    let encoded = crate::oauth::encode_client_secret(acct, secret)?;
+    publish_credential("client_secret", &acct.name, &encoded, publish)
+}
+
+fn publish_credential(kind: &str, key: &str, secret: &str, publish: impl FnOnce() -> Result<Config>) -> Result<Config> {
     use crate::secrets;
-    let previous = secrets::lookup("password", key)?;
-    secrets::set("password", key, password)?;
+    let previous = secrets::lookup(kind, key)?;
+    secrets::set(kind, key, secret)?;
     let result = (|| {
-        anyhow::ensure!(secrets::lookup("password", key)?.as_deref() == Some(password), "Windows failed to retain the password");
+        anyhow::ensure!(secrets::lookup(kind, key)?.as_deref() == Some(secret), "Could not verify the saved credential");
         publish()
     })();
     if result.is_err() {
         match previous {
-            Some(old) => secrets::set("password", key, &old)?,
-            None => secrets::delete("password", key)?,
+            Some(old) => secrets::set(kind, key, &old)?,
+            None => secrets::delete(kind, key)?,
         }
     }
     result
-}
-
-/// Remove the password from config.toml only after reading it back from the keyring. Startup
-/// warns if the password remains on disk.
-fn into_keyring(config_file: &Path, name: &str, pw: &str, path: &[&str], written: Config) -> Result<Config> {
-    if !crate::secrets::available() {
-        return Ok(written);
-    }
-    if store_password(config_file, name, "password", pw).is_ok() && crate::secrets::get("password", name).as_deref() == Some(pw) {
-        return update(config_file, name, &[(path.to_vec(), Value::Remove)]);
-    }
-    log::warn!("{name}: the keyring didn't keep the password; it stays in config.toml");
-    Ok(written)
 }
 
 // Configuration-only helper for TOML editing tests. Actual removal must also
@@ -1272,9 +1300,13 @@ pub fn move_passwords_to_keyring(config_file: &Path) -> Result<Vec<String>> {
     let cfg: Config = toml::from_str(&read_config_text(config_file)?).context("the current config doesn't parse; fix it first")?;
     let mut moved = vec![];
     visit_passwords(&cfg, |name, kind, secret, path, what| {
-        store_password(config_file, name, kind, secret)?;
-        anyhow::ensure!(crate::secrets::get(kind, name).as_deref() == Some(secret), "the keyring didn't keep {name}'s {what}");
-        update(config_file, name, &[(path.to_vec(), Value::Remove)])?;
+        if kind == "client_secret" {
+            update(config_file, name, &[(path.to_vec(), Value::Str(secret.into()))])?;
+        } else {
+            store_password(config_file, name, kind, secret)?;
+            anyhow::ensure!(crate::secrets::get(kind, name).as_deref() == Some(secret), "the keyring didn't keep {name}'s {what}");
+            update(config_file, name, &[(path.to_vec(), Value::Remove)])?;
+        }
         moved.push(format!("{name}: {what}"));
         Ok(())
     })?;
@@ -1285,6 +1317,8 @@ fn visit_passwords(cfg: &Config, mut take: impl FnMut(&str, &str, &str, &[&str],
     for a in &cfg.accounts {
         match &a.auth {
             crate::config::Auth::Password { password: Some(p), .. } => take(&a.name, "password", p, &["auth", "password"], "password")?,
+            crate::config::Auth::Oauth2 { client_secret: Some(s), .. } =>
+                take(&a.name, "client_secret", s, &["auth", "client_secret"], "OAuth client secret")?,
             crate::config::Auth::Token { token: Some(t), .. } => take(&a.name, "password", t, &["auth", "token"], "API token")?,
             _ => {}
         }
@@ -1345,7 +1379,7 @@ struct Bundle {
     version: u32,
     config: String,
     tokens: BTreeMap<String, String>,
-    /// Keyring entries keyed by password, dav, or cal and the account name.
+    /// Secure credentials keyed by kind and account name.
     #[serde(default)]
     secrets: BTreeMap<String, String>,
     #[serde(default)]
@@ -1361,7 +1395,7 @@ pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
         let filename = format!("{stem}.json");
         let token = match std::fs::read(paths.tokens().join(&filename)) {
             Ok(data) => Some(std::str::from_utf8(&crate::oauth::decode_token(&data)?)?.to_owned()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::secrets::get("oauth", &filename),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::secrets::lookup("oauth", &filename)?,
             Err(e) => return Err(e.into()),
         };
         if let Some(token) = token {
@@ -1374,11 +1408,15 @@ pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
     let mut scoped_contacts = Vec::new();
     for name in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)) {
         for kind in ["password", "dav", "cal"] {
-            if let Some((p, legacy)) = crate::secrets::lookup_entry(kind, name).map_err(|e| log::warn!("keyring: {e:#}")).ok().flatten() {
+            if let Some((p, legacy)) = crate::secrets::lookup_entry(kind, name)? {
                 if kind == "dav" && !legacy { scoped_contacts.push(name.clone()); }
                 secrets.insert(format!("{kind}:{name}"), p);
             }
         }
+    }
+    for acct in cfg.accounts.iter().filter(|a| a.has_stored_client_secret()) {
+        let secret = crate::oauth::stored_client_secret(acct)?;
+        secrets.insert(format!("client_secret:{}", acct.name), crate::oauth::encode_client_secret(acct, &secret)?);
     }
     let n = tokens.len() + secrets.len();
     let plain = serde_json::to_vec(&Bundle { version: 1, config, tokens, secrets, scoped_contacts })?;
@@ -1392,7 +1430,7 @@ pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
 }
 
 /// Restore credentials and settings from an export. Forced replacement backs up config.toml.
-/// Warnings identify credentials saved in plaintext when the keyring is unavailable.
+/// Warnings identify stale sign-ins excluded from the restore.
 pub fn import(paths: &Paths, file: &Path, passphrase: &str, force: bool) -> Result<(Config, Vec<String>)> {
     let enc = std::fs::read(file)?;
     let plain = age::decrypt(&age::scrypt::Identity::new(passphrase.to_owned().into()), &enc)
@@ -1405,8 +1443,7 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
     anyhow::ensure!(b.version == 1, "Unsupported backup version {}", b.version);
     let cfg = validate_text(&b.config).context("Invalid backup configuration")?;
     // Older backups may contain inline credentials. Extract them before
-    // writing even the staged configuration to a Windows profile.
-    #[cfg(windows)]
+    // writing even the staged configuration.
     let cfg = {
         let mut doc = b.config.parse::<toml_edit::DocumentMut>()?;
         visit_passwords(&cfg, |name, kind, value, path, _| {
@@ -1416,7 +1453,13 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
                 table = table.get_mut(parent).and_then(|v| v.as_table_like_mut()).context("Missing credential section")?;
             }
             anyhow::ensure!(table.remove(field).is_some(), "Missing credential field");
-            b.secrets.insert(format!("{kind}:{name}"), value.to_owned());
+            let value = if kind == "client_secret" {
+                table.insert("client_secret_stored", toml_edit::value(true));
+                crate::oauth::encode_client_secret(cfg.account(name)?, value)?
+            } else {
+                value.to_owned()
+            };
+            b.secrets.insert(format!("{kind}:{name}"), value);
             if kind == "dav" { b.scoped_contacts.push(name.to_owned()); }
             Ok(())
         })?;
@@ -1437,10 +1480,15 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
     for name in b.tokens.keys() {
         anyhow::ensure!(matches!(owners.get(name), Some(Some(_))), "Ambiguous token name {name:?}");
     }
+    for acct in cfg.accounts.iter().filter(|a| a.has_stored_client_secret()) {
+        let secret = b.secrets.get(&format!("client_secret:{}", acct.name)).context("Missing OAuth client secret in backup")?;
+        crate::oauth::decode_client_secret(acct, secret)?;
+    }
     for key in b.secrets.keys() {
         let (kind, name) = key.split_once(':').context("Invalid credential name in backup")?;
         anyhow::ensure!(
-            matches!(kind, "password" | "dav" | "cal") && (cfg.accounts.iter().any(|a| a.name == name) || cfg.dav.iter().any(|d| d.name == name)),
+            (matches!(kind, "password" | "dav" | "cal") && (cfg.accounts.iter().any(|a| a.name == name) || cfg.dav.iter().any(|d| d.name == name)))
+                || (kind == "client_secret" && cfg.accounts.iter().any(|a| a.name == name && a.has_stored_client_secret())),
             "Unrecognized backup credential {key:?}"
         );
     }
@@ -1465,15 +1513,22 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
     let dir = paths.tokens();
     let mut tokens = Vec::new();
     for (stem, token) in &b.tokens {
-        let path = dir.join(format!("{stem}.json"));
-        let incoming = stage(&path, &crate::oauth::encode_token(token.as_bytes())?)?;
-        let backup = match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() => Some(stage(&path, &std::fs::read(&path)?)?),
+        let filename = format!("{stem}.json");
+        let path = dir.join(&filename);
+        let exists = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => true,
             Ok(_) => bail!("Token destination is not a regular file: {}", path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
         };
-        tokens.push((path, incoming, backup));
+        #[cfg(windows)]
+        {
+            let incoming = stage(&path, &crate::oauth::encode_token(token.as_bytes())?)?;
+            let backup = if exists { Some(stage(&path, &std::fs::read(&path)?)?.into_temp_path()) } else { None };
+            tokens.push((path, incoming, backup));
+        }
+        #[cfg(unix)]
+        tokens.push((path, filename, token, exists));
     }
     // Check for archive conflicts and initialize fresh named roots before
     // installing credentials or publishing the new configuration.
@@ -1481,27 +1536,40 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
     let mut installed = Vec::new();
     let mut keyring = Vec::new();
     let install = || -> Result<(Config, Vec<String>)> {
-        if let Some(old) = old {
-            let backup = paths.config_file.with_extension("toml.bak");
-            stage(&backup, &old)?.persist(&backup)?;
+        for (key, secret) in &b.secrets {
+            let (kind, name) = key.split_once(':').context("Invalid credential name in backup")?;
+            let legacy = kind == "dav" && !b.scoped_contacts.iter().any(|n| n == name);
+            restore_secret(kind, name, secret, legacy, &mut keyring)?;
         }
-        let restored = restore_passwords(&config, cfg, &b.secrets, &b.scoped_contacts, &mut keyring)?;
+        #[cfg(windows)]
         for (path, incoming, backup) in tokens {
             incoming.persist(&path)?;
             installed.push((path, backup));
+        }
+        #[cfg(unix)]
+        for (path, filename, token, exists) in tokens {
+            restore_secret("oauth", &filename, token, false, &mut keyring)?;
+            // A legacy token would shadow the restored one. Move it aside
+            // for rollback without writing another plaintext copy.
+            if exists {
+                let backup = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
+                std::fs::rename(&path, &backup)?;
+                installed.push((path, Some(backup)));
+            }
+        }
+        if let Some(old) = old {
+            let backup = paths.config_file.with_extension("toml.bak");
+            stage(&backup, &old)?.persist(&backup)?;
         }
         if force {
             config.persist(&paths.config_file)?;
         } else {
             config.persist_noclobber(&paths.config_file)?;
         }
-        Ok(restored)
+        Ok((cfg, skipped))
     };
     match install() {
-        Ok((cfg, mut warnings)) => {
-            warnings.splice(0..0, skipped);
-            Ok((cfg, warnings))
-        }
+        Ok(result) => Ok(result),
         Err(error) => {
             let mut recovery = Vec::new();
             for (kind, name, previous) in keyring.into_iter().rev() {
@@ -1517,7 +1585,7 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
                 if let Some(file) = previous {
                     if let Err(e) = file.persist(&path) {
                         let cause = e.error;
-                        let backup = e.file.keep().map(|(_, p)| p.display().to_string()).unwrap_or_else(|e| e.to_string());
+                        let backup = e.path.keep().map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string());
                         recovery.push(format!("{}: {cause}. Previous token: {backup}", path.display()));
                     }
                 } else if let Err(e) = std::fs::remove_file(&path) {
@@ -1532,75 +1600,18 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
     }
 }
 
-fn restore_passwords(
-    staged_config: &Path,
-    mut cfg: Config,
-    secrets: &BTreeMap<String, String>,
-    scoped_contacts: &[String],
+fn restore_secret(
+    kind: &str, name: &str, secret: &str, legacy: bool,
     changed: &mut Vec<(String, String, Option<(String, bool)>)>,
-) -> Result<(Config, Vec<String>)> {
-    let mut warnings = vec![];
-    for (key, secret) in secrets {
-        let (kind, name) = key.split_once(':').context("Invalid credential name in backup")?;
-        let legacy = kind == "dav" && !scoped_contacts.iter().any(|n| n == name);
-        match crate::secrets::lookup_entry(kind, name).and_then(|previous| {
-            crate::secrets::set_entry(kind, name, secret, legacy)?;
-            Ok(previous)
-        }) {
-            Ok(previous) => {
-                changed.push((kind.into(), name.into(), previous));
-                #[cfg(windows)]
-                anyhow::ensure!(
-                    crate::secrets::lookup_entry(kind, name)? == Some((secret.clone(), legacy)),
-                    "Credential Manager did not retain the restored credential"
-                );
-            }
-            Err(e) if cfg!(windows) => return Err(e.context("Cannot restore passwords without Credential Manager")),
-            Err(e) => {
-                let destinations = match config_password_paths(&cfg, name, kind, legacy, secrets.contains_key(&format!("cal:{name}"))) {
-                    Ok(paths) => paths,
-                    Err(reason) => {
-                        warnings.push(reason.to_string());
-                        continue;
-                    }
-                };
-                let mut edits = Vec::new();
-                for path in destinations {
-                    if get(staged_config, name, &path).is_none() {
-                        edits.push((path, Value::Str(secret.clone())));
-                    }
-                }
-                if edits.is_empty() {
-                    warnings.push(format!("Kept the existing configuration for {name}. The backup contains an unused {kind} credential."));
-                    continue;
-                }
-                cfg = update(staged_config, name, &edits)?;
-                warnings.push(format!("Restored the {kind} credential for {name} to the private configuration file. Keyring unavailable: {e:#}"));
-            }
-        }
-    }
-    Ok((cfg, warnings))
-}
-
-fn config_password_paths(cfg: &Config, name: &str, kind: &str, legacy: bool, has_calendar_password: bool)
-    -> Result<Vec<Vec<&'static str>>> {
-    let account = cfg.accounts.iter().find(|a| a.name == name);
-    if legacy && let Some(a) = account && a.cal.is_some() {
-        anyhow::ensure!(crate::addressbook::identical_dav_scopes(a)?,
-            "Set the DAV passwords for {name} in Account Settings. The shared backup credential has no verified common scope.");
-        if !has_calendar_password {
-            return Ok(vec![vec!["dav", "password"], vec!["cal", "password"]]);
-        }
-    }
-    let path = match (account, kind) {
-        (None, "password") => vec!["password"],
-        (Some(a), "dav") if a.dav.is_some() => vec!["dav", "password"],
-        (Some(a), "cal") if a.cal.is_some() => vec!["cal", "password"],
-        (Some(a), "password") if matches!(a.auth, crate::config::Auth::Token { .. }) => vec!["auth", "token"],
-        (Some(a), "password") if matches!(a.auth, crate::config::Auth::Password { .. }) => vec!["auth", "password"],
-        _ => return Ok(Vec::new()),
-    };
-    Ok(vec![path])
+) -> Result<()> {
+    let previous = crate::secrets::lookup_entry(kind, name)?;
+    crate::secrets::set_entry(kind, name, secret, legacy)?;
+    changed.push((kind.into(), name.into(), previous));
+    anyhow::ensure!(
+        crate::secrets::lookup_entry(kind, name)?.is_some_and(|(v, flag)| v == secret && flag == legacy),
+        "Could not verify the restored credential"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1726,9 +1737,12 @@ mod tests {
         let cfg = add(path, &spec).unwrap();
         let key = &cfg.accounts[0].name;
         let leaf = cfg.accounts[0].maildir_leaf();
+        assert_eq!(crate::oauth::stored_client_secret(&cfg.accounts[0]).unwrap(), "original-secret");
+        assert!(!std::fs::read_to_string(path).unwrap().contains("original-secret"));
         let cfg = change_mail_auth(path, key, "password", "test-password", None).unwrap();
         let mail = cfg.account(key).unwrap();
         assert!(mail.mail_enabled && mail.google_server());
+        assert!(!crate::secrets::contains("client_secret", key));
         assert!(matches!(mail.auth, crate::config::Auth::Password { .. }));
         assert!(crate::addressbook::accounts(&cfg).is_empty());
         assert!(crate::calendar::accounts(&cfg).is_empty());
@@ -1739,8 +1753,9 @@ mod tests {
         let cfg = change_mail_auth(path, key, "oauth2", "id", Some("secret")).unwrap();
         let mail = cfg.account(key).unwrap();
         assert_eq!(mail.maildir_leaf(), leaf);
-        assert!(matches!(&mail.auth, crate::config::Auth::Oauth2 { client_id: Some(id), client_secret: Some(secret), .. }
-            if id == "id" && secret == "secret"));
+        assert!(matches!(&mail.auth, crate::config::Auth::Oauth2 { client_id: Some(id), client_secret: None, .. }
+            if id == "id"));
+        assert_eq!(crate::oauth::stored_client_secret(mail).unwrap(), "secret");
         assert_eq!(mail.cal.as_ref().unwrap().enabled, Some(false));
         assert_eq!(mail.dav.as_ref().unwrap().enabled, Some(false));
         assert!(!std::fs::read_to_string(path).unwrap().contains("test-password"));
@@ -1986,8 +2001,8 @@ mod tests {
         custom.apply_preset(Preset::Microsoft, Some("work-app".into())).unwrap();
         custom.client_secret = Some("test-value".into());
         let cfg = validate_text(&custom.to_toml().unwrap()).unwrap();
-        assert!(matches!(&cfg.accounts[0].auth, crate::config::Auth::Oauth2 { client_id: Some(id), client_secret: Some(secret), tenant, .. }
-            if id == "work-app" && secret == "test-value" && tenant == "organizations"));
+        assert!(matches!(&cfg.accounts[0].auth, crate::config::Auth::Oauth2 { client_id: Some(id), client_secret: None, client_secret_stored: true, tenant, .. }
+            if id == "work-app" && tenant == "organizations"));
         let cfg = add(&p.config_file, &s).unwrap();
         assert!(cfg.accounts[1].sends_through_graph() && cfg.accounts[1].smtp.is_some());
         assert_eq!(cfg.accounts[1].imap.as_ref().unwrap().host, "outlook.office365.com");
@@ -2012,31 +2027,113 @@ mod tests {
     }
 
     #[test]
-    fn backup_restores_only_the_services_that_owned_the_password() {
-        let config = r#"
-            [[account]]
-            name = "home"
-            [[account.identity]]
-            address = "user@example.test"
-            [account.auth]
-            method = "password"
-            [account.imap]
-            user = "user"
-            host = "example.test"
-            [account.dav]
-            url = "https://dav.example.test/contacts/"
-            [account.cal]
-            url = "https://dav.example.test/cal/"
-        "#;
-        let mut cfg: Config = toml::from_str(config).unwrap();
-        let contacts = vec!["dav", "password"];
-        let calendar = vec!["cal", "password"];
-        assert_eq!(config_password_paths(&cfg, "home", "dav", true, false).unwrap(), [contacts.clone(), calendar.clone()]);
-        assert_eq!(config_password_paths(&cfg, "home", "dav", true, true).unwrap(), [contacts.clone()]);
-        assert_eq!(config_password_paths(&cfg, "home", "dav", false, false).unwrap(), [contacts]);
-        cfg.accounts[0].cal.as_mut().unwrap().allowed_origins.push("https://extra.example.test".into());
-        assert!(config_password_paths(&cfg, "home", "dav", true, false).is_err());
-        assert_eq!(config_password_paths(&cfg, "home", "cal", false, true).unwrap(), [calendar]);
+    fn migrate_rotate_and_restore_oauth_registration() -> Result<()> {
+        let p = tmp("client-secret");
+        let original = r#"[[account]]
+name = "legacy"
+identity = [{address="user@example.org"}]
+imap = {host="imap.gmail.com", user="me"}
+auth = {method="oauth2", provider="google", client_id="custom", client_secret="inline-fixture"}
+"#;
+        let cfg = check_and_write(&p.config_file, original)?;
+        assert_eq!(cfg.plain_passwords(), ["legacy: OAuth client secret"]);
+        let legacy = p.data_dir.join("old.age");
+        export(&p, &legacy, "backup")?;
+        crate::secrets::fail_next_write();
+        assert!(move_passwords_to_keyring(&p.config_file).is_err());
+        assert_eq!(std::fs::read_to_string(&p.config_file)?, original);
+        assert_eq!(move_passwords_to_keyring(&p.config_file)?.len(), 1);
+        let text = std::fs::read_to_string(&p.config_file)?;
+        assert!(!text.contains("inline-fixture"));
+        let migrated = validate_text(&text)?;
+        assert!(migrated.plain_passwords().is_empty());
+        let acct = migrated.account("legacy")?;
+        assert_eq!(crate::oauth::stored_client_secret(acct)?, "inline-fixture");
+        let edits = [(vec!["auth", "client_secret"], Value::Str("replacement-fixture".into()))];
+        crate::secrets::fail_next_write();
+        assert!(update(&p.config_file, "legacy", &edits).is_err());
+        assert_eq!(crate::oauth::stored_client_secret(acct)?, "inline-fixture");
+        assert!(publish_client_secret(acct, "temporary", || bail!("config write failed")).is_err());
+        assert_eq!(crate::oauth::stored_client_secret(acct)?, "inline-fixture");
+        let changed = update(&p.config_file, "legacy", &edits)?;
+        assert_eq!(crate::oauth::stored_client_secret(changed.account("legacy")?)?, "replacement-fixture");
+        assert!(!std::fs::read_to_string(&p.config_file)?.contains("replacement-fixture"));
+        let backup = p.data_dir.join("new.age");
+        assert_eq!(export(&p, &backup, "backup")?, 1);
+        let reset = update(&p.config_file, "legacy", &[(vec!["auth", "client_id"], Value::Remove)])?;
+        assert!(!reset.account("legacy")?.has_stored_client_secret());
+        assert!(!crate::secrets::contains("client_secret", "legacy"));
+
+        for (file, expected) in [(legacy, "inline-fixture"), (backup, "replacement-fixture")] {
+            let q = tmp(expected);
+            crate::secrets::fail_next_write();
+            assert!(import(&q, &file, "backup", false).is_err());
+            assert!(!q.config_file.exists());
+            let (cfg, _) = import(&q, &file, "backup", false)?;
+            assert!(!std::fs::read_to_string(&q.config_file)?.contains(expected));
+            assert_eq!(crate::oauth::stored_client_secret(cfg.account("legacy")?)?, expected);
+            assert!(cfg.plain_passwords().is_empty());
+            crate::secrets::delete("client_secret", "legacy")?;
+            assert!(export(&q, &q.data_dir.join("missing.age"), "backup").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_inline_password_only_after_secure_write() -> Result<()> {
+        let p = tmp("inline-password");
+        let original = r#"[[account]]
+name = "legacy"
+identity = [{address="user@example.org"}]
+imap = {host="imap.example.org", user="me"}
+auth = {method="password", password="synthetic-secret"}
+"#;
+        check_and_write(&p.config_file, original)?;
+        crate::secrets::fail_next_write();
+        assert!(move_passwords_to_keyring(&p.config_file).is_err());
+        assert_eq!(std::fs::read_to_string(&p.config_file)?, original);
+        assert_eq!(move_passwords_to_keyring(&p.config_file)?.len(), 1);
+        assert!(!std::fs::read_to_string(&p.config_file)?.contains("synthetic-secret"));
+        assert_eq!(crate::secrets::get("password", "legacy").as_deref(), Some("synthetic-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_secret_writes_never_publish_credentials_or_change_auth() -> Result<()> {
+        let p = tmp("credential-failure");
+        let spec = Spec { name: "example".into(), email: "user@example.org".into(),
+            imap_host: "imap.example.org".into(), password: Some("synthetic-password".into()), ..Default::default() };
+        assert!(!spec.to_toml()?.contains("synthetic-password"));
+        crate::secrets::fail_next_write();
+        assert!(add(&p.config_file, &spec).is_err());
+        assert!(!p.config_file.exists());
+        let cfg = add(&p.config_file, &spec)?;
+        let key = &cfg.accounts[0].name;
+        let before = std::fs::read_to_string(&p.config_file)?;
+        assert!(!before.contains("synthetic-password"));
+        crate::secrets::fail_next_write();
+        assert!(change_mail_auth(&p.config_file, key, "password", "replacement", None).is_err());
+        assert_eq!(crate::secrets::get("password", key).as_deref(), Some("synthetic-password"));
+        let dav = DavSpec { name: "contacts".into(), user: "user".into(), kind: "carddav".into(),
+            url: "https://example.org/".into(), password: Some("another-password".into()), ..Default::default() };
+        crate::secrets::fail_next_write();
+        assert!(add_dav(&p.config_file, &dav).is_err());
+        let bundle = Bundle { version: 1, config: legacy_account(&spec),
+            secrets: BTreeMap::new(), tokens: BTreeMap::new(), scoped_contacts: vec![] };
+        crate::secrets::fail_next_write();
+        assert!(restore_bundle(&p, bundle, true).is_err());
+        assert!(!p.config_file.with_extension("toml.bak").exists());
+        assert_eq!(std::fs::read_to_string(&p.config_file)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_preserves_legacy_dav_scope() -> Result<()> {
+        for legacy in [true, false] {
+            restore_secret("dav", "home", "saved", legacy, &mut Vec::new())?;
+            assert_eq!(crate::secrets::lookup_entry("dav", "home")?, Some(("saved".into(), legacy)));
+        }
+        Ok(())
     }
 
     #[test]
@@ -2101,6 +2198,9 @@ mod tests {
         table.remove("id");
         table.remove("display_name");
         table["name"] = toml_edit::value(&spec.name);
+        if let Some(password) = &spec.password {
+            table["auth"]["password"] = toml_edit::value(password);
+        }
         doc.to_string()
     }
 
@@ -2120,10 +2220,15 @@ mod tests {
         };
         let (_, warnings) = restore_bundle(&p, bundle, true).unwrap();
         assert_eq!(warnings.iter().filter(|w| w.starts_with("Skipped the sign-in token")).count(), 2, "{warnings:?}");
+        #[cfg(unix)]
+        {
+            assert!(!p.tokens().join("home.json").exists());
+            assert_eq!(crate::secrets::get("oauth", "home.json").as_deref(), Some("replacement"));
+        }
+        #[cfg(windows)]
         assert_eq!(&crate::oauth::decode_token(&std::fs::read(p.tokens().join("home.json")).unwrap()).unwrap()[..], b"replacement");
         assert!(!p.tokens().join("old.json").exists());
         assert!(!p.tokens().join("../escape.json").exists());
-        #[cfg(windows)]
         {
             assert!(!std::fs::read_to_string(&p.config_file).unwrap().contains("password ="));
             assert_eq!(crate::secrets::get("password", "home").as_deref(), Some("test"));
@@ -2171,7 +2276,7 @@ mod tests {
         let key = add(&p.config_file, &s).unwrap().accounts[0].name.clone();
         write_private(&p.tokens().join(format!("{key}.json")), &crate::oauth::encode_token(b"{\"t\":1}").unwrap()).unwrap();
         let file = p.data_dir.join("bundle.age");
-        assert_eq!(export(&p, &file, "correct horse").unwrap(), if cfg!(windows) { 2 } else { 1 });
+        assert_eq!(export(&p, &file, "correct horse").unwrap(), 2);
         assert!(!std::fs::read(&file).unwrap().windows(secret.len()).any(|w| w == secret.as_bytes()), "encrypted");
 
         let q = tmp("import");
@@ -2179,6 +2284,12 @@ mod tests {
         let (cfg, _) = import(&q, &file, "correct horse", false).unwrap();
         assert_eq!(cfg.accounts[0].name, key);
         assert_eq!(cfg.accounts[0].label(), "a");
+        #[cfg(unix)]
+        {
+            assert!(!q.tokens().join(format!("{key}.json")).exists());
+            assert_eq!(crate::secrets::get("oauth", &format!("{key}.json")).as_deref(), Some(r#"{"t":1}"#));
+        }
+        #[cfg(windows)]
         assert_eq!(&crate::oauth::decode_token(&std::fs::read(q.tokens().join(format!("{key}.json"))).unwrap()).unwrap()[..], b"{\"t\":1}");
         assert!(import(&q, &file, "correct horse", false).is_err(), "no silent overwrite");
         import(&q, &file, "correct horse", true).unwrap();

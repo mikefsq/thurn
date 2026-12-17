@@ -10,6 +10,33 @@ Thurn is privacy focused. It renders HTML mail without remote images and scripts
 
 [Privacy Statement](docs/PRIVACY.md) · [Terms of Service](docs/TERMS.md) · [License](LICENSE)
 
+## Saved sign-ins
+
+Thurn uses the system keyring by default. If the keyring is unavailable at
+startup, the desktop app offers to create an encrypted credential vault.
+Choose **Skip for Now** if the keyring is temporarily unavailable. Thurn
+will refuse to save a credential if secure storage fails.
+
+To create a vault from the terminal, close Thurn and run
+`thurn-cli account vault`. Choose a master password of at least 12 characters.
+Thurn asks for it at launch and for each CLI invocation that opens the profile.
+Keep a copy somewhere safe. There is no password reset. Existing system keyring
+entries stay in the keyring, so you may need to sign in again. Windows continues
+to protect OAuth tokens with DPAPI.
+
+Use **Settings → General → Passwords** or `thurn-cli account keyring` to move
+passwords, API tokens, and custom OAuth client secrets from older configurations
+to the active store. Thurn verifies each saved credential before removing it
+from `config.toml`. In Account Settings, leave the client secret blank to keep
+the saved value. Changing the Google client ID requires a new secret.
+Thurn migrates old Unix OAuth token files on use and verifies the saved token
+before removing the file. Previous backups may still contain credentials.
+
+The vault protects saved sign-ins. Public OAuth client IDs and tenant names
+stay in the configuration file. The Google registration supplied at build time
+remains part of the executable. Mail, indexes, and logs remain separate. Explicit
+`password_cmd` and `token_cmd` settings still work.
+
 ## Build and run
 
 ### Linux

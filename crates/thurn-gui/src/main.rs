@@ -14,6 +14,7 @@ mod bulk;
 mod calact;
 mod calendar;
 mod vcalendar;
+mod vault;
 mod complete;
 mod connectivity;
 mod dispatch;
@@ -4155,27 +4156,43 @@ fn main() -> glib::ExitCode {
         let pending = pending.clone();
         let start = start.clone();
         app.connect_startup(move |app| {
-            if !requested && matches!(Paths::discover().and_then(|paths|
-                thurn_core::store::verify::recovery_needed(&paths)), Ok(false)) {
-                return;
-            }
             pending.replace(Some(Vec::new()));
-            let title = if requested { "Convert to Local Archive" } else { "Account recovery" };
-            let window = gtk::Window::builder().application(app).title(title)
-                .deletable(false).resizable(false).build();
-            let panel = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            panel.set_margin_top(20);
-            panel.set_margin_bottom(20);
-            panel.set_margin_start(20);
-            panel.set_margin_end(20);
-            panel.append(&gtk::Spinner::builder().spinning(true).build());
-            let status = if requested { "Finishing sync and preparing your local archive…" }
-                else { "Finishing pending account changes…" };
-            panel.append(&gtk::Label::new(Some(status)));
-            window.set_child(Some(&panel));
-            window.present();
             let (app, pending, start) = (app.clone(), pending.clone(), start.clone());
+            let hold = app.hold();
             glib::spawn_future_local(async move {
+                let _hold = hold;
+                match vault::prepare(&app).await {
+                    Ok(true) => {}
+                    Ok(false) => return app.quit(),
+                    Err(error) => {
+                        let dialog = gtk::AlertDialog::builder().message("Cannot open the credential vault")
+                            .detail(format!("{error:#}")).buttons(["Quit"]).build();
+                        let _ = dialog.choose_future(gtk::Window::NONE).await;
+                        return app.quit();
+                    }
+                }
+                if !requested && matches!(Paths::discover().and_then(|paths|
+                    thurn_core::store::verify::recovery_needed(&paths)), Ok(false)) {
+                    let files = pending.take().unwrap_or_default();
+                    if start(&app, None) && !files.is_empty() {
+                        app.open(&files, "");
+                    }
+                    return;
+                }
+                let title = if requested { "Convert to Local Archive" } else { "Account recovery" };
+                let window = gtk::Window::builder().application(&app).title(title)
+                    .deletable(false).resizable(false).build();
+                let panel = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+                panel.set_margin_top(20);
+                panel.set_margin_bottom(20);
+                panel.set_margin_start(20);
+                panel.set_margin_end(20);
+                panel.append(&gtk::Spinner::builder().spinning(true).build());
+                let status = if requested { "Finishing sync and preparing your local archive…" }
+                    else { "Finishing pending account changes…" };
+                panel.append(&gtk::Label::new(Some(status)));
+                window.set_child(Some(&panel));
+                window.present();
                 let result = gio::spawn_blocking(move || finish_archive(requested))
                     .await.unwrap_or_else(|_| Err(anyhow::anyhow!("Account update was interrupted.")));
                 let result = match result {

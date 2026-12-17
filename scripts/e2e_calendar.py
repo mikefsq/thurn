@@ -6,7 +6,7 @@ Usage: python3 -I -u scripts/e2e_calendar.py
 import base64, os, re, shutil, subprocess, sys, tempfile, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI as THURN
+from test_paths import CLI as THURN, PASSWORD_COMMAND
 
 DAV = "http://127.0.0.1:31232"
 CAL = "/test/calendar/"
@@ -20,7 +20,7 @@ def check(cond, what):
 
 
 def run(home, *args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home, TZ="UTC"), capture_output=True, text=True,
+    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home, TZ="UTC", THURN_TEST_PASSWORD="pass"), capture_output=True, text=True,
                        stdin=subprocess.DEVNULL, timeout=120)
     return p.returncode, (p.stdout + p.stderr).strip()
 
@@ -321,7 +321,7 @@ check(not os.path.exists(cache) or not os.listdir(cache), "nothing queued to sen
 # Duplicate UIDs across accounts must resolve against the selected destination’s DAV credentials.
 code, out = run(home, "account", "add", "other@example.com", "--name", "other",
                 "--imap-host", "127.0.0.1", "--imap-port", "31143", "--imap-security", "plain",
-                "--smtp-host", "none", "--user", "other", "--password", "pass", "--caldav-url", DAV + "/", "--no-test")
+                "--smtp-host", "none", "--user", "other", "--password-cmd", PASSWORD_COMMAND, "--caldav-url", DAV + "/", "--no-test")
 check(code == 0, f"configured the destination account → {out!r}")
 code, out = run(home, "calendar", "new-calendar", "other", "Travel")
 check(code == 0, f"created destination calendar → {out!r}")

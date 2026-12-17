@@ -6,7 +6,7 @@ import os, shutil, sqlite3, subprocess, sys, tempfile, tomllib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI as THURN
+from test_paths import CLI as THURN, PASSWORD_COMMAND
 
 failures = 0
 
@@ -18,7 +18,8 @@ def check(cond, what):
 
 
 def run(home, *args, **env):
-    e = dict(os.environ, THURN_HOME=home, THURN_KEYRING="0", **env)
+    e = dict(os.environ, THURN_HOME=home, THURN_KEYRING="0", THURN_TEST_PASSWORD="pass")
+    e.update(env)
     p = subprocess.run([THURN, *args], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
     return p.returncode, p.stdout + p.stderr
 
@@ -47,9 +48,12 @@ try:
     check(code == 0 and config.read_bytes() == editor_input.read_bytes(), "the editor can repair malformed settings")
     check(run(home, "config", "check")[0] == 0, "validate a configuration before adding accounts")
     check(run(home, "account", "test", "missing")[0] != 0, "unknown account cannot pass its connection test")
-    code, out = run(home, "account", "add", "test@example.com", "--name", "t", "--password", "pass", *TEST_SERVER)
+    before = config.read_bytes()
+    code, out = run(home, "account", "add", "test@example.com", "--name", "t", "--password", "cannot-save", "--no-test", *TEST_SERVER)
+    check(code != 0 and config.read_bytes() == before, "no plaintext fallback with secure storage disabled")
+    code, out = run(home, "account", "add", "test@example.com", "--name", "t", "--password-cmd", PASSWORD_COMMAND, *TEST_SERVER)
     check(code == 0 and "ok    IMAP" in out and "ok    SMTP" in out, "added; IMAP and SMTP logins tested")
-    code, out = run(home, "account", "add", "bad@example.com", "--name", "bad", "--password", "wrong", *TEST_SERVER)
+    code, out = run(home, "account", "add", "bad@example.com", "--name", "bad", "--password-cmd", PASSWORD_COMMAND, *TEST_SERVER, THURN_TEST_PASSWORD="wrong")
     check(code != 0 and "FAIL  IMAP" in out, "wrong password reported by the test")
     code, out = run(home, "account", "add", "me@outlook.com", "--name", "no-preset", "--no-test")
     check(code != 0 and "--imap-host" in out, "an Outlook address alone does not select a provider")
@@ -91,10 +95,10 @@ try:
     config_file.write_text(config_file.read_text().replace('display_name = "t"', f'display_name = "t"\nmail_dir = "{custom}"', 1))
     # A legacy account may own a token matching the first account's Graph suffix.
     other_key = key + ".graph-c"
-    code, out = run(home, "account", "add", "other@example.com", "--name", "t.graph-c", "--password", "pass", "--no-test", *TEST_SERVER)
+    code, out = run(home, "account", "add", "other@example.com", "--name", "t.graph-c", "--password-cmd", PASSWORD_COMMAND, "--no-test", *TEST_SERVER)
     check(code == 0, "added another account")
     second_account = tomllib.loads(config_file.read_text())["account"][1]
-    check("password" in second_account["auth"], "isolated test credentials stayed out of the desktop keyring")
+    check("password_cmd" in second_account["auth"] and "password" not in second_account["auth"], "account uses the explicit password command")
     second = second_account["id"]
     config_file.write_text(config_file.read_text().replace(f'id = "{second}"', f'name = "{other_key}"', 1))
     code, out = run(home, "sync", "--once")

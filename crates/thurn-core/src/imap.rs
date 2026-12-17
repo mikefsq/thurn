@@ -100,8 +100,8 @@ pub async fn password(acct: &Account) -> Result<String> {
         Auth::Token { token: Some(t), .. } => Ok(t.clone()),
         Auth::Password { .. } | Auth::Token { .. } => {
             let name = acct.name.clone();
-            tokio::task::spawn_blocking(move || crate::secrets::get("password", &name))
-                .await?
+            tokio::task::spawn_blocking(move || crate::secrets::lookup("password", &name))
+                .await??
                 .with_context(|| format!("account {}: no password (enter it in Account Settings, or set password_cmd)", acct.name))
         }
         Auth::Oauth2 { .. } => bail!("account {} signs in with OAuth, not a password", acct.name),

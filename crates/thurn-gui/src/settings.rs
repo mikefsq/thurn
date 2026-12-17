@@ -15,10 +15,7 @@ use thurn_core::config::{Account, Config, Provider};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-#[cfg(windows)]
-const SECRET_HINT: &str = "Store in Windows Credential Manager";
-#[cfg(unix)]
-const SECRET_HINT: &str = "Store in the keyring, or choose plaintext storage if unavailable";
+const SECRET_HINT: &str = "Save securely on this device";
 
 /// DAV credentials can use a separate keyring entry from the mail account.
 fn secret_kind(path: &[&str]) -> &'static str {
@@ -786,22 +783,24 @@ impl Settings {
             // Offer migration for credentials still stored in config.toml.
             let plain = cfg.plain_passwords();
             let g = self.section(&t, "Passwords");
-            self.field(&g, 0, "", "At start", &["security", "warn_plain_passwords"], Kind::CheckOn, "Warn about unencrypted passwords in config.toml");
+            self.field(&g, 0, "", "At start", &["security", "warn_plain_passwords"], Kind::CheckOn, "Warn about unencrypted credentials in config.toml");
             if !plain.is_empty() {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
                 let n = plain.len();
-                let l = gtk::Label::builder().label(format!("{n} password{} written in config.toml", if n == 1 { " is" } else { "s are" })).xalign(0.0).build();
+                let l = gtk::Label::builder().label(format!("{n} credential{} written in config.toml", if n == 1 { " is" } else { "s are" })).xalign(0.0).build();
                 l.set_tooltip_text(Some(&plain.join("\n")));
                 row.append(&l);
-                let mv = gtk::Button::with_label("Move to the Keyring");
-                mv.set_tooltip_text(Some("Verify each password in the keyring before removing it from config.toml"));
+                let mv = gtk::Button::with_label(if thurn_core::secrets::using_vault() { "Move to Vault" } else { "Move to the Keyring" });
+                mv.set_tooltip_text(Some("Verify each saved credential before removing it from config.toml"));
                 row.append(&mv);
                 g.attach(&row, 1, 1, 1, 1);
                 let w = Rc::downgrade(self);
                 mv.connect_clicked(move |b| {
                     let Some(s) = w.upgrade() else { return };
                     if !thurn_core::secrets::available() {
-                        let message = if cfg!(target_os = "macos") {
+                        let message = if thurn_core::secrets::using_vault() {
+                            "Cannot read the credential vault."
+                        } else if cfg!(target_os = "macos") {
                             "The login Keychain is unavailable."
                         } else if cfg!(windows) {
                             "Windows Credential Manager is unavailable."
@@ -813,7 +812,7 @@ impl Settings {
                     match accounts::move_passwords_to_keyring(&s.config_file()) {
                         Ok(moved) => {
                             b.set_sensitive(false);
-                            s.say(&format!("Moved to the keyring: {}", moved.join(", ")), false);
+                            s.say(&format!("Stored securely: {}", moved.join(", ")), false);
                         }
                         Err(e) => s.say(&format!("{e:#}"), true),
                     }
@@ -1192,10 +1191,7 @@ impl Settings {
         {
             return self.say(&e.to_string(), true);
         }
-        // Collect keyring failures for a single plaintext-storage prompt.
-        let mut credential_changed = false;
-        #[cfg(unix)]
-        let mut not_kept: Vec<(Vec<String>, String, String, String)> = vec![];
+        let mut credential_changed = self.data.borrow().registration.as_ref().is_some_and(OAuthRegistration::changed);
         // Save an explicit calendar password before replacing a legacy shared DAV entry.
         self.fields.borrow_mut().sort_by_key(|f| f.path != ["cal", "password"]);
         for f in self.fields.borrow().iter() {
@@ -1297,16 +1293,7 @@ impl Settings {
                         });
                         match kept {
                             Ok(()) => { credential_changed = true; f.original.is_some().then_some(Value::Remove) },
-                            Err(e) => {
-                                log::warn!("{name}: password not saved in the keyring: {e:#}");
-                                #[cfg(windows)]
-                                return self.say(&format!("Could not save {} in Windows Credential Manager: {e:#}", f.label), true);
-                                #[cfg(unix)]
-                                {
-                                    not_kept.push((f.path.clone(), f.label.clone(), t, format!("{e:#}")));
-                                    None
-                                }
-                            }
+                            Err(e) => return self.say(&format!("Could not save {} securely: {e:#}", f.label), true),
                         }
                     }
                 }
@@ -1350,21 +1337,6 @@ impl Settings {
         } else {
             false
         };
-        // Save other preferences before asking whether to persist failed keyring entries in plaintext.
-        #[cfg(windows)]
-        let asking = false;
-        #[cfg(unix)]
-        let asking = !not_kept.is_empty();
-        #[cfg(unix)]
-        if asking {
-            let w = Rc::downgrade(self);
-            let (name2, list) = (name.clone(), not_kept);
-            glib::idle_add_local_once(move || {
-                if let Some(s) = w.upgrade() {
-                    s.ask_plain_passwords(&name2, list);
-                }
-            });
-        }
         if edits.is_empty() {
             let other_saved = self.save_appearance() || other_saved;
             if credential_changed {
@@ -1372,7 +1344,7 @@ impl Settings {
                 self.reconnect();
             } else if other_saved {
                 self.saved();
-            } else if !asking {
+            } else {
                 self.say("nothing changed", false);
             }
             return;
@@ -1804,39 +1776,6 @@ impl Settings {
         }
         *self.sig_select.borrow_mut() = Some(name);
         Ok(true)
-    }
-
-    /// Offer a private, unencrypted config entry when the keyring write fails.
-    #[cfg(unix)]
-    fn ask_plain_passwords(self: &Rc<Self>, account: &str, list: Vec<(Vec<String>, String, String, String)>) {
-        let what: Vec<String> = list.iter().map(|(_, label, _, why)| format!("{label}: {why}")).collect();
-        let ask = gtk::AlertDialog::builder()
-            .message(if list.len() == 1 { "Unable to save the password in the keyring" } else { "Unable to save passwords in the keyring" })
-            .detail(format!(
-                "{}\n\nSave {} in config.toml instead? The file is private but unencrypted. Choosing Don't Save keeps the previous {}.",
-                what.join("\n"),
-                if list.len() == 1 { "it" } else { "them" },
-                if list.len() == 1 { "password" } else { "passwords" }
-            ))
-            .buttons(["Don't Save", "Save in config.toml"])
-            .cancel_button(0)
-            .default_button(0)
-            .build();
-        let (w, account) = (Rc::downgrade(self), account.to_string());
-        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |r| {
-            let Some(s) = w.upgrade() else { return };
-            if r != Ok(1) {
-                return s.say("Password not saved: no keyring took it.", true);
-            }
-            let edits: Vec<(Vec<&str>, Value)> = list.iter().map(|(p, _, pw, _)| (p.iter().map(String::as_str).collect(), Value::Str(pw.clone()))).collect();
-            match accounts::update(&s.config_file(), &account, &edits) {
-                Ok(_) => {
-                    s.saved();
-                    s.say("Saved — the password is in config.toml (not encrypted).", false);
-                }
-                Err(e) => s.say(&format!("Not saved: {e:#}"), true),
-            }
-        });
     }
 
     fn saved(&self) {

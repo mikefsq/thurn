@@ -15,7 +15,7 @@ pub(super) struct OAuthRegistration {
     pub toggle: gtk::CheckButton,
     provider: Provider,
     entries: Vec<gtk::Entry>,
-    legacy_secret: bool,
+    saved_secret: bool,
     initially_active: bool,
     original: [Option<String>; 2],
 }
@@ -33,14 +33,14 @@ impl OAuthRegistration {
         let default_id = default_id.filter(|v| !v.is_empty());
         let mut original = std::array::from_fn(|i| {
             let key = keys(provider).get(i)?;
+            if *key == "client_secret" { return None; }
             saved?.get(&["auth", key]).filter(|v| !v.trim().is_empty())
         });
         // Older Fastmail setup forms saved the prefilled metadata URL as an override.
         if provider == Provider::Fastmail && original[0].as_deref() == default_id {
             original[0] = None;
         }
-        let legacy_secret = provider == Provider::Microsoft
-            && saved.is_some_and(|settings| settings.get(&["auth", "client_secret"]).is_some());
+        let saved_secret = saved.is_some_and(accounts::AccountSettings::has_client_secret);
         let toggle = gtk::CheckButton::with_label("Override OAuth registration");
         let initially_active = required || original.iter().any(Option::is_some);
         toggle.set_active(initially_active);
@@ -64,12 +64,14 @@ impl OAuthRegistration {
             .map(|(i, key)| {
                 let (title, hint) = match *key {
                     "tenant" => ("Tenant", "common (default), organizations, or a tenant ID"),
+                    "client_secret" if saved_secret => ("Client secret", "Leave blank to keep the saved secret"),
                     "client_secret" => ("Client secret", "client secret"),
                     _ => (id_label, default_id.unwrap_or(id_label)),
                 };
                 let label = Settings::field_label(title);
                 let entry = gtk::Entry::builder()
                     .hexpand(true)
+                    .visibility(*key != "client_secret")
                     .placeholder_text(hint)
                     .text(original[i].as_deref().unwrap_or_default())
                     .build();
@@ -92,7 +94,7 @@ impl OAuthRegistration {
         Self {
             toggle,
             provider,
-            legacy_secret,
+            saved_secret,
             initially_active,
             entries,
             original,
@@ -100,7 +102,7 @@ impl OAuthRegistration {
     }
 
     pub fn manages(path: &[String]) -> bool {
-        matches!(path, [section, key] if section == "auth" && matches!(key.as_str(), "client_id" | "client_secret" | "tenant"))
+        matches!(path, [section, key] if section == "auth" && matches!(key.as_str(), "client_id" | "client_secret" | "client_secret_stored" | "tenant"))
     }
 
     fn current(&self) -> [Option<String>; 2] {
@@ -123,7 +125,8 @@ impl OAuthRegistration {
                 anyhow::ensure!(values[0].is_some(), "Enter a client ID.");
             }
             anyhow::ensure!(
-                self.provider != Provider::Google || values[1].is_some(),
+                self.provider != Provider::Google || values[1].is_some()
+                    || (self.saved_secret && self.original[0] == values[0]),
                 "Enter a client secret."
             );
         }
@@ -137,7 +140,7 @@ impl OAuthRegistration {
         }
         let values = self.values()?;
         // Never carry a previous registration's secret over to a different ID.
-        if self.legacy_secret && values[0] != self.original[0] {
+        if self.saved_secret && values[0] != self.original[0] && self.provider != Provider::Google {
             edits.push((vec!["auth".into(), "client_secret".into()], Value::Remove));
         }
         for (i, key) in keys(self.provider).iter().enumerate() {
@@ -236,6 +239,15 @@ client_secret = "old-secret"
 "#,
     )?;
     let settings = accounts::AccountSettings::read(&path, "work")?;
+    let existing = OAuthRegistration::attach(&gtk::Grid::new(), 1, Provider::Google, Some(&settings));
+    assert!(existing.entries[1].text().is_empty());
+    assert!(!gtk::prelude::EntryExt::is_visible(&existing.entries[1]));
+    assert!(!existing.changed());
+    assert_eq!(existing.values()?, [Some("custom-id".into()), None]);
+    existing.entries[0].set_text("another-id");
+    assert!(existing.values().is_err());
+    existing.entries[1].set_text("replacement");
+    assert!(existing.values().is_ok());
     check_fastmail_overrides(&path)?;
     std::fs::remove_file(path)?;
     std::fs::remove_dir(dir)?;

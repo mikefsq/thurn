@@ -115,7 +115,7 @@ pub(crate) fn entries() -> Result<Vec<Entry>> {
     if !enabled() {
         return Ok(entries);
     }
-    for kind in ["password", "dav", "cal", "oauth"] {
+    for kind in ["password", "dav", "cal", "oauth", "client_secret"] {
         let matches = optional(query(kind).load_attributes(true).limit(Limit::All).search())?;
         for item in matches.unwrap_or_default() {
             let attrs = item

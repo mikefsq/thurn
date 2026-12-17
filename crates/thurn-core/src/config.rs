@@ -278,6 +278,10 @@ impl Config {
 }
 
 impl Account {
+    pub(crate) fn has_stored_client_secret(&self) -> bool {
+        matches!(self.auth, Auth::Oauth2 { client_secret_stored: true, .. })
+    }
+
     pub fn maildir_leaf(&self) -> std::path::PathBuf {
         self.maildir_name.as_deref().map(std::path::PathBuf::from)
             .unwrap_or_else(|| crate::maildir::account_dir(&self.name))
@@ -932,7 +936,10 @@ pub enum Auth {
         /// Optional override for the registration supplied at build time.
         #[serde(default)]
         client_id: Option<String>,
+        /// Legacy inline secret, readable until migrated to secure storage.
         client_secret: Option<String>,
+        #[serde(default)]
+        client_secret_stored: bool,
         /// Microsoft tenant: "common", "organizations", or a tenant id.
         #[serde(default = "default_tenant")]
         tenant: String,
@@ -943,7 +950,7 @@ fn default_tenant() -> String {
     "common".into()
 }
 
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Deserialize, serde::Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Fastmail,
@@ -1394,6 +1401,7 @@ impl Config {
         for a in &self.accounts {
             match &a.auth {
                 Auth::Password { password: Some(_), .. } => out.push(format!("{}: password", a.name)),
+                Auth::Oauth2 { client_secret: Some(_), .. } => out.push(format!("{}: OAuth client secret", a.name)),
                 Auth::Token { token: Some(_), .. } => out.push(format!("{}: API token", a.name)),
                 _ => {}
             }

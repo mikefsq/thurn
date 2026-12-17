@@ -33,7 +33,7 @@ impl Cleanup {
     pub fn items(&self) -> impl Iterator<Item = (&str, &str)> {
         self.items
             .iter()
-            .map(|e| (e.kind.as_str(), e.name.as_str()))
+            .map(secrets::Entry::key)
     }
 
     // Use only filenames returned by read_dir. Never build a path from an
@@ -139,19 +139,23 @@ pub(crate) fn plan<'a>(
 
     // An isolated profile can opt in to a shared desktop keyring. Its config
     // cannot establish which unrelated desktop items have been orphaned.
-    let sweep_keyring = sweep && paths.standard();
+    let sweep_keyring = sweep && (paths.standard() || secrets::using_vault());
     match secrets::entries() {
         Ok(entries) => {
             cleanup.items = entries
                 .into_iter()
                 .filter(|item| {
-                    if item.kind == "oauth" {
-                        item.name.strip_suffix(".json").is_some_and(|stem| {
+                    let (kind, name) = item.key();
+                    if kind == "oauth" {
+                        name.strip_suffix(".json").is_some_and(|stem| {
                             !keep.contains(stem) && (sweep_keyring || known.contains(stem))
                         })
+                    } else if kind == "client_secret" {
+                        (sweep_keyring || removed.contains(name))
+                            && !cfg.accounts.iter().any(|a| a.name == name && a.has_stored_client_secret())
                     } else {
-                        !active.contains(item.name.as_str())
-                            && (sweep_keyring || removed.contains(item.name.as_str()))
+                        !active.contains(name)
+                            && (sweep_keyring || removed.contains(name))
                     }
                 })
                 .collect();

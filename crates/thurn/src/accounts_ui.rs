@@ -151,10 +151,13 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
             thurn_core::config::Auth::Password { password_cmd: Some(_), .. } => "password (command)".to_string(),
             thurn_core::config::Auth::Password { password: Some(_), .. } => "password (in config)".to_string(),
             thurn_core::config::Auth::Password { .. } => {
-                if thurn_core::secrets::get("password", &a.name).is_some() { "password (keyring)".to_string() } else { "no password set".to_string() }
+                if thurn_core::secrets::contains("password", &a.name) { "password (secure storage)".to_string() } else { "no password set".to_string() }
             }
             thurn_core::config::Auth::Token { token_cmd: Some(_), .. } => "API token (command)".to_string(),
-            thurn_core::config::Auth::Token { .. } => "API token (in config)".to_string(),
+            thurn_core::config::Auth::Token { token: Some(_), .. } => "API token (in config)".to_string(),
+            thurn_core::config::Auth::Token { .. } => {
+                if thurn_core::secrets::contains("password", &a.name) { "API token (secure storage)".into() } else { "no API token set".into() }
+            }
             thurn_core::config::Auth::Oauth2 { provider, .. } => {
                 if thurn_core::oauth::signed_in(a, paths) {
                     format!("oauth2 {provider:?}, signed in")
@@ -304,10 +307,8 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         }
         let cmd = ask("Password command (for example, pass show mail/x). Leave blank to type the password", "");
         if cmd.is_empty() {
-            #[cfg(windows)]
-            anyhow::ensure!(thurn_core::secrets::available(), "Windows Credential Manager is unavailable. Configure a password command or enable the keyring for this profile.");
-            let place = if thurn_core::secrets::available() { "kept in the keyring" } else { "no keyring: stored in plain text in config.toml" };
-            spec.password = Some(rpassword::prompt_password(format!("Password ({place}): "))?);
+            anyhow::ensure!(thurn_core::secrets::available(), "Unlock the system keyring, run thurn-cli account vault, or configure a password command.");
+            spec.password = Some(rpassword::prompt_password("Password: ")?);
         } else {
             spec.password_cmd = Some(cmd);
         }

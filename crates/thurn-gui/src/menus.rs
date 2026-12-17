@@ -1023,7 +1023,7 @@ impl Gui {
                             Ok((_, warnings)) => {
                                 let w2 = Rc::downgrade(&g);
                                 gtk::AlertDialog::builder()
-                                    .message("Some passwords aren't in the keyring")
+                                    .message("Some sign-ins were skipped")
                                     .detail(warnings.join("\n"))
                                     .buttons(["Restart"])
                                     .build()
@@ -1051,13 +1051,13 @@ impl Gui {
         let keyring = thurn_core::secrets::available();
         let n = plain.len();
         let ask = gtk::AlertDialog::builder()
-            .message(if n == 1 { "Unencrypted password in config.toml" } else { "Unencrypted passwords in config.toml" })
+            .message(if n == 1 { "Unencrypted credential in config.toml" } else { "Unencrypted credentials in config.toml" })
             .detail(format!(
-                "{}\n\nPasswords are stored unencrypted in config.toml. Backups of this file include them.{}",
+                "{}\n\nAnyone with a copy of config.toml can read these credentials.{}",
                 plain.join("\n"),
                 if keyring { "" } else { " No keyring is available." }
             ))
-            .buttons(if keyring { vec!["Don't Warn Again", "Later", "Move to the Keyring"] } else { vec!["Don't Warn Again", "Later"] })
+            .buttons(if keyring { vec!["Don't Warn Again", "Later", if thurn_core::secrets::using_vault() { "Move to Vault" } else { "Move to the Keyring" }] } else { vec!["Don't Warn Again", "Later"] })
             .cancel_button(1)
             .default_button(if keyring { 2 } else { 1 })
             .build();
@@ -1066,11 +1066,11 @@ impl Gui {
             let Some(g) = w.upgrade() else { return };
             match r {
                 Ok(0) => match thurn_core::accounts::update(&g.paths.config_file, "", &[(vec!["security", "warn_plain_passwords"], thurn_core::accounts::Value::Bool(false))]) {
-                    Ok(_) => g.set_status("no more warnings about passwords in config.toml (Settings → General → Passwords turns them back on)", false),
+                    Ok(_) => g.set_status("no more warnings about credentials in config.toml (Settings → General → Passwords turns them back on)", false),
                     Err(e) => g.set_status(&format!("{e:#}"), true),
                 },
                 Ok(2) => match thurn_core::accounts::move_passwords_to_keyring(&g.paths.config_file) {
-                    Ok(moved) => g.set_status(&format!("moved to the keyring: {}", moved.join(", ")), false),
+                    Ok(moved) => g.set_status(&format!("Stored securely: {}", moved.join(", ")), false),
                     Err(e) => g.set_status(&format!("not moved: {e:#}"), true),
                 },
                 _ => {}

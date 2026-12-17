@@ -62,6 +62,17 @@ MAN
         { sub(/^ +/, ""); print }
     '
     cat <<'MAN'
+.SH SAVED SIGN-INS
+Thurn uses the system keyring by default. Close Thurn and run
+\fBthurn-cli account vault\fR to create an encrypted credential store.
+Use a master password of at least 12 characters. Thurn prompts for it before
+opening the profile. Existing system keyring entries remain there and you
+may need to sign in again. Windows uses DPAPI for OAuth tokens.
+.PP
+Use \fBthurn-cli account keyring\fR to move passwords, API tokens and custom OAuth
+client secrets from config.toml to the active store. Client IDs and tenant names
+remain in config.toml. Thurn refuses to save new credentials if secure storage
+fails. The vault covers credentials only.
 .SH DATABASE MAINTENANCE
 \fBthurn-cli db check\fR opens the existing SQLite database read-only.
 It checks integrity and foreign keys, reports reusable space, and lists

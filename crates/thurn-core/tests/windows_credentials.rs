@@ -9,7 +9,7 @@ fn credential_round_trip() -> anyhow::Result<()> {
     struct Remove(String);
     impl Drop for Remove {
         fn drop(&mut self) {
-            for kind in ["password", "dav"] {
+            for kind in ["password", "dav", "client_secret"] {
                 let _ = secrets::delete(kind, &self.0);
             }
         }
@@ -20,6 +20,8 @@ fn credential_round_trip() -> anyhow::Result<()> {
     assert!(secrets::available());
     secrets::set("password", &other, "separate")?;
     secrets::set("password", &key, "first")?;
+    secrets::set("client_secret", &key, "registration")?;
+    assert_eq!(secrets::get("client_secret", &key).as_deref(), Some("registration"));
     secrets::set("dav", &key, "independent")?;
     secrets::set("password", &key, "updated ü")?;
     assert_eq!(secrets::get("password", &key).as_deref(), Some("updated ü"));

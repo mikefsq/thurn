@@ -36,6 +36,7 @@ put oauth work.graph-s.json
 put oauth work.graph-c.json
 put cal work.graph-c
 put password gone
+put client_secret gone
 put oauth gone.graph-m.json
 put unknown other
 has password work
@@ -47,14 +48,26 @@ if has oauth work.json || has oauth work.graph-s.json; then exit 1; fi
 has oauth work.graph-c.json
 has cal work.graph-c
 has password gone
-"$CLI" db check | grep -F 'Orphaned saved sign-ins: 2'
+"$CLI" db check | grep -F 'Orphaned saved sign-ins: 3'
 printf 'no\n' | "$CLI" db clean >/dev/null
 has password gone
 has oauth gone.graph-m.json
-printf 'yes\n' | "$CLI" db clean | grep -F 'Deleted saved sign-ins: 2'
-if has password gone || has oauth gone.graph-m.json; then exit 1; fi
+printf 'yes\n' | "$CLI" db clean | grep -F 'Deleted saved sign-ins: 3'
+if has password gone || has oauth gone.graph-m.json || has client_secret gone; then exit 1; fi
 has oauth work.graph-c.json
 has cal work.graph-c
 has unknown other
-echo 'Isolated keyring cleanup passed'
+# New credentials go directly to the keyring. Never stage them in TOML.
+"$CLI" account add test@example.org --name secure --imap-host imap.example.org --password private-fixture --no-test
+if grep -Fq private-fixture "$HOME/.config/thurn/config.toml"; then exit 1; fi
+"$CLI" account list | grep -F 'password (secure storage)'
+"$CLI" account remove secure --force
+"$CLI" account add user@gmail.com --name gmail --provider google --client-id desktop-id --client-secret private-fixture --no-test
+config="$HOME/.config/thurn/config.toml"
+if grep -Fq private-fixture "$config"; then exit 1; fi
+id=$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["account"][0]["id"])' "$config")
+has client_secret "$id"
+"$CLI" account remove gmail --force
+if has client_secret "$id"; then exit 1; fi
+echo 'Isolated keyring storage and cleanup passed'
 TEST

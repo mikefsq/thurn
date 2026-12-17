@@ -6,7 +6,7 @@ Usage: python3 -I -u scripts/e2e_dav_accounts.py
 import os, shutil, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI as THURN
+from test_paths import CLI as THURN, PASSWORD_COMMAND
 
 failures = 0
 
@@ -23,14 +23,14 @@ os.chmod(os.path.join(home, "config.toml"), 0o600)
 
 
 def run(*args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home, TZ="UTC"), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home, TZ="UTC", THURN_TEST_PASSWORD="pass"), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
     return p.returncode, (p.stdout + p.stderr).strip()
 
 
 print("== adding (no mail account at all)")
-code, out = run("account", "add-dav", "Home contacts", "carddav", "http://127.0.0.1:31232/", "test", "--password", "pass")
+code, out = run("account", "add-dav", "Home contacts", "carddav", "http://127.0.0.1:31232/", "test", "--password-cmd", PASSWORD_COMMAND)
 check(code == 0 and "Added contacts account" in out, f"add contacts account → {out!r}")
-code, out = run("account", "add-dav", "Home calendars", "caldav", "http://127.0.0.1:31232/", "test", "--password", "pass")
+code, out = run("account", "add-dav", "Home calendars", "caldav", "http://127.0.0.1:31232/", "test", "--password-cmd", PASSWORD_COMMAND)
 check(code == 0 and "Added calendars account" in out, f"add calendars account → {out!r}")
 code, out = run("account", "add-dav", "Home calendars", "caldav", "http://127.0.0.1:31232/", "test")
 check(code != 0 and "two accounts are named" in out, f"names are unique → {out!r}")
