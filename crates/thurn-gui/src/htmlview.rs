@@ -99,7 +99,7 @@ impl HtmlView {
 
     fn fresh_view(&self) -> webkit6::WebView {
         self.settings.set_enable_smooth_scrolling(SMOOTH.with(Cell::get));
-        let view = webkit6::WebView::builder().settings(&self.settings).network_session(&self.session).build();
+        let view = web_view(&self.settings, &self.session);
         view.set_vexpand(true);
         view.set_hexpand(true);
         // Place the link panel at the click position.
@@ -273,7 +273,7 @@ impl HtmlView {
     /// Open the print dialog, or write directly to PDF when `to_file` is set.
     pub fn print(page: &str, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
         let (settings, session) = locked_parts();
-        let view = webkit6::WebView::builder().settings(&settings).network_session(&session).build();
+        let view = web_view(&settings, &session);
         // WebKit needs a window to lay out the print page.
         let holder = gtk::Window::new();
         holder.set_child(Some(&view));
@@ -391,7 +391,7 @@ impl HtmlView {
 /// Create an isolated message view for development checks.
 pub fn bare_view() -> webkit6::WebView {
     let (settings, session) = locked_parts();
-    webkit6::WebView::builder().settings(&settings).network_session(&session).build()
+    web_view(&settings, &session)
 }
 
 /// Measure scrolling in line heights so wheel sensitivity follows the message font.
@@ -406,12 +406,22 @@ fn scroll_by_lines(view: &webkit6::WebView, n: f64) {
     });
 }
 
+fn web_view(settings: &webkit6::Settings, session: &webkit6::NetworkSession) -> webkit6::WebView {
+    // WebKit must release its context on the thread that initialized GTK.
+    // The process-wide default is finalized at exit, possibly on another thread.
+    thread_local! {
+        static CONTEXT: webkit6::WebContext = {
+            let context = webkit6::WebContext::new();
+            context.set_cache_model(webkit6::CacheModel::DocumentViewer);
+            context
+        };
+    }
+    CONTEXT.with(|context| webkit6::WebView::builder()
+        .web_context(context).settings(settings).network_session(session).build())
+}
+
 /// Create an ephemeral session with an unreachable proxy and page scripts disabled.
 fn locked_parts() -> (webkit6::Settings, webkit6::NetworkSession) {
-    // Each message is self-contained. Avoid caching images from previous messages.
-    if let Some(ctx) = webkit6::WebContext::default() {
-        ctx.set_cache_model(webkit6::CacheModel::DocumentViewer);
-    }
     let settings = webkit6::Settings::new();
     // Disable page scripts while allowing application scripts to read selections, inspect links
     // and scroll.

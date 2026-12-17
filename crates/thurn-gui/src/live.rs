@@ -409,24 +409,43 @@ password="unused"
         use webkit6::prelude::*;
         let (_app, g, db, folder, _) = test_mailboxes()?;
         g.window.set_opacity(1.0);
+        // Wait for an actual frame before triggering the theme measurement.
+        // The first map can precede the window's initial allocation.
+        let painted = Rc::new(Cell::new(false));
+        let ready = painted.clone();
+        g.window.add_tick_callback(move |_, _| {
+            ready.set(true);
+            glib::ControlFlow::Break
+        });
+        wait(|| painted.get() && g.preview.root.width() > 8);
         let settings = g.window.settings();
+        settings.set_gtk_enable_animations(false);
         settings.set_gtk_theme_name(Some("Adwaita"));
         settings.set_gtk_application_prefer_dark_theme(false);
         let raw = format!("Subject: Test\r\nContent-Type: text/html\r\n\r\n{}", "<p>Message</p>".repeat(250));
         db.store_body(folder, 100, raw.as_bytes())?;
         wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        wait(|| g.pane_bg.get().is_some());
         g.list.go_to(100);
+        // Wayland may stop sending frame callbacks to an obscured surface.
+        // Let Mail finish its first paint before presenting the second window.
+        let ready = |p: &preview::Preview| !p.holding_content() && p.stack.visible_child_name().as_deref() == Some("html");
+        wait(|| ready(&g.preview) && !g.html.view().is_loading());
         msgwin::MessageWindow::open_related(&g, db.row(100)?.unwrap());
         let w = g.message_windows.borrow().last().unwrap().upgrade().unwrap();
         let views = [g.html.view(), w.pane().html.view()];
         let js = |view: &webkit6::WebView, script: &str| {
             glib::MainContext::default().block_on(view.evaluate_javascript_future(script, None, None)).unwrap().to_str().to_string()
         };
-        wait(|| [&g.preview, w.pane().p].iter().all(|p| !p.holding_content() && p.stack.visible_child_name().as_deref() == Some("html"))
-            && views.iter().all(|v| !v.is_loading()) && g.pane_bg.get().is_some());
+        wait(|| ready(w.pane().p) && !views[1].is_loading());
+        // Fractional display scaling can round the requested scroll offset.
+        // Compare with the actual position and verify the original document survives.
         for view in &views {
-            js(view, "window.scrollTo(0, 120); window.testPage = true");
+            js(view, "window.scrollTo(0, 120); window.testPage = window.scrollY");
         }
+        let check_scroll = |view: &webkit6::WebView| {
+            assert_eq!(js(view, "window.testPage > 100 && Math.abs(window.scrollY - window.testPage) <= 1"), "true");
+        };
         for dark in [false, true, false] {
             settings.set_gtk_application_prefer_dark_theme(dark);
             wait(|| g.pane_bg.get().is_some_and(|c| (c.red() < 0.5) == dark));
@@ -434,7 +453,7 @@ password="unused"
                 assert_eq!(view.background_color(), g.pane_bg.get().unwrap());
                 assert_eq!(js(view, "getComputedStyle(document.body).backgroundColor").replace(' ', ""), view.background_color().to_string());
                 assert_eq!(js(view, "parseInt(getComputedStyle(document.body).color.slice(4)) > 127"), dark.to_string());
-                assert_eq!(js(view, "window.testPage && window.scrollY"), "120");
+                check_scroll(view);
             }
             assert_eq!(g.list.selected().unwrap().id, 100);
         }
@@ -442,18 +461,18 @@ password="unused"
         // Use a private import and a fixed sender layout in the detached window.
         let dir = g.paths.data_dir.join("test-palette");
         std::fs::create_dir_all(&dir)?;
-        let css = if std::path::Path::new("/usr/share/themes/Breeze/gtk-4.0/gtk.css").exists() {
+        if std::path::Path::new("/usr/share/themes/Breeze/gtk-4.0/gtk.css").exists() {
             settings.set_gtk_theme_name(Some("Breeze"));
-            "@import 'colors.css';"
-        } else {
-            "@import 'colors.css'; window { background-color: @theme_bg_color_breeze; color: @theme_fg_color_breeze; }"
-        };
+        }
+        // Declare the palette consumers in our fixture too. Some GTK themes
+        // resolve their own named colors before the user stylesheet loads.
+        let css = "@import 'colors.css'; window { background-color: @theme_bg_color_breeze; color: @theme_fg_color_breeze; }";
         std::fs::write(dir.join("gtk.css"), css)?;
         let palette = dir.join("colors.css");
         std::fs::write(&palette, "@define-color theme_bg_color_breeze #ffffff;")?;
         g.watch_palette(&dir);
         w.pane().html.prepare("<body style='background:#abcdef'>Original</body>", None, |_| true);
-        wait(|| !views[1].is_loading());
+        wait(|| !views[1].is_loading() && g.pane_bg.get().is_some());
         for (color, text) in [("#232629", "#eff0f1"), ("#eff0f1", "#232629")] {
             let tmp = dir.join("new.css");
             std::fs::write(&tmp, format!("@define-color theme_bg_color_breeze {color}; @define-color theme_fg_color_breeze {text};"))?;
@@ -462,7 +481,7 @@ password="unused"
             wait(|| views[0].background_color() == expected);
             assert_eq!(g.preview.root.color(), gdk::RGBA::parse(text)?);
             assert_eq!(js(&views[0], "getComputedStyle(document.body).color").replace(' ', ""), gdk::RGBA::parse(text)?.to_string());
-            assert_eq!(js(&views[0], "window.testPage && window.scrollY"), "120");
+            check_scroll(&views[0]);
             assert_eq!(js(&views[1], "getComputedStyle(document.body).backgroundColor"), "rgb(171, 205, 239)");
             assert_eq!(views[1].background_color(), gdk::RGBA::WHITE);
         }

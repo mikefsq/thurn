@@ -1,0 +1,427 @@
+"""Test a Linux desktop build with a private D-Bus and a loopback Graph server.
+
+Run with python3 -I scripts/e2e_background.py [--release] [--gtk-tests] [--profile SECONDS].
+Only the disposable Thurn process sees the simulated desktop and power events.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from threading import Thread
+from urllib.parse import urlsplit
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2e_graph_mail import Mailbox, message
+from profile_thurn import sample, TICKS
+from test_paths import ROOT
+
+# No activation of desktop portals, real keyrings or system daemons.
+BUS = """<busconfig>
+<type>session</type><listen>unix:tmpdir=/tmp</listen>
+<policy context="default">
+  <allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/>
+</policy></busconfig>"""
+NM = "org.freedesktop.NetworkManager"
+PROPS = "org.freedesktop.DBus.Properties"
+NOTIFY = "org.freedesktop.Notifications"
+WATCHER = "org.kde.StatusNotifierWatcher"
+
+
+class Network(dbus.service.Object):
+    online = True
+    queried = False
+
+    def state(self):
+        return {"State": dbus.UInt32(70 if self.online else 20),
+                "Connectivity": dbus.UInt32(4 if self.online else 1),
+                "Metered": dbus.UInt32(2)}
+
+    @dbus.service.method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        self.queried = True
+        return self.state()
+
+    @dbus.service.signal(PROPS, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    def change(self, online):
+        self.online = online
+        self.PropertiesChanged(NM, self.state(), [])
+
+
+class Power(dbus.service.Object):
+    @dbus.service.signal("org.freedesktop.login1.Manager", signature="b")
+    def PrepareForSleep(self, sleeping):
+        pass
+
+
+class Notifications(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, "/org/freedesktop/Notifications")
+        self.received = []
+
+    @dbus.service.method(NOTIFY, in_signature="susssasa{sv}i", out_signature="u")
+    def Notify(self, app, replaces, icon, title, body, actions, hints, timeout):
+        self.received.append((str(title), str(body)))
+        return len(self.received)
+
+    @dbus.service.method(NOTIFY, in_signature="", out_signature="as")
+    def GetCapabilities(self):
+        return ["actions", "body"]
+
+
+class Watcher(dbus.service.Object):
+    owner = None
+
+    @dbus.service.method(WATCHER, in_signature="s", out_signature="", sender_keyword="sender")
+    def RegisterStatusNotifierItem(self, path, sender=None):
+        assert path == "/StatusNotifierItem"
+        self.owner = sender
+
+
+class Inbox(Mailbox):
+    """Serve the same delta cursor until a new fixture message arrives."""
+    def do_GET(self):
+        path = urlsplit(self.path).path.removeprefix("/v1.0/me/")
+        self.server.reads.append(path)
+        if path == "mailFolders/F/messages/delta" or path.startswith("cursor/"):
+            start = 0 if path.endswith("/delta") else int(path.split("/")[1])
+            rows = self.server.mail[start:]
+            link = f"http://127.0.0.1:{self.server.server_port}/v1.0/me/cursor/{start + len(rows)}"
+            return self.reply(200, {"value": rows, "@odata.deltaLink": link})
+        if path.startswith("messages/") and path.endswith("/$value"):
+            item = self.server.mail[int(path.split("/")[1]) - 1]
+            return self.reply(200, ("From: Sender <sender@example.test>\r\n"
+                                    f"Subject: {item['subject']}\r\nMessage-ID: {item['internetMessageId']}\r\n"
+                                    "\r\nTest message.\r\n").encode())
+        super().do_GET()
+
+
+CONFIG = """
+[view]
+background = true
+start_at_login = true
+start_hidden = true
+tray_events = true
+[filters]
+spam = "off"
+[[account]]
+name = "fixture"
+[[account.identity]]
+address = "test@example.test"
+[account.graph]
+receive = true
+send = true
+[account.auth]
+method = "oauth2"
+provider = "microsoft"
+client_id = "test-app"
+[account.dav]
+enabled = false
+[account.cal]
+enabled = false
+[account.sync]
+bodies = "all"
+graph_inbox_interval = "2s"
+"""
+
+
+def run(args, home, server, address):
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.bus.BusConnection(address)
+    names = [dbus.service.BusName(n, bus, do_not_queue=True)
+             for n in (NM, "org.freedesktop.login1", NOTIFY, WATCHER)]
+    network = Network(bus, "/org/freedesktop/NetworkManager")
+    power = Power(bus, "/org/freedesktop/login1")
+    watcher = Watcher(bus, "/StatusNotifierWatcher")
+    notifications = Notifications(bus)
+    bindir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / ("release" if args.release else "debug")
+    gui, cli = bindir / "thurn", bindir / "thurn-cli"
+    env = dict(os.environ, THURN_HOME=str(home), THURN_KEYRING="0", GTK_A11Y="none",
+               XDG_CONFIG_HOME=str(home/"config"), XDG_DATA_HOME=str(home/"share"),
+               DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
+               GIO_USE_NETWORK_MONITOR="networkmanager", GIO_USE_NOTIFICATION_BACKEND="fdo",
+               THURN_GRAPH_TOKEN="fixture", THURN_GRAPH_URL=f"http://127.0.0.1:{server.server_port}/v1.0")
+
+    def command(*argv):
+        subprocess.run(argv, env=env, check=True, timeout=10, stdin=subprocess.DEVNULL)
+
+    (home/"config.toml").write_text(CONFIG)
+    (home/"config.toml").chmod(0o600)
+    command(cli, "calendar", "new-local", "Meetings")
+    if args.profile:
+        # Warm a real Maildir and index without counting initial sync as idle.
+        server.mail.extend(message(str(n), f"Cached {n}", read=True) for n in range(1, 1001))
+        command(cli, "sync", "--once")
+        server.reads.clear()
+        print("Profiling 1,000 cached messages, two-second Inbox polling")
+    db = sqlite3.connect(f"file:{home}/data/thurn.db?mode=ro", uri=True, isolation_level=None)
+    proc = subprocess.Popen([gui, "--autostart"], env=env)
+
+    def wait(condition, stage, timeout=12):
+        end = time.monotonic() + timeout
+        while not condition():
+            if proc.poll() is not None or time.monotonic() > end:
+                raise RuntimeError(f"{stage}: exit={proc.poll()}, NM={network.queried}, "
+                                   f"reads={server.reads[-10:]}, notifications={notifications.received}")
+            GLib.MainContext.default().iteration(False)
+            time.sleep(.01)
+
+    def pump(seconds):
+        end = time.monotonic() + seconds
+        wait(lambda: time.monotonic() >= end, "processing events", seconds + 2)
+
+    def deliver(subject):
+        item = message(str(len(server.mail) + 1), subject)
+        item["receivedDateTime"] = item["sentDateTime"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        server.mail.append(item)
+
+    def synced():
+        return db.execute("SELECT count(*) FROM messages").fetchone()[0] == len(server.mail)
+
+    def measure(label, duration, action=None):
+        start = time.monotonic()
+        polls = len(server.reads)
+        before = sample(proc.pid)
+        peak = before[5]
+        current = before
+        if action:
+            action()
+        while time.monotonic() < start + duration:
+            pump(min(.5, start + duration - time.monotonic()))
+            current = sample(proc.pid)
+            peak = max(peak, current[5])
+        elapsed = time.monotonic() - start
+        ticks = sum(cpu - before[1].get(pid, cpu) for pid, cpu in current[1].items())
+        print(f"{label}: {elapsed:.1f}s, CPU {ticks * 100 / TICKS / elapsed:.2f}% of one core, "
+              f"tree PSS {current[5]/1024:.1f} MiB (peak {peak/1024:.1f}), "
+              f"GETs {len(server.reads) - polls}, app RSS {current[4]['VmRSS']/1024:.1f} MiB, WebKit renderers {current[8]}")
+
+    def reminder(title, seconds):
+        start = datetime.now(timezone.utc) + timedelta(minutes=10, seconds=seconds)
+        path = home / "test.ics"
+        path.write_text(f"""BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:{title}@example.test
+DTSTART:{start:%Y%m%dT%H%M%SZ}
+DURATION:PT30M
+SUMMARY:{title}
+BEGIN:VALARM
+TRIGGER:-PT10M
+ACTION:DISPLAY
+DESCRIPTION:Alert
+END:VALARM
+END:VEVENT
+END:VCALENDAR
+""", newline="\r\n")
+        command(cli, "calendar", "import", path, "--calendar", "Meetings")
+
+    def alerted(title):
+        return sum(t == title for t, _ in notifications.received)
+
+    try:
+        wait(lambda: watcher.owner and network.queried and any(
+            p.endswith("/messages/delta") or p.startswith("cursor/") for p in server.reads), "startup")
+        menu = dbus.Interface(bus.get_object(watcher.owner, "/Menu"), "com.canonical.dbusmenu")
+        icon = bus.get_object(watcher.owner, "/StatusNotifierItem")
+        actions = dbus.Interface(bus.get_object("dev.thurn.Mail", "/dev/thurn/Mail"), "org.gtk.Actions")
+
+        def layout():
+            return {str(props["label"]): (i, [str(child[1]["label"]) for child in children])
+                    for i, props, children in menu.GetLayout(0, -1, [])[1][2] if "label" in props}
+
+        def windows():
+            return layout().get("Open Windows", (None, []))[1]
+
+        def click(label):
+            menu.Event(layout()[label][0], "clicked", dbus.Int32(0, variant_level=1), 0)
+
+        def close():
+            before = windows()
+            actions.Activate("close-window", [], {})
+            wait(lambda: len(windows()) == len(before) - 1, f"close window from {before}")
+
+        assert not windows()
+        assert dbus.Interface(icon, PROPS).Get("org.kde.StatusNotifierItem", "Menu") == "/Menu"
+        # Plasma can replace the watcher while the mail process stays alive.
+        watcher.owner = None
+        names.pop()
+        pump(.2)
+        names.append(dbus.service.BusName(WATCHER, bus, do_not_queue=True))
+        wait(lambda: watcher.owner, "tray registration after panel restart")
+        if args.profile:
+            pump(4)
+            measure("Hidden start", args.profile)
+        command(gui, "--calendar")
+        wait(lambda: len(windows()) == 1 and "Calendar" in windows()[0], "Calendar")
+        click("Contacts")
+        wait(lambda: len(windows()) == 2, "Contacts")
+        dbus.Interface(icon, "org.kde.StatusNotifierItem").Activate(0, 0)
+        wait(lambda: len(windows()) == 3, "Mail")
+        command(gui, "--settings")
+        wait(lambda: len(windows()) == 4, "Settings")
+        for _ in range(4):
+            close()
+        assert not windows()
+        command(gui)
+        wait(lambda: len(windows()) == 1 and windows()[0].startswith("thurn"), "reopen Mail")
+        eml = home / "test message.eml"
+        eml.write_bytes(b"From: Sender <sender@example.test>\r\nSubject: Sample HTML\r\n"
+                        b"Content-Type: text/html\r\n\r\n<p>Test body</p>\r\n")
+        command(gui, eml)
+        wait(lambda: len(windows()) == 2 and "Sample HTML" in windows(), "message window")
+        pump(1)
+        if args.profile:
+            measure("Mail and HTML message open", args.profile)
+        close()
+        close()
+        assert not windows()
+        print("Hidden startup, tray actions, launcher forwarding, reopening and closing passed")
+        if args.profile:
+            pump(4)
+            measure("All windows closed", args.profile)
+
+        def incoming():
+            reminder("Meeting", 6)
+            deliver("Arrival")
+
+        if args.profile:
+            measure("Hidden delivery and reminder", max(8, args.profile), incoming)
+        else:
+            incoming()
+        wait(synced, "background delivery")
+        wait(lambda: any("Arrival" in body for _, body in notifications.received), "new mail alert")
+        wait(lambda: alerted("Meeting") == 1, "calendar reminder")
+        assert "Mail (1)" in layout() and not windows()
+        assert any("Meeting" in title for title in layout()["Upcoming Events"][1])
+        print("Hidden delivery, inbox count, mail notification and calendar reminder passed")
+
+        network.change(False)
+        pump(.5)
+        reads = len(server.reads)
+        deliver("While offline")
+        click("Sync Now")
+        pump(3)
+        assert len(server.reads) == reads and not synced(), server.reads[reads:]
+        network.change(True)
+        pump(.6)
+        network.change(False)
+        pump(2.1)
+        assert len(server.reads) == reads, "unstable network started a sync"
+        network.change(True)
+        wait(synced, "sync after reconnect")
+        print("Offline pause, connection flapping and recovery passed")
+
+        reminder("Wake", 5)
+        wait(lambda: any("Wake" in title for title in layout()["Upcoming Events"][1]), "queue wake alert")
+        power.PrepareForSleep(True)
+        pump(.5)
+        reads = len(server.reads)
+        deliver("While asleep")
+        pump(2.3)
+        assert len(server.reads) == reads and not synced(), "sync during suspend"
+        assert not alerted("Wake")
+        # Stop only the disposable process, crossing a reminder deadline.
+        proc.send_signal(signal.SIGSTOP)
+        try:
+            network.change(False)
+            pump(3)
+            power.PrepareForSleep(False)
+        finally:
+            proc.send_signal(signal.SIGCONT)
+        wait(lambda: alerted("Wake") == 1, "overdue reminder")
+        pump(2.4)
+        assert len(server.reads) == reads and not synced(), "sync before wireless returned"
+        network.change(True)
+        wait(synced, "sync after wake")
+        wait(lambda: "Mail (3)" in layout(), "unread count after wake")
+        assert not windows() and alerted("Wake") == alerted("Meeting") == 1
+        print("Suspend, overdue alert, delayed network after resume and recovery passed")
+        if args.profile:
+            pump(4)
+            measure("Hidden idle after recovery", args.profile)
+        click("Quit")
+        assert proc.wait(timeout=8) == 0
+        print("Tray Quit passed")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        db.close()
+        names.clear()
+        bus.close()
+
+
+def gtk_tests(home, address):
+    """Run each display test in its own process, including WebKit teardown."""
+    build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run",
+                            "--message-format=json-render-diagnostics"], cwd=ROOT,
+                           check=True, stdout=subprocess.PIPE, text=True)
+    binary, = (msg["executable"] for msg in map(json.loads, build.stdout.splitlines())
+               if msg.get("executable") and msg["target"]["name"] == "thurn"
+               and msg["profile"]["test"])
+    tests = [
+        "background::tests::background_windows_and_settings",
+        "live::tests::live_theme_preserves_open_message",
+        "live::tests::cached_html_keeps_previous_frame_and_header_until_ready",
+        "live::tests::closing_message_window_releases_webview",
+        "live::tests::quit_confirms_each_unsaved_draft",
+        "live::tests::delivery_preserves_mailbox_and_notification_opens_destination",
+        "calendar::reminders::tests::local_calendar_replaces_and_cancels_queued_alerts",
+    ]
+    # A renamed test would otherwise silently succeed with zero matches.
+    available = subprocess.check_output([binary, "--list", "--ignored"], text=True).splitlines()
+    for case in tests:
+        assert f"{case}: test" in available, case
+        with tempfile.TemporaryDirectory(dir=home) as profile:
+            env = dict(os.environ, THURN_HOME=profile, THURN_KEYRING="0", GTK_A11Y="none",
+                       XDG_CONFIG_HOME=profile + "/cfg", XDG_DATA_HOME=profile + "/share",
+                       DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
+                       WEBKIT_DISABLE_DMABUF_RENDERER="1")
+            subprocess.run([binary, "--ignored", "--exact", case], env=env, check=True, timeout=45)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", action="store_true", help="use release binaries for the desktop scenario")
+    parser.add_argument("--gtk-tests", action="store_true", help="also build and run isolated GTK regression tests")
+    parser.add_argument("--profile", type=int, default=0, metavar="SECONDS", help="sample CPU and memory per phase")
+    args = parser.parse_args()
+    if args.profile < 0 or not __debug__:
+        parser.error("Use a nonnegative profile duration and run Python with assertions enabled")
+    with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Inbox) as server:
+        home = Path(tmp)
+        server.reads, server.mail = [], []
+        Thread(target=server.serve_forever, daemon=True).start()
+        config = home / "bus.conf"
+        config.write_text(BUS)
+        with subprocess.Popen(["dbus-daemon", "--nofork", "--print-address=1", f"--config-file={config}"],
+                              stdout=subprocess.PIPE, text=True) as daemon:
+            try:
+                address = daemon.stdout.readline().strip()
+                assert address.startswith("unix:")
+                run(args, home, server, address)
+                if args.gtk_tests:
+                    gtk_tests(home, address)
+            finally:
+                daemon.terminate()
+                server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

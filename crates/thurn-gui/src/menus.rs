@@ -433,7 +433,11 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     let a = gio::SimpleAction::new("close-window", None);
     let ap = app.clone();
     a.connect_activate(move |_, _| {
-        if let Some(w) = ap.active_window() {
+        // GTK can still report the hidden Mail window until the compositor
+        // focuses another window. Close the most recent visible one.
+        if let Some(w) = ap.active_window().filter(|w| w.is_visible())
+            .or_else(|| ap.windows().into_iter().find(|w| w.is_visible()))
+        {
             w.close();
         }
     });

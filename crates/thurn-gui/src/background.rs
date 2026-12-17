@@ -362,7 +362,9 @@ mod tests {
         let calendar = g.calendar_window();
         g.window.close();
         assert!(calendar.window.is_visible() && !g.quitting.get());
-        calendar.window.close();
+        // Close Window must still target Calendar before the next focus event.
+        gio::prelude::ActionGroupExt::activate_action(&app, "close-window", None);
+        assert!(!calendar.window.is_visible());
         let start = Instant::now();
         while !g.quitting.get() {
             assert!(
