@@ -7,7 +7,7 @@ mod registration;
 mod sync;
 
 use registration::OAuthRegistration;
-use crate::Gui;
+use crate::{Gui, PRIVACY_URL};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use thurn_core::accounts::{self, Value};
@@ -77,6 +77,16 @@ const ACCOUNT_TYPES: [(&str, SetupType); 8] = [
 ];
 
 const MICROSOFT_SEND_ROUTES: [&str; 2] = ["Graph", "SMTP"];
+
+fn google_privacy_notice() -> gtk::Label {
+    let notice = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(60).build();
+    notice.set_markup(&format!(
+        "Thurn syncs directly with Google. It saves a copy of the mail, calendars and contacts you choose to sync on this device.\n\
+         Thurn follows Google’s <a href=\"https://developers.google.com/terms/api-services-user-data-policy#limited-use\">Limited Use requirements</a>. \
+         <a href=\"{PRIVACY_URL}\">Privacy Statement</a>"
+    ));
+    notice
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -920,6 +930,9 @@ impl Settings {
                 });
                 row.append(&b);
                 g.attach(&row, 1, 0, 1, 1);
+                if *provider == Provider::Google {
+                    g.attach(&google_privacy_notice(), 1, 5, 1, 1);
+                }
                 let mut data = self.data.borrow_mut();
                 data.registration = Some(OAuthRegistration::attach(&g, 1, *provider, Some(&data.values)));
             }
@@ -2074,6 +2087,7 @@ impl Settings {
         let registration = if acct.fastmail_server() {
             Some(OAuthRegistration::attach(&grid, 0, Provider::Fastmail, Some(&self.data.borrow().values)))
         } else if google && !google_oauth {
+            grid.attach(&google_privacy_notice(), 0, 3, 2, 1);
             Some(OAuthRegistration::attach(&grid, 0, Provider::Google, None))
         } else {
             None
@@ -2228,8 +2242,10 @@ impl Settings {
         // Show manual server fields only when the provider has no preset.
         let hint = gtk::Label::builder().xalign(0.0).wrap(true).use_markup(true).css_classes(["dim"]).build();
         grid.attach(&hint, 1, 26, 1, 1);
+        let privacy = google_privacy_notice();
+        grid.attach(&privacy, 0, 27, 2, 1);
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
-        grid.attach(&msg, 0, 27, 2, 1);
+        grid.attach(&msg, 0, 28, 2, 1);
         let chosen = {
             let selected = selected.clone();
             move || match selected() {
@@ -2304,6 +2320,7 @@ impl Settings {
                 google_mode.set_visible(google);
                 mode_label.set_visible(google);
                 let google_sign_in = google && google_mode.selected() == 0;
+                privacy.set_visible(google_sign_in);
                 for widget in [source_label.upcast_ref::<gtk::Widget>(), sources.upcast_ref()] { widget.set_visible(sources.is_sensitive() && (!microsoft || ms_calendars.is_active()) && (!google || google_sign_in && google_calendars.is_active()) && (!fast || !token) && (!(fast || generic_jmap) || enable_calendars.is_active() && !native_cal.is_active())); }
                 google_contacts.set_visible(google_sign_in);
                 google_calendars.set_visible(google_sign_in);
@@ -2370,7 +2387,7 @@ impl Settings {
         google_mode.connect_selected_notify(move |_| u());
         let ok = gtk::Button::with_label("Add Account");
         ok.add_css_class("suggested-action");
-        grid.attach(&ok, 1, 28, 1, 1);
+        grid.attach(&ok, 1, 29, 1, 1);
         let top = gtk::Grid::builder().row_spacing(6).column_spacing(10).margin_start(12).margin_end(12).margin_top(12).build();
         top.attach(&gtk::Label::builder().label("Account type").xalign(1.0).css_classes(["dim"]).build(), 0, 0, 1, 1);
         kind.set_hexpand(true);

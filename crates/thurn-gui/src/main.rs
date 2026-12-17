@@ -59,6 +59,8 @@ use std::sync::{Arc, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+const PRIVACY_URL: &str = "https://www.6l6.us/thurn/privacy/";
+
 // Accept Control as well as Command on macOS.
 #[cfg(target_os = "macos")]
 const SHORTCUT: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK.union(gdk::ModifierType::META_MASK);
@@ -78,7 +80,8 @@ struct Pending {
 }
 
 const CSS: &str = r#"
-button, entry, menubutton > button, togglebutton { border-radius: 2px; min-height: 24px; padding: 1px 8px; }
+/* Breeze uses padding to offset negative margins on the title-bar buttons. */
+:not(windowcontrols) > button, entry, togglebutton { border-radius: 2px; min-height: 24px; padding: 1px 8px; }
 text > placeholder { font-style: italic; opacity: 0.65; }
 .toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
 .toolbar button { padding: 1px 6px; }

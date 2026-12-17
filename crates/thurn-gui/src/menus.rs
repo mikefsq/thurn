@@ -215,7 +215,7 @@ pub(crate) fn build(app: &gtk::Application) {
         &menu(&[
             section(&[("Keyboard Shortcuts", "win.shortcuts")]),
             section(&[("Open Log File", "win.open-log"), ("Open Data Folder", "win.open-data"), ("Connection Doctor", "win.doctor")]),
-            section(&[("About thurn", "win.about")]),
+            section(&[("About Thurn", "win.about")]),
         ]),
     );
     app.set_menubar(Some(&bar));
@@ -1311,10 +1311,8 @@ fn about(parent: &gtk::ApplicationWindow) {
     let dialog = gtk::AboutDialog::builder()
         .transient_for(parent)
         .modal(true)
-        .program_name("thurn")
+        .program_name("Thurn")
         .version(thurn_core::build::VERSION)
-        .website(env!("CARGO_PKG_REPOSITORY"))
-        .website_label("Thurn on GitHub")
         .system_information(format!(
             "Commit\t{}\nTag\t{}\nBranch\t{}\nBuilt\t{}",
             thurn_core::build::HASH,
@@ -1324,6 +1322,22 @@ fn about(parent: &gtk::ApplicationWindow) {
         ))
         .license_type(gtk::License::Gpl30)
         .build();
+    // GtkAboutDialog supports one website. Keep its pages intact above a shared link footer.
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    if let Some(pages) = dialog.child() {
+        dialog.set_child(gtk::Widget::NONE);
+        body.append(&pages);
+    }
+    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let links = gtk::Label::builder().justify(gtk::Justification::Center)
+        .margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
+    links.set_markup(&format!(
+        "<a href=\"https://www.6l6.us/thurn/\">Thurn Homepage</a>  ·  <a href=\"{}\">Source Code</a>\n\
+         <a href=\"{}\">Privacy Statement</a>  ·  <a href=\"https://www.6l6.us/thurn/terms/\">Terms of Service</a>",
+        env!("CARGO_PKG_REPOSITORY"), crate::PRIVACY_URL,
+    ));
+    body.append(&links);
+    dialog.set_child(Some(&body));
     // The app bundle and uninstalled builds have no desktop icon theme entry.
     let svg = glib::Bytes::from_static(include_bytes!("../../../packaging/dev.thurn.Mail.svg"));
     let stream = gio::MemoryInputStream::from_bytes(&svg);
