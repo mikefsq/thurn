@@ -85,6 +85,7 @@ Accounts and keys
     --carddav-url URL  --caldav-url URL | --jmap-calendars (experimental)
     --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
     --smtp-host HOST|none  --smtp-port PORT  --smtp-security tls|starttls|plain
+    Plain IMAP/SMTP and HTTP are allowed only on loopback addresses.
     --client-id ID  --client-secret SECRET  --password-cmd COMMAND | --password PASSWORD  --no-test
     Google and Microsoft use the build’s OAuth registration when available.
     Override Microsoft with --client-id. For Google, supply both --client-id and --client-secret.
@@ -244,7 +245,7 @@ fn run() -> Result<()> {
         Some("db") => db_cli::run(&paths, &args[1..]),
         Some("config") => match args.get(1..).unwrap_or_default() {
             [cmd] if cmd == "check" => {
-                Config::load_for_setup(&paths.config_file)?;
+                Config::validate(&Config::load_for_setup(&paths.config_file)?)?;
                 println!("Valid configuration: {}", paths.config_file.display());
                 Ok(())
             }

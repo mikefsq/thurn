@@ -7,7 +7,7 @@ pub mod contact;
 pub mod vcard;
 pub mod xml;
 mod origins;
-pub use origins::{AllowedOrigins, approved_origin};
+pub use origins::{AllowedOrigins, approved_origin, loopback_host, require_https};
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::header::HeaderValue;
@@ -156,9 +156,22 @@ pub fn server_url(base: &str) -> Result<Url> {
         let p = format!("{}/", base.path());
         base.set_path(&p);
     }
-    anyhow::ensure!(matches!(base.scheme(), "http" | "https") && base.host().is_some()
-        && base.username().is_empty() && base.password().is_none(), "Invalid DAV server origin");
+    require_https(&base)?;
     Ok(base)
+}
+
+/// Keep plaintext loopback traffic on this machine even with HTTP_PROXY
+/// configured. Remote connections retain the system's HTTPS proxy settings.
+pub fn service_http(base: &Url) -> Result<reqwest::ClientBuilder> {
+    require_https(base)?;
+    let builder = reqwest::Client::builder();
+    Ok(if base.scheme() == "http" {
+        builder.no_proxy().resolve_to_addrs("localhost", &[
+            ([127, 0, 0, 1], 0).into(), ([0, 0, 0, 0, 0, 0, 0, 1], 0).into(),
+        ])
+    } else {
+        builder.https_only(true)
+    })
 }
 
 impl Client {
@@ -172,7 +185,7 @@ impl Client {
         scopes.extend(shared_scope);
         Ok(Client {
             scopes,
-            http: reqwest::Client::builder()
+            http: service_http(&base)?
                 // Follow redirects explicitly to preserve DAV request methods and bodies.
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(60))

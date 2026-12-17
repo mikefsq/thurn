@@ -161,9 +161,7 @@ impl Spec {
         }
         if let Some(base) = &self.jmap_url {
             anyhow::ensure!(self.imap_host.is_empty(), "choose one incoming protocol");
-            let url = reqwest::Url::parse(base).context("invalid JMAP server URL")?;
-            anyhow::ensure!(url.host().is_some() && (url.scheme() == "https" || (url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))), "JMAP needs HTTPS or a loopback test server");
-            anyhow::ensure!(url.path().trim_end_matches('/').is_empty() && url.query().is_none() && url.fragment().is_none() && url.username().is_empty() && url.password().is_none(), "enter the JMAP server base URL, e.g. https://api.fastmail.com");
+            crate::jmap::server_url(base)?;
             t += &format!("\n[account.jmap]\nurl = {}\nuser = {}\n", q(base), q(self.user.as_deref().unwrap_or(&self.email)));
         } else if !self.graph_receive {
             t += &format!("\n[account.imap]\nhost = {}\nuser = {}\n", q(&self.imap_host), q(self.user.as_deref().unwrap_or(&self.email)));
@@ -257,7 +255,17 @@ fn read_config_text(path: &Path) -> Result<String> {
 
 pub(crate) fn validate_text(text: &str) -> Result<Config> {
     let cfg: Config = toml::from_str(text).context("the resulting config would be invalid")?;
-    Config::validate(&cfg)?;
+    // Recovery, removal and offline maintenance must work on older profiles.
+    Config::validate_structure(&cfg)?;
+    Ok(cfg)
+}
+
+fn validate_edit(path: &Path, text: &str) -> Result<Config> {
+    let cfg = validate_text(text)?;
+    if cfg.validate_transports(None).is_err() {
+        let previous = validate_text(&read_config_text(path)?)?;
+        cfg.validate_transports(Some(&previous))?;
+    }
     Ok(cfg)
 }
 
@@ -272,7 +280,7 @@ pub fn edit_config(path: &Path, edit: impl FnOnce(&Path) -> Result<()>) -> Resul
     let draft = stage(path, original.as_bytes())?;
     edit(draft.path())?;
     let edited = std::fs::read_to_string(draft.path())?;
-    validate_text(&edited)?;
+    validate_edit(path, &edited)?;
     if edited == original {
         return Ok(false);
     }
@@ -282,7 +290,7 @@ pub fn edit_config(path: &Path, edit: impl FnOnce(&Path) -> Result<()>) -> Resul
 }
 
 fn check_and_write(path: &Path, text: &str) -> Result<Config> {
-    let cfg = validate_text(text)?;
+    let cfg = validate_edit(path, text)?;
     write_config(path, text)?;
     Ok(cfg)
 }
@@ -414,7 +422,7 @@ pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
         _ => bail!("dav is not a list of [[dav]] sections"),
     }
     if let Some(pw) = spec.password.as_deref().filter(|p| !p.is_empty() && spec.password_cmd.as_deref().is_none_or(str::is_empty)) {
-        let key = validate_text(&doc.to_string())?.dav.last().unwrap().name.clone();
+        let key = validate_edit(config_file, &doc.to_string())?.dav.last().unwrap().name.clone();
         return publish_credential("password", &key, pw, || check_and_write(config_file, &doc.to_string()));
     }
     check_and_write(config_file, &doc.to_string())
@@ -514,7 +522,7 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
     }
     let text = doc.to_string();
     if let Some(secret) = secret {
-        let cfg = validate_text(&text)?;
+        let cfg = validate_edit(config_file, &text)?;
         return publish_client_secret(cfg.account(account)?, secret, || check_and_write(config_file, &text));
     }
     let cfg = check_and_write(config_file, &text)?;
@@ -904,7 +912,7 @@ fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
 /// Verify the selected calendar protocol before fixing it in a new account.
 /// Keep any new OAuth grant in memory until the user finishes adding the account.
 pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crate::oauth::Token>> {
-    let mut cfg = validate_text(&with_new_account(&paths.config_file, spec)?)?;
+    let mut cfg = validate_edit(&paths.config_file, &with_new_account(&paths.config_file, spec)?)?;
     // The connection test needs the proposed credential only in memory.
     let acct = cfg.accounts.last_mut().context("Missing new account")?;
     match &mut acct.auth {
@@ -931,11 +939,11 @@ pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec) -> Result<Option<crat
 pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
     let text = with_new_account(config_file, spec)?;
     if let Some(secret) = spec.client_secret.as_deref() {
-        let cfg = validate_text(&text)?;
+        let cfg = validate_edit(config_file, &text)?;
         return publish_client_secret(cfg.accounts.last().unwrap(), secret, || check_and_write(config_file, &text));
     }
     if let Some(pw) = spec.password.as_deref().filter(|_| spec.oauth.is_none() && spec.password_cmd.is_none()) {
-        let key = validate_text(&text)?.accounts.last().unwrap().name.clone();
+        let key = validate_edit(config_file, &text)?.accounts.last().unwrap().name.clone();
         return publish_credential("password", &key, pw, || check_and_write(config_file, &text));
     }
     check_and_write(config_file, &text)
@@ -1442,6 +1450,7 @@ pub fn import(paths: &Paths, file: &Path, passphrase: &str, force: bool) -> Resu
 fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, Vec<String>)> {
     anyhow::ensure!(b.version == 1, "Unsupported backup version {}", b.version);
     let cfg = validate_text(&b.config).context("Invalid backup configuration")?;
+    cfg.validate_transports(None).context("Insecure backup configuration")?;
     // Older backups may contain inline credentials. Extract them before
     // writing even the staged configuration.
     let cfg = {
@@ -1616,6 +1625,24 @@ fn restore_secret(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn can_fix_one_insecure_account_at_a_time_without_saving_a_downgrade() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let account = |name: &str| format!(
+            "[[dav]]\nname='{name}'\nkind='caldav'\nurl='http://{name}.example.org'\nuser='me'\n"
+        );
+        std::fs::write(&path, account("a") + &account("b"))?;
+        let edit = |name: &str, scheme: &str| {
+            update(&path, name, &[(vec!["url"], Value::Str(format!("{scheme}://{name}.example.org")))])
+        };
+        edit("a", "https")?;
+        let saved = std::fs::read(&path)?;
+        assert!(edit("a", "http").is_err());
+        assert_eq!(std::fs::read(&path)?, saved);
+        Config::validate(&edit("b", "https")?)
+    }
+
     #[test]
     fn removing_a_mail_account_unmaps_it_from_calendars() {
         let dir = std::env::temp_dir().join(format!("thurn-unmap-{}", std::process::id()));

@@ -32,12 +32,13 @@ async fn smtp_login(acct: &Account, paths: &Paths) -> Result<Option<(Credentials
 
 /// The account's SMTP connection settings, signed in (password or XOAUTH2).
 pub async fn transport(acct: &Account, paths: &Paths) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
-    let login = smtp_login(acct, paths).await?;
     let smtp = acct.smtp.as_ref().context("no [account.smtp] configured")?;
+    let host = smtp.security.connect_host(&smtp.host, "SMTP")?;
+    let login = smtp_login(acct, paths).await?;
     let mut b = match smtp.security {
         Security::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)?,
         Security::Starttls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)?,
-        Security::Plain => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&smtp.host),
+        Security::Plain => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host),
     }
     .port(smtp.port());
     if let Some((creds, mechanisms)) = login {
@@ -49,6 +50,7 @@ pub async fn transport(acct: &Account, paths: &Paths) -> Result<AsyncSmtpTranspo
 /// Establish the SMTP session before submission so any failure here is safe to retry.
 async fn smtp_connect(
     smtp: &crate::config::Smtp,
+    host: &str,
     login: &Option<(Credentials, Vec<Mechanism>)>,
 ) -> Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
     let hello = ClientId::default();
@@ -58,7 +60,7 @@ async fn smtp_connect(
     };
     let wrapped = if smtp.security == Security::Tls { tls.clone() } else { None };
     let mut conn = AsyncSmtpConnection::connect_tokio1(
-        (smtp.host.as_str(), smtp.port()),
+        (host, smtp.port()),
         Some(std::time::Duration::from_secs(60)),
         &hello,
         wrapped,
@@ -144,10 +146,11 @@ pub async fn transmit(acct: &Account, paths: &Paths, built: &Built) -> Result<Ro
             Some(built.envelope_from.parse().context("bad From address")?),
             built.recipients.iter().map(|r| r.parse().with_context(|| format!("bad address {r}"))).collect::<Result<_>>()?,
         )?;
-        Ok::<_, anyhow::Error>((smtp, envelope, smtp_login(acct, paths).await?))
+        let host = smtp.security.connect_host(&smtp.host, "SMTP")?;
+        Ok::<_, anyhow::Error>((smtp, host, envelope, smtp_login(acct, paths).await?))
     };
-    let (smtp, envelope, login) = setup.await.map_err(|e| e.context(NotSent))?;
-    let sent = match smtp_connect(smtp, &login).await {
+    let (smtp, host, envelope, login) = setup.await.map_err(|e| e.context(NotSent))?;
+    let sent = match smtp_connect(smtp, host, &login).await {
         Err(e) => Err((e, true)),
         Ok(mut conn) => {
             let sent = conn.send(&envelope, &built.message).await;
@@ -542,6 +545,21 @@ mod tests {
         Paths { config_file: "/nonexistent".into(), data_dir: std::env::temp_dir() }
     }
 
+    #[tokio::test]
+    async fn remote_plain_mail_is_rejected_before_connecting() {
+        let (mut acct, built) = local(25);
+        acct.smtp.as_mut().unwrap().host = "mail.example.org".into();
+        let imap = acct.imap.as_mut().unwrap();
+        imap.host = "mail.example.org".into();
+        imap.security = Security::Plain;
+        let err = imap::connect(&acct, &paths()).await.err().unwrap();
+        assert!(err.to_string().contains("TLS or STARTTLS for remote IMAP"));
+        let err = transport(&acct, &paths()).await.err().unwrap();
+        assert!(err.to_string().contains("TLS or STARTTLS for remote SMTP"));
+        let err = transmit(&acct, &paths(), &built).await.unwrap_err();
+        assert!(not_sent(&err) && format!("{err:#}").contains("TLS or STARTTLS for remote SMTP"));
+    }
+
     /// Nothing listening, or the session ended before MAIL FROM: certainly
     /// not sent. Only a hang-up after the message data is uncertain.
     #[tokio::test]
@@ -577,6 +595,7 @@ mod tests {
     async fn smtp_unknown_host_is_not_sent() {
         let (mut acct, built) = local(25);
         acct.smtp.as_mut().unwrap().host = "unused.invalid".into();
+        acct.smtp.as_mut().unwrap().security = Security::Tls;
         let e = transmit(&acct, &paths(), &built).await.unwrap_err();
         assert!(not_sent(&e), "{e:#}");
     }

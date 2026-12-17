@@ -907,8 +907,24 @@ pub enum Security {
     #[default]
     Tls,
     Starttls,
-    /// Unencrypted. Only for local test servers.
+    /// Unencrypted. Only for loopback bridges and test servers.
     Plain,
+}
+
+impl Security {
+    /// Validate before connecting or retrieving a password. Pin plaintext
+    /// localhost to the loopback interface even if the system resolver disagrees.
+    pub(crate) fn connect_host<'a>(self, host: &'a str, service: &str) -> Result<&'a str> {
+        if self != Self::Plain {
+            return Ok(host);
+        }
+        anyhow::ensure!(thurn_dav::loopback_host(host),
+            "Choose TLS or STARTTLS for remote {service}. Plain connections require a loopback address.");
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok("127.0.0.1");
+        }
+        Ok(host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host))
+    }
 }
 
 impl Imap {
@@ -1129,7 +1145,7 @@ pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per ma
 # host = "imap.example.com"
 # user = "me@example.com"
 # # port = 993
-# # security = "tls"                 # tls | starttls | plain
+# # security = "tls"                 # tls | starttls | plain (loopback only)
 #
 # [account.smtp]
 # host = "smtp.example.com"
@@ -1176,6 +1192,19 @@ pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per ma
 # Then run: thurn-cli auth work
 "#;
 
+fn validate_dav(url: Option<&str>, origins: &[String]) -> Result<()> {
+    if let Some(url) = url {
+        thurn_dav::AllowedOrigins::new(&thurn_dav::server_url(url)?, origins)?;
+    } else {
+        // Provider presets always start on HTTPS.
+        for origin in origins {
+            thurn_dav::approved_origin(origin)?;
+            anyhow::ensure!(reqwest::Url::parse(origin)?.scheme() == "https", "Use HTTPS for additional DAV servers");
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let cfg = Self::load_for_setup(path)?;
@@ -1211,12 +1240,51 @@ impl Config {
         }
         let cfg: Config =
             toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-        Self::validate(&cfg)?;
+        // Keep offline mail and Settings available for older profiles. Each
+        // transport also validates its destination before connecting.
+        Self::validate_structure(&cfg)?;
         Ok(cfg)
     }
 
-    /// Validate cross-field configuration constraints.
+    /// Reject insecure endpoints before publishing new or edited settings.
     pub fn validate(cfg: &Config) -> Result<()> {
+        Self::validate_structure(cfg)?;
+        cfg.validate_transports(None)
+    }
+
+    // Let users correct multiple legacy accounts one at a time. Never
+    // grandfather a new or changed account, including a restored backup.
+    pub(crate) fn validate_transports(&self, previous: Option<&Config>) -> Result<()> {
+        for a in &self.accounts {
+            if previous.is_some_and(|old| old.accounts.contains(a)) { continue; }
+            if let Some(im) = &a.imap {
+                im.security.connect_host(&im.host, "IMAP").with_context(|| a.label().to_owned())?;
+            }
+            if let Some(smtp) = &a.smtp {
+                smtp.security.connect_host(&smtp.host, "SMTP").with_context(|| a.label().to_owned())?;
+            }
+            if let Some(jmap) = &a.jmap {
+                crate::jmap::server_url(&jmap.url).with_context(|| format!("{} JMAP", a.label()))?;
+            }
+            for (service, dav) in [("CardDAV", &a.dav), ("CalDAV", &a.cal)] {
+                if let Some(dav) = dav {
+                    validate_dav(dav.url.as_deref(), &dav.allowed_origins)
+                        .with_context(|| format!("{} {service}", a.label()))?;
+                }
+            }
+        }
+        for d in &self.dav {
+            if previous.is_some_and(|old| old.dav.contains(d)) { continue; }
+            validate_dav(Some(&d.url), &d.allowed_origins).with_context(|| format!("DAV account {}", d.name))?;
+        }
+        for s in &self.subscriptions {
+            if previous.is_some_and(|old| old.subscriptions.contains(s)) { continue; }
+            crate::calendar::checked_feed_url(&s.url).with_context(|| format!("Calendar feed {}", s.name))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_structure(cfg: &Config) -> Result<()> {
         #[cfg(windows)]
         {
             let mut keys = std::collections::HashSet::new();
@@ -1230,11 +1298,6 @@ impl Config {
             anyhow::ensure!(!a.mail_archived || !a.mail_enabled,
                 "Mail was archived for {}. Add a new account to sync mail again.", a.label());
             for (section, dav) in [("dav", &a.dav), ("cal", &a.cal)] {
-                if let Some(dav) = dav {
-                    for origin in &dav.allowed_origins {
-                        thurn_dav::approved_origin(origin).with_context(|| format!("account {} [{section}]: invalid allowed_origins", a.name))?;
-                    }
-                }
                 if let Some(source) = dav.as_ref().and_then(|d| d.oauth_account.as_deref())
                     && !cfg.accounts.iter().any(|mail| mail.name == source)
                 {
@@ -1311,9 +1374,6 @@ impl Config {
             anyhow::ensure!(!cfg.local[..i].iter().any(|other| other.path.starts_with(&local.path) || local.path.starts_with(&other.path)), "local mailbox paths overlap");
         }
         for d in &cfg.dav {
-            for origin in &d.allowed_origins {
-                thurn_dav::approved_origin(origin).with_context(|| format!("DAV account {}: invalid allowed_origins", d.name))?;
-            }
             if d.url.trim().is_empty() {
                 bail!("account {}: set its server address", d.name);
             }
@@ -1437,6 +1497,44 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_loopback_mail_servers_can_use_plain() {
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3", "::1", "[::1]"] {
+            let pinned = Security::Plain.connect_host(host, "IMAP").unwrap();
+            assert!(pinned.parse::<std::net::IpAddr>().unwrap().is_loopback());
+        }
+        for host in ["mail.example.org", "localhost.example.org", "127.0.0.1.example.org", "10.0.0.1", "::", "0.0.0.0"] {
+            assert!(Security::Plain.connect_host(host, "SMTP").is_err());
+            for secure in [Security::Tls, Security::Starttls] {
+                assert_eq!(secure.connect_host(host, "SMTP").unwrap(), host);
+            }
+        }
+    }
+
+    #[test]
+    fn insecure_settings_cannot_be_saved_but_old_profiles_can_be_opened() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let mail = "[[account]]\nname='a'\n[[account.identity]]\naddress='me@example.org'\n[account.auth]\nmethod='password'\n";
+        let imap = format!("{mail}[account.imap]\nhost='mail.example.org'\nuser='me'\n");
+        for text in [
+            format!("{imap}security='plain'"),
+            format!("{imap}[account.smtp]\nhost='smtp.example.org'\nsecurity='plain'"),
+            format!("{mail}[account.jmap]\nurl='http://jmap.example.org'\nuser='me'"),
+            format!("{imap}[account.cal]\nurl='http://calendar.example.org'"),
+            format!("{imap}[account.dav]\nallowed_origins=['http://contacts.example.org']"),
+            "[[dav]]\nname='a'\nkind='carddav'\nurl='http://book.example.org'\nuser='me'".into(),
+            "[[subscription]]\nname='a'\nurl='http://feed.example.org'".into(),
+        ] {
+            std::fs::write(&path, &text)?;
+            let cfg = Config::load_for_setup(&path)?;
+            assert!(Config::validate(&cfg).is_err(), "{text}");
+            let secure = text.replace("http://", "https://").replace("'plain'", "'starttls'");
+            Config::validate(&toml::from_str(&secure)?)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_rule_without_effective_condition() {

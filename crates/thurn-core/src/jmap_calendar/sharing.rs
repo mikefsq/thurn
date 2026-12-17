@@ -1,6 +1,6 @@
 //! Server-side JMAP calendar subscriptions and per-principal sharing.
 use super::*;
-use jmap_client::client::Client;
+use crate::jmap::Client;
 
 const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 
@@ -95,7 +95,10 @@ async fn people(api: &CollectionApi, ids: &[String]) -> Result<HashMap<String, V
     if ids.is_empty() {
         api.call("Principal/get", json!({"ids":[]})).await?;
     }
-    for chunk in ids.chunks(api.page) {
+    let mut pending = &ids[..];
+    while !pending.is_empty() {
+        let chunk = &pending[..pending.len().min(api.page().await?)];
+        pending = &pending[chunk.len()..];
         let page = api
             .call(
                 "Principal/get",
@@ -125,7 +128,7 @@ pub async fn sharing(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<Sh
         .context("Missing calendar owner")?
         .name()
         .to_owned();
-    let may_share = !api.read_only && data["myRights"]["mayShare"] == true;
+    let may_share = !api.read_only() && data["myRights"]["mayShare"] == true;
     let mut shares = vec![];
     let mut has_directory = false;
     if may_share {

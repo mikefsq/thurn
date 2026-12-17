@@ -36,7 +36,7 @@ fn http_error(method: &reqwest::Method, url: &str, status: reqwest::StatusCode, 
 /// Only send the token to URLs matching the configured Graph origin.
 pub(crate) fn on_graph(url: &str, base: &str) -> bool {
     match (reqwest::Url::parse(url), reqwest::Url::parse(base)) {
-        (Ok(u), Ok(b)) => u.scheme() == b.scheme() && u.host_str() == b.host_str() && u.port_or_known_default() == b.port_or_known_default(),
+        (Ok(u), Ok(b)) => thurn_dav::require_https(&u).is_ok() && u.origin() == b.origin(),
         _ => false,
     }
 }
@@ -76,8 +76,8 @@ pub struct Stored {
 }
 
 /// Reject redirects because HTTP 307 and 308 can forward private request bodies to another host.
-fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn client(base: &str) -> Result<reqwest::Client> {
+    Ok(thurn_dav::service_http(&reqwest::Url::parse(base)?)?
         .timeout(Duration::from_secs(60))
         .user_agent(concat!("thurn/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
@@ -99,7 +99,7 @@ fn folder_entries(items: &[Value], base: &str) -> Vec<(String, Option<String>)> 
 impl Graph {
     pub fn new(token: String) -> Result<Graph> {
         Ok(Graph {
-            http: client()?,
+            http: client(&base())?,
             token: token.into(),
             mail_account: None,
         })
@@ -446,8 +446,7 @@ mod tests {
             let reply = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {other_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             c.write_all(reply.as_bytes()).await.unwrap();
         });
-        let g = Graph::new("secret".into()).unwrap();
-        let resp = g.http.post(&url).bearer_auth("secret").body("Bcc: hidden@example.org\r\n\r\nprivate").send().await.unwrap();
+        let resp = client(&url).unwrap().post(&url).bearer_auth("secret").body("Bcc: hidden@example.org\r\n\r\nprivate").send().await.unwrap();
         let status = resp.status();
         assert_eq!(status.as_u16(), 307);
         server.await.unwrap();
@@ -485,6 +484,7 @@ mod tests {
             assert!(!on_graph(foreign, b), "{foreign}");
         }
         assert!(on_graph("http://127.0.0.1:8099/v1.0/me", "http://127.0.0.1:8099/v1.0"));
+        assert!(!on_graph("http://graph.example.org/me", "http://graph.example.org"));
         assert!(!on_graph("http://127.0.0.1:8100/v1.0/me", "http://127.0.0.1:8099/v1.0"));
     }
 

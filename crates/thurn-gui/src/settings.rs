@@ -113,6 +113,11 @@ enum Kind {
     LabeledChoice(&'static [&'static str], &'static [&'static str]),
 }
 
+const MAIL_SECURITY: Kind = Kind::LabeledChoice(
+    &["tls", "starttls", "plain"],
+    &["TLS", "STARTTLS", "Unencrypted (loopback only)"],
+);
+
 struct Field {
     path: Vec<String>,
     kind: Kind,
@@ -888,13 +893,13 @@ impl Settings {
             let g = self.section(&t, "Incoming mail (IMAP)");
             self.field(&g, 0, name, "Server", &["imap", "host"], Kind::Text, "imap.example.com");
             self.field(&g, 1, name, "Port", &["imap", "port"], Kind::Port, "993 (TLS) or 143");
-            self.field(&g, 2, name, "Security", &["imap", "security"], Kind::Choice(&["tls", "starttls", "plain"]), "");
+            self.field(&g, 2, name, "Security", &["imap", "security"], MAIL_SECURITY, "Remote servers require TLS or STARTTLS.");
             self.field(&g, 3, name, "User", &["imap", "user"], Kind::Text, "");
         }
         let g = self.section(&t, if acct.is_jmap() { "Outgoing mail (JMAP submission or SMTP)" } else if kind == AcctType::Microsoft { "SMTP server" } else { "Outgoing mail (SMTP)" });
         self.field(&g, 0, name, "Server", &["smtp", "host"], Kind::Text, if acct.is_jmap() { "empty: JMAP submission" } else if kind == AcctType::Microsoft { "smtp.office365.com" } else { "smtp.example.com (empty: receive only)" });
         self.field(&g, 1, name, "Port", &["smtp", "port"], Kind::Port, "465 (TLS) or 587 (STARTTLS)");
-        self.field(&g, 2, name, "Security", &["smtp", "security"], Kind::Choice(&["tls", "starttls", "plain"]), "");
+        self.field(&g, 2, name, "Security", &["smtp", "security"], MAIL_SECURITY, "Remote servers require TLS or STARTTLS.");
         self.field(&g, 3, name, "User", &["smtp", "user"], Kind::Text, "the incoming mail user");
         self.field(&g, 4, name, "Sent copy", &["smtp", "save_sent"], Kind::Choice(&["auto", "client", "server"]), "Choose where sent messages are filed");
         if kind == AcctType::Microsoft {

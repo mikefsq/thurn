@@ -5,25 +5,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
-#[derive(Debug)]
-pub(crate) struct MethodError {
-    method: String,
-    pub(crate) kind: String,
-}
-impl std::fmt::Display for MethodError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.method, self.kind)
-    }
-}
-impl std::error::Error for MethodError {}
-
 pub(crate) struct CollectionApi {
     capability: &'static str,
-    http: reqwest::Client,
-    api: String,
+    client: super::Client,
     pub(crate) account: String,
-    pub(crate) page: usize,
-    pub(crate) read_only: bool,
 }
 
 impl CollectionApi {
@@ -38,7 +23,7 @@ impl CollectionApi {
 
     pub(crate) fn from_session(
         acct: &Account,
-        client: &jmap_client::client::Client,
+        client: &crate::jmap::Client,
         capability: &'static str,
     ) -> Result<Self> {
         let session = client.session();
@@ -49,7 +34,7 @@ impl CollectionApi {
 
     pub(crate) fn for_account(
         acct: &Account,
-        client: &jmap_client::client::Client,
+        client: &crate::jmap::Client,
         capability: &'static str,
         account: String,
     ) -> Result<Self> {
@@ -72,52 +57,34 @@ impl CollectionApi {
                     && api.password().is_none()),
             "Unexpected origin for JMAP API"
         );
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(client.timeout())
-            .default_headers(client.headers().clone())
-            .build()?;
-        let page = session
-            .core_capabilities()
-            .context("Missing JMAP core capabilities")?
-            .max_objects_in_get()
-            .clamp(1, 256);
-        Ok(Self {
-            capability,
-            http,
-            api: api.into(),
-            read_only: session.account(&account).unwrap().is_read_only(),
-            account,
-            page,
-        })
+        Ok(Self { capability, client: client.clone(), account })
+    }
+
+    pub(crate) async fn page(&self) -> Result<usize> {
+        Ok(self.client.current().await?.core_capabilities().unwrap().max_objects_in_get().clamp(1, 256))
+    }
+
+    pub(crate) fn read_only(&self) -> bool {
+        self.client.session().account(&self.account).is_none_or(|a| a.is_read_only())
+    }
+
+    fn checked(&self, method: &str, result: Value) -> Result<Value> {
+        ensure!(result["accountId"] == self.account.as_str(), "Unexpected account in {method} response");
+        Ok(result)
     }
 
     pub(crate) async fn call(&self, method: &str, mut args: Value) -> Result<Value> {
         args["accountId"] = json!(self.account);
-        let body = json!({"using":["urn:ietf:params:jmap:core", self.capability], "methodCalls":[[method,args,"c"]]});
-        let res: Value = self
-            .http
-            .post(&self.api)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let response = &res["methodResponses"][0];
-        ensure!(response[2] == "c", "Missing {method} response");
-        if response[0] == "error" {
-            return Err(MethodError {
-                method: method.into(),
-                kind: response[1]["type"].as_str().unwrap_or("unknown").into(),
-            }
-            .into());
-        }
-        ensure!(
-            response[0] == method && response[1]["accountId"] == self.account.as_str(),
-            "Unexpected {method} response"
-        );
-        Ok(response[1].clone())
+        let result = self.client.single(self.capability, &self.account, method, args, super::transport::TIMEOUT).await?;
+        self.checked(method, result)
+    }
+
+    // The collection list and the current object state are independent.
+    pub(crate) async fn list_and_state(&self, list: &str, objects: &str) -> Result<(Value, Value)> {
+        let (books, state) = self.client.get_pair(self.capability, &self.account,
+            (list, json!({"accountId":self.account})),
+            (objects, json!({"accountId":self.account, "ids":[]}))).await?;
+        Ok((self.checked(list, books)?, self.checked(objects, state)?))
     }
 
     pub(crate) async fn snapshot(&self, kind: &str, state: &str) -> Result<Vec<Value>> {
@@ -127,10 +94,11 @@ impl CollectionApi {
         let mut last_id = None;
         let mut use_anchor = false;
         loop {
+            let limit = self.page().await?;
             let args = if use_anchor {
-                json!({"anchor":last_id, "anchorOffset":1, "limit":self.page})
+                json!({"anchor":last_id, "anchorOffset":1, "limit":limit})
             } else {
-                json!({"position":objects.len(), "limit":self.page})
+                json!({"position":objects.len(), "limit":limit})
             };
             let query = self.call(&format!("{kind}/query"), args).await?;
             let now = field(&query, "queryState")?;
@@ -159,6 +127,7 @@ impl CollectionApi {
                 pending.insert(id);
             }
             last_id = ids.last().and_then(Value::as_str).map(str::to_owned);
+            ensure!(ids.len() <= self.page().await?, "JMAP page limit changed during query; retry sync");
             let page = self
                 .call(&format!("{kind}/get"), json!({"ids":ids}))
                 .await?;

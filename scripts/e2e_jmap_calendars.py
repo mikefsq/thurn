@@ -53,20 +53,26 @@ class Server(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        (method, args, tag), = request["methodCalls"]
+        calls = request["methodCalls"]
+        if len(calls) > 1:
+            assert [c[0] for c in calls] == ["Calendar/get", "CalendarEvent/get"]
+            assert calls[1][1]["ids"] == [] and calls[0][2] != calls[1][2]
+            self.server.pairs += 1
+        responses = [self.call(request, *call) for call in calls]
+        self.reply(dict(methodResponses=responses, sessionState="session"))
+
+    def call(self, request, method, args, tag):
         if args["accountId"] == "directory":
             assert PRINCIPALS in request["using"]
             if self.server.no_directory:
-                self.reply({"methodResponses": [["error", {"type": "unknownMethod"}, tag]]})
-                return
+                return ["error", {"type": "unknownMethod"}, tag]
             if method == "Principal/get":
                 result = dict(accountId="directory", list=[dict(id=i, name="Alex", email="alex@example.org",
                                                                type="individual") for i in args["ids"]])
             else:
                 assert method == "Principal/query"
                 result = dict(accountId="directory", ids=["person"])
-            self.reply({"methodResponses": [[method, result, tag]]})
-            return
+            return [method, result, tag]
         if args["accountId"] == "team":
             assert self.server.shared and CAL in request["using"]
             result = dict(accountId="team", state="same")
@@ -81,8 +87,7 @@ class Server(BaseHTTPRequestHandler):
                 result.update(queryState="same", ids=[] if args.get("position") else ["series"], position=args.get("position", 0))
             else:
                 raise AssertionError(method)
-            self.reply({"methodResponses": [[method, result, tag]]})
-            return
+            return [method, result, tag]
         assert CAL in request["using"] and args["accountId"] == "schedule"
         s = self.server
         s.calls.append(method)
@@ -145,7 +150,7 @@ class Server(BaseHTTPRequestHandler):
             method, result = "error", {"type": "cannotCalculateChanges"}
         else:
             raise AssertionError(method)
-        self.reply({"methodResponses": [[method, result, tag]]})
+        return [method, result, tag]
 
 
 with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server) as server:
@@ -165,6 +170,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
     server.readonly = True
     server.version = 1
     server.supported = True
+    server.pairs = 0
     server.calls = []
     server.fetched = []
     server.incomplete = False
@@ -182,6 +188,7 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
         "--jmap-url", f"http://127.0.0.1:{server.server_port}", "--jmap-calendars",
         "--auth", "token", "--password-cmd", "printf fixture", "--no-test")
     assert "2 events in 2 calendars" in run("calendar", "sync")
+    assert server.pairs == 1
     assert "read only" in run("calendar", "list")
     # IDs and sync states are scoped to each JMAP account. Discover a new
     # owner even when the primary account is unchanged, then revoke access.

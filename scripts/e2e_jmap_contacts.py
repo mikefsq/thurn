@@ -42,7 +42,15 @@ class Server(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        (method, args, tag), = req['methodCalls']
+        calls = req["methodCalls"]
+        if len(calls) > 1:
+            assert [c[0] for c in calls] == ["AddressBook/get", "ContactCard/get"]
+            assert calls[1][1]["ids"] == [] and calls[0][2] != calls[1][2]
+            self.server.pairs += 1
+        responses = [self.call(req, *call) for call in calls]
+        self.reply(dict(methodResponses=responses, sessionState='session'))
+
+    def call(self, req, method, args, tag):
         assert args['accountId'] == 'people' and CONTACTS in req['using']
         s = self.server
         state = str(s.version)
@@ -81,10 +89,11 @@ class Server(BaseHTTPRequestHandler):
             s.version += 1
         else:
             raise AssertionError(method)
-        self.reply(dict(methodResponses=[[method, result, tag]], sessionState='session'))
+        return [method, result, tag]
 
 
 with HTTPServer(('127.0.0.1', 0), Server) as server, tempfile.TemporaryDirectory() as home:
+    server.pairs = 0
     server.cards = {}
     server.version = 1
     Thread(target=server.serve_forever, daemon=True).start()
@@ -116,6 +125,7 @@ token = "fixture"
         return result.stdout + result.stderr
 
     contacts('sync')
+    assert server.pairs == 1
     contacts('add', 'Alpha Person', 'alpha@example.org')
     contacts('add', 'Beta Person', 'beta@example.org')
     assert '0 changes' in contacts('sync')

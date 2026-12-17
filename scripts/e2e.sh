@@ -44,6 +44,7 @@ python3 -I -u scripts/e2e_render.py
 python3 -I -u scripts/e2e_checks.py
 python3 -I -u scripts/e2e_contacts.py
 python3 -I -u scripts/e2e_calendar.py
+python3 -I -u scripts/e2e_jmap_contacts.py
 python3 -I -u scripts/e2e_jmap_calendars.py
 python3 -I -u scripts/e2e_invites.py
 python3 -I -u scripts/e2e_graph_mail.py

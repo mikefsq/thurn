@@ -37,6 +37,17 @@ stay in the configuration file. The Google registration supplied at build time
 remains part of the executable. Mail, indexes, and logs remain separate. Explicit
 `password_cmd` and `token_cmd` settings still work.
 
+## Connection security
+
+Remote IMAP and SMTP servers require TLS or STARTTLS. Thurn stops if the
+TLS handshake fails. JMAP, Microsoft Graph, CardDAV, CalDAV and calendar
+feeds require HTTPS. A `webcal://` feed uses HTTPS.
+
+Local bridges and test servers can use `plain` or HTTP on `localhost`,
+`127.0.0.1` or `::1`. Use `[::1]` in URLs. If an older account uses
+unencrypted remote connections, cached mail stays available. Update its
+server settings before syncing or sending.
+
 ## Local file permissions
 
 On Linux and macOS, Thurn creates private directories with mode `0700` and

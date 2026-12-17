@@ -5,6 +5,9 @@
 
 pub(crate) mod collections;
 mod metadata;
+mod transport;
+
+pub use transport::Client;
 
 use crate::config::{Account, Auth, Window};
 use crate::store::{self, Header, Store};
@@ -13,13 +16,15 @@ use crate::sync::{Cmd, Ctx, Event, Kick, OfflineProgress, Remote, backoff, push_
 use crate::{Paths, oauth};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
-use jmap_client::client::{Client, Credentials};
+use jmap_client::client::Credentials;
+use jmap_client::core::{changes::ChangesRequest, get::GetRequest, query::QueryRequest, set::SetRequest};
+use jmap_client::{email::import::EmailImportRequest, email_submission::EmailSubmission, identity::Identity, mailbox::Mailbox};
 use jmap_client::core::query::{Filter, QueryResponse};
 use jmap_client::core::response::{EmailGetResponse, EmailSetResponse, IdentityGetResponse, MailboxGetResponse, MailboxSetResponse};
 use jmap_client::email::{Email, EmailAddress, Header as MailHeader, HeaderValue, Property};
 use jmap_client::event_source::PushNotification;
 use jmap_client::mailbox::Role;
-use jmap_client::{DataType, Get};
+use jmap_client::{Get, Method, Set};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -57,11 +62,8 @@ static HEADER_PROPS: LazyLock<Vec<Property>> = LazyLock::new(|| [
 
 pub async fn connect(acct: &Account, paths: &Paths) -> Result<Client> {
     acct.require_mail()?;
-    let mut client = session(acct, paths).await?;
-    let mail_account = client.session().primary_accounts()
-        .find(|(cap, _)| cap.as_str() == "urn:ietf:params:jmap:mail")
-        .map(|(_, id)| id.clone()).context("JMAP session has no primary mail account")?;
-    client.set_default_account_id(mail_account);
+    let client = session(acct, paths).await?;
+    anyhow::ensure!(!client.account.is_empty(), "JMAP session has no primary mail account");
     require_capability(&client, "urn:ietf:params:jmap:mail")?;
     Ok(client)
 }
@@ -76,7 +78,7 @@ fn unauthorized(error: &anyhow::Error) -> bool {
 }
 
 fn bearer(client: &Client) -> Option<&str> {
-    client.headers().get(reqwest::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+    client.headers.get(reqwest::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 fn sign_in_error(error: anyhow::Error) -> anyhow::Error {
@@ -85,7 +87,25 @@ fn sign_in_error(error: anyhow::Error) -> anyhow::Error {
     } else { error }
 }
 
+pub(crate) fn server_url(base: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(base).context("Invalid JMAP server URL")?;
+    thurn_dav::require_https(&url)?;
+    anyhow::ensure!(url.path().trim_end_matches('/').is_empty() && url.query().is_none() && url.fragment().is_none(),
+        "Enter the JMAP server base URL, e.g. https://api.fastmail.com");
+    Ok(url)
+}
+
+fn check_endpoint(base: &reqwest::Url, endpoint: &str) -> Result<()> {
+    // An authenticated session may advertise regional HTTPS endpoints.
+    // Plain HTTP must stay on the original loopback server.
+    let url = reqwest::Url::parse(endpoint)?;
+    thurn_dav::require_https(&url)?;
+    anyhow::ensure!(url.scheme() == "https" || url.origin() == base.origin(), "Insecure JMAP endpoint");
+    Ok(())
+}
+
 pub(crate) async fn session(acct: &Account, paths: &Paths) -> Result<Client> {
+    server_url(acct.jmap_base().context("No JMAP server configured")?)?;
     let creds = match &acct.auth {
         Auth::Password { .. } => Credentials::basic(acct.user(), &crate::imap::password(acct).await?),
         Auth::Token { .. } => Credentials::bearer(crate::imap::password(acct).await?),
@@ -105,38 +125,22 @@ pub(crate) async fn session(acct: &Account, paths: &Paths) -> Result<Client> {
 
 pub(crate) async fn session_with_credentials(acct: &Account, creds: Credentials) -> Result<Client> {
     crate::ensure_crypto();
-    let url = acct.jmap_base().context("No JMAP server configured")?.trim_end_matches('/');
-    let host = url.split("://").nth(1).and_then(|r| r.split(['/', ':']).next()).unwrap_or("").to_string();
-    Client::new()
-        .credentials(creds)
-        .timeout(Duration::from_secs(120))
-        .follow_redirects([host])
-        .connect(url)
-        .await
-        .with_context(|| format!("connecting to JMAP server {url}"))
+    let base = server_url(acct.jmap_base().context("No JMAP server configured")?)?;
+    Client::discover(base, creds).await
 }
 
 pub(crate) fn require_capability(client: &Client, capability: &str) -> Result<()> {
     let session = client.session();
-    let supported = session.account(client.default_account_id())
+    let supported = session.account(&client.account)
         .is_some_and(|account| account.capability(capability).is_some());
     anyhow::ensure!(supported, "JMAP account does not advertise {capability}");
     Ok(())
 }
 
-/// Declare only advertised JMAP capabilities because servers can reject unknown ones.
-fn req(client: &Client) -> jmap_client::core::request::Request<'_> {
-    let mut r = client.build();
-    let session = client.session();
-    let caps: std::collections::HashSet<&String> = session.capabilities().collect();
-    r.using.retain(|u| serde_json::to_value(u).ok().and_then(|v| v.as_str().map(|s| caps.contains(&s.to_string()))).unwrap_or(false));
-    r
-}
-
 async fn import(client: &Client, raw: Vec<u8>, mailbox: &str, keywords: &[&str], received_at: Option<i64>) -> Result<String> {
-    let blob = client.upload(None, raw, None).await?.take_blob_id();
-    let mut r = req(client);
-    let i = r.import_email().email(blob).mailbox_ids([mailbox]).keywords(keywords.iter().copied());
+    let blob = client.upload(raw).await?.take_blob_id();
+    let mut r = client.request(Method::ImportEmail, EmailImportRequest::new);
+    let i = r.args.email(blob).mailbox_ids([mailbox]).keywords(keywords.iter().copied());
     if let Some(t) = received_at {
         i.received_at(t);
     }
@@ -160,8 +164,8 @@ fn membership_patch<'a>(property: &str, add: impl IntoIterator<Item = &'a str>, 
 }
 
 async fn email_destroy(client: &Client, id: &str) -> Result<()> {
-    let mut r = req(client);
-    r.set_email().destroy([id]);
+    let mut r = client.request(Method::SetEmail, SetRequest::<Email<Set>>::new);
+    r.args.destroy([id]);
     Ok(r.send_single::<EmailSetResponse>().await?.destroyed(id)?)
 }
 
@@ -267,36 +271,82 @@ fn header_of(e: &Email<Get>, uid: u32) -> Header {
 
 async fn get_emails(client: &Client, ids: &[String], props: &[Property]) -> Result<Vec<Email<Get>>> {
     let mut out = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(client.page_size()) {
-        out.extend(client.get_page(chunk, props).await?.take_list());
+    let mut pages = EmailPages::new(ids);
+    while let Some((_, mut page)) = pages.next(client, props).await? {
+        out.extend(page.take_list());
     }
     Ok(out)
+}
+
+// Present each result with its exact input IDs, irrespective of batch size.
+// A page is applied to the index before requesting the next batch.
+struct EmailPages<'a> {
+    remaining: &'a [String],
+    buffered: std::vec::IntoIter<(&'a [String], EmailGetResponse)>,
+}
+
+impl<'a> EmailPages<'a> {
+    fn new(ids: &'a [String]) -> Self {
+        Self { remaining: ids, buffered: Default::default() }
+    }
+
+    async fn next(&mut self, client: &impl EmailReader, props: &[Property]) -> Result<Option<(&'a [String], EmailGetResponse)>> {
+        if self.buffered.len() == 0 && !self.remaining.is_empty() {
+            self.buffered = client.pages(self.remaining, props).await?.into_iter();
+        }
+        let page = self.buffered.next();
+        if let Some((chunk, _)) = &page {
+            self.remaining = &self.remaining[chunk.len()..];
+        }
+        Ok(page)
+    }
 }
 
 type EmailChanges = jmap_client::core::changes::ChangesResponse<Email<Get>>;
 
 trait EmailReader {
-    fn page_size(&self) -> usize { GET_CHUNK }
+    async fn pages<'a>(&self, ids: &'a [String], props: &[Property]) -> Result<Vec<(&'a [String], EmailGetResponse)>> {
+        let chunk = &ids[..ids.len().min(GET_CHUNK)];
+        Ok(vec![(chunk, self.get_page(chunk, props).await?)])
+    }
     async fn changes(&self, state: &str) -> jmap_client::Result<EmailChanges>;
     async fn get_page(&self, ids: &[String], props: &[Property]) -> Result<EmailGetResponse>;
     async fn mailbox_ids(&self, mailbox: &str, since: Option<i64>) -> Result<Vec<String>>;
 }
 
 impl EmailReader for Client {
-    fn page_size(&self) -> usize {
-        self.session().core_capabilities().map_or(GET_CHUNK, |c| c.max_objects_in_get().clamp(1, GET_CHUNK))
+    // At most two pages in memory, even for a very large mailbox. Recheck
+    // limits at each boundary in case the server changed its Session.
+    async fn pages<'a>(&self, ids: &'a [String], props: &[Property]) -> Result<Vec<(&'a [String], EmailGetResponse)>> {
+        let session = metadata::read("Session", || self.current()).await?;
+        let core = session.core_capabilities().context("Missing JMAP core capabilities")?;
+        let size = core.max_objects_in_get().clamp(1, GET_CHUNK);
+        let (first, rest) = ids.split_at(size.min(ids.len()));
+        if rest.is_empty() || core.max_calls_in_request() < 2 {
+            return Ok(vec![(first, self.get_page(first, props).await?)]);
+        }
+        let second = &rest[..size.min(rest.len())];
+        let args = |slice: &[String]| {
+            let mut r = self.request(Method::GetEmail, GetRequest::<Email<Set>>::new);
+            r.args.ids(slice.iter().cloned()).properties(props.iter().cloned());
+            ("Email/get", r.args)
+        };
+        let (a, b) = metadata::read("Email/get", || {
+            self.get_pair(transport::MAIL, &self.account, args(first), args(second))
+        }).await?;
+        Ok(vec![(first, a), (second, b)])
     }
 
     async fn changes(&self, state: &str) -> jmap_client::Result<EmailChanges> {
-        let mut r = req(self);
-        r.changes_email(state).max_changes(GET_CHUNK);
+        let mut r = self.request(Method::ChangesEmail, |p| ChangesRequest::new(p, state.to_owned()));
+        r.args.max_changes(GET_CHUNK);
         r.send_single().await
     }
 
     async fn get_page(&self, ids: &[String], props: &[Property]) -> Result<EmailGetResponse> {
         metadata::read("Email/get", || {
-            let mut r = req(self);
-            r.get_email().ids(ids.iter().cloned()).properties(props.iter().cloned());
+            let mut r = self.request(Method::GetEmail, GetRequest::<Email<Set>>::new);
+            r.args.ids(ids.iter().cloned()).properties(props.iter().cloned());
             r.send_single::<EmailGetResponse>()
         }).await
     }
@@ -304,8 +354,8 @@ impl EmailReader for Client {
     /// All message ids in a mailbox (inside the window), newest first.
     async fn mailbox_ids(&self, mailbox: &str, since: Option<i64>) -> Result<Vec<String>> {
         consistent_listing(|position| metadata::read("Email/query", move || {
-            let mut r = req(self);
-            let q = r.query_email();
+            let mut r = self.request(Method::QueryEmail, QueryRequest::<Email<Set>>::new);
+            let q = &mut r.args;
             match since {
                 Some(t) => q.filter(Filter::and([
                     jmap_client::email::query::Filter::in_mailbox(mailbox),
@@ -348,8 +398,7 @@ async fn consistent_listing<F: Future<Output = Result<QueryResponse>>>(mut page:
 /// id, subscribed).
 pub(crate) async fn all_mailboxes(acct: &Account, paths: &Paths) -> Result<Vec<(String, String, bool)>> {
     let client = connect(acct, paths).await?;
-    let mut r = req(&client);
-    r.get_mailbox();
+    let r = client.request(Method::GetMailbox, GetRequest::<Mailbox<Set>>::new);
     let boxes = r.send_single::<MailboxGetResponse>().await?.take_list();
     let by_id: HashMap<&str, &jmap_client::mailbox::Mailbox<Get>> = boxes.iter().filter_map(|m| Some((m.id()?, m))).collect();
     let mut out = vec![];
@@ -376,8 +425,8 @@ pub(crate) async fn set_subscribed(acct: &Account, paths: &Paths, changes: &[(St
         return Ok(());
     }
     let client = connect(acct, paths).await?;
-    let mut r = req(&client);
-    let set = r.set_mailbox();
+    let mut r = client.request(Method::SetMailbox, SetRequest::<Mailbox<Set>>::new);
+    let set = &mut r.args;
     for (id, on) in changes {
         set.update(id).is_subscribed(*on);
     }
@@ -388,8 +437,7 @@ pub(crate) async fn set_subscribed(acct: &Account, paths: &Paths, changes: &[(St
 /// Mirror the mailbox list into folders. Returns (folder id, name, mailbox id), INBOX first.
 async fn sync_mailboxes(ctx: &Ctx, client: &Client, store: &mut Store) -> Result<Vec<(i64, String, String)>> {
     let mut boxes = metadata::read("Mailbox/get", || {
-        let mut r = req(client);
-        r.get_mailbox();
+        let r = client.request(Method::GetMailbox, GetRequest::<Mailbox<Set>>::new);
         r.send_single::<MailboxGetResponse>()
     }).await?;
     mirror_mailboxes(ctx, store, boxes.take_list())
@@ -522,8 +570,8 @@ async fn sync_emails<R: Remote>(
             remove_email(ctx, store, rid)?;
         }
         let ids: Vec<String> = ch.created().iter().chain(ch.updated()).cloned().collect();
-        for chunk in ids.chunks(client.page_size()) {
-            let page = ctx.network.read(client.get_page(chunk, &HEADER_PROPS)).await?;
+        let mut pages = EmailPages::new(&ids);
+        while let Some((chunk, page)) = ctx.network.read(pages.next(client, &HEADER_PROPS)).await? {
             updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
         }
         updates.merge(ctx, remote, store, folders).await?;
@@ -589,11 +637,11 @@ async fn full_sync<R: Remote>(ctx: &Ctx, client: &impl EmailReader, remote: &mut
         }
         let ids = ctx.network.read(client.mailbox_ids(mbid, since)).await?;
         let ids: Vec<_> = ids.into_iter().filter(|id| !cached.contains(id) && new_ids.insert(id.clone())).collect();
-        for (index, chunk) in ids.chunks(client.page_size()).enumerate() {
-            let page = ctx.network.read(client.get_page(chunk, &HEADER_PROPS)).await?;
+        let mut pages = EmailPages::new(&ids);
+        while let Some((chunk, page)) = ctx.network.read(pages.next(client, &HEADER_PROPS)).await? {
             updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
-            if ids.len() > client.page_size() {
-                ctx.status(format!("{name}: headers {}/{}", index * client.page_size() + chunk.len(), ids.len()));
+            if ids.len() > chunk.len() {
+                ctx.status(format!("{name}: headers {}/{}", ids.len() - pages.remaining.len(), ids.len()));
             }
         }
         ctx.status(format!("{name}: listed"));
@@ -601,12 +649,13 @@ async fn full_sync<R: Remote>(ctx: &Ctx, client: &impl EmailReader, remote: &mut
     // Absence from a date-limited query does not establish deletion. Request
     // current memberships and keywords, fetching headers only for new rows.
     let cached: Vec<_> = cached.into_iter().collect();
-    for chunk in cached.chunks(client.page_size()) {
-        let page = ctx.network.read(client.get_page(chunk, &[Property::Id, Property::MailboxIds, Property::Keywords])).await?;
+    let mut pages = EmailPages::new(&cached);
+    let props = &[Property::Id, Property::MailboxIds, Property::Keywords];
+    while let Some((chunk, page)) = ctx.network.read(pages.next(client, props)).await? {
         let need_headers = updates.apply_page(ctx, store, &fid_of, chunk, page, false)?;
-        if !need_headers.is_empty() {
-            let page = ctx.network.read(client.get_page(&need_headers, &HEADER_PROPS)).await?;
-            updates.apply_page(ctx, store, &fid_of, &need_headers, page, true)?;
+        let mut missing = EmailPages::new(&need_headers);
+        while let Some((part, page)) = ctx.network.read(missing.next(client, &HEADER_PROPS)).await? {
+            updates.apply_page(ctx, store, &fid_of, part, page, true)?;
         }
     }
     for fid in fresh {
@@ -721,8 +770,8 @@ async fn list_mailbox(ctx: &Ctx, client: &impl EmailReader, store: &mut Store, f
                       mbid: &str, since: Option<i64>) -> Result<()> {
     let ids = ctx.network.read(client.mailbox_ids(mbid, since)).await?;
     let total = ids.len();
-    for (n, chunk) in ids.chunks(client.page_size()).enumerate() {
-        let mut page = ctx.network.read(client.get_page(chunk, &HEADER_PROPS)).await?;
+    let mut pages = EmailPages::new(&ids);
+    while let Some((chunk, mut page)) = ctx.network.read(pages.next(client, &HEADER_PROPS)).await? {
         validate_page(chunk, &page)?;
         let emails = page.take_list();
         let mut headers = Vec::with_capacity(emails.len());
@@ -732,8 +781,8 @@ async fn list_mailbox(ctx: &Ctx, client: &impl EmailReader, store: &mut Store, f
             }
         }
         store.insert_headers(fid, &headers)?;
-        if total > client.page_size() {
-            ctx.status(format!("{name}: headers {}/{total}", n * client.page_size() + chunk.len()));
+        if total > chunk.len() {
+            ctx.status(format!("{name}: headers {}/{total}", total - pages.remaining.len()));
         }
         ctx.send(Event::Changed(fid));
     }
@@ -749,41 +798,35 @@ const BLOB_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone)]
 pub(crate) struct Downloader {
     http: reqwest::Client,
-    template: String,
-    account: String,
-    /// The server's maxConcurrentRequests (RFC 8620), capped by ours.
-    pub(crate) parallel: usize,
+    client: Arc<Client>,
 }
 
 impl Downloader {
     pub(crate) fn new(client: &Client) -> Result<Self> {
         Ok(Self {
-            http: Self::http_client(client.headers().clone(), BLOB_IDLE_TIMEOUT)?,
-            template: client.session().download_url().to_string(),
-            account: client.default_account_id().to_string(),
-            parallel: client
-                .session()
-                .core_capabilities()
-                .map(|c| c.max_concurrent_requests())
-                .filter(|n| *n > 0)
-                .unwrap_or(1)
-                .min(PARALLEL_DOWNLOADS),
+            http: Self::http_client(client.base.as_str(), client.headers.clone(), BLOB_IDLE_TIMEOUT)?,
+            client: Arc::new(client.clone()),
         })
     }
 
-    fn http_client(mut headers: reqwest::header::HeaderMap, idle: Duration) -> Result<reqwest::Client> {
+    fn parallel(&self) -> usize {
+        self.client.session().core_capabilities().unwrap().max_concurrent_requests().clamp(1, PARALLEL_DOWNLOADS)
+    }
+
+    fn http_client(base: &str, mut headers: reqwest::header::HeaderMap, idle: Duration) -> Result<reqwest::Client> {
         headers.remove(reqwest::header::CONTENT_TYPE);
-        Ok(reqwest::Client::builder()
+        Ok(thurn_dav::service_http(&reqwest::Url::parse(base)?)?
             .default_headers(headers)
+            .redirect(crate::secure_redirects())
             .connect_timeout(idle)
             .read_timeout(idle)
             .build()?)
     }
 
     pub(crate) async fn get(&self, blob: &str) -> Result<Vec<u8>> {
-        let url = self
-            .template
-            .replace("{accountId}", &self.account)
+        let session = self.client.current().await?;
+        let url = session.download_url()
+            .replace("{accountId}", &self.client.account)
             .replace("{blobId}", blob)
             .replace("{name}", "message.eml")
             .replace("{type}", "message%2Frfc822");
@@ -906,37 +949,23 @@ async fn without_attachments(
         }
     }
 
-    let api_url = client.session().api_url().to_string();
-    let using: Vec<String> = req(client).using.iter().filter_map(|u| serde_json::to_value(u).ok()?.as_str().map(str::to_string)).collect();
     let mut whole = vec![];
-    for chunk in rids.chunks(GET_CHUNK) {
-        let body = json!({
-            "using": using,
-            "methodCalls": [["Email/get", {
-                "accountId": dl.account,
-                "ids": chunk,
-                "properties": ["id", "blobId", "messageId", "bodyStructure"],
-                "bodyProperties": ["partId", "blobId", "size", "headers", "type", "disposition", "subParts"],
-            }, "0"]],
+    let mut pending = rids;
+    while !pending.is_empty() {
+        let session = client.current().await?;
+        let size = session.core_capabilities().context("Missing core capabilities")?.max_objects_in_get().clamp(1, GET_CHUNK);
+        let chunk = &pending[..size.min(pending.len())];
+        pending = &pending[chunk.len()..];
+        let args = json!({
+            "accountId": client.account, "ids": chunk,
+            "properties": ["id", "blobId", "messageId", "bodyStructure"],
+            "bodyProperties": ["partId", "blobId", "size", "headers", "type", "disposition", "subParts"],
         });
-        let payload = serde_json::to_vec(&body)?;
-        let bytes = metadata::read("Email/get", || async {
-            let response = dl.http.post(&api_url)
-                .timeout(Duration::from_secs(300))
-                .header("Content-Type", "application/json")
-                .body(payload.clone())
-                .send().await?;
-            if !response.status().is_success() {
-                return Err(jmap_client::Error::Server(response.status().to_string()));
-            }
-            Ok(response.bytes().await?)
+        let result: Value = metadata::read("Email/get", || {
+            client.single(transport::MAIL, &client.account, "Email/get", &args, BLOB_IDLE_TIMEOUT)
         }).await?;
-        let resp: Value = serde_json::from_slice(&bytes)?;
-        let call = &resp["methodResponses"][0];
-        if call[0] != "Email/get" {
-            anyhow::bail!("Email/get failed: {}", call[1]);
-        }
-        for e in call[1]["list"].as_array().into_iter().flatten() {
+        anyhow::ensure!(result["accountId"] == client.account, "Unexpected account in Email/get response");
+        for e in collections::array(&result, "list")? {
             let (Some(rid), Some(blob)) = (e["id"].as_str(), e["blobId"].as_str()) else { continue };
             let Some(&uid) = uid_of.get(rid) else { continue };
             let mut parts = HashMap::new();
@@ -956,7 +985,7 @@ async fn without_attachments(
                 .collect();
             let bodies = futures::stream::iter(keep)
                 .map(|(p, b)| async move { dl.get(&b).await.map(|raw| (p, raw)) })
-                .buffer_unordered(dl.parallel)
+                .buffer_unordered(dl.parallel())
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -1088,7 +1117,7 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
     let policy = &ctx.acct.sync;
     // A push can interrupt a page with every request slot occupied. Free one
     // before issuing another Email/get, even on a single-connection server.
-    if queue.downloads.len() >= dl.parallel {
+    while queue.downloads.len() >= dl.parallel() {
         queue.finish_one(ctx, store, fid, name).await?;
         queue.ready.commit(ctx, store, fid, name, &mut queue.progress)?;
         store.flush()?;
@@ -1128,13 +1157,15 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
             }).await?,
     };
     let mut wanted = wanted.into_iter();
+    client.current().await?;
+    let parallel = dl.parallel();
     loop {
-        while queue.downloads.len() < dl.parallel {
+        while queue.downloads.len() < parallel {
             let Some((uid, blob)) = wanted.next() else { break };
             let message = by_uid.remove(&uid).context("Unexpected JMAP body ID")?;
             queue.start(dl, message, uid, blob);
         }
-        if queue.downloads.is_empty() || (more && queue.downloads.len() < dl.parallel) { break; }
+        if queue.downloads.is_empty() || (more && queue.downloads.len() < parallel) { break; }
         queue.finish_one(ctx, store, fid, name).await?;
     }
     for (uid, message) in by_uid {
@@ -1178,7 +1209,7 @@ impl JmapRemote {
             oauth::access_token_except(&ctx.acct, &ctx.paths, bearer(&self.client)).await?;
         }
         let client = connect(&ctx.acct, &ctx.paths).await?;
-        anyhow::ensure!(client.default_account_id() == self.client.default_account_id(), "JMAP account changed during session renewal");
+        anyhow::ensure!(client.account == self.client.account, "JMAP account changed during session renewal");
         self.api = collections::CollectionApi::from_session(&ctx.acct, &client, "urn:ietf:params:jmap:mail")?;
         self.client = Arc::new(client);
         queue.previous_session.clone_from(&queue.active);
@@ -1186,8 +1217,11 @@ impl JmapRemote {
     }
 
     async fn patch_emails(&mut self, ids: &[String], patch: Value) -> Result<()> {
-        let limit = self.client.session().core_capabilities().context("Missing JMAP core capabilities")?.max_objects_in_set().max(1);
-        for batch in ids.chunks(limit) {
+        let mut pending = ids;
+        while !pending.is_empty() {
+            let limit = self.client.current().await?.core_capabilities().context("Missing JMAP core capabilities")?.max_objects_in_set().max(1);
+            let batch = &pending[..pending.len().min(limit)];
+            pending = &pending[batch.len()..];
             let updates: serde_json::Map<_, _> = batch.iter().map(|id| (id.clone(), patch.clone())).collect();
             let reply = self.api.call("Email/set", json!({"update":updates})).await?;
             check_set(&mut serde_json::from_value(reply)?, batch)?;
@@ -1281,24 +1315,24 @@ impl Remote for JmapRemote {
     /// Subscribe newly created mailboxes so the default filtered view includes them.
     async fn create_folder(&mut self, parent: Option<&str>, name: &str, _full: &str) -> Result<()> {
         let parent = parent.map(|p| self.mailbox(p)).transpose()?.map(|(_, id)| id);
-        let mut r = req(&self.client);
-        let id = jmap_client::core::set::SetObject::create_id(r.set_mailbox().create().name(name).parent_id(parent).is_subscribed(true)).context("mailbox create id")?;
+        let mut r = self.client.request(Method::SetMailbox, SetRequest::<Mailbox<Set>>::new);
+        let id = jmap_client::core::set::SetObject::create_id(r.args.create().name(name).parent_id(parent).is_subscribed(true)).context("mailbox create id")?;
         r.send_single::<MailboxSetResponse>().await?.created(&id)?;
         Ok(())
     }
 
     async fn rename_folder(&mut self, folder: &str, name: &str, _full: &str) -> Result<()> {
         let (_, id) = self.mailbox(folder)?;
-        let mut r = req(&self.client);
-        r.set_mailbox().update(&id).name(name);
+        let mut r = self.client.request(Method::SetMailbox, SetRequest::<Mailbox<Set>>::new);
+        r.args.update(&id).name(name);
         r.send_single::<MailboxSetResponse>().await?.updated(&id)?;
         Ok(())
     }
 
     async fn delete_folder(&mut self, folder: &str) -> Result<()> {
         let (_, id) = self.mailbox(folder)?;
-        let mut r = req(&self.client);
-        r.set_mailbox().destroy([&id]).arguments().on_destroy_remove_emails(true);  // Deleting the mailbox also removes its messages after UI confirmation.
+        let mut r = self.client.request(Method::SetMailbox, SetRequest::<Mailbox<Set>>::new);
+        r.args.destroy([&id]).arguments().on_destroy_remove_emails(true);  // Deleting the mailbox also removes its messages after UI confirmation.
         r.send_single::<MailboxSetResponse>().await?.destroyed(&id)?;
         Ok(())
     }
@@ -1495,15 +1529,20 @@ pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
 
 async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32) -> Result<()> {
     let client = connect(&ctx.acct, &ctx.paths).await?;
-    let mut stream = tokio::time::timeout(client.timeout(),
-        client.event_source(Some([DataType::Email, DataType::Mailbox]), false, Some(60), None))
+    let mut stream = tokio::time::timeout(transport::TIMEOUT, client.events())
         .await.context("JMAP push connection timed out")??;
     let started = Instant::now();
     if *attempt > 0 {
         log::info!(account = ctx.acct.name.as_str(); "JMAP push reconnected, checking for missed mail");
         if kick.send(Kick::All).is_err() { return Ok(()); }
     }
-    while let Some(n) = stream.next().await {
+    let mut parser = jmap_client::event_source::parser::EventParser::default();
+    loop {
+        let Some(n) = parser.filter_notification() else {
+            let Ok(Some(bytes)) = stream.chunk().await else { break };
+            parser.push_bytes(bytes.to_vec());
+            continue;
+        };
         match n {
             // jmap-client 0.4.5 decodes a comment-only SSE heartbeat as empty JSON.
             Err(jmap_client::Error::Parse(e)) if e.is_eof() && e.line() == 1 && e.column() == 0 => {}
@@ -1686,8 +1725,8 @@ pub(crate) async fn search_text(acct: &Account, paths: &Paths, words: &[String])
     let client = connect(acct, paths).await?;
     let mut ids = vec![];
     loop {
-        let mut r = req(&client);
-        r.query_email()
+        let mut r = client.request(Method::QueryEmail, QueryRequest::<Email<Set>>::new);
+        r.args
             .filter(Filter::and(words.iter().map(|w| F::text(w.clone()))))
             .position(ids.len() as i32)
             .limit(QUERY_PAGE);
@@ -1711,8 +1750,8 @@ pub async fn submit(acct: &Account, paths: &Paths, built: &crate::compose::Built
     let (client, identity_id, email_id) =
         stage_submission(acct, paths, built).await.map_err(|e| e.context(crate::send::NotSent))?;
     let from = built.envelope_from.to_ascii_lowercase();
-    let mut r = req(&client);
-    r.set_email_submission()
+    let mut r = client.request(Method::SetEmailSubmission, SetRequest::<EmailSubmission<Set>>::new);
+    r.args
         .create_with_id("send")
         .email_id(&email_id)
         .identity_id(identity_id)
@@ -1791,14 +1830,15 @@ fn config_refusal(action: String) -> anyhow::Error {
 
 /// [`stage_submission`] after connecting: (identity id, staged email id).
 async fn stage_on(client: &Client, built: &crate::compose::Built) -> Result<(String, String)> {
+    use serde::Deserialize;
     let from = built.envelope_from.to_ascii_lowercase();
-    let mut r = req(client);
-    r.get_identity();
-    let identities = r
-        .send_single::<IdentityGetResponse>()
-        .await
-        .context("The server would not list sending identities. Check that the account may send mail")?
-        .take_list();
+    let args = json!({"accountId":client.account});
+    let (identities, boxes): (Value, Value) = client.get_pair(transport::SUBMISSION, &client.account,
+        ("Identity/get", &args), ("Mailbox/get", &args)).await
+        .context("The server would not list sending identities or mailboxes. Check that the account may send mail")?;
+    // The mailbox role parser borrows its string from the response.
+    let identities = IdentityGetResponse::deserialize(&identities)?.take_list();
+    let boxes = MailboxGetResponse::deserialize(&boxes)?.take_list();
     let identity = identities.iter().find(|i| {
         i.email().is_some_and(|e| {
             let e = e.to_ascii_lowercase();
@@ -1809,8 +1849,8 @@ async fn stage_on(client: &Client, built: &crate::compose::Built) -> Result<(Str
         Some(id) => id.to_string(),
         None => {
             let action = || format!("The server has no sending identity for {from}. Add this address as a sending identity at your provider, or send from another address");
-            let mut r = req(client);
-            r.set_identity().create_with_id("me").name(&from).email(&from);
+            let mut r = client.request(Method::SetIdentity, SetRequest::<Identity<Set>>::new);
+            r.args.create_with_id("me").name(&from).email(&from);
             let cid = "me".to_string();
             r.send_single::<jmap_client::core::response::IdentitySetResponse>()
                 .await
@@ -1821,13 +1861,6 @@ async fn stage_on(client: &Client, built: &crate::compose::Built) -> Result<(Str
                 .ok_or_else(|| config_refusal(action()))?
         }
     };
-    let mut r = req(client);
-    r.get_mailbox();
-    let boxes = r
-        .send_single::<MailboxGetResponse>()
-        .await
-        .context("The server would not list mailboxes. Check that the account may send mail")?
-        .take_list();
     let drafts = boxes
         .iter()
         .find(|m| m.role() == Role::Drafts)
@@ -1853,9 +1886,48 @@ mod submission_tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
+    #[test]
+    fn jmap_session_may_use_regional_https_servers_but_cannot_downgrade() {
+        let base = server_url("https://api.example.org").unwrap();
+        check_endpoint(&base, "https://regional.example.org/d/{accountId}/{blobId}").unwrap();
+        assert!(check_endpoint(&base, "http://api.example.org/api").is_err());
+        assert!(check_endpoint(&base, "http://localhost/events").is_err());
+        let local = server_url("http://[::1]:1234").unwrap();
+        check_endpoint(&local, "http://[::1]:1234/u/{accountId}").unwrap();
+        assert!(check_endpoint(&local, "http://[::1]:1235/u").is_err());
+    }
+
+    #[tokio::test]
+    async fn discovery_and_downloads_refuse_http_redirect_to_another_port() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = std::net::TcpListener::bind("127.0.0.1:0")?;
+        target.set_nonblocking(true)?;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/api\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target.local_addr()?);
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = server.accept().await?;
+                sock.read(&mut [0; 4096]).await?;
+                sock.write_all(response.as_bytes()).await?;
+            }
+            std::io::Result::Ok(())
+        });
+        let acct = account(port);
+        let connect = session_with_credentials(&acct, Credentials::bearer("test"));
+        let err = tokio::time::timeout(Duration::from_secs(5), connect).await?.err().unwrap();
+        assert!(matches!(err.downcast_ref::<E>(), Some(E::Transport(e)) if e.is_redirect()), "{err:#}");
+        let dl = Downloader::http_client("http://127.0.0.1", Default::default(), Duration::from_secs(5))?;
+        let err = dl.get(format!("http://127.0.0.1:{port}/file")).send().await.unwrap_err();
+        assert!(err.is_redirect(), "{err}");
+        task.await??;
+        assert_eq!(target.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn submission_refusals_are_not_sent_and_lost_answers_are_uncertain() {
-        let http = |t: u64| reqwest::Client::builder().timeout(Duration::from_millis(t)).build().unwrap();
+        let http = |t: u64| reqwest::Client::builder().no_proxy().timeout(Duration::from_millis(t)).build().unwrap();
         let refused = http(5000).get(format!("http://127.0.0.1:{}/", closed_port())).send().await.unwrap_err();
         assert!(submission_not_sent(&E::Transport(refused)));
         // Loss of the response leaves submission status uncertain.
@@ -1949,12 +2021,19 @@ mod submission_tests {
         assert!(crate::send::not_sent(&e), "{e:#}");
     }
     /// Serve a loopback JMAP session and dispatch its method calls to the test.
-    async fn fake_jmap(mut answer: impl FnMut(&str, &Value) -> std::result::Result<Value, &'static str> + Send + 'static) -> u16 {
+    async fn fake_jmap(answer: impl FnMut(&str, &Value) -> std::result::Result<Value, &'static str> + Send + 'static) -> u16 {
+        mock_server(answer, |_, _| {}).await
+    }
+
+    async fn mock_server(
+        mut answer: impl FnMut(&str, &Value) -> std::result::Result<Value, &'static str> + Send + 'static,
+        mut edit: impl FnMut(&str, &mut Value) + Send + 'static,
+    ) -> u16 {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            while let Ok((sock, _)) = listener.accept().await {
+            'requests: while let Ok((sock, _)) = listener.accept().await {
                 let mut sock = BufReader::new(sock);
                 let (mut head, mut line) = (String::new(), String::new());
                 while sock.read_line(&mut line).await.unwrap_or(0) > 2 {
@@ -1984,7 +2063,16 @@ mod submission_tests {
                     let _ = sock.get_mut().write_all(http.as_bytes()).await;
                     continue;
                 }
-                let reply = if head.starts_with("GET") {
+                // Exercise Fastmail-style discovery, including authentication
+                // on the same-origin session request.
+                if head.starts_with("GET /.well-known/jmap ") {
+                    let _ = sock.get_mut().write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /jmap/session\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ).await;
+                    continue;
+                }
+                let mut reply = if head.starts_with("GET /jmap/session ") {
+                    assert!(head.lines().any(|line| line.to_ascii_lowercase().starts_with("authorization: ")));
                     let core = serde_json::json!({"maxSizeUpload": 50_000_000, "maxConcurrentUpload": 4, "maxSizeRequest": 10_000_000,
                         "maxConcurrentRequests": 4, "maxCallsInRequest": 16, "maxObjectsInGet": 500, "maxObjectsInSet": 500, "collationAlgorithms": []});
                     let url = format!("http://127.0.0.1:{port}");
@@ -1997,25 +2085,147 @@ mod submission_tests {
                     })
                 } else {
                     let call: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let (method, id) = (call["methodCalls"][0][0].as_str().unwrap(), call["methodCalls"][0][2].clone());
-                    let response = match answer(method, &call["methodCalls"][0][1]) {
-                        Ok(args) => serde_json::json!([method, args, id]),
-                        Err("drop connection") => continue,
-                        Err(status @ ("401 Unauthorized" | "503 Service Unavailable")) => {
-                            let http = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                            let _ = sock.get_mut().write_all(http.as_bytes()).await;
-                            continue;
-                        }
-                        Err(kind) => serde_json::json!(["error", {"type": kind}, id]),
-                    };
-                    serde_json::json!({"methodResponses": [response], "sessionState": "s"})
+                    let mut responses = vec![];
+                    for invocation in call["methodCalls"].as_array().unwrap() {
+                        let method = invocation[0].as_str().unwrap();
+                        let id = &invocation[2];
+                        responses.push(match answer(method, &invocation[1]) {
+                            Ok(args) => json!([method, args, id]),
+                            Err("drop connection") => continue 'requests,
+                            Err(status @ ("401 Unauthorized" | "503 Service Unavailable")) => {
+                                let http = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                let _ = sock.get_mut().write_all(http.as_bytes()).await;
+                                continue 'requests;
+                            }
+                            Err(kind) => json!(["error", {"type": kind}, id]),
+                        });
+                    }
+                    json!({"methodResponses": responses, "sessionState": "s"})
                 };
+                edit(head.split_whitespace().nth(1).unwrap(), &mut reply);
                 let reply = reply.to_string();
                 let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
                 let _ = sock.get_mut().write_all(http.as_bytes()).await;
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn session_change_refreshes_once_before_next_use_without_replaying_writes() -> Result<()> {
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mut changed = false;
+        let port = mock_server(|method, args| match method {
+            "Email/set" => Ok(json!({"accountId":"a","updated":{"msg":null}})),
+            "Email/get" => Ok(json!({"accountId":"a","state":"e","list":[],"notFound":[]})),
+            "Blob/get" => Ok(args.clone()),
+            _ => panic!("unexpected {method}"),
+        }, move |path, reply| {
+            tx.send(path.to_string()).unwrap();
+            if path == "/jmap/session" {
+                if changed {
+                    reply["state"] = json!("next");
+                    reply["apiUrl"] = json!(reply["apiUrl"].as_str().unwrap().replace("/api", "/other"));
+                    reply["downloadUrl"] = json!(reply["downloadUrl"].as_str().unwrap().replace("/d/", "/d/new/"));
+                    reply["capabilities"]["urn:ietf:params:jmap:core"]["maxConcurrentRequests"] = json!(1);
+                }
+            } else {
+                changed = true;
+                reply["sessionState"] = json!("next");
+            }
+        }).await;
+        let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
+        let dl = Downloader::new(&client)?;
+        let api = collections::CollectionApi::from_session(&account(port), &client, transport::MAIL)?;
+        let updated = api.call("Email/set", json!({"update":{"msg":{"keywords/$seen":true}}})).await?;
+        assert!(updated["updated"].get("msg").is_some());
+        let (blob, page) = tokio::join!(dl.get("b"), client.get_page(&[], &[Property::Id]));
+        assert_eq!(blob?, b"new/b");
+        assert_eq!(page?.state(), "e");
+        assert_eq!(dl.parallel(), 1);
+        api.call("Email/get", json!({"ids":[]})).await?;
+        let paths: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        assert_eq!(paths, ["/jmap/session", "/api", "/jmap/session", "/other", "/other"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_replacement_session_blocks_the_next_request() -> Result<()> {
+        for changed_account in [false, true] {
+            let mut changed = false;
+            let port = mock_server(|_, _| Ok(json!({"accountId":"a"})), move |path, reply| {
+                if path != "/jmap/session" {
+                    assert!(!changed, "request was sent after invalid session");
+                    reply["sessionState"] = json!("new");
+                    changed = true;
+                } else if changed {
+                    if changed_account {
+                        reply["primaryAccounts"][transport::MAIL] = json!("other");
+                    } else {
+                        reply["uploadUrl"] = json!("http://remote.example.org/upload");
+                    }
+                }
+            }).await;
+            let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
+            let api = collections::CollectionApi::from_session(&account(port), &client, transport::MAIL)?;
+            api.call("Email/set", json!({"destroy":["id"]})).await?;
+            let error = api.call("Email/get", json!({"ids":[]})).await.unwrap_err();
+            assert!(matches!(error.downcast_ref::<E>(), Some(E::Internal(_))), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mail_pages_obey_batch_limits_and_match_response_ids() -> Result<()> {
+        for (max_calls, bytes, expected) in [(2, 10000, vec![2,1]), (1, 10000, vec![1,1,1]), (2, 200, vec![1,1,1])] {
+            let (tx, mut sizes) = tokio::sync::mpsc::unbounded_channel();
+            let port = mock_server(|method, args| {
+                assert_eq!(method, "Email/get");
+                let list: Vec<_> = args["ids"].as_array().unwrap().iter().map(|id| json!({"id":id})).collect();
+                assert!(list.len() <= 2);
+                Ok(json!({"accountId":"a","state":"s","list":list,"notFound":[]}))
+            }, move |path, reply| {
+                if path == "/jmap/session" {
+                    let core = &mut reply["capabilities"]["urn:ietf:params:jmap:core"];
+                    core["maxCallsInRequest"] = json!(max_calls);
+                    core["maxSizeRequest"] = json!(bytes);
+                    core["maxObjectsInGet"] = json!(2);
+                } else {
+                    let calls = reply["methodResponses"].as_array_mut().unwrap();
+                    tx.send(calls.len()).unwrap();
+                    calls.reverse();
+                }
+            }).await;
+            let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
+            let ids: Vec<_> = (0..5).map(|n| n.to_string()).collect();
+            let emails = get_emails(&client, &ids, &[Property::Id]).await?;
+            assert_eq!(emails.iter().map(|e| e.id().unwrap()).collect::<Vec<_>>(), ids);
+            assert_eq!(std::iter::from_fn(|| sizes.try_recv().ok()).collect::<Vec<_>>(), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bad_or_failed_batch_members_never_replay_as_single_reads() -> Result<()> {
+        for malformed in [false, true] {
+            let (tx, mut sizes) = tokio::sync::mpsc::unbounded_channel();
+            let port = mock_server(move |method, _| {
+                if method == "Mailbox/get" && !malformed { return Err("forbidden"); }
+                Ok(json!({"accountId":"a"}))
+            }, move |path, reply| {
+                if path == "/api" {
+                    tx.send(reply["methodResponses"].as_array().unwrap().len()).unwrap();
+                    if malformed { reply["methodResponses"][1][2] = json!("s0"); }
+                }
+            }).await;
+            let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
+            let api = collections::CollectionApi::from_session(&account(port), &client, transport::MAIL)?;
+            let error = api.list_and_state("Mailbox/get", "Email/get").await.unwrap_err();
+            assert!(matches!((malformed, error.downcast_ref::<E>()), (true, Some(E::Internal(_))) | (false, Some(E::Method(_)))));
+            assert_eq!(sizes.try_recv()?, 2);
+            assert!(sizes.try_recv().is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -2052,7 +2262,7 @@ mod submission_tests {
             if std::mem::take(&mut first) {
                 return Err("503 Service Unavailable");
             }
-            Ok(json!({"list":[{"id":"test-id","blobId":"b"}]}))
+            Ok(json!({"accountId":"a","list":[{"id":"test-id","blobId":"b"}]}))
         }).await;
         let (_dir, ctx, ..) = crate::sync::maildir_tests::fixture();
         let client = connect(&account(port), &ctx.paths).await?;
@@ -2204,11 +2414,12 @@ mod submission_tests {
         let idle = Duration::from_millis(600);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
+        let mock = fake_jmap(|_, _| unreachable!()).await;
+        let client = session_with_credentials(&account(mock), Credentials::bearer("test")).await?;
+        client.mock_downloads(&format!("http://127.0.0.1:{port}/{{blobId}}"), 1);
         let dl = Downloader {
-            http: Downloader::http_client(Default::default(), idle)?,
-            template: format!("http://127.0.0.1:{port}/{{blobId}}"),
-            account: String::new(),
-            parallel: 1,
+            http: Downloader::http_client("http://127.0.0.1", Default::default(), idle)?,
+            client: Arc::new(client),
         };
         let server = tokio::spawn(async move {
             for _ in 0..3 {
@@ -2278,10 +2489,9 @@ mod submission_tests {
         ctx.acct = account(port);
         ctx.acct.sync.bodies = Window::All;
         let client = connect(&ctx.acct, &ctx.paths).await?;
-        let mut dl = Downloader::new(&client)?;
-        dl.parallel = 2;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        dl.template = format!("http://{}/{{blobId}}", listener.local_addr()?);
+        client.mock_downloads(&format!("http://{}/{{blobId}}", listener.local_addr()?), 2);
+        let dl = Downloader::new(&client)?;
         let (kick, mut kicks) = tokio::sync::mpsc::unbounded_channel();
         let (release, released) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
@@ -2564,7 +2774,14 @@ mod submission_tests {
             serde_json::json!({"accountId": "a", "state": "s", "list": l, "notFound": []})
         }
         let cases: [(fn(&str) -> std::result::Result<serde_json::Value, &'static str>, Option<&str>); 4] = [
-            (|m| if m == "Identity/get" { Ok(list(json!([]))) } else { Err("forbidden") }, Some("sending identity")),
+            (
+                |m| match m {
+                    "Identity/set" => Err("forbidden"),
+                    "Mailbox/get" => Ok(list(json!([{"id":"d","name":"Drafts","role":"drafts"}]))),
+                    _ => Ok(list(json!([]))),
+                },
+                Some("sending identity"),
+            ),
             (|_| Err("accountReadOnly"), Some("may send mail")),
             (
                 |m| match m {

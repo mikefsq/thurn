@@ -361,6 +361,12 @@ fn feed_url(url: &str) -> String {
     }
 }
 
+pub(crate) fn checked_feed_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(&feed_url(raw))?;
+    thurn_dav::require_https(&url)?;
+    Ok(url)
+}
+
 /// Refresh due feeds, or all feeds when forced. Remove unsubscribed feeds and return the changed
 /// count.
 pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Result<usize> {
@@ -369,10 +375,6 @@ pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Res
     let mut keep = vec![];
     let mut changed = 0;
     let mut errors = vec![];
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent(concat!("thurn/", env!("CARGO_PKG_VERSION")))
-        .build()?;
     let now = Timestamp::now().as_second();
     for s in &cfg.subscriptions {
         let url = feed_url(&s.url);
@@ -384,7 +386,19 @@ pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Res
         if !force && now - last < every.as_secs() as i64 {
             continue;
         }
-        let mut req = http.get(&url);
+        let endpoint = match checked_feed_url(&s.url) {
+            Ok(u) => u,
+            Err(e) => {
+                errors.push(format!("{}: {e}", s.name));
+                continue;
+            }
+        };
+        let http = thurn_dav::service_http(&endpoint)?
+            .redirect(crate::secure_redirects())
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent(concat!("thurn/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let mut req = http.get(endpoint);
         if !etag.is_empty() && !force {
             req = req.header("If-None-Match", &etag);
         }

@@ -1,0 +1,391 @@
+//! Keep authenticated JMAP traffic on Thurn's HTTP policy. jmap-client's
+//! built-in transport only lets callers restrict redirects by hostname.
+use anyhow::{Context, Result};
+use jmap_client::blob::upload::UploadResponse;
+use jmap_client::client::{Client as Jmap, Credentials};
+use jmap_client::core::RequestParams;
+use jmap_client::core::response::{Response, SingleMethodResponse};
+use jmap_client::core::session::Session;
+use jmap_client::{Error, Method};
+use reqwest::{Url, header};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+pub(super) const MAIL: &str = "urn:ietf:params:jmap:mail";
+pub(super) const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+const CORE: &str = "urn:ietf:params:jmap:core";
+
+struct Snapshot {
+    session: Arc<Session>,
+    stale: bool,
+}
+
+struct Cache {
+    snapshot: RwLock<Snapshot>,
+    refresh: Mutex<()>,
+}
+
+pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+pub struct Client {
+    pub(super) http: reqwest::Client,
+    pub(super) headers: header::HeaderMap,
+    pub(super) base: Url,
+    pub(super) account: String,
+    cache: Arc<Cache>,
+}
+
+impl Client {
+    pub(super) async fn discover(base: Url, creds: Credentials) -> Result<Self> {
+        let auth = match creds {
+            Credentials::Basic(value) => format!("Basic {value}"),
+            Credentials::Bearer(value) => format!("Bearer {value}"),
+        };
+        let mut auth = header::HeaderValue::from_str(&auth)?;
+        auth.set_sensitive(true);
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, auth);
+
+        // Fastmail redirects /.well-known/jmap to /jmap/session. Scope that
+        // exception to discovery and keep the scheme, host and port fixed.
+        let discovery = base.join("/.well-known/jmap")?;
+        let start = discovery.clone();
+        let http = thurn_dav::service_http(&base)?
+            .default_headers(headers.clone())
+            .connect_timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() <= 5
+                    && attempt.previous().first() == Some(&start)
+                    && attempt.url().origin() == start.origin()
+                    && thurn_dav::require_https(attempt.url()).is_ok()
+                {
+                    attempt.follow()
+                } else {
+                    attempt.error("Refusing JMAP redirect")
+                }
+            }))
+            .build()?;
+        let session = load_session(&http, &base)
+            .await
+            .with_context(|| format!("connecting to JMAP server {base}"))?;
+        let account = primary(&session, MAIL).unwrap_or_default().to_owned();
+        Ok(Self {
+            http,
+            headers,
+            base,
+            account,
+            cache: Arc::new(Cache {
+                snapshot: RwLock::new(Snapshot {
+                    session: Arc::new(session),
+                    stale: false,
+                }),
+                refresh: Mutex::new(()),
+            }),
+        })
+    }
+
+    pub fn session(&self) -> Arc<Session> {
+        self.cache.snapshot.read().unwrap().session.clone()
+    }
+
+    // Refresh before the next operation. A successful write stays successful
+    // even if discovery later fails. Concurrent downloads share the same GET.
+    pub(super) async fn current(&self) -> jmap_client::Result<Arc<Session>> {
+        let fresh = || {
+            let cached = self.cache.snapshot.read().unwrap();
+            (!cached.stale).then(|| cached.session.clone())
+        };
+        if let Some(session) = fresh() {
+            return Ok(session);
+        }
+        let _guard = self.cache.refresh.lock().await;
+        if let Some(session) = fresh() {
+            return Ok(session);
+        }
+        let old = self.session();
+        let new = load_session(&self.http, &self.base).await?;
+        if old.username() != new.username()
+            || old
+                .primary_accounts()
+                .any(|(cap, id)| primary(&new, cap) != Some(id.as_str()))
+        {
+            return Err(Error::Internal(
+                "JMAP primary account changed during refresh".into(),
+            ));
+        }
+        let session = Arc::new(new);
+        *self.cache.snapshot.write().unwrap() = Snapshot {
+            session: session.clone(),
+            stale: false,
+        };
+        Ok(session)
+    }
+
+    fn observe(&self, sent: &Arc<Session>, state: &str) {
+        if sent.state() != state {
+            let mut cached = self.cache.snapshot.write().unwrap();
+            // Late replies from a previous session must not invalidate its replacement.
+            if Arc::ptr_eq(&cached.session, sent) {
+                cached.stale = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn mock_downloads(&self, template: &str, parallel: usize) {
+        let mut session = serde_json::to_value(&*self.session()).unwrap();
+        session["downloadUrl"] = template.into();
+        session["capabilities"][CORE]["maxConcurrentRequests"] = parallel.into();
+        self.cache.snapshot.write().unwrap().session =
+            Arc::new(serde_json::from_value(session).unwrap());
+    }
+
+    pub(super) fn request<T>(
+        &self,
+        method: Method,
+        init: impl FnOnce(RequestParams) -> T,
+    ) -> Call<'_, T> {
+        Call {
+            client: self,
+            method,
+            args: init(RequestParams::new(&self.account, method, 0)),
+        }
+    }
+
+    pub(super) async fn upload(&self, raw: Vec<u8>) -> jmap_client::Result<UploadResponse> {
+        let session = self.current().await?;
+        check_access(&session, MAIL, &self.account, "Email/import")?;
+        let url = session.upload_url().replace("{accountId}", &self.account);
+        fetch(
+            self.http
+                .post(url)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(raw),
+        )
+        .await
+    }
+
+    // Only the initial connection is timed. The push stream can stay open indefinitely.
+    pub(super) async fn events(&self) -> jmap_client::Result<reqwest::Response> {
+        let session = self.current().await?;
+        check_access(&session, MAIL, &self.account, "Email/get")?;
+        let url = session
+            .event_source_url()
+            .replace("{types}", "Email,Mailbox")
+            .replace("{closeafter}", "no")
+            .replace("{ping}", "60");
+        Jmap::handle_error(
+            self.http
+                .get(url)
+                .header(header::ACCEPT, "text/event-stream")
+                .send()
+                .await?,
+        )
+        .await
+    }
+}
+
+fn primary<'a>(session: &'a Session, capability: &str) -> Option<&'a str> {
+    session
+        .primary_accounts()
+        .find(|(cap, _)| *cap == capability)
+        .map(|(_, id)| id.as_str())
+}
+
+async fn load_session(http: &reqwest::Client, base: &Url) -> jmap_client::Result<Session> {
+    let mut url = base.clone();
+    url.set_path("/.well-known/jmap");
+    let session: Session = fetch(http.get(url)).await?;
+    for (name, endpoint) in [
+        ("apiUrl", session.api_url()),
+        ("downloadUrl", session.download_url()),
+        ("uploadUrl", session.upload_url()),
+        ("eventSourceUrl", session.event_source_url()),
+    ] {
+        super::check_endpoint(base, endpoint)
+            .map_err(|_| Error::Internal(format!("Invalid JMAP {name}")))?;
+    }
+    if session.core_capabilities().is_none() {
+        return Err(Error::Internal("Missing JMAP core capabilities".into()));
+    }
+    Ok(session)
+}
+
+async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> jmap_client::Result<T> {
+    let response = Jmap::handle_error(request.timeout(TIMEOUT).send().await?).await?;
+    Ok(serde_json::from_slice(&response.bytes().await?)?)
+}
+
+fn check_access(
+    session: &Session,
+    capability: &str,
+    account: &str,
+    method: &str,
+) -> jmap_client::Result<()> {
+    let Some(acct) = session
+        .account(account)
+        .filter(|a| session.capability(capability).is_some() && a.capability(capability).is_some())
+    else {
+        return Err(Error::Internal(format!(
+            "JMAP account no longer supports {capability}"
+        )));
+    };
+    if acct.is_read_only() && (method.ends_with("/set") || method.ends_with("/import")) {
+        return Err(Error::Internal("JMAP account is read only".into()));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Request<'a, T> {
+    using: &'a [&'a str],
+    method_calls: &'a [(&'a str, T, &'a str)],
+}
+
+impl Client {
+    // Single path for typed mail, body metadata, contacts and calendars.
+    async fn post<T: Serialize, R: DeserializeOwned>(
+        &self,
+        session: &Arc<Session>,
+        capability: &str,
+        account: &str,
+        calls: &[(&str, T, &str)],
+        timeout: Duration,
+    ) -> jmap_client::Result<Option<Vec<R>>> {
+        for (method, _, _) in calls {
+            check_access(session, capability, account, method)?;
+        }
+        let using: &[&str] = if capability == SUBMISSION {
+            &[CORE, MAIL, SUBMISSION]
+        } else {
+            &[CORE, capability]
+        };
+        let payload = serde_json::to_vec(&Request {
+            using,
+            method_calls: calls,
+        })?;
+        let core = session.core_capabilities().unwrap();
+        if calls.len() > core.max_calls_in_request() || payload.len() > core.max_size_request() {
+            return Ok(None);
+        }
+        let response = Jmap::handle_error(
+            self.http
+                .post(session.api_url())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(payload)
+                .timeout(timeout)
+                .send()
+                .await?,
+        )
+        .await?;
+        let reply: Response<SingleMethodResponse<R>> =
+            serde_json::from_slice(&response.bytes().await?)?;
+        self.observe(session, reply.session_state());
+        let mut responses = reply.unwrap_method_responses();
+        if responses.len() != calls.len() {
+            return Err(Error::Internal("Unexpected JMAP response count".into()));
+        }
+        calls
+            .iter()
+            .map(|(method, _, id)| {
+                let index = responses
+                    .iter()
+                    .position(|r| match r {
+                        SingleMethodResponse::Ok((_, _, tag))
+                        | SingleMethodResponse::Error((_, _, tag)) => tag == id,
+                    })
+                    .ok_or_else(|| {
+                        Error::Internal(format!("Missing JMAP response for {method}"))
+                    })?;
+                match responses.swap_remove(index) {
+                    SingleMethodResponse::Ok((name, result, _)) if name == *method => Ok(result),
+                    SingleMethodResponse::Error((_, error, _)) => Err(error.into()),
+                    _ => Err(Error::Internal(format!(
+                        "Unexpected JMAP response for {method}"
+                    ))),
+                }
+            })
+            .collect::<jmap_client::Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    pub(super) async fn single<T: Serialize, R: DeserializeOwned>(
+        &self,
+        capability: &str,
+        account: &str,
+        method: &str,
+        args: T,
+        timeout: Duration,
+    ) -> jmap_client::Result<R> {
+        let session = self.current().await?;
+        let mut results = self
+            .post(
+                &session,
+                capability,
+                account,
+                &[(method, args, "s0")],
+                timeout,
+            )
+            .await?
+            .ok_or_else(|| Error::Internal(format!("{method} exceeds the JMAP request limit")))?;
+        Ok(results.pop().unwrap())
+    }
+
+    // Only independent reads are eligible. Split before sending if either
+    // advertised bound would be exceeded. Never retry a partially executed batch.
+    pub(super) async fn get_pair<T: Serialize, R: DeserializeOwned>(
+        &self,
+        capability: &str,
+        account: &str,
+        first: (&str, T),
+        second: (&str, T),
+    ) -> jmap_client::Result<(R, R)> {
+        let session = self.current().await?;
+        let calls = [(first.0, &first.1, "s0"), (second.0, &second.1, "s1")];
+        if !calls.iter().all(|(m, _, _)| m.ends_with("/get")) {
+            return Err(Error::Internal("Only get calls can be batched".into()));
+        }
+        let Some(mut results) = self
+            .post(&session, capability, account, &calls, TIMEOUT)
+            .await?
+        else {
+            let a = self
+                .single(capability, account, first.0, first.1, TIMEOUT)
+                .await?;
+            let b = self
+                .single(capability, account, second.0, second.1, TIMEOUT)
+                .await?;
+            return Ok((a, b));
+        };
+        let b = results.pop().unwrap();
+        Ok((results.pop().unwrap(), b))
+    }
+}
+
+pub(super) struct Call<'a, T> {
+    client: &'a Client,
+    method: Method,
+    pub(super) args: T,
+}
+
+impl<T: Serialize> Call<'_, T> {
+    pub(super) async fn send_single<R: DeserializeOwned>(self) -> jmap_client::Result<R> {
+        let name = serde_json::to_value(self.method)?;
+        let Value::String(method) = name else {
+            return Err(Error::Internal("Invalid method".into()));
+        };
+        let cap = if method.starts_with("Identity/") || method.starts_with("EmailSubmission/") {
+            SUBMISSION
+        } else {
+            MAIL
+        };
+        self.client
+            .single(cap, &self.client.account, &method, self.args, TIMEOUT)
+            .await
+    }
+}

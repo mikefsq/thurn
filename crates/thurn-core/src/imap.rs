@@ -42,7 +42,8 @@ async fn wrap_tls(host: &str, tcp: TcpStream) -> Result<Box<dyn Io>> {
 pub async fn connect(acct: &Account, paths: &Paths) -> Result<Connected> {
     acct.require_mail()?;
     let im = acct.imap.as_ref().with_context(|| format!("account {} is not an IMAP account", acct.name))?;
-    let tcp = TcpStream::connect((im.host.as_str(), im.port()))
+    let host = im.security.connect_host(&im.host, "IMAP")?;
+    let tcp = TcpStream::connect((host, im.port()))
         .await
         .with_context(|| format!("connecting to {}:{}", im.host, im.port()))?;
     let stream: Box<dyn Io> = match im.security {

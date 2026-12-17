@@ -210,6 +210,7 @@ async fn dav_bearer(acct: &Account, paths: &Paths, base: &str, dav: &crate::conf
 pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav, kind: Kind) -> Result<Client> {
     let user = dav.user.clone().unwrap_or_else(|| acct.user().to_string());
     let base = dav_base(acct, dav, kind)?;
+    thurn_dav::server_url(&base)?;
     let mut shared_scope = None;
     let auth = if let Some(o) = &dav.oauth_account {
         // Reuse the linked mail account's OAuth grant.

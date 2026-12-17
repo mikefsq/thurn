@@ -29,6 +29,10 @@ MAN
     cat <<'MAN'
 .PP
 Run \fBthurn-cli paths\fR to see the active paths.
+.SH CONNECTION SECURITY
+Remote IMAP and SMTP servers require TLS or STARTTLS.
+JMAP, Microsoft Graph, CalDAV, CardDAV and calendar feeds require HTTPS.
+Only loopback services can use plain IMAP, plain SMTP or HTTP.
 .SH ENVIRONMENT
 .TP
 .B THURN_HOME

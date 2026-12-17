@@ -68,8 +68,7 @@ pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
     let store = Store::open(paths)?;
     let previous = store.state(&acct.name, STATE)?;
-    let books = c.call("AddressBook/get", json!({})).await?;
-    let initial = c.call("ContactCard/get", json!({"ids":[]})).await?;
+    let (books, initial) = c.list_and_state("AddressBook/get", "ContactCard/get").await?;
     let state = field(&initial, "state")?;
     let stamp = json!([c.account, field(&books, "state")?, state]).to_string();
     if previous.as_ref() == Some(&stamp) {

@@ -1,7 +1,7 @@
 //! JMAP calendars. Keep the server's JSCalendar object alongside the
 //! iCalendar projection consumed by the agenda, reminders and calendar window.
 use crate::calendar::{Calendar, Object};
-use crate::jmap::collections::{CollectionApi, MethodError, array, field, revision};
+use crate::jmap::collections::{CollectionApi, array, field, revision};
 use crate::{Paths, config::Account, store::Store};
 use anyhow::{Context, Result, ensure};
 use calcard_next::{icalendar::ICalendar, jscalendar::JSCalendar};
@@ -60,7 +60,7 @@ impl Scope {
     }
 }
 
-fn scopes(acct: &Account, client: &jmap_client::client::Client) -> Result<Vec<Scope>> {
+fn scopes(acct: &Account, client: &crate::jmap::Client) -> Result<Vec<Scope>> {
     let session = client.session();
     let api = CollectionApi::from_session(acct, client, CALENDARS)?;
     let owner = session
@@ -111,7 +111,7 @@ fn source(url: &str) -> Result<(Option<&str>, &str)> {
 
 fn for_url(
     acct: &Account,
-    client: &jmap_client::client::Client,
+    client: &crate::jmap::Client,
     url: &str,
 ) -> Result<CollectionApi> {
     match source(url)?.0 {
@@ -135,7 +135,7 @@ fn readable(cal: &Value) -> bool {
 }
 
 fn readonly(api: &CollectionApi, cal: &Value) -> bool {
-    api.read_only
+    api.read_only()
         || !(cal["myRights"]["mayWriteAll"] == true || cal["myRights"]["mayWriteOwn"] == true)
 }
 
@@ -290,7 +290,10 @@ async fn fetch_events(
     updates: &mut Updates,
 ) -> Result<()> {
     let ids: Vec<_> = ids.into_iter().collect();
-    for chunk in ids.chunks(api.page) {
+    let mut pending = &ids[..];
+    while !pending.is_empty() {
+        let chunk = &pending[..pending.len().min(api.page().await?)];
+        pending = &pending[chunk.len()..];
         let page = api.call("CalendarEvent/get", json!({"ids": chunk})).await?;
         ensure!(
             field(&page, "state")? == current,
@@ -400,7 +403,12 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
     let prefix = scope.prefix();
     let state_key = scope.state_key();
     let previous = store.state(&acct.name, &state_key)?;
-    let calendars = api.call("Calendar/get", json!({})).await?;
+    let (calendars, head) = if scope.shared {
+        (api.call("Calendar/get", json!({})).await?, None)
+    } else {
+        let (list, state) = api.list_and_state("Calendar/get", "CalendarEvent/get").await?;
+        (list, Some(state))
+    };
     let cal_state = field(&calendars, "state")?;
     // A shared account can expose only unsubscribed calendars. Don't
     // download its events until the user subscribes.
@@ -421,13 +429,16 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
         }
         return Ok(0);
     }
-    let head = api.call("CalendarEvent/get", json!({"ids":[]})).await?;
+    let head = match head {
+        Some(head) => head,
+        None => api.call("CalendarEvent/get", json!({"ids":[]})).await?,
+    };
     let state = field(&head, "state")?;
     let stamp = json!([
         api.account,
         cal_state,
         state,
-        api.read_only,
+        api.read_only(),
         PROJECTION_VERSION
     ])
     .to_string();
@@ -451,8 +462,8 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
             match delta(api, old, state).await {
                 Ok(d) => changes = Some(d),
                 Err(e)
-                    if e.downcast_ref::<MethodError>()
-                        .is_some_and(|e| e.kind == "cannotCalculateChanges") =>
+                    if matches!(e.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Method(m))
+                        if *m.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges) =>
                 {
                     ()
                 }
@@ -659,7 +670,7 @@ async fn set(
     data: Value,
     state: Option<&str>,
 ) -> Result<String> {
-    ensure!(!api.read_only, "JMAP account is read only");
+    ensure!(!api.read_only(), "JMAP account is read only");
     let mut args = if op == "destroy" {
         json!({"destroy":[key]})
     } else {
