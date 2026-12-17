@@ -131,6 +131,22 @@ impl Gui {
         if old.view.unread_badge != cfg.view.unread_badge {
             self.badge.update(cfg.view.unread_badge, self.folders.inbox_unread());
         }
+        #[cfg(target_os = "linux")]
+        {
+            if old.view.background != cfg.view.background {
+                self.tray.configure(self);
+                if !cfg.view.background && !self.window.is_visible() {
+                    self.window.present();
+                }
+            }
+            if old.view.background != cfg.view.background || old.view.start_at_login != cfg.view.start_at_login {
+                let enabled = self.background_enabled() && cfg.view.start_at_login;
+                if self.window.application().is_some_and(|a| !a.flags().contains(gio::ApplicationFlags::NON_UNIQUE))
+                    && let Err(e) = background::autostart(enabled) {
+                    self.set_status(&format!("Could not change startup at login: {e}"), true);
+                }
+            }
+        }
         if old.view.mark_read_seconds != cfg.view.mark_read_seconds
             && let Some(at) = self.shown_at.get()
         {
@@ -353,6 +369,37 @@ password="unused"
         g.window.set_focusable(false);
         g.window.set_opacity(0.0);
         Ok((app, g, db, first, second))
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn quit_confirms_each_unsaved_draft() -> anyhow::Result<()> {
+        use crate::local_pim_test::find;
+        let (_app, g, _db, _, _) = test_mailboxes()?;
+        for _ in 0..2 {
+            g.open_mailto("mailto:test@example.org?subject=Original");
+            let win = g.composers.borrow().last().unwrap().window().clone();
+            find(&win.upcast(), &|e: &gtk::Entry| e.text() == "Original").unwrap().set_text("Changed");
+        }
+        let click = |label: &str| {
+            let button = || gtk::Window::list_toplevels().iter().find_map(|w| {
+                find(w, &|b: &gtk::Button| b.label().as_deref() == Some(label))
+            });
+            wait(|| button().is_some());
+            button().unwrap().emit_clicked();
+        };
+        g.request_quit();
+        assert!(!g.quitting.get());
+        click("Keep Writing");
+        wait(|| !g.quit_after_compose.get());
+        assert_eq!(g.composers.borrow().len(), 2);
+        g.request_quit();
+        click("Discard");
+        wait(|| g.composers.borrow().len() == 1);
+        assert!(!g.quitting.get());
+        click("Discard");
+        wait(|| g.quitting.get());
+        Ok(())
     }
 
     #[cfg(has_webkit)]

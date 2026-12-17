@@ -550,6 +550,8 @@ thread_local! {
 }
 
 fn fill_windows(app: &gtk::Application) {
+    #[cfg(target_os = "linux")]
+    if let Some(g) = crate::GUI.with(|g| g.borrow().clone()) { g.tray.update(&g); }
     let list = windows(app);
     let titles: Vec<String> = list.iter().map(|w| w.title().map(|t| t.to_string()).unwrap_or_default()).collect();
     if LISTED.with(|l| *l.borrow() == titles) {

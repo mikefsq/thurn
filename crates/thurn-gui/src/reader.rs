@@ -592,8 +592,9 @@ virus="auto"
             db.record_malware_scan(200, &hash, None)?;
             g.show_selected(true);
         }
-        wait(|| g.preview.attachments.is_sensitive());
-        assert!(p.rescan.button.is_sensitive());
+        // The verdict watcher can enable the files before the asynchronous
+        // preview refresh has restored the rescan action.
+        wait(|| g.preview.attachments.is_sensitive() && p.rescan.button.is_sensitive());
         let body_ready = std::rc::Rc::new(Cell::new(false));
         let observed = body_ready.clone();
         let text = buf.clone();

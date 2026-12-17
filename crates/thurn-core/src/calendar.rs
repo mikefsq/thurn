@@ -831,6 +831,29 @@ pub(crate) fn key(w: When) -> i64 {
 /// Every occurrence of `objects` overlapping [from, to), in `from`'s time
 /// zone, sorted by start.
 pub fn occurrences(objects: &[Object], from: CalendarTime, to: CalendarTime) -> Vec<Occurrence> {
+    filtered_occurrences(objects, from, to, |_, _, _| true)
+}
+
+/// An agenda excludes cancelled meetings and invitations the user declined.
+/// Keep excluded exceptions in the expansion so the old slot stays suppressed.
+pub fn agenda(objects: &[Object], calendars: &[Calendar], cfg: &Config, from: CalendarTime, to: CalendarTime) -> Vec<Occurrence> {
+    filtered_occurrences(objects, from, to, |id, event, master| {
+        calendars.iter().find(|c| c.id == id).is_some_and(|c| attending(cfg, &c.account, event, master))
+    })
+}
+
+fn attending(cfg: &Config, account: &str, event: &Component, master: Option<&Component>) -> bool {
+    let status = event.get("STATUS").or_else(|| master?.get("STATUS"));
+    if status.is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")) { return false; }
+    if let Some((_, me)) = crate::invite::identity_in(cfg, event, account)
+        .or_else(|| crate::invite::identity_in(cfg, master?, account))
+        && crate::invite::my_partstat(event, &me.email).or_else(|| crate::invite::my_partstat(master?, &me.email))
+            .is_some_and(|s| s.eq_ignore_ascii_case("DECLINED")) { return false; }
+    true
+}
+
+fn filtered_occurrences(objects: &[Object], from: CalendarTime, to: CalendarTime,
+                        include: impl Fn(i64, &Component, Option<&Component>) -> bool) -> Vec<Occurrence> {
     let tz = from.zone;
     let mut out = vec![];
     for o in objects {
@@ -848,10 +871,11 @@ pub fn occurrences(objects: &[Object], from: CalendarTime, to: CalendarTime) -> 
             let master = mine.iter().find(|e| e.get("RECURRENCE-ID").is_none()).copied();
             let overrides: Vec<(i64, &Component)> =
                 mine.iter().filter_map(|e| Some((key(when(e.get("RECURRENCE-ID")?)?), *e))).collect();
-            if let Some(m) = master {
+            if let Some(m) = master && include(o.calendar, m, None) {
                 expand(o, m, &overrides, from, to, tz, &mut out);
             }
             for (k, e) in &overrides {
+                if !include(o.calendar, e, master) { continue; }
                 // Keep the key in overrides to suppress the original time slot.
                 if master.is_some() && e.get("STATUS").is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")) { continue; }
                 if let Some((start, len)) = span(e) {
@@ -859,6 +883,9 @@ pub fn occurrences(objects: &[Object], from: CalendarTime, to: CalendarTime) -> 
                     occ.instance = Some(*k);
                     if let Some(m) = master {
                         occ.rrule = m.get("RRULE").map(|p| p.value.clone());
+                        if e.get("CLASS").is_none() {
+                            occ.private = private_event(m);
+                        }
                     }
                     if occ.start < to && (occ.end > from || occ.start >= from) {
                         out.push(occ);
@@ -926,6 +953,10 @@ fn is_meeting_link(raw: &str) -> bool {
             ["/j/", "/my/", "/wc/"].iter().any(|prefix| u.path().starts_with(prefix)),
         _ => false,
     }
+}
+
+fn private_event(e: &Component) -> bool {
+    matches!(e.text("CLASS").to_ascii_uppercase().as_str(), "PRIVATE" | "CONFIDENTIAL")
 }
 
 fn occurrence(o: &Object, e: &Component, start: When, len: SignedDuration, tz: Tz, recurring: bool) -> Option<Occurrence> {
@@ -999,7 +1030,7 @@ fn occurrence(o: &Object, e: &Component, start: When, len: SignedDuration, tz: T
         alert,
         link: e.text("URL"),
         busy: !e.text("TRANSP").eq_ignore_ascii_case("TRANSPARENT"),
-        private: matches!(e.text("CLASS").to_ascii_uppercase().as_str(), "PRIVATE" | "CONFIDENTIAL"),
+        private: private_event(e),
         conference_links,
         body_links,
         call_details: details.join("\n"),
@@ -1031,12 +1062,7 @@ pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i
         let master = if instance.is_some() {
             events.iter().copied().find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid)
         } else { Some(event) };
-        let status = event.get("STATUS").or_else(|| master?.get("STATUS"));
-        if status.is_some_and(|p| p.value.eq_ignore_ascii_case("CANCELLED")) { continue }
-        if let Some((_, me)) = crate::invite::identity_in(cfg, event, account)
-            .or_else(|| crate::invite::identity_in(cfg, master?, account))
-            && crate::invite::my_partstat(event, &me.email).or_else(|| crate::invite::my_partstat(master?, &me.email))
-                .is_some_and(|s| s.eq_ignore_ascii_case("DECLINED")) { continue }
+        if !attending(cfg, account, event, master) { continue; }
         let Some((start, len)) = span(event) else { continue };
         let mut triggers = alarms(event);
         if triggers.is_empty() && matches!(start, When::At(..))

@@ -460,11 +460,12 @@ fn run() -> Result<()> {
                 let stats = filters.scan(&store, scope, rescan, &Default::default(), |s| {
                     if rescan && selected.is_none() {
                         selected = Some(s.blocked);
-                        if s.blocked == 0 { println!("Attachments rescanned. ClamAV found no threats."); }
                     }
                 })?;
+                anyhow::ensure!(stats.failed == 0, "ClamAV could not finish scanning {} message(s)", stats.failed);
                 if rescan {
                     anyhow::ensure!(selected == Some(0), "ClamAV detected a threat in the selected message");
+                    println!("Attachments rescanned. ClamAV found no threats in the selected message.");
                     return Ok(());
                 }
                 stats.scanned

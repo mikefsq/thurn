@@ -795,7 +795,7 @@ impl AddressBook {
         self.gui().and_then(|g| g.cfg().pim_account(&book.account).ok()).is_some_and(|a| !ab::uses_graph(&a))
     }
 
-    fn new_card(self: &Rc<Self>, group: bool, name: &str, email: &str, account: Option<&str>) {
+    pub(crate) fn new_card(self: &Rc<Self>, group: bool, name: &str, email: &str, account: Option<&str>) {
         let book = self.book().or_else(|| {
             let books = self.books.borrow();
             books.iter().find(|b| Some(b.account.as_str()) == account).or(books.first()).cloned()
@@ -881,7 +881,8 @@ impl Gui {
             w.window.present();
             return w.clone();
         }
-        let window = gtk::Window::builder().title("Address Book — thurn").default_width(1100).default_height(720).transient_for(&self.window).build();
+        let window = gtk::Window::builder().title("Address Book — thurn").default_width(1100).default_height(720).build();
+        window.set_application(self.window.application().as_ref());
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let new_contact = gtk::Button::with_label("New Contact");
         let import = gtk::Button::with_label("Import…");

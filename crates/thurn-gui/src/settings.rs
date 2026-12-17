@@ -228,7 +228,6 @@ impl Settings {
             .title("Account Settings — thurn")
             .default_width(900)
             .default_height(720)
-            .transient_for(&gui.window)
             .build();
         window.set_application(gui.window.application().as_ref());
         let list = gtk::ListBox::new();
@@ -775,6 +774,27 @@ impl Settings {
             self.field(&g, 5, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
             #[cfg(all(unix, not(target_os = "macos")))]
             self.field(&g, 6, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
+            #[cfg(target_os = "linux")]
+            {
+                let g = self.section(&t, "Background");
+                self.field(&g, 0, "", "", &["view", "background"], Kind::Check, "Keep Thurn running when all windows are closed");
+                self.field(&g, 1, "", "", &["view", "start_at_login"], Kind::Check, "Start Thurn at login");
+                self.field(&g, 2, "", "", &["view", "start_hidden"], Kind::Check, "Start with windows hidden at login");
+                self.field(&g, 3, "", "", &["view", "tray_events"], Kind::Check, "Show upcoming events in the tray menu");
+                let check = |row| g.child_at(1, row).unwrap().downcast::<gtk::CheckButton>().unwrap();
+                let (background, login, hidden, events) = (check(0), check(1), check(2), check(3));
+                let update = move |on: bool, login: &gtk::CheckButton| {
+                    login.set_sensitive(on);
+                    hidden.set_sensitive(on && login.is_active());
+                    events.set_sensitive(on);
+                };
+                update(background.is_active(), &login);
+                let l = login.clone();
+                let toggle = update.clone();
+                background.connect_toggled(move |b| toggle(b.is_active(), &l));
+                let b = background.downgrade();
+                login.connect_toggled(move |l| update(b.upgrade().is_some_and(|b| b.is_active()), l));
+            }
             let g = self.section(&t, "Mail filters");
             self.field(&g, 0, "", "ClamAV mode", &["filters", "virus"],
                 Kind::LabeledChoice(&["auto", "daemon", "console", "off"], &["Automatic", "Daemon", "Console", "Disabled"]),

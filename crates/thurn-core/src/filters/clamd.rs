@@ -161,6 +161,16 @@ impl Session {
         Ok(reply.to_owned())
     }
 
+    /// A rejected stream may have left unread bytes or closed the socket.
+    /// Start a fresh IDSESSION before submitting the next file.
+    pub(super) fn ensure_ready(&mut self) -> Result<()> {
+        if !self.ready {
+            let _ = self.socket.get_ref().shutdown(std::net::Shutdown::Both);
+            *self = Self::detect().context("Could not reconnect to clamd")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn scan(&mut self, mut data: impl Read) -> Result<Option<String>> {
         ensure!(self.ready, "ClamAV session interrupted");
         // Any I/O failure or unexpected reply invalidates the entire session.

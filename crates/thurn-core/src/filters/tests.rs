@@ -75,6 +75,77 @@ fn folder_and_account_scans_are_scoped_and_cancellable() -> Result<()> {
 }
 
 #[test]
+fn account_rescan_continues_after_file_error() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let (_, db, inbox, sent, _) = mailbox(dir.path())?;
+    let exe = dir.path().join("scanner");
+    std::fs::write(
+        &exe,
+        r#"#!/bin/sh
+echo start >> "$0.starts"
+while IFS= read -r file; do
+    case "$(cat "$file")" in
+        "Document 2") echo "$file: scan failure ERROR";;
+        *) echo "$file: OK";;
+    esac
+done
+"#,
+    )?;
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+    let filters = Filters {
+        clam: Some(Scanner::Standalone(exe.clone())),
+        bogofilter: None,
+        wordlist: PathBuf::new(),
+    };
+    db.store_body(inbox, 1, &message(1))?;
+    db.store_body(inbox, 2, &message(2))?;
+    db.store_body(sent, 3, &message(3))?;
+    let hash = digest(&message(2));
+    db.record_malware_scan(0, &hash, None)?;
+    let mut updates = vec![];
+    let p = filters.scan(
+        &db,
+        ScanScope::Account("first"),
+        true,
+        &AtomicBool::new(false),
+        |p| {
+            updates.push((p.scanned, p.failed));
+        },
+    )?;
+    assert_eq!(p.total, Some(3));
+    assert_eq!(updates, [(0, 0), (1, 0), (1, 1), (2, 1)]);
+    assert_eq!(
+        std::fs::read_to_string(exe.with_extension("starts"))?,
+        "start\n"
+    );
+    assert_eq!(db.malware_scan(&hash)?, None);
+    for i in [1, 3] {
+        assert_eq!(db.malware_scan(&digest(&message(i)))?, Some(None));
+    }
+    // A MIME decoder fallback must never be treated as a clean attachment.
+    let malformed = String::from_utf8(message(4))?
+        .replace("Document 4", "%%%%")
+        .replace(
+            "Content-Disposition:",
+            "Content-Transfer-Encoding: base64\r\nContent-Disposition:",
+        );
+    db.store_body(inbox, 4, malformed.as_bytes())?;
+    db.store_body(inbox, 5, &message(5))?;
+    let retry = filters.scan(
+        &db,
+        ScanScope::Folder(inbox),
+        false,
+        &AtomicBool::new(false),
+        |_| {},
+    )?;
+    assert_eq!((retry.total, retry.failed, retry.scanned), (Some(3), 2, 1));
+    assert_eq!(db.malware_scan(&digest(malformed.as_bytes()))?, None);
+    assert_eq!(db.malware_scan(&digest(&message(5)))?, Some(None));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a running clamd"]
 fn incoming_scans_use_committed_downloads_only() -> Result<()> {
     for mode in ["auto", "daemon", "console", "off"] {

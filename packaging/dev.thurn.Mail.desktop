@@ -11,3 +11,32 @@ StartupWMClass=dev.thurn.Mail
 Categories=Network;Email;Calendar;ContactManagement;GTK;
 MimeType=x-scheme-handler/mailto;message/rfc822;text/calendar;text/vcard;
 Keywords=mail;email;imap;jmap;calendar;contacts;
+Actions=Mail;Calendar;Contacts;Compose;NewEvent;NewContact;Settings;
+
+[Desktop Action Mail]
+Name=Mail
+Exec=thurn --mail
+
+[Desktop Action Calendar]
+Name=Calendar
+Exec=thurn --calendar
+
+[Desktop Action Contacts]
+Name=Contacts
+Exec=thurn --contacts
+
+[Desktop Action Compose]
+Name=New Message
+Exec=thurn --compose
+
+[Desktop Action NewEvent]
+Name=New Event
+Exec=thurn --new-event
+
+[Desktop Action NewContact]
+Name=New Contact
+Exec=thurn --new-contact
+
+[Desktop Action Settings]
+Name=Settings
+Exec=thurn --settings

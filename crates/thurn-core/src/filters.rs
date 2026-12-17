@@ -7,7 +7,7 @@ mod scanner;
 
 use crate::Paths;
 use crate::platform::launch::which;
-use scanner::{Scanner, ScannerSession};
+use scanner::{MessageVerdict, Scanner, ScannerSession};
 use crate::config::{ClamMode, Config, FilterMode};
 use crate::store::Store;
 use anyhow::{Context, Result};
@@ -160,7 +160,9 @@ pub enum ScanScope<'a> {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct ScanProgress {
     pub scanned: usize,
+    /// A message with a detection and an unchecked sibling is both blocked and failed.
     pub blocked: usize,
+    pub failed: usize,
     pub skipped: usize,
     /// A snapshot for whole folders/accounts. Batches can run out of work early.
     pub total: Option<usize>,
@@ -174,17 +176,23 @@ struct ScanRun<'a> {
 }
 
 impl ScanRun<'_> {
-    fn record(&mut self, blocked: bool) {
-        self.state.scanned += 1;
-        self.state.blocked += usize::from(blocked);
+    fn record(&mut self, message: &MessageVerdict) {
+        self.state.failed += usize::from(message.failed);
+        self.state.scanned += usize::from(!message.failed);
+        self.state.blocked += usize::from(!message.hits.is_empty());
     }
 
     fn report(&mut self, store: &Store, finish: bool, progress: &mut impl FnMut(ScanProgress)) -> Result<()> {
         if let Some(files) = &mut self.files {
-            if !finish && files.len() < 200 { return Ok(()); }
-            for (id, hash, hits) in files.finish()? {
-                store.record_detections(id, &hash, &hits)?;
-                self.record(!hits.is_empty());
+            if !finish && files.len() < 200 {
+                if files.len() == 0 { progress(self.state); }
+                return Ok(());
+            }
+            for (id, hash, message) in files.finish()? {
+                if !message.failed || !message.hits.is_empty() {
+                    store.record_detections(id, &hash, &message.hits)?;
+                }
+                self.record(&message);
                 progress(self.state);
             }
         } else if !finish {
@@ -219,7 +227,7 @@ impl Filters {
             anyhow::ensure!(confirmed_unscanned, "{UNSCANNED_WARNING}");
             return Ok(());
         };
-        if let Some(signature) = scanner.scan(file, &mut None)? {
+        if let Some(signature) = scanner.scan(file)? {
             anyhow::bail!("Attachment blocked: {signature}");
         }
         Ok(())
@@ -229,28 +237,52 @@ impl Filters {
     fn scan_parts(&self, store: &Store, id: i64, raw: &[u8], hash: &str,
                   run: &mut ScanRun<'_>) -> Result<bool> {
         let scanner = self.clam.as_ref().context("ClamAV is unavailable")?;
-        anyhow::ensure!(crate::partial::omitted(raw).is_empty(), "Download the complete message before scanning");
-        let msg = mail_parser::MessageParser::default().parse(raw).context("invalid message")?;
+        let Some(msg) = mail_parser::MessageParser::default().parse(raw)
+            .filter(|_| crate::partial::omitted(raw).is_empty()) else {
+            run.state.failed += 1;
+            return Ok(true);
+        };
         if msg.attachments().next().is_none() { return Ok(false); }
         if let Some(files) = &mut run.files {
             files.push(id, hash, &msg)?;
             return Ok(true);
         }
-        // Block on the first hit. Keep checking siblings, even after a hit.
-        // Save any further detections even if a later file fails to scan.
-        let mut hits = vec![];
+        let mut message = MessageVerdict::default();
+        // Block on the first hit. Keep checking siblings after a hit or file error.
         let result = msg.attachments().enumerate().try_for_each(|(index, part)| -> Result<()> {
-            if let Some(signature) = scanner.scan_bytes(part.contents(), &mut run.stream)? {
-                hits.push(Detection { index, signature });
-                if hits.len() == 1 { store.record_detections(id, hash, &hits)?; }
+            message.failed |= part.is_encoding_problem;
+            let first = message.hits.is_empty();
+            message.add(index, scanner.scan_bytes(part.contents(), &mut run.stream)?);
+            if first && !message.hits.is_empty() {
+                store.record_detections(id, hash, &message.hits)?;
             }
             Ok(())
         });
-        if hits.len() > 1 { store.record_detections(id, hash, &hits)?; }
+        // Preserve further hits even if the scanner subsequently went offline.
+        if message.hits.len() > 1 { store.record_detections(id, hash, &message.hits)?; }
         result?;
-        if hits.is_empty() { store.record_detections(id, hash, &hits)?; }
-        run.record(!hits.is_empty());
+        if !message.failed && message.hits.is_empty() { store.record_detections(id, hash, &[])?; }
+        run.record(&message);
         Ok(true)
+    }
+
+    /// A local read error consumes one batch slot. Database errors stop the job.
+    fn scan_cached(&self, store: &Store, id: i64, force: bool, run: &mut ScanRun<'_>) -> Result<bool> {
+        let (raw, hash) = match store.load_for_scan(id) {
+            Ok(Some(body)) => body,
+            Ok(None) => return Ok(false),
+            Err(e) if e.is::<std::io::Error>() => {
+                run.state.failed += 1;
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
+        if force {
+            store.begin_malware_rescan(&hash)?;
+        } else if store.malware_scan(&hash)?.is_some() {
+            return Ok(false);
+        }
+        self.scan_parts(store, id, &raw, &hash, run)
     }
 
     /// Check the selected message before doing any other work. A message
@@ -307,13 +339,7 @@ impl Filters {
                 if limit == 0 || stop.load(Ordering::Acquire) { break; }
                 cursor = (received, id);
                 if first == Some(id) { continue; }
-                let mut submitted = false;
-                if let Some((raw, hash)) = store.load_for_scan(id)?
-                    && (force || store.malware_scan(&hash)?.is_none()) {
-                    if force { store.begin_malware_rescan(&hash)?; }
-                    submitted = self.scan_parts(store, id, &raw, &hash, &mut run)?;
-                }
-                if submitted {
+                if self.scan_cached(store, id, force, &mut run)? {
                     limit -= 1;
                 } else {
                     run.state.skipped += 1;
@@ -349,9 +375,7 @@ pub(crate) fn scan_incoming(paths: &Paths, rx: std::sync::mpsc::Receiver<i64>, s
             loop {
                 if stop.load(std::sync::atomic::Ordering::Acquire) { break; }
                 let blocked = run.state.blocked;
-                if let Some((raw, hash)) = db.load_for_scan(current)?
-                    && db.malware_scan(&hash)?.is_none()
-                    && filters.scan_parts(&db, current, &raw, &hash, &mut run)? {
+                if filters.scan_cached(&db, current, false, &mut run)? {
                     let scanned = run.state.scanned;
                     if run.state.blocked != blocked {
                         let _ = events.send(Event::Error("ClamAV: Blocked an incoming attachment.".into()));
@@ -367,6 +391,9 @@ pub(crate) fn scan_incoming(paths: &Paths, rx: std::sync::mpsc::Receiver<i64>, s
                 current = id;
             }
             let scanned = run.state.scanned;
+            if run.state.failed > 0 {
+                let _ = events.send(Event::Error(format!("ClamAV: incoming mail · {} failed to scan. Retry manually.", run.state.failed)));
+            }
             if scanned == 1 && reported == 0 {
                 let _ = events.send(Event::Status("ClamAV: incoming mail · 1 message scanned".into()));
             } else if scanned > reported {

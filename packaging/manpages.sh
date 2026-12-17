@@ -177,7 +177,17 @@ content and displays link destinations.
 Message files, iCalendar event files, and mailto: links open in the running application.
 Open .ics, .ical, .icalendar, and legacy .vcs files to preview events before importing.
 Open .vcf, .vcard, or a vCard named .icard to preview contacts and choose an address book.
+.PP
+On Linux, enable background operation under General, Reading and Writing in
+Account Settings to keep syncing after closing all windows. Run thurn again
+to reopen Mail. Choose Quit to exit.
 .SH OPTIONS
+.TP
+.BR \-\-mail ", " \-\-calendar ", " \-\-contacts ", " \-\-settings
+On Linux, open the corresponding window in the running instance or start Thurn.
+.TP
+.BR \-\-compose ", " \-\-new\-event ", " \-\-new\-contact
+On Linux, start a new message, event or contact.
 .TP
 .B \-\-register
 On Linux, install the desktop entry and icon in the user data directory so Thurn can

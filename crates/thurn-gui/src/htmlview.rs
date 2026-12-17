@@ -80,7 +80,21 @@ impl HtmlView {
     }
 
     pub fn view(&self) -> webkit6::WebView {
-        self.current.borrow().clone().expect("a view")
+        let view = self.current.borrow().clone();
+        view.unwrap_or_else(|| self.fresh_view())
+    }
+
+    /// Release the page and WebKit process when the Mail window is closed.
+    pub fn release(&self) {
+        self.pending.take();
+        self.on_count.take();
+        self.page.take();
+        self.style.take();
+        if let Some(view) = self.current.take() {
+            view.stop_loading();
+            self.widget.remove(&view);
+            view.try_close();
+        }
     }
 
     fn fresh_view(&self) -> webkit6::WebView {

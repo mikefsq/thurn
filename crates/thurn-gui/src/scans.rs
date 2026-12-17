@@ -17,7 +17,7 @@ pub(super) enum Target {
 }
 
 fn describe(p: ScanProgress) -> String {
-    let done = p.scanned + p.skipped;
+    let done = p.scanned + p.skipped + p.failed;
     let mut text = match p.total {
         Some(1) => format!("{done} of 1 message processed"),
         Some(n) => format!("{done} of {n} messages processed"),
@@ -26,6 +26,9 @@ fn describe(p: ScanProgress) -> String {
     };
     if p.skipped > 0 {
         text.push_str(&format!(", {} skipped", p.skipped));
+    }
+    if p.failed > 0 {
+        text.push_str(&format!(", {} failed", p.failed));
     }
     if p.blocked > 0 {
         text.push_str(&format!(", {} blocked", p.blocked));
@@ -192,7 +195,7 @@ impl Gui {
                         {
                             return;
                         }
-                        g.record_activity(&text, p.blocked > 0);
+                        g.record_activity(&text, p.blocked > 0 || p.failed > 0);
                         if first && let Some(id) = selected {
                             g.refresh_scanned_message(id);
                         }
@@ -212,7 +215,7 @@ impl Gui {
                     };
                     (
                         format!("{title} {outcome} · {}", describe(p)),
-                        p.blocked > 0,
+                        p.blocked > 0 || p.failed > 0,
                     )
                 }
                 Err(e) => (format!("{title} failed · {e:#}"), true),

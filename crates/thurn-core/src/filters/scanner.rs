@@ -10,6 +10,39 @@ use std::{
     time::Duration,
 };
 
+/// A file can fail independently of the scanner process or database.
+pub(super) enum FileVerdict {
+    Clean,
+    Found(String),
+    Failed,
+}
+
+impl FileVerdict {
+    fn from_scan(result: Result<Option<String>>) -> Self {
+        match result {
+            Ok(None) => Self::Clean,
+            Ok(Some(signature)) => Self::Found(signature),
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct MessageVerdict {
+    pub hits: Vec<Detection>,
+    pub failed: bool,
+}
+
+impl MessageVerdict {
+    pub fn add(&mut self, index: usize, result: FileVerdict) {
+        match result {
+            FileVerdict::Clean => {}
+            FileVerdict::Found(signature) => self.hits.push(Detection { index, signature }),
+            FileVerdict::Failed => self.failed = true,
+        }
+    }
+}
+
 pub(super) enum Scanner {
     Daemon(std::cell::RefCell<super::clamd::Session>),
     Standalone(PathBuf),
@@ -38,40 +71,61 @@ impl Scanner {
         &self,
         data: &[u8],
         session: &mut Option<ScannerSession>,
-    ) -> Result<Option<String>> {
+    ) -> Result<FileVerdict> {
         use std::io::Write;
-        if let Self::Daemon(daemon) = self {
-            return daemon.borrow_mut().scan(data);
-        }
-        let mut file = tempfile::NamedTempFile::new()?;
-        file.write_all(data)?;
-        self.scan(file.path(), session)
-    }
-
-    pub(super) fn scan(
-        &self,
-        path: &Path,
-        session: &mut Option<ScannerSession>,
-    ) -> Result<Option<String>> {
         let exe = match self {
-            Self::Daemon(daemon) => return daemon.borrow_mut().scan(std::fs::File::open(path)?),
+            Self::Daemon(daemon) => {
+                let mut daemon = daemon.borrow_mut();
+                daemon.ensure_ready()?;
+                return Ok(FileVerdict::from_scan(daemon.scan(data)));
+            }
             Self::Standalone(exe) => exe,
         };
-        // File lists and verdicts are line-oriented. Never submit a second
-        // path through a control character in a filename or temp directory.
-        let name = path.to_str().context("Scanner path must be UTF-8")?;
-        anyhow::ensure!(!name.contains(['\r', '\n']), "Invalid scanner path");
-        if let Some(active) = session {
-            return active.scan(path);
-        }
-        let mut cmd = standalone(exe);
-        // Reuse the standalone signature database across files.
-        if let Some(list) = stream_name() {
-            let active = session.insert(ScannerSession::start(&mut cmd, list)?);
-            return active.scan(path);
-        }
-        scan_once(&mut cmd, path)
+        // Hosts without streaming use FileBatch instead.
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(data)?;
+        scan_stream(exe, file.path(), session)
     }
+
+    /// A single downloaded file must have an explicit verdict before opening.
+    pub(super) fn scan(&self, path: &Path) -> Result<Option<String>> {
+        match self {
+            Self::Daemon(daemon) => daemon.borrow_mut().scan(std::fs::File::open(path)?),
+            Self::Standalone(exe) if stream_name().is_none() => {
+                scanner_path(path)?;
+                scan_once(&mut standalone(exe), path)
+            }
+            Self::Standalone(exe) => match scan_stream(exe, path, &mut None)? {
+                FileVerdict::Clean => Ok(None),
+                FileVerdict::Found(signature) => Ok(Some(signature)),
+                FileVerdict::Failed => anyhow::bail!("ClamAV could not scan this file"),
+            },
+        }
+    }
+}
+
+// File lists and verdicts are line-oriented. Never submit a second path
+// through a control character in a filename or temp directory.
+fn scanner_path(path: &Path) -> Result<&str> {
+    let name = path.to_str().context("Scanner path must be UTF-8")?;
+    anyhow::ensure!(!name.contains(['\r', '\n']), "Invalid scanner path");
+    Ok(name)
+}
+
+fn scan_stream(
+    exe: &Path,
+    path: &Path,
+    session: &mut Option<ScannerSession>,
+) -> Result<FileVerdict> {
+    scanner_path(path)?;
+    let active = match session {
+        Some(active) => active,
+        None => {
+            let list = stream_name().context("Cannot stream ClamAV file list")?;
+            session.insert(ScannerSession::start(&mut standalone(exe), list)?)
+        }
+    };
+    active.scan(path)
 }
 
 fn stream_name() -> Option<&'static str> {
@@ -85,7 +139,7 @@ fn stream_name() -> Option<&'static str> {
 /// and submit a bounded list instead of loading signatures for every file.
 pub(super) struct FileBatch<'a> {
     exe: &'a Path,
-    messages: Vec<(i64, String, Vec<tempfile::TempPath>)>,
+    messages: Vec<(i64, String, Vec<tempfile::TempPath>, bool)>,
 }
 
 impl Scanner {
@@ -109,12 +163,14 @@ impl FileBatch<'_> {
     ) -> Result<()> {
         use std::io::Write;
         let mut files = vec![];
+        let mut failed = false;
         for part in msg.attachments() {
+            failed |= part.is_encoding_problem;
             let mut file = tempfile::NamedTempFile::new()?;
             file.write_all(part.contents())?;
             files.push(file.into_temp_path());
         }
-        self.messages.push((id, hash.to_owned(), files));
+        self.messages.push((id, hash.to_owned(), files, failed));
         Ok(())
     }
 
@@ -122,17 +178,15 @@ impl FileBatch<'_> {
         self.messages.len()
     }
 
-    pub(super) fn finish(&mut self) -> Result<Vec<(i64, String, Vec<Detection>)>> {
+    pub(super) fn finish(&mut self) -> Result<Vec<(i64, String, MessageVerdict)>> {
         use std::io::Write;
         if self.messages.is_empty() {
             return Ok(vec![]);
         }
         let mut list = tempfile::NamedTempFile::new()?;
-        for (_, _, paths) in &self.messages {
+        for (_, _, paths, _) in &self.messages {
             for path in paths {
-                let name = path.to_str().context("Scanner path must be UTF-8")?;
-                anyhow::ensure!(!name.contains(['\r', '\n']), "Invalid scanner path");
-                writeln!(list, "{name}")?;
+                writeln!(list, "{}", scanner_path(path)?)?;
             }
         }
         let list = list.into_temp_path();
@@ -142,28 +196,38 @@ impl FileBatch<'_> {
             .stdin(Stdio::null())
             .output()?;
         anyhow::ensure!(
-            matches!(out.status.code(), Some(0 | 1)),
+            matches!(out.status.code(), Some(0 | 1 | 2)),
             "ClamAV scan failed"
         );
         let text = String::from_utf8(out.stdout)?;
         let mut lines = text.lines();
         let mut results = vec![];
-        for (id, hash, paths) in self.messages.drain(..) {
-            let mut hits = vec![];
+        let mut file_error = false;
+        for (id, hash, paths, failed) in self.messages.drain(..) {
+            let mut message = MessageVerdict {
+                failed,
+                ..Default::default()
+            };
             for (index, path) in paths.into_iter().enumerate() {
                 let result = lines
                     .next()
                     .and_then(|line| line.strip_prefix(&format!("{}: ", path.display())))
                     .context("Missing or mismatched ClamAV verdict")?;
-                if let Some(signature) = verdict(result)? {
-                    hits.push(Detection { index, signature });
-                }
+                file_error |= result.ends_with(" ERROR");
+                message.add(index, FileVerdict::from_scan(verdict(result)));
             }
-            results.push((id, hash, hits));
+            results.push((id, hash, message));
         }
+        // Exit 2 is only attributable to a file when we have an explicit
+        // error and a matching response for every path in the list.
+        let consistent = match out.status.code() {
+            Some(0) => results.iter().all(|r| r.2.hits.is_empty()),
+            Some(1) => results.iter().any(|r| !r.2.hits.is_empty()),
+            Some(2) => file_error,
+            _ => false,
+        };
         anyhow::ensure!(
-            lines.next().is_none()
-                && out.status.success() == results.iter().all(|r| r.2.is_empty()),
+            lines.next().is_none() && consistent,
             "Inconsistent ClamAV results"
         );
         Ok(results)
@@ -220,7 +284,7 @@ impl ScannerSession {
         Ok(Self { child, output })
     }
 
-    fn scan(&mut self, path: &Path) -> Result<Option<String>> {
+    fn scan(&mut self, path: &Path) -> Result<FileVerdict> {
         use std::io::Write;
         writeln!(
             self.child.stdin.as_mut().context("scanner input")?,
@@ -236,7 +300,7 @@ impl ScannerSession {
                 .trim_end()
                 .strip_prefix(&format!("{}: ", path.display()))
             {
-                return verdict(result);
+                return Ok(FileVerdict::from_scan(verdict(result)));
             }
             anyhow::ensure!(
                 !line.starts_with("ERROR") && !line.starts_with("WARNING"),
@@ -262,6 +326,7 @@ fn verdict(result: &str) -> Result<Option<String>> {
     Ok(Some(
         result
             .strip_suffix(" FOUND")
+            .filter(|name| !name.trim().is_empty())
             .with_context(|| format!("ClamAV returned no clean verdict: {result}"))?
             .into(),
     ))
@@ -295,7 +360,10 @@ while IFS= read -r path; do echo "$path: OK"; done < "$5"
         batch.push(2, "b", &msg)?;
         assert_eq!(
             batch.finish()?,
-            vec![(1, "a".into(), vec![]), (2, "b".into(), vec![])]
+            vec![
+                (1, "a".into(), MessageVerdict::default()),
+                (2, "b".into(), MessageVerdict::default())
+            ]
         );
         assert_eq!(
             std::fs::read_to_string(exe.with_extension("starts"))?,
@@ -311,11 +379,30 @@ exit 1
         batch.push(1, "a", &msg)?;
         let results = batch.finish()?;
         assert_eq!(
-            results[0].2,
+            results[0].2.hits,
             [Detection {
                 index: 0,
                 signature: "Test".into()
             }]
+        );
+        std::fs::write(
+            &exe,
+            r#"#!/bin/sh
+n=0
+while IFS= read -r path; do
+    n=$((n+1))
+    if [ "$n" = 2 ]; then echo "$path: scan failure ERROR"; else echo "$path: OK"; fi
+done < "$5"
+exit 2
+"#,
+        )?;
+        for id in 1..=3 {
+            batch.push(id, "digest", &msg)?;
+        }
+        let results = batch.finish()?;
+        assert_eq!(
+            results.iter().map(|r| r.2.failed).collect::<Vec<_>>(),
+            [false, true, false]
         );
         std::fs::write(&exe, "#!/bin/sh\necho 'wrong: OK'\n")?;
         batch.push(3, "c", &msg)?;
@@ -350,17 +437,17 @@ exit 1
         {
             let scanner = Scanner::Standalone(exe.clone());
             std::fs::write(&path, "clean")?;
-            assert_eq!(scanner.scan(&path, &mut None)?, None);
+            assert_eq!(scanner.scan(&path)?, None);
             std::fs::write(&path, "infected")?;
-            assert_eq!(scanner.scan(&path, &mut None)?.as_deref(), Some("Test"));
+            assert_eq!(scanner.scan(&path)?.as_deref(), Some("Test"));
             for failure in ["wrong file", "error"] {
                 std::fs::write(&path, failure)?;
-                assert!(scanner.scan(&path, &mut None).is_err());
+                assert!(scanner.scan(&path).is_err());
             }
         }
         assert!(
             Scanner::Standalone(dir.path().join("absent.exe"))
-                .scan(&path, &mut None)
+                .scan(&path)
                 .is_err()
         );
         let filters = super::super::Filters {

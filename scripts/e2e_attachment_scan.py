@@ -178,6 +178,10 @@ done
     run("check", "--message", "31@example.org", expect_success=False)
     assert "“31.bin”" in warning(31)
     save(31, False)
+    seed(32, b"fail", b"infected")
+    run("check", "--message", "32@example.org", expect_success=False)
+    assert "“32-2.bin”" in warning(32)
+    save(32, False)
     seed(8, b"one", b"fail")
     run("check", "--message", "8@example.org", expect_success=False)
     save(8, False)
@@ -331,6 +335,9 @@ while IFS= read -r file; do echo "$file: OK"; done
     # in console mode nor turn a partial result into a clean message.
     mode("auto")
     assert cached() == (None,)
+    seed(2500, b"next")
+    seed(2501, b"oversized")
+    config.write_text(config.read_text().replace("batch_messages=1", "batch_messages=3"))
     with socket.create_server(("127.0.0.1", 0)) as server:
         server.settimeout(5)
         conf = home / "clamd.conf"
@@ -349,9 +356,26 @@ while IFS= read -r file; do echo "$file: OK"; done
                     assert reader.read(4) == bytes(4)
                     if payload == b"first":
                         conn.sendall(b"2: stream: OK\0")
+            # Reject the second message for size. Both errors must leave
+            # the following file on a fresh connection with fresh request IDs.
+            for payload, reply in [(b"oversized", b"2: INSTREAM size limit exceeded. ERROR\0"),
+                                   (b"next", b"2: stream: OK\0")]:
+                conn, _ = server.accept()
+                conn.settimeout(5)
+                with conn, conn.makefile("rb") as reader:
+                    assert reader.read(17) == b"zIDSESSION\0zPING\0"
+                    conn.sendall(b"1: PONG\0")
+                    assert reader.read(10) == b"zINSTREAM\0"
+                    assert reader.read(4) == len(payload).to_bytes(4, "big")
+                    assert reader.read(len(payload)) == payload
+                    assert reader.read(4) == bytes(4)
+                    conn.sendall(reply)
             assert worker.wait(timeout=5) != 0
+            assert b"could not finish scanning 2 message" in worker.stderr.read()
     assert cached() is None and not calls.read_text()
-    print("Interrupted daemon scan left the message unchecked without console fallback.")
+    assert db.execute("SELECT signature FROM malware_scans WHERE digest=(SELECT sha256 FROM messages WHERE id=2501)").fetchone() is None
+    assert db.execute("SELECT signature FROM malware_scans WHERE digest=(SELECT sha256 FROM messages WHERE id=2500)").fetchone() == (None,)
+    print("Dropped and oversized streams stayed unchecked. The next message passed without console fallback.")
     if os.environ.get("THURN_TEST_CLAMAV"):
         import shutil
         del env["THURN_CLAMD_CONFIG"]

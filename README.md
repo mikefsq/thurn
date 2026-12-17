@@ -15,6 +15,22 @@ and images open in your usual viewers.
 
 [Privacy Statement](docs/PRIVACY.md) · [Terms of Service](docs/TERMS.md) · [License](LICENSE)
 
+## Running in the background on Linux
+
+Mail, Calendar and Contacts open in separate windows. By default Thurn quits
+when you close the last window. To keep syncing mail and receiving reminders,
+open **Account Settings → General → Reading and Writing → Background** and
+select **Keep Thurn running when all windows are closed**. You can also have
+Thurn start at login with its windows visible or hidden.
+
+On desktops with a system tray, click the Thurn icon to reopen Mail.
+The tray menu lists open windows by title, including message subjects.
+Enable **Show upcoming events in the tray menu** to see the next five events
+within 24 hours. Private events appear as **Private event**.
+
+You can always launch Thurn again to reopen Mail, even without a tray.
+Choose **Quit** to stop background sync and exit.
+
 ## Attachment scanning
 
 ClamAV is disabled by default. Under **Reading and Writing → Mail filters**,
@@ -45,6 +61,12 @@ cover all fully downloaded mail with attachments in that folder or account.
 **Scan** skips cached results. **Rescan** checks again even when the message
 is unchanged. Follow progress in **Activity** or choose **Cancel Scan** in the
 same menu. Completed results are retained.
+
+If an attachment fails to scan, Thurn continues with the remaining files
+and messages. **Activity** counts each affected message once. The message
+stays unchecked unless ClamAV found a threat, in which case it stays blocked.
+If Thurn loses its daemon connection, it reconnects before the next file.
+If it cannot reconnect, the scan stops.
 
 If ClamAV finds a threat, Thurn keeps the message readable and blocks all its
 attachments. The warning names each flagged file and its position in the message.

@@ -115,6 +115,8 @@ impl Gui {
     }
 
     pub(crate) fn refresh_reminders(self: &Rc<Self>) {
+        #[cfg(target_os = "linux")]
+        self.tray.refresh_events(self);
         let r = &self.reminders;
         if let Some(timer) = r.timer.take() {
             timer.remove();

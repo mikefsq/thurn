@@ -20,7 +20,7 @@ def desktop_exec(path):
     value = str(path).replace('%', '%%')
     for char in ('\\', '"', '`', '$'):
         value = value.replace(char, '\\' + char)
-    return '"' + value.replace('\\', '\\\\') + '" %U'
+    return '"' + value.replace('\\', '\\\\') + '"'
 
 
 def build():
@@ -172,7 +172,7 @@ def install(prefix, binaries, app_dir=None):
             files.append((cli, 'bin/thurn-cli', 0o755))
         else:
             desktop = (ROOT / 'packaging/dev.thurn.Mail.desktop').read_text()
-            desktop = desktop.replace('Exec=thurn %U', 'Exec=' + desktop_exec(prefix / 'bin/thurn'))
+            desktop = desktop.replace('Exec=thurn', 'Exec=' + desktop_exec(prefix / 'bin/thurn'))
             (stage / 'dev.thurn.Mail.desktop').write_text(desktop)
             files.extend([
                 (binaries['thurn'], 'bin/thurn', 0o755),

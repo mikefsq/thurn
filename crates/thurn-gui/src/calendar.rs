@@ -330,6 +330,35 @@ impl CalendarWin {
         self.gui().and_then(|g| Config::load_for_setup(&g.paths.config_file).ok())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn show_tray_event(self: &Rc<Self>, link: &crate::tray::EventLink) {
+        let Some(g) = self.gui() else { return };
+        // Resolve the current occurrence again in case it changed while the menu was open.
+        let start = self.tz.get().display(link.start);
+        let end = self.tz.get().display(link.start + SignedDuration::from_secs(1));
+        let event = self.calendar(link.calendar).and_then(|calendar| {
+            let objects = cal::lookup(&g.store, &[calendar], cal::Lookup::Uid(&link.uid)).ok()?;
+            cal::occurrences(&objects, start, end).into_iter()
+                .find(|o| o.uid == link.uid && o.start.instant == link.start)
+        });
+        if let Some(event) = event {
+            self.show_saved_event(&event);
+        } else {
+            self.status.set_text("This event has moved or is no longer available.");
+            g.tray.refresh_events(&g);
+        }
+    }
+
+    fn show_saved_event(self: &Rc<Self>, event: &Occurrence) {
+        if self.hidden.borrow_mut().remove(&event.calendar) { self.fill_side(); }
+        self.search.set_text("");
+        self.anchor.set(event.start.date());
+        if self.view.get() == View::Year { self.view.set(View::Day); }
+        self.redraw();
+        let rect = gtk::gdk::Rectangle::new(self.body.width() / 2, 40, 1, 1);
+        self.open(event, self.body.upcast_ref(), rect);
+    }
+
     /// Start a new event at the next whole hour today.
     pub(crate) fn new_event_now(self: &Rc<Self>) {
         let now = self.tz.get().now().datetime();
@@ -3266,13 +3295,7 @@ impl Gui {
             self.refresh_invitations();
             return;
         };
-        if win.hidden.borrow_mut().remove(&calendar) { win.fill_side(); }
-        win.search.set_text("");
-        win.anchor.set(event.start.date());
-        if win.view.get() == View::Year { win.view.set(View::Day); }
-        win.redraw();
-        let rect = gtk::gdk::Rectangle::new(win.body.width() / 2, 40, 1, 1);
-        win.open(&event, win.body.upcast_ref(), rect);
+        win.show_saved_event(&event);
     }
 
     pub(crate) fn calendar_window(self: &Rc<Self>) -> Rc<CalendarWin> {
@@ -3291,7 +3314,8 @@ impl Gui {
         let prefs = Config::load_for_setup(&self.paths.config_file).map(|c| c.calendar).unwrap_or_default();
         let tz_support = prefs.timezone_support;
         TWELVE.with(|t| t.set(prefs.twelve_hour()));
-        let window = gtk::Window::builder().title("Calendar — thurn").default_width(1180).default_height(800).transient_for(&self.window).build();
+        let window = gtk::Window::builder().title("Calendar — thurn").default_width(1180).default_height(800).build();
+        window.set_application(self.window.application().as_ref());
         let bar = gtk::CenterBox::new();
         let left = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let side_btn = gtk::ToggleButton::builder().label("Calendars").active(true).tooltip_text("Show or hide the calendar list").build();

@@ -1,23 +1,24 @@
 use super::*;
 
+pub(crate) fn find<T: IsA<gtk::Widget>>(w: &gtk::Widget, matches: &impl Fn(&T) -> bool) -> Option<T> {
+    if let Ok(t) = w.clone().downcast::<T>()
+        && matches(&t)
+    {
+        return Some(t);
+    }
+    let mut child = w.first_child();
+    while let Some(c) = child {
+        if let Some(t) = find(&c, matches) {
+            return Some(t);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 #[test]
 #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
 fn local_collection_dialogs_without_mail() -> anyhow::Result<()> {
-    fn find<T: IsA<gtk::Widget>>(w: &gtk::Widget, matches: &impl Fn(&T) -> bool) -> Option<T> {
-        if let Ok(t) = w.clone().downcast::<T>()
-            && matches(&t)
-        {
-            return Some(t);
-        }
-        let mut child = w.first_child();
-        while let Some(c) = child {
-            if let Some(t) = find(&c, matches) {
-                return Some(t);
-            }
-            child = c.next_sibling();
-        }
-        None
-    }
     fn window(title: &str) -> gtk::Widget {
         gtk::Window::list_toplevels()
             .into_iter()

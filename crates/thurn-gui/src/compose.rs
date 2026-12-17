@@ -40,6 +40,7 @@ pub struct Compose {
     toggle: gtk::Button,
     pristine: RefCell<String>,
     submitting: Cell<bool>,
+    confirming_close: Cell<bool>,
     /// Address suggestions for To, Cc and Bcc.
     completion: Rc<crate::complete::AddressCompletion>,
 }
@@ -255,7 +256,7 @@ impl Compose {
             message,
             toggle,
             pristine: RefCell::new(String::new()),
-            submitting: Cell::new(false),
+            submitting: Cell::new(false), confirming_close: Cell::new(false),
             completion,
         });
         c.richen_signature();
@@ -405,6 +406,7 @@ impl Compose {
                 c.forget();
                 return glib::Propagation::Proceed;
             }
+            if c.confirming_close.replace(true) { return glib::Propagation::Stop; }
             let ask = gtk::AlertDialog::builder()
                 .message("Discard this message?")
                 .detail("This draft is unsaved.")
@@ -415,13 +417,19 @@ impl Compose {
             let w2 = Rc::downgrade(&c);
             ask.choose(Some(win), gio::Cancellable::NONE, move |res| {
                 let Some(c) = w2.upgrade() else { return };
+                c.confirming_close.set(false);
+                let gui = c.gui.upgrade();
                 match res {
                     Ok(1) => c.postpone(),
                     Ok(2) => {
-                        *c.pristine.borrow_mut() = String::new();
-                        c.window.close();
+                        c.done();
+                        if let Some(g) = gui && g.quit_after_compose.replace(false) { g.request_quit(); }
                     }
-                    _ => {}
+                    _ => if let Some(g) = gui {
+                        g.quit_after_compose.set(false);
+                        g.restart_requested.set(false);
+                        g.archive_request.take();
+                    }
                 }
             });
             glib::Propagation::Stop
@@ -1006,7 +1014,7 @@ impl Compose {
                 Ok(message) => {
                     g.set_status(&message, false);
                     editor.done();
-                    if g.quit_after_compose.replace(false) { g.window.close(); }
+                    if g.quit_after_compose.replace(false) { g.request_quit(); }
                 }
                 Err(error) => {
                     g.quit_after_compose.set(false);

@@ -339,6 +339,11 @@ pub struct ViewPrefs {
     pub notify: bool,
     /// Show the All Inboxes unread count on the application icon.
     pub unread_badge: bool,
+    /// Keep syncing and delivering reminders after the last window closes.
+    pub background: bool,
+    pub start_at_login: bool,
+    pub start_hidden: bool,
+    pub tray_events: bool,
     /// Message lines per wheel step. Accepts fractional values. Unset uses the default
     /// step.
     pub message_scroll_lines: Option<f64>,
@@ -356,7 +361,8 @@ fn yes() -> bool {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { default: DefaultView::Clean, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true }
+        ViewPrefs { default: DefaultView::Clean, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true,
+            background: false, start_at_login: false, start_hidden: false, tray_events: false }
     }
 }
 

@@ -36,8 +36,6 @@ impl MessageWindow {
     fn open_with(gui: &Rc<Gui>, row: Row, conversation: bool, follow_selection: bool) {
         let window = gtk::Window::builder().title(&row.subject).default_width(900).default_height(800).build();
         window.set_application(gui.window.application().as_ref());
-        window.set_transient_for(Some(&gui.window));
-        window.set_destroy_with_parent(true);
         let preview = preview::Preview::standalone();
         #[cfg(has_html_view)]
         let html = {

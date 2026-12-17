@@ -4,6 +4,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod addressbook;
+mod background;
+#[cfg(target_os = "linux")]
+mod tray;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod badge;
 #[cfg(target_os = "macos")]
@@ -402,6 +405,9 @@ struct Gui {
     notification_pending: Cell<bool>,
     #[cfg(unix)]
     badge: Rc<badge::Badge>,
+    #[cfg(target_os = "linux")]
+    tray: tray::Tray,
+    quitting: Cell<bool>,
     launched: i64,
     synced_inboxes: Vec<i64>,
     /// Negative IDs identify .eml files opened outside the store.
@@ -1195,6 +1201,7 @@ impl Gui {
     }
 
     fn show_selected(&self, refresh: bool) {
+        if !self.window.is_visible() { return; }
         let Some(row) = self.list.preview_selection() else {
             if std::env::var_os("THURN_TRACE_SELECTION").is_some() {
                 eprintln!("show_selected: nothing ({} selected)\n{}", self.list.selection.selection().size(), std::backtrace::Backtrace::force_capture());
@@ -1937,7 +1944,7 @@ impl Gui {
     /// Wait for this process to exit before starting the replacement sync engines.
     fn restart(&self) {
         self.restart_requested.set(true);
-        self.window.close();
+        self.request_quit();
     }
 
     fn launch_replacement(&self) -> std::io::Result<()> {
@@ -2500,12 +2507,19 @@ fn menus(app: &gtk::Application) {
     menus::build(app);
 }
 
-fn build(
+#[cfg(test)]
+fn build(app: &gtk::Application, screenshot: Option<std::path::PathBuf>, demo: Option<std::path::PathBuf>,
+         demo_settings: Option<std::path::PathBuf>, archive: Option<anyhow::Result<String>>) -> anyhow::Result<()> {
+    build_ui(app, screenshot, demo, demo_settings, archive, true)
+}
+
+fn build_ui(
     app: &gtk::Application,
     screenshot: Option<std::path::PathBuf>,
     demo: Option<std::path::PathBuf>,
     demo_settings: Option<std::path::PathBuf>,
     archive: Option<anyhow::Result<String>>,
+    show_mail: bool,
 ) -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     let cfg = Config::load_for_setup(&paths.config_file)?;
@@ -2755,6 +2769,9 @@ fn build(
         launched, synced_inboxes, notification_pending: Cell::new(false),
         #[cfg(unix)]
         badge: badge::Badge::new(app),
+        #[cfg(target_os = "linux")]
+        tray: Default::default(),
+        quitting: Cell::new(false),
         files: RefCell::new(Default::default()),
         seq: Cell::new(0),
         zoom: Cell::new(st.zoom),
@@ -3396,52 +3413,14 @@ fn build(
     });
     window.add_action(&a);
     menus::install(&gui, app);
-    let quit = gio::SimpleAction::new("quit", None);
-    let w = window.clone();
-    quit.connect_activate(move |_, _| w.close());
-    app.add_action(&quit);
-
-    let g = Rc::downgrade(&gui);
-    window.connect_close_request(move |_| {
-        if let Some(g) = g.upgrade() {
-            if g.engine.applying.get() {
-                g.set_status("Wait for settings to finish applying before quitting.", false);
-                return glib::Propagation::Stop;
-            }
-            g.flush_sends(true);
-            if g.composers.borrow().iter().any(|c| c.busy()) {
-                g.quit_after_compose.set(true);
-                g.set_status("Waiting for the compose operation to finish…", false);
-                return glib::Propagation::Stop;
-            }
-            g.save_state();
-            // Give open composers a chance to confirm unsaved changes.
-            let open: Vec<Rc<compose::Compose>> = g.composers.borrow().clone();
-            for c in open {
-                c.close();
-            }
-            if !g.composers.borrow().is_empty() {
-                g.restart_requested.set(false);
-                g.archive_request.take();
-                return glib::Propagation::Stop;
-            }
-            if g.restart_requested.replace(false) {
-                if let Err(e) = g.launch_replacement() {
-                    g.set_status(&format!("Could not restart: {e}"), true);
-                    return glib::Propagation::Stop;
-                }
-                let settings = g.settings.borrow().clone();
-                if let Some(s) = settings {
-                    s.close();
-                }
-            }
-            g.cancel_scan();
-        }
-        glib::Propagation::Proceed
-    });
+    gui.install_lifetime(app);
 
     gui.wake_at(Instant::now() + Duration::from_millis(100));
-    window.present();
+    let first_run = gui.cfg().accounts.is_empty() && gui.cfg().dav.is_empty()
+        && gui.cfg().local.is_empty() && !thurn_core::store::local_pim::has_collections(&gui.store)?;
+    if show_mail || archive.is_some() || first_run {
+        window.present();
+    }
     #[cfg(target_os = "macos")]
     if let Some(renderer) = window.renderer() {
         log::info!("GTK renderer: {}", renderer.type_().name());
@@ -3454,8 +3433,7 @@ fn build(
         };
         gtk::AlertDialog::builder().message(title).detail(detail).build().show(Some(&window));
     }
-    if gui.cfg().accounts.is_empty() && gui.cfg().dav.is_empty() && gui.cfg().local.is_empty()
-        && !thurn_core::store::local_pim::has_collections(&gui.store)? {
+    if first_run {
         let g = gui.clone();
         glib::idle_add_local_once(move || {
             settings::Settings::open(&g);
@@ -4005,7 +3983,7 @@ fn register() -> std::io::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let file = dir.join("dev.thurn.Mail.desktop");
     let desktop = include_str!("../../../packaging/dev.thurn.Mail.desktop")
-        .replace("Exec=thurn %U", &format!("Exec=\"{}\" %U", exe.display()));
+        .replace("Exec=thurn ", &format!("Exec={} ", background::desktop_exec(&exe)?));
     std::fs::write(&file, desktop)?;
     println!("Installed {}", icon.display());
     let _ = std::process::Command::new("update-desktop-database").arg(&dir).status();
@@ -4128,7 +4106,10 @@ fn main() -> glib::ExitCode {
     // separately.
     let dev = screenshot.is_some() || demo.is_some() || demo_settings.is_some() || args.iter().any(|a| a.starts_with("--demo"));
     let flags = if dev { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::HANDLES_OPEN };
+    #[cfg(target_os = "linux")]
+    let flags = if dev { flags } else { flags | gio::ApplicationFlags::HANDLES_COMMAND_LINE };
     let app = gtk::Application::builder().application_id("dev.thurn.Mail").flags(flags).build();
+    let launches = background::launches(&app);
     #[cfg(target_os = "macos")]
     if !dev {
         macos::init_notifications();
@@ -4140,8 +4121,15 @@ fn main() -> glib::ExitCode {
             if GUI.with(|g| g.borrow().is_some()) {
                 return true;
             }
-            match build(app, screenshot.clone(), demo.clone(), demo_settings.clone(), archive) {
-                Ok(()) => true,
+            let queued = launches.take();
+            let show = queued.is_empty();
+            match build_ui(app, screenshot.clone(), demo.clone(), demo_settings.clone(), archive, show) {
+                Ok(()) => {
+                    if let Some(gui) = GUI.with(|g| g.borrow().clone()) {
+                        for action in queued { gui.launch(action); }
+                    }
+                    true
+                }
                 Err(e) => {
                     eprintln!("thurn: {e:#}");
                     log::error!("{e:#}");
@@ -4266,10 +4254,11 @@ fn main() -> glib::ExitCode {
             }
         }
     });
-    // Forward only URI and file arguments to GTK.
+    // Forward file arguments and known desktop actions to the primary instance.
     let mut pass = vec![args[0].clone()];
     if !dev {
-        pass.extend(args[1..].iter().filter(|a| !a.starts_with("--")).cloned());
+        pass.extend(args[1..].iter().filter(|a| !a.starts_with("--")
+            || background::Action::parse(a).is_some()).cloned());
     }
     app.run_with_args(&pass)
 }
