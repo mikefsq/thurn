@@ -14,13 +14,14 @@
 //! has:attachment
 //! in:INBOX  in:proofs      folder (full name, last part, or role: inbox, sent…)
 //! account:work
-//! after:2026-01-01 before:2026-06   newer:30d older:1y
+//! after:2026-01-01 before:2026-06 on:2026-05-04  local dates
+//! newer:30d older:1y
 //! larger:5M smaller:100K
 //! ```
 
 use crate::config::{parse_size, parse_window, Window};
 use anyhow::{Result, bail};
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 
 /// Parsed filters and full-text expressions for SQL generation.
 #[derive(Debug, Default, PartialEq)]
@@ -39,31 +40,18 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
-fn date(s: &str) -> Result<i64> {
-    let parts: Vec<&str> = s.split('-').collect();
-    let (y, m, d) = match parts.as_slice() {
-        [y] => (y.parse()?, 1, 1),
-        [y, m] => (y.parse()?, m.parse()?, 1),
-        [y, m, d] => (y.parse()?, m.parse()?, d.parse()?),
+/// Resolve both ends at local midnight. A civil day can be 23 or 25 hours.
+fn date(s: &str, zone: &TimeZone, end: bool) -> Result<i64> {
+    let parts: Vec<_> = s.split('-').collect();
+    let (y, m, d, period) = match parts.as_slice() {
+        [y] => (y.parse()?, 1, 1, 1.year()),
+        [y, m] => (y.parse()?, m.parse()?, 1, 1.month()),
+        [y, m, d] => (y.parse()?, m.parse()?, d.parse()?, 1.day()),
         _ => bail!("bad date {s:?} (use YYYY, YYYY-MM or YYYY-MM-DD)"),
     };
     let day = Date::new(y, m, d).map_err(|_| anyhow::anyhow!("bad date {s:?}"))?;
-    Ok(TimeZone::UTC.to_timestamp(day.at(0, 0, 0, 0))?.as_second())
-}
-
-/// Interpret a partial end date through the end of its specified period.
-fn date_end(s: &str) -> Result<i64> {
-    let start = date(s)?;
-    let next = match s.split('-').count() {
-        1 => date(&format!("{}", s.parse::<i32>()? + 1))?,
-        2 => {
-            let (y, m) = s.split_once('-').unwrap();
-            let (y, m): (i32, u32) = (y.parse()?, m.parse()?);
-            if m == 12 { date(&format!("{}-01", y + 1))? } else { date(&format!("{y}-{:02}", m + 1))? }
-        }
-        _ => start + 86400,
-    };
-    Ok(next)
+    let day = if end { day.checked_add(period)? } else { day };
+    Ok(zone.to_timestamp(day.at(0, 0, 0, 0))?.as_second())
 }
 
 fn ago(s: &str) -> Result<i64> {
@@ -109,6 +97,10 @@ pub fn needs_body(q: &str) -> bool {
 }
 
 pub fn parse(q: &str) -> Result<Query> {
+    parse_in(q, &TimeZone::system())
+}
+
+fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
     let mut words: Vec<String> = vec![];
     let mut subs: Vec<String> = vec![];
     let mut q_out = Query::default();
@@ -172,11 +164,13 @@ pub fn parse(q: &str) -> Result<Query> {
             Some("account") => q_out.conditions.push(cond("f.account = ?", vec![val])),
             // Stored tag searches use server keywords resolved from configured names.
             Some("tag") => q_out.conditions.push(cond("(' ' || m.keywords || ' ') LIKE '% ' || ? || ' %'", vec![val])),
-            Some("after") => q_out.conditions.push(cond("m.date >= ?", vec![date(&val)?.to_string()])),
-            Some("before") => q_out.conditions.push(cond("m.date < ?", vec![date(&val)?.to_string()])),
-            Some("on") => {
-                q_out.conditions.push(cond("m.date >= ?", vec![date(&val)?.to_string()]));
-                q_out.conditions.push(cond("m.date < ?", vec![date_end(&val)?.to_string()]));
+            Some(k @ ("after" | "before" | "on")) => {
+                if k != "before" {
+                    q_out.conditions.push(cond("m.date >= ?", vec![date(&val, zone, false)?.to_string()]));
+                }
+                if k != "after" {
+                    q_out.conditions.push(cond("m.date < ?", vec![date(&val, zone, k == "on")?.to_string()]));
+                }
             }
             Some("newer") => q_out.conditions.push(cond("m.date >= ?", vec![ago(&val)?.to_string()])),
             Some("older") => q_out.conditions.push(cond("m.date < ?", vec![ago(&val)?.to_string()])),
@@ -311,6 +305,34 @@ mod tests {
     }
 
     #[test]
+    fn date_filters_use_local_days() {
+        let zone = TimeZone::fixed(jiff::tz::offset(-8));
+        let q = parse_in("on:2026-12-17", &zone).unwrap();
+        assert_eq!(q, parse_in("after:2026-12-17 before:2026-12-18", &zone).unwrap());
+        let start = "2026-12-17T08:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        let end = "2026-12-18T08:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        assert_eq!(q.conditions, [
+            ("m.date >= ?".into(), vec![start.to_string()]),
+            ("m.date < ?".into(), vec![end.to_string()]),
+        ]);
+    }
+
+    #[test]
+    fn date_filters_cross_dst_and_period_boundaries() -> Result<()> {
+        let zone = TimeZone::posix("PST8PDT,M3.2.0,M11.1.0")?;
+        for (day, hours) in [("2026-03-08", 23), ("2026-11-01", 25)] {
+            let q = parse_in(&format!("on:{day}"), &zone)?;
+            let bound = |i: usize| q.conditions[i].1[0].parse::<i64>().unwrap();
+            assert_eq!(bound(1) - bound(0), hours * 3600);
+        }
+        for (period, next) in [("2026", "2027"), ("2026-12", "2027-01"), ("2024-02", "2024-03-01")] {
+            assert_eq!(parse_in(&format!("on:{period}"), &zone)?,
+                       parse_in(&format!("after:{period} before:{next}"), &zone)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parses() {
         let q = parse("budget \"quarterly report\" from:alice is:unread has:attachment filename:pdf in:inbox after:2026-01 larger:1M re").unwrap();
         assert_eq!(q.words, ["\"budget\"", "\"quarterly report\"", "\"re\"*"]);
@@ -321,6 +343,6 @@ mod tests {
         assert!(parse("is:bogus").is_err());
         assert!(parse("after:2026-13").is_err());
         assert_eq!(parse("meeting 10:30").unwrap().words, ["\"meeting\"*", "\"10:30\""]);
-        assert_eq!(date_end("2026-12").unwrap(), date("2027-01").unwrap());
+        assert_eq!(date("2026-12", &TimeZone::UTC, true).unwrap(), date("2027-01", &TimeZone::UTC, false).unwrap());
     }
 }

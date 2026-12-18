@@ -122,6 +122,7 @@ impl Bar {
     /// Thumb start row (relative to the track) and length.
     fn thumb(&self) -> (u16, u16) {
         let h = self.track.height as usize;
+        if h == 0 { return (0, 0); }
         let len = (h * self.view / self.total.max(1)).clamp(1, h);
         let room = self.total.saturating_sub(self.view).max(1);
         let start = (h - len) * self.offset.min(room) / room;
@@ -130,6 +131,7 @@ impl Bar {
 
     /// The offset that puts the thumb's top at row `y` (dragging).
     fn offset_at(&self, y: u16) -> usize {
+        if self.track.height == 0 { return self.offset; }
         let (_, len) = self.thumb();
         let span = (self.track.height - len).max(1) as usize;
         let rel = (y.saturating_sub(self.track.y) as usize).min(span);
@@ -154,19 +156,37 @@ impl Bar {
 
 /// Rows a paragraph takes when wrapped to `width` (for the preview's bar).
 fn wrapped_rows(lines: &[Line], width: u16) -> usize {
-    let w = width.max(1) as usize;
-    lines.iter().map(|l| l.width().div_ceil(w).max(1)).sum()
+    Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false }).line_count(width.max(1))
 }
 
-fn term_init() -> ratatui::DefaultTerminal {
-    let t = ratatui::init();
-    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
-    t
+fn max_scroll(rows: usize, height: u16) -> u16 {
+    rows.saturating_sub(height as usize).min(u16::MAX as usize) as u16
+}
+
+// Only the thread that entered the TUI owns the terminal. A worker panic or
+// a panic while suspended in the editor must not switch the user's screen.
+thread_local! { static TERM_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+fn term_init() -> Result<ratatui::DefaultTerminal> {
+    use ratatui::crossterm::{execute, terminal};
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| { term_restore(); previous(info); }));
+    });
+    terminal::enable_raw_mode()?;
+    TERM_ACTIVE.set(true);
+    let mut out = std::io::stdout();
+    let result = execute!(out, terminal::EnterAlternateScreen, event::EnableMouseCapture)
+        .and_then(|()| ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(out)));
+    Ok(result.inspect_err(|_| term_restore())?)
 }
 
 fn term_restore() {
-    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableMouseCapture);
-    ratatui::restore();
+    if TERM_ACTIVE.replace(false) {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), event::DisableMouseCapture, ratatui::crossterm::cursor::Show);
+        let _ = ratatui::try_restore();
+    }
 }
 
 /// One line of the message list (threads may fold into one line).
@@ -284,6 +304,7 @@ struct Preview {
     unknown_keys: Vec<String>,
     /// Rows the text takes on screen, wrapped (set when drawn).
     rows: usize,
+    rows_width: u16,
     links: Vec<thurn_render::Link>,
     /// Rewrap when the pane width differs from the previous layout.
     width: u16,
@@ -379,15 +400,14 @@ struct App {
     preview_h: u16,
 }
 
-pub fn run(cfg: Config, paths: Paths) -> Result<()> {
+fn new_app(cfg: Config, paths: Paths) -> Result<App> {
     let (tx, rx) = mpsc::channel();
-    let engine = Engine::start(&cfg, &paths, tx, false)?;
-    #[cfg(unix)]
-    thurn_core::store::privacy::upgrade_in_background(&paths);
+    let store = Store::open(&paths)?;
+    let engine = Engine::start_with_store(&cfg, &paths, tx, false, &store)?;
     let setup = cfg.accounts.is_empty() && cfg.dav.is_empty() && cfg.local.is_empty();
     let notice = thurn_core::filters::Filters::detect(&cfg, &paths).startup_notice(&cfg);
-    let mut app = App {
-        store: Store::open(&paths)?,
+    Ok(App {
+        store,
         cfg,
         engine,
         folders: vec![],
@@ -419,7 +439,7 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
         checks_dirty: Default::default(),
         unlock: None,
         fetch_keys: None,
-        paths: paths.clone(),
+        paths,
         rx,
         accounts: setup.then_some(0),
         account_action: None,
@@ -435,22 +455,34 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
         status: notice.unwrap_or_else(|| "starting sync…".into()),
         list_h: 20,
         preview_h: 20,
-    };
-    app.reload_folders()?;
+    })
+}
+
+pub fn run(cfg: Config, paths: Paths) -> Result<()> {
+    let mut app = new_app(cfg, paths)?;
+    #[cfg(unix)]
+    thurn_core::store::privacy::upgrade_in_background(&app.paths);
+    app.soft(App::reload_folders);
     app.load_ui_state();
     app.contacts.reload(&app.paths);
     let dirty = app.checks_dirty.clone();
     let checks = thurn_core::checks::start_background(app.contacts.clone(), &app.paths, move || dirty.store(true, std::sync::atomic::Ordering::Relaxed));
-    app.reload_rows()?;
-    app.select(0)?;
+    app.soft(|a| { a.reload_rows()?; a.select(0) });
 
-    let mut term = term_init();
+    let mut term = term_init()?;
     let res = app.event_loop(&mut term, &checks);
     term_restore();
     res
 }
 
 impl App {
+    fn soft<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Option<T> {
+        work(self).map_err(|e| {
+            log::warn!("tui: {e:#}");
+            (self.status, self.error) = (format!("{e:#}"), true);
+        }).ok()
+    }
+
     fn event_loop(&mut self, term: &mut ratatui::DefaultTerminal, checks: &thurn_core::checks::Background) -> Result<()> {
         let mut last_reload = Instant::now();
         let (mut dirty_folders, mut dirty_rows) = (false, false);
@@ -458,13 +490,13 @@ impl App {
             term.draw(|f| self.draw(f))?;
             // Rewrap the preview after the pane width changes.
             if self.preview.as_ref().is_some_and(|p| p.width != self.preview_w.max(20)) && self.composer.is_none() {
-                self.show_preview(true)?;
+                self.soft(|a| a.show_preview(true));
                 continue;
             }
             if event::poll(Duration::from_millis(150))? {
                 match event::read()? {
-                    TermEvent::Key(k) if k.kind == KeyEventKind::Press && !self.on_key(k)? => return Ok(()),
-                    TermEvent::Mouse(m) => self.on_mouse(m)?,
+                    TermEvent::Key(k) if k.kind == KeyEventKind::Press && self.soft(|a| a.on_key(k)) == Some(false) => return Ok(()),
+                    TermEvent::Mouse(m) => { self.soft(|a| a.on_mouse(m)); }
                     _ => {}
                 }
             }
@@ -482,7 +514,7 @@ impl App {
                 if let Some(e) = p.take_editor() {
                     term_restore();
                     let result = crate::compose_ui::edit_contact(&self.paths, &e.card);
-                    *term = term_init();
+                    *term = term_init()?;
                     p.edited(e, result);
                 }
             }
@@ -496,7 +528,7 @@ impl App {
                     d.apply_text(&self.cfg, &edited)?;
                     Ok(d)
                 })();
-                *term = term_init();
+                *term = term_init()?;
                 match result {
                     Ok(d) => c.reload(d),
                     Err(e) => c.say(format!("{e:#}"), true),
@@ -506,7 +538,7 @@ impl App {
                 term_restore();
                 println!("Signing — GnuPG may ask for your passphrase…");
                 let unlocked = thurn_core::crypto::unlock(&d.security, &d.from.email);
-                *term = term_init();
+                *term = term_init()?;
                 match unlocked {
                     Ok(()) => self.send_now(d),
                     Err(e) => {
@@ -522,9 +554,9 @@ impl App {
                 if let Ok(Some(raw)) = self.store.load_body(id) {
                     let _ = thurn_core::crypto::open(&raw);  // GnuPG's agent caches the passphrase between operations.
                 }
-                *term = term_init();
+                *term = term_init()?;
                 self.status.clear();
-                self.show_preview(true)?;
+                self.soft(|a| a.show_preview(true));
             }
             if let Some(keys) = self.fetch_keys.take() {
                 term_restore();
@@ -547,8 +579,8 @@ impl App {
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                     let _ = std::io::stdin().read_line(&mut String::new());
                 }
-                *term = term_init();
-                self.show_preview(true)?;
+                *term = term_init()?;
+                self.soft(|a| a.show_preview(true));
             }
             if let Some(action) = self.account_action.take() {
                 term_restore();
@@ -561,7 +593,7 @@ impl App {
                 print!("Press Enter to return to thurn ");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 let _ = std::io::stdin().read_line(&mut String::new());
-                *term = term_init();
+                *term = term_init()?;
                 if (changed || stopped)
                     && let Err(e) = self.restart() {
                         (self.status, self.error) = (format!("{e:#}"), true);
@@ -627,41 +659,11 @@ impl App {
                     Event::Folders => dirty_folders = true,
                     Event::Changed(fid) => {
                         dirty_folders = true;
-                        dirty_rows |= self.query.is_none() && self.view_folders().contains(&fid);
+                        dirty_rows |= self.query.is_none() && self.view_folders(self.view).contains(&fid);
                     }
-                    Event::Body(id) => {
-                        if self.preview.as_ref().is_some_and(|p| p.id == id) {
-                            self.show_preview(true)?;
-                        }
-                        if let Some(Overlay::Attach { id: oid, items, sel }) = &mut self.overlay
-                            && *oid == id
-                            && let Some(raw) = self.store.load_body(id)?
-                        {
-                            let updated = thurn_core::attachments::list(&raw);
-                            if let Some(pos) = attachment_position(items, *sel, &updated) {
-                                *items = updated;
-                                *sel = pos;
-                                self.status = "Attachments downloaded.".into();
-                            } else {
-                                self.overlay = None;
-                                self.status = "Attachment list changed. Reopen it to select a file.".into();
-                            }
-                        }
-                    }
+                    Event::Body(id) => { self.soft(|a| a.body_ready(id)); }
+                    Event::Found(ids) => { self.soft(|a| a.merge_found(ids)); }
                     Event::Done(_) => {}
-                    Event::Found(ids) => {
-                        if let Some(q) = self.query.clone() {
-                            let known: HashSet<i64> = self.rows.iter().map(|r| r.id).collect();
-                            let extra: Vec<i64> = ids.into_iter().filter(|i| !known.contains(i)).collect();
-                            if !extra.is_empty() {
-                                let keep = self.cur().map(|r| r.id);
-                                let more = self.store.search_in(&self.cfg.resolve_search(&q), Some(&self.search_folders()), Some(&extra), SEARCH_LIMIT)?;
-                                self.rows.extend(more);
-                                self.rows.sort_by(|a, b| b.date.cmp(&a.date));
-                                self.rebuild_lines(keep);
-                            }
-                        }
-                    }
                 }
             }
             // Throttle list redraws to twice a second during sync and check-result refreshes to
@@ -670,12 +672,8 @@ impl App {
                 dirty_rows = true;
             }
             if (dirty_folders || dirty_rows) && last_reload.elapsed() > Duration::from_millis(500) {
-                if dirty_folders {
-                    self.reload_folders()?;
-                }
-                if dirty_rows {
-                    self.reload_rows()?;
-                }
+                if dirty_folders { self.soft(Self::reload_folders); }
+                if dirty_rows { self.soft(Self::reload_rows); }
                 (dirty_folders, dirty_rows) = (false, false);
                 last_reload = Instant::now();
             }
@@ -683,13 +681,46 @@ impl App {
         }
     }
 
+    fn body_ready(&mut self, id: i64) -> Result<()> {
+        if self.cur().is_some_and(|r| r.id == id) {
+            self.show_preview(true)?;
+        }
+        if let Some(Overlay::Attach { id: oid, items, sel }) = &mut self.overlay
+            && *oid == id
+            && let Some(raw) = self.store.load_body(id)?
+        {
+            let updated = thurn_core::attachments::list(&raw);
+            if let Some(pos) = attachment_position(items, *sel, &updated) {
+                *items = updated;
+                *sel = pos;
+                self.status = "Attachments downloaded.".into();
+            } else {
+                self.overlay = None;
+                self.status = "Attachment list changed. Reopen it to select a file.".into();
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_found(&mut self, mut ids: Vec<i64>) -> Result<()> {
+        let Some(q) = &self.query else { return Ok(()) };
+        let mut known: HashSet<_> = self.rows.iter().map(|r| r.id).collect();
+        ids.retain(|id| known.insert(*id));
+        if !ids.is_empty() {
+            let keep = self.cur().map(|r| r.id);
+            self.rows.extend(self.store.search_in(&self.cfg.resolve_search(q), Some(&self.search_folders()), Some(&ids), SEARCH_LIMIT)?);
+            self.apply_sort();
+            self.rebuild_lines(keep);
+        }
+        Ok(())
+    }
 
     fn search_folders(&self) -> Vec<i64> {
         self.folders.iter().map(|f| f.id).collect()
     }
 
-    fn view_folders(&self) -> Vec<i64> {
-        match self.view {
+    fn view_folders(&self, view: View) -> Vec<i64> {
+        match view {
             View::AllInboxes => {
                 self.folders.iter().filter(|f| f.special.as_deref() == Some("inbox")).map(|f| f.id).collect()
             }
@@ -711,18 +742,23 @@ impl App {
     }
 
     fn reload_rows(&mut self) -> Result<()> {
-        let keep = self.cur().map(|r| r.id);
-        self.rows = match &self.query {
-            // Keep the previous view usable after an invalid search.
-            Some(q) => match self.store.search(&self.cfg.resolve_search(q), Some(&self.search_folders()), SEARCH_LIMIT) {
-                Ok(rows) => rows,
-                Err(e) => {
-                    (self.status, self.error) = (format!("search: {e:#}"), true);
-                    vec![]
-                }
-            },
-            None => self.store.list(&self.view_folders())?,
+        self.load_view(self.view, self.query.clone(), false)
+    }
+
+    fn load_view(&mut self, view: View, query: Option<String>, reset: bool) -> Result<()> {
+        // Commit the view and its rows together, so a failed lookup leaves the old list usable.
+        let rows = match &query {
+            Some(q) => self.store.search(&self.cfg.resolve_search(q), Some(&self.search_folders()), SEARCH_LIMIT)?,
+            None => self.store.list(&self.view_folders(view))?,
         };
+        (self.view, self.query) = (view, query);
+        let keep = if reset {
+            (self.sel, self.top) = (0, 0);
+            None
+        } else {
+            self.cur().map(|r| r.id)
+        };
+        self.rows = rows;
         self.apply_sort();
         self.rebuild_lines(keep);
         Ok(())
@@ -1160,12 +1196,12 @@ impl App {
 
     /// Show the selected message, asking the engine for the body if needed.
     fn show_preview(&mut self, refresh: bool) -> Result<()> {
-        let Some(row) = self.cur().cloned() else { return Ok(()) };
+        let Some(row) = self.cur().cloned() else { self.preview = None; return Ok(()) };
         let same = self.preview.as_ref().is_some_and(|p| p.id == row.id);
         if same && !refresh {
             return Ok(());
         }
-        let raw = self.store.load_body(row.id)?;
+        let raw = self.store.load_body(row.id).inspect_err(|_| self.preview = None)?;
         if raw.is_none()
             && let Some(acct) = self.account_of(row.folder_id)
         {
@@ -1232,6 +1268,7 @@ impl App {
             locked,
             unknown_keys,
             rows: 0,
+            rows_width: 0,
             links: body.rendered.links,
             width,
             decrypted,
@@ -1383,9 +1420,7 @@ impl App {
                 KeyCode::Enter => {
                     let q = std::mem::take(input);
                     self.input = None;
-                    self.query = (!q.trim().is_empty()).then_some(q);
-                    self.sel = 0;
-                    self.reload_rows()?;
+                    self.load_view(self.view, (!q.trim().is_empty()).then_some(q), true)?;
                     self.select(0)?;
                     self.focus = Focus::List;
                 }
@@ -1509,8 +1544,8 @@ impl App {
         }
         self.rebuild_lines(None);
         self.preview = None;
-        let _ = self.show_preview(false);
         self.status = "working…".into();
+        self.soft(|a| a.show_preview(false));
     }
 
     fn confirm_delete(&mut self) {
@@ -1897,12 +1932,8 @@ impl App {
                 if node.has_children && self.collapsed.contains(&node.key) {
                     self.toggle_node();
                 } else if node.key.is_empty() || node.folder.is_some() {
-                    self.view = node.folder.map_or(View::AllInboxes, View::Folder);
+                    self.load_view(node.folder.map_or(View::AllInboxes, View::Folder), None, true)?;
                     self.save_ui_state();
-                    self.query = None;
-                    self.sel = 0;
-                    self.top = 0;
-                    self.reload_rows()?;
                     self.select(0)?;
                     if k.code == KeyCode::Enter {
                         self.focus = Focus::List;
@@ -1943,8 +1974,7 @@ impl App {
             KeyCode::Char('u') => self.toggle_flag(store::SEEN),
             KeyCode::Char('s') => self.toggle_flag(store::FLAGGED),
             KeyCode::Esc if self.query.is_some() => {
-                self.query = None;
-                self.reload_rows()?;
+                self.load_view(self.view, None, false)?;
                 self.select(self.sel)?;
             }
             _ => {}
@@ -1974,8 +2004,7 @@ impl App {
         if let Some(p) = &mut self.preview {
             // Clamp scrolling to the final screenful after layout.
             let rows = if p.rows > 0 { p.rows } else { p.lines.len() };
-            let max = rows.saturating_sub(self.preview_h as usize).max(0) as i32;
-            p.scroll = (p.scroll as i32 + by).clamp(0, max) as u16;
+            p.scroll = (p.scroll as i32).saturating_add(by).clamp(0, max_scroll(rows, self.preview_h) as i32) as u16;
         }
     }
 
@@ -2182,7 +2211,7 @@ impl App {
         let h = inner.height as usize;
         let top = self.tree_sel.saturating_sub(h.saturating_sub(1));
         (self.hit.folders, self.hit.folders_top) = (Some(inner), top);
-        let bar = Bar { pane: Pane::Folders, track: Rect { x: area.x + area.width - 1, ..inner }, total: self.tree.len(), view: h, offset: top };
+        let bar = Bar { pane: Pane::Folders, track: Rect { x: area.right().saturating_sub(1), ..inner }, total: self.tree.len(), view: h, offset: top };
         let w = inner.width as usize;
         let current = match self.view {
             View::AllInboxes => None,
@@ -2330,7 +2359,7 @@ impl App {
             lines.push(Line::from(vec![Span::styled(mark.to_string(), style), Span::styled(sender, warn), Span::styled(text, style)]));
         }
         f.render_widget(Paragraph::new(lines), inner);
-        let track = Rect { x: area.x + area.width - 1, y: inner.y + 1, width: 1, height: inner.height.saturating_sub(1) };
+        let track = Rect { x: area.right().saturating_sub(1), y: inner.y + 1, width: 1, height: inner.height.saturating_sub(1) };
         let bar = Bar { pane: Pane::List, track, total: self.lines.len(), view: self.list_h, offset: self.top };
         bar.draw(f);
         self.hit.bars.push(bar);
@@ -2343,13 +2372,15 @@ impl App {
         self.preview_w = inner.width.saturating_sub(1);
         match &mut self.preview {
             Some(p) => {
-                p.rows = wrapped_rows(&p.lines, inner.width);
-                p.switch_row = p.switch_line.map(|i| wrapped_rows(&p.lines[..i], inner.width));
-                f.render_widget(
-                    Paragraph::new(p.lines.clone()).block(block).wrap(Wrap { trim: false }).scroll((p.scroll, 0)),
-                    area,
-                );
-                let track = Rect { x: area.x + area.width - 1, width: 1, ..inner };
+                let body = Paragraph::new(p.lines.clone()).wrap(Wrap { trim: false });
+                if p.rows_width != inner.width {
+                    p.rows_width = inner.width;
+                    p.rows = body.line_count(inner.width);
+                    p.switch_row = p.switch_line.map(|i| wrapped_rows(&p.lines[..i], inner.width));
+                }
+                p.scroll = p.scroll.min(max_scroll(p.rows, inner.height));
+                f.render_widget(body.block(block).scroll((p.scroll, 0)), area);
+                let track = Rect { x: area.right().saturating_sub(1), width: 1, ..inner };
                 let bar = Bar { pane: Pane::Preview, track, total: p.rows, view: inner.height as usize, offset: p.scroll as usize };
                 bar.draw(f);
                 self.hit.bars.push(bar);
@@ -2363,6 +2394,7 @@ impl App {
             Line::from(vec![Span::styled("search: ", Style::new().fg(Color::Cyan)), Span::raw(input.clone()), Span::raw("█")])
         } else {
             let help = " ? help  q quit  m compose  r reply  a reply all  f forward  d delete  e archive  M move  v attachments  / search  T threads ";
+            let help = if self.error { "" } else { help };
             let w = (area.width as usize).saturating_sub(help.len());
             let style = if self.error { Style::new().fg(Color::Red) } else { Style::new() };
             Line::from(vec![Span::styled(fit(&self.status, w), style), Span::styled(help, Style::new().fg(Color::DarkGray))])
@@ -2519,6 +2551,100 @@ fn links_note(n: usize) -> String {
         1 => "   L: the link".into(),
         n => format!("   L: {n} links"),
     }
+}
+
+#[cfg(test)]
+fn mailbox(dir: &std::path::Path) -> Result<App> {
+    let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.join("data") };
+    let mut app = new_app(toml::from_str("")?, paths)?;
+    app.accounts = None;
+    let fid = app.store.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
+    app.folders = app.store.folders()?;
+    for (uid, name) in [(1, "Zoe"), (2, "Amy"), (3, "Max")] {
+        let raw = format!("From: {name} <{name}@example.org>\r\nSubject: {name}\r\n\r\n{}\r\nEND-MARKER\r\n", "word ".repeat(200));
+        let header = store::parse_header(uid, raw.as_bytes(), Some(1000 - i64::from(uid)), raw.len() as u32, store::SEEN);
+        app.store.insert_headers(fid, &[header])?;
+        app.store.store_body(fid, uid, raw.as_bytes())?;
+    }
+    app.load_view(View::AllInboxes, Some("is:read".into()), true)?;
+    Ok(app)
+}
+
+#[test]
+fn server_results_keep_sort_and_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = mailbox(dir.path())?;
+    for (asc, expected) in [(true, [2, 3, 1]), (false, [1, 3, 2])] {
+        app.rows.retain(|r| r.id == 1);
+        app.rebuild_lines(None);
+        app.sort = Some((Col::From, asc));
+        app.merge_found(vec![1, 2, 3, 3])?;
+        assert_eq!(app.rows.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+        assert_eq!(app.cur().unwrap().id, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_recovers_after_read_error_and_scrolls_to_last_line() -> Result<()> {
+    use std::fs;
+    let dir = tempfile::tempdir()?;
+    let mut app = mailbox(dir.path())?;
+    app.select(0)?;
+    let path = app.store.file_path(2)?.unwrap();
+    let backup = dir.path().join("backup");
+    fs::rename(&path, &backup)?;
+    fs::create_dir(&path)?;
+    let key = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(app.soft(|a| a.on_key(key)), None);
+    assert!(app.error && !app.status.is_empty() && app.preview.is_none());
+    assert_eq!(app.cur().unwrap().id, 2);
+    fs::remove_dir(&path)?;
+    fs::rename(backup, path)?;
+    app.body_ready(2)?;
+    assert_eq!(app.preview.as_ref().unwrap().id, 2);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 8))?;
+    term.draw(|f| app.draw_preview(f, f.area()))?;
+    app.scroll_preview(i32::MAX);
+    term.draw(|f| app.draw_preview(f, f.area()))?;
+    let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("END-MARKER"), "{screen}");
+    assert!(app.soft(|a| a.load_view(a.view, Some("on:bad-date".into()), true)).is_none());
+    assert_eq!(app.query.as_deref(), Some("is:read"));
+    assert_eq!(app.cur().unwrap().id, 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "changes terminal modes and panics deliberately, run alone in a disposable terminal"]
+fn panic_restores_terminal() -> Result<()> {
+    for _ in 0..3 {
+        let _term = term_init()?;
+        term_restore();
+    }
+    let _term = term_init()?;
+    assert!(std::panic::catch_unwind(|| panic!("terminal recovery test")).is_err());
+    assert!(!ratatui::crossterm::terminal::is_raw_mode_enabled()?);
+    Ok(())
+}
+
+#[test]
+fn preview_rows_follow_word_wrapping() {
+    assert_eq!(wrapped_rows(&[Line::raw("word ".repeat(20))], 12), 10);
+}
+
+#[test]
+fn scroll_clamps_to_u16() {
+    assert_eq!(max_scroll(10, 20), 0);
+    assert_eq!(max_scroll(50, 10), 40);
+    assert_eq!(max_scroll(90_000, 10), u16::MAX);
+}
+
+#[test]
+fn scrollbar_survives_zero_height() {
+    let bar = Bar { pane: Pane::List, track: Rect::new(0, 0, 1, 0), total: 10, view: 5, offset: 2 };
+    assert_eq!(bar.offset_at(3), 2);
+    assert_eq!(bar.thumb(), (0, 0));
 }
 
 #[test]
