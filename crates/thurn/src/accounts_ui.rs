@@ -319,7 +319,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     println!("Added account {:?} to {}", spec.name, paths.config_file.display());
     let acct = cfg.account(cfg.account_key(&spec.name)?)?;
     if let Some(grant) = grant {
-        grant.store(acct, paths)?;
+        if let Some(warning) = grant.store(acct, paths)? { eprintln!("{warning}"); }
     } else if spec.oauth.is_some() {
         if interactive() && yes("Sign in now?", true) {
             thurn_core::oauth::authorize(acct, paths, false)?;
@@ -328,6 +328,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
             return Ok(cfg);
         }
     }
+    let cfg = Config::load(&paths.config_file)?;
     if !args.has("no-test") {
         test(&cfg, paths, Some(&spec.name))?;
     }
@@ -339,6 +340,9 @@ pub fn remove(paths: &Paths, args: &Args) -> Result<Config> {
     let cfg = Config::load_for_setup(&paths.config_file)?;
     let key = cfg.account_key(name)?;
     let local = cfg.local.iter().find(|l| l.name == key);
+    if let Some(provider) = cfg.account(key).ok().and_then(|a| a.oauth_provider()) {
+        eprintln!("{}", thurn_core::oauth::sign_out_notice(provider));
+    }
     let prompt = interactive() && !args.has("force");
     let purge = cfg.account(key).is_ok_and(|a| !a.mail_archived) && (args.has("purge")
         || (prompt && yes("Also delete its managed Maildir? Server data stays intact.", false)));
@@ -408,6 +412,7 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
         "add-local" => parse_args(tail, &[], &["create"], 2)?,
         "add-dav" => parse_args(tail, &["password", "password-cmd", "oauth-account"], &[], 4)?,
         "remove" | "rm" => parse_args(tail, &[], &["purge", "force"], 1)?,
+        "sign-out" => parse_args(tail, &[], &["force"], 1)?,
         "test" => parse_args(tail, &[], &[], 1)?,
         _ => parse_args(tail, &[], &[], 0)?,
     };
@@ -429,9 +434,22 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
             Ok(())
         }
         "add-dav" => add_dav(paths, &args),
+        "sign-out" => {
+            let name = args.positional.first().context("thurn-cli account sign-out NAME")?;
+            let cfg = cfg.context("no config")?;
+            let key = cfg.account_key(name)?;
+            let provider = cfg.account(key)?.oauth_provider().context("This account does not use OAuth.")?;
+            eprintln!("{}", thurn_core::oauth::sign_out_notice(provider));
+            if interactive() && !args.has("force") && !yes("Sign out and keep settings and local mail?", false) {
+                bail!("canceled");
+            }
+            if let Some(warning) = accounts::credentials::sign_out(paths, key)? { eprintln!("{warning}"); }
+            println!("Signed out of {name:?}.");
+            Ok(())
+        }
         "remove" | "rm" => remove(paths, &args).map(|_| ()),
         "test" => test(cfg.context("no config")?, paths, args.positional.first().map(String::as_str)),
-        _ => bail!("thurn-cli account list | add [EMAIL] | add-local NAME PATH [--create] | add-dav NAME carddav|caldav URL USER [...] | remove NAME [--purge] | test [NAME]"),
+        _ => bail!("thurn-cli account list | add [EMAIL] | add-local NAME PATH [--create] | add-dav NAME carddav|caldav URL USER [...] | sign-out NAME | remove NAME [--purge] | test [NAME]"),
     }
 }
 

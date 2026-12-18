@@ -67,7 +67,25 @@ config="$HOME/.config/thurn/config.toml"
 if grep -Fq private-fixture "$config"; then exit 1; fi
 id=$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["account"][0]["id"])' "$config")
 has client_secret "$id"
+# Never send a test token to Google. A mock Microsoft grant exercises local
+# sign-out including a derived Graph token, with no revocation endpoint.
+if "$CLI" auth gmail --paste </dev/null >"$HOME/paste" 2>&1; then exit 1; fi
+grep -F 'Omit --paste' "$HOME/paste"
+"$CLI" account sign-out gmail --force
+has client_secret "$id"
 "$CLI" account remove gmail --force
 if has client_secret "$id"; then exit 1; fi
+"$CLI" account add user@outlook.com --name office --provider microsoft --client-id desktop-id --no-test
+id=$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["account"][0]["id"])' "$config")
+for purpose in primary graph-m; do
+    printf '{"v":2,"account":"%s","purpose":"%s","token":{"access_token":"fixture","refresh_token":"fixture","expires_at":0}}' "$id" "$purpose" |
+        secret-tool store --label=Fixture application thurn kind oauth-v2 name "$id-$purpose"
+done
+cp "$config" "$HOME/before"
+"$CLI" account list | grep -F 'Microsoft, signed in'
+"$CLI" account sign-out office --force
+cmp "$config" "$HOME/before"
+"$CLI" account list | grep -F 'Microsoft, NOT signed in'
+if has oauth-v2 "$id-primary" || has oauth-v2 "$id-graph-m"; then exit 1; fi
 echo 'Isolated keyring storage and cleanup passed'
 TEST

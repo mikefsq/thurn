@@ -42,6 +42,7 @@ async fn wrap_tls(host: &str, tcp: TcpStream) -> Result<Box<dyn Io>> {
 pub async fn connect(acct: &Account, paths: &Paths) -> Result<Connected> {
     acct.require_mail()?;
     let im = acct.imap.as_ref().with_context(|| format!("account {} is not an IMAP account", acct.name))?;
+    acct.check_oauth_mail()?;
     let host = im.security.connect_host(&im.host, "IMAP")?;
     let tcp = TcpStream::connect((host, im.port()))
         .await
@@ -61,6 +62,11 @@ pub async fn connect(acct: &Account, paths: &Paths) -> Result<Connected> {
         client.read_response().await?.ok_or_else(|| anyhow!("no greeting from {}", im.host))?;
     }
 
+    authenticate(acct, paths, client).await
+}
+
+pub(crate) async fn authenticate(acct: &Account, paths: &Paths, client: Client<Box<dyn Io>>) -> Result<Connected> {
+    let im = acct.imap.as_ref().context("Missing IMAP settings")?;
     let mut session = match &acct.auth {
         Auth::Password { .. } => {
             let pw = password(acct).await?;
@@ -76,6 +82,7 @@ pub async fn connect(acct: &Account, paths: &Paths) -> Result<Connected> {
                 .context("XOAUTH2 login failed (run `thurn-cli auth` again?)")?
         }
     };
+    log::trace!("IMAP sign-in succeeded ({})", if acct.oauth_provider().is_some() { "XOAUTH2" } else { "password" });
     let mut caps = session.capabilities().await?;
     // RFC 4978 compression reduces bandwidth for text-heavy mailboxes.
     if caps.has_str("COMPRESS=DEFLATE") && std::env::var_os("THURN_NO_COMPRESS").is_none() {

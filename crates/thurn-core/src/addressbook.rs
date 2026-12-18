@@ -197,13 +197,36 @@ async fn keyring_password(acct: &Account, kind: Kind) -> Result<Option<(String, 
     }
 }
 
-async fn dav_bearer(acct: &Account, paths: &Paths, base: &str, dav: &crate::config::Dav, kind: Kind) -> Result<thurn_dav::Auth> {
-    if matches!(acct.auth, Auth::Oauth2 { provider: crate::config::Provider::Fastmail, .. }) {
-        let expected = thurn_dav::preset("fastmail.com", kind).context("Fastmail DAV preset missing")?;
-        anyhow::ensure!(thurn_dav::server_url(base)?.origin() == thurn_dav::server_url(&expected)?.origin()
-            && dav.allowed_origins.is_empty(), "Set a separate DAV credential to use a different server");
+pub(crate) fn validate_oauth(cfg: &crate::config::Config, acct: &Account) -> Result<()> {
+    for (settings, kind) in [(&acct.dav, Kind::Contacts), (&acct.cal, Kind::Calendars)] {
+        let Some(dav) = settings else { continue };
+        let source = match &dav.oauth_account {
+            Some(name) => cfg.account(name)?,
+            None if acct.oauth_provider().is_none() || dav.password.is_some() || dav.password_cmd.is_some() => continue,
+            None if dav.jmap || (acct.is_microsoft() && dav.url.is_none()) => {
+                anyhow::ensure!(dav.allowed_origins.is_empty(), "{}: OAuth does not allow extra DAV origins", acct.label());
+                continue;
+            }
+            None => acct,
+        };
+        check_bearer(source, &dav_base(acct, dav, kind)?, dav, kind)?;
     }
-    Ok(thurn_dav::Auth::Bearer(crate::oauth::access_token(acct, paths).await?))
+    Ok(())
+}
+
+pub(crate) fn check_bearer(acct: &Account, base: &str, dav: &crate::config::Dav, kind: Kind) -> Result<()> {
+    use crate::config::Provider;
+    let provider = acct.oauth_provider().context("The linked account must use OAuth")?;
+    let url = thurn_dav::server_url(base)?;
+    let host = url.host_str().unwrap_or_default();
+    let allowed = match provider {
+        Provider::Google => matches!(host, "apidata.googleusercontent.com" | "www.googleapis.com"),
+        Provider::Microsoft => host == "graph.microsoft.com",
+        Provider::Fastmail => host == if kind == Kind::Contacts { "carddav.fastmail.com" } else { "caldav.fastmail.com" },
+    };
+    anyhow::ensure!(allowed && url.scheme() == "https" && url.port().is_none() && dav.allowed_origins.is_empty(),
+        "{}: {provider:?} sign-in requires a {provider:?} HTTPS server without extra origins. Check {host} or set a separate DAV credential.", acct.label());
+    Ok(())
 }
 
 /// A client for these DAV settings (`[account.dav]` or `[account.cal]`).
@@ -211,11 +234,17 @@ pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav,
     let user = dav.user.clone().unwrap_or_else(|| acct.user().to_string());
     let base = dav_base(acct, dav, kind)?;
     thurn_dav::server_url(&base)?;
+    // Fail before even looking for an optional DAV password in secure storage.
+    if acct.oauth_provider().is_some() && dav.oauth_account.is_none() && dav.password_cmd.is_none() && dav.password.is_none() {
+        check_bearer(acct, &base, dav, kind)?;
+    }
     let mut shared_scope = None;
     let auth = if let Some(o) = &dav.oauth_account {
         // Reuse the linked mail account's OAuth grant.
         let cfg = crate::config::Config::load(&paths.config_file)?;
-        dav_bearer(cfg.account(o)?, paths, &base, dav, kind).await?
+        let source = cfg.account(o)?;
+        check_bearer(source, &base, dav, kind)?;
+        thurn_dav::Auth::Bearer(crate::oauth::access_token(source, paths).await?)
     } else if let Some(cmd) = &dav.password_cmd {
         thurn_dav::Auth::Basic(user, crate::imap::run_password_cmd(cmd).await?)
     } else if let Some(p) = &dav.password {
@@ -226,7 +255,7 @@ pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav,
     } else {
         match &acct.auth {
             Auth::Token { .. } if acct.fastmail_server() => bail!("Set a DAV app password in Account Settings; Fastmail API tokens are for JMAP"),
-            Auth::Oauth2 { .. } => dav_bearer(acct, paths, &base, dav, kind).await?,
+            Auth::Oauth2 { .. } => thurn_dav::Auth::Bearer(crate::oauth::access_token(acct, paths).await?),
             Auth::Password { .. } => thurn_dav::Auth::Basic(user, crate::imap::password(acct).await?),
             Auth::Token { .. } => thurn_dav::Auth::Bearer(crate::imap::password(acct).await?),
         }

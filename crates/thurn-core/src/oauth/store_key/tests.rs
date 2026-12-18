@@ -12,7 +12,7 @@ fn profile(root: &Path, names: &[&str]) -> Result<Paths> {
                 r#"[[account]]
 name='{name}'
 identity=[{{address="fixture@example.org"}}]
-imap={{host="imap.example.org", user="me"}}
+imap={{host="imap.gmail.com", user="me"}}
 auth={{method="oauth2",provider="google",client_id="fixture"}}
 "#
             )
@@ -23,7 +23,7 @@ auth={{method="oauth2",provider="google",client_id="fixture"}}
 }
 
 fn token(access: &str) -> Token {
-    Token { client_id: None, access_token: access.into(), refresh_token: "r0".into(), expires_at: 0 }
+    Token { provider: None, scope: None, denied: Default::default(), client_id: None, access_token: access.into(), refresh_token: "r0".into(), expires_at: 0 }
 }
 
 fn legacy(paths: &Paths, name: &str, value: &str) -> Result<PathBuf> {
@@ -330,7 +330,7 @@ fn two_processes_rotate_one_profile() -> Result<()> {
 fn signing_in_rejects_removed_accounts_and_clears_old_graph_scopes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let p = profile(root.path(), &["home"])?;
-    let text = fs::read_to_string(&p.config_file)?.replace("google", "microsoft");
+    let text = fs::read_to_string(&p.config_file)?.replace("google", "microsoft").replace("imap.gmail.com", "outlook.office365.com");
     fs::write(&p.config_file, &text)?;
     let acct = &Config::load(&p.config_file)?.accounts[0];
     let cache = Key::primary("home").graph("s")?;

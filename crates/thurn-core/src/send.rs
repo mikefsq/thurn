@@ -18,6 +18,7 @@ async fn smtp_login(acct: &Account, paths: &Paths) -> Result<Option<(Credentials
     acct.require_mail()?;
     crate::ensure_crypto();
     let smtp = acct.smtp.as_ref().with_context(|| format!("account {}: no [account.smtp] configured", acct.name))?;
+    acct.check_oauth_mail()?;
     if smtp.security == Security::Plain {
         return Ok(None); // local test servers only: no encryption, no login
     }

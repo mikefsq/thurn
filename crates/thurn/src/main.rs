@@ -96,6 +96,9 @@ Accounts and keys
   thurn-cli account add-local NAME PATH [--create]  Attach a Maildir or create one in a new or empty directory
   thurn-cli account add-dav NAME carddav|caldav URL USER
     [--password-cmd C | --password P | --oauth-account MAILACCOUNT]
+  thurn-cli account sign-out NAME [--force]  Clear OAuth tokens and keep settings and local mail.
+    Sign-out and removal revoke Google and Fastmail access. This can sign out other devices using the same Google grant.
+    Microsoft sign-out clears local tokens only.
   thurn-cli account remove NAME [--purge]  Remove an account, its saved sign-ins, database records and scheduled sends.
     --purge also deletes its managed Maildir. Server data stays intact.
     Removing a local Maildir detaches it and clears its index. Its files stay on disk, including with --purge.
@@ -105,7 +108,7 @@ Accounts and keys
   thurn-cli export FILE                    Encrypt configuration and sign-in tokens with a passphrase
   thurn-cli import FILE [--force]          Restore an encrypted export
     Export and import prompt or use THURN_PASSPHRASE (at least 8 characters).
-  thurn-cli auth ACCOUNT [--paste]         Sign in to an OAuth mail account
+  thurn-cli auth ACCOUNT [--paste]         Sign in to an OAuth mail account (--paste is Microsoft only)
   thurn-cli key fetch ADDRESS|FINGERPRINT...  Find OpenPGP keys via WKD, then the keyserver
   thurn-cli key list | import FILE... | export FPR | delete FPR [--smime]
 
@@ -663,8 +666,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("auth") => {
-            let Some(name) = args.get(1) else { bail!("{USAGE}") };
-            let paste = args.iter().any(|a| a == "--paste");
+            let options = accounts_ui::parse_args(&args[1..], &[], &["paste"], 1)?;
+            let name = options.positional.first().context("thurn-cli auth ACCOUNT [--paste]")?;
+            let paste = options.has("paste");
             let cfg = Config::load(&paths.config_file)?;
             oauth::authorize(cfg.account(cfg.account_key(name)?)?, &paths, paste)
         }

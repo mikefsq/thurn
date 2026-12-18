@@ -15,6 +15,8 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 struct Plan {
+    #[serde(default)]
+    provider: Option<crate::config::Provider>,
     original: String,
     updated: String,
     local: bool,
@@ -163,6 +165,7 @@ pub(crate) fn remove(
     let file = accounts::ConfigEdit::lock(&paths.config_file)?;
     let id = Uuid::new_v4();
     let plan = Plan {
+        provider: accounts::validate_text(original)?.account(key).ok().and_then(|a| a.oauth_provider()),
         original: sha_hex(original.as_bytes()),
         updated: sha_hex(updated.as_bytes()),
         local,
@@ -261,18 +264,17 @@ impl Plan {
                 [id.to_string()],
             )?;
         }
-        if !self.local
-            && let Some(warning) = accounts::credentials::after_removal(paths, key, &text)
-        {
-            return Ok(Some(warning));
-        }
+        let warning = if self.local { None } else {
+            accounts::credentials::after_removal(paths, key, &text, self.provider)
+        };
+        if warning == Some(accounts::credentials::RETRY) { return Ok(warning); }
         #[cfg(test)]
         super::checkpoint("delete_credentials");
         store.db.execute(
             "DELETE FROM pending_deletions WHERE id=?1",
             [id.to_string()],
         )?;
-        Ok(None)
+        Ok(warning)
     }
 }
 

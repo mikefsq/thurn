@@ -183,6 +183,7 @@ pub struct Settings {
     /// Restore the selected rule after rebuilding the tab.
     rule_select: std::cell::Cell<usize>,
     account: RefCell<Option<String>>,
+    after_sign_out: RefCell<Option<Account>>,
     archives: archive::Verifications,
 }
 
@@ -291,6 +292,7 @@ impl Settings {
             sig_select: RefCell::new(None),
             rule_select: std::cell::Cell::new(0),
             account: RefCell::new(None),
+            after_sign_out: RefCell::new(None),
             archives: Default::default(),
         });
         // Migrate legacy identity signatures to the shared signature list.
@@ -902,6 +904,22 @@ impl Settings {
             g.attach(&gtk::Label::builder().label(note).wrap(true).max_width_chars(55).xalign(0.0).css_classes(["dim"]).build(), 1, 5, 1, 1);
         }
 
+        let signed_in = acct.oauth_provider().is_some() && self.gui.upgrade()
+            .is_some_and(|gui| thurn_core::oauth::signed_in(&acct, &gui.paths));
+        if acct.oauth_provider().is_some() {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.append(&gtk::Label::new(Some(if signed_in { "Signed in" } else { "Signed out" })));
+            let button = gtk::Button::with_label(if signed_in { "Sign Out…" } else { "Sign In…" });
+            let (weak, account) = (Rc::downgrade(self), acct.clone());
+            button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    if signed_in { s.sign_out(&account, false); } else { s.sign_in(&account); }
+                }
+            });
+            row.append(&button);
+            g.attach(&row, 1, 6, 1, 1);
+        }
+
         let storage = self.section(&t, "Local storage");
         Self::account_id_row(&storage, 0, name);
         if !acct.mail_archived && let Some(gui) = self.gui.upgrade() {
@@ -962,7 +980,7 @@ impl Settings {
             thurn_core::config::Auth::Oauth2 { provider, .. } => {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 row.append(&gtk::Label::builder().label("Signs in with the provider's page (OAuth).").wrap(true).xalign(0.0).build());
-                let b = gtk::Button::with_label("Sign In Again…");
+                let b = gtk::Button::with_label(if signed_in { "Sign In Again…" } else { "Sign In…" });
                 let w = Rc::downgrade(self);
                 let a2 = acct.clone();
                 b.connect_clicked(move |_| {
@@ -1880,6 +1898,7 @@ impl Settings {
 
     pub(super) fn applied(self: &Rc<Self>, result: anyhow::Result<()>, edit: anyhow::Result<Option<&'static str>>) {
         self.window.set_sensitive(true);
+        let next = self.after_sign_out.take();
         if edit.is_ok() {
             let key = self.account.borrow().clone();
             self.fill_list(key.as_deref());
@@ -1891,7 +1910,10 @@ impl Settings {
         match result {
             Ok(()) => {
                 match edit {
-                    Ok(None) => self.say("Settings applied.", false),
+                    Ok(None) => match next {
+                        Some(acct) => self.sign_in(&acct),
+                        None => self.say("Settings applied.", false),
+                    },
                     Ok(Some(warning)) => self.say(warning, true),
                     Err(e) => self.say(&format!("Could not change storage: {e:#}"), true),
                 }
@@ -1985,8 +2007,33 @@ impl Settings {
         });
     }
 
+    fn sign_out(self: &Rc<Self>, acct: &Account, again: bool) {
+        let Some(provider) = acct.oauth_provider() else { return };
+        let extra = if again { " If you cancel the new sign-in, you’ll stay signed out." } else { "" };
+        let ask = gtk::AlertDialog::builder()
+            .message(format!("Sign out of {}?", acct.label()))
+            .detail(format!("Your settings and local mail will stay on this device. Linked services will also sign out. {}{extra}",
+                thurn_core::oauth::sign_out_notice(provider)))
+            .buttons(["Cancel", if again { "Sign Out and Sign In Again" } else { "Sign Out" }])
+            .cancel_button(0).default_button(0).build();
+        let (weak, acct) = (Rc::downgrade(self), acct.clone());
+        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |answer| {
+            if let Ok(1) = answer && let Some(s) = weak.upgrade() && let Some(g) = s.gui.upgrade()
+                && !g.engine.applying.get() {
+                let name = acct.name.clone();
+                s.after_sign_out.replace(again.then_some(acct));
+                g.change_storage(move |paths| accounts::credentials::sign_out(paths, &name));
+            }
+        });
+    }
+
+    fn permission_warning(&self, warning: &str) {
+        gtk::AlertDialog::builder().message(warning).build().show(Some(&self.window));
+    }
+
     fn sign_in(self: &Rc<Self>, acct: &Account) {
         let Some(g) = self.gui.upgrade() else { return };
+        if thurn_core::oauth::requires_sign_out(acct, &g.paths) { return self.sign_out(acct, true); }
         let s = match thurn_core::oauth::begin(acct, false, self.config().as_ref().unwrap_or(&g.cfg())) {
             Ok(s) => s,
             Err(e) => return self.say(&format!("{e:#}"), true),
@@ -2015,13 +2062,16 @@ impl Settings {
         std::thread::spawn(move || {
             let _ = tx.send(thurn_core::oauth::finish(&acct2, &paths, s, None).map_err(|e| format!("{e:#}")));
         });
+        let acct_name = acct.name.clone();
         let (w, d2, m2) = (Rc::downgrade(self), dlg.clone(), msg.clone());
         glib::timeout_add_local(std::time::Duration::from_millis(300), move || match rx.try_recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(warning)) => {
                 d2.close();
                 if let Some(s) = w.upgrade() {
-                    s.say("Signed in.", false);
+                    s.fill_list(Some(&acct_name));
                     s.reconnect();
+                    if let Some(warning) = warning { s.permission_warning(warning); }
+                    else { s.say("Signed in.", false); }
                 }
                 glib::ControlFlow::Break
             }
@@ -2574,7 +2624,11 @@ impl Settings {
                     if let Some(token) = token {
                         let stored = token.store(a, &paths);
                         s.saved();
-                        if let Err(e) = stored { s.say(&format!("Account added. Sign in again to save credentials: {e:#}"), true); }
+                        match stored {
+                            Ok(Some(warning)) => { s.fill_list(Some(&a.name)); s.permission_warning(warning); }
+                            Err(e) => s.say(&format!("Account added. Sign in again to save credentials: {e:#}"), true),
+                            _ => {}
+                        }
                     } else if matches!(a.auth, thurn_core::config::Auth::Oauth2 { .. }) {
                         s.sign_in(a);
                     } else {
@@ -2740,7 +2794,7 @@ impl Settings {
         let Some(cfg) = self.config() else { return };
         let local = cfg.local.iter().any(|l| l.name == name);
         let mail = cfg.account(&name).ok().filter(|a| !a.mail_archived);
-        let detail = if local {
+        let mut detail = if local {
             "Thurn will clear the index for this archive. All Maildir files stay on disk.".to_owned()
         } else if let Some(acct) = mail {
             let enable = if acct.mail_enabled { "" } else { " Enable mail and save your settings." };
@@ -2754,6 +2808,10 @@ impl Settings {
         } else {
             "Thurn will delete this account’s saved sign-ins, cached calendars and contacts. Server data and local archives stay intact.".to_owned()
         };
+        if let Some(provider) = cfg.account(&name).ok().and_then(Account::oauth_provider) {
+            detail.push_str("\n\n");
+            detail.push_str(thurn_core::oauth::sign_out_notice(provider));
+        }
         let buttons = ["Cancel", "Remove", "Remove and Delete Maildir"];
         let ask = gtk::AlertDialog::builder()
             .message(format!("Remove {} from Thurn?", cfg.account_label(&name)))
@@ -2988,5 +3046,62 @@ fn first_account_clamav_probe() -> anyhow::Result<()> {
     for window in gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()) {
         window.close();
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires GTK and an empty temporary THURN_HOME, run in isolation"]
+fn account_sign_out() -> anyhow::Result<()> {
+    use thurn_core::{Paths, config::account_id, secrets};
+    let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+    assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+    let paths = Paths::discover()?;
+    assert_eq!(paths.config_file, home.join("config.toml"));
+    assert!(paths.data_dir.starts_with(&home));
+    let text = r#"[[account]]
+name="offline"
+mail_enabled=false
+imap={host="outlook.office365.com",user="me"}
+identity=[{address="test@example.org"}]
+auth={method="oauth2",provider="microsoft",client_id="desktop"}
+"#;
+    std::fs::write(&paths.config_file, text)?;
+    secrets::open_vault(&paths, secrets::MasterPassword::new("test vault only".into()), true)?;
+    let id = account_id("offline");
+    let key = format!("{id}-primary");
+    secrets::set("oauth-v2", &key, &format!(r#"{{"v":2,"account":"{id}","purpose":"primary","token":{{"access_token":"fixture","refresh_token":"fixture","expires_at":0}}}}"#))?;
+    gtk::init()?;
+    let app = gtk::Application::builder().flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.register(gio::Cancellable::NONE)?;
+    crate::build(&app, None, None, None, None)?;
+    let main = app.windows().into_iter().find_map(|w| w.downcast::<gtk::ApplicationWindow>().ok()).unwrap();
+    main.lookup_action("settings").unwrap().activate(None);
+    fn find(widget: &gtk::Widget, name: &str) -> Option<gtk::Button> {
+        if let Some(b) = widget.downcast_ref::<gtk::Button>() && b.label().as_deref() == Some(name) {
+            return Some(b.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(w) = child {
+            if let Some(b) = find(&w, name) { return Some(b); }
+            child = w.next_sibling();
+        }
+        None
+    }
+    for name in ["Sign Out…", "Sign Out", "Sign In…"] {
+        let start = std::time::Instant::now();
+        loop {
+            assert!(start.elapsed().as_secs() < 10, "timed out waiting for {name}");
+            glib::MainContext::default().iteration(false);
+            if let Some(b) = gtk::Window::list_toplevels().iter().find_map(|w| find(w, name)) {
+                if name != "Sign In…" { b.emit_clicked(); }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    assert!(!secrets::contains("oauth-v2", &key));
+    assert_eq!(std::fs::read_to_string(paths.config_file)?, text);
+    for w in app.windows() { w.close(); }
     Ok(())
 }

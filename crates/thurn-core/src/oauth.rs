@@ -13,6 +13,8 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Instant;
 
 mod callback;
+pub(crate) mod revoke;
+pub use revoke::notice as sign_out_notice;
 pub(crate) mod store_key;
 pub use store_key::migrate;
 
@@ -20,6 +22,12 @@ pub use store_key::migrate;
 pub struct Token {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(skip)]
+    denied: Denied,
     access_token: String,
     refresh_token: String,
     expires_at: i64,
@@ -27,6 +35,7 @@ pub struct Token {
 
 #[derive(Deserialize)]
 struct TokenResponse {
+    scope: Option<String>,
     access_token: Option<String>,
     refresh_token: Option<String>,
     expires_in: Option<i64>,
@@ -156,6 +165,10 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
     }
 }
 
+pub fn requires_sign_out(acct: &Account, paths: &Paths) -> bool {
+    acct.oauth_provider() == Some(Provider::Google) && signed_in(acct, paths)
+}
+
 pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
     store_key::read(paths, &Key::primary(&acct.name)).is_ok_and(|t| t.is_some())
 }
@@ -236,7 +249,7 @@ fn post_token(cfg: &OAuthCfg, mut form: Vec<(&str, String)>) -> Result<Token> {
     let r: TokenResponse = serde_json::from_value(oauth_response(response)?)
         .map_err(|_| anyhow::anyhow!("Invalid OAuth token response"))?;
     Ok(Token {
-        client_id: None,
+        client_id: None, provider: None, scope: r.scope, denied: Denied::default(),
         access_token: r.access_token.context("no access_token in response")?,
         refresh_token: r.refresh_token.unwrap_or_default(),
         expires_at: jiff::Timestamp::now().as_second() + r.expires_in.unwrap_or(3600),
@@ -272,6 +285,7 @@ pub struct SignIn {
     pub(crate) cancellation: Cancellation,
     account: String,
     provider: Provider,
+    requested: String,
 }
 
 /// A published native build can supply its public registration metadata. A
@@ -301,15 +315,17 @@ fn register_client(endpoint: &str, metadata: &str, scope: &str) -> Result<String
 
 /// Begin a PKCE sign-in with a loopback listener unless manual redirect capture was requested.
 pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Result<SignIn> {
+    let provider = acct.oauth_provider().context("Expected an OAuth account")?;
+    anyhow::ensure!(!paste || provider == Provider::Microsoft, "{provider:?} sign-in uses a browser callback on this computer. Omit --paste.");
+    acct.check_oauth_mail()?;
     let cfg = oauth_cfg(acct)?;
     #[cfg(unix)]
     anyhow::ensure!(crate::secrets::available(), "Secure token storage is unavailable. Unlock the keyring or create a credential vault before signing in.");
-    let Auth::Oauth2 { provider, .. } = acct.auth else { bail!("Expected an OAuth account") };
     let fastmail = provider == Provider::Fastmail;
-    anyhow::ensure!(!fastmail || !paste, "Fastmail uses a loopback callback; omit --paste");
     let listener = if paste { None } else { Some(std::net::TcpListener::bind("127.0.0.1:0")?) };
     let redirect = match &listener {
         Some(l) if fastmail => format!("http://127.0.0.1:{}/oauth/fastmail", l.local_addr()?.port()),
+        Some(l) if provider == Provider::Google => format!("http://{}/", l.local_addr()?),
         Some(l) => format!("http://localhost:{}/", l.local_addr()?.port()),
         None => "https://localhost".to_string(),
     };
@@ -340,13 +356,15 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
         if calendars_on(acct) && !acct.jmap_calendars() { resources.push("https://caldav.fastmail.com"); }
         for resource in resources { url += &format!("&resource={}", pct(resource)); }
     } else {
-        url += "&prompt=select_account&access_type=offline";
+        // Google may otherwise return no refresh token after a previous consent.
+        url += if provider == Provider::Google { "&prompt=select_account%20consent&access_type=offline" }
+            else { "&prompt=select_account&access_type=offline" };
     }
     Ok(SignIn {
         client_id, url, paste, listener, redirect, verifier, state,
         deadline: Instant::now() + callback::SIGN_IN_TIMEOUT,
         cancellation: Cancellation::default(),
-        account: acct.name.clone(), provider,
+        account: acct.name.clone(), provider, requested: scope,
     })
 }
 
@@ -369,17 +387,71 @@ pub fn open_browser(url: &str) {
 }
 
 /// Exchange the captured redirect or loopback response for tokens and save them.
-pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) -> Result<()> {
+pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) -> Result<Option<&'static str>> {
     let cancellation = s.cancellation();
     let token = exchange(acct, s, pasted)?;
     cancellation.check()?;
     token.store(acct, paths)
 }
 
+#[derive(Clone, Default)]
+struct Denied {
+    contacts: bool,
+    calendar: bool,
+}
+
 impl Token {
-    pub fn store(&self, acct: &Account, paths: &Paths) -> Result<()> {
-        store_key::lock(paths)?.sign_in(acct, self.clone())
+    fn check_scopes(&mut self, provider: Provider, requested: &str) -> Result<()> {
+        self.provider = Some(provider);
+        let Some(granted) = &self.scope else { return Ok(()) };
+        let missing = |scope: &str| requested.split_whitespace().any(|s| s == scope)
+            && !granted.split_whitespace().any(|s| s == scope || (provider == Provider::Microsoft
+                && scope.rsplit('/').next().is_some_and(|short| short.eq_ignore_ascii_case(s))));
+        let (contacts, calendar) = match provider {
+            Provider::Google => {
+                anyhow::ensure!(!missing("https://mail.google.com/"),
+                    "Thurn needs access to Gmail to read and send mail. Sign in again and keep the Gmail permission selected.");
+                ("https://www.googleapis.com/auth/carddav", "https://www.googleapis.com/auth/calendar")
+            }
+            Provider::Fastmail => {
+                anyhow::ensure!(!missing("urn:ietf:params:oauth:scope:mail"), "Sign in again and allow Fastmail mail access.");
+                ("urn:ietf:params:oauth:scope:contacts", "urn:ietf:params:oauth:scope:calendars")
+            }
+            Provider::Microsoft => {
+                for scope in [GRAPH_MAIL_RW, GRAPH_MAIL_SEND, "https://outlook.office.com/IMAP.AccessAsUser.All", SMTP_SEND] {
+                    anyhow::ensure!(!missing(scope), "Sign in again and allow Microsoft mail access ({scope}).");
+                }
+                (GRAPH_CONTACTS, GRAPH_CALENDARS)
+            }
+        };
+        self.denied = Denied { contacts: missing(contacts), calendar: missing(calendar) };
+        Ok(())
     }
+
+    fn refreshed(mut self, previous: Self) -> Self {
+        if self.refresh_token.is_empty() { self.refresh_token = previous.refresh_token; }
+        if self.scope.is_none() { self.scope = previous.scope; }
+        self.client_id = previous.client_id;
+        self.provider = previous.provider;
+        self
+    }
+
+    pub fn store(&self, acct: &Account, paths: &Paths) -> Result<Option<&'static str>> {
+        let file = crate::accounts::ConfigEdit::lock(&paths.config_file)?;
+        let held = store_key::lock(paths)?;
+        held.sign_in(acct, self.clone())?;
+        let warning = match (self.denied.contacts, self.denied.calendar) {
+            (true, true) => "Contacts and Calendar were turned off. Enable them in Settings and sign in again to grant access.",
+            (true, false) => "Contact sync was turned off. Enable Contacts in Settings and sign in again to grant access.",
+            (false, true) => "Calendar was turned off. Enable Calendar in Settings and sign in again to grant access.",
+            _ => return Ok(None),
+        };
+        file.disable_denied(&acct.name, self.denied.contacts, self.denied.calendar)?;
+        log::warn!("{warning}");
+        Ok(Some(warning))
+    }
+
+    pub(crate) fn calendar_granted(&self) -> bool { !self.denied.calendar }
 
     pub(crate) fn bearer(&self) -> &str { &self.access_token }
 }
@@ -407,8 +479,19 @@ fn exchange_with_config(acct: &Account, cfg: OAuthCfg<'_>, s: SignIn, pasted: Op
         ("redirect_uri", s.redirect), ("code_verifier", s.verifier),
     ];
     let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
-    if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) { form.push(("scope", cfg.ep.scope.clone())); }
+    // Microsoft issues a token for one resource. Compare only the scopes
+    // requested for this token, never Graph consent against an Outlook token.
+    let mut requested = s.requested;
+    if s.provider == Provider::Microsoft {
+        if acct.receives_graph() {
+            requested = requested.split_whitespace().filter(|scope| *scope != SMTP_SEND).collect::<Vec<_>>().join(" ");
+        } else {
+            requested = cfg.ep.scope.clone();
+        }
+        form.push(("scope", requested.clone()));
+    }
     let mut tok = post_token(&cfg, form)?;
+    tok.check_scopes(s.provider, &requested)?;
     if fastmail { tok.client_id = Some(s.client_id); }
     if tok.refresh_token.is_empty() {
         bail!("provider returned no refresh token");
@@ -419,6 +502,9 @@ fn exchange_with_config(acct: &Account, cfg: OAuthCfg<'_>, s: SignIn, pasted: Op
 pub fn authorize(acct: &Account, paths: &Paths, paste: bool) -> Result<()> {
     let config = crate::config::Config::load(&paths.config_file)?;
     let s = begin(acct, paste, &config)?;
+    if requires_sign_out(acct, paths) {
+        bail!("Sign out first with thurn-cli account sign-out ACCOUNT. {}", sign_out_notice(Provider::Google));
+    }
     println!("Open this URL to sign in as {}:\n\n{}\n", crate::terminal_text(acct.user(), false), crate::terminal_text(&s.url, false));
     open_browser(&s.url);
     let pasted = if s.paste {
@@ -430,7 +516,7 @@ pub fn authorize(acct: &Account, paths: &Paths, paste: bool) -> Result<()> {
     } else {
         None
     };
-    finish(acct, paths, s, pasted.as_deref())?;
+    if let Some(warning) = finish(acct, paths, s, pasted.as_deref())? { eprintln!("{warning}"); }
     println!("Saved token for {}.", crate::terminal_text(&acct.name, false));
     Ok(())
 }
@@ -518,6 +604,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
     if let Some(t) = crate::graph_contacts::fixture_token()? {
         return Ok(t);
     }
+    anyhow::ensure!(acct.is_microsoft(), "Graph requires Microsoft OAuth");
     let acct = acct.clone();
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
@@ -540,6 +627,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
             return Ok(t.access_token);
         }
         let mut tok = held.load(&acct.name, &main).with_context(|| format!("no OAuth token for {}: sign in first", acct.name))?;
+        anyhow::ensure!(tok.provider.is_none_or(|p| p == Provider::Microsoft) && tok.client_id.is_none(), "Sign in again with Microsoft.");
         let cfg = oauth_cfg(&acct)?;
         let new = post_token(
             &cfg,
@@ -568,7 +656,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
             tok.refresh_token = new.refresh_token.clone();
             held.save(&main, tok)?;
         }
-        held.save(&cache, Token { client_id: None, access_token: new.access_token.clone(), refresh_token: String::new(), expires_at: new.expires_at })?;
+        held.save(&cache, Token { provider: Some(Provider::Microsoft), refresh_token: String::new(), ..new.clone() })?;
         Ok(new.access_token)
     })
     .await?
@@ -592,7 +680,7 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
         let key = Key::primary(&acct.name);
         let tok = held.load(&acct.name, &key).with_context(|| format!("no OAuth token for {}: sign in (Account Settings, or `thurn-cli auth {}`)", acct.name, acct.name))?;
         let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
-        anyhow::ensure!(fastmail == tok.client_id.is_some(), "sign in again with the configured provider");
+        anyhow::ensure!(tok.provider.is_none_or(|p| Some(p) == acct.oauth_provider()) && fastmail == tok.client_id.is_some(), "sign in again with the configured provider");
         if tok.expires_at > jiff::Timestamp::now().as_second() + 120 && rejected.as_ref() != Some(&tok.access_token) {
             return Ok(tok.access_token);
         }
@@ -606,17 +694,17 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
         if matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) {
             form.push(("scope", cfg.ep.scope.clone()));
         }
-        let mut new = post_token(&cfg, form)
+        let new = post_token(&cfg, form)
         .with_context(|| format!("refreshing token for {} (run `thurn-cli auth {}`?)", acct.name, acct.name))?;
-        if new.refresh_token.is_empty() {
-            new.refresh_token = tok.refresh_token;
-        }
-        new.client_id = tok.client_id;
+        let new = new.refreshed(tok);
         held.save(&key, new.clone())?;
         Ok(new.access_token)
     })
     .await?
 }
+
+#[cfg(test)]
+mod grant_tests;
 
 #[cfg(test)]
 mod http_tests {
@@ -679,7 +767,7 @@ mod http_tests {
         Ok(())
     }
 
-    fn endpoint(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<(String, String)>) {
+    pub(super) fn endpoint(status: &'static str, body: &'static str) -> (String, std::thread::JoinHandle<(String, String)>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/oauth", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -752,7 +840,7 @@ provider="microsoft"
     }
 
     #[test]
-    fn google_browser_callback_uses_localhost_and_listener_port() {
+    fn google_redirect_is_loopback_ip() {
         let config: crate::config::Config = toml::from_str(r#"[[account]]
 name="gmail"
 [[account.identity]]
@@ -766,6 +854,7 @@ provider="google"
 client_id="desktop-client"
 client_secret="test-secret"
 "#).unwrap();
+        assert!(begin(&config.accounts[0], true, &config).err().unwrap().to_string().contains("--paste"));
         check_browser_callback(&config, "desktop-client", Some("test-secret"));
         let mut config = config;
         let acct = &mut config.accounts[0];
@@ -795,7 +884,8 @@ client_secret="test-secret"
         assert!(!sign.paste);
         let addr = sign.listener.as_ref().unwrap().local_addr().unwrap();
         assert!(addr.ip().is_loopback() && addr.port() != 0);
-        let redirect = format!("http://localhost:{}/", addr.port());
+        let host = if acct.is_microsoft() { "localhost" } else { "127.0.0.1" };
+        let redirect = format!("http://{host}:{}/", addr.port());
         let url = reqwest::Url::parse(&sign.url).unwrap();
         assert!(url.query_pairs().any(|(k, v)| k == "redirect_uri" && v == redirect));
         assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == expected_id));
@@ -805,7 +895,7 @@ client_secret="test-secret"
         let mut cfg = oauth_cfg(acct).unwrap();
         cfg.ep.token = token_url;
         let mut browser = std::net::TcpStream::connect(addr).unwrap();
-        write!(browser, "GET /?code=sample&state={} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n", sign.state, addr.port()).unwrap();
+        write!(browser, "GET /?code=sample&state={} HTTP/1.1\r\nHost: {host}:{}\r\n\r\n", sign.state, addr.port()).unwrap();
         let token = exchange_with_config(acct, cfg, sign, None).unwrap();
         assert_eq!(token.bearer(), "access");
         let (_, body) = server.join().unwrap();

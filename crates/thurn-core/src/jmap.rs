@@ -106,6 +106,7 @@ fn check_endpoint(base: &reqwest::Url, endpoint: &str) -> Result<()> {
 }
 
 pub(crate) async fn session(acct: &Account, paths: &Paths) -> Result<Client> {
+    acct.check_oauth_mail()?;
     server_url(acct.jmap_base().context("No JMAP server configured")?)?;
     let creds = match &acct.auth {
         Auth::Password { .. } => Credentials::basic(acct.user(), &crate::imap::password(acct).await?),

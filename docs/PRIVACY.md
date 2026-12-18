@@ -22,9 +22,16 @@ and indexed data for that account. **Remove** keeps downloaded mail.
 **Remove and Delete Maildir** deletes it. Neither option deletes data
 from your provider or removes separate local archives.
 
-You can also revoke access through your provider. For Google, remove Thurn
+**Sign Out** keeps your account settings and local data and removes saved
+OAuth tokens. Both sign-out and account removal ask Google or Fastmail to
+revoke access. Google revokes the grant for the entire project, so other
+devices using the same Google account and Thurn registration also lose
+access. Microsoft sign-out removes tokens from this device only.
+
+If your provider cannot be reached, Thurn still removes the local tokens
+and tells you how to revoke access. For Google, remove Thurn
 from [Google Account connections](https://myaccount.google.com/connections).
-For Microsoft, use
+For Fastmail, review connected apps in Fastmail settings. For Microsoft, use
 [personal account permissions](https://account.live.com/consent/Manage)
 or [My Apps](https://myapps.microsoft.com/) for work or school accounts.
 Your administrator may need to revoke permissions granted by your organization.

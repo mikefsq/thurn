@@ -1,5 +1,5 @@
 //! OAuth storage. Lock order: profile/config (when needed), refresh, credentials,
-//! vault. Only migration and backup read legacy credentials, after checking ownership.
+//! vault. Check ownership before reading legacy entries for migration, backup or revocation.
 use super::{REFRESH, Token, decode_token};
 use crate::{
     Paths,
@@ -249,13 +249,26 @@ impl Locked<'_> {
                 }
             }
         }
-        self.save(&Key::primary(&acct.name), token)
+        let key = Key::primary(&acct.name);
+        let old = read(self.paths, &key)?.map(|e| e.token)
+            .filter(|t| t.refresh_token != token.refresh_token);
+        // Google revokes the entire project grant, including a fresh token.
+        // A concurrent sign-in must not overwrite another browser's result.
+        ensure!(old.is_none() || acct.oauth_provider() != Some(crate::config::Provider::Google),
+            "Google sign-in changed. Sign out before signing in again.");
+        self.publish(Entry::fresh(&key, token))?;
+        if let Some(old) = old.filter(|t| t.client_id.is_some()) { super::revoke::grant(&old, None); }
+        Ok(())
     }
 
     pub fn save(&self, key: &Key, token: Token) -> Result<()> {
         // Refuse to overwrite a foreign or damaged entry.
         read(self.paths, key)?;
         self.publish(Entry::fresh(key, token))
+    }
+
+    pub(crate) fn legacy_token(&self, name: &str, file: bool) -> Result<Option<Token>> {
+        Ok(self.source(name, file)?.map(|s| s.token))
     }
 
     fn source(&self, name: &str, file: bool) -> Result<Option<Snapshot>> {

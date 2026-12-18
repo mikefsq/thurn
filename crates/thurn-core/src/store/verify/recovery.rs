@@ -155,6 +155,7 @@ impl Pending {
 
     pub(super) fn finish(&self, db: &Connection, paths: &Paths, file: &accounts::ConfigEdit) -> Result<Option<&'static str>> {
         let mut text = fs::read_to_string(&file.path)?;
+        let provider = accounts::validate_text(&text)?.account(&self.key).ok().and_then(|a| a.oauth_provider());
         if !self.published {
             let hash = sha_hex(text.as_bytes());
             ensure!(
@@ -191,16 +192,15 @@ impl Pending {
                 [&self.id],
             )?;
         }
-        if let Some(warning) = accounts::credentials::after_removal(paths, &self.key, &text) {
-            return Ok(Some(warning));
-        }
+        let warning = accounts::credentials::after_removal(paths, &self.key, &text, provider);
+        if warning == Some(accounts::credentials::RETRY) { return Ok(warning); }
         #[cfg(test)]
         crate::store::checkpoint("credentials");
         db.execute(
             "DELETE FROM pending_conversions WHERE archive_id=?1",
             [&self.id],
         )?;
-        Ok(None)
+        Ok(warning)
     }
 }
 

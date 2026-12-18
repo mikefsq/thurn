@@ -75,6 +75,7 @@ impl SecurityPrefs {
 #[serde(deny_unknown_fields)]
 pub struct LogPrefs {
     /// error, warn, info (default), debug or trace. `THURN_LOG` overrides it.
+    /// Debug includes library diagnostics. Trace adds Thurn detail only. IMAP wire logs stay off.
     pub level: Option<String>,
     /// Redact addresses, names, and quoted text in logs. Enabled by default.
     pub redact: Option<bool>,
@@ -808,12 +809,37 @@ impl Account {
         })
     }
 
-    /// Offer switching Gmail credentials only for secure Google mail endpoints.
     pub fn google_server(&self) -> bool {
-        self.imap.as_ref().is_some_and(|i| i.security != Security::Plain
-            && (i.host.eq_ignore_ascii_case("imap.gmail.com") || i.host.eq_ignore_ascii_case("imap.googlemail.com")))
-            && self.smtp.as_ref().is_none_or(|s| s.security != Security::Plain
-                && (s.host.eq_ignore_ascii_case("smtp.gmail.com") || s.host.eq_ignore_ascii_case("smtp.googlemail.com")))
+        self.imap.is_some() && self.check_mail_for(Provider::Google).is_ok()
+    }
+
+    pub fn oauth_provider(&self) -> Option<Provider> {
+        if let Auth::Oauth2 { provider, .. } = self.auth { Some(provider) } else { None }
+    }
+
+    pub(crate) fn check_oauth_mail(&self) -> Result<()> {
+        if let Some(provider) = self.oauth_provider() { self.check_mail_for(provider)?; }
+        Ok(())
+    }
+
+    fn check_mail_for(&self, provider: Provider) -> Result<()> {
+        let (imap, smtp): (&[&str], &[&str]) = match provider {
+            Provider::Google => (&["imap.gmail.com", "imap.googlemail.com"], &["smtp.gmail.com", "smtp.googlemail.com"]),
+            Provider::Microsoft => (&["outlook.office365.com", "outlook.office.com"], &["smtp.office365.com", "smtp-mail.outlook.com"]),
+            Provider::Fastmail => (&["imap.fastmail.com"], &["smtp.fastmail.com"]),
+        };
+        let check = |host: &str, security, allowed: &[&str]| -> Result<()> {
+            anyhow::ensure!(security != Security::Plain && allowed.iter().any(|h| host.eq_ignore_ascii_case(h)),
+                "{}: {provider:?} sign-in requires a secure {provider:?} server. Check {host} or use a separate password.", self.label());
+            Ok(())
+        };
+        if let Some(i) = &self.imap { check(&i.host, i.security, imap)?; }
+        if let Some(s) = &self.smtp { check(&s.host, s.security, smtp)?; }
+        if let Some(j) = &self.jmap {
+            anyhow::ensure!(provider == Provider::Fastmail && j.url.trim_end_matches('/') == "https://api.fastmail.com",
+                "{}: JMAP sign-in requires a Fastmail incoming server and Fastmail OAuth", self.label());
+        }
+        Ok(())
     }
 
     pub fn fastmail_server(&self) -> bool {
@@ -1334,13 +1360,7 @@ impl Config {
             if let Some(leaf) = &a.maildir_name { crate::maildir::validate_name(leaf)?; }
             anyhow::ensure!(!a.mail_archived || !a.mail_enabled,
                 "Mail was archived for {}. Add a new account to sync mail again.", a.label());
-            for (section, dav) in [("dav", &a.dav), ("cal", &a.cal)] {
-                if let Some(source) = dav.as_ref().and_then(|d| d.oauth_account.as_deref())
-                    && !cfg.accounts.iter().any(|mail| mail.name == source)
-                {
-                    bail!("account {} [{section}]: oauth_account {source:?} is not a mail account", a.name);
-                }
-            }
+            crate::addressbook::validate_oauth(cfg, a)?;
             if let Some(cal) = &a.cal && let Some(name) = cal.mail_accounts.iter().find(|n| cfg.account(n).is_err()) {
                 bail!("account {}: calendar invitation source {name:?} is not a configured mail account", a.name);
             }
@@ -1357,12 +1377,7 @@ impl Config {
             if a.jmap_calendars() {
                 anyhow::ensure!(a.jmap_base().is_some() && a.cal.as_ref().is_some_and(|c| c.url.is_none()), "JMAP calendars require JMAP mail or Fastmail OAuth, and cannot use a CalDAV URL");
             }
-            if matches!(a.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. }) {
-                anyhow::ensure!(a.fastmail_server(), "Fastmail sign-in requires a Fastmail incoming server");
-                if let Some(smtp) = &a.smtp {
-                    anyhow::ensure!(smtp.host.eq_ignore_ascii_case("smtp.fastmail.com") && smtp.security != Security::Plain, "Fastmail sign-in requires secure Fastmail SMTP");
-                }
-            }
+            a.check_oauth_mail()?;
             if a.identities.is_empty() {
                 bail!("account {}: add at least one [[account.identity]] with an address", a.name);
             }
@@ -1414,10 +1429,9 @@ impl Config {
             if d.url.trim().is_empty() {
                 bail!("account {}: set its server address", d.name);
             }
-            if let Some(o) = &d.oauth_account
-                && !cfg.accounts.iter().any(|a| &a.name == o)
-            {
-                bail!("account {}: oauth_account {o:?} is not a mail account", d.name);
+            if let Some(source) = &d.oauth_account {
+                let kind = if d.kind == DavKind::Caldav { thurn_dav::Kind::Calendars } else { thurn_dav::Kind::Contacts };
+                crate::addressbook::check_bearer(cfg.account(source)?, &d.url, &d.settings(), kind)?;
             }
             if let Some(m) = &d.mail_accounts {
                 if d.kind != DavKind::Caldav && !m.is_empty() {

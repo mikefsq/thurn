@@ -1,4 +1,4 @@
-//! Remove only Thurn's local sign-ins. A single filename can be both a Graph
+//! Clean up sign-ins owned by Thurn. A single filename can be both a Graph
 //! token for one legacy key and the primary token for another account.
 use crate::oauth::store_key::{self, Key, Inventory};
 use crate::{Paths, config::Config, secrets};
@@ -96,7 +96,10 @@ impl Cleanup {
     }
 
     pub(crate) fn remove(&self, paths: &Paths, expected_config: &str) -> Result<()> {
-        let _held = store_key::lock(paths)?;
+        self.remove_locked(paths, expected_config, &store_key::lock(paths)?)
+    }
+
+    fn remove_locked(&self, paths: &Paths, expected_config: &str, _held: &store_key::Locked<'_>) -> Result<()> {
         ensure!(
             fs::read_to_string(&paths.config_file)? == expected_config,
             "Settings changed before credential cleanup"
@@ -152,7 +155,13 @@ pub(crate) fn plan<'a>(
     removed: impl IntoIterator<Item = &'a str>,
     sweep: bool,
 ) -> Cleanup {
+    plan_for(paths, cfg, removed, sweep, None)
+}
+
+fn plan_for<'a>(paths: &Paths, cfg: &Config, removed: impl IntoIterator<Item = &'a str>,
+    sweep: bool, logout: Option<&str>) -> Cleanup {
     let active: HashSet<&str> = store_key::owners(cfg)
+        .filter(|key| Some(*key) != logout)
         .chain(cfg.local.iter().map(|a| a.name.as_str()))
         .collect();
     let removed: HashSet<_> = removed.into_iter().filter(|key| !active.contains(key)).collect();
@@ -182,6 +191,8 @@ pub(crate) fn plan<'a>(
                             Some(Some(key)) => ids.contains(&key.account),
                             None => sweep_keyring && store_key::safe(stem),
                         })
+                    } else if logout.is_some() {
+                        false
                     } else if kind == "client_secret" {
                         (sweep_keyring || removed.contains(name))
                             && !cfg.accounts.iter().any(|a| a.name == name && a.has_stored_client_secret())
@@ -199,15 +210,54 @@ pub(crate) fn plan<'a>(
     cleanup
 }
 
-/// Cleanup runs after the account change has committed. A locked keyring
-/// cannot roll back a completed removal or conversion.
-pub(crate) fn after_removal(paths: &Paths, account: &str, updated: &str) -> Option<&'static str> {
+/// Explicit sign-out keeps the account, its local data and its OAuth registration.
+pub fn sign_out(paths: &Paths, account: &str) -> Result<Option<&'static str>> {
+    let _edit = super::ConfigEdit::lock(&paths.config_file)?;
+    let text = fs::read_to_string(&paths.config_file)?;
+    let cfg = super::validate_text(&text)?;
+    let provider = cfg.account(account)?.oauth_provider();
+    ensure!(provider.is_some(), "This account does not use OAuth.");
+    clear(paths, account, &text, &cfg, provider, true)
+}
+
+fn clear(paths: &Paths, account: &str, text: &str, cfg: &Config,
+    provider: Option<crate::config::Provider>, logout: bool) -> Result<Option<&'static str>> {
+    let held = store_key::lock(paths)?;
+    ensure!(fs::read_to_string(&paths.config_file)? == text, "Settings changed before sign-out");
+    let cleanup = plan_for(paths, cfg, [account], false, logout.then_some(account));
+    let key = Key::primary(account);
+    let name = key.name();
+    // Consult only entries selected by the ownership check. Graph access
+    // caches are local only. Legacy file and keyring copies may coexist.
+    let current = cleanup.items().any(|i| i == (store_key::KIND, name.as_str()))
+        || cleanup.files().any(|f| f == format!("credentials-v2/{name}.json"));
+    let mut tokens = Vec::new();
+    if current && let Some(entry) = store_key::read(paths, &key)? {
+        tokens.push(entry.token);
+    }
+    let legacy = format!("{account}.json");
+    for file in [true, false] {
+        let planned = if file { cleanup.files().any(|f| f == legacy) }
+            else { cleanup.items().any(|i| i == ("oauth", legacy.as_str())) };
+        if planned && let Ok(Some(token)) = held.legacy_token(&legacy, file) {
+            tokens.push(token);
+        }
+    }
+    let warning = crate::oauth::revoke::all(&tokens, provider);
+    cleanup.remove_locked(paths, text, &held)?;
+    if logout {
+        ensure!(store_key::read(paths, &key)?.is_none(), "Could not remove the saved sign-in.");
+    }
+    Ok(warning)
+}
+
+/// A remote failure is advisory. Only unfinished local cleanup needs a retry.
+pub(crate) fn after_removal(paths: &Paths, account: &str, updated: &str,
+    provider: Option<crate::config::Provider>) -> Option<&'static str> {
     let result = super::validate_text(updated)
-        .and_then(|cfg| plan(paths, &cfg, [account], false).remove(paths, updated));
-    if result.is_err() {
+        .and_then(|cfg| clear(paths, account, updated, &cfg, provider, false));
+    result.unwrap_or_else(|_| {
         log::warn!("{RETRY}");
         Some(RETRY)
-    } else {
-        None
-    }
+    })
 }

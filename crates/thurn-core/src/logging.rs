@@ -261,11 +261,19 @@ fn open(path: &PathBuf) -> std::io::Result<std::fs::File> {
     private_log_file(crate::platform::permissions::private_file().create(true).append(true).open(path)?)
 }
 
+fn limit(target: &str, configured: log::LevelFilter) -> log::LevelFilter {
+    use log::LevelFilter::*;
+    // IMAP wire records include bare base64 responses and arbitrary message data.
+    configured.min(match target.split("::").next().unwrap_or_default() {
+        "async_imap" | "imap_proto" => Warn,
+        name if name.starts_with("thurn") => Trace,
+        _ => Debug,
+    })
+}
+
 impl log::Log for FileLog {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        // Limit dependency noise even when application debug logging is enabled.
-        let limit = if m.target().starts_with("thurn") { level() } else { level().min(log::LevelFilter::Warn) };
-        m.level() <= limit
+        m.level() <= limit(m.target(), level())
     }
 
     fn log(&self, r: &log::Record) {
@@ -350,6 +358,87 @@ pub fn init(paths: &Paths) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::redact;
+
+    #[test]
+    fn third_party_levels_are_capped() {
+        use log::LevelFilter::*;
+        for configured in [Off, Error, Warn, Info, Debug, Trace] {
+            for (target, cap) in [("thurn::sync", Trace), ("reqwest::connect", Debug), ("rustls::client", Debug),
+                ("async_imap::imap_stream", Warn), ("imap_proto::parser", Warn)] {
+                for record in log::Level::iter() {
+                    assert_eq!(record <= super::limit(target, configured), record <= configured && record <= cap);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn xoauth2_sign_in_logs_no_credentials() -> anyhow::Result<()> {
+        use std::{fs, io::{BufRead, Write}, process::Command};
+        use base64::Engine;
+        use crate::{Paths, config::Config, imap};
+        // Process-global logger. Keep unrelated tests and their output out of the sample.
+        if std::env::var_os("THURN_TRACE_CHILD").is_none() {
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", "logging::tests::xoauth2_sign_in_logs_no_credentials"])
+                .env("THURN_TRACE_CHILD", "1").env("THURN_LOG", "trace").status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let paths = Paths { config_file: root.path().join("config.toml"), data_dir: root.path().join("data") };
+        let access = "SyntheticToken-593281-must-not-appear";
+        let password = "SyntheticPassword-806721";
+        let refresh = "SyntheticRefresh-175924";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("user=test@example.org\x01auth=Bearer {access}\x01\x01"));
+        fs::create_dir_all(paths.tokens())?;
+        let token = serde_json::json!({"access_token":access,"refresh_token":refresh,"expires_at":4102444800i64});
+        crate::platform::filesystem::replace_private(&paths.tokens().join("test.json"), crate::oauth::encode_token(token.to_string().as_bytes())?.as_ref())?;
+        let path = super::init(&paths)?;
+        super::REDACT.store(false, std::sync::atomic::Ordering::Relaxed);
+        for oauth in [true, false] {
+            let auth = if oauth { "method='oauth2',provider='google',client_id='test'".into() }
+                else { format!("method='password',password='{password}'") };
+            crate::platform::filesystem::replace_private(&paths.config_file, format!("[[account]]\nname='test'\nidentity=[{{address='test@example.org'}}]\nimap={{host='imap.gmail.com',user='test@example.org'}}\nauth={{{auth}}}\n").as_bytes())?;
+            let cfg = Config::load(&paths.config_file)?;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            let expected = encoded.clone();
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut lines = std::io::BufReader::new(sock.try_clone().unwrap()).lines();
+                let request = lines.next().unwrap().unwrap();
+                if oauth {
+                    assert!(request.contains("AUTHENTICATE XOAUTH2"));
+                    write!(sock, "+ \r\n").unwrap();
+                    assert!(lines.next().unwrap().unwrap() == expected);
+                } else {
+                    assert!(request.contains("LOGIN") && request.contains(password));
+                }
+                write!(sock, "{} OK authenticated\r\n", request.split_whitespace().next().unwrap()).unwrap();
+                let caps = lines.next().unwrap().unwrap();
+                write!(sock, "* CAPABILITY IMAP4rev1\r\n{} OK capabilities\r\n", caps.split_whitespace().next().unwrap()).unwrap();
+            });
+            crate::send::block_on(async {
+                let stream: Box<dyn imap::Io> = Box::new(tokio::net::TcpStream::connect(addr).await?);
+                imap::authenticate(&cfg.accounts[0], &paths, async_imap::Client::new(stream)).await?;
+                anyhow::Ok(())
+            })?;
+            server.join().unwrap();
+        }
+        log::logger().flush();
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("sign-in succeeded (XOAUTH2)") && text.contains("sign-in succeeded (password)"));
+        for credential in [access, password, refresh, &encoded] {
+            assert!(!credential.as_bytes().windows(9).any(|part| text.as_bytes().windows(9).any(|s| s == part)));
+        }
+        if let Some(dir) = std::env::var_os("THURN_EVIDENCE_DIR") {
+            fs::create_dir_all(&dir)?;
+            crate::platform::filesystem::replace_private(&std::path::Path::new(&dir).join("casa-6.5.1.log"), text.as_bytes())?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn account_numbers_apply_only_to_the_log_context() {

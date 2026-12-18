@@ -303,6 +303,33 @@ impl ConfigEdit {
         Ok(Self { path: target, _lock: lock })
     }
 
+    // Include services borrowing this sign-in, but never change another
+    // provider's settings or a service using its own explicit password.
+    pub(crate) fn disable_denied(&self, owner: &str, contacts: bool, calendar: bool) -> Result<()> {
+        let mut doc = self.document()?;
+        for section in ["account", "dav"] {
+            let Some(entries) = doc.get_mut(section).and_then(|a| a.as_array_of_tables_mut()) else { continue };
+            for entry in entries.iter_mut() {
+                let linked = |d: &dyn toml_edit::TableLike| d.get("oauth_account").and_then(|v| v.as_str()) == Some(owner);
+                if section == "dav" {
+                    if linked(entry) && (if entry["kind"].as_str() == Some("carddav") { contacts } else { calendar }) {
+                        entry["enabled"] = toml_edit::value(false);
+                    }
+                    continue;
+                }
+                let own = account_key(entry) == Some(owner);
+                for (name, denied) in [("dav", contacts), ("cal", calendar)] {
+                    if denied && let Some(d) = entry.get_mut(name).and_then(|v| v.as_table_like_mut())
+                        && (linked(d) || own && !["oauth_account", "password", "password_cmd"].iter().any(|k| d.contains_key(k))) {
+                        d.insert("enabled", toml_edit::value(false));
+                    }
+                }
+            }
+        }
+        self.save(&doc.to_string())?;
+        Ok(())
+    }
+
     fn document(&self) -> Result<toml_edit::DocumentMut> {
         read_config_text(&self.path)?.parse().context("the current config doesn't parse; fix it first")
     }
@@ -993,7 +1020,7 @@ pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec, cancellation: crate::
         crate::oauth::open_browser(&signin.url);
         let token = crate::oauth::exchange(acct, signin, None)?;
         cancellation.check()?;
-        crate::send::block_on(crate::jmap_calendar::test_bearer(acct, token.bearer()))?;
+        if token.calendar_granted() { crate::send::block_on(crate::jmap_calendar::test_bearer(acct, token.bearer()))?; }
         Ok(Some(token))
     } else {
         crate::send::block_on(crate::jmap_calendar::test(acct, paths))?;
@@ -1421,6 +1448,10 @@ pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config,
     profile.try_lock().context("Another Thurn process is using this profile. Stop syncing there before removing an account.")?;
     let original = read_config_text(&paths.config_file)?;
     let cfg = validate_text(&original)?;
+    anyhow::ensure!(!cfg.dav.iter().any(|d| d.oauth_account.as_deref() == Some(name))
+        && !cfg.accounts.iter().filter(|a| a.name != name).any(|a| [&a.dav, &a.cal].into_iter().flatten()
+            .any(|d| d.oauth_account.as_deref() == Some(name))),
+        "Another calendar or address book uses this sign-in. Change its sign-in before removing this account.");
     let local = cfg.local.iter().any(|l| l.name == name);
     let purge = purge && !local;
     let text = without_account_text(&original, name)?;
@@ -1946,7 +1977,7 @@ mod tests {
         assert_eq!(cfg.mail_accounts().count(), 0);
         assert!(crate::addressbook::accounts(&cfg).is_empty());
         assert_eq!(crate::calendar::accounts(&cfg).len(), 1);
-        let signup = crate::oauth::begin(&cfg.accounts[0], true, &cfg).unwrap();
+        let signup = crate::oauth::begin(&cfg.accounts[0], false, &cfg).unwrap();
         let url = reqwest::Url::parse(&signup.url).unwrap();
         assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == "test-client"));
         assert!(!signup.url.contains("test-secret"));
@@ -2414,6 +2445,17 @@ auth = {method="password", password="synthetic-secret"}
         let mut invalid = bundle();
         invalid.config = "account = 'invalid'".into();
         assert!(restore_bundle(&p, invalid, true).is_err());
+        let mut foreign = bundle();
+        foreign.config = r#"[[account]]
+name="home"
+identity=[{address="me@example.org"}]
+auth={method="oauth2",provider="google",client_id="example"}
+imap={host="foreign.example.org",user="me"}
+"#.into();
+        let error = restore_bundle(&p, foreign, true).err().unwrap();
+        assert!(format!("{error:#}").contains("foreign.example.org"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(&p.config_file).unwrap(), original);
+        assert_eq!(std::fs::read(p.tokens().join("home.json")).unwrap(), b"existing");
         let mut unsafe_backup = bundle();
         unsafe_backup.config = original.replace("home", "older/account");
         let error = restore_bundle(&p, unsafe_backup, true).err().unwrap();
