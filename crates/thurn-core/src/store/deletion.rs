@@ -160,6 +160,7 @@ pub(crate) fn remove(
     let _location = rename::location_lock(paths, true)?;
     let _account = lock_account(&paths.data_dir, key)?.context("Maildir is being indexed.")?;
     let _outbox = store.lock_outbox_for_removal(paths, key)?;
+    let file = accounts::ConfigEdit::lock(&paths.config_file)?;
     let id = Uuid::new_v4();
     let plan = Plan {
         original: sha_hex(original.as_bytes()),
@@ -181,7 +182,7 @@ pub(crate) fn remove(
             "Finish moving the Maildir before removing this account."
         );
         ensure!(
-            fs::read_to_string(&paths.config_file)? == original,
+            fs::read_to_string(&file.path)? == original,
             "Settings changed. Try removing the account again."
         );
         if !purge {
@@ -197,7 +198,7 @@ pub(crate) fn remove(
     })?;
     #[cfg(test)]
     super::checkpoint("marked");
-    plan.finish(&store, paths, key, id, phase)
+    plan.finish(&store, paths, &file, key, id, phase)
         .context("Account marked for removal. Restart Thurn to finish deletion.")
 }
 
@@ -206,11 +207,12 @@ impl Plan {
         &self,
         store: &Store,
         paths: &Paths,
+        file: &accounts::ConfigEdit,
         key: &str,
         id: Uuid,
         phase: &str,
     ) -> Result<Option<&'static str>> {
-        let mut text = fs::read_to_string(&paths.config_file)?;
+        let mut text = fs::read_to_string(&file.path)?;
         if phase != "published" {
             let cleared = phase == "cleared";
             let hash = sha_hex(text.as_bytes());
@@ -250,15 +252,8 @@ impl Plan {
                 #[cfg(test)]
                 super::checkpoint("index_cleared");
             }
-            ensure!(
-                fs::read_to_string(&paths.config_file)? == text,
-                "Settings changed during account removal."
-            );
-            if updated != text {
-                accounts::publish_removal(paths, &text, &updated)?;
-                text = updated;
-            }
-            filesystem::sync_dir(paths.config_file.parent().context("Missing configuration directory")?)?;
+            file.publish_removal(paths, &text, &updated)?;
+            text = updated;
             #[cfg(test)]
             super::checkpoint("delete_settings");
             store.db.execute(
@@ -311,8 +306,9 @@ pub(super) fn resume(store: &Store, paths: &Paths) -> Result<(bool, Option<&'sta
         } else {
             None
         };
+        let file = accounts::ConfigEdit::lock(&paths.config_file)?;
         retry = plan
-            .finish(store, paths, &key, Uuid::parse_str(&id)?, &phase)?
+            .finish(store, paths, &file, &key, Uuid::parse_str(&id)?, &phase)?
             .or(retry);
     }
     Ok((resumed, retry))

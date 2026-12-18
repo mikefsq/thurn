@@ -51,6 +51,9 @@ def local_files(home, account, folder, msgid):
 def suite(label, home, account, port, trash):
     print(f"== {label}")
     run(home, "sync", "--once")
+    for verb, typo in (("forward", "--attach"), ("reply", "--al")):
+        code, out = run(home, verb, typo, "missing@example.com")
+        check(code != 0 and f"unknown option {typo}" in out, f"{verb} rejects {typo}")
     code, out = run(home, "delete", "m1991@example.com")
     check(code == 0 and "moved to Trash" in out, f"delete → {out}")
     check(where(port, "m1991@example.com") == [trash], f"server: only in {trash}")

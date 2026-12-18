@@ -40,6 +40,19 @@ fn mark_owned(dir: &Path, key: &str) -> Result<()> {
     Ok(())
 }
 
+// Restore already holds the config directory lock. Take the Maildir
+// location lock before the config file lock, in the same order as rename.
+pub(crate) fn restore_location_lock(paths: &Paths, cfg: &Config) -> Result<Option<fs::File>> {
+    if cfg.accounts.iter().any(|a| !a.mail_archived && a.maildir_name.is_some()) {
+        crate::platform::permissions::private_dir().recursive(true).create(&paths.data_dir)?;
+        let dir = paths.config_file.parent().context("Missing configuration directory")?;
+        if dir.canonicalize()? != paths.data_dir.canonicalize()? {
+            return Ok(Some(location_lock(paths, true)?));
+        }
+    }
+    Ok(None)
+}
+
 // A settings backup carries the account name and ID, but no cache. Only an
 // explicit restore may initialize a missing renamed directory. Normal startup
 // must still refuse a missing cache, e.g. on an unmounted drive.
@@ -59,22 +72,6 @@ pub(crate) fn restore_maildirs(paths: &Paths, cfg: &Config) -> Result<()> {
             (a, parent.join(a.maildir_leaf()))
         })
         .collect();
-    // The importer already locks the configuration directory. Some profiles
-    // put the database and config in the same directory.
-    let _location = if managed.iter().any(|(a, _)| a.maildir_name.is_some()) {
-        crate::platform::permissions::private_dir().recursive(true).create(&paths.data_dir)?;
-        let config_dir = paths
-            .config_file
-            .parent()
-            .context("Missing configuration directory")?;
-        if config_dir.canonicalize()? != paths.data_dir.canonicalize()? {
-            Some(location_lock(paths, true)?)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     let mut create = Vec::new();
     for (account, dest) in &managed {
         local::protect_archives(dest, &cfg.local)?;
@@ -309,7 +306,8 @@ impl Store {
         let s = Self::open_index(paths, false)?;
         let _lock = maildir_lock();
         let _location = location_lock(paths, true)?;
-        let text = fs::read_to_string(&paths.config_file)?;
+        let file = accounts::ConfigEdit::lock(&paths.config_file)?;
+        let text = fs::read_to_string(&file.path)?;
         let cfg = accounts::validate_text(&text)?;
         let account = cfg.account(key)?;
         let old = account.maildir_leaf();
@@ -369,11 +367,11 @@ impl Store {
             "The Maildir belongs to a different account."
         );
         ensure!(
-            fs::read_to_string(&paths.config_file)? == text,
+            fs::read_to_string(&file.path)? == text,
             "Settings changed. Try again."
         );
-        let config_dir = paths.config_file.parent().context("No configuration directory")?;
-        accounts::write_config(&paths.config_file, &updated)?;
+        let config_dir = file.path.parent().context("No configuration directory")?;
+        file.write(&updated)?;
         let mut moved = false;
         let result = (|| -> Result<()> {
             filesystem::sync_dir(config_dir)?;
@@ -390,10 +388,10 @@ impl Store {
                 filesystem::sync_dir(&parent)?;
             }
             ensure!(
-                fs::read_to_string(&paths.config_file)? == updated,
+                fs::read_to_string(&file.path)? == updated,
                 "Settings changed during the rename. Restart Thurn."
             );
-            accounts::write_config(&paths.config_file, &text)?;
+            file.write(&text)?;
             return Err(e);
         }
         Ok(target)

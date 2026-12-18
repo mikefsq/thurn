@@ -153,8 +153,8 @@ impl Pending {
         Ok(())
     }
 
-    pub(super) fn finish(&self, db: &Connection, paths: &Paths) -> Result<Option<&'static str>> {
-        let mut text = fs::read_to_string(&paths.config_file)?;
+    pub(super) fn finish(&self, db: &Connection, paths: &Paths, file: &accounts::ConfigEdit) -> Result<Option<&'static str>> {
+        let mut text = fs::read_to_string(&file.path)?;
         if !self.published {
             let hash = sha_hex(text.as_bytes());
             ensure!(
@@ -181,15 +181,8 @@ impl Pending {
                 "The archive index does not match the pending conversion."
             );
             self.publish_maildir()?;
-            ensure!(
-                fs::read_to_string(&paths.config_file)? == text,
-                "Settings changed during archive recovery."
-            );
-            if text != updated {
-                accounts::publish_removal(paths, &text, &updated)?;
-                text = updated;
-            }
-            filesystem::sync_dir(paths.config_file.parent().context("Missing configuration directory")?)?;
+            file.publish_removal(paths, &text, &updated)?;
+            text = updated;
             #[cfg(test)]
             crate::store::checkpoint("settings");
             // A locked keyring must not block access to a completed archive.
@@ -320,7 +313,7 @@ pub fn recover(paths: &Paths) -> Result<Option<String>> {
                 notices.push("Finished the interrupted archive conversion.");
             }
             retry = item
-                .finish(db, paths)
+                .finish(db, paths, &accounts::ConfigEdit::lock(&paths.config_file)?)
                 .context("Cannot finish the pending archive conversion")?
                 .or(retry);
         }

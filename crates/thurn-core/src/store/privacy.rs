@@ -80,8 +80,10 @@ pub fn prepare(paths: &Paths) -> Result<()> {
     ] {
         directory(&path)?;
     }
+    let config = crate::accounts::config_target(&paths.config_file)?;
+    let linked = config != paths.config_file;
     for path in [
-        paths.config_file.clone(),
+        config.clone(),
         paths.config_file.with_extension("toml.bak"),
         log.with_file_name("log-key"),
         log.with_extension("log.1"),
@@ -96,7 +98,13 @@ pub fn prepare(paths: &Paths) -> Result<()> {
                     continue;
                 } // replaced concurrently
                 ensure!(meta.nlink() == 1, "Multiple links to {}", path.display());
-                restrict(&file, &meta)?;
+                if linked && path == config {
+                    // Do not chmod an arbitrary external file through a link.
+                    ensure!(owner(&meta) && meta.mode() & 0o7177 == 0,
+                        "Linked config {} must belong to you and be private (mode 600 or 400)", path.display());
+                } else {
+                    restrict(&file, &meta)?;
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("Protect {}", path.display())),
@@ -408,6 +416,24 @@ path='{}'
         )?;
         assert_eq!(mode(&copied), 0o600);
         assert_ne!(copied.metadata()?.ino(), external.metadata()?.ino());
+        Ok(())
+    }
+
+    #[test]
+    fn linked_config_is_checked_without_changing_external_permissions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let paths = profile(home.path());
+        let external = home.path().join("external");
+        fs::write(&external, "# settings")?;
+        public(&external)?;
+        symlink("external", &paths.config_file)?;
+        assert!(prepare(&paths).is_err());
+        assert_eq!(mode(&external), 0o644);
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o600))?;
+        prepare(&paths)?;
+        assert!(paths.config_file.is_symlink());
+        fs::hard_link(&external, home.path().join("second"))?;
+        assert!(prepare(&paths).is_err());
         Ok(())
     }
 

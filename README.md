@@ -141,6 +141,11 @@ message files with mode `0600`. It restricts access to the profile and SQLite
 files at startup. A background pass updates older managed mail after an upgrade.
 Run `thurn-cli db permissions` to repeat the check.
 
+If `config.toml` is a symbolic link, Thurn saves changes to its target.
+On Linux and macOS, the target must be a private file you own. Use mode
+`0600` for an editable file or `0400` for a read-only one. Thurn keeps a
+`.lock` file next to the target so the GUI and CLI can safely edit it.
+
 Thurn leaves attached archives and custom parent directories alone. A message
 with a hard link outside the managed folders keeps its existing file permissions.
 The private account directory still protects the cached path. File permissions

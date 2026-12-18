@@ -66,8 +66,12 @@ def suite(label, home, account, port, trash):
     code, out = run(home, "folder", "new", account, "Bad/Name")
     check(code != 0 and "can't contain" in out, f"a name with the separator is refused: {out}")
     run(home, "sync", "--once")
-    code, out = run(home, "folder", "new", account, "Sub", "--in", "Thurn Test")
-    check(code == 0 and "Thurn Test/Sub" in folders(port), f"new inside → {out}")
+    for cmd, args in [("new", ("Sub", "--in")), ("new", ("Sub", "extra")), ("delete", ("Thurn Test", "--in", "INBOX"))]:
+        code, out = run(home, "folder", cmd, account, *args)
+        check(code != 0 and "Thurn Test" in folders(port), f"reject invalid {cmd} arguments {args}")
+    code, out = run(home, "folder", "new", account, "--in", "Thurn Test", "Sub")
+    names = folders(port)
+    check(code == 0 and "Thurn Test/Sub" in names and "Thurn Test/--in" not in names, f"new inside → {out}")
     run(home, "sync", "--once")
 
     code, out = run(home, "folder", "rename", account, "Thurn Test/Sub", "Sub2")

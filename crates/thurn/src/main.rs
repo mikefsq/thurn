@@ -344,9 +344,14 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some(cmd @ ("compose" | "reply" | "forward" | "edit")) => {
-            let cfg = Config::load(&paths.config_file)?;
-            let rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
-            compose_cli(&cfg, &paths, cmd, &rest)
+            let switches: &[&str] = match cmd {
+                "reply" => &["all"],
+                "forward" => &["attached"],
+                _ => &[],
+            };
+            let opts = accounts_ui::parse_args(&args[1..], &[], switches, 1)?;
+            anyhow::ensure!(cmd == "compose" || !opts.positional.is_empty(), "missing Message-ID");
+            compose_cli(&Config::load(&paths.config_file)?, &paths, cmd, &opts)
         }
         Some(cmd @ ("delete" | "archive" | "move")) => {
             use thurn_core::actions::{self, Target};
@@ -395,55 +400,52 @@ fn run() -> Result<()> {
         }
         Some("folder") => {
             use thurn_core::actions::{self, FolderOp};
+            let cmd = args.get(1).context("missing folder command")?.as_str();
+            let opts = accounts_ui::parse_args(&args[2..], if cmd == "new" { &["in"] } else { &[] }, &[], 3)?;
+            let (name, rest) = opts.positional.split_first().context("missing account")?;
             let cfg = Config::load(&paths.config_file)?;
-            let arg = |i: usize| args.get(i).cloned().ok_or_else(|| anyhow::anyhow!("{USAGE}"));
-            let account = cfg.account_key(&arg(2)?)?.to_owned();
+            let account = cfg.account_key(name)?.to_owned();
             let local = cfg.local.iter().any(|l| l.name == account);
-            let op = match args.get(1).map(String::as_str) {
-                Some("new") => FolderOp::Create {
-                    name: arg(3)?,
-                    parent: args.iter().position(|a| a == "--in").and_then(|i| args.get(i + 1)).cloned(),
-                },
-                Some("rename") => FolderOp::Rename { folder: arg(3)?, name: arg(4)? },
-                Some("delete") => FolderOp::Delete { folder: arg(3)? },
-                Some("empty") => {
-                    let folder = arg(3)?;
+            let op = match (cmd, rest) {
+                ("new", [name]) => FolderOp::Create { name: name.clone(), parent: opts.get("in") },
+                ("rename", [folder, name]) => FolderOp::Rename { folder: folder.clone(), name: name.clone() },
+                ("delete", [folder]) => FolderOp::Delete { folder: folder.clone() },
+                ("empty", [folder]) => {
                     let store = Store::open(&paths)?;
-                    let special = store.folders()?.into_iter().find(|f| f.account == account && f.name == folder).and_then(|f| f.special);
+                    let special = store.folders()?.into_iter().find(|f| f.account == account && &f.name == folder).and_then(|f| f.special);
                     if !matches!(special.as_deref(), Some("trash" | "junk")) {
                         bail!("only Trash and Spam folders can be emptied");
                     }
-                    FolderOp::Empty { folder }
+                    FolderOp::Empty { folder: folder.clone() }
                 }
-                Some(cmd @ ("subscriptions" | "subscribe" | "unsubscribe")) => {
+                ("subscriptions", []) | ("subscribe" | "unsubscribe", [_]) => {
                     anyhow::ensure!(!local, "Local Maildirs do not use server folder subscriptions");
                     let acct = cfg.account(&account)?;
                     let all = thurn_core::send::block_on(actions::server_folders(acct, &paths))?;
-                    if cmd == "subscriptions" {
+                    let Some(name) = rest.first() else {
                         for f in &all {
                             println!("[{}] {}{}", if f.subscribed { "x" } else { " " }, f.name, if f.selectable { "" } else { "  (holds folders only)" });
                         }
                         return Ok(());
-                    }
-                    let name = arg(3)?;
-                    let f = all.into_iter().find(|f| f.name == name).ok_or_else(|| anyhow::anyhow!("no folder {name} on the server"))?;
+                    };
+                    let f = all.into_iter().find(|f| &f.name == name).ok_or_else(|| anyhow::anyhow!("no folder {name} on the server"))?;
                     thurn_core::send::block_on(actions::set_subscriptions(acct, &paths, &[(f, cmd == "subscribe")]))?;
                     println!("{cmd}d {name} (the folder list follows at the next sync)");
                     return Ok(());
                 }
-                Some("subscribed-only") => {
+                ("subscribed-only", [mode]) => {
                     anyhow::ensure!(!local, "Local Maildirs do not use server folder subscriptions");
                     let acct = cfg.account(&account)?;
-                    let on = arg(3)? == "on";
+                    anyhow::ensure!(matches!(mode.as_str(), "on" | "off"), "expected on or off");
+                    let on = mode == "on";
                     actions::set_subscribed_only(&Store::open(&paths)?, &acct.name, on)?;
                     println!("{}: {}", acct.label(), if on { "only subscribed folders" } else { "all folders" });
                     return Ok(());
                 }
-                Some("read") => {
+                ("read", [folder]) => {
                     let store = Store::open(&paths)?;
-                    let folder = arg(3)?;
                     if !local { cfg.account(&account)?; }
-                    let n = actions::mark_folder_read(&store, &paths, &cfg, &account, &folder)?;
+                    let n = actions::mark_folder_read(&store, &paths, &cfg, &account, folder)?;
                     let sync = if local { "" } else { " (sent to the server at the next sync)" };
                     println!("{n} marked read{sync}");
                     return Ok(());
@@ -813,7 +815,7 @@ fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
     Ok(())
 }
 
-fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, rest: &[&str]) -> Result<()> {
+fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, opts: &accounts_ui::Args) -> Result<()> {
     use thurn_core::compose::{Draft, ReplyKind};
     use thurn_core::send;
     let mut store = Store::open(paths)?;
@@ -821,8 +823,8 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, rest: &[&str]) -> Result<
         println!("Add a mail account to compose a message.");
         return Ok(());
     };
-    let all = rest.contains(&"--all");
-    let arg = rest.iter().find(|a| !a.starts_with("--")).copied();
+    let all = opts.has("all");
+    let arg = opts.positional.first().map(String::as_str);
     let draft = match cmd {
         "compose" => Draft::new(cfg, arg.map(|n| cfg.account_key(n)).transpose()?.unwrap_or(&account.name))?,
         _ => {
@@ -835,7 +837,7 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, rest: &[&str]) -> Result<
                 Some(folder) => store.folder_special(folder)?,
                 None => None,
             };
-            if cmd == "forward" && rest.contains(&"--attached") {
+            if cmd == "forward" && opts.has("attached") {
                 Draft::forward_attached(cfg, &account, &raw)?
             } else if cmd == "forward" {
                 Draft::forward(cfg, &account, &raw)?

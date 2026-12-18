@@ -117,7 +117,7 @@ fn split_unquoted(s: &str, sep: char) -> Vec<String> {
 }
 
 pub fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\n', "\\n").replace(',', "\\,").replace(';', r"\;")
+    s.replace('\\', "\\\\").replace("\r\n", "\n").replace(['\r', '\n'], "\\n").replace(',', "\\,").replace(';', r"\;")
 }
 
 pub fn unescape(s: &str) -> String {
@@ -400,6 +400,21 @@ mod tests {
     use super::*;
 
     const CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:abc\r\nFN:Ann Lee\r\nN:Lee;Ann;;;\r\nitem1.EMAIL;TYPE=INTERNET,WORK:ann@work.example\r\nEMAIL;TYPE=HOME:ann@home.example\r\nTEL;TYPE=CELL:+1 555 0100\r\nORG:Acme\\, Inc.;Sales\r\nNOTE:line one\\nline two that is long enough to need folding when it is writ\r\n ten back out\r\nX-CUSTOM;X-P=\"a:b\":kept\r\nEND:VCARD\r\n";
+
+    #[test]
+    fn escape_normalizes_line_breaks() {
+        let text = "a\r\nb\rc\nd";
+        assert_eq!(escape(text), r"a\nb\nc\nd");
+        let mut card = Card::new("uid", "Example");
+        card.set_text("NOTE", text);
+        let mut event = crate::ical::Component::new("VEVENT");
+        event.set_text("DESCRIPTION", text);
+        for output in [card.to_string(), event.to_string()] {
+            assert!(!output.replace("\r\n", "").contains('\r'));
+        }
+        assert_eq!(parse(&card.to_string()).unwrap().text("NOTE"), "a\nb\nc\nd");
+        assert_eq!(crate::ical::parse(&event.to_string()).unwrap().text("DESCRIPTION"), "a\nb\nc\nd");
+    }
 
     #[test]
     fn parse_and_round_trip() {

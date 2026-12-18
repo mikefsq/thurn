@@ -34,6 +34,9 @@ try:
     code, out = run(home, "account", "list")
     check("No accounts" in out, "empty setup says how to add one")
     config = Path(home) / "config.toml"
+    if os.name == "posix":
+        target = config.rename(Path(home) / "settings.toml")
+        config.symlink_to(target.name)
     original = config.read_bytes()
     editor_input = Path(home) / "edit.toml"
     editor_input.write_text("[unterminated")
@@ -46,6 +49,8 @@ try:
     editor_input.write_bytes(original + b"\n# repaired\n")
     code, out = run(home, "config", "edit", **editor_env)
     check(code == 0 and config.read_bytes() == editor_input.read_bytes(), "the editor can repair malformed settings")
+    if os.name == "posix":
+        check(config.is_symlink() and target.read_bytes() == editor_input.read_bytes(), "edit preserves a relative config link")
     check(run(home, "config", "check")[0] == 0, "validate a configuration before adding accounts")
     check(run(home, "account", "test", "missing")[0] != 0, "unknown account cannot pass its connection test")
     before = config.read_bytes()

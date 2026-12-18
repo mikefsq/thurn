@@ -518,11 +518,12 @@ fn convert_with_sync(
     }
     let store = Store::open_index(paths, false)?;
     store.db.pragma_update(None, "synchronous", "FULL")?;
+    let file = accounts::ConfigEdit::lock(&paths.config_file)?;
     let tx =
         rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
     let pending = convert_locked(&store, paths, request, &text, acct, &cfg)?;
     ensure!(
-        fs::read_to_string(&paths.config_file)? == text,
+        fs::read_to_string(&file.path)? == text,
         "Account settings changed. Verify again."
     );
     super::event_index::flush(&tx)?;
@@ -532,7 +533,7 @@ fn convert_with_sync(
     tx.commit()?;
     #[cfg(test)]
     super::checkpoint("after_commit");
-    let warning = pending.finish(&store.db, paths)
+    let warning = pending.finish(&store.db, paths, &file)
         .context("Archive conversion committed. Restart Thurn to finish it.")?;
     let mut message = format!("{} is now a local Maildir in {}.", acct.label(), pending.target.display());
     if let Some(warning) = warning {

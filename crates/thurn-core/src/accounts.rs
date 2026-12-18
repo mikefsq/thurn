@@ -272,18 +272,70 @@ fn validate_edit(path: &Path, text: &str) -> Result<Config> {
     Ok(cfg)
 }
 
-pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
-    write_private(path, text.as_bytes())?;
-    Ok(())
+/// Only config edits follow leaf symlinks. Never follow links for private stores.
+pub(crate) fn config_target(path: &Path) -> Result<std::path::PathBuf> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_symlink() => path.canonicalize().context("Cannot resolve configuration link"),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(path.to_owned()),
+    }
 }
 
-// Removal and archive recovery hold the profile lock. Keep the old
-// ownership map until any shared sign-ins have been recorded durably.
-pub(crate) fn publish_removal(paths: &Paths, original: &str, updated: &str) -> Result<()> {
-    let held = store_key::lock(paths)?;
-    anyhow::ensure!(std::fs::read_to_string(&paths.config_file)? == original, "Settings changed during account removal");
-    Inventory::profile(paths, store_key::owners(&validate_text(original)?))?.preserve(&held)?;
-    write_config(&paths.config_file, updated)
+/// Lock a stable sidecar, since each save replaces the configuration inode.
+pub(crate) struct ConfigEdit {
+    pub(crate) path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+impl ConfigEdit {
+    pub(crate) fn lock(path: &Path) -> Result<Self> {
+        use crate::platform::permissions;
+        let target = config_target(path)?;
+        if target != path {
+            let meta = permissions::open_regular(&target)?.metadata()?;
+            anyhow::ensure!(!meta.permissions().readonly(), "Linked configuration is read-only");
+        }
+        permissions::private_dir().recursive(true).create(target.parent().context("Missing configuration directory")?)?;
+        let mut sidecar = target.as_os_str().to_owned();
+        sidecar.push(".lock");
+        let lock = permissions::signal_file(Path::new(&sidecar))?;
+        lock.lock()?;
+        Ok(Self { path: target, _lock: lock })
+    }
+
+    fn document(&self) -> Result<toml_edit::DocumentMut> {
+        read_config_text(&self.path)?.parse().context("the current config doesn't parse; fix it first")
+    }
+
+    fn open(path: &Path) -> Result<(Self, toml_edit::DocumentMut)> {
+        let file = Self::lock(path)?;
+        let doc = file.document()?;
+        Ok((file, doc))
+    }
+
+    fn save(&self, text: &str) -> Result<Config> {
+        let cfg = validate_edit(&self.path, text)?;
+        self.write(text)?;
+        Ok(cfg)
+    }
+
+    pub(crate) fn write(&self, text: &str) -> Result<()> {
+        write_private(&self.path, text.as_bytes())?;
+        Ok(())
+    }
+
+    // Both recovery journals require a durable config before advancing, even
+    // if a previous attempt already replaced the file before a crash.
+    pub(crate) fn publish_removal(&self, paths: &Paths, original: &str, updated: &str) -> Result<()> {
+        let held = if original != updated { Some(store_key::lock(paths)?) } else { None };
+        anyhow::ensure!(std::fs::read_to_string(&self.path)? == original, "Settings changed during account removal");
+        if let Some(held) = held {
+            Inventory::profile(paths, store_key::owners(&validate_text(original)?))?.preserve(&held)?;
+            self.write(updated)?;
+        }
+        crate::platform::filesystem::sync_dir(self.path.parent().context("Missing configuration directory")?)?;
+        Ok(())
+    }
 }
 
 /// Edit a private working copy and validate it before replacing the active file.
@@ -292,19 +344,18 @@ pub fn edit_config(path: &Path, edit: impl FnOnce(&Path) -> Result<()>) -> Resul
     let draft = stage(path, original.as_bytes())?;
     edit(draft.path())?;
     let edited = std::fs::read_to_string(draft.path())?;
-    validate_edit(path, &edited)?;
     if edited == original {
         return Ok(false);
     }
-    anyhow::ensure!(read_config_text(path)? == original, "configuration changed while editing; reopen the editor");
-    write_config(path, &edited)?;
+    let file = ConfigEdit::lock(path)?;
+    anyhow::ensure!(read_config_text(&file.path)? == original, "configuration changed while editing; reopen the editor");
+    file.save(&edited)?;
     Ok(true)
 }
 
+#[cfg(test)]
 fn check_and_write(path: &Path, text: &str) -> Result<Config> {
-    let cfg = validate_edit(path, text)?;
-    write_config(path, text)?;
-    Ok(cfg)
+    ConfigEdit::lock(path)?.save(text)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -372,7 +423,8 @@ pub fn create_local(paths: &Paths, name: &str, directory: &Path) -> Result<Confi
 }
 
 fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Result<Config> {
-    let mut doc: toml_edit::DocumentMut = read_config_text(&paths.config_file)?.parse()?;
+    let store = crate::store::Store::open(paths)?;
+    let (file, mut doc) = ConfigEdit::open(&paths.config_file)?;
     let mut table = toml_edit::Table::new();
     table["id"] = toml_edit::value(uuid::Uuid::new_v4().to_string());
     table["display_name"] = toml_edit::value(name.trim());
@@ -380,7 +432,6 @@ fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Resul
     doc.entry("local").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()))
         .as_array_of_tables_mut().context("expected [[local]]")?.push(table);
     let cfg = validate_text(&doc.to_string())?;
-    let store = crate::store::Store::open(paths)?;
     store.check_local_source(cfg.local.last().unwrap())?;
     let mut created = Vec::new();
     let result = (|| -> Result<()> {
@@ -398,7 +449,7 @@ fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Resul
                 created.push(child);
             }
         }
-        write_config(&paths.config_file, &doc.to_string())
+        file.write(&doc.to_string())
     })();
     if let Err(error) = result {
         for dir in created.iter().rev() {
@@ -411,8 +462,7 @@ fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Resul
 }
 
 pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let mut t = toml_edit::Table::new();
     t["id"] = toml_edit::value(uuid::Uuid::new_v4().to_string());
     t["display_name"] = toml_edit::value(spec.name.trim());
@@ -434,17 +484,20 @@ pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
         _ => bail!("dav is not a list of [[dav]] sections"),
     }
     if let Some(pw) = spec.password.as_deref().filter(|p| !p.is_empty() && spec.password_cmd.as_deref().is_none_or(str::is_empty)) {
-        let key = validate_edit(config_file, &doc.to_string())?.dav.last().unwrap().name.clone();
-        return publish_credential("password", &key, pw, || check_and_write(config_file, &doc.to_string()));
+        let key = validate_edit(&file.path, &doc.to_string())?.dav.last().unwrap().name.clone();
+        return publish_credential("password", &key, pw, || file.save(&doc.to_string()));
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 /// Apply path-based edits and validate the resulting configuration before writing. Numeric
 /// segments select entries such as identities.
 pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    update_locked(&ConfigEdit::lock(config_file)?, account, edits)
+}
+
+fn update_locked(file: &ConfigEdit, account: &str, edits: &[(Vec<&str>, Value)]) -> Result<Config> {
+    let mut doc = file.document()?;
     let acct = find_account(&mut doc, account)?;
     let had_secret = acct.get("auth").and_then(|auth| auth.get("client_secret_stored"))
         .and_then(|v| v.as_bool()) == Some(true);
@@ -534,10 +587,10 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
     }
     let text = doc.to_string();
     if let Some(secret) = secret {
-        let cfg = validate_edit(config_file, &text)?;
-        return publish_client_secret(cfg.account(account)?, secret, || check_and_write(config_file, &text));
+        let cfg = validate_edit(&file.path, &text)?;
+        return publish_client_secret(cfg.account(account)?, secret, || file.save(&text));
     }
-    let cfg = check_and_write(config_file, &text)?;
+    let cfg = file.save(&text)?;
     if reset_secret && had_secret && crate::secrets::delete("client_secret", account).is_err() {
         log::warn!("Could not remove the previous OAuth client secret. Unlock secure storage and run thurn-cli db clean.");
     }
@@ -631,8 +684,7 @@ pub fn get(config_file: &Path, account: &str, path: &[&str]) -> Option<String> {
 }
 
 pub fn add_identity(config_file: &Path, account: &str, address: &str, name: Option<&str>) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let acct = find_account(&mut doc, account)?;
     let mut t = toml_edit::Table::new();
     t["address"] = toml_edit::value(address);
@@ -643,7 +695,7 @@ pub fn add_identity(config_file: &Path, account: &str, address: &str, name: Opti
         toml_edit::Item::ArrayOfTables(a) => a.push(t),
         _ => bail!("identity is not a list"),
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 fn signatures_mut(doc: &mut toml_edit::DocumentMut) -> Result<&mut toml_edit::ArrayOfTables> {
@@ -678,15 +730,14 @@ pub fn signature_names(cfg: &Config) -> Vec<String> {
 
 /// Choose an unused name for the new signature.
 pub fn add_signature(config_file: &Path) -> Result<(Config, String)> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
-    let cfg: Config = toml::from_str(&text)?;
-    let name = (1..).map(|n| if n == 1 { "Signature".to_string() } else { format!("Signature {n}") }).find(|n| !cfg.signatures.iter().any(|s| &s.name == n)).unwrap();
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
+    let sigs = signatures_mut(&mut doc)?;
+    let name = (1..).map(|n| if n == 1 { "Signature".to_string() } else { format!("Signature {n}") }).find(|n| !sigs.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some(n.as_str()))).unwrap();
     let mut t = toml_edit::Table::new();
     t["name"] = toml_edit::value(name.as_str());
     t["text"] = toml_edit::value("");
-    signatures_mut(&mut doc)?.push(t);
-    Ok((check_and_write(config_file, &doc.to_string())?, name))
+    sigs.push(t);
+    Ok((file.save(&doc.to_string())?, name))
 }
 
 /// Renaming a signature updates every identity that uses it. Absent HTML selects plain text.
@@ -695,8 +746,7 @@ pub fn set_signature(config_file: &Path, old_name: &str, name: &str, text: &str,
     if name.is_empty() {
         bail!("give the signature a name");
     }
-    let src = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = src.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let sigs = signatures_mut(&mut doc)?;
     if name != old_name && sigs.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name)) {
         bail!("there is already a signature named {name:?}");
@@ -713,39 +763,39 @@ pub fn set_signature(config_file: &Path, old_name: &str, name: &str, text: &str,
     if name != old_name {
         rename_signature_refs(&mut doc, old_name, Some(name));
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 /// Clear references from identities when deleting their signature.
 pub fn remove_signature(config_file: &Path, name: &str) -> Result<Config> {
-    let src = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = src.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     signatures_mut(&mut doc)?.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
     if doc.get("signature").and_then(|a| a.as_array_of_tables()).is_some_and(|a| a.is_empty()) {
         doc.remove("signature");
     }
     rename_signature_refs(&mut doc, name, None);
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 /// Migrate inline identity signatures to named entries. Return whether the config changed.
 pub fn migrate_signatures(config_file: &Path) -> Result<bool> {
-    let Ok(src) = std::fs::read_to_string(config_file) else { return Ok(false) };
-    let mut doc: toml_edit::DocumentMut = src.parse().context("the current config doesn't parse; fix it first")?;
+    if !config_file.try_exists()? { return Ok(false) }
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let mut taken: Vec<String> = doc
         .get("signature")
         .and_then(|a| a.as_array_of_tables())
         .map(|a| a.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string)).collect())
         .unwrap_or_default();
     let mut moved = vec![];
+    let mut changed = false;
     if let Some(accts) = doc.get_mut("account").and_then(|a| a.as_array_of_tables_mut()) {
         for a in accts.iter_mut() {
             let Some(ids) = a.get_mut("identity").and_then(|i| i.as_array_of_tables_mut()) else { continue };
             for id in ids.iter_mut() {
                 let text = id.get("signature").and_then(|v| v.as_str()).map(str::to_string);
                 let html = id.get("signature_html").and_then(|v| v.as_str()).map(str::to_string);
-                id.remove("signature");
-                id.remove("signature_html");
+                changed |= id.remove("signature").is_some();
+                changed |= id.remove("signature_html").is_some();
                 let Some(text) = text.filter(|t| !t.trim().is_empty()) else { continue };
                 // Share one signature entry across identities with identical signatures.
                 if let Some((n, _, _)) = moved.iter().find(|(_, t, h): &&(String, String, Option<String>)| *t == text && *h == html) {
@@ -761,8 +811,8 @@ pub fn migrate_signatures(config_file: &Path) -> Result<bool> {
         }
     }
     if moved.is_empty() {
-        if doc.to_string() != src {
-            check_and_write(config_file, &doc.to_string())?;
+        if changed {
+            file.save(&doc.to_string())?;
         }
         return Ok(false);
     }
@@ -776,14 +826,13 @@ pub fn migrate_signatures(config_file: &Path) -> Result<bool> {
         }
         sigs.push(t);
     }
-    check_and_write(config_file, &doc.to_string())?;
+    file.save(&doc.to_string())?;
     Ok(true)
 }
 
 /// Replace a saved search with the same name, or append a new one.
 pub fn add_search(config_file: &Path, name: &str, query: &str) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let arr = doc.entry("search").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()));
     let toml_edit::Item::ArrayOfTables(a) = arr else { bail!("search is not a list of [[search]] sections") };
     a.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
@@ -791,13 +840,12 @@ pub fn add_search(config_file: &Path, name: &str, query: &str) -> Result<Config>
     t["name"] = toml_edit::value(name);
     t["query"] = toml_edit::value(query);
     a.push(t);
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 /// Preserve rule order because it controls evaluation.
 pub fn set_rules(config_file: &Path, rules: &[crate::config::Rule]) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let mut a = toml_edit::ArrayOfTables::new();
     for r in rules {
         let mut t = toml_edit::Table::new();
@@ -827,13 +875,12 @@ pub fn set_rules(config_file: &Path, rules: &[crate::config::Rule]) -> Result<Co
     } else {
         doc.insert("rule", toml_edit::Item::ArrayOfTables(a));
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 /// Replace an existing feed with the same subscription name.
 pub fn add_subscription(config_file: &Path, name: &str, url: &str, color: Option<&str>, refresh: Option<&str>) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let arr = doc.entry("subscription").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()));
     let toml_edit::Item::ArrayOfTables(a) = arr else { bail!("subscription is not a list of [[subscription]] sections") };
     a.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
@@ -847,13 +894,12 @@ pub fn add_subscription(config_file: &Path, name: &str, url: &str, color: Option
         t["refresh"] = toml_edit::value(r);
     }
     a.push(t);
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 /// Empty fields preserve the current name or color.
 pub fn set_subscription(config_file: &Path, name: &str, new_name: &str, color: &str) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let t = doc
         .get_mut("subscription")
         .and_then(|a| a.as_array_of_tables_mut())
@@ -865,36 +911,33 @@ pub fn set_subscription(config_file: &Path, name: &str, new_name: &str, color: &
     if !color.is_empty() {
         t["color"] = toml_edit::value(color);
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 pub fn remove_subscription(config_file: &Path, name: &str) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     if let Some(toml_edit::Item::ArrayOfTables(a)) = doc.get_mut("subscription") {
         a.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
         if a.is_empty() {
             doc.remove("subscription");
         }
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 pub fn remove_search(config_file: &Path, name: &str) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     if let Some(toml_edit::Item::ArrayOfTables(a)) = doc.get_mut("search") {
         a.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
         if a.is_empty() {
             doc.remove("search");
         }
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 pub fn remove_identity(config_file: &Path, account: &str, index: usize) -> Result<Config> {
-    let text = read_config_text(config_file)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("the current config doesn't parse; fix it first")?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
     let acct = find_account(&mut doc, account)?;
     match acct.get_mut("identity") {
         Some(toml_edit::Item::ArrayOfTables(a)) if a.len() > 1 && index < a.len() => {
@@ -903,7 +946,7 @@ pub fn remove_identity(config_file: &Path, account: &str, index: usize) -> Resul
         Some(toml_edit::Item::ArrayOfTables(_)) => bail!("an account needs at least one identity"),
         _ => bail!("no identities"),
     }
-    check_and_write(config_file, &doc.to_string())
+    file.save(&doc.to_string())
 }
 
 fn with_new_account(config_file: &Path, spec: &Spec) -> Result<String> {
@@ -960,22 +1003,24 @@ pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec, cancellation: crate::
 
 /// Preserve formatting outside the new account block.
 pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
-    let text = with_new_account(config_file, spec)?;
+    let file = ConfigEdit::lock(config_file)?;
+    let text = with_new_account(&file.path, spec)?;
     if let Some(secret) = spec.client_secret.as_deref() {
-        let cfg = validate_edit(config_file, &text)?;
-        return publish_client_secret(cfg.accounts.last().unwrap(), secret, || check_and_write(config_file, &text));
+        let cfg = validate_edit(&file.path, &text)?;
+        return publish_client_secret(cfg.accounts.last().unwrap(), secret, || file.save(&text));
     }
     if let Some(pw) = spec.password.as_deref().filter(|_| spec.oauth.is_none() && spec.password_cmd.is_none()) {
-        let key = validate_edit(config_file, &text)?.accounts.last().unwrap().name.clone();
-        return publish_credential("password", &key, pw, || check_and_write(config_file, &text));
+        let key = validate_edit(&file.path, &text)?.accounts.last().unwrap().name.clone();
+        return publish_credential("password", &key, pw, || file.save(&text));
     }
-    check_and_write(config_file, &text)
+    file.save(&text)
 }
 
 /// Replace just the credentials. Keep the incoming server, sync state and Maildir.
 pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str, client_secret: Option<&str>) -> Result<Config> {
     let mut edits = vec![(vec!["auth"], Value::Remove), (vec!["auth", "method"], Value::Str(method.into()))];
-    let config = Config::load(path)?;
+    let file = ConfigEdit::lock(path)?;
+    let config = Config::load(&file.path)?;
     let account = config.account(name)?;
     match method {
         "oauth2" if account.google_server() => {
@@ -987,12 +1032,12 @@ pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str,
                 edits.push((vec!["auth", "client_id"], Value::Str(credential.into())));
                 edits.push((vec!["auth", "client_secret"], Value::Str(secret.into())));
             }
-            update(path, name, &edits)
+            update_locked(&file, name, &edits)
         }
         "oauth2" if account.fastmail_server() => {
             edits.push((vec!["auth", "provider"], Value::Str("fastmail".into())));
             if !credential.is_empty() { edits.push((vec!["auth", "client_id"], Value::Str(credential.into()))); }
-            update(path, name, &edits)
+            update_locked(&file, name, &edits)
         }
         "token" | "password" => {
             anyhow::ensure!(method != "token" || account.is_jmap() && account.smtp.is_none(), "API tokens require JMAP submission");
@@ -1009,7 +1054,7 @@ pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str,
                 if account.dav.is_some() { edits.push((vec!["dav", "enabled"], Value::Bool(false))); }
                 if account.cal.is_some() { edits.push((vec!["cal", "enabled"], Value::Bool(false))); }
             }
-            publish_credential("password", &account.name, credential, || update(path, name, &edits))
+            publish_credential("password", &account.name, credential, || update_locked(&file, name, &edits))
         }
         _ => bail!("unsupported authentication method for this account"),
     }
@@ -1041,8 +1086,9 @@ fn publish_credential(kind: &str, key: &str, secret: &str, publish: impl FnOnce(
 // clear the index and saved sign-ins through remove_account.
 #[cfg(test)]
 fn remove(config_file: &Path, name: &str) -> Result<Config> {
-    let cfg = Config::load_for_setup(config_file)?;
-    check_and_write(config_file, &without_account_text(&read_config_text(config_file)?, cfg.account_key(name)?)?)
+    let file = ConfigEdit::lock(config_file)?;
+    let cfg = Config::load_for_setup(&file.path)?;
+    file.save(&without_account_text(&read_config_text(&file.path)?, cfg.account_key(name)?)?)
 }
 
 pub(crate) fn without_account_text(text: &str, name: &str) -> Result<String> {
@@ -1328,15 +1374,16 @@ pub fn store_password(config_file: &Path, name: &str, kind: &str, password: &str
 /// Move each credential to the keyring only after a successful readback. Return the migrated
 /// entries.
 pub fn move_passwords_to_keyring(config_file: &Path) -> Result<Vec<String>> {
-    let cfg: Config = toml::from_str(&read_config_text(config_file)?).context("the current config doesn't parse; fix it first")?;
+    let file = ConfigEdit::lock(config_file)?;
+    let cfg: Config = toml::from_str(&read_config_text(&file.path)?).context("the current config doesn't parse; fix it first")?;
     let mut moved = vec![];
     visit_passwords(&cfg, |name, kind, secret, path, what| {
         if kind == "client_secret" {
-            update(config_file, name, &[(path.to_vec(), Value::Str(secret.into()))])?;
+            update_locked(&file, name, &[(path.to_vec(), Value::Str(secret.into()))])?;
         } else {
-            store_password(config_file, name, kind, secret)?;
+            store_password(&file.path, name, kind, secret)?;
             anyhow::ensure!(crate::secrets::get(kind, name).as_deref() == Some(secret), "the keyring didn't keep {name}'s {what}");
-            update(config_file, name, &[(path.to_vec(), Value::Remove)])?;
+            update_locked(&file, name, &[(path.to_vec(), Value::Remove)])?;
         }
         moved.push(format!("{name}: {what}"));
         Ok(())
@@ -1379,7 +1426,7 @@ pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config,
     let text = without_account_text(&original, name)?;
     let remaining = validate_text(&text)?;
     // Check configuration writability before committing the removal.
-    drop(stage(&paths.config_file, text.as_bytes())?);
+    drop(stage(&ConfigEdit::lock(&paths.config_file)?.path, text.as_bytes())?);
     let dir = paths.mail_locations()?.0.remove(name);
     let warning = crate::store::deletion::remove(paths, name, &original, &text, local, purge)?;
     Ok((remaining, dir, warning))
@@ -1505,16 +1552,20 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
             "Unrecognized backup credential {key:?}"
         );
     }
-    let config = stage(&paths.config_file, b.config.as_bytes())?.into_temp_path();
+    let dir = paths.config_file.parent().context("Missing configuration directory")?;
+    crate::platform::permissions::private_dir().recursive(true).create(dir)?;
     let profile = crate::store::verify::profile_lock(paths)?;
     profile.try_lock().context("Stop syncing before restoring accounts")?;
     // Serialize restores that share this configuration and token store.
     let _lock = {
-        let dir = crate::platform::filesystem::directory_lock(paths.config_file.parent().context("Missing configuration directory")?, "restore.lock")?;
+        let dir = crate::platform::filesystem::directory_lock(dir, "restore.lock")?;
         dir.lock()?;
         dir
     };
-    let old = match std::fs::read(&paths.config_file) {
+    let _location = crate::store::rename::restore_location_lock(paths, &cfg)?;
+    let file = ConfigEdit::lock(&paths.config_file)?;
+    let config = stage(&file.path, b.config.as_bytes())?.into_temp_path();
+    let old = match std::fs::read(&file.path) {
         Ok(_) if !force => bail!("{} exists; use --force to replace it (a .bak copy is kept)", paths.config_file.display()),
         Ok(data) => Some(data),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1565,9 +1616,9 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
             stage(&backup, &old)?.persist(&backup)?;
         }
         if force {
-            config.persist(&paths.config_file)?;
+            config.persist(&file.path)?;
         } else {
-            config.persist_noclobber(&paths.config_file)?;
+            config.persist_noclobber(&file.path)?;
         }
         Ok((cfg, skipped))
     };
@@ -1620,6 +1671,80 @@ fn restore_secret(
 
 #[cfg(test)]
 mod tests {
+    fn two_accounts(path: &Path) -> Result<()> {
+        let account = |name: &str| format!("[[dav]]\nname='{name}'\nkind='caldav'\nurl='https://{name}.example.org'\nuser='me'\n");
+        write_private(path, (account("a") + &account("b")).as_bytes())?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_symlink_is_preserved() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir()?;
+        let real = tmp.path().join("real/settings");
+        let link = tmp.path().join("profile/config.toml");
+        two_accounts(&real)?;
+        std::fs::create_dir(link.parent().unwrap())?;
+        symlink("../real/settings", &link)?;
+        update(&link, "a", &[(vec!["display_name"], Value::Str("Calendar".into()))])?;
+        assert!(link.is_symlink());
+        assert_eq!(get(&real, "a", &["display_name"]).as_deref(), Some("Calendar"));
+        assert_eq!(std::fs::metadata(&real)?.permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o400))?;
+        assert!(add_search(&link, "new", "subject:today").is_err());
+        assert!(link.is_symlink());
+        std::fs::remove_file(&real)?;
+        assert!(add_search(&link, "new", "subject:today").is_err());
+        assert!(link.is_symlink() && !real.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_edits_are_serialized() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("config.toml");
+        two_accounts(&file)?;
+        #[cfg(unix)]
+        let alias = tmp.path().join("alias.toml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("config.toml", &alias)?;
+        #[cfg(not(unix))]
+        let alias = file.clone();
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers = [("a", file.clone()), ("b", alias)].map(|(key, path)| {
+            let gate = gate.clone();
+            std::thread::spawn(move || -> Result<()> {
+                gate.wait();
+                for n in 0..50 {
+                    update(&path, key, &[(vec!["display_name"], Value::Str(format!("{key}-{n}")))])?;
+                }
+                Ok(())
+            })
+        });
+        for worker in workers { worker.join().unwrap()?; }
+        let cfg = Config::load(&file)?;
+        for key in ["a", "b"] {
+            assert_eq!(cfg.account_key(&format!("{key}-49"))?, key);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn editor_does_not_block_or_replace_a_concurrent_save() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("config.toml");
+        two_accounts(&file)?;
+        let err = edit_config(&file, |draft| {
+            std::fs::write(draft, "# unsaved edit\n")?;
+            add_search(&file, "concurrent", "subject:today")?;
+            Ok(())
+        }).unwrap_err();
+        assert!(err.to_string().contains("changed while editing"));
+        assert!(std::fs::read_to_string(file)?.contains("concurrent"));
+        Ok(())
+    }
+
     #[test]
     fn first_account_can_enable_incoming_daemon_scans() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2335,7 +2460,19 @@ auth = {method="password", password="synthetic-secret"}
         assert!(!q.tokens().join(format!("{key}.json")).exists());
         assert_eq!(store_key::read(&q,&Key::primary(&key)).unwrap().unwrap().token.bearer(), "replacement");
         assert!(import(&q, &file, "correct horse", false).is_err(), "no silent overwrite");
+        #[cfg(unix)]
+        {
+            let target = q.config_file.with_file_name("dotfiles.toml");
+            std::fs::rename(&q.config_file, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &q.config_file).unwrap();
+            add_search(&q.config_file, "after backup", "is:unread").unwrap();
+        }
         import(&q, &file, "correct horse", true).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(q.config_file.is_symlink());
+            assert!(Config::load(&q.config_file).unwrap().searches.is_empty());
+        }
         assert!(q.config_file.with_extension("toml.bak").exists());
     }
 

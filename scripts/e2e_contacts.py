@@ -146,8 +146,9 @@ with open(ed, "w") as f:
 os.chmod(ed, 0o755)
 code, out = run(home, "contacts", "edit", "ann@dav.example", editor=ed)
 check(code == 0 and "saved Ann B. Lee" in out, f"edit → {out!r}")
-code, out = run(home, "contacts", "show", "Ann B. Lee", "--raw")
-check("FN:Ann B. Lee" in out, "the cache has the edit")
+for args in [("--raw", "Ann B. Lee"), ("Ann B. Lee", "--raw")]:
+    code, out = run(home, "contacts", "show", *args)
+    check(code == 0 and "FN:Ann B. Lee" in out, f"raw output for {args}")
 # A local edit must preserve concurrent server changes.
 status, listing = dav("REPORT", "/test/contacts/",
     '<?xml version="1.0"?><C:addressbook-query xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><prop><getetag/><C:address-data/></prop></C:addressbook-query>', {"Depth": "1"})
