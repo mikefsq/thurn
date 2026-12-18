@@ -67,6 +67,7 @@ pub struct Report {
     pub locked: bool,
     /// Never ask for a passphrase (input).
     quiet: bool,
+    refuse_decryption: bool,
 }
 
 impl Report {
@@ -254,6 +255,7 @@ fn verify_opaque(p: Protocol, signed: &[u8]) -> Result<(Vec<SigInfo>, Vec<u8>)> 
 
 /// Mark the report locked if quiet decryption requires a passphrase.
 fn decrypt(p: Protocol, cipher: &[u8], report: &mut Report) -> Result<(Vec<SigInfo>, Vec<u8>)> {
+    anyhow::ensure!(!report.refuse_decryption, "Decryption disabled");
     let mut ctx = context(p)?;
     if report.quiet {
         ctx.set_pinentry_mode(gpgme::PinentryMode::Cancel)?;
@@ -279,16 +281,24 @@ fn from_addr(raw: &[u8]) -> Option<String> {
 
 /// Verify and/or decrypt a message for reading (gpg-agent may ask for a passphrase).
 pub fn open(raw: &[u8]) -> Opened {
-    open_with(raw, false)
+    open_with(raw, false, false)
 }
 
 /// Suppress terminal pinentry and set `report.locked` when decryption needs a passphrase.
 pub fn open_quiet(raw: &[u8]) -> Opened {
-    open_with(raw, true)
+    open_with(raw, true, false)
 }
 
-fn open_with(raw: &[u8], quiet: bool) -> Opened {
-    let mut report = Report { quiet, ..Default::default() };
+/// Reconstruct the reader's signed MIME without ever asking GPG to decrypt.
+pub fn for_drag(raw: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let opened = open_with(raw, true, true);
+    anyhow::ensure!(opened.report.encrypted.is_none(), "Encrypted attachments cannot be dragged. Use Save As.");
+    anyhow::ensure!(!opened.report.locked && opened.report.decrypt_error.is_none(), "Could not open the signed message.");
+    Ok(opened.display.map_or(std::borrow::Cow::Borrowed(raw), std::borrow::Cow::Owned))
+}
+
+fn open_with(raw: &[u8], quiet: bool, refuse_decryption: bool) -> Opened {
+    let mut report = Report { quiet, refuse_decryption, ..Default::default() };
     if looks_protected(raw) && !crate::partial::omitted(raw).is_empty() {
         report.partial = true;
         return Opened { report, display: None };

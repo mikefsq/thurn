@@ -83,7 +83,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev \
-            libgpgme-dev libical-dev clang libclang-dev mold weston dbus-daemon bubblewrap xdg-dbus-proxy
+            libgpgme-dev libical-dev clang libclang-dev mold weston dbus-daemon bubblewrap xdg-dbus-proxy \
+            python3-dbus python3-gi gir1.2-glib-2.0 fonts-dejavu-core
       - name: Test security controls without release credentials
         shell: bash
         run: |
@@ -92,7 +93,10 @@ jobs:
           pkg-config --modversion webkitgtk-6.0 gtk4 gpgme
           cargo test --workspace --locked
           python3 -I scripts/e2e_graph_mail.py
+          # The WebKit network probe listens on the proxy port 9.
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=9
           scripts/test-webkit.sh
+          scripts/test-webkit.sh --gtk-tests
       - uses: actions/upload-artifact@v7
         if: always()
         with:

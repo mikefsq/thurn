@@ -44,31 +44,43 @@ pub fn for_viewer(html: &str, inline: &[(String, String, Vec<u8>)]) -> String {
     )
 }
 
+/// Reduce third-party HTML to the elements the draft editor understands.
+pub fn for_editor(html: &str) -> String {
+    ammonia::Builder::default()
+        .tags("b strong i em u s strike span a blockquote ul ol li div p br img".split_whitespace().collect())
+        .add_clean_content_tags(["title"])
+        .tag_attributes([("a", ["href"].into_iter().collect()), ("span", ["style"].into_iter().collect()),
+            ("li", ["value"].into_iter().collect()), ("img", ["src", "alt"].into_iter().collect())].into_iter().collect())
+        .generic_attributes(Default::default())
+        .url_schemes(["http", "https", "mailto", "cid"].into_iter().collect())
+        .url_relative(ammonia::UrlRelative::Deny)
+        .link_rel(None)
+        .attribute_filter(|_, attr, v| match attr {
+            "style" if !matches!(v.trim().trim_end_matches(';'), "font-size:1.4em" | "font-size:.85em") => None,
+            "src" if !v.starts_with("cid:") => None,
+            "href" if !allowed_link(v) => None,
+            _ => Some(Cow::Borrowed(v)),
+        }).clean(html).to_string()
+}
+
 /// Recover sender stylesheets for Original view and strip resource references.
 fn style_sheets(html: &str) -> String {
     let mut css = String::new();
+    let mut sheet = String::new();
     let _ = lol_html::rewrite_str(
         html,
         lol_html::RewriteStrSettings::new().append_element_content_handler(lol_html::text!("style", |t| {
-            css.push_str(t.as_str());
+            sheet.push_str(t.as_str());
+            if t.last_in_text_node() {
+                let (safe, _) = crate::css::inert(&sheet);
+                if !css.is_empty() { css.push_str("</style><style>"); }
+                css.push_str(&safe.replace("</", "<\\/"));
+                sheet.clear();
+            }
             Ok(())
         })),
     );
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css.as_str();
-    while let Some(i) = rest.to_ascii_lowercase().find("url(") {
-        out.push_str(&rest[..i]);
-        out.push_str("none");
-        rest = rest[i..].find(')').map_or("", |j| &rest[i + j + 1..]);
-    }
-    out.push_str(rest);
-    out.lines()
-        .filter(|l| !l.trim_start().to_ascii_lowercase().starts_with("@import"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .replace("@import", "")
-        .replace("expression(", "none(")
-        .replace("</", "<\\/")
+    css
 }
 
 /// Build the Clean view from message structure and the supplied theme CSS.
@@ -244,14 +256,7 @@ fn clean(html: &str, inline: &[(String, String, Vec<u8>)], keep_links: bool, kee
         .add_generic_attributes(["style", "class", "align", "valign", "bgcolor", "width", "height", "border", "cellpadding", "cellspacing", "color", "face", "size", "dir"])
         .attribute_filter(move |_el, attr, value| match attr {
             // CSS can trigger a network request even on an element without a src attribute.
-            "style" => {
-                let v = value.to_ascii_lowercase();
-                if ["url(", "expression", "@import", "behavior", "image-set", "-moz-binding"].iter().any(|b| v.contains(b)) {
-                    None
-                } else {
-                    Some(Cow::Borrowed(value))
-                }
-            }
+            "style" => (!crate::css::inert(value).1).then_some(Cow::Borrowed(value)),
             "href" => (keep_links && allowed_link(value)).then_some(Cow::Borrowed(value)),
             "src" if !value.trim().to_ascii_lowercase().starts_with("data:") => None,
             _ => Some(Cow::Borrowed(value)),
@@ -377,6 +382,36 @@ mod tests {
                 assert!(!page.contains(bad), "retained {bad} in {page}");
             }
         }
+    }
+
+    #[test]
+    fn escaped_css_loads_and_editor_input() {
+        for css in [r"u\72l(https://bad.example)",r#"\69mage-set("https://bad.example" 1x)"#,
+                    r#"var(--x, -webkit-image-set("https://bad.example" 1x))"#,r"\55 RL('https://bad.example')"] {
+            let html = format!(r#"<style>@\69mport "https://bad.example"; .ok{{color:red;background:{css}}}</style><b style="background:{}">ok</b>"#, css.replace('"',"&quot;"));
+            for out in [sanitize(&html,"",&[]),for_viewer(&html,&[])] {
+                assert!(!out.contains("bad.example") && out.contains("color:red"),"{out}");
+            }
+        }
+        let out = for_editor(r#"<title>bad</title><style>bad</style><!-- bad --><script>bad</script>
+            <a href="javascript:bad">ok</a><img src="https://bad"><img src="cid:keep"><b>&#x41;&#66;</b>"#);
+        assert_eq!(for_editor(&out), out);
+        assert!(!out.contains("bad") && out.contains("cid:keep") && out.contains("<b>AB</b>"),"{out}");
+    }
+
+    #[test]
+    fn style_sheet_cannot_close_the_style_element() {
+        let out = style_sheets(r#"<style>p::after{content:"</strong>"}</style>"#);
+        assert!(!out.contains("</"), "{out}");
+        let out = for_viewer("<style>p{color:red}</style><script>bad()</script><style>q{color:blue}</style>", &[]);
+        assert!(!out.contains("bad()") && out.contains("q{color:blue}"));
+    }
+
+    #[test]
+    fn style_errors_are_local_to_one_sheet() {
+        let html = "<style>a{color:red})</style><style>p{background:url(bad url)}</style><style>b{color:blue}</style>";
+        let out = for_viewer(html, &[]);
+        assert!(out.contains("a{color:red}") && out.contains("b{color:blue}") && !out.contains("bad url"), "{out}");
     }
 
     #[test]

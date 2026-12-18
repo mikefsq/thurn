@@ -114,15 +114,40 @@ fn names_a_file(word: &str) -> bool {
     !w.contains("://") && !w.starts_with("www.") && !w.contains('/') && w.rsplit_once('.').is_some_and(|(_, end)| FILE_ENDINGS.contains(&end))
 }
 
-/// Approximate a site boundary, including common two-part suffixes such as co.uk.
+/// Include private hosting suffixes. Treat SharePoint customers separately too.
 fn same_site(a: &str, b: &str) -> bool {
-    let site = |h: &str| {
-        let labels: Vec<&str> = h.trim_start_matches("www.").split('.').collect();
-        let n = labels.len();
-        let take = if n >= 3 && labels[n - 2].len() <= 3 && labels[n - 1].len() == 2 { 3 } else { 2 };
-        labels[n.saturating_sub(take)..].join(".")
-    };
+    fn site(host: &str) -> String {
+        let h = host.trim_end_matches('.').to_ascii_lowercase();
+        if h.parse::<std::net::IpAddr>().is_ok() { return h; }
+        if let Some(prefix) = h.strip_suffix(".sharepoint.com") {
+            let tenant = prefix.rsplit('.').next().unwrap();
+            return format!("{}.sharepoint.com", tenant.strip_suffix("-my").unwrap_or(tenant));
+        }
+        let host = h.strip_prefix("www.").unwrap_or(&h);
+        psl::domain_str(host).unwrap_or(host).to_owned()
+    }
     site(a) == site(b)
+}
+
+#[test]
+fn shared_hosts_have_separate_tenants() {
+    for suffix in ["github.io","blogspot.com","web.app","sharepoint.com","k12.ca.us","s3.amazonaws.com"] {
+        assert!(!same_site(&format!("x.{suffix}"), &format!("y.{suffix}")), "{suffix}");
+    }
+    assert!(same_site("www.Example.co.uk.", "mail.example.co.uk"));
+    assert!(!same_site("192.168.1.1", "10.0.1.1"));
+    for (label, dest, mismatch) in [
+        ("blogspot.com", "www.blogspot.com", false),
+        ("bank.co.uk", "secure.bank.co.uk", false),
+        ("bank.co.uk", "fakebank.co.uk", true),
+        ("bücher.de", "xn--bcher-kva.de", false),
+        ("apple.com", "xn--pple-43d.com", true),
+        ("contoso.sharepoint.com", "contoso-my.sharepoint.com", false),
+        ("contoso.sharepoint.com", "other-my.sharepoint.com", true),
+    ] {
+        let link = inspect(1, label, &format!("https://{dest}/"));
+        assert_eq!(link.warnings.iter().any(|w| w.contains("text says")), mismatch, "{label} → {dest}");
+    }
 }
 
 /// Decode known redirects and flag suspicious destinations or misleading labels.

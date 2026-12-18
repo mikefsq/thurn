@@ -24,6 +24,11 @@ pub struct Filters {
 }
 
 impl Filters {
+    #[cfg(all(test, unix))]
+    pub(crate) fn stub(dir: &Path) -> Self {
+        Self { bogofilter: Some(dir.join("stub")), clam: None, wordlist: dir.join("words") }
+    }
+
     /// Marking junk only needs the classifier. Avoid probing ClamAV on the UI thread.
     pub fn spam_only(cfg: &Config, paths: &Paths) -> Self {
         let bogofilter = (cfg.filters.spam == FilterMode::Auto).then(|| which("bogofilter")).flatten();
@@ -139,11 +144,16 @@ pub const UNSCANNED_WARNING: &str = "ClamAV is unavailable. This attachment has 
 /// Opening or saving never starts a scan. Check the
 /// verdict for the exact bytes the caller will expose, including after a prompt.
 pub fn attachment_access(cfg: &Config, paths: &Paths, store: &Store, raw: &[u8]) -> Result<AttachmentAccess> {
+    attachment_access_with(cfg, store, raw, || Filters::detect(cfg, paths).has_scanner())
+}
+
+/// A drag cannot prompt. Its caller can skip scanner discovery and refuse unscanned bytes.
+pub fn attachment_access_with(cfg: &Config, store: &Store, raw: &[u8], available: impl FnOnce() -> bool) -> Result<AttachmentAccess> {
     if cfg.filters.virus == ClamMode::Off { return Ok(AttachmentAccess::Allowed); }
     match store.malware_scan(&crate::store::digest(raw))? {
         Some(None) => Ok(AttachmentAccess::Allowed),
         Some(Some(signature)) => anyhow::bail!("Attachment blocked: {signature}"),
-        None if !Filters::detect(cfg, paths).has_scanner() => Ok(AttachmentAccess::ConfirmUnscanned),
+        None if !available() => Ok(AttachmentAccess::ConfirmUnscanned),
         None => anyhow::bail!("Attachments have not been scanned. Scan this message first."),
     }
 }
@@ -415,16 +425,8 @@ pub fn pass(store: &Store, f: &Filters, limit: usize) -> Result<usize> {
         return Ok(0);
     }
     let since = jiff::Timestamp::now().as_second() - RECENT_DAYS * 86_400;
-    for (id, as_spam, before) in store.to_train(since, limit)? {
-        if let Some(path) = store.file_path(id)? {
-            match f.train(&path, as_spam, before) {
-                Ok(()) => store.save_trained(id, as_spam)?,
-                Err(e) => {
-                    log::warn!("{e:#}");
-                    break;
-                }
-            }
-        }
+    for (id, as_spam, _) in store.to_train(since, limit)? {
+        store.train_message(id, as_spam, f)?;
     }
     let mut classified = 0;
     for (id, _) in store.unfiltered(since, limit)? {

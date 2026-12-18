@@ -11,10 +11,26 @@ pub fn enable() {
     }
 }
 
-pub fn startup() {
+pub fn startup(window: &gtk::ApplicationWindow) {
+    use gtk::prelude::*;
     if let Some(start) = START.get() {
         report("window_present", *start, 1);
+        let previous = std::cell::Cell::new(Instant::now());
+        window.add_tick_callback(move |_, _| {
+            let last = previous.replace(Instant::now());
+            if last.elapsed() > std::time::Duration::from_millis(100) {
+                report("main_loop_stall", last, 1);
+            }
+            gtk::glib::ControlFlow::Continue
+        });
     }
+}
+
+pub fn timed<T>(stage: &'static str, work: impl FnOnce() -> T) -> T {
+    let timer = Timer::start();
+    let result = work();
+    timer.record(stage, 1);
+    result
 }
 
 pub struct Timer(Option<Instant>);

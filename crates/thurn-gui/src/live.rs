@@ -230,55 +230,64 @@ impl Gui {
             s.applying();
         }
         let g = self.clone();
-        let previous = self.engine.current.take();
-        let (paths, tx, network) = (
-            self.paths.clone(),
-            self.engine.tx.clone(),
-            self.connectivity.network.clone(),
-        );
+        let mut previous = g.engine.current.take();
         glib::spawn_future_local(async move {
             let storage = change.is_some();
-            // A purge must not race a calendar or address book refresh that
-            // could repopulate the deleted cache. The GTK loop stays active.
-            while storage && (g.contact_sync.running() || g.calendar_sync.running()) {
-                glib::timeout_future(std::time::Duration::from_millis(100)).await;
-            }
-            let result = gio::spawn_blocking(move || {
-                if let Some(mut previous) = previous {
-                    previous.stop();
-                }
-                // Even a rejected edit needs the old configuration running again.
-                let edit = change.map_or(Ok(None), |change| change(&paths));
-                let store = match Store::open(&paths) {
-                    Ok(store) => store,
-                    Err(error) => return Err(edit.err().unwrap_or(error)),
-                };
-                let cfg = Config::load_for_setup(&paths.config_file)?;
-                let engine = Engine::start_with_network(&cfg, &paths, tx, false, &store, network)?;
-                anyhow::Ok((cfg, engine, edit))
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Err(anyhow::anyhow!(
-                    "Mail worker stopped while applying settings."
-                ))
-            });
+            let mut change = change;
             let mut edit = Ok(None);
-            let result = result.and_then(|(cfg, engine, change)| {
-                edit = change;
-                g.store.refresh_roots(&g.paths)?;
-                g.engine.current.replace(Some(engine));
-                if storage && !g.engine.again.get() {
-                    g.refresh_settings(cfg, true);
+            let result = loop {
+                let (paths, tx, network) = (
+                    g.paths.clone(),
+                    g.engine.tx.clone(),
+                    g.connectivity.network.clone(),
+                );
+                let job = change.take();
+                // A purge must not race a calendar or address book refresh that
+                // could repopulate the deleted cache. The GTK loop stays active.
+                while storage && (g.contact_sync.running() || g.calendar_sync.running()) {
+                    glib::timeout_future(std::time::Duration::from_millis(100)).await;
                 }
-                Ok(())
-            });
+                let result = gio::spawn_blocking(move || {
+                    if let Some(mut previous) = previous {
+                        previous.stop();
+                    }
+                    // Even a rejected edit needs the old configuration running again.
+                    let edit = job.map(|change| change(&paths));
+                    let start = (|| {
+                        let store = Store::open(&paths)?;
+                        let cfg = Config::load_for_setup(&paths.config_file)?;
+                        let engine =
+                            Engine::start_with_network(&cfg, &paths, tx, false, &store, network)?;
+                        anyhow::Ok((cfg, engine))
+                    })();
+                    (edit, start)
+                })
+                .await;
+                let result = match result {
+                    Ok((outcome, start)) => {
+                        if let Some(outcome) = outcome {
+                            edit = outcome;
+                        }
+                        start.and_then(|(cfg, engine)| {
+                            g.store.refresh_roots(&g.paths)?;
+                            g.engine.current.replace(Some(engine));
+                            if storage && !g.engine.again.get() {
+                                g.refresh_settings(cfg, true);
+                            }
+                            Ok(())
+                        })
+                    }
+                    Err(_) => Err(anyhow::anyhow!(
+                        "Mail worker stopped while applying settings."
+                    )),
+                };
+                if !g.engine.again.replace(false) {
+                    break result;
+                }
+                previous = g.engine.current.take();
+            };
             g.engine.applying.set(false);
             dispatch::wake();
-            if g.engine.again.replace(false) {
-                g.reload_sync(None);
-                return;
-            }
             for (key, cmd) in g.engine.pending.take() {
                 g.engine.send(&key, cmd);
             }
@@ -311,6 +320,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_mailboxes() -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
+        mailboxes(200)
+    }
+
+    fn mailboxes(count: u32) -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
         let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
         assert!(home.is_absolute() && home.read_dir()?.next().is_none());
         let paths = Paths::discover()?;
@@ -343,7 +356,7 @@ password="unused"
         let second = db.upsert_folder("second", "INBOX", None, Some("inbox"), true)?;
         let raw = b"Subject: Test\r\n\r\nHello";
         for folder in [first, second] {
-            let headers = (1..=200)
+            let headers = (1..=count)
                 .map(|uid| store::parse_header(uid, raw, Some(uid as i64), 50, store::SEEN))
                 .collect::<Vec<_>>();
             db.insert_headers(folder, &headers)?;
@@ -384,6 +397,61 @@ password="unused"
 
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn large_drag_does_not_export_until_requested() -> anyhow::Result<()> {
+        let (_app, g, db, first, second) = mailboxes(250)?;
+        for folder in [first, second] {
+            for uid in 1..=250 {
+                db.store_body(folder, uid, b"Subject: Test\r\n\r\nHello")?;
+            }
+        }
+        wait(|| g.row_load.borrow().is_none() && g.list.total() == 500);
+        g.list.selection.select_all();
+        let start = Instant::now();
+        let provider = g.drag_content(0).unwrap();
+        eprintln!("Preparing 500 messages took {:?}", start.elapsed());
+        let exports = || std::fs::read_dir(g.paths.tmp()).into_iter().flatten().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("drag-")).collect::<Vec<_>>();
+        assert!(exports().is_empty());
+        let export = || -> anyhow::Result<_> {
+            let stream = gio::MemoryOutputStream::new_resizable();
+            glib::MainContext::default().block_on(provider.write_mime_type_future(
+                "text/uri-list", &stream, glib::Priority::DEFAULT))?;
+            stream.close(gio::Cancellable::NONE)?;
+            Ok(stream.steal_as_bytes())
+        };
+        let list = export()?;
+        assert_eq!(std::str::from_utf8(&list)?.lines().count(), 500);
+        assert_eq!(export()?, list);
+        assert_eq!(exports().len(), 1);
+        let dir = exports()[0].path();
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 500);
+        assert!(dir.join("Test.eml").exists() && dir.join("Test (2).eml").exists());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&dir.metadata()?.permissions()) & 0o777, 0o700);
+        g.window.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn closing_eml_windows_releases_buffers() -> anyhow::Result<()> {
+        let (_app, g, _db, _, _) = test_mailboxes()?;
+        for n in 1..=10 {
+            let mut raw = b"Subject: test\r\n\r\n".to_vec();
+            raw.resize(1024 * 1024, b'x');
+            g.show_eml(raw);
+            let buf = Arc::downgrade(&g.files.borrow()[&-n]);
+            let w = g.message_windows.borrow().last().unwrap().clone();
+            w.upgrade().unwrap().window.close();
+            wait(|| {
+                g.files.borrow().is_empty() && buf.upgrade().is_none() && w.upgrade().is_none()
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn quit_confirms_each_unsaved_draft() -> anyhow::Result<()> {
         use crate::local_pim_test::find;
         let (_app, g, _db, _, _) = test_mailboxes()?;
@@ -410,6 +478,99 @@ password="unused"
         assert!(!g.quitting.get());
         click("Discard");
         wait(|| g.quitting.get());
+        Ok(())
+    }
+
+    // The isolated GTK harness prepends this empty test profile to PATH.
+    #[cfg(unix)]
+    fn trainer(g: &Gui, fail: bool) -> anyhow::Result<std::path::PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = g.paths.config_file.parent().unwrap();
+        assert_eq!(std::env::split_paths(&std::env::var_os("PATH").unwrap()).next().as_deref(), Some(dir));
+        let exe = dir.join("bogofilter");
+        std::fs::write(&exe, format!("#!/bin/sh\nprintf '%s\\n' \"$3\" >> \"$0.calls\"\nsleep 0.3\nexit {}\n", u8::from(fail)))?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        Arc::make_mut(&mut g.cfg.borrow_mut()).filters.spam = thurn_core::config::FilterMode::Auto;
+        // Capture the commands where the live-settings queue would hold them.
+        g.engine.current.take();
+        g.engine.applying.set(true);
+        g.connectivity.network.set_online(true);
+        Ok(dir.join("bogofilter.calls"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires the isolated GTK harness"]
+    fn junk_after_selection_change_keeps_undo() -> anyhow::Result<()> {
+        let (_app, g, db, folder, _) = test_mailboxes()?;
+        let junk = db.upsert_folder("first", "Junk", None, Some("junk"), true)?;
+        db.store_body(folder, 100, b"Subject: Junk\r\n\r\nspam")?;
+        g.reload_folders();
+        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400 && g.folder_list.borrow().iter().any(|f| f.id == junk));
+        let calls = trainer(&g, false)?;
+        g.list.go_to(100);
+        let mut row = db.row(100)?.unwrap();
+        row.message_id = Some("junk@example.org".into());
+        msgwin::MessageWindow::open_related(&g, row.clone());
+        let window = g.message_windows.borrow().last().unwrap().clone();
+        let start = Instant::now();
+        g.act_on(vec![row.clone()], thurn_core::actions::Target::Junk);
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(g.list.total(), 399);
+        g.list.go_to(101);
+        g.act_on(vec![row], thurn_core::actions::Target::Junk);
+        wait(|| g.spam_pending.borrow().is_empty());
+        assert_eq!(std::fs::read_to_string(calls)?, "-s\n");
+        assert_eq!(g.last_act.borrow().as_ref().unwrap().0.len(), 1);
+        assert_eq!(g.list.selected().unwrap().id, 101);
+        assert!(!g.list.contains_id(100));
+        wait(|| window.upgrade().is_none());
+        assert_eq!(g.engine.pending.borrow().iter().filter(|(_, cmd)| matches!(cmd, Cmd::Act { id: 100, .. })).count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires the isolated GTK harness"]
+    fn training_failure_is_reported() -> anyhow::Result<()> {
+        let (_app, g, db, folder, _) = test_mailboxes()?;
+        for id in 100..103 {
+            db.store_body(folder, id, format!("Subject: Test {id}\r\n\r\nspam").as_bytes())?;
+        }
+        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        trainer(&g, true)?;
+        g.list.select_ids(&[100, 101, 102]);
+        g.act(thurn_core::actions::Target::Junk);
+        assert_eq!(g.list.total(), 397);
+        wait(|| g.spam_pending.borrow().is_empty());
+        assert!(g.activity.borrow().iter().any(|e| e.error && e.text.contains("Spam training failed")));
+        assert_eq!(g.engine.pending.borrow().iter().filter(|(_, cmd)| matches!(cmd, Cmd::Act { .. })).count(), 3);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires the isolated GTK harness"]
+    fn not_spam_result_ignores_next_message() -> anyhow::Result<()> {
+        let (_app, g, mut db, _, _) = test_mailboxes()?;
+        let junk = db.upsert_folder("first", "Junk", None, Some("junk"), true)?;
+        for uid in 1..=2 {
+            let raw = format!("Subject: Junk {uid}\r\nMessage-ID: <{uid}@test>\r\n\r\nHello");
+            db.insert_headers(junk, &[store::parse_header(uid, raw.as_bytes(), Some(uid as i64), 50, store::SEEN)])?;
+            db.store_body(junk, uid, raw.as_bytes())?;
+        }
+        g.reload_folders();
+        wait(|| g.folder_list.borrow().iter().any(|f| f.id == junk));
+        assert!(g.folders.select_folder(junk));
+        wait(|| g.row_load.borrow().is_none() && g.list.total() == 2);
+        let calls = trainer(&g, false)?;
+        g.list.go_to(401);
+        wait(|| g.preview.spam.root.get_visible() && g.preview.subject.text() == "Junk 1");
+        for _ in 0..2 { g.preview.spam.action.button.emit_clicked(); }
+        g.list.go_to(402);
+        wait(|| g.spam_pending.borrow().is_empty() && g.preview.subject.text() == "Junk 2");
+        assert_eq!(std::fs::read_to_string(calls)?, "-n\n");
+        assert!(g.preview.spam.root.get_visible() && g.last_act.borrow().is_some());
         Ok(())
     }
 
@@ -444,6 +605,7 @@ password="unused"
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn live_theme_preserves_open_message() -> anyhow::Result<()> {
         use webkit6::prelude::*;
+        let _shutdown = crate::htmlview::Shutdown;
         let (_app, g, db, folder, _) = test_mailboxes()?;
         g.window.set_opacity(1.0);
         // Wait for an actual frame before triggering the theme measurement.
@@ -532,6 +694,7 @@ password="unused"
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn cached_html_keeps_previous_frame_and_header_until_ready() -> anyhow::Result<()> {
         use webkit6::prelude::*;
+        let _shutdown = crate::htmlview::Shutdown;
         let (_app, g, db, folder, _) = test_mailboxes()?;
         g.window.set_opacity(1.0);
         for (uid, name) in [(100, "First"), (101, "Second")] {
@@ -575,11 +738,41 @@ password="unused"
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn source_is_bounded_and_follows_selection() -> anyhow::Result<()> {
+        crate::profile::enable();
+        let (_app, g, db, folder, _) = test_mailboxes()?;
+        let mut raw = b"Subject: Large\r\nContent-Type: application/octet-stream\r\n\r\n".to_vec();
+        raw.extend(("A".repeat(78) + "\r\n").repeat(524288).bytes());
+        db.store_body(folder, 100, &raw)?;
+        drop(raw);
+        db.store_body(folder, 101, b"Subject: Small\r\n\r\nHi")?;
+        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        let source = || gtk::Window::list_toplevels().into_iter().find_map(|w| {
+            let win = w.downcast::<gtk::Window>().ok()?;
+            win.title()?.starts_with("Source").then_some(win)
+        });
+        g.list.go_to(101);
+        g.show_source(false);
+        g.list.go_to(100);
+        g.show_source(false);
+        wait(|| source().is_some());
+        let win = source().unwrap();
+        let text = crate::local_pim_test::find(win.upcast_ref(), &|_: &gtk::TextView| true).unwrap();
+        assert!((2_000_000..=2_097_152).contains(&text.buffer().char_count()));
+        win.close();
+        assert!(source().is_none());
+        g.window.close();
+        Ok(())
+    }
+
     #[cfg(has_webkit)]
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn closing_message_window_releases_webview() -> anyhow::Result<()> {
         use webkit6::prelude::*;
+        let _shutdown = crate::htmlview::Shutdown;
         let (_app, g, db, folder, _) = test_mailboxes()?;
         let raw = b"Subject: Test\r\nContent-Type: text/html\r\n\r\n<p>Test message</p>";
         db.store_body(folder, 1, raw)?;
@@ -590,8 +783,8 @@ password="unused"
             w.window.set_opacity(0.0);
             let window = w.window.downgrade();
             let view = w.pane().html.view().downgrade();
-            w.pane().html.prepare("<p>Message</p>", Some(gdk::RGBA::WHITE), |_| true);
-            wait(|| !w.pane().html.view().is_loading());
+            // A filter may still be compiling before WebKit reports is_loading.
+            wait(|| w.pane().html.view().uri().is_some() && !w.pane().html.view().is_loading());
             w.window.close();
             drop(w);
             wait(|| window.upgrade().is_none());

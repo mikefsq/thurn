@@ -246,6 +246,7 @@ password="unused"
     g.change_storage(|paths| {
         thurn_core::accounts::remove_account(paths, "test", false).map(|(_, _, warning)| warning)
     });
+    g.apply_settings((*g.cfg()).clone(), true);
     applied();
     assert!(g.cfg().accounts.is_empty());
     assert!(parent.join("Saved").is_dir());
@@ -269,6 +270,7 @@ password="unused"
     applied();
     assert!(archive.join(".Before/cur").is_dir());
     g.change_storage(|_| anyhow::bail!("rejected edit"));
+    g.apply_settings((*g.cfg()).clone(), true);
     wait(|| !g.engine.applying.get());
     assert!(s.status.text().contains("rejected edit"));
     g.engine.send(&key, create("After"));

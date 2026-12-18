@@ -732,8 +732,9 @@ impl RichEditor {
     /// Resolve cid: references against the supplied message parts.
     pub fn insert_html_with(&self, at: &mut gtk::TextIter, html: &str, images: &[thurn_core::compose::Carried]) {
         let buf = self.view.buffer();
-        let body = html.split_once("<body").and_then(|(_, b)| b.split_once('>')).map(|(_, b)| b).unwrap_or(html);
-        let body = body.split("</body>").next().unwrap_or(body);
+        // HTML5 parsing decodes both decimal and hexadecimal character references.
+        let html = thurn_render::browser::for_editor(html);
+        let body = html.as_str();
         let mut tags: Vec<String> = vec![];
         let mut list: Vec<(bool, usize)> = vec![];
         let mut first_line = true;

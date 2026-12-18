@@ -176,3 +176,23 @@ fn incoming_scans_use_committed_downloads_only() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn attachment_access_probes_only_unscanned_mail() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, db, inbox, ..) = mailbox(dir.path())?;
+    let raw = message(1);
+    db.store_body(inbox, 1, &raw)?;
+    let mut cfg: Config = toml::from_str("[filters]\nvirus='daemon'")?;
+    assert!(attachment_access_with(&cfg, &db, &raw, || false)? == AttachmentAccess::ConfirmUnscanned);
+    assert!(attachment_access_with(&cfg, &db, &raw, || true).is_err());
+    let no_probe = || panic!("unexpected scanner probe");
+    cfg.filters.virus = ClamMode::Off;
+    assert!(attachment_access_with(&cfg, &db, &raw, no_probe)? == AttachmentAccess::Allowed);
+    cfg.filters.virus = ClamMode::Daemon;
+    db.record_malware_scan(1, &digest(&raw), None)?;
+    assert!(attachment_access_with(&cfg, &db, &raw, no_probe)? == AttachmentAccess::Allowed);
+    db.record_malware_scan(1, &digest(&raw), Some("infected"))?;
+    assert!(attachment_access_with(&cfg, &db, &raw, no_probe).is_err());
+    Ok(())
+}

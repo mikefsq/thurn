@@ -92,7 +92,8 @@ pub(super) struct Ready {
     pub page: Option<String>,
     pub items: Vec<Attachment>,
     pub images: Vec<(String, gtk::gdk::Texture)>,
-    pub scan: Option<(String, ScanBanner)>,
+    pub hash: String,
+    pub scan: Option<ScanBanner>,
 }
 
 impl Request {
@@ -290,12 +291,11 @@ impl Request {
         }
         self.check()?;
         let scan = (!items.is_empty() && !allow_images).then(|| {
-            let banner = match verdict.flatten() {
+            match verdict.flatten() {
                 Some(signature) => ScanBanner::Blocked(signature),
                 None if thurn_core::filters::Filters::detect(&self.cfg, &self.paths).has_scanner() => ScanBanner::Pending,
                 None => ScanBanner::Unavailable,
-            };
-            (hash, banner)
+            }
         });
         Ok(Some(Ready {
             report,
@@ -315,6 +315,7 @@ impl Request {
             page,
             items,
             images,
+            hash,
             scan,
         }))
     }
@@ -467,6 +468,55 @@ mod tests {
         assert!(independent.load(Ordering::Acquire));
     }
 
+    const FILES: &[u8] = concat!("From: Test <test@example.org>\r\nSubject: Files\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
+            "--b\r\nContent-Type: text/plain\r\n\r\nBody of the latest message\r\n",
+            "--b\r\nContent-Type: application/pdf; name=test.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJjZA==\r\n--b--\r\n").as_bytes();
+
+    fn drag(g: &Gui, id: i64, hash: &str) -> anyhow::Result<Vec<u8>> {
+        let start = Instant::now();
+        let provider = g.drag_file(id, 0, false, hash.to_owned()).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(50), "drag blocked GTK");
+        let stream = gtk::gio::MemoryOutputStream::new_resizable();
+        gtk::glib::MainContext::default().block_on(provider.write_mime_type_future(
+            "text/uri-list", &stream, gtk::glib::Priority::DEFAULT))?;
+        stream.close(gtk::gio::Cancellable::NONE)?;
+        let bytes = stream.steal_as_bytes();
+        let file = gtk::gio::File::for_uri(std::str::from_utf8(&bytes)?.trim());
+        Ok(std::fs::read(file.path().unwrap())?)
+    }
+
+    #[test]
+    #[ignore = "requires the isolated GTK harness with a silent clamd endpoint"]
+    fn signed_attachment_drag_after_scan() -> anyhow::Result<()> {
+        let (_app, g, db, folder, _) = crate::live::tests::test_mailboxes()?;
+        let path = &g.paths.config_file;
+        let config = std::fs::read_to_string(path)?;
+        std::fs::write(path, config.replace("spam='off'", "spam='off'\nvirus='daemon'"))?;
+        g.cfg.replace(Arc::new(Config::load(path)?));
+        assert_eq!(g.cfg().filters.virus, thurn_core::config::ClamMode::Daemon);
+        let pending = std::str::from_utf8(FILES)?;
+        let signed = format!("Subject: Signed\r\nContent-Type: multipart/signed; boundary=s; protocol=\"application/pgp-signature\"\r\n\r\n--s\r\n{}\r\n--s\r\nContent-Type: application/pgp-signature\r\n\r\nsig\r\n--s--\r\n", pending);
+        let signed = signed.as_bytes();
+        db.store_body(folder, 100, signed)?;
+        let inner = crypto::open_quiet(signed).display.unwrap();
+        let shown = store::digest(&inner);
+        assert_ne!(shown, store::digest(signed));
+        db.record_malware_scan(100, &store::digest(signed), None)?;
+        assert!(drag(&g, 100, &shown).is_err());
+        db.record_malware_scan(100, &shown, None)?;
+        assert_eq!(drag(&g, 100, &shown)?, b"abcd");
+        db.record_malware_scan(100, &shown, Some("Blocked"))?;
+        assert!(drag(&g, 100, &shown).is_err());
+        let encrypted = b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\nopaque";
+        assert!(crypto::for_drag(encrypted).unwrap_err().to_string().contains("Save As"));
+        std::fs::write(path, config)?;
+        g.cfg.replace(Arc::new(Config::load(path)?));
+        db.store_body(folder, 101, encrypted)?;
+        let error = drag(&g, 101, &store::digest(encrypted)).unwrap_err();
+        assert!(error.to_string().contains("Save As"), "{error}");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn rapid_preview_changes_keep_latest_body_and_scan_gate() -> anyhow::Result<()> {
@@ -518,9 +568,7 @@ virus="auto"
             })
             .collect::<Vec<_>>();
         db.insert_headers(folder, &headers)?;
-        let raw=concat!("From: Test <test@example.org>\r\nSubject: Files\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
-            "--b\r\nContent-Type: text/plain\r\n\r\nBody of the latest message\r\n",
-            "--b\r\nContent-Type: application/pdf; name=test.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJjZA==\r\n--b--\r\n").as_bytes();
+        let raw = FILES;
         db.store_body(folder, 600, b"Subject: Previous\r\n\r\nPrevious message")?;
         db.store_body(folder, 200, raw)?;
         let pending = String::from_utf8(raw.to_vec())?.replace("Subject: Files", "Subject: Pending files");
@@ -561,14 +609,15 @@ virus="auto"
         p.conversation_bar.bar.set_expanded(false);
         p.conversation_bar.bar.set_expanded(true);
         assert_eq!(p.conversation.first_child(), Some(member));
-        assert!(g.drag_file(201, 0, false).is_none());
         let pending_hash = store::digest(pending.as_bytes());
+        assert!(drag(&g, 201, &pending_hash).is_err());
         assert_eq!(db.malware_scan(&pending_hash)?, None);
         db.record_malware_scan(201, &pending_hash, None)?;
         wait(|| !banner.is_visible() && g.preview.attachments.is_sensitive());
         assert!(p.rescan.button.get_visible() && p.rescan.button.is_sensitive());
         assert_eq!(p.rescan.button.label().as_deref(), Some("Rescan Attachments"));
-        assert!(g.drag_file(201, 0, false).is_some());
+        assert_eq!(drag(&g, 201, &pending_hash)?, b"abcd");
+        assert!(drag(&g, 201, "stale preview").is_err());
         g.list.go_to(600);
         g.list.go_to(200);
         wait(|| !g.preview.empty.is_visible() && g.preview.subject.text() == "Files");

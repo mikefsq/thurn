@@ -53,6 +53,12 @@ type MenuAction = Box<dyn Fn(&Rc<CalendarWin>)>;
 type WinFn = fn(&Rc<CalendarWin>);
 /// A file to attach to an event: name, type, contents.
 type NewFile = (String, String, Vec<u8>);
+
+#[cfg(test)]
+thread_local! {
+    // Observe the real pending vector without keeping it or its buffers alive.
+    static LIVE_PENDING: RefCell<std::rc::Weak<RefCell<Vec<NewFile>>>> = const { RefCell::new(std::rc::Weak::new()) };
+}
 /// Where an event is drawn (x, y, width, height), for clicks.
 type Hit = ((f64, f64, f64, f64), Occurrence);
 
@@ -189,9 +195,8 @@ fn time_field(t: Time) -> gtk::Entry {
     e.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Select a time"));
     // Normalize typed times when focus leaves the field.
     let focus = gtk::EventControllerFocus::new();
-    let e2 = e.clone();
-    focus.connect_leave(move |_| {
-        if let Some(v) = parse_time(&e2.text()) {
+    focus.connect_leave(|c| {
+        if let Some(e2) = c.widget().and_downcast::<gtk::Entry>() && let Some(v) = parse_time(&e2.text()) {
             e2.set_text(&v.strftime(hm()).to_string());
         }
     });
@@ -216,13 +221,13 @@ fn time_field(t: Time) -> gtk::Entry {
         let (at, rect) = anchor(e.upcast_ref(), gtk::gdk::Rectangle::new(0, 0, e.width(), e.height()));
         pop.set_parent(&at);
         pop.set_pointing_to(Some(&rect));
-        let (e2, p2) = (e.clone(), pop.clone());
+        let (e2, p2) = (e.downgrade(), pop.downgrade());
         list.connect_row_activated(move |_, row| {
             // Use the same clock format as the visible row.
-            if let Some(v) = parse_time(&row.widget_name()) {
+            if let (Some(e2), Some(v)) = (e2.upgrade(), parse_time(&row.widget_name())) {
                 e2.set_text(&v.strftime(hm()).to_string());
             }
-            p2.popdown();
+            if let Some(p) = p2.upgrade() { p.popdown(); }
         });
         pop.connect_closed(|p| {
             let p = p.clone();
@@ -2223,50 +2228,44 @@ impl CalendarWin {
         self.run_job(what, Some(form), job);
     }
 
+    fn current(&self) -> bool {
+        self.gui().is_some_and(|g| g.calwin.borrow().as_deref().is_some_and(|w| std::ptr::eq(w,self)))
+    }
+
     fn run_job(self: &Rc<Self>, what: &str, form: Option<gtk::Widget>, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         if self.busy.replace(true) {
             let what = what.to_owned();
             self.jobs.borrow_mut().push_back(Box::new(move |me| me.run_job(&what, form, job)));
             return;
         }
-        self.status.set_text(&format!("{what}…"));
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(job());
-        });
+        if self.current() { self.status.set_text(&format!("{what}…")); }
         let me = Rc::clone(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-            match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                r => {
-                    if let Some(form) = &form {
-                        form.set_sensitive(true);
-                        if matches!(r, Ok(Ok(_))) && me.editor.child().as_ref() == Some(form) {
-                            dismiss_editor(&me.editor);
-                        }
-                    }
-                    me.reload();
-                    if let Some(g) = me.gui() { g.refresh_invitations(); }
-                    match r {
-                        Ok(Ok(msg)) => me.status.set_text(&msg),
-                        Ok(Err(e)) => {
-                            me.status.set_text("");
-                            if let Some(g) = me.gui() {
-                                g.set_status(&e, true);
-                            }
-                            gtk::AlertDialog::builder().message("The calendar was not changed").detail(&e).build().show(Some(&me.window));
-                        }
-                        Err(_) => me.status.set_text("The calendar operation was interrupted."),
-                    }
-                    me.busy.set(false);
-                    crate::dispatch::wake();
-                    let next = me.jobs.borrow_mut().pop_front();
-                    if let Some(next) = next {
-                        next(&me);
-                    }
-                    glib::ControlFlow::Break
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(job).await.unwrap_or_else(|_| Err("Calendar operation interrupted".into()));
+            if let Some(g) = me.gui() {
+                g.refresh_invitations();
+                match &result {
+                    Err(e) => { g.record_activity(e, true); g.set_status(e, true); }
+                    Ok(text) if !me.current() => g.set_status(text, false),
+                    _ => {}
+                }
+                if !me.current() && let Some(win) = g.calwin.borrow().clone() { win.reload(); }
+            }
+            if me.current() {
+                if let Some(form) = form {
+                    form.set_sensitive(true);
+                    if result.is_ok() && me.editor.child().as_ref() == Some(&form) { dismiss_editor(&me.editor); }
+                }
+                me.reload();
+                me.status.set_text(result.as_deref().unwrap_or_default());
+                if let Err(e) = result {
+                    gtk::AlertDialog::builder().message("The calendar was not changed").detail(&e).build().show(Some(&me.window));
                 }
             }
+            me.busy.set(false);
+            crate::dispatch::wake();
+            let next = me.jobs.borrow_mut().pop_front();
+            if let Some(next) = next { next(&me); }
         });
     }
 
@@ -2364,26 +2363,42 @@ impl CalendarWin {
             Some(path)
         } else { None };
         let (cfg, paths) = (g.pim_config(), g.paths.clone());
-        let confirmed_unscanned = cfg.filters.virus != thurn_core::config::ClamMode::Off
-            && !thurn_core::filters::Filters::detect(&cfg, &paths).has_scanner();
+        let (probe, home) = (cfg.clone(), paths.clone());
+        let check = gio::spawn_blocking(move ||
+            probe.filters.virus != thurn_core::config::ClamMode::Off &&
+            !thurn_core::filters::Filters::detect(&probe, &home).has_scanner()).await;
+        if !self.current() {
+            return match check {
+                Ok(true) => g.set_status("Attachment cancelled. ClamAV is unavailable.", true),
+                Ok(false) => g.set_status("Attachment cancelled. Calendar closed.", false),
+                Err(_) => g.set_status("Scanner check interrupted", true),
+            };
+        }
+        let Ok(confirmed_unscanned) = check else { return self.status.set_text("Scanner check interrupted") };
+        if g.cfg().filters.virus != cfg.filters.virus { return; }
         if confirmed_unscanned && !crate::extra::confirm_unscanned(self.window.upcast_ref(), &name, if save { "Save" } else { "Open" }).await {
             return;
         }
+        if !self.current() || g.cfg().filters.virus != cfg.filters.virus { return; }
         let account = account.to_owned();
         self.status.set_text(&format!("Downloading {name}…"));
         let result = gio::spawn_blocking(move || {
             let acct = cfg.pim_account(&account)?;
             thurn_core::send::block_on(graph_calendar::fetch_file(&acct, &cfg, &paths, &event, &file, destination.as_deref(), confirmed_unscanned))
         }).await;
-        match result {
-            Ok(Ok(Some(warning))) => self.status.set_text(warning),
-            Ok(Ok(None)) => self.status.set_text(&format!("{} {name}", if save { "Saved" } else { "Opened" })),
+        let (text, error) = match result {
+            Ok(Ok(Some(warning))) => (warning.to_string(), true),
+            Ok(Ok(None)) => (format!("{} {name}", if save { "Saved" } else { "Opened" }), false),
             Ok(Err(e)) => {
-                self.status.set_text(&format!("{name}: {e:#}"));
-                gtk::AlertDialog::builder().message("Could not access the attachment").detail(format!("{e:#}")).build().show(Some(&self.window));
+                if self.current() {
+                    gtk::AlertDialog::builder().message("Could not access the attachment").detail(format!("{e:#}")).build().show(Some(&self.window));
+                }
+                (format!("{name}: {e:#}"), true)
             }
-            Err(_) => self.status.set_text("Attachment download interrupted"),
-        }
+            Err(_) => ("Attachment download interrupted".to_owned(), true),
+        };
+        if self.current() { self.status.set_text(&text); }
+        else { g.set_status(&text, error); }
     }
 
     fn exchange_attachment_list(self: &Rc<Self>, list: &gtk::Box, account: String, occ: &Occurrence) {
@@ -2611,6 +2626,8 @@ impl CalendarWin {
         url.set_tooltip_text(Some("Copy the event URL"));
         let existing_files: Vec<(String, String)> = existing.as_ref().map(|(_, o)| o.attachments.clone()).unwrap_or_default();
         let pending: Rc<RefCell<Vec<NewFile>>> = Rc::default();
+        #[cfg(test)]
+        LIVE_PENDING.replace(Rc::downgrade(&pending));
         let dropped: Rc<RefCell<Vec<String>>> = Rc::default();
         let files_l = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(24).css_classes(["dim"]).build();
         let show_files = {
@@ -2979,8 +2996,8 @@ impl CalendarWin {
         });
         let s2 = save_it.clone();
         save.connect_clicked(move |_| s2());
-        let s2 = save_it.clone();
-        title.connect_activate(move |_| s2());
+        let s2 = Rc::downgrade(&save_it);
+        title.connect_activate(move |_| if let Some(save) = s2.upgrade() { save() });
         let (w, ex) = (Rc::downgrade(self), existing);
         let (cfg, paths) = (g.pim_config(), g.paths.clone());
         delete.connect_clicked(move |_| {
@@ -3929,5 +3946,78 @@ fn stale_edit_stays_open_until_saved() -> anyhow::Result<()> {
     calendar.run_edit("Saving", || Ok("Saved".into()));
     wait(|| !calendar.busy.get());
     assert!(!calendar.editor.is_visible());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the isolated GTK harness with a silent clamd endpoint"]
+fn editor_and_closed_jobs_release_widgets() -> anyhow::Result<()> {
+    use crate::live::tests::{test_mailboxes, wait};
+    use crate::local_pim_test::find;
+    let (_app, g, _, _, _) = test_mailboxes()?;
+    let acct = g.pim_config().pim_account(thurn_core::config::LOCAL_PIM)?;
+    thurn_core::send::block_on(cal::create_calendar(&acct, &g.paths, "Personal", ""))?;
+    let w = g.calendar_window();
+    wait(|| w.body.is_mapped() && w.body.width() > 0);
+    for _ in 0..20 {
+        w.new_event_now();
+        LIVE_PENDING.with_borrow(|files| files.upgrade().unwrap().borrow_mut().push(
+            ("example".into(), "application/octet-stream".into(), vec![0; 1_000_000])));
+        let entry = |name| find(w.editor.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some(name));
+        let title = entry("New Event").unwrap().downgrade();
+        let time = find(w.editor.upcast_ref(), &|e: &gtk::Entry| e.icon_name(gtk::EntryIconPosition::Secondary).is_some()).unwrap();
+        wait(|| time.is_mapped() && time.width() > 0);
+        time.emit_by_name::<()>("icon-press", &[&gtk::EntryIconPosition::Secondary]);
+        let pop = find(w.editor.upcast_ref(), &|p: &gtk::Popover| p.is_visible()).unwrap();
+        pop.popdown();
+        let weak = pop.downgrade();
+        drop(pop);
+        wait(|| weak.upgrade().is_none());
+        let field = time.downgrade();
+        drop(time);
+        let keys = w.editor.child().unwrap().first_child().unwrap().observe_controllers().iter::<glib::Object>()
+            .flatten().find_map(|c| c.downcast::<gtk::EventControllerKey>().ok()).unwrap();
+        assert!(keys.emit_by_name::<bool>("key-pressed", &[&gtk::gdk::Key::Escape, &0u32, &gtk::gdk::ModifierType::empty()]));
+        drop(keys);
+        wait(|| title.upgrade().is_none() && field.upgrade().is_none());
+        assert_eq!(LIVE_PENDING.with_borrow(|files| files.strong_count()), 0);
+    }
+    let windows = || gtk::Window::list_toplevels().iter().filter(|w| w.is_visible()).count();
+    let count = windows();
+    let (tx,rx) = std::sync::mpsc::channel();
+    w.run("Saving", || Err("closed calendar error".into()));
+    w.run("Next", move || { tx.send(()).unwrap(); Ok("done".into()) });
+    w.window.close();
+    let other = g.calendar_window();
+    wait(|| !w.busy.get());
+    rx.try_recv()?;
+    assert!(!w.current() && other.current());
+    assert_eq!(g.status.text(), "done");
+    assert!(g.activity.borrow().iter().any(|e| e.error && e.text == "closed calendar error"));
+    assert_eq!(windows(), count);
+    assert_ne!(other.status.text(), "done");
+    assert_ne!(w.status.text(), "done");
+
+    // Let the isolated harness direct the availability check to a silent daemon.
+    let config = g.paths.data_dir.join("silent-clamd.conf");
+    assert_eq!(thurn_core::env("CLAMD_CONFIG").as_deref(), Some(config.as_os_str()));
+    let daemon = std::net::TcpListener::bind("127.0.0.1:0")?;
+    daemon.set_nonblocking(true)?;
+    std::fs::write(config, format!("TCPAddr 127.0.0.1\nTCPSocket {}\n", daemon.local_addr()?.port()))?;
+    let path = &g.paths.config_file;
+    std::fs::write(path, std::fs::read_to_string(path)?.replace("spam='off'", "spam='off'\nvirus='daemon'"))?;
+    let check = other.clone();
+    let task = glib::spawn_future_local(async move {
+        let file = EventAttachment { id: "test".into(), name: "test.pdf".into(),
+            kind: "#microsoft.graph.fileAttachment".into(), content_type: None, size: None };
+        check.access_exchange_file("test", "event".into(), file, false).await;
+    });
+    let client = RefCell::new(None);
+    wait(|| { *client.borrow_mut() = daemon.accept().ok(); client.borrow().is_some() });
+    other.window.close();
+    drop(client);
+    glib::MainContext::default().block_on(task).unwrap();
+    assert!(g.status.text().contains("ClamAV is unavailable"));
+    assert!(windows() < count);
     Ok(())
 }

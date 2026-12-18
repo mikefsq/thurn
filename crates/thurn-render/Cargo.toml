@@ -9,6 +9,8 @@ description = "Message rendering for thurn"
 
 [dependencies]
 ammonia = "4.2.5"
+cssparser = { version = "0.36", default-features = false }
+psl = "2"
 base64 = "0.23.1"
 html2text = "0.17.4"
 idna = "1.1.0"

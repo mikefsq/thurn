@@ -783,7 +783,7 @@ pub fn attachment_tile(
     on_server: bool,
     open: impl Fn() + 'static,
     save_as: impl Fn() + 'static,
-    drag_file: impl Fn() -> Option<gio::File> + 'static,
+    drag_file: impl Fn() -> Option<gdk::ContentProvider> + 'static,
 ) -> gtk::Widget {
     let tile = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     tile.add_css_class("attachment");
@@ -845,10 +845,7 @@ pub fn attachment_tile(
     // Materialize the private temporary file only when a drag starts.
     let drag = gtk::DragSource::new();
     drag.set_actions(gdk::DragAction::COPY);
-    drag.connect_prepare(move |_, _, _| {
-        let file = drag_file()?;
-        Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&[file]).to_value()))
-    });
+    drag.connect_prepare(move |_, _, _| drag_file());
     tile.add_controller(drag);
     tile.upcast()
 }

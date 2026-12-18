@@ -102,6 +102,7 @@ struct View {
     controller: ICoreWebView2Controller,
     web: ICoreWebView2,
     pending_page: Rc<RefCell<Option<String>>>,
+    navigation: Rc<Cell<Option<u64>>>,
     bounds: Cell<Option<RECT>>,
     clean: Cell<bool>,
 }
@@ -154,7 +155,32 @@ impl View {
             settings.SetIsScriptEnabled(false)?;
             settings.SetAreHostObjectsAllowed(false)?;
             settings.SetAreDefaultScriptDialogsEnabled(false)?;
-            settings.SetAreDefaultContextMenusEnabled(false)?;
+            // With page scripts disabled some runtimes suppress DOM listeners.
+            // Handle right-click natively and never expose Edge's menu.
+            let weak = Rc::downgrade(reader);
+            web.cast::<ICoreWebView2_11>()?.add_ContextMenuRequested(
+                &ContextMenuRequestedEventHandler::create(Box::new(move |sender, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    args.SetHandled(true)?;
+                    let Some(web) = sender else { return Ok(()) };
+                    let target = args.ContextMenuTarget()?;
+                    let mut selected = BOOL::default();
+                    target.HasSelection(&mut selected)?;
+                    let mut at = windows::Win32::Foundation::POINT::default();
+                    args.Location(&mut at)?;
+                    let weak = weak.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(r) = weak.upgrade() && r.is_front(&web)
+                            && let Some(widget) = r.widget.upgrade()
+                        {
+                            let scale = widget.scale_factor() as f64;
+                            crate::preview::reader_menu(&widget, at.x as f64 / scale, at.y as f64 / scale, selected.as_bool());
+                        }
+                    });
+                    Ok(())
+                })), &mut token,
+            )?;
+            settings.SetAreDefaultContextMenusEnabled(true)?;
             settings.SetAreDevToolsEnabled(false)?;
             settings.SetAreBrowserAcceleratorKeysEnabled(false)?;
             settings.SetIsPasswordAutosaveEnabled(false)?;
@@ -167,6 +193,7 @@ impl View {
             settings.SetIsWebMessageEnabled(true)?;
 
             let pending_page = self.pending_page.clone();
+            let navigation = self.navigation.clone();
             let weak = Rc::downgrade(reader);
             web.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
@@ -176,8 +203,20 @@ impl View {
                         args.Uri(&mut uri)?;
                         let uri = CoTaskMemPWSTR::from(uri).to_string();
                         if let Some(page) = pending_page.take() {
-                            if matches_page(&uri, &page) {
-                                args.SetCancel(false)?;
+                            // NavigateToString may report about:blank for *any* document.
+                            // Serialize starts so only one submitted page can match it.
+                            if let Some(r) = weak.upgrade()
+                                && let Some(web) = sender.as_ref()
+                                && r.back.borrow().as_ref().is_some_and(|v| v.web == *web)
+                            {
+                                if r.pending.borrow().as_ref().is_some_and(|p| p.page.is_some()) {
+                                    glib::idle_add_local_once(move || r.navigate());
+                                } else if matches_page(&uri, &page) {
+                                    let mut id = 0;
+                                    args.NavigationId(&mut id)?;
+                                    navigation.set(Some(id));
+                                    args.SetCancel(false)?;
+                                }
                             }
                         } else if let Some(web) = sender {
                             preview_navigation(weak.clone(), web, uri);
@@ -279,12 +318,14 @@ impl View {
                     if let (Some(web), Some(args)) = (sender, args) {
                         let mut success = BOOL::default();
                         args.IsSuccess(&mut success)?;
+                        let mut id = 0;
+                        args.NavigationId(&mut id)?;
                         let weak = weak.clone();
                         glib::idle_add_local_once(move || {
                             if let Some(r) = weak.upgrade()
-                                && r.is_loading(&web)
+                                && r.is_loading(&web, id)
                             {
-                                r.loaded(web, success.as_bool());
+                                r.loaded(web, success.as_bool(), id);
                             }
                         });
                     }
@@ -357,14 +398,9 @@ fn preview_navigation(weak: std::rc::Weak<Reader>, web: ICoreWebView2, uri: Stri
 const BRIDGE: &str = r#"(() => {
     const send = (kind, e, a) => chrome.webview.postMessage(
         [kind, a?.href || '', a?.innerText || '', e.clientX, e.clientY]);
-    for (const type of ['click', 'auxclick', 'contextmenu', 'mouseover', 'mouseout']) {
+    for (const type of ['click', 'auxclick', 'mouseover', 'mouseout']) {
         document.addEventListener(type, e => {
             const a = e.target.closest?.('a[href]');
-            if (type === 'contextmenu') {
-                e.preventDefault();
-                const selected = !window.getSelection().isCollapsed;
-                if (selected || !a) return send(selected ? 'selection' : 'menu', e, null);
-            }
             if (!a || (type === 'auxclick' && e.button === 2)) return;
             if (type === 'mouseover') send('hover', e, a);
             else if (type === 'mouseout') send('hover', e, null);
@@ -389,7 +425,7 @@ struct Reader {
     link: OnLink,
     hover: OnHover,
     env: RefCell<Option<ICoreWebView2Environment>>,
-    creating: Cell<bool>,
+    creating: Cell<Option<std::time::Instant>>,
     unavailable: Cell<bool>,
     front: RefCell<Option<View>>,
     back: RefCell<Option<View>>,
@@ -405,20 +441,18 @@ impl Reader {
         self.front.borrow().as_ref().is_some_and(|v| v.web == *web)
     }
 
-    fn is_loading(&self, web: &ICoreWebView2) -> bool {
+    fn is_loading(&self, web: &ICoreWebView2, id: u64) -> bool {
         self.pending.borrow().as_ref().is_some_and(|p| p.page.is_none())
-            && self.back.borrow().as_ref().is_some_and(|v| v.web == *web)
+            && self.back.borrow().as_ref().is_some_and(|v| v.web == *web && v.navigation.get() == Some(id))
     }
 
     fn link_event(&self, json: &str) {
-        let Some(widget) = self.widget.upgrade().filter(|w| w.is_mapped()) else { return };
+        if !self.widget.upgrade().is_some_and(|w| w.is_mapped()) { return; }
         type Event = (String, String, String, f64, f64);
         let Ok((kind, uri, label, x, y)) = serde_json::from_str::<Event>(json) else {
             return;
         };
         match kind.as_str() {
-            "selection" | "menu" => crate::preview::reader_menu(
-                &widget, x * self.zoom.get(), y * self.zoom.get(), kind == "selection"),
             "hover" => (self.hover)((!uri.is_empty()).then_some(uri.as_str()), &label),
             "link" if !uri.is_empty() => (self.link)(&uri, &label, x * self.zoom.get(), y * self.zoom.get()),
             _ => (),
@@ -467,6 +501,14 @@ impl Reader {
         }
     }
 
+    fn expire_page(&self) {
+        // A late controller remains usable for the next selection.
+        if let Some(p) = self.pending.take() {
+            self.back.take();
+            (p.done)(false);
+        }
+    }
+
     fn fail(&self) {
         self.back.take();
         if let Some(p) = self.pending.take() {
@@ -476,16 +518,17 @@ impl Reader {
     }
 
     fn unavailable(&self) {
-        self.creating.set(false);
+        self.creating.set(None);
         self.unavailable.set(true);
         log::warn!("WebView2 unavailable, displaying mail as text");
         self.fail();
     }
 
     fn start(self: &Rc<Self>) -> Result<()> {
-        if self.creating.replace(true) {
+        if self.creating.get().is_some() {
             return Ok(());
         }
+        self.creating.set(Some(std::time::Instant::now()));
         if self.env.borrow().is_some() {
             return self.create_controller();
         }
@@ -496,7 +539,7 @@ impl Reader {
         let folder = HSTRING::from(paths.data_dir.join("WebView2").as_os_str());
         let weak = Rc::downgrade(self);
         let cb = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, env| {
-            if let Some(r) = weak.upgrade() {
+            if let Some(r) = weak.upgrade().filter(|r| !r.unavailable.get()) {
                 if let (Ok(()), Some(env)) = (status, env) {
                     r.env.replace(Some(env));
                     if r.create_controller().is_err() {
@@ -513,7 +556,7 @@ impl Reader {
 
     fn create_controller(self: &Rc<Self>) -> Result<()> {
         let Some(surface) = self.widget.upgrade().and_then(|w| w.native()).and_then(|n| n.surface()) else {
-            self.creating.set(false);
+            self.creating.set(None);
             self.fail();
             return Ok(());
         };
@@ -521,7 +564,7 @@ impl Reader {
         let parent = host.hwnd;
         let weak = Rc::downgrade(self);
         let cb = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
-            let Some(r) = weak.upgrade() else {
+            let Some(r) = weak.upgrade().filter(|r| !r.unavailable.get()) else {
                 if let Some(c) = controller {
                     unsafe {
                         let _ = c.Close();
@@ -529,7 +572,7 @@ impl Reader {
                 }
                 return Ok(());
             };
-            r.creating.set(false);
+            r.creating.set(None);
             if let (Ok(()), Some(controller)) = (status, controller)
                 && let Ok(web) = unsafe { controller.CoreWebView2() }
             {
@@ -538,6 +581,7 @@ impl Reader {
                     controller,
                     web,
                     pending_page: Rc::default(),
+                    navigation: Rc::default(),
                     bounds: Cell::new(None),
                     clean: Cell::new(false),
                 };
@@ -564,6 +608,9 @@ impl Reader {
     }
 
     fn navigate(&self) {
+        if self.back.borrow().as_ref().is_none_or(|v| v.pending_page.borrow().is_some()) {
+            return;
+        }
         let Some((page, clean)) = self
             .pending
             .borrow_mut()
@@ -575,6 +622,7 @@ impl Reader {
         let result = {
             let back = self.back.borrow();
             let view = back.as_ref().unwrap();
+            view.navigation.set(None);
             view.clean.set(clean);
             let html = HSTRING::from(&page);
             view.pending_page.replace(Some(page));
@@ -588,7 +636,7 @@ impl Reader {
         }
     }
 
-    fn loaded(self: &Rc<Self>, web: ICoreWebView2, success: bool) {
+    fn loaded(self: &Rc<Self>, web: ICoreWebView2, success: bool, id: u64) {
         if !success {
             return self.fail();
         }
@@ -596,7 +644,7 @@ impl Reader {
         let sender = web.clone();
         execute(&web, BRIDGE, move |result| {
             if let Some(r) = weak.upgrade()
-                && r.is_loading(&sender)
+                && r.is_loading(&sender, id)
             {
                 if result != "true" {
                     return r.fail();
@@ -655,7 +703,7 @@ impl HtmlView {
             link,
             hover,
             env: RefCell::default(),
-            creating: Cell::new(false),
+            creating: Cell::new(None),
             unavailable: Cell::new(false),
             front: RefCell::default(),
             back: RefCell::default(),
@@ -714,9 +762,9 @@ impl HtmlView {
         let r = &self.reader;
         if let Some(prev) = r.pending.take() {
             prev.timer.remove();
-            if prev.page.is_none() {
-                r.back.take();
-            }
+        }
+        if r.creating.get().is_some_and(|start| start.elapsed() >= Duration::from_secs(120)) {
+            r.unavailable();
         }
         if r.unavailable.get() {
             done(false);
@@ -739,15 +787,7 @@ impl HtmlView {
         }
         let weak = Rc::downgrade(r);
         let timer = glib::timeout_add_local_once(Duration::from_secs(15), move || {
-            if let Some(r) = weak.upgrade()
-                && let Some(p) = r.pending.take()
-            {
-                r.back.take();
-                if r.creating.get() {
-                    r.unavailable();
-                }
-                (p.done)(false);
-            }
+            if let Some(r) = weak.upgrade() { r.expire_page(); }
         });
         r.pending.replace(Some(Pending {
             page: Some(page),
@@ -932,6 +972,25 @@ mod tests {
         window.present();
         wait_for(|| view.widget.is_mapped());
 
+        view.reader.creating.set(Some(std::time::Instant::now()));
+        let expired = Rc::new(Cell::new(false));
+        let flag = expired.clone();
+        view.prepare("slow", None, move |ok| { flag.set(!ok); true });
+        glib::MainContext::default().find_source_by_id(&view.reader.pending.borrow().as_ref().unwrap().timer)
+            .expect("timeout").destroy();
+        view.reader.expire_page();
+        assert!(expired.get() && view.available());
+        view.reader.creating.set(None);
+        load(&view, "<p>first</p>", None);
+        load(&view, "<p>second</p>", None);
+        let back = view.reader.back.borrow().as_ref().unwrap().controller.as_raw();
+        for i in 0..3 {
+            view.prepare(&format!("<p>stale {i}</p>"), None, |_| panic!("published stale page"));
+        }
+        load(&view, "<p>latest</p>", None);
+        assert_eq!(view.reader.front.borrow().as_ref().unwrap().controller.as_raw(), back);
+        assert!(evaluate(&view, "document.body.innerText").contains("latest"));
+
         // Deliberately omit the sanitizer and CSP from this fixture to test
         // the independent native policy. The only possible request is local.
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -953,7 +1012,15 @@ mod tests {
 
         assert!(view.widget.activate_action("reader.select-all", None).is_ok());
         assert!(evaluate(&view, "window.getSelection().toString()").contains("Review"));
-        evaluate(&view, "document.querySelector('a').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))");
+        let web = view.reader.front.borrow().as_ref().unwrap().web.clone();
+        for action in ["mousePressed", "mouseReleased"] {
+            let params = serde_json::json!({"type":action, "button":"right", "x":30, "y":15, "clickCount":1});
+            unsafe {
+                web.CallDevToolsProtocolMethod(w!("Input.dispatchMouseEvent"), &HSTRING::from(params.to_string()),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| result))).unwrap();
+            }
+        }
+        drop(web);
         let popup = || view.widget.last_child().and_downcast::<gtk::PopoverMenu>();
         wait_for(|| popup().is_some_and(|p| p.is_mapped()));
         assert!(clicked.borrow().is_empty());

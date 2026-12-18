@@ -75,6 +75,46 @@ pub fn confirm(parent: &gtk::Window, message: &str, detail: &str, yes: &str, don
     });
 }
 
+/// Never overwrite another export or an existing file, even if subjects collide.
+pub(super) fn export_eml(dir: &std::path::Path, base: &str, raw: &[u8],
+                         suffixes: &mut std::collections::HashMap<String, usize>) -> std::io::Result<std::path::PathBuf> {
+    let n = suffixes.entry(base.to_owned()).or_default();
+    loop {
+        *n += 1;
+        let path = dir.join(if *n == 1 { format!("{base}.eml") } else { format!("{base} ({n}).eml") });
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(e) = std::io::Write::write_all(&mut file, raw) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(e);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn save_message(status: gtk::Label, path: std::path::PathBuf,
+                read: impl FnOnce() -> anyhow::Result<std::sync::Arc<Vec<u8>>> + Send + 'static) {
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(move || {
+            let timer = crate::profile::Timer::start();
+            let data = read()?;
+            std::fs::write(&path, &**data)?;
+            timer.record("gtk_save_message", data.len());
+            anyhow::Ok(path)
+        }).await;
+        status.set_text(&match result {
+            Ok(Ok(path)) => format!("Saved {}", path.display()),
+            Ok(Err(e)) => format!("Not saved: {e:#}"),
+            Err(_) => "Save interrupted".into(),
+        });
+    });
+}
+
 impl Gui {
     /// The folder a folder command is about: the one selected in the folder
     /// pane (a right click selects it first).
@@ -177,29 +217,40 @@ impl Gui {
         });
     }
 
-    /// Request a missing message asynchronously. Use its in-memory plaintext for display after
-    /// decryption.
-    fn selected_raw(&self) -> Option<(store::Row, String, Vec<u8>)> {
-        let Some(row) = self.list.selected() else {
-            self.set_status("select one message first", false);
-            return None;
-        };
-        let account = self.account_of(row.folder_id)?;
-        match self.store.load_body(row.id).ok().flatten() {
-            Some(raw) => Some((row, account, raw)),
-            None => {
-                self.engine.send(&account, Cmd::FetchBody(row.id));
-                self.set_status("the message is still downloading — try again in a moment", false);
-                None
+    fn with_selected_raw(&self, then: impl FnOnce(&Rc<Gui>, store::Row, String, Vec<u8>) + 'static) {
+        let Some(row) = self.list.selected() else { return self.set_status("select one message first", false) };
+        let Some(account) = self.account_of(row.folder_id) else { return };
+        let (weak, paths, id) = (self.weak.clone(), self.paths.clone(), row.id);
+        glib::spawn_future_local(async move {
+            let raw = gio::spawn_blocking(move || {
+                let timer = crate::profile::Timer::start();
+                let raw = store::Store::open_reader(&paths)?.load_body(id)?;
+                timer.record("gtk_load_message", raw.as_ref().map_or(0, Vec::len));
+                anyhow::Ok(raw)
+            }).await;
+            let Some(g) = weak.upgrade().filter(|g| g.list.selected().is_some_and(|r| r.id == id)) else { return };
+            match raw {
+                Ok(Ok(Some(raw))) => then(&g, row, account, raw),
+                Ok(Ok(None)) => {
+                    g.engine.send(&account, Cmd::FetchBody(id));
+                    g.set_status("the message is still downloading — try again in a moment", false);
+                }
+                Ok(Err(e)) => g.set_status(&format!("{e:#}"), true),
+                Err(_) => g.set_status("Message loading interrupted", true),
             }
-        }
+        });
     }
 
     /// View → Message Source (Ctrl+U), or only the headers.
     pub(crate) fn show_source(&self, headers_only: bool) {
-        let Some((row, _, raw)) = self.selected_raw() else { return };
-        let text = String::from_utf8_lossy(&raw).replace("\r\n", "\n");
-        let shown = if headers_only { text.split("\n\n").next().unwrap_or("").to_string() } else { text };
+        self.with_selected_raw(move |g, row, _, raw| g.source_window(row, raw, headers_only));
+    }
+
+    fn source_window(&self, row: store::Row, raw: Vec<u8>, headers_only: bool) {
+        let timer = crate::profile::Timer::start();
+        const MAX: usize = 2 * 1024 * 1024;
+        let text = String::from_utf8_lossy(&raw[..raw.len().min(MAX)]).replace("\r\n", "\n").replace('\0', "�");
+        let shown = if headers_only { text.split("\n\n").next().unwrap_or("") } else { &text };
         let win = gtk::Window::builder()
             .title(format!("{} — {}", if headers_only { "Headers" } else { "Source" }, row.subject))
             .transient_for(&self.window)
@@ -207,7 +258,8 @@ impl Gui {
             .default_height(700)
             .build();
         let view = gtk::TextView::builder().monospace(true).editable(false).wrap_mode(gtk::WrapMode::Char).left_margin(6).top_margin(4).build();
-        view.buffer().set_text(&shown);
+        view.buffer().set_text(shown);
+        timer.record("gtk_source_preview", shown.len());
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.set_margin_start(6);
         bar.set_margin_end(6);
@@ -217,6 +269,9 @@ impl Gui {
         let save = gtk::Button::with_label("Save As…");
         bar.append(&find);
         bar.append(&save);
+        if raw.len() > MAX && shown.len() == text.len() {
+            bar.append(&gtk::Label::new(Some("Showing the first 2 MiB. Save As keeps the full source.")));
+        }
         let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
         b.append(&bar);
         b.append(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build());
@@ -236,24 +291,27 @@ impl Gui {
         let s2 = s1.clone();
         find.connect_search_changed(move |e| s1(e, false));
         find.connect_activate(move |e| s2(e, true));
-        let (w, subject) = (win.clone(), row.subject.clone());
+        let (w, subject, raw) = (win.downgrade(), row.subject, std::sync::Arc::new(raw));
+        let self_status = self.status.clone();
         save.connect_clicked(move |_| {
             let name: String = subject.chars().map(|c| if c.is_alphanumeric() || " -_.,()".contains(c) { c } else { '_' }).take(60).collect();
             let d = gtk::FileDialog::builder().title("Save Message").initial_name(format!("{}.eml", name.trim())).build();
+            let Some(w) = w.upgrade() else { return };
             let raw = raw.clone();
+            let status = self_status.clone();
             d.save(Some(&w), None::<&gio::Cancellable>, move |f| {
                 if let Ok(f) = f
                     && let Some(p) = f.path()
                 {
-                    let _ = std::fs::write(p, &raw);
+                    save_message(status, p, move || Ok(raw));
                 }
             });
         });
         let keys = gtk::EventControllerKey::new();
-        let (w, f) = (win.clone(), find.clone());
+        let (w, f) = (win.downgrade(), find.clone());
         keys.connect_key_pressed(move |_, k, _, m| {
             if k == gdk::Key::Escape {
-                w.close();
+                if let Some(w) = w.upgrade() { w.close(); }
                 return glib::Propagation::Stop;
             }
             if m.intersects(crate::SHORTCUT) && k == gdk::Key::f {
@@ -342,8 +400,19 @@ impl Gui {
 
     /// Reopen drafts in place. Use a new composition for Edit as New elsewhere.
     pub(crate) fn compose_from_message(self: &Rc<Self>, mode: &str) {
+        let mode = mode.to_owned();
+        self.with_selected_raw(move |g, row, account, raw| g.compose_loaded(&mode, row, account, raw));
+    }
+
+    fn compose_loaded(self: &Rc<Self>, mode: &str, row: store::Row, account: String, raw: Vec<u8>) {
         use thurn_core::compose::Draft;
-        let Some((row, account, raw)) = self.selected_raw() else { return };
+        if mode == "send-again" {
+            let sent = self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("sent");
+            let mine = mail_parser::MessageParser::default().parse_headers(&raw)
+                .and_then(|m| m.from().and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_string))
+                .is_some_and(|a| self.cfg().accounts.iter().any(|x| x.is_me(&a)));
+            if !sent && !mine { return self.set_status("Send Again is for messages you sent (Edit as New works on any)", false); }
+        }
         if self.store.is_partial(row.id).unwrap_or(false) {
             self.engine.send(&account, Cmd::Complete(row.id));
             self.set_status("downloading the attachments first — try again in a moment", false);
@@ -385,7 +454,10 @@ impl Gui {
 
     /// Preserve the message content while selecting new envelope recipients.
     pub(crate) fn redirect_dialog(self: &Rc<Self>) {
-        let Some((row, account, raw)) = self.selected_raw() else { return };
+        self.with_selected_raw(|g,row,account,raw| g.redirect_loaded(row,account,raw));
+    }
+
+    fn redirect_loaded(self: &Rc<Self>, row: store::Row, account: String, raw: Vec<u8>) {
         let g = Rc::downgrade(self);
         let label = format!("Send “{}” on unchanged to (replies will go to its sender):", row.subject);
         ask_text(self.window.upcast_ref(), "Redirect", &label, "", "Redirect", move |to| {
@@ -489,7 +561,8 @@ impl Gui {
         };
         let status = self.status.clone();
         if ids.len() == 1 {
-            let (Ok(Some(row)),Ok(Some(raw))) = (self.store.row(ids[0]),self.store.load_complete_body(ids[0])) else {
+            let paths = self.paths.clone();
+            let Ok(Some(row)) = self.store.row(ids[0]) else {
                 return self.set_status("Message unavailable",true);
             };
             let d = gtk::FileDialog::builder().title("Save Message").initial_name(format!("{}.eml", name(&row.subject))).build();
@@ -498,10 +571,8 @@ impl Gui {
                 if let Ok(f) = f
                     && let Some(p) = f.path()
                 {
-                    match std::fs::write(&p, &raw) {
-                        Ok(()) => status.set_text(&format!("saved {}", p.display())),
-                        Err(e) => status.set_text(&format!("not saved: {e}")),
-                    }
+                    save_message(status, p, move || store::Store::open_reader(&paths)?
+                        .load_complete_body(row.id)?.map(std::sync::Arc::new).ok_or_else(|| anyhow::anyhow!("Message unavailable")));
                 }
             });
             return;
@@ -513,26 +584,13 @@ impl Gui {
             let Some(dir) = f.ok().and_then(|f| f.path()) else { return };
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
-                    use std::io::Write;
+                    let mut suffixes = std::collections::HashMap::new();
                     let store = store::Store::open_reader(&paths)?;
                     for batch in ids.chunks(crate::bulk::BATCH) {
                         for row in store.selected_rows(batch)? {
                             let raw = store.load_complete_body(row.id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?;
                             let base = name(&row.subject);
-                            for n in 1.. {
-                                let path = dir.join(if n == 1 { format!("{base}.eml") } else { format!("{base} ({n}).eml") });
-                                match std::fs::File::create_new(&path) {
-                                    Ok(mut file) => {
-                                        if let Err(e) = file.write_all(&raw) {
-                                            let _ = std::fs::remove_file(path);
-                                            return Err(e.into());
-                                        }
-                                        break;
-                                    }
-                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                    Err(e) => return Err(e.into()),
-                                }
-                            }
+                            export_eml(&dir, &base, &raw, &mut suffixes)?;
                         }
                     }
                     Ok(())

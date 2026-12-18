@@ -1,6 +1,8 @@
 //! Display sanitized HTML offline in WebKit. Link activation reports the destination for inspection.
 
 use gtk::prelude::*;
+use gtk::glib;
+use futures_util::{future::{LocalBoxFuture, Shared}, FutureExt};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use webkit6::prelude::*;
@@ -22,12 +24,18 @@ pub fn set_smooth_scrolling(on: bool) {
     SMOOTH.with(|s| s.set(on));
 }
 
+type Fallback = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+
 /// Message pane that reuses a WebKit view across page loads.
 pub struct HtmlView {
     /// Stable GTK container for the embedded view.
     pub widget: gtk::Box,
     pending: Rc<RefCell<Option<PendingPage>>>,
     current: RefCell<Option<webkit6::WebView>>,
+    protected: Rc<Cell<bool>>,
+    generation: Rc<Cell<u64>>,
+    crashes: Rc<Cell<u8>>,
+    fallback: Fallback,
     parts: Option<(webkit6::Settings, webkit6::NetworkSession)>,
     on_link: OnLink,
     on_hover: OnHover,
@@ -63,6 +71,10 @@ impl HtmlView {
             widget,
             pending: Default::default(),
             current: RefCell::new(None),
+            protected: Default::default(),
+            generation: Default::default(),
+            crashes: Default::default(),
+            fallback: Default::default(),
             parts: crate::html_enabled().then(locked_parts),
             on_link,
             on_hover,
@@ -83,6 +95,9 @@ impl HtmlView {
 
     /// Release the page and WebKit process when the Mail window is closed.
     pub fn release(&self) {
+        self.generation.set(self.generation.get() + 1);
+        self.protected.set(false);
+        self.fallback.take();
         self.pending.take();
         self.on_count.take();
         self.page.take();
@@ -97,7 +112,7 @@ impl HtmlView {
     fn fresh_view(&self) -> webkit6::WebView {
         let (settings, session) = self.parts.as_ref().expect("WebKit sandbox required");
         settings.set_enable_smooth_scrolling(SMOOTH.with(Cell::get));
-        let view = web_view(settings, session);
+        let view = web_view(settings, session, true);
         view.set_vexpand(true);
         view.set_hexpand(true);
         // Place the link panel at the click position.
@@ -118,12 +133,12 @@ impl HtmlView {
                         return true;
                     };
                     let mut action = nav.navigation_action();
-                    let mouse = action.as_mut().is_some_and(|a| a.mouse_button() != 0);
-                    let uri = action.and_then(|mut a| a.request()).and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
-                    if uri.starts_with("about:") || uri.starts_with("data:") {
-                        decision.use_();
-                    } else {
-                        decision.ignore();
+                    let Some(action) = action.as_mut() else { decision.ignore(); return true };
+                    let mouse = action.mouse_button() != 0;
+                    let uri = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+                    decision.ignore();
+                    if action.navigation_type() == webkit6::NavigationType::LinkClicked && action.is_user_gesture()
+                        && matches!(uri.split_once(':').map(|p| p.0), Some("http" | "https" | "mailto")) {
                         let (x, y) = p.get();
                         let label = target.borrow().as_ref().filter(|(href, _)| mouse && href == &uri).map(|(_, label)| label.clone());
                         if let Some(label) = label {
@@ -184,11 +199,22 @@ impl HtmlView {
             });
         }
         let (pg, bg) = (self.page.clone(), self.bg.clone());
+        let (pending, crashes, fallback) = (self.pending.clone(), self.crashes.clone(), self.fallback.clone());
+        let (generation, protected) = (self.generation.clone(), self.protected.clone());
         view.connect_web_process_terminated(move |v, reason| {
-            log::warn!("WebKit's page process ended ({reason:?}); showing the message again");
-            if let Some((html, clean)) = pg.borrow().clone() {
+            if reason == webkit6::WebProcessTerminationReason::TerminatedByApi || !protected.get() || v.parent().is_none() { return; }
+            if pg.borrow().is_none() { return; }
+            log::warn!("WebKit page process ended ({reason:?})");
+            generation.set(generation.get() + 1);
+            if crashes.replace(1) == 0 {
+                if let Some(page) = pending.borrow_mut().as_mut() { page.started = false; page.failed = false; }
+                let (html, clean) = pg.borrow().clone().unwrap();
                 v.set_background_color(&if clean { bg.get() } else { gtk::gdk::RGBA::WHITE });
                 v.load_html(&html, Some("about:blank"));
+            } else {
+                pg.take();
+                if let Some(page) = pending.take() { (page.done)(false); }
+                else if let Some(show) = fallback.take() { show(); }
             }
         });
         // Override discrete wheel steps while preserving continuous touchpad scrolling.
@@ -216,31 +242,21 @@ impl HtmlView {
             false
         });
         let pending = self.pending.clone();
+        let generation = self.generation.clone();
         view.connect_load_changed(move |view, ev| {
-            log::debug!("webkit: load {ev:?}");
-            // Cancelling an older navigation can emit Finished before the
-            // replacement starts. Never publish its successor on that signal.
+            if view.parent().is_none() { return; }
             if ev == webkit6::LoadEvent::Started {
-                if let Some(page) = pending.borrow_mut().as_mut() {
-                    page.started = true;
+                if let Some(page) = pending.borrow_mut().as_mut() { page.started = true; }
+            } else if ev == webkit6::LoadEvent::Finished && pending.borrow().as_ref().is_some_and(|p| p.started) {
+                if pending.borrow().as_ref().unwrap().failed {
+                    if let Some(page) = pending.take() { (page.done)(false); }
+                    return;
                 }
-            } else if ev == webkit6::LoadEvent::Finished {
-                let page = pending.borrow_mut().take_if(|p| p.started);
-                if let Some(page) = page {
-                    if page.failed {
-                        (page.done)(false);
-                    } else {
-                        // A window may be closed as soon as the load finishes.
-                        // Only request animation frames from a mapped WebView.
-                        let page = Cell::new(Some(page));
-                        view.add_tick_callback(move |view, _| {
-                            if let Some(page) = page.take() {
-                                Self::after_render(view, page);
-                            }
-                            gtk::glib::ControlFlow::Break
-                        });
-                    }
-                }
+                let (pending, generation, id) = (pending.clone(), generation.clone(), generation.get());
+                view.add_tick_callback(move |view, _| {
+                    if id == generation.get() { Self::after_render(view, pending.clone(), generation.clone(), id); }
+                    glib::ControlFlow::Break
+                });
             }
         });
         view.set_zoom_level(self.zoom.get());
@@ -286,24 +302,45 @@ impl HtmlView {
 
     /// Open the print dialog, or write directly to PDF when `to_file` is set.
     pub fn print(page: &str, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
-        let (settings, session) = locked_parts();
-        let view = web_view(&settings, &session);
-        // WebKit needs a window to lay out the print page.
-        let holder = gtk::Window::new();
-        holder.set_child(Some(&view));
-        holder.set_default_size(800, 1000);
-        let parent = parent.clone();
-        let keep = std::cell::RefCell::new(Some(holder));
-        view.connect_load_changed(move |v, ev| {
-            if ev != webkit6::LoadEvent::Finished {
+        let view = bare_view();
+        let (parent, page) = (parent.downgrade(), page.to_owned());
+        glib::spawn_future_local(async move {
+            let Some(parent) = parent.upgrade() else { return };
+            if !protect(&view).await {
+                gtk::AlertDialog::builder().message("Cannot print safely. WebKit content filtering is unavailable.").build().show(Some(&parent));
                 return;
             }
+            Self::print_ready(&view, &page, &parent, to_file);
+        });
+    }
+
+    fn print_ready(view: &webkit6::WebView, page: &str, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
+        let holder = gtk::Window::builder().child(view).default_width(800).default_height(1000)
+            .transient_for(parent).destroy_with_parent(true).build();
+        let (parent, window) = (parent.downgrade(), holder.downgrade());
+        let failed = window.clone();
+        view.connect_load_failed(move |_, _, _, _| {
+            if let Some(w) = failed.upgrade() { w.destroy(); }
+            true
+        });
+        let ended = window.clone();
+        view.connect_web_process_terminated(move |_, _| {
+            if let Some(w) = ended.upgrade() { w.destroy(); }
+        });
+        let started = Cell::new(false);
+        view.connect_load_changed(move |v, ev| {
+            if ev != webkit6::LoadEvent::Finished || started.replace(true) { return; }
+            let Some(holder) = window.upgrade() else { return };
+            let Some(parent) = parent.upgrade() else { return holder.destroy() };
             let op = webkit6::PrintOperation::new(v);
-            let holder = keep.borrow_mut().take();
+            let failure = window.clone();
+            op.connect_failed(move |_,e| {
+                log::warn!("Printing: {e}");
+                if let Some(w) = failure.upgrade() { w.destroy(); }
+            });
+            let end = window.clone();
             op.connect_finished(move |_| {
-                if let Some(h) = &holder {
-                    h.destroy();
-                }
+                if let Some(w) = end.upgrade() { w.destroy(); }
             });
             match &to_file {
                 Some(path) => {
@@ -315,7 +352,9 @@ impl HtmlView {
                     op.print();
                 }
                 None => {
-                    op.run_dialog(Some(&parent));
+                    if op.run_dialog(Some(&parent)) != webkit6::PrintOperationResponse::Print {
+                        holder.destroy();
+                    }
                 }
             }
         });
@@ -331,7 +370,7 @@ impl HtmlView {
         });
     }
 
-    fn after_render(view: &webkit6::WebView, page: PendingPage) {
+    fn after_render(view: &webkit6::WebView, pending: Rc<RefCell<Option<PendingPage>>>, generation: Rc<Cell<u64>>, id: u64) {
         // Finished means the document loaded. Give WebKit a rendering pass
         // between two animation frames, then let GTK paint it under the cover.
         let rendered = view.call_async_javascript_function_future(
@@ -342,20 +381,19 @@ impl HtmlView {
         gtk::glib::spawn_future_local(async move {
             let result = gtk::glib::future_with_timeout(std::time::Duration::from_secs(5), rendered).await;
             let Some(view) = weak.upgrade() else { return };
+            if generation.get() != id { return; }
             if !matches!(result, Ok(Ok(_))) {
-                // A stalled renderer must not leave the previous message on screen.
-                (page.done)(false);
+                if let Some(page) = pending.take() { (page.done)(false); }
                 return;
             }
-            let done = Cell::new(Some(page.done));
             let painted = Cell::new(false);
             view.add_tick_callback(move |view, _| {
                 if !painted.replace(true) {
                     view.queue_draw();
                     return gtk::glib::ControlFlow::Continue;
                 }
-                if let Some(done) = done.take() {
-                    done(true);
+                if generation.get() == id && let Some(page) = pending.take() {
+                    (page.done)(true);
                 }
                 gtk::glib::ControlFlow::Break
             });
@@ -374,7 +412,41 @@ impl HtmlView {
         self.pending.replace(Some(PendingPage { started: false, failed: false, done: Box::new(done) }));
         self.set_style(clean.then(|| crate::theme::theme_css(&self.widget, self.bg.get())));
         view.set_background_color(&if clean { self.bg.get() } else { gtk::gdk::RGBA::WHITE });
-        view.load_html(page, Some("about:blank"));
+        self.crashes.set(0);
+        self.fallback.take();
+        let id = self.generation.get() + 1;
+        self.generation.set(id);
+        if self.protected.get() {
+            view.load_html(page, Some("about:blank"));
+            return;
+        }
+        let (generation, protected, pending, pg) = (self.generation.clone(), self.protected.clone(), self.pending.clone(), self.page.clone());
+        let view = view.downgrade();
+        glib::spawn_future_local(async move {
+            let filter = offline_filter().await;
+            let Some(view) = view.upgrade() else { return };
+            if generation.get() != id { return; }
+            if let (Some(filter), Some(manager)) = (filter, view.user_content_manager()) {
+                manager.add_filter(&filter);
+                protected.set(true);
+                if let Some((page,_)) = pg.borrow().as_ref() { view.load_html(page, Some("about:blank")); }
+            } else if let Some(page) = pending.take() {
+                (page.done)(false);
+            }
+        });
+    }
+
+    pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
+        let (stack, text) = (p.stack.downgrade(), p.text.downgrade());
+        let plain = body.plain_text();
+        self.fallback.replace(Some(Box::new(move || {
+            if let (Some(stack), Some(text)) = (stack.upgrade(), text.upgrade())
+                && stack.visible_child_name().as_deref() == Some("html")
+            {
+                text.buffer().set_text(&plain);
+                stack.set_visible_child_name("text");
+            }
+        })));
     }
 
     /// Update the live document without navigating, losing selection or resetting scroll.
@@ -406,7 +478,7 @@ impl HtmlView {
 /// Create an isolated message view for development checks.
 pub fn bare_view() -> webkit6::WebView {
     let (settings, session) = locked_parts();
-    web_view(&settings, &session)
+    web_view(&settings, &session, false)
 }
 
 /// Measure scrolling in line heights so wheel sensitivity follows the message font.
@@ -421,18 +493,70 @@ fn scroll_by_lines(view: &webkit6::WebView, n: f64) {
     });
 }
 
-fn web_view(settings: &webkit6::Settings, session: &webkit6::NetworkSession) -> webkit6::WebView {
-    // WebKit must release its context on the thread that initialized GTK.
-    // The process-wide default is finalized at exit, possibly on another thread.
+const RULES: &str = r#"[
+  {"trigger":{"url-filter":".*"},"action":{"type":"block"}},
+  {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
+  {"trigger":{"url-filter":"^about:blank$"},"action":{"type":"ignore-previous-rules"}}
+]"#;
+
+type Filter = Shared<LocalBoxFuture<'static, Option<webkit6::UserContentFilter>>>;
+fn offline_filter() -> Filter {
     thread_local! {
-        static CONTEXT: webkit6::WebContext = {
+        static FILTER: Filter = async {
+            let path = thurn_core::Paths::discover().ok()?.data_dir.join("webkit-filters");
+            let store = webkit6::UserContentFilterStore::new(path.to_str()?);
+            store.save_future("ThurnOffline", &glib::Bytes::from_static(RULES.as_bytes())).await
+                .map_err(|e| log::warn!("WebKit content filter unavailable: {e}")).ok()
+        }.boxed_local().shared();
+    }
+    FILTER.with(Clone::clone)
+}
+
+pub async fn protect(view: &webkit6::WebView) -> bool {
+    let (Some(filter), Some(manager)) = (offline_filter().await, view.user_content_manager()) else { return false };
+    manager.add_filter(&filter);
+    true
+}
+
+thread_local! {
+    static CONTEXT: RefCell<Option<webkit6::WebContext>> = const { RefCell::new(None) };
+}
+
+// Release on the GTK thread before WebKit starts tearing down its thread-local run loop.
+pub struct Shutdown;
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        if let Some(g) = crate::GUI.with(|g| g.take()) { g.html.release(); }
+        CONTEXT.with(|c| c.take());
+    }
+}
+
+fn web_view(settings: &webkit6::Settings, session: &webkit6::NetworkSession, inspect_links: bool) -> webkit6::WebView {
+    let view = CONTEXT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let context = slot.get_or_insert_with(|| {
             let context = webkit6::WebContext::new();
             context.set_cache_model(webkit6::CacheModel::DocumentViewer);
             context
-        };
-    }
-    CONTEXT.with(|context| webkit6::WebView::builder()
-        .web_context(context).settings(settings).network_session(session).build())
+        });
+        webkit6::WebView::builder().web_context(&*context).settings(settings).network_session(session).build()
+    });
+    view.connect_decide_policy(move |_, decision, kind| {
+        if kind == webkit6::PolicyDecisionType::NavigationAction
+            && let Some(mut action) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>().and_then(|d| d.navigation_action())
+            && action.navigation_type() == webkit6::NavigationType::Other
+            && action.frame_name().is_none()
+            && action.request().and_then(|r| r.uri()).as_deref() == Some("about:blank")
+        {
+            decision.use_();
+        } else if inspect_links {
+            return false; // The reader handler cancels navigation and inspects explicit clicks.
+        } else {
+            decision.ignore();
+        }
+        true
+    });
+    view
 }
 
 /// Create an ephemeral session with an unreachable proxy and page scripts disabled.
@@ -470,6 +594,7 @@ fn reader_text_menu() -> anyhow::Result<()> {
     use crate::live::tests::wait;
     use gtk::glib;
     gtk::init()?;
+    let _shutdown = Shutdown;
     let html = HtmlView::new(Rc::new(|_, _, _, _| panic!("unexpected link")), Rc::new(|_, _| {}));
     let win = gtk::Window::builder().default_width(500).default_height(350).child(&html.widget).build();
     win.present();
@@ -524,5 +649,170 @@ fn reader_text_menu() -> anyhow::Result<()> {
     editor.view.activate_action("clipboard.paste", None)?;
     wait(|| buf.char_count() == 5);
     win.close();
+    Ok(())
+}
+
+// Only count descendants of this isolated test, including sandbox wrappers.
+#[cfg(all(test, target_os = "linux"))]
+fn page_processes() -> Vec<u32> {
+    let mut todo = vec![std::process::id()];
+    let mut pages = vec![];
+    while let Some(pid) = todo.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { continue };
+        for task in tasks.flatten() {
+            let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            for id in children.split_whitespace().filter_map(|s| s.parse::<u32>().ok()) {
+                if std::fs::read_link(format!("/proc/{id}/exe")).is_ok_and(|p| p.ends_with("WebKitWebProcess")) {
+                    pages.push(id);
+                } else {
+                    todo.push(id);
+                }
+            }
+        }
+    }
+    pages
+}
+
+#[test]
+#[ignore = "requires GTK, WebKit and a disposable THURN_HOME"]
+fn offline_navigation_and_crash_recovery() -> anyhow::Result<()> {
+    use crate::live::tests::wait;
+    gtk::init()?;
+    let _shutdown = Shutdown;
+    let recorder = std::net::TcpListener::bind("127.0.0.1:0")?;
+    recorder.set_nonblocking(true)?;
+    let url = format!("http://{}", recorder.local_addr()?);
+    let raw = format!(r#"<style>@import "{url}/import";p{{background:u\72l({url}/css)}}</style>
+        <img src="{url}/pixel"><p style='background:image-set("{url}/set" 1x)'>visible</p>
+        <a id="data" href="data:text/html,unexpected">data</a>
+        <a id="http" href="{url}/link">link</a>"#);
+    let links = Rc::new(RefCell::new(vec![]));
+    let captured = links.clone();
+    let html = HtmlView::new(Rc::new(move |url,_,_,_| captured.borrow_mut().push(url.to_string())), Rc::new(|_,_|{}));
+    let window = gtk::Window::builder().child(&html.widget).default_width(480).default_height(320).build();
+    window.present();
+    let view = html.view();
+    let ctx = glib::MainContext::default();
+    let js = |script: &str| ctx.block_on(view.evaluate_javascript_future(script,None,None)).unwrap().to_str().to_string();
+    let load = |page: &str| {
+        let ready = Rc::new(Cell::new(None));
+        let done = ready.clone();
+        html.prepare(page, None, move |ok| { done.set(Some(ok)); true });
+        wait(|| ready.get().is_some());
+        assert_eq!(ready.get(), Some(true));
+    };
+    // Disable the proxy in this isolated fixture so the native filter is independently tested.
+    let session = &html.parts.as_ref().unwrap().1;
+    session.set_proxy_settings(webkit6::NetworkProxyMode::NoProxy, None);
+    load(&raw);
+    ctx.block_on(glib::timeout_future(std::time::Duration::from_millis(250)));
+    assert_eq!(recorder.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    // WebKit may speculatively connect before delivering a click policy decision.
+    // Exercise the complete reader policy, including the proxy, for activation.
+    let proxy = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
+    session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&proxy));
+    for anchor in ["data", "http"] {
+        js(&format!("document.getElementById('{anchor}').click()"));
+        ctx.block_on(glib::timeout_future(std::time::Duration::from_millis(150)));
+        assert_eq!(js("location.href"), "about:blank");
+    }
+    assert_eq!(&*links.borrow(), &[format!("{url}/link")]);
+    let recovered = Rc::new(Cell::new(false));
+    let called = recovered.clone();
+    html.fallback.replace(Some(Box::new(move || called.set(true))));
+    #[cfg(target_os = "linux")]
+    let crash = || {
+        let pages = page_processes();
+        assert_eq!(pages.len(), 1, "{pages:?}");
+        assert!(std::process::Command::new("kill").args(["-KILL", &pages[0].to_string()]).status().unwrap().success());
+    };
+    #[cfg(not(target_os = "linux"))]
+    let crash = || view.emit_by_name::<()>("web-process-terminated", &[&webkit6::WebProcessTerminationReason::Crashed]);
+    crash();
+    wait(|| html.crashes.get() == 1 && !view.is_loading());
+    assert!(!recovered.get());
+    crash();
+    wait(|| recovered.get());
+    assert!(html.page.borrow().is_none());
+    load("<p>next</p>");
+    assert_eq!(html.crashes.get(),0);
+    assert!(js("document.body.innerText").contains("next"));
+    #[cfg(target_os = "linux")]
+    assert_eq!(page_processes().len(), 1);
+    assert_eq!(recorder.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    session.set_proxy_settings(webkit6::NetworkProxyMode::NoProxy, None);
+    load(&thurn_render::browser::for_viewer(&raw, &[]));
+    ctx.block_on(glib::timeout_future(std::time::Duration::from_millis(250)));
+    load(&thurn_render::browser::for_clean(&raw, &[], ""));
+    let editor = crate::richtext::RichEditor::new();
+    editor.load_html(&format!("<title>hidden</title>{raw}&#x41;&#66;"), &[]);
+    let buf = editor.view.buffer();
+    let shown = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+    assert!(shown.contains("AB") && !shown.contains("hidden") && !shown.contains("@import"), "{shown}");
+    ctx.block_on(glib::timeout_future(std::time::Duration::from_secs(2)));
+    let mut requests = vec![];
+    while let Ok((mut socket,_)) = recorder.accept() {
+        use std::io::Read;
+        socket.set_read_timeout(Some(std::time::Duration::from_millis(200)))?;
+        let mut buf = [0;1024];
+        let n = socket.read(&mut buf).unwrap_or_default();
+        requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    assert!(requests.is_empty(), "{requests:?}");
+    // Positive control on the same session, without the content filter or CSP.
+    let control = web_view(&locked_parts().0, session, false);
+    control.load_html(&format!(r#"<img src="{url}/control">"#), Some("about:blank"));
+    wait(|| recorder.accept().is_ok());
+    control.stop_loading();
+    window.destroy();
+    drop((control, view, html, window));
+    #[cfg(target_os = "linux")]
+    wait(|| page_processes().is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires GTK, WebKit and a disposable THURN_HOME"]
+#[allow(deprecated)]
+fn print_releases_window() -> anyhow::Result<()> {
+    use crate::live::tests::wait;
+    gtk::init()?;
+    let _shutdown = Shutdown;
+    let parent = gtk::Window::new();
+    parent.present();
+    let path = thurn_core::Paths::discover()?.data_dir.join("test.pdf");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let recorder = std::net::TcpListener::bind("127.0.0.1:0")?;
+    recorder.set_nonblocking(true)?;
+    let page = format!(r#"<p>paper</p><img src="http://{}/pixel">"#, recorder.local_addr()?);
+    for i in 0..=20 {
+        let pdf = i == 0;
+        let (settings, session) = locked_parts();
+        session.set_proxy_settings(webkit6::NetworkProxyMode::NoProxy, None);
+        let view = web_view(&settings, &session, false);
+        assert!(glib::MainContext::default().block_on(protect(&view)));
+        if !pdf {
+            glib::timeout_add_local(std::time::Duration::from_millis(50), || {
+                for w in gtk::Window::list_toplevels() {
+                    if let Ok(d) = w.downcast::<gtk::Dialog>() && d.is_visible() {
+                        d.response(gtk::ResponseType::Cancel);
+                        return glib::ControlFlow::Break;
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+        HtmlView::print_ready(&view, &page, &parent, pdf.then(|| path.clone()));
+        let holder = view.parent().unwrap().downgrade();
+        let weak = view.downgrade();
+        drop(view);
+        wait(|| holder.upgrade().is_none() && weak.upgrade().is_none());
+        assert_eq!(recorder.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        if pdf { assert!(std::fs::read(&path)?.starts_with(b"%PDF")); }
+        drop(session);
+        #[cfg(target_os = "linux")]
+        wait(|| page_processes().is_empty());
+    }
+    parent.destroy();
     Ok(())
 }

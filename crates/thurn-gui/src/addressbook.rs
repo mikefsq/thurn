@@ -77,6 +77,8 @@ pub struct AddressBook {
     asking: Cell<bool>,
     saving: Cell<bool>,
     rebuilding_lists: Cell<bool>,
+    loading: Cell<bool>,
+    again: Cell<bool>,
     busy: Cell<bool>,
     jobs: crate::QueuedJobs<Self>,
     title: gtk::Label,
@@ -111,10 +113,38 @@ impl AddressBook {
     }
 
     pub(crate) fn reload(self: &Rc<Self>) {
-        let Some(g) = self.gui() else { return };
-        *self.books.borrow_mut() = ab::books(&g.store, &g.pim_config()).unwrap_or_default();
-        let mut entries = ab::entries(&g.store, &self.books.borrow()).unwrap_or_default();
-        entries.sort_by_key(|e| (e.card.name().to_lowercase(), e.id));
+        if self.loading.replace(true) { self.again.set(true); return; }
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            loop {
+                me.again.set(false);
+                if let Err(error) = me.read_book().await && me.current() {
+                    me.status.set_text(&format!("Could not load contacts: {error:#}"));
+                }
+                if !me.again.get() { break; }
+            }
+            me.loading.set(false);
+        });
+    }
+
+    fn current(&self) -> bool {
+        self.gui().is_some_and(|g| g.abook.borrow().as_deref().is_some_and(|w| std::ptr::eq(w,self)))
+    }
+
+    async fn read_book(self: &Rc<Self>) -> anyhow::Result<()> {
+        let Some(g) = self.gui() else { return Ok(()) };
+        let (cfg, paths) = (g.pim_config(), g.paths.clone());
+        let (books, entries) = gio::spawn_blocking(move || {
+            let timer = crate::profile::Timer::start();
+            let store = thurn_core::store::Store::open_reader(&paths)?;
+            let books = ab::books(&store, &cfg)?;
+            let mut entries = ab::entries(&store, &books)?;
+            entries.sort_by_key(|e| (e.card.name().to_lowercase(), e.id));
+            timer.record("gtk_load_contacts", entries.len());
+            anyhow::Ok((books, entries))
+        }).await.map_err(|_| anyhow::anyhow!("Contact worker interrupted"))??;
+        if !self.current() || self.again.get() { return Ok(()); }
+        *self.books.borrow_mut() = books;
         *self.entries.borrow_mut() = entries;
         *self.collected.borrow_mut() = g
             .contacts
@@ -159,6 +189,7 @@ impl AddressBook {
         if g.contacts.get().is_none() {
             self.status.set_text("Collecting addresses from your mail…");
         }
+        Ok(())
     }
 
     fn pick(&self) -> Pick {
@@ -502,54 +533,43 @@ impl AddressBook {
             self.jobs.borrow_mut().push_back(Box::new(move |me| me.run_job(&what, saving, job, after)));
             return;
         }
-        self.status.set_text(&format!("{what}…"));
-        self.window.set_cursor_from_name(Some("progress"));
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(job());
-        });
+        if self.current() {
+            self.status.set_text(&format!("{what}…"));
+            self.window.set_cursor_from_name(Some("progress"));
+        }
         let me = Rc::clone(self);
-        let mut after = Some(after);
-        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-            match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                r => {
-                    me.window.set_cursor_from_name(None);
-                    if saving {
-                        me.saving.set(false);
-                        me.window.set_sensitive(true);
-                        if !matches!(r, Ok(Ok(_))) { me.cancel_leave(); }
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(job).await.unwrap_or_else(|_| Err("Address book operation interrupted".into()));
+            if let Some(g) = me.gui() {
+                if let Err(e) = &result { g.set_status(e, true); }
+                g.reload_contacts();
+            }
+            if me.current() && result.is_ok() {
+                me.reload();
+                while me.loading.get() { glib::timeout_future(std::time::Duration::from_millis(10)).await; }
+            }
+            if me.current() {
+                me.window.set_cursor_from_name(None);
+                if saving {
+                    me.saving.set(false);
+                    me.window.set_sensitive(true);
+                    if result.is_err() { me.cancel_leave(); }
+                }
+                match result {
+                    Ok(msg) => {
+                        me.status.set_text(if saving { "Saved" } else { &msg });
+                        after(&me, &msg);
                     }
-                    match r {
-                        Ok(Ok(msg)) => {
-                            me.reload();
-                            me.status.set_text(if saving { "Saved" } else { &msg });
-                            if let Some(f) = after.take() {
-                                f(&me, &msg);
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            me.status.set_text("");
-                            if let Some(g) = me.gui() {
-                                g.set_status(&e, true);
-                            }
-                            let d = gtk::AlertDialog::builder().message("Address book operation failed").detail(&e).build();
-                            d.show(Some(&me.window));
-                        }
-                        Err(_) => me.status.set_text("The address book operation was interrupted."),
+                    Err(e) => {
+                        me.status.set_text("");
+                        gtk::AlertDialog::builder().message("Address book operation failed").detail(&e).build().show(Some(&me.window));
                     }
-                    if let Some(g) = me.gui() {
-                        g.reload_contacts();
-                    }
-                    me.busy.set(false);
-                    crate::dispatch::wake();
-                    let next = me.jobs.borrow_mut().pop_front();
-                    if let Some(next) = next {
-                        next(&me);
-                    }
-                    glib::ControlFlow::Break
                 }
             }
+            me.busy.set(false);
+            crate::dispatch::wake();
+            let next = me.jobs.borrow_mut().pop_front();
+            if let Some(next) = next { next(&me); }
         });
     }
 
@@ -1089,6 +1109,8 @@ impl Gui {
             asking: Cell::new(false),
             saving: Cell::new(false),
             rebuilding_lists: Cell::new(false),
+            loading: Cell::new(false),
+            again: Cell::new(false),
             busy: Cell::new(false),
             jobs: RefCell::default(),
             title,
@@ -1370,7 +1392,14 @@ fn contact_edits_survive_navigation_refresh_and_failed_save() -> anyhow::Result<
     use crate::local_pim_test::find;
     let (_app, g, _db, _, _) = test_mailboxes()?;
     local_pim::create_book(&g.paths, "Friends")?;
+    let closed = g.address_book();
+    closed.reload();
+    assert!(closed.loading.get());
+    closed.window.close();
     let a = g.address_book();
+    wait(|| !closed.loading.get());
+    assert!(!closed.current() && closed.books.borrow().is_empty());
+    wait(|| !a.loading.get());
     let book = a.books.borrow()[0].clone();
     let acct = g.cfg().pim_account(&book.account)?;
     for name in ["Alice", "Bob"] {
@@ -1379,6 +1408,7 @@ fn contact_edits_survive_navigation_refresh_and_failed_save() -> anyhow::Result<
         thurn_core::send::block_on(ab::save(&acct, &g.paths, &book, None, &card))?;
     }
     a.reload();
+    wait(|| !a.loading.get());
     let select = |index| a.people.select_row(a.people.row_at_index(index).as_ref());
     let phone = || find(a.contact.widget.upcast_ref(), &|e: &gtk::Entry| e.text() == "12345").unwrap();
     select(0);
@@ -1388,6 +1418,7 @@ fn contact_edits_survive_navigation_refresh_and_failed_save() -> anyhow::Result<
     a.search.set_text("Bob");
     a.fill_people();
     a.reload();
+    wait(|| !a.loading.get());
     assert_eq!(a.shown.borrow().len(), 2);
     assert_eq!(a.people.selected_rows()[0].index(), 0);
     select(1);
@@ -1408,6 +1439,7 @@ fn contact_edits_survive_navigation_refresh_and_failed_save() -> anyhow::Result<
     thurn_core::send::block_on(ab::save(&acct, &g.paths, &book, Some(&bob), &bob.card))?;
     a.search.set_text("");
     a.reload();
+    wait(|| !a.loading.get());
     select(0);
     click_dialog("Save");
     wait(|| !a.saving.get() && !a.asking.get());

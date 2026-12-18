@@ -3,6 +3,15 @@
 use super::*;
 use thurn_core::actions::Target;
 
+pub(super) fn train_spam(store: &Store, cfg: &Config, paths: &Paths, rows: &[Row], spam: bool) -> anyhow::Result<bool> {
+    let filters = thurn_core::filters::Filters::spam_only(cfg, paths);
+    let timer = crate::profile::Timer::start();
+    let mut postponed = false;
+    for row in rows { postponed |= store.mark_spam_verdict(row.id, spam, &filters)?; }
+    timer.record("gtk_spam_training", rows.len());
+    Ok(postponed)
+}
+
 pub(super) const BATCH: usize = 128;
 pub(super) enum Change {
     Tag(Option<usize>),
@@ -116,7 +125,7 @@ impl Gui {
     }
 
     pub(super) fn start_batches(self: &Rc<Self>, selection: Selection, change: Change) {
-        let messages = selection.messages;
+        let mut messages = selection.messages;
         if messages.is_empty() {
             return;
         }
@@ -160,10 +169,17 @@ impl Gui {
             _ => vec![],
         };
         let weak = Rc::downgrade(self);
+        let junk = matches!(change, Change::Move(Target::Junk));
+        if junk {
+            let mut pending = self.spam_pending.borrow_mut();
+            messages.retain(|m| pending.insert(m.0));
+            if messages.is_empty() { return; }
+        }
         let forever = messages.iter().filter(|m| trash.contains(&m.1)).count();
         let run = move || {
             glib::spawn_future_local(async move {
                 let mut undo = vec![];
+                let mut postponed = false;
                 let result = async {
                     let mut reader = None;
                     for (i, batch) in messages.chunks(BATCH).enumerate() {
@@ -171,25 +187,20 @@ impl Gui {
                             return Ok::<_, anyhow::Error>(());
                         };
                         let (paths, cfg) = (g.paths.clone(), g.cfg());
-                        let junk = matches!(change, Change::Move(Target::Junk));
                         let part = batch.to_vec();
-                        let (store, rows) = gio::spawn_blocking(move || -> anyhow::Result<_> {
+                        let (store, rows, failed) = gio::spawn_blocking(move || -> anyhow::Result<_> {
                             let store = match reader {
                                 Some(s) => s,
                                 None if junk => Store::open(&paths)?,
                                 None => Store::open_reader(&paths)?,
                             };
                             let rows = checked_rows(&store, &part)?;
-                            if junk {
-                                let filters = thurn_core::filters::Filters::spam_only(&cfg, &paths);
-                                for r in &rows {
-                                    store.mark_spam_verdict(r.id, true, &filters)?;
-                                }
-                            }
-                            Ok((store, rows))
+                            let failed = junk && train_spam(&store, &cfg, &paths, &rows, true)?;
+                            Ok((store, rows, failed))
                         })
                         .await
                         .map_err(|_| anyhow::anyhow!("Selection worker stopped"))??;
+                        postponed |= failed;
                         reader = Some(store);
                         let mut accounts = HashSet::new();
                         for id in batch.iter().map(|m| m.1).collect::<HashSet<_>>() {
@@ -247,6 +258,10 @@ impl Gui {
                 }
                 .await;
                 if let Some(g) = weak.upgrade() {
+                    if junk {
+                        let mut pending = g.spam_pending.borrow_mut();
+                        for m in &messages { pending.remove(&m.0); }
+                    }
                     if matches!(change, Change::Move(_)) {
                         g.undo_act.set_visible(!undo.is_empty());
                         crate::dispatch::wake();
@@ -260,6 +275,7 @@ impl Gui {
                         g.refresh_rows();
                     }
                     match result {
+                        Ok(()) if postponed => g.training_failed(),
                         Ok(()) => {
                             g.set_status(&format!("Processed {} messages", messages.len()), false)
                         }

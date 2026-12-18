@@ -8,6 +8,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# htmlview::locked_parts sends every WebKit request to this unreachable proxy.
+PROXY = ("127.0.0.1", 9)
 
 
 def pages(parent):
@@ -50,6 +52,18 @@ def inspect(pid, page, profile, cache):
     print("PASS profile and cache marker hidden, cache mounts:", sorted(p.name for p in mounts if p in allowed))
 
 
+def assert_no_request(probe, phase):
+    probe.setblocking(False)
+    try:
+        probe.accept()
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError(f"{phase} requested remote content")
+    finally:
+        probe.setblocking(True)
+
+
 def check(binary, test, disabled):
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as probe:
         base = Path(tmp)
@@ -57,9 +71,15 @@ def check(binary, test, disabled):
         for p in (profile, cache / "fontconfig", cache / "gstreamer-1.0"):
             p.mkdir(parents=True)
         (cache / "private").touch()
-        probe.bind(("127.0.0.1", 0))
+        # Listen where WebKit's proxy points, so a request that passes sanitizing and the content
+        # policy arrives here whether WebKit sends it through the proxy or directly.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(PROXY)
+        except PermissionError:
+            raise SystemExit("Cannot listen on 127.0.0.1:9. Run through scripts/test-webkit.sh.")
         probe.listen()
-        url = f"http://127.0.0.1:{probe.getsockname()[1]}/probe"
+        url = "http://%s:%d/probe" % PROXY
         message = base / "unsafe.eml"
         message.write_text(f"""Subject: Offline sandbox test
 Content-Type: text/html
@@ -87,6 +107,8 @@ Content-Type: text/html
                         time.sleep(.3)
                         for page in found:
                             inspect(proc.pid, page, profile, cache)
+                        # Let the message load so any remote request reaches the probe.
+                        time.sleep(3)
                         break
                     time.sleep(.05)
                 else:
@@ -94,19 +116,15 @@ Content-Type: text/html
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
+        assert_no_request(probe, "Thurn")
         # Inspect the actual GTK pane and document after the reader commits.
         other = base / "empty"
         other.mkdir()
         env.update(THURN_HOME=str(other), GST_REGISTRY=str(cache/"gstreamer-1.0/test.bin"))
         result = subprocess.check_output([test, "--ignored", "--exact", "live::tests::sandbox_message"], env=env, timeout=40)
         assert b"1 passed" in result, result
-        probe.setblocking(False)
-        try:
-            probe.accept()
-        except BlockingIOError:
-            print("PASS", "sandbox disabled, text pane, no WebKit page" if disabled else "HTML pane, no message script", "and no network request")
-        else:
-            raise AssertionError("message requested remote content")
+        assert_no_request(probe, "sandbox_message")
+        print("PASS", "sandbox disabled, text pane, no WebKit page" if disabled else "HTML pane, no message script", "and no network request")
 
 
 if __name__ == "__main__":

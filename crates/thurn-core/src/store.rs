@@ -202,6 +202,11 @@ CREATE TABLE IF NOT EXISTS malware_scans (
     signature TEXT,
     detections TEXT
 );
+CREATE TABLE IF NOT EXISTS spam_training (
+    account TEXT NOT NULL, digest TEXT NOT NULL, owner TEXT, claimed INTEGER,
+    failures INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(account,digest)
+);
 CREATE TABLE IF NOT EXISTS spam_feedback (
     account TEXT NOT NULL, digest TEXT NOT NULL, spam INTEGER NOT NULL, trained INTEGER,
     PRIMARY KEY(account,digest)
@@ -2375,6 +2380,7 @@ impl Store {
         self.db.execute("UPDATE outbox SET answer_account=NULL,answer_folder=NULL,answer_id=NULL WHERE answer_account=?1", [account])?;
         self.db.execute("DELETE FROM message_marks WHERE account=?1", [account])?;
         self.db.execute("DELETE FROM sent_actions WHERE source_account=?1 OR sent_account=?1", [account])?;
+        self.db.execute("DELETE FROM spam_training WHERE account=?1", [account])?;
         self.db.execute("DELETE FROM spam_feedback WHERE account=?1", [account])?;
         self.db.execute("DELETE FROM applied WHERE file IN (SELECT file FROM invite_sources WHERE account=?1)", [account])?;
         self.db.execute("DELETE FROM invite_sources WHERE account=?1", [account])?;
@@ -2783,6 +2789,7 @@ impl Store {
     }
 
     pub fn save_filtered(&self, id: i64, spam: Option<(&str, f64)>, virus: Option<&str>) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
         let explicit: Option<bool> = self.db.query_row("SELECT v.spam FROM messages m JOIN folders f ON f.id=m.folder_id
             JOIN spam_feedback v ON v.account=f.account AND v.digest=coalesce(m.sha256,m.partial_sha256) WHERE m.id=?1", [id], |r| r.get(0)).optional()?;
         self.db.execute(
@@ -2792,6 +2799,7 @@ impl Store {
         )?;
         // Cached message checks incorporate local scan verdicts.
         self.db.execute("DELETE FROM checks WHERE message = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2823,6 +2831,8 @@ impl Store {
                     AND coalesce(f.special, '') NOT IN ('trash', 'drafts', 'sent')))
                AND x.trained IS NOT (f.special IS 'junk')
                AND v.spam IS NULL
+               AND NOT EXISTS (SELECT 1 FROM spam_training t WHERE t.account=f.account AND t.digest=coalesce(m.sha256,m.partial_sha256)
+                  AND (t.claimed>unixepoch()-3600 OR t.retry_at>unixepoch()))
              UNION ALL
              SELECT m.id, v.spam, coalesce(v.trained,x.trained), m.received
              FROM spam_feedback v CROSS JOIN messages m
@@ -2831,6 +2841,8 @@ impl Store {
              WHERE m.body_state IN (1, 3)
                AND (m.sha256=v.digest OR (m.sha256 IS NULL AND m.partial_sha256=v.digest))
                AND coalesce(v.trained,x.trained) IS NOT v.spam
+               AND NOT EXISTS (SELECT 1 FROM spam_training t WHERE t.account=v.account AND t.digest=v.digest
+                  AND (t.claimed>unixepoch()-3600 OR t.retry_at>unixepoch()))
              ORDER BY received DESC LIMIT ?3",
         )?;
         let two_days_ago = jiff::Timestamp::now().as_second() - 2 * 86_400;
@@ -2840,7 +2852,13 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn mark_spam_verdict(&self, id: i64, spam: bool, filters: &crate::filters::Filters) -> Result<()> {
+    /// True if the verdict was saved but the external trainer failed and must retry.
+    pub fn mark_spam_verdict(&self, id: i64, spam: bool, filters: &crate::filters::Filters) -> Result<bool> {
+        self.record_spam_verdict(id, spam)?;
+        self.train_message(id, spam, filters)
+    }
+
+    pub fn record_spam_verdict(&self, id: i64, spam: bool) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("INSERT INTO filters(message,spam,spamicity,scanned) VALUES(?1,?2,NULL,1)
                     ON CONFLICT(message) DO UPDATE SET spam=excluded.spam,spamicity=NULL,scanned=1", params![id, if spam { "S" } else { "H" }])?;
@@ -2849,27 +2867,57 @@ impl Store {
                     JOIN folders f ON f.id=m.folder_id JOIN filters x ON x.message=m.id
                     WHERE m.id=?1 AND coalesce(m.sha256,m.partial_sha256) IS NOT NULL
                     ON CONFLICT(account,digest) DO UPDATE SET spam=excluded.spam", params![id, spam])?;
-        let trained: Option<bool> = tx.query_row("SELECT coalesce(v.trained,x.trained) FROM messages m
-                    JOIN folders f ON f.id=m.folder_id JOIN filters x ON x.message=m.id
-                    LEFT JOIN spam_feedback v ON v.account=f.account AND v.digest=coalesce(m.sha256,m.partial_sha256)
-                    WHERE m.id=?1", [id], |r| r.get(0))?;
-        if trained != Some(spam) && filters.can_train() && let Some(file) = self.file_path(id)? {
-            filters.train(&file, spam, trained)?;
-            self.save_trained(id, spam)?;
-        }
         tx.execute("DELETE FROM checks WHERE message=?1", [id])?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn save_trained(&self, id: i64, as_spam: bool) -> Result<()> {
-        self.db.execute("UPDATE spam_feedback SET trained=?2 WHERE (account,digest) IN
-            (SELECT f.account,coalesce(m.sha256,m.partial_sha256) FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id=?1)", params![id,as_spam])?;
-        self.db.execute(
-            "INSERT INTO filters (message, trained) VALUES (?1, ?2) ON CONFLICT (message) DO UPDATE SET trained = ?2",
-            params![id, as_spam],
-        )?;
-        Ok(())
+    // A crashed trainer's lease expires after an hour. Bogofilter can't commit
+    // with SQLite, so a crash after training can count a correction twice.
+    pub(crate) fn train_message(&self, id: i64, spam: bool, filters: &crate::filters::Filters) -> Result<bool> {
+        if !filters.can_train() { return Ok(false); }
+        let owner = crate::compose::random_hex(16)?;
+        let job = self.transaction(|s| {
+            let Some(file) = s.file_path(id)? else { return Ok(None) };
+            let claimed = s.db.execute(
+                "INSERT INTO spam_training(account,digest,owner,claimed)
+                 SELECT f.account,coalesce(m.sha256,m.partial_sha256),?3,unixepoch()
+                 FROM messages m JOIN folders f ON f.id=m.folder_id
+                 LEFT JOIN filters x ON x.message=m.id
+                 LEFT JOIN spam_feedback v ON v.account=f.account AND v.digest=coalesce(m.sha256,m.partial_sha256)
+                 WHERE m.id=?1 AND coalesce(m.sha256,m.partial_sha256) IS NOT NULL
+                   AND coalesce(v.spam,f.special IS 'junk')=?2 AND coalesce(v.trained,x.trained) IS NOT ?2
+                 ON CONFLICT(account,digest) DO UPDATE SET claimed=unixepoch(),owner=?3
+                   WHERE (claimed IS NULL OR claimed<=unixepoch()-3600) AND retry_at<=unixepoch()",
+                params![id,spam,owner])?;
+            if claimed == 0 { return Ok(None); }
+            let (account,digest,before): (String,String,Option<bool>) = s.db.query_row(
+                "SELECT t.account,t.digest,coalesce(v.trained,x.trained) FROM spam_training t
+                 LEFT JOIN spam_feedback v USING(account,digest) LEFT JOIN filters x ON x.message=?1
+                 WHERE t.owner=?2", params![id,owner], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            Ok(Some((file,account,digest,before)))
+        })?;
+        let Some((file,account,digest,before)) = job else { return Ok(false) };
+        let result = filters.train(&file, spam, before);
+        #[cfg(test)]
+        if result.is_ok() { checkpoint("spam-trained"); }
+        self.transaction(|s| {
+            if let Err(e) = &result {
+                log::warn!("Spam training postponed: {e:#}");
+                s.db.execute("UPDATE spam_training SET owner=NULL,claimed=NULL,
+                    retry_at=unixepoch()+min(86400,300 << min(failures,9)),failures=failures+1
+                    WHERE account=?1 AND digest=?2 AND owner=?3", params![account,digest,owner])?;
+            } else if s.db.execute("DELETE FROM spam_training WHERE account=?1 AND digest=?2 AND owner=?3",
+                                    params![account,digest,owner])? != 0 {
+                // A concurrent correction changes spam, never the target actually trained.
+                s.db.execute("UPDATE spam_feedback SET trained=?3 WHERE account=?1 AND digest=?2",
+                             params![account,digest,spam])?;
+                s.db.execute("INSERT INTO filters(message,trained) SELECT m.id,?2 FROM messages m
+                    JOIN folders f ON f.id=m.folder_id WHERE m.id=?1 AND f.account=?3 AND coalesce(m.sha256,m.partial_sha256)=?4
+                    ON CONFLICT(message) DO UPDATE SET trained=excluded.trained", params![id,spam,account,digest])?;
+            }
+            Ok(result.is_err())
+        })
     }
 
     fn read_row(&self, r: &rusqlite::Row) -> rusqlite::Result<Row> {
@@ -5409,10 +5457,130 @@ mod tests {
         assert_eq!(pending, [(corrected, false, Some(true)), (spam, true, None),
                              (ham, false, None), (old, true, None)]);
         assert_eq!(s.to_train(100, 2)?, pending[..2]);
-        s.save_trained(corrected, false)?;
-        s.save_trained(old, true)?;
+        s.db.execute("UPDATE spam_feedback SET trained=spam", [])?;
         assert_eq!(s.to_train(100, 10)?, pending[1..3]);
         drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess for spam training tests"]
+    fn train_in_child() -> Result<()> {
+        let dir = PathBuf::from(std::env::var_os("THURN_TRAIN_TEST").unwrap());
+        let s = Store::open(&Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() })?;
+        assert!(!s.mark_spam_verdict(1, true, &crate::filters::Filters::stub(&dir))?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn training_processes(crash: bool) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, dir) = temp_store(if crash { "trainer-crash" } else { "trainers" });
+        let f = s.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        add(&mut s, f, 1, &msg(1, "train"), SEEN);
+        drop(s);
+        let exe = dir.join("stub");
+        std::fs::write(&exe, r#"#!/bin/sh
+echo "$3" >> "$0.calls"
+sleep 0.3
+"#)?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args(["--ignored", "--exact", "store::tests::train_in_child"]).env("THURN_TRAIN_TEST", &dir);
+        if crash {
+            assert_eq!(cmd.env("THURN_TEST_CRASH_AT","spam-trained").status()?.code(), Some(86));
+        } else {
+            let mut first = cmd.spawn()?;
+            let mut second = cmd.spawn()?;
+            assert!(first.wait()?.success());
+            assert!(second.wait()?.success());
+        }
+        let s = Store::open(&Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() })?;
+        assert_eq!(s.filtered(1)?.unwrap().0.as_deref(), Some("S"));
+        assert!(s.to_train(0, 10)?.is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("stub.calls"))?, "-s\n");
+        let claims = s.db.execute("UPDATE spam_training SET claimed=unixepoch()-3601 WHERE owner IS NOT NULL", [])?;
+        assert_eq!(claims, usize::from(crash));
+        if crash {
+            assert_eq!(s.to_train(0, 10)?, [(1, true, None)]);
+            assert!(!s.train_message(1, true, &crate::filters::Filters::stub(&dir))?);
+            assert_eq!(std::fs::read_to_string(dir.join("stub.calls"))?, "-s\n-s\n");
+            assert!(s.to_train(0, 10)?.is_empty());
+        }
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_processes_one_message() -> Result<()> { training_processes(false) }
+
+    #[cfg(unix)]
+    #[test]
+    fn failure_after_training_before_ack() -> Result<()> { training_processes(true) }
+
+    #[cfg(unix)]
+    #[test]
+    fn training_releases_writer() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, dir) = temp_store("training-lock");
+        let f = s.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        add(&mut s, f, 1, &msg(1, "train"), SEEN);
+        let id = s.ids_for_uids(f, &[1])?[0];
+        let exe = dir.join("stub");
+        std::fs::write(&exe, r#"#!/bin/sh
+cd "$(dirname "$0")"
+echo "$@" >> calls
+sleep 0.35
+"#)?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        let other = Store::open(&Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() })?;
+        let log = dir.join("calls");
+        let filters = crate::filters::Filters::stub(&dir);
+        let worker = std::thread::spawn(move || -> Result<()> {
+            other.db.busy_timeout(std::time::Duration::ZERO)?;
+            for _ in 0..200 {
+                if log.exists() {
+                    other.db.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
+                    other.mark_spam_verdict(id, true, &filters)?;
+                    return other.record_spam_verdict(id, false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            anyhow::bail!("trainer never started")
+        });
+        let start = std::time::Instant::now();
+        s.mark_spam_verdict(id, true, &crate::filters::Filters::stub(&dir))?;
+        eprintln!("mark_spam_verdict took {:?}",start.elapsed());
+        worker.join().unwrap()?;
+        assert_eq!(std::fs::read_to_string(dir.join("calls"))?.lines().count(), 1);
+        assert_eq!(s.to_train(0, 10)?, [(id, false, Some(true))]);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn training_failure_retains_verdict_and_backs_off() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, dir) = temp_store("training-failure");
+        let f = s.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        add(&mut s, f, 1, &msg(1, "spam"), SEEN);
+        let id = s.ids_for_uids(f, &[1])?[0];
+        let filters = crate::filters::Filters::stub(&dir);
+        assert!(s.mark_spam_verdict(id, true, &filters)?);
+        assert_eq!(s.filtered(id)?.unwrap().0.as_deref(), Some("S"));
+        assert!(s.to_train(0, 10)?.is_empty());
+        s.db.execute("UPDATE spam_training SET retry_at=0,claimed=unixepoch()-3601", [])?;
+        assert_eq!(s.to_train(0, 10)?, [(id,true,None)]);
+        std::fs::write(dir.join("stub"), "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(dir.join("stub"), std::fs::Permissions::from_mode(0o700))?;
+        assert!(!s.train_message(id,true,&filters)?);
+        s.record_spam_verdict(id,false)?;
+        assert_eq!(s.to_train(0,10)?, [(id,false,Some(true))]);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

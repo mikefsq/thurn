@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -377,14 +378,27 @@ def gtk_tests(home, address, profile):
                and msg["profile"]["test"])
     tests = [
         "reader::tests::rapid_preview_changes_keep_latest_body_and_scan_gate",
+        "reader::tests::signed_attachment_drag_after_scan",
         "background::tests::background_windows_and_settings",
+        "live::tests::junk_after_selection_change_keeps_undo",
+        "live::tests::training_failure_is_reported",
+        "live::tests::not_spam_result_ignores_next_message",
         "live::tests::live_theme_preserves_open_message",
         "htmlview::reader_text_menu",
+        "htmlview::offline_navigation_and_crash_recovery",
+        "htmlview::print_releases_window",
+        "settings::maildir::live_account_settings",
         "settings::rules_with_and_without_message_selection",
         "live::tests::cached_html_keeps_previous_frame_and_header_until_ready",
         "live::tests::closing_message_window_releases_webview",
+        "live::tests::closing_eml_windows_releases_buffers",
+        "live::tests::source_is_bounded_and_follows_selection",
+        "live::tests::large_drag_does_not_export_until_requested",
+        "calact::refresh_after_interruption",
         "live::tests::quit_confirms_each_unsaved_draft",
         "calendar::stale_edit_stays_open_until_saved",
+        "calendar::editor_and_closed_jobs_release_widgets",
+        "local_pim_test::local_collection_dialogs_without_mail",
         "compose::unlock_queues_one_validated_draft",
         "addressbook::contact_edits_survive_navigation_refresh_and_failed_save",
         "live::tests::delivery_preserves_mailbox_and_notification_opens_destination",
@@ -399,7 +413,25 @@ def gtk_tests(home, address, profile):
                        XDG_CONFIG_HOME=profile + "/cfg", XDG_DATA_HOME=profile + "/share",
                        DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
                        WEBKIT_DISABLE_DMABUF_RENDERER="1")
-            subprocess.run([binary, "--ignored", "--exact", case], env=env, check=True, timeout=45)
+            if case.startswith(("live::tests::junk_", "live::tests::training_", "live::tests::not_spam_")):
+                env["PATH"] = profile + os.pathsep + env["PATH"]
+            if case.endswith("editor_and_closed_jobs_release_widgets"):
+                env["THURN_CLAMD_CONFIG"] = str(Path(profile) / "data" / "silent-clamd.conf")
+            command = [binary, "--ignored", "--exact", case]
+            if case.endswith("signed_attachment_drag_after_scan"):
+                # A probe would stall for the handshake timeout. Catch even a fast or asynchronous probe.
+                with socket.create_server(("127.0.0.1", 0)) as clamd:
+                    config = Path(home) / "silent-clamd.conf"
+                    config.write_text(f"TCPAddr 127.0.0.1\nTCPSocket {clamd.getsockname()[1]}\n")
+                    env["THURN_CLAMD_CONFIG"] = str(config)
+                    subprocess.run(command, env=env, check=True, timeout=45)
+                    clamd.setblocking(False)
+                    try:
+                        clamd.accept()[0].close()
+                    except BlockingIOError:
+                        continue
+                    raise AssertionError("drag probed clamd")
+            subprocess.run(command, env=env, check=True, timeout=45)
 
 
 def main():

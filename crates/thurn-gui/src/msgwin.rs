@@ -117,8 +117,15 @@ impl MessageWindow {
         w.render(gui);
         // Keep the message state alive until its window closes.
         let keep = std::cell::RefCell::new(Some(w.clone()));
+        let owner = Rc::downgrade(gui);
         w.window.connect_close_request(move |_| {
-            keep.borrow_mut().take();
+            if let Some(closed) = keep.take() && closed.id() < 0 && let Some(g) = owner.upgrade() {
+                let mut windows = g.message_windows.borrow_mut();
+                windows.retain(|w| w.upgrade().is_some_and(|w| !Rc::ptr_eq(&w, &closed)));
+                if !windows.iter().filter_map(std::rc::Weak::upgrade).any(|w| w.id() == closed.id()) {
+                    g.files.borrow_mut().remove(&closed.id());
+                }
+            }
             glib::Propagation::Proceed
         });
         w.window.present();

@@ -14,9 +14,11 @@ struct Speller {
     personal: PathBuf,
 }
 
+type Dictionary = Rc<RefCell<Speller>>;
+type Load = futures_util::future::Shared<futures_util::future::LocalBoxFuture<'static, Option<Dictionary>>>;
+
 thread_local! {
-    /// Cache the first lookup, including a disabled or unavailable dictionary.
-    static SPELLER: RefCell<Option<Option<Rc<RefCell<Speller>>>>> = const { RefCell::new(None) };
+    static SPELLER: RefCell<Option<(PathBuf, String, Load)>> = const { RefCell::new(None) };
 }
 
 /// Default to the locale without its encoding suffix (e.g. en_US).
@@ -41,35 +43,25 @@ pub fn find_dictionary(lang: &str, own: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
-fn speller(data_dir: &Path, setting: Option<&str>) -> Option<Rc<RefCell<Speller>>> {
-    SPELLER.with(|s| {
-        if let Some(loaded) = s.borrow().as_ref() {
-            return loaded.clone();
+fn load(own: &Path, lang: &str) -> Option<Speller> {
+    let Some((aff, dic)) = find_dictionary(lang, own) else {
+        log::info!("spelling: no {lang} dictionary (install hunspell/myspell dictionaries, or put {lang}.aff and {lang}.dic in {})", own.display());
+        return None;
+    };
+    let (aff, dic) = (std::fs::read_to_string(aff).ok()?, std::fs::read_to_string(dic).ok()?);
+    let mut dict = match spellbook::Dictionary::new(&aff, &dic) {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("spelling: the {lang} dictionary didn't load: {e}");
+            return None;
         }
-        let own = data_dir.join("dict");
-        let loaded = language(setting).and_then(|lang| {
-            let Some((aff, dic)) = find_dictionary(&lang, &own) else {
-                log::info!("spelling: no {lang} dictionary (install hunspell/myspell dictionaries, or put {lang}.aff and {lang}.dic in {})", own.display());
-                return None;
-            };
-            let (aff, dic) = (std::fs::read_to_string(aff).ok()?, std::fs::read_to_string(dic).ok()?);
-            let mut dict = match spellbook::Dictionary::new(&aff, &dic) {
-                Ok(d) => d,
-                Err(e) => {
-                    log::warn!("spelling: the {lang} dictionary didn't load: {e}");
-                    return None;
-                }
-            };
-            let personal = own.join("personal.txt");
-            for w in std::fs::read_to_string(&personal).unwrap_or_default().lines().filter(|w| !w.trim().is_empty()) {
-                let _ = dict.add(w.trim());
-            }
-            log::info!("spelling: {lang}");
-            Some(Rc::new(RefCell::new(Speller { dict, personal })))
-        });
-        *s.borrow_mut() = Some(loaded.clone());
-        loaded
-    })
+    };
+    let personal = own.join("personal.txt");
+    for w in std::fs::read_to_string(&personal).unwrap_or_default().lines().filter(|w| !w.trim().is_empty()) {
+        let _ = dict.add(w.trim());
+    }
+    log::info!("spelling: {lang}");
+    Some(Speller { dict, personal })
 }
 
 /// Exclude tokens such as addresses and acronyms from dictionary lookup.
@@ -128,7 +120,29 @@ pub fn words(text: &str) -> Vec<(usize, usize)> {
 
 /// Attach live spelling feedback to a draft.
 pub fn attach(view: &gtk::TextView, data_dir: &Path, setting: Option<&str>) {
-    let Some(sp) = speller(data_dir, setting) else { return };
+    let Some(lang) = language(setting) else { return };
+    let own = data_dir.join("dict");
+    let pending = dictionary(own, lang);
+    let view = view.downgrade();
+    glib::spawn_future_local(async move {
+        if let (Some(sp), Some(view)) = (pending.await, view.upgrade()) { install(&view, sp); }
+    });
+}
+
+fn dictionary(own: PathBuf, lang: String) -> Load {
+    use futures_util::FutureExt;
+    SPELLER.with_borrow_mut(|slot| {
+        if let Some((dir, l, job)) = slot && dir == &own && l == &lang { return job.clone(); }
+        let (dir, l) = (own.clone(), lang.clone());
+        let job = async move {
+            gio::spawn_blocking(move || crate::profile::timed("gtk_dictionary", || load(&dir, &l))).await.ok().flatten().map(|s| Rc::new(RefCell::new(s)))
+        }.boxed_local().shared();
+        *slot = Some((own, lang, job.clone()));
+        job
+    })
+}
+
+fn install(view: &gtk::TextView, sp: Dictionary) {
     let buf = view.buffer();
     let tag = gtk::TextTag::builder().name("misspelled").underline(gtk::pango::Underline::Error).underline_rgba(&gtk::gdk::RGBA::new(0.9, 0.2, 0.2, 1.0)).build();
     buf.tag_table().add(&tag);
@@ -136,8 +150,8 @@ pub fn attach(view: &gtk::TextView, data_dir: &Path, setting: Option<&str>) {
     // Debounce edits so dictionary lookups run between typing bursts.
     let pending: Rc<RefCell<Option<glib::SourceId>>> = Default::default();
     let run = {
-        let (sp, buf) = (sp.clone(), buf.clone());
-        Rc::new(move || recheck(&sp, &buf))
+        let (sp, buf) = (sp.clone(), buf.downgrade());
+        Rc::new(move || { if let Some(buf) = buf.upgrade() { recheck(&sp, &buf); } })
     };
     run();
     let (p, r) = (pending.clone(), run.clone());
@@ -250,11 +264,22 @@ mod tests {
         assert_eq!(got, ["Hello", "wrold", "see", "and", "don't", "re-send"]);
     }
 
+    fn load_now(own: PathBuf) -> Dictionary {
+        glib::MainContext::new().block_on(dictionary(own, "test".into())).unwrap()
+    }
+
     #[test]
     fn checks_with_a_dictionary() {
         let aff = "SET UTF-8\nTRY esianrtolcdugmphbyfvkwzxjq\n";
         let dic = "3\nhello\nworld\nsee\n";
-        let mut d = spellbook::Dictionary::new(aff, dic).unwrap();
+        let dir = std::env::temp_dir().join(format!("thurn-dict-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("test.aff"), aff).unwrap();
+        std::fs::write(dir.join("test.dic"), dic).unwrap();
+        let sp = load_now(dir.clone());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(Rc::ptr_eq(&sp, &load_now(dir)));
+        let d = &mut sp.borrow_mut().dict;
         assert!(d.check("hello") && !d.check("wrold"));
         let mut s = vec![];
         d.suggest("wrold", &mut s);

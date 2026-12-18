@@ -2,6 +2,7 @@
 //! offline browser viewing.
 
 pub mod browser;
+mod css;
 pub mod links;
 
 pub use links::Link;

@@ -23,7 +23,27 @@ pub(crate) struct CalActivity {
     detail: gtk::Box,
     items: RefCell<Vec<Item>>,
     gui: Weak<Gui>,
-    loading: std::cell::Cell<bool>,
+    refresh_state: std::cell::Cell<Refresh>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Refresh {
+    #[default]
+    Idle,
+    Loading,
+    Again,
+}
+
+impl Refresh {
+    fn begin(state: &std::cell::Cell<Self>) -> bool {
+        let start = state.get() == Self::Idle;
+        state.set(if start { Self::Loading } else { Self::Again });
+        start
+    }
+
+    fn end(state: &std::cell::Cell<Self>) -> bool {
+        state.take() == Self::Again
+    }
 }
 
 impl Gui {
@@ -56,7 +76,7 @@ impl Gui {
         root.append(&bar);
         root.append(&paned);
         window.set_child(Some(&root));
-        let me = Rc::new(CalActivity { window: window.clone(), list: list.clone(), detail, items: RefCell::new(vec![]), gui: Rc::downgrade(self), loading: Default::default() });
+        let me = Rc::new(CalActivity { window: window.clone(), list: list.clone(), detail, items: RefCell::new(vec![]), gui: Rc::downgrade(self), refresh_state: Default::default() });
         let w = Rc::downgrade(&me);
         list.connect_row_selected(move |_, row| {
             if let (Some(me), Some(row)) = (w.upgrade(), row) {
@@ -86,34 +106,32 @@ impl Gui {
     }
 }
 
+type Pending = Result<(Vec<Elsewhere>, Vec<Incoming>), String>;
+
 impl CalActivity {
     /// Read invitation files in the background before populating the activity list.
     pub fn refresh(self: &Rc<Self>) {
         let Some(g) = self.gui.upgrade() else { return };
-        if self.loading.replace(true) {
-            return;
-        }
         let (cfg, paths) = (g.pim_config(), g.paths.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let pending = act::pending(&cfg, &paths).map_err(|e| format!("{e:#}"));
-            let history = act::history(&paths, 2000).unwrap_or_default();
-            let _ = tx.send((pending, history));
-        });
+        self.load(move || (
+            act::pending(&cfg, &paths).map_err(|e| format!("{e:#}")),
+            act::history(&paths, 2000).unwrap_or_default()
+        ));
+    }
+
+    fn load(self: &Rc<Self>, job: impl FnOnce() -> (Pending, Vec<Record>) + Send + 'static) {
+        if !Refresh::begin(&self.refresh_state) { return; }
         let w = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(100), move || match rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            r => {
-                if let (Some(me), Ok((pending, history))) = (w.upgrade(), r) {
-                    me.loading.set(false);
-                    me.fill(pending, history);
-                }
-                glib::ControlFlow::Break
-            }
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(job).await;
+            let Some(me) = w.upgrade() else { return };
+            if Refresh::end(&me.refresh_state) { return me.refresh(); }
+            let (pending, history) = result.unwrap_or_else(|_| (Err("Worker interrupted".into()), vec![]));
+            me.fill(pending, history);
         });
     }
 
-    fn fill(self: &Rc<Self>, pending: Result<(Vec<Elsewhere>, Vec<Incoming>), String>, history: Vec<Record>) {
+    fn fill(self: &Rc<Self>, pending: Pending, history: Vec<Record>) {
         let was = self.list.selected_row().map(|r| r.widget_name().to_string());
         while let Some(c) = self.list.first_child() {
             self.list.remove(&c);
@@ -381,4 +399,56 @@ fn status(partstat: &str) -> &'static str {
 
 fn when(t: i64) -> String {
     thurn_core::format_local(t, "%a %-d %b %Y %H:%M")
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display and an empty temporary THURN_HOME"]
+fn refresh_after_interruption() -> anyhow::Result<()> {
+    use crate::live::tests::{test_mailboxes, wait};
+    let (_app, gui, ..) = test_mailboxes()?;
+    gui.calendar_activity();
+    let activity = gui.calact_win.borrow().clone().unwrap();
+    activity.refresh();
+    activity.refresh();
+    assert!(activity.refresh_state.get() == Refresh::Again);
+    wait(|| activity.refresh_state.get() == Refresh::Idle);
+    activity.load(|| panic!("interrupted"));
+    wait(|| activity.refresh_state.get() == Refresh::Idle);
+    let failed = || crate::local_pim_test::find(activity.list.upcast_ref(),
+        &|l: &gtk::Label| l.text().contains("Worker interrupted")).is_some();
+    assert!(failed());
+    activity.refresh();
+    wait(|| activity.refresh_state.get() == Refresh::Idle);
+    assert!(!failed());
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    activity.load(move || {
+        blocked.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        finished.send(()).unwrap();
+        (Err("obsolete result".into()), vec![])
+    });
+    activity.window.close();
+    let weak = Rc::downgrade(&activity);
+    drop(activity);
+    gui.calendar_activity();
+    let other = gui.calact_win.borrow().clone().unwrap();
+    wait(|| other.refresh_state.get() == Refresh::Idle);
+    release.send(())?;
+    wait(|| done.try_recv().is_ok());
+    glib::MainContext::default().block_on(glib::timeout_future(std::time::Duration::from_millis(50)));
+    assert!(weak.upgrade().is_none());
+    assert!(crate::local_pim_test::find(other.list.upcast_ref(),
+        &|l: &gtk::Label| l.text().contains("obsolete result")).is_none());
+    gui.window.close();
+    Ok(())
+}
+
+#[test]
+fn refresh_coalesces_until_end() {
+    let state = std::cell::Cell::default();
+    assert!(Refresh::begin(&state));
+    for _ in 0..5 { assert!(!Refresh::begin(&state)); }
+    assert!(Refresh::end(&state));
+    assert!(Refresh::begin(&state));
+    assert!(!Refresh::end(&state));
 }

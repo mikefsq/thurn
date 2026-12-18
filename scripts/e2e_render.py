@@ -23,8 +23,10 @@ def head(msgid, subject, ctype):
 
 
 PHISH = head("phish@x", "Verify your account", "text/html; charset=utf-8") + b"""<html><head>
-<script>document.location='https://evil.example/'</script><link rel=stylesheet href="https://cdn.evil.example/s.css"></head>
-<body><h1>Account notice</h1><p>Dear customer, please <a href="https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2Fbank-verify.evil.example%2Flogin&amp;data=05">www.bank.example/verify</a> today.</p>
+<script>document.location='https://evil.example/'</script><link rel=stylesheet href="https://cdn.evil.example/s.css">
+<style>@\\69mport "https://css-probe.invalid"; p{background:u\\72l(https://css-probe.invalid)}</style>
+<style>b{background:image-set("https://css-probe.invalid" 1x)}</style></head>
+<body><h1 style="background:u\\72l(https://css-probe.invalid)">Account notice</h1><p>Dear customer, please <a href="https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2Fbank-verify.evil.example%2Flogin&amp;data=05">www.bank.example/verify</a> today.</p>
 <img src="https://track.evil.example/open.gif?u=render" width=1 height=1></body></html>\r\n"""
 
 BOTH = head("both@x", "Newsletter", 'multipart/alternative; boundary="B"') + b"""--B\r
@@ -85,7 +87,7 @@ check("Domain: аpple.com (encoded: xn--pple-43d.com)" in out, "punycode lookali
 
 print("4. browser-safe copy")
 page = show("--page", "phish@x")
-for bad, what in [("<script", "scripts"), ("stylesheet", "external styles"), ("href=", "live links"), ("src=\"https://", "remote images")]:
+for bad, what in [("css-probe.invalid", "CSS requests"), ("<script", "scripts"), ("stylesheet", "external styles"), ("href=", "live links"), ("src=\"https://", "remote images")]:
     check(bad not in page, f"no {what}")
 check("Content-Security-Policy" in page and "img-src data:" in page and "no-referrer" in page, "CSP and no-referrer as a second wall")
 check("[1] https://nam12.safelinks.protection.outlook.com" in page and "→ https://bank-verify.evil.example/login" in page,

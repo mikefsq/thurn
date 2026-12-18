@@ -36,6 +36,7 @@ use theme::application_style;
 #[cfg_attr(windows, path = "windows_html.rs")]
 mod htmlview;
 mod list;
+mod lazy_drag;
 mod live;
 mod menus;
 mod marks;
@@ -411,6 +412,7 @@ struct Gui {
     launched: i64,
     synced_inboxes: Vec<i64>,
     /// Negative IDs identify .eml files opened outside the store.
+    next_file_id: Cell<i64>,
     pub(crate) files: RefCell<std::collections::HashMap<i64, Arc<Vec<u8>>>>,
     /// what thurn has done, for Tools → Activity (and the window while open)
     manual_scan: RefCell<Option<Arc<AtomicBool>>>,
@@ -457,6 +459,7 @@ struct Gui {
     active_folder: RefCell<Option<(FolderKey, Stamp)>>,
     // Rows hidden before the server or Maildir confirms a move.
     pending_removals: RefCell<Vec<i64>>,
+    spam_pending: RefCell<HashSet<i64>>,
     opening_cache: Arc<store::browse::OpeningCache>,
     opening_visible: Cell<bool>,
     warm_queue: RefCell<folder_cache::Warmup>,
@@ -697,7 +700,8 @@ impl Gui {
     }
 
     fn show_eml(self: &Rc<Self>, raw: Vec<u8>) {
-        let id = -(self.files.borrow().len() as i64) - 1;
+        let id = self.next_file_id.get();
+        self.next_file_id.set(id - 1);
         let msg = mail_parser::MessageParser::default().parse_headers(&raw);
         let row = Row {
             id,
@@ -1283,7 +1287,7 @@ impl Gui {
                 for f in c.findings {
                     if f.bogofilter_spam {
                         spam_warning = Some(f.text);
-                    } else if f.is_malware() && matches!(&ready.scan, Some((_, reader::ScanBanner::Blocked(_)))) {
+                    } else if f.is_malware() && matches!(&ready.scan, Some(reader::ScanBanner::Blocked(_))) {
                         // The attachment banner already names the detected files.
                         continue;
                     } else if f.level > 0 {
@@ -1322,13 +1326,9 @@ impl Gui {
                             .context("this account has no Inbox")?;
                         Some(folder)
                     } else { None };
-                    let filters = thurn_core::filters::Filters::spam_only(&g.cfg(), &g.paths);
-                    g.store.mark_spam_verdict(row.id, false, &filters)?;
-                    if let Some(folder) = destination {
-                        g.act_rows(vec![row.clone()], thurn_core::actions::Target::Folder(folder));
-                    } else if let Some(bar) = weak.upgrade() {
-                        bar.set_visible(false);
-                    }
+                    // Hide only the banner being clicked. Completion may belong to an old pane.
+                    if let Some(bar) = weak.upgrade() { bar.set_visible(false); }
+                    g.train_and_move(vec![row.clone()], false, destination.map(thurn_core::actions::Target::Folder));
                     Ok(())
                 })();
                 if let Err(e) = result { g.set_status(&format!("{e:#}"), true); }
@@ -1363,7 +1363,7 @@ impl Gui {
         #[cfg(not(has_html_view))]
         let html_ready = false;
         if html_ready {
-            #[cfg(all(any(target_os = "macos", windows), has_html_view))]
+            #[cfg(has_html_view)]
             pane.html.fallback(p, &s.rendered);
             p.stack.set_visible_child_name("html");
         } else {
@@ -1372,7 +1372,7 @@ impl Gui {
         }
         p.set_links(s.rendered.links);
         p.set_images(&ready.images);
-        self.set_attachments(p, row.id, ready.items, report.encrypted.is_some(), ready.scan);
+        self.set_attachments(p, row.id, ready.items, ready.hash, report.encrypted.is_some(), ready.scan);
         if pane.conversation {
             self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
         }
@@ -1562,18 +1562,18 @@ impl Gui {
     }
 
     fn set_attachments(&self, p: &preview::Preview, id: i64, items: Vec<thurn_core::attachments::Attachment>,
-                       decrypted: bool, scan: Option<(String, reader::ScanBanner)>) {
+                       hash: String, decrypted: bool, scan: Option<reader::ScanBanner>) {
         p.clear_attachments();
         p.attachments.set_sensitive(true);
         if items.is_empty() { return; }
         let partial = items.iter().any(|a| a.on_server);
         if !partial && self.cfg().filters.virus != thurn_core::config::ClamMode::Off {
-            let has_verdict = matches!(scan, None | Some((_, reader::ScanBanner::Blocked(_))));
+            let has_verdict = matches!(scan, None | Some(reader::ScanBanner::Blocked(_)));
             self.bind_rescan(p, id, has_verdict);
         }
         let items = Rc::new(items);
-        if let Some((hash, banner)) = scan {
-            self.scan_banner(p, id, hash, banner, partial, items.clone());
+        if let Some(banner) = scan {
+            self.scan_banner(p, id, hash.clone(), banner, partial, items.clone());
         }
         let total: usize = items.iter().map(|a| a.size).sum();
         let mut files: Vec<_> = items.iter().filter(|a| !a.content_type.to_ascii_lowercase().starts_with("image/")).collect();
@@ -1587,11 +1587,11 @@ impl Gui {
         let weak = self.weak.clone();
         p.attach_bar.prepare(&summary, move || {
             let Some(g) = weak.upgrade() else { return };
-            g.populate_attachments(&fb, id, &items, decrypted);
+            g.populate_attachments(&fb, id, &items, (!decrypted).then_some(hash));
         });
     }
 
-    fn populate_attachments(&self, fb: &gtk::FlowBox, id: i64, items: &[thurn_core::attachments::Attachment], decrypted: bool) {
+    fn populate_attachments(&self, fb: &gtk::FlowBox, id: i64, items: &[thurn_core::attachments::Attachment], drag_hash: Option<String>) {
         let parent = fb.root().and_downcast::<gtk::Window>().unwrap_or_else(|| self.window.clone().upcast());
         for a in items {
             let (g1, g2, g3) = (self.weak.clone(), self.weak.clone(), self.weak.clone());
@@ -1599,6 +1599,7 @@ impl Gui {
             let open_name = name.clone();
             let parent = parent.downgrade();
             let open_parent = parent.clone();
+            let hash = drag_hash.clone();
             let tile = preview::attachment_tile(
                 &a.name,
                 &a.content_type,
@@ -1616,11 +1617,11 @@ impl Gui {
                 },
                 move || {
                     let g = g3.upgrade()?;
-                    if decrypted {
+                    let Some(hash) = hash.clone() else {
                         g.set_status("decrypted attachments aren't written to disk for dragging; use Save As", true);
                         return None;
-                    }
-                    g.drag_file(id, index, on_server)
+                    };
+                    g.drag_file(id, index, on_server, hash)
                 },
             );
             fb.append(&tile);
@@ -1795,21 +1796,30 @@ impl Gui {
         });
     }
 
-    fn drag_file(&self, id: i64, index: usize, on_server: bool) -> Option<gio::File> {
-        let raw = self.message_bytes(id, on_server)?;
-        use thurn_core::filters::{attachment_access, AttachmentAccess};
-        match Config::load(&self.paths.config_file).and_then(|cfg| attachment_access(&cfg, &self.paths, &self.store, &raw)) {
-            Ok(AttachmentAccess::Allowed) => {}
-            Ok(AttachmentAccess::ConfirmUnscanned) => {
-                self.set_status("Choose Open or Save to confirm access to this unscanned attachment.", true);
-                return None;
-            }
-            Err(e) => { self.set_status(&format!("{e:#}"), true); return None; }
+    fn drag_file(&self, id: i64, index: usize, on_server: bool, hash: String) -> Option<gdk::ContentProvider> {
+        if on_server || (id >= 0 && self.cfg().filters.virus != thurn_core::config::ClamMode::Off &&
+            self.store.is_partial(id).unwrap_or(true)) {
+            if let Ok(Some(account)) = self.store.account_of(id) { self.engine.send(&account, Cmd::Complete(id)); }
+            self.set_status("Downloading the attachment. Try again in a moment.", false);
+            return None;
         }
-        match thurn_core::attachments::drag(&raw, index, &self.paths.tmp()) {
-            Ok(path) => Some(gio::File::for_path(path)),
-            Err(e) => { self.set_status(&format!("{e:#}"), true); None }
-        }
+        let file = self.files.borrow().get(&id).cloned();
+        let paths = self.paths.clone();
+        Some(lazy_drag::provider(self, move || {
+            let store = Store::open_reader(&paths)?;
+            let raw = match file {
+                Some(raw) => raw,
+                None => Arc::new(store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?),
+            };
+            let raw = thurn_core::crypto::for_drag(&raw)?;
+            anyhow::ensure!(store::digest(&raw) == hash, "Message changed. Reopen it before dragging.");
+            let cfg = Config::load(&paths.config_file)?;
+            use thurn_core::filters::{attachment_access_with, AttachmentAccess};
+            anyhow::ensure!(attachment_access_with(&cfg, &store, &raw, || false)? == AttachmentAccess::Allowed,
+                            "Scan the message before dragging an attachment.");
+            // Dragging never decrypts. Save As is the explicit path for decrypted files.
+            Ok(vec![thurn_core::attachments::drag(&raw, index, &paths.tmp())?])
+        }))
     }
 
     /// New message, reply or forward of the selected message, in a compose window.
@@ -2018,22 +2028,57 @@ impl Gui {
         if rows.is_empty() {
             return;
         }
+        if !self.can_move(&rows) { return; }
+        if target == thurn_core::actions::Target::Junk {
+            return self.train_and_move(rows, true, Some(target));
+        }
+        self.finish_move(rows, target);
+    }
+
+    fn can_move(&self, rows: &[Row]) -> bool {
         if !self.connectivity.network.online() && rows.iter().any(|r|
             self.account_of(r.folder_id).is_some_and(|name| self.cfg().mail_accounts().any(|a| a.name == name)))
         {
             self.set_status("Offline · Moving server mail requires a connection", false);
-            return;
+            return false;
         }
-        if target == thurn_core::actions::Target::Junk {
-            let filters = thurn_core::filters::Filters::spam_only(&self.cfg(), &self.paths);
-            for row in &rows {
-                if let Err(e) = self.store.mark_spam_verdict(row.id, true, &filters) {
-                    self.set_status(&format!("Spam training failed: {e:#}"), true);
+        true
+    }
+
+    fn training_failed(&self) {
+        let warning = "Spam training failed. Your correction was saved and Thurn will retry.";
+        self.record_activity(warning, true);
+        self.set_status(warning, true);
+    }
+
+    fn train_and_move(&self, mut rows: Vec<Row>, spam: bool, target: Option<thurn_core::actions::Target>) {
+        rows.retain(|r| self.spam_pending.borrow_mut().insert(r.id));
+        if rows.is_empty() { return; }
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        if target.is_some() { self.hide_moving(&ids); }
+        let (weak, cfg, paths) = (self.weak.clone(), self.cfg(), self.paths.clone());
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let postponed = bulk::train_spam(&Store::open(&paths)?, &cfg, &paths, &rows, spam)?;
+                anyhow::Ok((rows, postponed))
+            }).await.unwrap_or_else(|_| Err(anyhow::anyhow!("Spam worker interrupted")));
+            let Some(g) = weak.upgrade() else { return };
+            for id in ids { g.spam_pending.borrow_mut().remove(&id); }
+            match result {
+                Err(e) => { if target.is_some() { g.refresh_rows(); } g.show_selected_again(); g.set_status(&format!("Spam correction failed: {e:#}"), true); }
+                Ok((rows, postponed)) => {
+                    if let Some(target) = target {
+                        if g.can_move(&rows) { g.finish_move(rows, target); }
+                        else { g.refresh_rows(); }
+                    }
+                    if postponed { g.training_failed(); }
                 }
             }
-        }
+        });
+    }
+
+    fn finish_move(&self, rows: Vec<Row>, target: thurn_core::actions::Target) {
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-        let next = self.list.neighbor_after_removal(&ids.iter().copied().collect());
         for w in self.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) {
             if ids.contains(&w.id()) {
                 w.window.close();
@@ -2052,22 +2097,36 @@ impl Gui {
         self.undo_act.set_visible(!undo.is_empty());
         self.wake_at(Instant::now() + Duration::from_secs(20));
         *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));
+        self.hide_moving(&ids);
+    }
+
+    fn hide_moving(&self, ids: &[i64]) {
+        // Training can finish after a folder switch or a new selection.
+        // The move and Undo belong to the original rows, focus belongs to the user.
+        if !ids.iter().any(|&id| self.list.contains_id(id)) { return; }
+        let gone: HashSet<_> = ids.iter().copied().collect();
+        let moving_selection = self.list.selected().is_some_and(|r| gone.contains(&r.id));
+        let next = if moving_selection {
+            self.list.neighbor_after_removal(&gone).into_iter().collect()
+        } else {
+            self.list.selection_ids(false).unwrap_or_default().into_iter().filter(|id| !gone.contains(id)).collect::<Vec<_>>()
+        };
         // When the last row goes away, GTK would move focus into the preview while
         // disposing the old row. Give focus to the folder pane while both still exist.
-        if next.is_none() && self.focus_in_list() {
+        if next.is_empty() && self.focus_in_list() {
             self.folders.view.grab_focus();
         }
         // Remove rows immediately while the background move proceeds.
         self.refilling.set(true);
-        let ok = self.list.apply(vec![], &ids, self.threaded.get());
+        let ok = self.list.apply(vec![], ids, self.threaded.get());
         self.refilling.set(false);
         if ok && self.row_load.borrow().is_none() {
-            self.pending_removals.borrow_mut().extend_from_slice(&ids);
+            self.pending_removals.borrow_mut().extend_from_slice(ids);
             self.count.set_text(&format!("{} messages", self.list.total()));
         } else {
-            self.load_rows(&ids, None);
+            self.load_rows(ids, None);
         }
-        self.list.select_ids(next.as_slice());
+        if moving_selection || self.list.selection_ids(false).ok().as_ref() != Some(&next) { self.list.select_ids(&next); }
         self.set_status(&format!("working on {} message{}…", ids.len(), if ids.len() == 1 { "" } else { "s" }), false);
     }
 
@@ -2112,31 +2171,27 @@ impl Gui {
         if selected.is_empty() { return None; }
         let ids: Vec<String> = selected.iter().map(i64::to_string).collect();
         let text = gdk::ContentProvider::for_value(&format!("{}{}", folders::DRAG_PREFIX, ids.join(",")).to_value());
-        let Ok(nonce) = thurn_core::compose::random_hex(6) else { return Some(text) };
-        let dir = self.paths.tmp().join(format!("drag-{}", nonce));
-        if std::fs::create_dir_all(&dir).is_err() { return Some(text); }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let mut files = vec![];
-        for id in selected {
-            let Ok(Some(r)) = self.store.row(id) else { return Some(text) };
-            // Export the stored message bytes, including the original encryption.
-            let Some(raw) = self.store.load_complete_body(r.id).ok().flatten() else { return Some(text) };
-            let base = thurn_core::attachments::safe_name(if r.subject.trim().is_empty() { "message" } else { r.subject.trim() });
-            let mut path = dir.join(format!("{base}.eml"));
-            let mut n = 2;
-            while path.exists() {
-                path = dir.join(format!("{base} ({n}).eml"));
-                n += 1;
-            }
-            if std::fs::write(&path, raw).is_err() { return Some(text); }
-            files.push(gio::File::for_path(path));
-        }
-        let list = gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value());
-        Some(gdk::ContentProvider::new_union(&[text, list]))
+        let paths = self.paths.clone();
+        let files = lazy_drag::provider(self, move || {
+            let store = Store::open_reader(&paths)?;
+            let dir = paths.tmp().join(format!("drag-{}", thurn_core::compose::random_hex(12)?));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.recursive(true).create(&dir)?;
+            let mut suffixes = std::collections::HashMap::new();
+            let result = selected.into_iter().map(|id| {
+                let unavailable = || anyhow::anyhow!("Download complete messages before exporting them.");
+                let row = store.row(id)?.ok_or_else(unavailable)?;
+                let raw = store.load_complete_body(id)?.ok_or_else(unavailable)?;
+                let name = row.subject.trim();
+                let base = thurn_core::attachments::safe_name(if name.is_empty() { "message" } else { name });
+                Ok(extra::export_eml(&dir, &base, &raw, &mut suffixes)?)
+            }).collect::<anyhow::Result<Vec<_>>>();
+            if result.is_err() { let _ = std::fs::remove_dir_all(dir); }
+            result
+        });
+        Some(gdk::ContentProvider::new_union(&[text, files]))
     }
 
     /// Mute / unmute the selected message's thread (new replies arrive read).
@@ -2728,6 +2783,7 @@ fn build_ui(
         folder_cache: Default::default(),
         active_folder: Default::default(),
         pending_removals: Default::default(),
+        spam_pending: Default::default(),
         opening_cache: Default::default(),
         opening_visible: Cell::new(false),
         warm_queue: Default::default(),
@@ -2787,6 +2843,7 @@ fn build_ui(
         #[cfg(target_os = "linux")]
         tray: Default::default(),
         quitting: Cell::new(false),
+        next_file_id: Cell::new(-1),
         files: RefCell::new(Default::default()),
         seq: Cell::new(0),
         zoom: Cell::new(st.zoom),
@@ -3456,7 +3513,7 @@ fn build_ui(
     if let Some(renderer) = window.renderer() {
         log::info!("GTK renderer: {}", renderer.type_().name());
     }
-    profile::startup();
+    profile::startup(&window);
     if let Some(result) = archive {
         let (title, detail) = match result {
             Ok(detail) => ("Account update", format!("{detail} Server data was left in place.")),
@@ -3475,17 +3532,22 @@ fn build_ui(
         gui.set_status(&notice, true);
         gui.record_activity(&notice, true);
     }
-    if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg(), &gui.paths).startup_notice(&gui.cfg()) {
+    let (weak, paths, cfg) = (gui.weak.clone(), gui.paths.clone(), gui.cfg());
+    glib::spawn_future_local(async move {
+        let snapshot = cfg.clone();
+        let Ok(Some(notice)) = gio::spawn_blocking(move ||
+            profile::timed("gtk_scanner_probe", || thurn_core::filters::Filters::detect(&snapshot, &paths).startup_notice(&snapshot))).await else { return };
+        let Some(gui) = weak.upgrade().filter(|g| Arc::ptr_eq(&g.cfg(), &cfg)) else { return };
         gui.set_status(&notice, true);
         gui.record_activity(&notice, true);
         // Only send startup filter notifications to the Unix desktop.
         #[cfg(all(unix, not(target_os = "macos")))]
-        if let Some(app) = window.application() {
+        if let Some(app) = gui.window.application() {
             let n = gio::Notification::new("Mail filters");
             n.set_body(Some(&notice));
             app.send_notification(Some("filter-availability"), &n);
         }
-    }
+    });
     if let Some(dir) = demo {
         compose::demo(&gui, dir);
     }
@@ -4311,6 +4373,8 @@ fn main() -> glib::ExitCode {
         pass.extend(args[1..].iter().filter(|a| !a.starts_with("--")
             || background::Action::parse(a).is_some()).cloned());
     }
+    #[cfg(has_webkit)]
+    let _shutdown = htmlview::Shutdown;
     app.run_with_args(&pass)
 }
 

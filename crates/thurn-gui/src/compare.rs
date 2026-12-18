@@ -28,7 +28,10 @@ pub fn run(app: &gtk::Application, list: std::path::PathBuf, out: std::path::Pat
     holder.set_default_size(1000, 800);
     holder.set_child(Some(&view));
     let state = Rc::new(RefCell::new(State { files, next: 0, results: vec![], out }));
-    step(view, state, holder);
+    glib::spawn_future_local(async move {
+        if crate::htmlview::protect(&view).await { step(view, state, holder); }
+        else { holder.destroy(); }
+    });
 }
 
 /// Pass the page’s visible text to the callback.

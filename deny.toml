@@ -1,0 +1,21 @@
+# Exceptions require a RustSec ID, rationale and dated review in this file.
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# Maintenance notices only. Recheck when updating the parent crates.
+ignore = [
+    { id = "RUSTSEC-2025-0058", reason = "2026-12-17: custom_derive comes through gpgme and conv. No maintained upgrade in that chain." },
+    { id = "RUSTSEC-2026-0374", reason = "2026-12-17: basic-toml is used by age's localization macros at build time." },
+    { id = "RUSTSEC-2026-0441", reason = "2026-12-17: async-imap still requires pin-utils. No fixed version available." },
+    { id = "RUSTSEC-2026-0543", reason = "2026-12-17: async-imap and jmap-client still depend on chrono. Thurn uses jiff directly." },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

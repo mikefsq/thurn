@@ -381,21 +381,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         }
     }));
     // Send Again copies the original recipients, body and attachments into a fresh composition.
-    add("send-again", Box::new(|g| {
-        let Some(r) = g.list.selected() else { return };
-        let sent = matches!(g.store.folder_special(r.folder_id).ok().flatten().as_deref(), Some("sent"));
-        let raw = g.store.load_body(r.id).ok().flatten();
-        let from_me = raw
-            .as_deref()
-            .and_then(|b| mail_parser::MessageParser::default().parse_headers(b))
-            .and_then(|m| m.from().and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_string))
-            .is_some_and(|a| g.cfg().accounts.iter().any(|x| x.is_me(&a)));
-        if sent || from_me {
-            g.compose_from_message("edit");
-        } else {
-            g.set_status("Send Again is for messages you sent (Edit as New works on any)", false);
-        }
-    }));
+    add("send-again", Box::new(|g| g.compose_from_message("send-again")));
     add("move-again", Box::new(|g| {
         let last = g.menu_state.last_move.borrow().clone();
         match last {
