@@ -10,7 +10,7 @@ pub const VIEWER_POLICY: &str = "default-src 'none'; img-src data:; style-src 'u
 pub const CLEAN_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
 pub const PRINT_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
 
-fn escape(s: &str) -> String {
+pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -130,7 +130,7 @@ pub fn print_page(raw: &[u8]) -> String {
     let b = crate::bodies(raw);
     let body = match (b.html, b.text) {
         (Some(h), _) => simplify(&h, &crate::inline_parts(raw)),
-        (None, Some(t)) => format!("<pre>{}</pre>", escape(&t)),
+        (None, Some(t)) => format!("<pre>{}</pre>", escape(&crate::plain::clean(&t))),
         _ => String::new(),
     };
     format!("<div class=\"page\"><table class=\"head\">{head}</table>\n{body}\n</div>")
@@ -264,7 +264,7 @@ fn placeholder(w: u32, h: u32, host: &str) -> String {
     format!("data:image/svg+xml,{}", svg.replace(' ', "%20").replace('"', "%22").replace('#', "%23"))
 }
 
-fn allowed_link(value: &str) -> bool {
+pub fn allowed_link(value: &str) -> bool {
     let v = value.trim().to_ascii_lowercase();
     v.starts_with("http://") || v.starts_with("https://") || v.starts_with("mailto:")
 }
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn printable_document_escapes_headers_and_text() {
-        let raw = b"From: A <a@x.example>\r\nTo: b@y.example\r\nSubject: Hi <there>\r\nContent-Type: text/plain\r\n\r\nline <1>\r\n";
+        let raw = b"From: A <a@x.example>\r\nTo: b@y.example\r\nSubject: Hi <there>\r\nContent-Type: text/plain\r\n\r\n<script>hidden()</script><b>line</b> <1>\r\n";
         let out = print_document(&print_page(raw));
         assert!(out.contains("<th>Subject</th><td>Hi &lt;there&gt;</td>") && out.contains("<pre>line &lt;1&gt;"), "{out}");
     }

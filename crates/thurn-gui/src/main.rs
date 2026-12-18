@@ -59,7 +59,9 @@ mod folders;
 mod folder_cache;
 use folder_cache::{Key as FolderKey, Stamp};
 use theme::application_style;
-#[cfg(has_html_view)]
+#[cfg(has_blitz)]
+mod blitz;
+#[cfg(all(has_html_view, any(not(has_blitz), has_webkit)))]
 #[cfg_attr(target_os = "macos", path = "macos_html.rs")]
 #[cfg_attr(windows, path = "windows_html.rs")]
 mod htmlview;
@@ -329,7 +331,7 @@ struct Gui {
     archive_request: RefCell<Option<thurn_core::store::verify::Request>>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
     #[cfg(has_html_view)]
-    html: htmlview::HtmlView,
+    html: html_api::Reader,
 }
 
 impl Gui {
@@ -411,13 +413,25 @@ fn build(app: &gtk::Application, screenshot: Option<std::path::PathBuf>, demo: O
     build_ui(app, screenshot, demo, demo_settings, archive, true)
 }
 
-fn main() -> glib::ExitCode { startup::run() }
+fn main() -> glib::ExitCode {
+    #[cfg(has_blitz)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--blitz-worker")) {
+        return blitz::worker();
+    }
+    startup::run()
+}
 
 fn demo_plain() -> bool {
     #[cfg(feature = "dev-shots")]
     { std::env::var_os("THURN_SHOT_PLAIN").is_some() }
     #[cfg(not(feature = "dev-shots"))]
     { false }
+}
+
+fn html_enabled_for(_prefs: &thurn_core::config::ViewPrefs) -> bool {
+    #[cfg(has_blitz)]
+    if blitz::enabled(_prefs) { return true; }
+    html_enabled()
 }
 
 fn html_enabled() -> bool {

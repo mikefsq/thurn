@@ -230,8 +230,10 @@ pub struct Preview {
     pub invite: gtk::Box,
     pub text_btn: gtk::ToggleButton,
     pub html_btn: gtk::ToggleButton,
-    /// the HTML as the sender designed it (only with WebKit)
+    /// Preserve the sender’s HTML layout.
     pub original_btn: gtk::ToggleButton,
+    #[cfg(has_blitz)]
+    pub(crate) colors: Action,
     pub links_btn: gtk::MenuButton,
     links: Rc<RefCell<Vec<Link>>>,
     /// Display List-Unsubscribe destinations for inspection.
@@ -380,6 +382,13 @@ impl Preview {
         browser_btn.set_action_name(Some("win.browser"));
         browser_btn.set_tooltip_text(Some("Open a sanitized copy with remote content and links disabled"));
         tools.append(&switch);
+        #[cfg(has_blitz)]
+        let colors = {
+            let action = Action::default();
+            action.reset();
+            tools.append(&action.button);
+            action
+        };
         tools.append(&links_btn);
         tools.append(&unsub_btn);
         tools.append(&browser_btn);
@@ -507,6 +516,8 @@ impl Preview {
             text_btn,
             html_btn,
             original_btn,
+            #[cfg(has_blitz)]
+            colors,
             links_btn,
             links,
             unsub_btn,

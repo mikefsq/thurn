@@ -192,12 +192,14 @@ impl Gui {
         }
         self.set_invite(p, self.account_of(row.folder_id), ready.invite);
         let s = ready.body;
-        let embedded_html = html_enabled() && ready.has_html;
+        let embedded_html = html_enabled_for(&self.cfg().view) && ready.has_html;
         #[cfg(has_html_view)]
         let embedded_html = embedded_html && pane.html.available() && (!s.html || ready.page.is_some());
-        p.text_btn.set_visible(s.both);
+        p.text_btn.set_visible(true);
         p.html_btn.set_visible(s.both || embedded_html);
         p.original_btn.set_visible(embedded_html);
+        #[cfg(has_blitz)]
+        p.colors.reset();
         if s.html && embedded_html && pane.original {
             p.original_btn.set_active(true);
         } else if s.html {
@@ -223,6 +225,8 @@ impl Gui {
             pane.html.fallback(p, &s.rendered);
             p.stack.set_visible_child_name("html");
         } else {
+            #[cfg(has_blitz)]
+            if blitz::enabled(&self.cfg().view) { pane.html.release(); }
             p.stack.set_visible_child_name("text");
             p.set_text(&s.rendered, note.as_deref());
         }
@@ -243,7 +247,7 @@ impl Gui {
         p.show_content();
         if !std::ptr::eq(p, &self.preview) { return; }
         if matches!(self.render_check.get(), startup::RenderCheck::Waiting) {
-            self.render_check.set(if s.html && html_enabled() && !html_ready {
+            self.render_check.set(if s.html && html_enabled_for(&self.cfg().view) && !html_ready {
                 startup::RenderCheck::Failed
             } else {
                 startup::RenderCheck::Loaded(row.id, html_ready)
@@ -259,7 +263,7 @@ impl Gui {
     /// Lines of the message per wheel step, in the text and HTML views.
     pub(crate) fn set_message_lines(&self, n: f64) {
         self.message_lines.set(n);
-        #[cfg(has_html_view)]
+        #[cfg(all(has_html_view, any(not(has_blitz), has_webkit)))]
         htmlview::set_wheel_lines(n);
     }
 
@@ -446,7 +450,7 @@ pub(crate) fn text_wheel(gui: &Rc<Gui>, text: &gtk::TextView) {
 pub(crate) struct Pane<'a> {
     pub p: &'a preview::Preview,
     #[cfg(has_html_view)]
-    pub html: &'a htmlview::HtmlView,
+    pub html: &'a html_api::Reader,
     pub original: bool,
     pub conversation: bool,
 }

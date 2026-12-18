@@ -1,0 +1,295 @@
+//! One renderer per document. The parent determines all texture dimensions.
+//! Bound the document, text fallback, interaction messages and packed RGBA pixels.
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{Read, Write},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
+
+pub const MAX_PAGE: usize = 16 << 20;
+pub const MAX_REPLY: usize = 2 << 20;
+pub(super) const MAX_LINKS: usize = 2048;
+
+/// Sent before layout, so a failed or stalled renderer can still show text.
+/// Only pass the original labels and destinations. The reader computes all
+/// link warnings itself and never accepts a verdict from the worker.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Fallback {
+    pub rejected: bool,
+    pub text: String,
+    pub links: Vec<(String, String)>,
+}
+
+impl Fallback {
+    fn limit_text(&mut self, max: usize) {
+        if self.text.len() > max {
+            self.text.truncate(self.text.floor_char_boundary(max));
+            self.text.push_str("\n[Message preview truncated]");
+        }
+    }
+
+    pub fn write(mut self, out: &mut impl Write) -> Result<bool> {
+        self.limit_text(MAX_REPLY / 2);
+        // Don't present clickable HTML with a silently incomplete link report.
+        if self.links.len() > MAX_LINKS {
+            self.rejected = true;
+            self.links.clear();
+        }
+        let mut data = serde_json::to_vec(&self)?;
+        if data.len() > MAX_REPLY {
+            self.rejected = true;
+            self.links.clear();
+            self.limit_text(MAX_REPLY / 8);
+            data = serde_json::to_vec(&self)?;
+        }
+        write_bytes(out, &data, MAX_REPLY)?;
+        out.flush()?;
+        Ok(!self.rejected)
+    }
+
+    fn rendered(self) -> Result<thurn_render::Rendered> {
+        use thurn_render::{Kind, Rendered};
+        ensure!(!self.text.contains('\0'));
+        let links = inspect_links(self.links)?;
+        Ok(Rendered { lines: vec![vec![(self.text, Kind::Plain)]], links })
+    }
+}
+
+pub(super) fn inspect_links(raw: Vec<(String, String)>) -> Result<Vec<thurn_render::Link>> {
+    use thurn_render::{browser::allowed_link, links::inspect};
+    ensure!(raw.len() <= MAX_LINKS);
+    let mut links = Vec::new();
+    for (label, url) in raw {
+        if url.len() <= 16384 && !label.contains('\0') && !url.contains('\0') && allowed_link(&url) {
+            links.push(inspect(links.len() + 1, &label, &url));
+        }
+    }
+    Ok(links)
+}
+
+#[test]
+fn oversized_fallback_is_bounded_and_does_not_approve_html() -> Result<()> {
+    let mut out = Vec::new();
+    let body = Fallback {
+        rejected: false,
+        text: "€".repeat(MAX_REPLY / 2),
+        links: vec![("link".into(), "https://example.org/".into()); MAX_LINKS + 1],
+    };
+    assert!(!body.write(&mut out)?);
+    let body: Fallback = serde_json::from_slice(&read_bytes(&mut out.as_slice(), MAX_REPLY)?)?;
+    assert!(body.rejected && body.links.is_empty() && body.text.ends_with("[Message preview truncated]"));
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Area {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub scale: u32,
+    pub zoom: f32,
+}
+
+impl Area {
+    pub fn dimensions(self) -> Result<(u32, u32)> {
+        ensure!((1..=4).contains(&self.scale) && (0.1..=10.).contains(&self.zoom));
+        let w = self.width.checked_mul(self.scale).unwrap_or_default();
+        let h = self.height.checked_mul(self.scale).unwrap_or_default();
+        ensure!((1..=8192).contains(&w) && (1..=8192).contains(&h) && w * h <= 12_000_000);
+        Ok((w, h))
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Unit {
+    #[default]
+    Character,
+    Word,
+    Line,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Event {
+    Draw,
+    Colors(Option<super::colors::Palette>),
+    Hover(f32, f32),
+    Click(f32, f32),
+    Begin(f32, f32, Unit),
+    Extend(f32, f32),
+    All,
+    Find(String),
+    Next(bool),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Reply {
+    // Only the first Clean frame supplies a replacement for the fallback's link list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean_links: Option<Vec<(String, String)>>,
+    pub fixed: bool,
+    pub unchanged: bool,
+    pub extent: (u32, u32),
+    pub link: Option<(String, String)>,
+    pub selection: Option<String>,
+    pub matches: u32,
+    pub reveal: Option<u32>,
+}
+
+pub fn write_bytes(out: &mut impl Write, bytes: &[u8], max: usize) -> Result<()> {
+    ensure!(bytes.len() <= max);
+    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    out.write_all(bytes)?;
+    Ok(())
+}
+
+pub fn read_bytes(input: &mut impl Read, max: usize) -> Result<Vec<u8>> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    ensure!(len <= max);
+    let mut bytes = vec![0; len];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Mode {
+    Original,
+    Clean,
+    Text,
+}
+
+#[derive(Clone)]
+pub(crate) struct Input {
+    pub(super) mode: Mode,
+    pub(super) source: String,
+    pub(super) alternative: Option<String>,
+    pub(super) css: String,
+    pub images: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl Input {
+    pub(super) fn fits(&self) -> bool {
+        self.source.len() + self.alternative.as_ref().map_or(0, String::len) <= MAX_PAGE
+    }
+
+    pub(super) fn write(self, out: &mut impl Write) -> Result<()> {
+        write_bytes(out, &serde_json::to_vec(&(self.mode, self.css))?, 65536)?;
+        write_bytes(out, self.source.as_bytes(), MAX_PAGE)?;
+        let mut remaining = MAX_PAGE - self.source.len();
+        if self.mode == Mode::Text {
+            return write_bytes(out, self.alternative.unwrap_or_default().as_bytes(), remaining);
+        }
+        for (id, data) in self.images {
+            // An oversized attachment must not prevent the rest of the mail from rendering.
+            if id.is_empty() || id.len() > 4096 || id.len() + data.len() > remaining {
+                continue;
+            }
+            write_bytes(out, id.as_bytes(), remaining.min(4096))?;
+            remaining -= id.len();
+            write_bytes(out, &data, remaining)?;
+            remaining -= data.len();
+        }
+        write_bytes(out, &[], 0)
+    }
+
+    pub fn read(input: &mut impl Read) -> Result<Self> {
+        let (mode, css) = serde_json::from_slice(&read_bytes(input, 65536)?)?;
+        let source = String::from_utf8(read_bytes(input, MAX_PAGE)?)?;
+        let mut remaining = MAX_PAGE - source.len();
+        let mut images = std::collections::HashMap::new();
+        if mode == Mode::Text {
+            let html = String::from_utf8(read_bytes(input, remaining)?)?;
+            let alternative = (!html.is_empty()).then_some(html);
+            return Ok(Self { mode, source, alternative, css, images });
+        }
+        loop {
+            let id = String::from_utf8(read_bytes(input, remaining.min(4096))?)?;
+            if id.is_empty() {
+                break;
+            }
+            remaining -= id.len();
+            let data = read_bytes(input, remaining)?;
+            remaining -= data.len();
+            images.insert(id, data);
+        }
+        Ok(Self { mode, source, alternative: None, css, images })
+    }
+}
+
+pub struct Pipes(ChildStdin, ChildStdout);
+
+impl Pipes {
+    pub fn launch() -> Result<(Child, Self)> {
+        let mut cmd = Command::new("/usr/bin/bwrap");
+        cmd.env_clear().args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--chdir",
+            "/tmp",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "LANG",
+            "C.UTF-8",
+        ]);
+        for path in ["/lib", "/lib64", "/etc/fonts", "/etc/ld.so.cache", "/var/cache/fontconfig"] {
+            cmd.args(["--ro-bind-try", path, path]);
+        }
+        #[cfg(not(test))]
+        let binary = std::env::current_exe()?;
+        #[cfg(test)]
+        let binary =
+            std::env::var_os("THURN_TEST_BLITZ_BIN").ok_or_else(|| anyhow::anyhow!("Missing test renderer"))?;
+        let mut child = cmd
+            .arg("--ro-bind")
+            .arg(binary)
+            .args(["/renderer", "/renderer", "--blitz-worker"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pipes = Self(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        Ok((child, pipes))
+    }
+
+    pub fn initialize(&mut self, page: Input) -> Result<(bool, Option<thurn_render::Rendered>)> {
+        page.write(&mut self.0)?;
+        let fallback: Fallback = serde_json::from_slice(&read_bytes(&mut self.1, MAX_REPLY)?)?;
+        Ok((!fallback.rejected, Some(fallback.rendered()?)))
+    }
+
+    pub fn transact(&mut self, area: Area, event: &Event) -> Result<(Reply, Vec<u8>)> {
+        let (w, h) = area.dimensions()?;
+        write_bytes(&mut self.0, &serde_json::to_vec(&(area, event))?, 65536)?;
+        let reply: Reply = serde_json::from_slice(&read_bytes(&mut self.1, MAX_REPLY)?)?;
+        ensure!(reply.extent.0 <= 1_000_000 && reply.extent.1 <= 1_000_000);
+        if let Some((url, label)) = &reply.link {
+            ensure!(url.len() <= 65536 && label.len() <= 65536 && !url.contains('\0') && !label.contains('\0'));
+        }
+        ensure!(!reply.selection.as_deref().is_some_and(|s| s.contains('\0')));
+        let mut pixels = Vec::new();
+        if reply.unchanged {
+            ensure!(matches!(event, Event::Begin(..) | Event::Extend(..)));
+        } else if !matches!(event, Event::Hover(..) | Event::Click(..)) {
+            pixels.resize((w * h * 4) as usize, 0);
+            self.1.read_exact(&mut pixels)?;
+        }
+        Ok((reply, pixels))
+    }
+}

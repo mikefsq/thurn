@@ -81,6 +81,7 @@ impl CalendarPrefs {
 pub struct ViewPrefs {
     /// HTML mail opens as: "clean" (default), "original" or "text".
     pub default: DefaultView,
+    pub html_renderer: HtmlRenderer,
     /// Seconds after the preview appears. Zero marks it read immediately.
     pub mark_read_seconds: u16,
     /// Animate wheel scrolling by default. Disable for immediate scrolling on remote
@@ -102,6 +103,14 @@ pub struct ViewPrefs {
     pub message_scroll_lines: Option<f64>,
 }
 
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HtmlRenderer {
+    #[default]
+    System,
+    Blitz,
+}
+
 impl ViewPrefs {
     pub fn mark_read_delay(&self) -> Duration {
         Duration::from_secs(self.mark_read_seconds.into())
@@ -114,7 +123,7 @@ pub(super) fn yes() -> bool {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { default: DefaultView::Clean, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true,
+        ViewPrefs { default: DefaultView::Clean, html_renderer: HtmlRenderer::System, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true,
             background: false, start_at_login: false, start_hidden: false, tray_events: false }
     }
 }

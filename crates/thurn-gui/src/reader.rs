@@ -81,6 +81,18 @@ pub(super) enum ScanBanner {
     Blocked(String),
 }
 
+// Unfiltered mail must never enter a system WebView, even when the renderer
+// preference changes between parsing the message and presenting it.
+#[cfg(has_html_view)]
+#[derive(Default)]
+pub(super) enum HtmlPage {
+    #[default]
+    Displayed,
+    Filtered(String),
+    #[cfg(has_blitz)]
+    Blitz(crate::blitz::Input),
+}
+
 pub(super) struct Ready {
     pub report: crypto::Report,
     pub checks: anyhow::Result<checks::Report>,
@@ -96,7 +108,7 @@ pub(super) struct Ready {
     pub body: Shown,
     pub has_html: bool,
     #[cfg(has_html_view)]
-    pub page: Option<String>,
+    pub page: Option<HtmlPage>,
     pub items: Vec<Attachment>,
     pub images: Vec<(String, gtk::gdk::Texture)>,
     pub hash: String,
@@ -231,7 +243,7 @@ impl Request {
             Some((invite, mime.raw().get(..end)?.to_vec()))
         });
         let list = visible.and_then(|_| compose::list_info(mime.raw()));
-        let bodies = visible.map(thurn_render::parsed_bodies);
+        let bodies = visible.map(|m| thurn_render::parsed_bodies(m).for_display());
         let has_html = bodies.as_ref().is_some_and(|b| b.html.is_some());
         let body = if sealed {
             Shown {
@@ -239,27 +251,50 @@ impl Request {
                 ..Default::default()
             }
         } else {
-            bodies
-                .as_ref()
-                .map(|b| thurn_render::render_bodies(b, 110, self.choice))
-                .unwrap_or_default()
+            bodies.as_ref().map(|b| {
+                #[cfg(has_blitz)]
+                if crate::blitz::enabled(&self.cfg.view) {
+                    // Never parse HTML here. Keep the sender's plain part available
+                    // even if the sandbox cannot start or the worker times out.
+                    return Shown {
+                        html: has_html && self.choice == Choice::Html,
+                        both: has_html && b.text.as_ref().is_some_and(|t| !t.is_empty()),
+                        rendered: thurn_render::text_to_rendered(b.text.as_deref().unwrap_or("No plain text part is available.")),
+                        auto_reason: None,
+                    };
+                }
+                if self.choice != Choice::Html || !has_html {
+                    return Shown {
+                        rendered: thurn_render::quotable_body(b),
+                        both: has_html && b.text.is_some(),
+                        ..Default::default()
+                    };
+                }
+                thurn_render::render_bodies(b, 110, self.choice)
+            }).unwrap_or_default()
         };
         self.check()?;
         #[cfg(has_html_view)]
-        let page = if crate::html_enabled() && body.html
-            && let Some(html) = bodies.and_then(|b| b.html)
-            && let Some(m) = visible
-        {
-            let inline = if allow_images { thurn_render::parsed_inline_parts(m) } else { Vec::new() };
-            // Apply the current GTK palette on the UI thread, even if it changes during parsing.
-            Some(if self.original {
-                thurn_render::browser::for_viewer(&html, &inline)
-            } else {
-                thurn_render::browser::for_clean(&html, &inline, "")
-            })
-        } else {
-            None
-        };
+        let page = visible.zip(bodies).and_then(|(message, bodies)| {
+            if !crate::html_enabled_for(&self.cfg.view) { return None; }
+            if !body.html {
+                #[cfg(has_blitz)]
+                if crate::blitz::enabled(&self.cfg.view) {
+                    return Some(HtmlPage::Blitz(crate::blitz::Input::text(bodies)));
+                }
+                return None;
+            }
+            let html = bodies.html?;
+            let inline = if self.original && allow_images { thurn_render::parsed_inline_parts(message) } else { Vec::new() };
+            #[cfg(has_blitz)]
+            if crate::blitz::enabled(&self.cfg.view) {
+                return Some(HtmlPage::Blitz(crate::blitz::Input::html(html, self.original, inline)));
+            }
+            if !self.original {
+                return Some(HtmlPage::Filtered(thurn_render::browser::for_clean(&html, &[], "")));
+            }
+            Some(HtmlPage::Filtered(thurn_render::browser::for_viewer(&html, &inline)))
+        });
         self.check()?;
         let items = visible.map(|m| mime.attachments(m)).unwrap_or_default();
         // The HTML viewer handles the approved inline parts in its own page.
@@ -373,18 +408,30 @@ impl Gui {
                     #[cfg(has_html_view)]
                     if let Some(page) = ready.page.as_mut().map(std::mem::take) {
                         // Commit headers and body together after the native viewer finishes layout.
-                        let bg = (!pane.original).then(|| g.pane_color(pane.p));
+                        #[cfg(has_blitz)]
+                        let message = row.id;
+                        let paper = g.pane_color(pane.p);
+                        let bg = (!pane.original || !ready.body.html).then_some(paper);
                         #[cfg(has_webkit)]
-                        pane.p.stage_html(bg.unwrap_or_else(|| g.pane_color(pane.p)));
-                        pane.html.prepare(&page, bg, move |success| {
+                        pane.p.stage_html(paper);
+                        let done = move |success: bool, fallback: Option<thurn_render::Rendered>| {
                             let Some((g, win)) = target() else { return false };
                             let pane = win.as_ref().map_or_else(|| g.main_pane(), |w| w.pane());
+                            if let Some(body) = fallback.filter(|_| success || !ready.body.both) {
+                                ready.body.rendered = body;
+                            }
                             if !success {
                                 ready.page = None;
                             }
                             g.display_ready(&pane, &row, ready);
                             true
-                        });
+                        };
+                        match page {
+                            HtmlPage::Filtered(source) => pane.html.prepare(&source, bg, move |ok| done(ok, None)),
+                            #[cfg(has_blitz)]
+                            HtmlPage::Blitz(input) => pane.html.prepare_blitz(message, input, paper, done),
+                            HtmlPage::Displayed => unreachable!(),
+                        }
                         return;
                     }
                     g.display_ready(&pane, &row, ready);
@@ -811,13 +858,28 @@ virus="auto"
         };
         assert!(prepare(Choice::Text)?.images.is_empty());
         #[cfg(has_html_view)]
-        assert!(!prepare(Choice::Html)?.page.unwrap().contains("data:image/png"));
+        let has_image = |page: HtmlPage| match page {
+            HtmlPage::Filtered(s) => s.contains("data:image/png"),
+            #[cfg(has_blitz)]
+            HtmlPage::Blitz(input) => input.images.contains_key("dot"),
+            HtmlPage::Displayed => unreachable!(),
+        };
+        #[cfg(has_html_view)]
+        assert!(!has_image(prepare(Choice::Html)?.page.unwrap()));
         db.record_malware_scan(200, &store::digest(&image), None)?;
-        assert_eq!(prepare(Choice::Text)?.images.len(), 1);
+        let text = prepare(Choice::Text)?;
+        #[cfg(has_blitz)]
+        if crate::blitz::enabled(&g.cfg().view) {
+            assert!(text.images.is_empty() && matches!(text.page, Some(HtmlPage::Blitz(_))));
+        } else {
+            assert_eq!(text.images.len(), 1);
+        }
+        #[cfg(not(has_blitz))]
+        assert_eq!(text.images.len(), 1);
         #[cfg(has_html_view)]
         {
             let mut html = prepare(Choice::Html)?;
-            assert!(html.page.take().unwrap().contains("data:image/png") && html.images.is_empty());
+            assert!(has_image(html.page.take().unwrap()) && html.images.is_empty());
             // A failed prepare discards the page before handing it to the pane.
             g.display_ready(&g.main_pane(), &db.row(200)?.unwrap(), html);
             assert!(!g.preview.original_btn.get_visible());

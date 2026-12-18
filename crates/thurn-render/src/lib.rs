@@ -1,9 +1,12 @@
 //! Render message HTML as text, list link destinations, and generate sanitized HTML for
 //! offline browser viewing.
 
+#[cfg(feature = "blitz")]
+pub mod blitz;
 pub mod browser;
 mod css;
 pub mod links;
+mod plain;
 
 pub use links::Link;
 use html2text::render::RichAnnotation;
@@ -159,6 +162,14 @@ pub struct Bodies {
     pub html: Option<String>,
 }
 
+impl Bodies {
+    /// Clean the copy used for reading and replying. Keep the source intact for draft editing.
+    pub fn for_display(mut self) -> Self {
+        self.text = self.text.map(|text| plain::clean(&text));
+        self
+    }
+}
+
 pub fn bodies(raw: &[u8]) -> Bodies {
     let Some(msg) = MessageParser::default().parse(raw) else { return Bodies { text: None, html: None } };
     parsed_bodies(&msg)
@@ -233,7 +244,7 @@ fn placeholder(text: &str, html_text: &str) -> Option<&'static str> {
 
 /// Choose a MIME body and wrap HTML to the requested column count.
 pub fn render_message(raw: &[u8], width: usize, choice: Choice) -> Shown {
-    render_bodies(&bodies(raw), width, choice)
+    render_bodies(&bodies(raw).for_display(), width, choice)
 }
 
 pub fn render_bodies(b: &Bodies, width: usize, choice: Choice) -> Shown {
@@ -243,7 +254,7 @@ pub fn render_bodies(b: &Bodies, width: usize, choice: Choice) -> Shown {
             let html = html_to_text(h, width);
             match placeholder(t, &html.plain_text()) {
                 Some(why) => Shown { rendered: html, html: true, both, auto_reason: Some(why) },
-                None => Shown { rendered: text_to_rendered(t), html: false, both, auto_reason: None },
+                None => Shown { rendered: text_to_rendered(&plain::recover_breaks(t, &html)), html: false, both, auto_reason: None },
             }
         }
         (_, Some(h), Choice::Html) | (None, Some(h), _) => Shown { rendered: html_to_text(h, width), html: true, both, auto_reason: None },
@@ -252,16 +263,26 @@ pub fn render_bodies(b: &Bodies, width: usize, choice: Choice) -> Shown {
     }
 }
 
-/// Quote the automatically selected body, keeping link labels and omitting generated markers.
+/// The Text view and Reply share the same unprefixed text. Keep the link
+/// report for inspection, but leave numbering and rich styling out of the text.
+pub fn quotable_body(bodies: &Bodies) -> Rendered {
+    let mut body = render_bodies(bodies, 76, Choice::Auto).rendered;
+    for line in &mut body.lines {
+        let mut text = String::new();
+        for (s, kind) in line.iter() {
+            if !matches!(kind, Kind::Marker(_)) { text.push_str(s); }
+        }
+        text.truncate(text.trim_end().len());
+        *line = vec![(text, Kind::Plain)];
+    }
+    while body.lines.last().is_some_and(|l| l[0].0.is_empty()) {
+        body.lines.pop();
+    }
+    body
+}
+
 pub fn quotable_text(raw: &[u8]) -> String {
-    let shown = render_message(raw, 76, Choice::Auto);
-    let lines: Vec<String> = shown
-        .rendered
-        .lines
-        .iter()
-        .map(|l| l.iter().filter(|(_, k)| !matches!(k, Kind::Marker(_))).map(|(t, _)| t.as_str()).collect::<String>().trim_end().to_string())
-        .collect();
-    lines.join("\n").trim_end().to_string()
+    quotable_body(&bodies(raw).for_display()).plain_text()
 }
 
 /// Return the Content-ID, media type, and bytes of each part with a Content-ID.

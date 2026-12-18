@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 # The network probe listens on WebKit's proxy port 9. Without root or a lowered
 # net.ipv4.ip_unprivileged_port_start, run in a private network namespace where
 # that port is unprivileged, then map back to the calling user.
-if [ "${1:-}" != --gtk-tests ] && [ "$(id -u)" != 0 ] && [ "$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" -gt 9 ]; then
+if [ -z "${1:-}" ] && [ "$(id -u)" != 0 ] && [ "$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" -gt 9 ]; then
     exec unshare --user --map-root-user --net sh -ec '
         ip link set lo up
         echo 9 >/proc/sys/net/ipv4/ip_unprivileged_port_start
@@ -29,6 +29,7 @@ EOF
 case "${1:-}" in
     "") exec_test='python3 -I -u scripts/e2e_webkit_sandbox.py' ;;
     --gtk-tests) exec_test='/usr/bin/python3 -I -u scripts/e2e_background.py --gtk-tests' ;;
+    --blitz-tests) exec_test="sh scripts/test-blitz.sh" ;;
     *) exit 2 ;;
 esac
 if command -v weston >/dev/null; then

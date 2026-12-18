@@ -2,26 +2,49 @@
 use cssparser::{Parser, ParserInput, Token};
 
 pub(crate) fn inert(css: &str) -> (String, bool) {
+    filter(css, None).unwrap_or_else(|| (String::new(), true))
+}
+
+pub(crate) fn filter(css: &str, mut budget: Option<&mut usize>) -> Option<(String, bool)> {
     let mut input = ParserInput::new(css);
     let mut out = String::with_capacity(css.len());
     let mut removed = false;
-    match walk(&mut Parser::new(&mut input), &mut out, &mut removed, 0) {
-        Ok(()) => (out, removed),
-        Err(_) => (String::new(), true),
+    match walk(&mut Parser::new(&mut input), &mut out, &mut removed, 0, &mut budget) {
+        Ok(()) => Some((out, removed)),
+        Err(_) if budget.is_some_and(|left| *left == 0) => None,
+        Err(_) => Some((String::new(), true)),
     }
 }
 
-fn walk<'i>(p: &mut Parser<'i, '_>, out: &mut String, removed: &mut bool, depth: u8)
+fn skip_block<'i>(p: &mut Parser<'i, '_>) -> Result<(), cssparser::ParseError<'i, ()>> {
+    p.parse_nested_block(|nested| {
+        while nested.next_including_whitespace_and_comments().is_ok() {}
+        Ok(())
+    })
+}
+
+fn walk<'i>(p: &mut Parser<'i, '_>, out: &mut String, removed: &mut bool, depth: u8, budget: &mut Option<&mut usize>)
     -> Result<(), cssparser::ParseError<'i, ()>>
 {
-    if depth > 64 { return Err(p.new_custom_error(())); }
+    if depth > 64 {
+        if let Some(left) = budget.as_deref_mut() { *left = 0; }
+        return Err(p.new_custom_error(()));
+    }
     loop {
         let start = p.position();
         let Ok(token) = p.next_including_whitespace_and_comments() else { return Ok(()) };
+        if let Some(left) = budget.as_deref_mut() {
+            if *left == 0 { return Err(p.new_custom_error(())); }
+            *left -= 1;
+        }
         let closer = match token {
-            Token::AtKeyword(name) if name.eq_ignore_ascii_case("import") => {
+            Token::AtKeyword(name) if name.eq_ignore_ascii_case("import") || (budget.is_some() && name.eq_ignore_ascii_case("font-face")) => {
                 while let Ok(t) = p.next_including_whitespace_and_comments() {
                     if matches!(t, Token::Semicolon) { break; }
+                    if matches!(t, Token::CurlyBracketBlock) {
+                        skip_block(p)?;
+                        break;
+                    }
                 }
                 *removed = true;
                 out.push(' ');
@@ -30,10 +53,7 @@ fn walk<'i>(p: &mut Parser<'i, '_>, out: &mut String, removed: &mut bool, depth:
             Token::Function(name) if matches!(name.to_ascii_lowercase().as_str(),
                 "url" | "image-set" | "-webkit-image-set" | "image" | "cross-fade" |
                 "-webkit-cross-fade" | "element" | "-moz-element" | "paint" | "src" | "expression") => {
-                p.parse_nested_block(|nested| {
-                    while nested.next_including_whitespace_and_comments().is_ok() {}
-                    Ok(())
-                })?;
+                skip_block(p)?;
                 *removed = true;
                 out.push_str("none");
                 continue;
@@ -55,7 +75,7 @@ fn walk<'i>(p: &mut Parser<'i, '_>, out: &mut String, removed: &mut bool, depth:
         };
         out.push_str(p.slice_from(start));
         if let Some(end) = closer {
-            p.parse_nested_block(|inner| walk(inner, out, removed, depth + 1))?;
+            p.parse_nested_block(|inner| walk(inner, out, removed, depth + 1, budget))?;
             out.push(end);
         }
     }

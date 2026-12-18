@@ -14,7 +14,7 @@ pub struct MessageWindow {
     pub window: gtk::Window,
     preview: preview::Preview,
     #[cfg(has_html_view)]
-    html: crate::htmlview::HtmlView,
+    html: crate::html_api::Reader,
     row: Row,
     choice: Cell<thurn_render::Choice>,
     original: Cell<bool>,
@@ -45,18 +45,20 @@ impl MessageWindow {
             // The container owns the WebView which holds this link callback.
             let view_cell = Rc::new(glib::WeakRef::<gtk::Widget>::new());
             let vc = view_cell.clone();
-            let on_link: crate::htmlview::OnLink = Rc::new(move |uri, label, x, y| {
+            let on_link: crate::html_api::OnLink = Rc::new(move |uri, label, x, y| {
                 if let (Some(g), Some(v)) = (g.upgrade(), vc.upgrade()) {
                     g.show_link(&v, uri, label, x, y);
                 }
             });
             let g2 = Rc::downgrade(gui);
-            let on_hover: crate::htmlview::OnHover = Rc::new(move |uri, label| {
+            let on_hover: crate::html_api::OnHover = Rc::new(move |uri, label| {
                 if let Some(g) = g2.upgrade() {
                     g.hover_link(uri, label);
                 }
             });
-            let h = crate::htmlview::HtmlView::new(on_link, on_hover);
+            let h = crate::html_api::Reader::new(on_link, on_hover);
+            #[cfg(has_blitz)]
+            h.configure(&gui.cfg().view);
             h.set_zoom(gui.zoom.get());
             view_cell.set(Some(h.widget.upcast_ref()));
             preview.stack.add_named(&h.widget, Some("html"));
@@ -220,7 +222,7 @@ impl MessageWindow {
         self.window.insert_action_group("win", Some(&group));
     }
 
-    fn render(self: &Rc<Self>, gui: &Gui) {
+    pub(crate) fn render(self: &Rc<Self>, gui: &Gui) {
         gui.render_in(&self.pane(), &self.row, self.choice.get(), Some(Rc::downgrade(self)), std::time::Duration::ZERO);
     }
 }

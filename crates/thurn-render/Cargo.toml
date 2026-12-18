@@ -9,7 +9,11 @@ authors.workspace = true
 repository.workspace = true
 description = "Message rendering for thurn"
 
+[features]
+blitz = []
+
 [dependencies]
+html-escape = "0.2.15"
 ammonia = "4.2.5"
 cssparser = { version = "0.36", default-features = false }
 psl = "2"

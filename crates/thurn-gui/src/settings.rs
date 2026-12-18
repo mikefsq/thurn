@@ -749,12 +749,16 @@ impl Settings {
             #[cfg(not(has_html_view))]
             self.field(&g, 0, "", "Message format", &["view", "default"], Kind::Choice(&["clean", "text"]), "Clean shows HTML as text. Text uses the plain text part when available.");
             #[cfg(has_html_view)]
-            self.field(&g, 0, "", "HTML mail opens as", &["view", "default"], Kind::Choice(&["clean", "original", "text"]), "Clean: the desktop's look; Original: as designed; Text: the sender's text version");
+            self.field(&g, 0, "", "HTML mail opens as", &["view", "default"], Kind::Choice(&["clean", "original", "text"]), "Clean uses your desktop theme. Original uses the sender’s layout. Text uses the plain text part when available.");
             self.field(&g, 1, "", "Mark as read after (seconds)", &["view", "mark_read_seconds"],
                 Kind::Seconds(cfg.view.mark_read_seconds), "Use 0 to mark messages as read immediately.");
             self.field(&g, 2, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
             self.field(&g, 3, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
             self.field(&g, 4, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
+            #[cfg(all(has_blitz, has_webkit))]
+            self.field(&g, 7, "", "HTML renderer", &["view", "html_renderer"],
+                Kind::LabeledChoice(&["system", "blitz"], &["System WebView", "Blitz (experimental)"]),
+                "Blitz shows the text of the HTML in Clean view. It requires Bubblewrap.");
             self.field(&g, 5, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
             #[cfg(all(unix, not(target_os = "macos")))]
             self.field(&g, 6, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");

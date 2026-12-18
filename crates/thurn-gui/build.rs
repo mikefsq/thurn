@@ -3,6 +3,11 @@ fn main() {
     // where the target-specific WebKitGTK dependency is unavailable.
     println!("cargo:rustc-check-cfg=cfg(has_webkit)");
     println!("cargo:rustc-check-cfg=cfg(has_html_view)");
+    println!("cargo:rustc-check-cfg=cfg(has_blitz)");
+    if cfg!(feature = "blitz") && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-cfg=has_blitz");
+        println!("cargo:rustc-cfg=has_html_view");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         if cfg!(feature = "webview2") {
             println!("cargo:rustc-cfg=has_html_view");

@@ -206,6 +206,17 @@ impl Gui {
         if self.default_view() != cfg.view.default {
             self.default_view_action.set_state(&cfg.view.default.as_str().to_variant());
         }
+        #[cfg(has_blitz)]
+        {
+            let changed = self.html.configure(&cfg.view);
+            let windows: Vec<_> = self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade).collect();
+            for w in windows {
+                if w.pane().html.configure(&cfg.view) {
+                    w.render(self);
+                }
+            }
+            if changed { self.show_selected_again(); }
+        }
         if old.view.smooth_scrolling != cfg.view.smooth_scrolling {
             self.set_smooth_scrolling(cfg.view.smooth_scrolling);
         }

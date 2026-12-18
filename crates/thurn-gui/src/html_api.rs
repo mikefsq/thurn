@@ -2,6 +2,11 @@ use gtk::prelude::*;
 use gtk::gdk;
 use std::rc::Rc;
 
+#[cfg(has_blitz)]
+pub(crate) use crate::blitz::Reader;
+#[cfg(not(has_blitz))]
+pub(crate) use crate::htmlview::HtmlView as Reader;
+
 /// Destination, visible label and click coordinates.
 pub type OnLink = Rc<dyn Fn(&str, &str, f64, f64)>;
 pub type OnHover = Rc<dyn Fn(Option<&str>, &str)>;
@@ -46,7 +51,7 @@ pub fn scroll_js(n: f64) -> String {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(has_webkit, windows))]
 #[test]
 fn scroll_js_preserves_direction_and_rejects_nonfinite_lines() {
     assert_eq!(scroll_js(f64::NAN), scroll_js(0.));

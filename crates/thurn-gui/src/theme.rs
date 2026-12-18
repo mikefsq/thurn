@@ -163,15 +163,21 @@ impl Gui {
 }
 
 #[cfg(has_html_view)]
-/// Translate the GTK theme into CSS for Clean view.
-pub(super) fn theme_css(widget: &impl IsA<gtk::Widget>, bg: gtk::gdk::RGBA) -> String {
-    let fg = widget.color();
+pub(super) fn link_color(widget: &impl IsA<gtk::Widget>, _bg: gtk::gdk::RGBA) -> gtk::gdk::RGBA {
     #[allow(deprecated)]
     let link = widget.style_context().lookup_color("theme_selected_bg_color").unwrap_or(gtk::gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
     // The macOS GTK theme's selection background is too dark for link text
     // against a dark message pane. Use a lighter blue for Clean view.
     #[cfg(target_os = "macos")]
-    let link = if bg.green() < 0.5 { gdk::RGBA::new(0.48, 0.74, 1.0, 1.0) } else { link };
+    let link = if _bg.green() < 0.5 { gdk::RGBA::new(0.48, 0.74, 1.0, 1.0) } else { link };
+    link
+}
+
+#[cfg(has_html_view)]
+/// Translate the GTK theme into CSS for Clean view.
+pub(super) fn theme_css(widget: &impl IsA<gtk::Widget>, bg: gtk::gdk::RGBA) -> String {
+    let fg = widget.color();
+    let link = link_color(widget, bg);
     let font = gtk::Settings::default().and_then(|s| s.gtk_font_name()).map(|f| gtk::pango::FontDescription::from_string(&f));
     let family = font.as_ref().and_then(|f| f.family()).map(|f| f.replace('"', "")).unwrap_or_else(|| "sans-serif".into());
     let size = font.as_ref().map(|f| f.size() / gtk::pango::SCALE).filter(|s| *s > 0).unwrap_or(10);

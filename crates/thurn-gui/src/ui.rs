@@ -353,17 +353,17 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         html: {
             let link = weak.clone();
             let hover = weak.clone();
-            let on_link: htmlview::OnLink = Rc::new(move |uri, label, x, y| {
+            let on_link: html_api::OnLink = Rc::new(move |uri, label, x, y| {
                 if let Some(g) = link.upgrade() {
                     g.show_link(g.html.widget.upcast_ref(), uri, label, x, y);
                 }
             });
-            let on_hover: htmlview::OnHover = Rc::new(move |uri, label| {
+            let on_hover: html_api::OnHover = Rc::new(move |uri, label| {
                 if let Some(g) = hover.upgrade() {
                     g.hover_link(uri, label);
                 }
             });
-            htmlview::HtmlView::new(on_link, on_hover)
+            html_api::Reader::new(on_link, on_hover)
         },
     });
     Ok(Startup { gui, st, provider, sign_in_notices })
@@ -426,6 +426,8 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         }
     });
     app.add_action(&show);
+    #[cfg(has_blitz)]
+    gui.html.configure(&gui.cfg().view);
     gui.set_smooth_scrolling(gui.cfg().view.smooth_scrolling);
     gui.scroll_lines.set(gui.cfg().view.list_scroll_lines.unwrap_or(0.0));
     gui.set_message_lines(gui.cfg().view.message_scroll_lines.unwrap_or(0.0));

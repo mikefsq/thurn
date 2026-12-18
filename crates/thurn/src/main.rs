@@ -783,7 +783,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     if let Some(mid) = msg.message_id() { println!("Message-ID: {mid}"); }
     println!("Subject: {}", msg.subject().unwrap_or(""));
     println!();
-    let s = thurn_render::render_bodies(&thurn_render::parsed_bodies(&msg), 100, choice);
+    let s = thurn_render::render_bodies(&thurn_render::parsed_bodies(&msg).for_display(), 100, choice);
     if let Some(why) = s.auto_reason {
         println!("[{why}: showing the HTML version; --text for the text]");
         println!();
