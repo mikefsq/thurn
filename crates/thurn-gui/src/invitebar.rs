@@ -86,7 +86,7 @@ impl Controls {
         self.row.set_visible(false);
         self.note.set_text("");
         self.note.set_visible(false);
-        while let Some(child) = self.choices.first_child() { self.choices.remove(&child); }
+        crate::extra::clear_box(&self.choices);
         self.choices.set_visible(false);
     }
 }
@@ -385,37 +385,27 @@ impl Gui {
     pub(crate) fn invite_job(self: &Rc<Self>, what: &str, job: impl FnOnce(thurn_core::config::Config, thurn_core::Paths) -> anyhow::Result<String> + Send + 'static) {
         self.set_status(&format!("{what}…"), false);
         let (cfg, paths) = (self.pim_config(), self.paths.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(job(cfg, paths).map_err(|e| format!("{e:#}")));
-        });
         let g = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(150), move || match rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            r => {
-                if let Some(g) = g.upgrade() {
-                    match r {
-                        Ok(Ok(msg)) => {
-                            g.set_status(&msg, false);
-                            g.record_activity(&format!("calendar: {msg}"), false);
-                        }
-                        Ok(Err(e)) => g.set_status(&e, true),
-                        Err(_) => {}
-                    }
-                    g.refresh_invitations();
-                    if g.preview.invite.get_visible() && g.preview.invite_controls.get().is_some_and(|bar| bar.request.borrow().is_none()) {
-                        g.show_selected_again();
-                    }
-                    let w = g.calwin.borrow().clone();
-                    if let Some(w) = w {
-                        w.reload();
-                    }
-                    let a = g.calact_win.borrow().clone();
-                    if let Some(a) = a {
-                        a.refresh();
-                    }
+        crate::jobs::run("invitation", move || job(cfg, paths).map_err(|e| format!("{e:#}")), move |r| {
+            let Some(g) = g.upgrade() else { return };
+            match r {
+                Ok(msg) => {
+                    g.set_status(&msg, false);
+                    g.record_activity(&format!("calendar: {msg}"), false);
                 }
-                glib::ControlFlow::Break
+                Err(e) => g.set_status(&e, true),
+            }
+            g.refresh_invitations();
+            if g.preview.invite.get_visible() && g.preview.invite_controls.get().is_some_and(|bar| bar.request.borrow().is_none()) {
+                g.show_selected_again();
+            }
+            let w = g.calwin.borrow().clone();
+            if let Some(w) = w {
+                w.reload();
+            }
+            let a = g.calact_win.borrow().clone();
+            if let Some(a) = a {
+                a.refresh();
             }
         });
     }

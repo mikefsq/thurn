@@ -7,11 +7,49 @@ use std::collections::HashSet;
 
 pub(crate) struct CollectionApi {
     capability: &'static str,
-    client: super::Client,
+    pub(crate) client: super::Client,
     pub(crate) account: String,
 }
 
+pub(crate) fn pointer_escape(key: &str) -> String { key.replace('~', "~0").replace('/', "~1") }
+pub(crate) fn pointer_unescape(key: &str) -> String { key.replace("~1", "/").replace("~0", "~") }
+
+pub(crate) fn set_result(result: &Value, kind: &str, op: &str, key: &str) -> Result<String> {
+    let (ok, failed) = match op {
+        "create" => ("created", "notCreated"),
+        "update" => ("updated", "notUpdated"),
+        "destroy" => ("destroyed", "notDestroyed"),
+        _ => unreachable!(),
+    };
+    if let Some(error) = result[failed].get(key) {
+        let reason = error["type"].as_str().unwrap_or("unknown");
+        let detail = error["description"].as_str().map(str::to_owned)
+            .or_else(|| error["properties"].as_array().map(|v| v.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")))
+            .filter(|s| !s.is_empty()).map(|s| format!(" {s}")).unwrap_or_default();
+        anyhow::bail!("{kind} {op} failed: {reason}{detail}");
+    }
+    if op == "create" {
+        return Ok(field(&result[ok][key], "id")?.into());
+    }
+    ensure!(
+        if op == "update" {
+            result[ok].get(key).is_some()
+        } else {
+            array(result, ok)?.iter().any(|v| v == key)
+        },
+        "Missing {kind} {op} result"
+    );
+    Ok(key.into())
+}
+
 impl CollectionApi {
+    pub(crate) async fn current(&self, kind: &str, id: &str, etag: &str, label: &str) -> Result<(Value, String)> {
+        let page = self.call(&format!("{kind}/get"), json!({"ids":[id]})).await?;
+        let item = array(&page, "list")?.first().with_context(|| format!("{label} no longer exists"))?;
+        ensure!(field(item, "id")? == id && revision(item) == etag, "{label} changed on the server. Sync and reopen it before editing.");
+        Ok((item.clone(), field(&page, "state")?.into()))
+    }
+
     pub(crate) async fn connect(
         acct: &Account,
         paths: &Paths,
@@ -164,4 +202,19 @@ pub(crate) fn revision(item: &Value) -> String {
     let mut canonical = item.clone();
     canonical.sort_all_objects();
     URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.to_string().as_bytes()))
+}
+
+#[test]
+fn pointer_escape_round_trips() {
+    assert_eq!(pointer_escape("a/b~c"), "a~1b~0c");
+    assert_eq!(pointer_unescape(&pointer_escape("a/b~c~1")), "a/b~c~1");
+}
+
+#[test]
+fn set_result_reports_not_updated_type() {
+    let mut result = serde_json::json!({"notUpdated":{"x":{"type":"stateMismatch"}}});
+    let message = |v: &Value| set_result(v,"Contact","update","x").unwrap_err().to_string();
+    assert_eq!(message(&result), "Contact update failed: stateMismatch");
+    result["notUpdated"]["x"]["description"] = "Try again".into();
+    assert_eq!(message(&result), "Contact update failed: stateMismatch Try again");
 }

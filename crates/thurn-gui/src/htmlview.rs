@@ -437,16 +437,7 @@ impl HtmlView {
     }
 
     pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
-        let (stack, text) = (p.stack.downgrade(), p.text.downgrade());
-        let plain = body.plain_text();
-        self.fallback.replace(Some(Box::new(move || {
-            if let (Some(stack), Some(text)) = (stack.upgrade(), text.upgrade())
-                && stack.visible_child_name().as_deref() == Some("html")
-            {
-                text.buffer().set_text(&plain);
-                stack.set_visible_child_name("text");
-            }
-        })));
+        self.fallback.replace(Some(crate::html_api::show_text(p, body)));
     }
 
     /// Update the live document without navigating, losing selection or resetting scroll.
@@ -483,9 +474,7 @@ pub fn bare_view() -> webkit6::WebView {
 
 /// Measure scrolling in line heights so wheel sensitivity follows the message font.
 fn scroll_by_lines(view: &webkit6::WebView, n: f64) {
-    let js = format!(
-        "(function(){{var l=parseFloat(getComputedStyle(document.body).lineHeight);if(!l)l=parseFloat(getComputedStyle(document.body).fontSize)*1.3||20;window.scrollBy(0,{n}*l);}})()"
-    );
+    let js = crate::html_api::scroll_js(n);
     view.evaluate_javascript(&js, None, None, None::<&gtk::gio::Cancellable>, |r| {
         if let Err(e) = r {
             log::debug!("webkit: scrolling: {e}");

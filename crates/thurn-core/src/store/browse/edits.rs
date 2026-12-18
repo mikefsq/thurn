@@ -288,7 +288,7 @@ mod tests {
             data_dir: dir.path().into(),
             config_file: dir.path().join("config.toml"),
         };
-        let mut store = Store::open(&paths)?;
+        let store = Store::open(&paths)?;
         let folder = store.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         let rows = (1..=1100)
             .map(|id| parse_header(id, b"Subject: Test\r\n\r\n", Some(id as i64), 20, 0))
@@ -312,7 +312,7 @@ mod tests {
             data_dir: dir.path().into(),
             config_file: dir.path().join("config.toml"),
         };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         let other = writer.upsert_folder("a", "Other", None, None, true)?;
         let header = |uid, date, refs: &str| {

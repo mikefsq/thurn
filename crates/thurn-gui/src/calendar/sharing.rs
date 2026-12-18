@@ -103,9 +103,7 @@ fn load<T: Send + 'static>(
         let (Some(dialog), Some(body)) = (dialog.upgrade(), body.upgrade()) else {
             return;
         };
-        while let Some(child) = body.first_child() {
-            body.remove(&child);
-        }
+        crate::extra::clear_box(&body);
         match result {
             Ok(Ok(value)) => show(&dialog, &body, value),
             Ok(Err(e)) => body.append(&label(&format!("{e:#}"))),

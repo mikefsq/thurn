@@ -8,7 +8,7 @@ use jiff::{SignedDuration, Timestamp, civil::DateTime};
 use thurn_core::calendar::{self, Object, Tz};
 use thurn_core::config::Config;
 use thurn_core::graph_calendar::series_root;
-use thurn_core::graph_contacts::{base, Graph};
+use thurn_core::graph::client::{base, Graph};
 use thurn_core::Paths;
 
 fn utc(v: &serde_json::Value) -> Option<i64> {

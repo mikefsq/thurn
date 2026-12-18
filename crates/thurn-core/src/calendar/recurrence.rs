@@ -20,27 +20,8 @@ pub(super) struct Rule {
 impl Rule {
     pub fn new(value: &str, start: When) -> Option<Self> {
         // calcard exposes its RRULE parser through the iCalendar parser.
-        if value.contains(['\r', '\n']) {
-            return None;
-        }
-        // The lenient parser takes absolute values, narrows integers and
-        // discards zero. A malformed COUNT must never become unlimited.
-        let mut count = None;
-        let mut interval = None;
-        for field in value.split(';') {
-            let (name, raw) = field.split_once('=')?;
-            if name.eq_ignore_ascii_case("COUNT") {
-                let n = raw.parse::<u32>().ok()?;
-                if n == 0 || count.replace(n).is_some() {
-                    return None;
-                }
-            } else if name.eq_ignore_ascii_case("INTERVAL") {
-                let n = raw.parse::<u16>().ok()?;
-                if n == 0 || interval.replace(n).is_some() {
-                    return None;
-                }
-            }
-        }
+        let fields = thurn_dav::ical::RRule::parse(value)?;
+        let (count, interval) = (fields.count(), fields.interval());
         let calendar = ICalendar::parse(format!(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nRRULE:{value}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         ))
@@ -135,4 +116,69 @@ impl Rule {
         ensure!(expanded.errors.is_empty(), "invalid recurrence: {:?}", expanded.errors);
         Ok(expanded.events.into_iter().map(|e| e.start.timestamp()).collect())
     }
+}
+
+use super::{DAY_CODES, NTH, Date};
+/// A repeat rule in words: "Every 2 weeks on Mon, Wed, 10 times".
+pub fn describe_rule(rule: &str) -> String {
+    let mut freq = "";
+    let (mut interval, mut count, mut until, mut byday, mut bymonthday) = (1, None, None, String::new(), None);
+    let Some(fields) = thurn_dav::ical::RRule::parse(rule) else { return rule.into() };
+    for (k, v) in fields.fields() {
+        match k.to_ascii_uppercase().as_str() {
+            "FREQ" => freq = match v.to_ascii_uppercase().as_str() {
+                "DAILY" => "day",
+                "WEEKLY" => "week",
+                "MONTHLY" => "month",
+                "YEARLY" => "year",
+                _ => "time",
+            },
+            "INTERVAL" => interval = v.parse().unwrap_or(1),
+            "COUNT" => count = v.parse::<i64>().ok(),
+            "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
+            "BYDAY" => byday = v.to_string(),
+            "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
+            _ => {}
+        }
+    }
+    let mut out = if interval == 1 { format!("Every {freq}") } else { format!("Every {interval} {freq}s") };
+    if !byday.is_empty() {
+        let days: Vec<String> = byday
+            .split(',')
+            .map(|d| {
+                let Some((ordinal, code)) = d.split_at_checked(d.len().saturating_sub(2)) else { return d.to_string() };
+                let name = DAY_CODES.iter().find(|(c, _)| *c == code).map(|(_, n)| *n).unwrap_or(code);
+                match ordinal.parse::<i32>().ok().and_then(|n| NTH.iter().find(|(x, _)| *x == n)) {
+                    Some((_, nth)) => format!("the {nth} {name}"),
+                    None => name.to_string(),
+                }
+            })
+            .collect();
+        out += &format!(" on {}", days.join(", "));
+    }
+    if let Some(d) = bymonthday {
+        out += &format!(" on day {d}");
+    }
+    if let Some(n) = count {
+        out += &format!(", {n} times");
+    }
+    if let Some(u) = until {
+        out += &format!(", until {}", u.strftime("%-d %b %Y"));
+    }
+    out
+}
+
+#[test]
+fn conversion_stays_at_parser_boundaries() {
+    fn check(dir: &std::path::Path) {
+        for file in std::fs::read_dir(dir).unwrap() {
+            let p = file.unwrap().path();
+            if p.is_dir() { check(&p); }
+            else if p.extension().is_some_and(|e| e == "rs") &&
+                !["calendar/recurrence.rs", "calendar/zone.rs", "jmap_calendar.rs", "jmap_contacts.rs"].iter().any(|s| p.ends_with(s)) {
+                assert!(!std::fs::read_to_string(&p).unwrap().contains("calcard_next::"), "{}", p.display());
+            }
+        }
+    }
+    check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
 }

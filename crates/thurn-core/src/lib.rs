@@ -25,6 +25,8 @@ pub mod build {
 }
 pub mod addressbook;
 mod dav_sync;
+pub mod dav_client;
+pub mod ids;
 pub use dav_sync::SyncOutcome;
 pub mod actions;
 pub mod attachments;
@@ -37,6 +39,7 @@ pub mod contacts;
 pub mod filters;
 pub mod folder_tree;
 pub mod graph_calendar;
+pub mod graph { pub mod client; }
 pub mod graph_contacts;
 pub mod graph_mail;
 mod graph_inbox;
@@ -173,30 +176,19 @@ pub struct Paths {
     pub data_dir: PathBuf,
 }
 
-#[cfg(windows)]
-fn prepare_profile(root: &std::path::Path) -> std::io::Result<PathBuf> {
-    use platform::permissions::{profile, check_path};
-    profile(root)?;
-    profile(&root.join("data"))?;
-    for suffix in ["config.toml", "data/thurn.db", "data/thurn.db-wal", "data/thurn.db-shm", "data/tokens", "data/credentials-v2"] {
-        check_path(&root.join(suffix))?;
-    }
-    Ok(root.to_owned())
-}
-
 impl Paths {
     pub fn discover() -> anyhow::Result<Self> {
         if let Some(home) = env("HOME") {
             let home = PathBuf::from(home);
             #[cfg(windows)]
-            let home = prepare_profile(&std::path::absolute(home)?)?;
+            let home = platform::permissions::prepare_profile(&std::path::absolute(home)?)?;
             return Ok(Self { config_file: home.join("config.toml"), data_dir: home.join("data") });
         }
         let dirs = directories::ProjectDirs::from("", "", "thurn")
             .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
         #[cfg(windows)]
         {
-            let home = prepare_profile(dirs.data_local_dir())?;
+            let home = platform::permissions::prepare_profile(dirs.data_local_dir())?;
             return Ok(Self { config_file: home.join("config.toml"), data_dir: home.join("data") });
         }
         #[cfg(unix)]
@@ -227,40 +219,20 @@ impl Paths {
 
     /// Full paths to the managed account directories, and separate local archives.
     pub(crate) fn mail_locations(&self) -> anyhow::Result<(std::collections::HashMap<String, PathBuf>, Vec<config::LocalMailbox>)> {
-        #[derive(serde::Deserialize)]
-        struct A {
-            #[serde(alias = "id")]
-            name: String,
-            mail_dir: Option<String>,
-            maildir_name: Option<String>,
-            #[serde(default)]
-            mail_archived: bool,
-        }
-        #[derive(serde::Deserialize, Default)]
-        struct Only {
-            #[serde(default, rename = "account")]
-            accounts: Vec<A>,
-            #[serde(default)]
-            local: Vec<config::LocalMailbox>,
-        }
-        let cfg: Only = toml::from_str(&std::fs::read_to_string(&self.config_file)?)?;
-        Ok((cfg.accounts
+        let (accounts, local) = config::Bootstrap::read(&self.config_file)?.locations()?;
+        Ok((accounts
             .into_iter()
             .filter(|a| !a.mail_archived)
             .map(|a| {
                 let root = a.mail_dir.filter(|d| !d.trim().is_empty()).map(|d| expand_home(d.trim())).unwrap_or_else(|| self.mail());
-                #[cfg(windows)]
-                {
-                    anyhow::ensure!(root.is_absolute(), "Choose an absolute Maildir parent");
-                    platform::permissions::check_path(&root)?;
-                }
+                platform::permissions::check_mail_root(&root)?;
                 let leaf = match a.maildir_name {
                     Some(leaf) => { maildir::validate_name(&leaf)?; PathBuf::from(leaf) }
                     None => maildir::account_dir(&a.name),
                 };
                 Ok((a.name, root.join(leaf)))
             })
-            .collect::<anyhow::Result<_>>()?, cfg.local))
+            .collect::<anyhow::Result<_>>()?, local))
     }
     /// Calendar invites land here as plain .ics files for a calendar app to pick up.
     pub fn invites(&self) -> PathBuf {
@@ -303,15 +275,7 @@ impl Paths {
 
 /// Replace a private UI state file without a predictable staging pathname.
 pub fn save_ui_state(path: &std::path::Path, state: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(state.as_bytes())?;
-    #[cfg(windows)]
-    platform::filesystem::move_file(&file.into_temp_path(), path, true)?;
-    #[cfg(unix)]
-    file.persist(path)?;
-    Ok(())
+    platform::filesystem::replace_private(path, state.as_bytes())
 }
 
 /// Format a Unix timestamp in the system time zone. Invalid message dates display as blank.
@@ -321,7 +285,6 @@ pub fn format_local(seconds: i64, format: &str) -> String {
         .unwrap_or_default()
 }
 
-#[cfg(windows)]
 pub use platform::launch::configured_command;
 
 /// An editor or browser file in the profile's private temporary directory.
@@ -336,10 +299,7 @@ impl PrivateText {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let dir = paths.tmp();
-        #[cfg(unix)]
         permissions::private_temp_dir(&dir)?;
-        #[cfg(windows)]
-        permissions::profile(&dir)?;
         let mut file = tempfile::Builder::new()
             .prefix(&format!("{stem}-")).suffix(&format!(".{ext}")).rand_bytes(16)
             .make_in(dir, |p| permissions::private_file().create_new(true).open(p))?;
@@ -429,4 +389,21 @@ mod private_text_tests {
         assert_eq!(fs::read_to_string(paths.config_file)?, "other");
         Ok(())
     }
+}
+
+#[test]
+fn ui_state_replaces_atomically() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ui");
+    save_ui_state(&path, "original")?;
+    #[cfg(unix)]
+    let old = std::fs::File::open(&path)?;
+    save_ui_state(&path, "second")?;
+    assert_eq!(std::fs::read_to_string(&path)?, "second");
+    #[cfg(unix)] {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(old.metadata()?.ino(), path.metadata()?.ino());
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
+    }
+    Ok(())
 }

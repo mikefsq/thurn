@@ -9,6 +9,11 @@ mod db_cli;
 mod invite_cli;
 mod terminal;
 mod tui;
+mod jobs;
+mod mail_cli;
+mod contact_text;
+mod text;
+mod select;
 
 use crate::terminal::{eprintln, println};
 use anyhow::{Context, Result, bail};
@@ -19,6 +24,7 @@ use thurn_core::sync::{Engine, Event};
 use thurn_core::{Paths, oauth};
 
 pub(crate) const USAGE: &str = r##"Usage: thurn-cli [COMMAND]
+Use --option=--value when a value begins with --.
 
 General
   thurn-cli                        Open the terminal mail reader
@@ -56,7 +62,7 @@ Messages
   thurn-cli move MESSAGE-ID FOLDER         Move within the same account
     For delete, archive, and move, use --local-id NUMBER in place of MESSAGE-ID to select an exact copy.
   thurn-cli tag [--local-id] ID +NAME|-NAME...  Add or remove tags. Local Maildir tags stay in the index.
-  thurn-cli attachments MESSAGE-ID [--save N [DIR]] [--open N]
+  thurn-cli attachments MESSAGE-ID [--save N [DIR] | --open N]
   thurn-cli show [--text|--html] MESSAGE-ID
     Print message text, signature and encryption status, and link destinations.
   thurn-cli show --local-id NUMBER         Read an exact search result from search --ids
@@ -179,14 +185,137 @@ Invitations
 
 Run thurn-cli paths to find the log file. Set THURN_LOG=debug for details."##;
 
+#[derive(Debug)]
+struct UsageError(String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for UsageError {}
+
+fn usage(cmd: &str) -> anyhow::Error {
+    let mut include = false;
+    let lines: Vec<_> = USAGE.lines().filter(|line| {
+        if !line.starts_with("    ") {
+            include = line.strip_prefix("  thurn-cli ").and_then(|s| s.split_whitespace().next()) == Some(cmd);
+        }
+        include
+    }).collect();
+    UsageError(if lines.is_empty() { format!("See thurn-cli help for {cmd}") } else { lines.join("\n") }).into()
+}
+
+const VERSION: &[&str] = &["version", "--version", "-V"];
+const HELP: &[&str] = &["help", "--help", "-h"];
+
+fn no_profile(cmd: Option<&str>) -> bool {
+    cmd.is_some_and(|s| VERSION.contains(&s) || HELP.contains(&s) || s == "paths")
+}
+
 fn main() -> std::process::ExitCode {
     thurn_core::configure_allocator();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            std::eprintln!("Error: {}", thurn_core::terminal_text(&format!("{error:?}"), true));
+            std::eprintln!("Error: {}", thurn_core::terminal_text(&format!("{error:#}"), true));
+            if let Some(reason) = error.downcast_ref::<UsageError>() {
+                if let Some(command) = std::env::args().nth(1) {
+                    let help = usage(&command).to_string();
+                    if reason.0 != help && help.starts_with("  thurn-cli ") { std::eprintln!("{help}"); }
+                }
+                return std::process::ExitCode::from(2);
+            }
+            log::error!("command failed: {error:?}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+/// Open the profile only once the command has validated its arguments.
+struct Profile<'a>(&'a [String]);
+
+impl Profile<'_> {
+    fn configured(self) -> Result<(Config, Paths)> {
+        let paths = self.existing()?;
+        Ok((Config::load(&paths.config_file)?, paths))
+    }
+
+    fn settings(self, setup: bool) -> Result<(Config, Paths)> {
+        let paths = if setup { self.open()? } else { self.existing()? };
+        let read = if setup { Config::load_for_setup } else { Config::existing };
+        Ok((read(&paths.config_file)?, paths))
+    }
+
+    fn existing(self) -> Result<Paths> {
+        let paths = Paths::discover()?;
+        anyhow::ensure!(paths.config_file.try_exists()?, "Missing configuration {}", paths.config_file.display());
+        self.start(paths)
+    }
+
+    fn open(self) -> Result<Paths> { self.start(Paths::discover()?) }
+
+    fn start(self, paths: Paths) -> Result<Paths> {
+        let args = self.0;
+        let cmd = args.first().map(String::as_str);
+        if let Err(e) = thurn_core::logging::init(&paths) {
+            eprintln!("thurn: no log file ({e})");
+        }
+        log::info!("thurn-cli {} started: {}", thurn_core::build::describe(), cmd.unwrap_or("tui"));
+        {
+            #[cfg(unix)]
+            if cmd != Some("db") {
+                thurn_core::store::privacy::prepare(&paths)?;
+            }
+            use thurn_core::secrets;
+            let create = args == ["account", "vault"];
+            let exists = secrets::has_vault(&paths)?;
+            if create || exists {
+                anyhow::ensure!(!(create && exists), "This profile already has a credential vault");
+                if create {
+                    eprintln!("Thurn will use a master password at launch. Existing system keyring entries stay there. You may need to sign in again.");
+                }
+                let prompt = |label| rpassword::prompt_password(label).map(secrets::MasterPassword::new);
+                let password = prompt(if create { "New master password (at least 12 characters): " } else { "Master password: " })?;
+                if create {
+                    anyhow::ensure!(password == prompt("Repeat master password: ")?, "Master passwords differ");
+                }
+                secrets::open_vault(&paths, password, create)?;
+                if create {
+                    println!("Created encrypted credential vault. Run thurn-cli account keyring to move any credentials in config.toml.");
+                    return Ok(paths);
+                }
+            }
+        }
+        // Recover before anything can read the previous account or start syncing.
+        // Diagnostics and database maintenance must never publish filesystem changes.
+        if cmd != Some("db")
+            && let Some(message) = thurn_core::store::verify::recover(&paths)?
+        {
+            eprintln!("{message}");
+        }
+        // Leave diagnostics, account inventory and export strictly read-only.
+        if matches!(cmd, None | Some("sync" | "auth" | "send" | "calendar" | "contacts"))
+            && paths.config_file.is_file() {
+            match thurn_core::oauth::migrate(&paths) {
+                Ok(warnings) => for warning in warnings { eprintln!("{warning}"); },
+                Err(e) => eprintln!("Could not check saved sign-ins ({e})"),
+            }
+        }
+        // Warn about plaintext passwords unless warnings are disabled in the account configuration.
+        if let Ok(text) = std::fs::read_to_string(&paths.config_file)
+            && let Ok(cfg) = toml::from_str::<Config>(&text)
+            && cfg.security.warn_plain_passwords()
+            && thurn_core::secrets::enabled()
+        {
+            let plain = cfg.plain_passwords();
+            if !plain.is_empty() {
+                eprintln!(
+                    "thurn-cli: warning: not encrypted in {}: {} (`thurn-cli account keyring` moves them; [security] warn_plain_passwords = false stops this)",
+                    paths.config_file.display(),
+                    plain.join(", ")
+                );
+            }
+        }
+        Ok(paths)
     }
 }
 
@@ -196,152 +325,72 @@ fn run() -> Result<()> {
     #[cfg(unix)]
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("version" | "--version" | "-V")) {
+    let cmd = args.first().map(String::as_str);
+    let version = cmd.is_some_and(|s| VERSION.contains(&s));
+    if cmd.is_some_and(|name| HELP.contains(&name)) {
+        let opts = accounts_ui::parse_args(&args[1..], &[], &[], 1)?;
+        match opts.positional.first() {
+            Some(command) => println!("{}", usage(command)),
+            None => std::println!("{USAGE}"),
+        }
+        return Ok(());
+    }
+    if no_profile(cmd) || matches!(cmd, Some("invites" | "doctor")) {
+        accounts_ui::parse_args(&args[1..], &[], &[], 0)?;
+    }
+    if version {
         for line in thurn_core::build::version("thurn-cli").lines() { println!("{line}"); }
         return Ok(());
     }
-    let paths = Paths::discover()?;
-    if let Err(e) = thurn_core::logging::init(&paths) {
-        eprintln!("thurn: no log file ({e})");
-    }
-    log::info!("thurn-cli {} started: {}", thurn_core::build::describe(), args.first().map(String::as_str).unwrap_or("tui"));
-    if !matches!(args.first().map(String::as_str), Some("paths" | "help" | "--help" | "-h")) {
-        #[cfg(unix)]
-        if args.first().is_none_or(|cmd| cmd != "db") {
-            thurn_core::store::privacy::prepare(&paths)?;
+    let profile = Profile(&args);
+    match cmd {
+        None => {
+            let paths = profile.open()?;
+            tui::run(Config::load_for_setup(&paths.config_file)?, paths)
         }
-        use thurn_core::secrets;
-        let create = args == ["account", "vault"];
-        let exists = secrets::has_vault(&paths)?;
-        if create || exists {
-            anyhow::ensure!(!(create && exists), "This profile already has a credential vault");
-            if create {
-                eprintln!("Thurn will use a master password at launch. Existing system keyring entries stay there. You may need to sign in again.");
-            }
-            let prompt = |label| rpassword::prompt_password(label).map(secrets::MasterPassword::new);
-            let password = prompt(if create { "New master password (at least 12 characters): " } else { "Master password: " })?;
-            if create {
-                anyhow::ensure!(password == prompt("Repeat master password: ")?, "Master passwords differ");
-            }
-            secrets::open_vault(&paths, password, create)?;
-            if create {
-                println!("Created encrypted credential vault. Run thurn-cli account keyring to move any credentials in config.toml.");
-                return Ok(());
-            }
-        }
-    }
-    // Recover before anything can read the previous account or start syncing.
-    // Diagnostics and database maintenance must never publish filesystem changes.
-    if !matches!(args.first().map(String::as_str), Some("db" | "paths" | "help" | "--help" | "-h"))
-        && let Some(message) = thurn_core::store::verify::recover(&paths)?
-    {
-        eprintln!("{message}");
-    }
-    // Leave diagnostics, account inventory and export strictly read-only.
-    if matches!(args.first().map(String::as_str), None | Some("sync" | "auth" | "send" | "calendar" | "contacts"))
-        && paths.config_file.is_file() {
-        match thurn_core::oauth::migrate(&paths) {
-            Ok(warnings) => for warning in warnings { eprintln!("{warning}"); },
-            Err(e) => eprintln!("Could not check saved sign-ins ({e})"),
-        }
-    }
-    // Warn about plaintext passwords unless warnings are disabled in the account configuration.
-    if !matches!(args.first().map(String::as_str), Some("paths" | "help" | "--help" | "-h"))
-        && let Ok(text) = std::fs::read_to_string(&paths.config_file)
-        && let Ok(cfg) = toml::from_str::<Config>(&text)
-        && cfg.security.warn_plain_passwords()
-        && thurn_core::secrets::enabled()
-    {
-        let plain = cfg.plain_passwords();
-        if !plain.is_empty() {
-            eprintln!(
-                "thurn-cli: warning: not encrypted in {}: {} (`thurn-cli account keyring` moves them; [security] warn_plain_passwords = false stops this)",
-                paths.config_file.display(),
-                plain.join(", ")
-            );
-        }
-    }
-    match args.first().map(String::as_str) {
-        None => tui::run(Config::load_for_setup(&paths.config_file)?, paths),
-        Some("db") => db_cli::run(&paths, &args[1..]),
-        Some("config") => match args.get(1..).unwrap_or_default() {
-            [cmd] if cmd == "check" => {
-                Config::validate(&Config::load_for_setup(&paths.config_file)?)?;
-                println!("Valid configuration: {}", paths.config_file.display());
-                Ok(())
-            }
-            [cmd] if cmd == "edit" => {
-                thurn_core::accounts::edit_config(&paths.config_file, compose_ui::run_editor)?;
-                Ok(())
-            }
-            _ => bail!("usage: thurn-cli config check|edit"),
-        },
-        Some("sync") => sync(Config::load(&paths.config_file)?, paths, args.iter().any(|a| a == "--once")),
-        Some("search") => {
-            let opts = accounts_ui::parse_args(&args[1..], &[], &["server", "ids"], usize::MAX)?;
-            search(&paths, &opts.positional.join(" "), opts.has("server"), opts.has("ids"))
-        }
-        Some("invite") => invite_cli::run(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("invite") => invite_cli::organize(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("answer") => invite_cli::answer(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("propose") => invite_cli::propose(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("delegate") => invite_cli::delegate(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("busy") => invite_cli::busy(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("activity") => invite_cli::activity(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("elsewhere") => invite_cli::elsewhere(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") if args.get(1).map(String::as_str) == Some("auto-apply") => {
-            accounts_ui::parse_args(&args[2..], &[], &[], 0)?;
-            invite_cli::auto_apply(&Config::load(&paths.config_file)?, &paths)
-        }
-        Some("calendar") if args.get(1).map(String::as_str) == Some("cancel") => invite_cli::cancel(&Config::load(&paths.config_file)?, &paths, &args[1..]),
-        Some("calendar") => calendar_cli::run(&Config::load_for_setup(&paths.config_file)?, &paths, &args[1..]),
-        Some("contacts") => contacts_cli::run(&Config::load_for_setup(&paths.config_file)?, &paths, &args[1..]),
-        Some("dav") => match args.get(1).map(String::as_str) {
-            Some("calendars") => contacts_cli::calendars(&Config::load(&paths.config_file)?, &paths, args.get(2).map(String::as_str)),
-            _ => bail!("{USAGE}"),
-        },
-        Some("tag") => {
-            let cfg = Config::load(&paths.config_file)?;
-            let opts = accounts_ui::parse_args(&args[1..], &[], &["local-id"], usize::MAX)?;
-            let [msgid, changes @ ..] = opts.positional.as_slice() else { bail!("{USAGE}") };
-            anyhow::ensure!(!changes.is_empty(), "Provide at least one +NAME or -NAME");
-            let store = Store::open(&paths)?;
-            let (id, account) = if opts.has("local-id") { local_record(&store, msgid)? } else { store.message_for_action(msgid)? };
-            let local = cfg.local.iter().any(|l| l.name == account);
-            let acct = if local { None } else { Some(cfg.account(&account)?) };
-            let tags = cfg.tags();
-            let mut edits = Vec::new();
-            for a in changes {
-                let (on, name) = if let Some(n) = a.strip_prefix('+') {
-                    (true, n)
-                } else if let Some(n) = a.strip_prefix('-') {
-                    (false, n)
-                } else {
-                    bail!("{a}: +NAME to tag, -NAME to untag")
-                };
-                let tag = tags
-                    .iter()
-                    .find(|t| t.name.eq_ignore_ascii_case(name) || t.keyword() == name)
-                    .ok_or_else(|| anyhow::anyhow!("no tag {name:?} (tags: {})", tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")))?;
-                let keyword = tag.keyword();
-                if on && let Some(acct) = acct {
-                    acct.validate_keyword(&keyword)?;  // Allow removal of legacy keywords even when adding them would be rejected.
+        Some("db") => db_cli::run(profile, &args[1..]),
+        Some("config") => {
+            let [_, action] = args.as_slice() else { return Err(usage("config")) };
+            match action.as_str() {
+                "check" => {
+                    let paths = profile.existing()?;
+                    Config::validate(&Config::existing(&paths.config_file)?)?;
+                    println!("Valid configuration: {}", paths.config_file.display());
                 }
-                edits.push((keyword, on));
+                "edit" => { thurn_core::accounts::edit_config(&profile.open()?.config_file, compose_ui::run_editor)?; }
+                _ => return Err(usage("config")),
             }
-            for (keyword, on) in edits {
-                store.set_keyword(id, &keyword, on)?;
-            }
-            println!("tags: {}", store.row(id)?.map(|r| r.keywords).unwrap_or_default());
             Ok(())
         }
+        Some("sync") => {
+            let opts = accounts_ui::parse_args(&args[1..], &[], &["once"], 0)?;
+            let (cfg, paths) = profile.configured()?;
+            sync(cfg, paths, opts.has("once"))
+        }
+        Some("search") => {
+            let opts = accounts_ui::parse_args(&args[1..], &[], &["server", "ids"], usize::MAX)?;
+            let paths = profile.existing()?;
+            search(&paths, &opts.positional.join(" "), opts.has("server"), opts.has("ids"))
+        }
+        Some("invite") => invite_cli::run(&args[1..], || profile.configured()),
+        Some("calendar") => calendar_cli::dispatch(profile, &args[1..]),
+        Some("contacts") => contacts_cli::run(profile, &args[1..]),
+        Some("dav") => {
+            let opts = accounts_ui::parse_args(&args[1..], &[], &[], 2)?;
+            if opts.arg(0, "DAV command")? != "calendars" { return Err(usage("dav")); }
+            let (cfg, paths) = profile.configured()?;
+            contacts_cli::calendars(&cfg, &paths, opts.positional.get(1).map(String::as_str))
+        }
+        Some("tag") => mail_cli::tag(profile, &args[1..]),
         Some("redirect") => {
-            let cfg = Config::load(&paths.config_file)?;
-            let (Some(msgid), true) = (args.get(1), args.len() > 2) else { bail!("{USAGE}") };
+            let opts = accounts_ui::parse_args(&args[1..], &[], &[], usize::MAX)?;
+            if opts.positional.len() < 2 { return Err(usage("redirect")); }
+            let msgid = &opts.positional[0];
+            let (cfg, paths) = profile.configured()?;
             let store = Store::open(&paths)?;
             let (id, account) = store.find_message_id(msgid)?.ok_or_else(|| anyhow::anyhow!("no message with Message-ID {msgid}"))?;
             let raw = store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("that message isn't downloaded yet; run thurn-cli sync"))?;
-            let to = thurn_core::compose::parse_addrs(&args[2..].join(", "));
+            let to = thurn_core::compose::parse_addrs(&opts.positional[1..].join(", "));
             let (acct, built) = thurn_core::compose::redirect(&cfg, &account, &raw, to)?;
             thurn_core::send::block_on(thurn_core::send::transmit(cfg.account(&acct)?, &paths, &built))?;
             println!("redirected to {}", built.recipients.join(", "));
@@ -354,23 +403,28 @@ fn run() -> Result<()> {
                 _ => &[],
             };
             let opts = accounts_ui::parse_args(&args[1..], &[], switches, 1)?;
-            anyhow::ensure!(cmd == "compose" || !opts.positional.is_empty(), "missing Message-ID");
-            compose_cli(&Config::load(&paths.config_file)?, &paths, cmd, &opts)
+            if cmd != "compose" && opts.positional.is_empty() { return Err(usage(cmd)); }
+            let paths = profile.open()?;
+            let cfg = Config::read(&paths.config_file)?.context("Add a mail account to compose a message.")?;
+            compose_cli(&cfg, &paths, cmd, &opts)
         }
         Some(cmd @ ("delete" | "archive" | "move")) => {
             use thurn_core::actions::{self, Target};
-            let cfg = Config::load(&paths.config_file)?;
             let opts = if cmd == "archive" {
                 accounts_ui::parse_args(&args[1..], &["to-local", "folder"], &["local-id", "copy"], 1)?
             } else {
                 accounts_ui::parse_args(&args[1..], &[], &["local-id"], if cmd == "move" { 2 } else { 1 })?
             };
-            let msgid = opts.positional.first().context(USAGE)?;
+            if (opts.has("copy") || opts.flags.contains_key("folder")) && !opts.flags.contains_key("to-local") {
+                return Err(UsageError("--copy and --folder require --to-local".into()).into());
+            }
+            let msgid = opts.positional.first().ok_or_else(|| usage(cmd))?;
             let target = match cmd {
                 "delete" => Target::Trash,
                 "archive" => Target::Archive,
-                _ => Target::Folder(opts.positional.get(1).context(USAGE)?.clone()),
+                _ => Target::Folder(opts.positional.get(1).ok_or_else(|| usage(cmd))?.clone()),
             };
+            let (cfg, paths) = profile.configured()?;
             let store = Store::open(&paths)?;
             let (id, account) = if opts.has("local-id") {
                 local_record(&store, msgid)?
@@ -387,190 +441,25 @@ fn run() -> Result<()> {
                 println!("{} to {name}/{folder}", if moving { "moved" } else { "copied" });
                 return Ok(());
             }
-            anyhow::ensure!(!opts.has("copy") && opts.get("folder").is_none(), "--copy and --folder require --to-local");
             drop(store);
             let msg = thurn_core::send::block_on(actions::run(&cfg, &paths, &account, id, &target))?;
             println!("{msg}");
             Ok(())
         }
-        Some("folder") if args.get(1).is_some_and(|cmd| cmd == "list") => {
-            let opts = accounts_ui::parse_args(&args[2..], &[], &[], 1)?;
-            let cfg = Config::load_for_setup(&paths.config_file)?;
-            let account = opts.positional.first().map(|n| cfg.account_key(n)).transpose()?;
-            for f in Store::open(&paths)?.configured_folders(&cfg)?.into_iter().filter(|f| account.is_none_or(|a| a == f.account)) {
-                println!("{}/{}  {} unread / {} total", cfg.account_label(&f.account), f.name, f.unread, f.total);
-            }
-            Ok(())
-        }
-        Some("folder") => {
-            use thurn_core::actions::{self, FolderOp};
-            let cmd = args.get(1).context("missing folder command")?.as_str();
-            let opts = accounts_ui::parse_args(&args[2..], if cmd == "new" { &["in"] } else { &[] }, &[], 3)?;
-            let (name, rest) = opts.positional.split_first().context("missing account")?;
-            let cfg = Config::load(&paths.config_file)?;
-            let account = cfg.account_key(name)?.to_owned();
-            let local = cfg.local.iter().any(|l| l.name == account);
-            let op = match (cmd, rest) {
-                ("new", [name]) => FolderOp::Create { name: name.clone(), parent: opts.get("in") },
-                ("rename", [folder, name]) => FolderOp::Rename { folder: folder.clone(), name: name.clone() },
-                ("delete", [folder]) => FolderOp::Delete { folder: folder.clone() },
-                ("empty", [folder]) => {
-                    let store = Store::open(&paths)?;
-                    let special = store.folders()?.into_iter().find(|f| f.account == account && &f.name == folder).and_then(|f| f.special);
-                    if !matches!(special.as_deref(), Some("trash" | "junk")) {
-                        bail!("only Trash and Spam folders can be emptied");
-                    }
-                    FolderOp::Empty { folder: folder.clone() }
-                }
-                ("subscriptions", []) | ("subscribe" | "unsubscribe", [_]) => {
-                    anyhow::ensure!(!local, "Local Maildirs do not use server folder subscriptions");
-                    let acct = cfg.account(&account)?;
-                    let all = thurn_core::send::block_on(actions::server_folders(acct, &paths))?;
-                    let Some(name) = rest.first() else {
-                        for f in &all {
-                            println!("[{}] {}{}", if f.subscribed { "x" } else { " " }, f.name, if f.selectable { "" } else { "  (holds folders only)" });
-                        }
-                        return Ok(());
-                    };
-                    let f = all.into_iter().find(|f| &f.name == name).ok_or_else(|| anyhow::anyhow!("no folder {name} on the server"))?;
-                    thurn_core::send::block_on(actions::set_subscriptions(acct, &paths, &[(f, cmd == "subscribe")]))?;
-                    println!("{cmd}d {name} (the folder list follows at the next sync)");
-                    return Ok(());
-                }
-                ("subscribed-only", [mode]) => {
-                    anyhow::ensure!(!local, "Local Maildirs do not use server folder subscriptions");
-                    let acct = cfg.account(&account)?;
-                    anyhow::ensure!(matches!(mode.as_str(), "on" | "off"), "expected on or off");
-                    let on = mode == "on";
-                    actions::set_subscribed_only(&Store::open(&paths)?, &acct.name, on)?;
-                    println!("{}: {}", acct.label(), if on { "only subscribed folders" } else { "all folders" });
-                    return Ok(());
-                }
-                ("read", [folder]) => {
-                    let store = Store::open(&paths)?;
-                    if !local { cfg.account(&account)?; }
-                    let n = actions::mark_folder_read(&store, &paths, &cfg, &account, folder)?;
-                    let sync = if local { "" } else { " (sent to the server at the next sync)" };
-                    println!("{n} marked read{sync}");
-                    return Ok(());
-                }
-                _ => bail!("{USAGE}"),
-            };
-            println!("{}", thurn_core::send::block_on(actions::run_folder(&cfg, &paths, &account, &op))?);
-            Ok(())
-        }
-        Some("check") => {
-            // Run filters before computing checks that depend on their verdicts.
-            let cfg = Config::load(&paths.config_file)?;
-            let store = Store::open(&paths)?;
-            let filters = thurn_core::filters::Filters::detect(&cfg, &paths);
-            if let Some(notice) = filters.startup_notice(&cfg) { eprintln!("{notice}"); }
-            use thurn_core::filters::ScanScope;
-            let rescan = args.get(1).is_some_and(|a| a == "--rescan");
-            let count = cfg.filters.batch_size();
-            let scope = if rescan || args.get(1).is_some_and(|a| a == "--message") {
-                anyhow::ensure!(args.len() == 3, "Usage: thurn-cli check [--message | --rescan] MESSAGE-ID");
-                anyhow::ensure!(cfg.filters.virus != thurn_core::config::ClamMode::Off, "ClamAV scanning is disabled");
-                let (id, _) = store.find_message_id(&args[2])?.context("message not found")?;
-                ScanScope::Message { id, file: None, count }
-            } else {
-                anyhow::ensure!(args.len() == 1, "Usage: thurn-cli check [--message | --rescan] MESSAGE-ID");
-                ScanScope::Pending(count)
-            };
-            let mut filtered = if filters.has_scanner() || args.len() > 1 {
-                let mut selected = None;
-                let stats = filters.scan(&store, scope, rescan, &Default::default(), |s| {
-                    if rescan && selected.is_none() {
-                        selected = Some(s.blocked);
-                    }
-                })?;
-                anyhow::ensure!(stats.failed == 0, "ClamAV could not finish scanning {} message(s)", stats.failed);
-                if rescan {
-                    anyhow::ensure!(selected == Some(0), "ClamAV detected a threat in the selected message");
-                    println!("Attachments rescanned. ClamAV found no threats in the selected message.");
-                    return Ok(());
-                }
-                stats.scanned
-            } else { 0 };
-            loop {
-                let n = thurn_core::filters::pass(&store, &filters, 200)?;
-                filtered += n;
-                if n < 200 {
-                    break;
-                }
-            }
-            let history = thurn_core::checks::History::from_contacts(&thurn_core::contacts::load(&store, &cfg)?);
-            let mut checked = 0;
-            loop {
-                let n = thurn_core::checks::backfill(&store, &cfg, &history, 500)?;
-                checked += n;
-                if n < 500 {
-                    break;
-                }
-            }
-            println!("filtered {filtered}, checked {checked} messages{}", if filters.any() { "" } else { " (no active filters)" });
-            Ok(())
-        }
-        Some("key") if matches!(args.get(1).map(String::as_str), Some("list" | "import" | "export" | "delete")) => {
-            use thurn_core::crypto::{self, Protocol};
-            let p = if args.iter().any(|a| a == "--smime") { Protocol::Smime } else { Protocol::Pgp };
-            let rest: Vec<&String> = args.iter().skip(2).filter(|a| *a != "--smime").collect();
-            match args[1].as_str() {
-                "list" => {
-                    for k in crypto::list_keys(p)? {
-                        let state = if k.revoked { " revoked" } else if k.expired { " expired" } else if k.disabled { " disabled" } else { "" };
-                        println!("{} {}  {}{state}  ({})", if k.secret { "sec" } else { "pub" }, k.fingerprint, k.uids.first().cloned().unwrap_or_default(), k.validity);
-                    }
-                }
-                "import" => {
-                    for f in rest {
-                        let (new, same) = crypto::import_keys(p, &std::fs::read(f)?)?;
-                        println!("{f}: {new} new, {same} unchanged");
-                    }
-                }
-                "export" => {
-                    let Some(fpr) = rest.first() else { bail!("{USAGE}") };
-                    std::io::Write::write_all(&mut std::io::stdout(), &crypto::export_key(p, fpr)?)?;
-                }
-                _ => {
-                    let Some(fpr) = rest.first() else { bail!("{USAGE}") };
-                    crypto::delete_key(p, fpr)?;
-                    println!("deleted {fpr}");
-                }
-            }
-            Ok(())
-        }
-        Some("key") => {
-            let cfg = Config::load(&paths.config_file)?;
-            let items: Vec<String> = args.iter().skip(2).cloned().collect();
-            if args.get(1).map(String::as_str) != Some("fetch") || items.is_empty() {
-                bail!("{USAGE}");
-            }
-            eprintln!("asking WKD (each address's mail domain) and {}", cfg.keyserver());
-            let mut failed = false;
-            for (who, res) in thurn_core::crypto::fetch_keys(&items, cfg.keyserver()) {
-                match res {
-                    Ok(fprs) => println!("{who}: imported {}", fprs.join(", ")),
-                    Err(e) => {
-                        failed = true;
-                        println!("{who}: {e:#}");
-                    }
-                }
-            }
-            if failed {
-                std::process::exit(1);
-            }
-            Ok(())
-        }
+        Some("folder") => mail_cli::folder(profile, &args[1..]),
+        Some("check") => mail_cli::check(profile, &args[1..]),
+        Some("key") => mail_cli::key(profile, &args[1..]),
         Some("show") => {
             let opts = accounts_ui::parse_args(&args[1..], &[], &["text", "html", "page", "record", "local-id"], 1)?;
-            anyhow::ensure!(["text", "html", "page", "record"].iter().filter(|k| opts.has(k)).count() <= 1, "choose one output format");
-            let key = opts.positional.first().context("show needs a message identifier")?;
+            if ["text", "html", "page", "record"].iter().filter(|k| opts.has(k)).count() > 1 { return Err(usage("show")); }
+            let key = opts.arg(0, "message identifier")?;
+            let paths = profile.existing()?;
             show(&paths, key, &opts)
         }
         Some("complete") => {
-            let cfg = Config::load(&paths.config_file)?;
-            let msgid = match args.get(1) {
+            let opts = accounts_ui::parse_args(&args[1..], &[], &[], 1)?;
+            let (cfg, paths) = profile.configured()?;
+            let msgid = match opts.positional.first() {
                 Some(m) => m.clone(),
                 None => {
                     // e.g. from mutt: <pipe-message>thurn-cli complete<enter>
@@ -588,54 +477,10 @@ fn run() -> Result<()> {
             println!("{}", if done { "complete: attachments downloaded" } else { "already complete" });
             Ok(())
         }
-        Some("attachments") => {
-            use thurn_core::attachments;
-            let Some(msgid) = args.get(1) else { bail!("{USAGE}") };
-            let store = Store::open(&paths)?;
-            let (id, account) = store.find_message_id(msgid)?.ok_or_else(|| anyhow::anyhow!("no message with Message-ID {msgid}"))?;
-            let pos = |flag: &str| args.iter().position(|a| a == flag);
-            // Download deferred parts before saving or opening attachments.
-            if (pos("--save").is_some() || pos("--open").is_some()) && (store.is_partial(id)? || store.load_body(id)?.is_none()) {
-                let cfg = Config::load(&paths.config_file)?;
-                complete_message(&cfg, &paths, &store, &account, id)?;
-            }
-            let raw = store.load_body(id)?.ok_or_else(|| anyhow::anyhow!("message not downloaded yet"))?;
-            if let Some(i) = pos("--save").or_else(|| pos("--open")) {
-                use std::io::{IsTerminal, Write};
-                use thurn_core::filters::{AttachmentAccess, UNSCANNED_WARNING, attachment_access};
-                let saving = args[i] == "--save";
-                let n: usize = args.get(i + 1).context("Choose an attachment number")?.parse()?;
-                let a = n.checked_sub(1).and_then(|pos| attachments::list(&raw).into_iter().nth(pos)).context("No such attachment")?;
-                anyhow::ensure!(saving || !attachments::save_only(&a.name, &a.content_type), "{}", attachments::SAVE_ONLY);
-                let cfg = Config::load(&paths.config_file)?;
-                if attachment_access(&cfg, &paths, &store, &raw)? == AttachmentAccess::ConfirmUnscanned {
-                    anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
-                        "{UNSCANNED_WARNING} Confirmation requires an interactive terminal.");
-                    let action = if saving { "Save" } else { "Open" };
-                    eprintln!("{UNSCANNED_WARNING} {action} {} anyway? Type yes to continue.", a.name);
-                    std::io::stderr().flush()?;
-                    let mut answer = String::new();
-                    std::io::stdin().read_line(&mut answer)?;
-                    anyhow::ensure!(answer.trim().eq_ignore_ascii_case("yes"), "Cancelled");
-                    // Recheck for a verdict that arrived while the question was open.
-                    let _access = attachment_access(&Config::load(&paths.config_file)?, &paths, &store, &raw)?;
-                }
-                if saving {
-                    let dir = args.get(i + 2).filter(|d| !d.starts_with("--")).map(std::path::PathBuf::from).unwrap_or_else(attachments::download_dir);
-                    println!("saved {}", attachments::save(&raw, a.index, &dir)?.display());
-                } else {
-                    println!("opened {}", attachments::open(&raw, a.index, &paths.tmp())?.display());
-                }
-            } else {
-                for (n, a) in attachments::list(&raw).iter().enumerate() {
-                    let note = if a.on_server { "  (on the server)" } else { "" };
-                    let restriction = if attachments::save_only(&a.name, &a.content_type) { "  (save only)" } else { "" };
-                    println!("{:>3}  {:<40} {:<30} {} KB{note}{restriction}", n + 1, a.name, a.content_type, a.size.div_ceil(1024));
-                }
-            }
-            Ok(())
-        }
+        Some("attachments") => mail_cli::attachments(profile, &args[1..]),
         Some("account") if args.get(1).map(String::as_str) == Some("keyring") => {
+            accounts_ui::parse_args(&args[2..], &[], &[], 0)?;
+            let paths = profile.open()?;
             anyhow::ensure!(thurn_core::secrets::available(), "Unlock the system keyring or create a vault with thurn-cli account vault");
             let moved = thurn_core::accounts::move_passwords_to_keyring(&paths.config_file)?;
             if moved.is_empty() {
@@ -646,19 +491,21 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Some("account") => {
-            let cfg = Config::load_for_setup(&paths.config_file)?;
-            accounts_ui::cli(Some(&cfg), &paths, &args[1..])
-        }
+        Some("account") if args == ["account", "vault"] => profile.open().map(|_| ()),
+        Some("account") => accounts_ui::cli(profile, &args[1..]),
         Some("export") => {
-            let Some(file) = args.get(1) else { bail!("{USAGE}") };
+            let opts = accounts_ui::parse_args(&args[1..], &[], &[], 1)?;
+            let file = opts.arg(0, "file")?;
+            let paths = profile.open()?;
             let n = thurn_core::accounts::export(&paths, std::path::Path::new(file), &accounts_ui::passphrase(true)?)?;
             println!("Exported the settings and {n} password(s) and sign-in(s) to {file} (encrypted).");
             Ok(())
         }
         Some("import") => {
-            let Some(file) = args.get(1) else { bail!("{USAGE}") };
-            let force = args.iter().any(|a| a == "--force");
+            let opts = accounts_ui::parse_args(&args[1..], &[], &["force"], 1)?;
+            let file = opts.arg(0, "file")?;
+            let force = opts.has("force");
+            let paths = profile.open()?;
             let (cfg, warnings) = thurn_core::accounts::import(&paths, std::path::Path::new(file), &accounts_ui::passphrase(false)?, force)?;
             for w in warnings {
                 eprintln!("warning: {w}");
@@ -668,71 +515,27 @@ fn run() -> Result<()> {
         }
         Some("auth") => {
             let options = accounts_ui::parse_args(&args[1..], &[], &["paste"], 1)?;
-            let name = options.positional.first().context("thurn-cli auth ACCOUNT [--paste]")?;
+            let name = options.arg(0, "account")?;
             let paste = options.has("paste");
-            let cfg = Config::load(&paths.config_file)?;
+            let (cfg, paths) = profile.configured()?;
             oauth::authorize(cfg.account(cfg.account_key(name)?)?, &paths, paste)
         }
         Some("doctor") => {
-            let cfg = Config::load(&paths.config_file)?;
-            let mut bad = 0;
-            for step in thurn_core::accounts::doctor_plan(&cfg) {
-                let c = thurn_core::send::block_on(step.run(&paths));
-                let (mark, text) = match &c.result {
-                    Ok(t) => ("ok  ", t.clone()),
-                    Err(e) => {
-                        bad += 1;
-                        ("FAIL", e.clone())
-                    }
-                };
-                println!("{mark} {:<14} {} ({} ms): {text}", cfg.account_label(&c.account), c.what, c.millis);
-            }
-            if bad > 0 {
-                std::process::exit(1);
-            }
-            Ok(())
+            let paths = profile.existing()?;
+            accounts_ui::test(&Config::existing(&paths.config_file)?, &paths, None)
         }
-        Some("rules") => {
-            let cfg = Config::load(&paths.config_file)?;
-            let options = accounts_ui::parse_args(args.get(2..).unwrap_or_default(), &["account"], &[], 1)?;
-            let account = options.get("account").map(|n| cfg.account_key(&n)).transpose()?;
-            let accts: Vec<_> = cfg.accounts.iter().filter(|a| account.is_none_or(|n| a.name == n)).collect();
-            match args.get(1).map(String::as_str) {
-                None => {
-                    for r in &cfg.rules {
-                        println!("{}{}: {} → {}{}", r.name, if r.enabled() { "" } else { " (off)" }, r.when, r.actions(), r.account.as_ref().map(|a| format!(" [{}]", cfg.account_label(a))).unwrap_or_default());
-                    }
-                    Ok(())
-                }
-                Some("try") => {
-                    let q = options.positional.first().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
-                    let store = thurn_core::store::Store::open(&paths)?;
-                    for a in accts {
-                        println!("{}: {} in the inbox", a.label(), thurn_core::rules::try_rule(&store, &a.name, q)?);
-                    }
-                    Ok(())
-                }
-                Some("run") => {
-                    let only = options.positional.first().map(String::as_str);
-                    for a in accts {
-                        for line in thurn_core::send::block_on(thurn_core::rules::run_now(&cfg, a, &paths, only))? {
-                            println!("{}: {line}", a.label());
-                        }
-                    }
-                    Ok(())
-                }
-                _ => bail!("{USAGE}"),
-            }
-        }
+        Some("rules") => mail_cli::rules(profile, &args[1..]),
         Some("invites") => {
-            if let Ok(dir) = std::fs::read_dir(paths.invites()) {
-                for e in dir.flatten() {
-                    println!("{}", e.path().display());
-                }
+            let paths = profile.open()?;
+            match std::fs::read_dir(paths.invites()) {
+                Ok(dir) => for e in dir { println!("{}", e?.path().display()); },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
             }
             Ok(())
         }
         Some("paths") => {
+            let paths = Paths::discover()?;
             println!("config: {}", paths.config_file.display());
             println!("data:   {}", paths.data_dir.display());
             println!("log:    {}", paths.log().display());
@@ -743,11 +546,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Some("help" | "--help" | "-h") => {
-            std::println!("{USAGE}");
-            Ok(())
-        }
-        Some(cmd) => bail!("unknown command {cmd:?}\n{USAGE}"),
+        Some(cmd) => Err(UsageError(format!("unknown command {cmd:?}. See thurn-cli help")).into()),
     }
 }
 
@@ -782,8 +581,8 @@ fn sync(cfg: Config, paths: Paths, once: bool) -> Result<()> {
 }
 
 fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
+    let cfg = Config::existing(&paths.config_file)?;
     let store = Store::open(paths)?;
-    let cfg = Config::load_for_setup(&paths.config_file)?;
     let resolved = cfg.resolve_search(query);
     let query = resolved.as_str();
     let folders = store.configured_folders(&cfg)?;
@@ -809,11 +608,11 @@ fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
         folders.into_iter().map(|f| (f.id, format!("{}/{}", cfg.account_label(&f.account), f.name))).collect();
     for r in rows {
         println!(
-            "{}{}  {:<24.24}  {:<60.60}  {}",
+            "{}{}  {}  {}  {}",
             if ids { format!("{}  ", r.id) } else { String::new() },
             tui::fmt_date(r.date),
-            r.sender,
-            r.display_subject(),
+            text::fit(&r.sender, 24),
+            text::fit(&r.display_subject(), 60),
             names.get(&r.folder_id).map(String::as_str).unwrap_or("")
         );
     }
@@ -823,17 +622,14 @@ fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
 fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, opts: &accounts_ui::Args) -> Result<()> {
     use thurn_core::compose::{Draft, ReplyKind};
     use thurn_core::send;
+    let account = cfg.mail_accounts().next().context("Add a mail account to compose a message.")?;
     let mut store = Store::open(paths)?;
-    let Some(account) = cfg.mail_accounts().next() else {
-        println!("Add a mail account to compose a message.");
-        return Ok(());
-    };
     let all = opts.has("all");
     let arg = opts.positional.first().map(String::as_str);
     let draft = match cmd {
         "compose" => Draft::new(cfg, arg.map(|n| cfg.account_key(n)).transpose()?.unwrap_or(&account.name))?,
         _ => {
-            let Some(msgid) = arg else { bail!("{USAGE}") };
+            let Some(msgid) = arg else { return Err(usage(cmd)) };
             let (id, account) = store.find_message_id(msgid)?.ok_or_else(|| anyhow::anyhow!("no message with Message-ID {msgid}"))?;
             let raw = store
                 .load_body(id)?
@@ -901,6 +697,7 @@ fn local_record(store: &Store, value: &str) -> Result<(i64, String)> {
 
 fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     use thurn_core::crypto::{self, Tone};
+    let cfg = Config::existing(&paths.config_file)?;
     let store = Store::open(paths)?;
     let (id, account) = if opts.has("local-id") {
         local_record(&store, msgid)?
@@ -912,7 +709,6 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
         let r = store.row(id)?.context("message is no longer in the index")?;
         let folder = store.folders()?.into_iter().find(|f| f.id == r.folder_id).context("message folder is no longer in the index")?;
         println!("Local ID: {id}");
-        let cfg = Config::load_for_setup(&paths.config_file)?;
         println!("Folder: {}/{}", cfg.account_label(&account), folder.name);
         println!("Message-ID: {}", r.message_id.as_deref().unwrap_or(""));
         println!("From: {}", r.sender);
@@ -933,7 +729,6 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     // Fetch the original bytes before checking a signature.
     let needs_full = raw.as_ref().is_none_or(|r| crypto::open(r).report.partial);
     if needs_full {
-        let cfg = Config::load(&paths.config_file)?;
         complete_message(&cfg, paths, &store, &account, id)?;
         raw = store.load_body(id)?;
     }
@@ -965,7 +760,6 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     }
     // Evaluate the outer headers as received.
     {
-        let cfg = Config::load_for_setup(&paths.config_file)?;
         let history = thurn_core::checks::History::from_contacts(&thurn_core::contacts::load(&store, &cfg)?);
         for f in thurn_core::checks::get(&store, &cfg, &history, id, &raw)?.findings {
             let mark = match f.level {
@@ -1013,4 +807,17 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
         println!("[attachment] {} ({}, {} KB)", a.name, a.content_type, a.size.div_ceil(1024));
     }
     Ok(())
+}
+
+#[test]
+fn usage_is_command_specific_and_no_profile_commands_are_explicit() {
+    let help = usage("folder");
+    assert!(help.is::<UsageError>());
+    assert!(help.to_string().contains("thurn-cli folder new"));
+    assert!(!help.to_string().contains("thurn-cli calendar"));
+    assert!(usage("search").to_string().contains("from-address:"));
+    for c in ["version", "--version", "-V", "paths", "help", "--help", "-h"] {
+        assert!(no_profile(Some(c)));
+    }
+    for c in [None, Some("db"), Some("sync")] { assert!(!no_profile(c)); }
 }

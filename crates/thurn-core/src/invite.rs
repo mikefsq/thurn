@@ -154,7 +154,7 @@ pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str,
 /// Reads an iCalendar text as an invitation (its first event).
 pub fn parse(text: &str) -> Option<Invite> {
     let root = calendar::parse_ical(text)?;
-    let ev = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| root.children_named("VEVENT").next())?;
+    let ev = root.master_or_first()?;
     let obj = Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
     // Show the first occurrence in the reader's local time.
     let occ = ev.get("DTSTART").and_then(calendar::when).and_then(|w| {
@@ -397,23 +397,9 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
             if target.readonly {
                 bail!("{} is read only", target.name);
             }
-            calendar::no_scheduling(&mut root);
             let acct = &cfg.pim_account(&target.account)?;
-            if target.is_local() {
-                crate::store::local_pim::save_event(paths, target, None, &root)?;
-            } else if acct.jmap_calendars() {
-                crate::jmap_calendar::put(acct, paths, target, &root, None, None).await?;
-            } else if crate::graph_calendar::is_graph(target) {
-                if crate::graph_calendar::write_ical(acct, paths, target, &root, None).await?.is_none() {
-                    // Refresh the invitation banner without recording an import or an RSVP.
-                    return Ok(format!("Already in {}. Open the event to respond.", target.name));
-                }
-            } else {
-                let c = calendar::client(acct, paths).await?;
-                let url = c.new_url(thurn_dav::Kind::Calendars, &target.url, &inv.uid)?;
-                let data = root.to_string();
-                let etag = c.put(thurn_dav::Kind::Calendars, &url, &data, None).await?;
-                calendar::store_after_put(&c, paths, target, &url, etag, &data).await?;
+            if calendar::insert_invitation(acct, paths, target, &mut root, &inv.uid).await?.is_none() {
+                return Ok(format!("Already in {}. Open the event to respond.", target.name));
             }
             format!("added to {}", target.name)
         }
@@ -426,7 +412,7 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
     }
     log_applied(paths, inv, mail_account, match save { Save::Automatic(file, _) => Some(file), _ => None }, &what);
     if let Some(ps) = partstat {
-        let which = inv.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| inv.ical.children_named("VEVENT").next()).and_then(instance_of);
+        let which = inv.ical.master_or_first().and_then(instance_of);
         reply(cfg, paths, mail_account, me, &inv.ical, ps, which, comment).await?;
         return Ok(format!("{what}; {} sent from {}", answer_word(ps).to_lowercase(), me.email));
     }
@@ -499,7 +485,7 @@ pub async fn respond(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, pa
         log_server(paths, &cal.account, "REPLY", o, None, "", format!("Your answer: {}{}", answer_word(partstat), response.map(said).unwrap_or_else(|| " (without response email)".into())));
         return Ok(format!("{} {} ({})", answer_word(partstat), if response.is_some() { "sent by Microsoft 365" } else { "recorded without response email" }, cal.account));
     }
-    let ev = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).context("no event")?;
+    let ev = o.ical.master(None).context("no event")?;
     let (account, me) = attendee_identity(cfg, ev, &cal.account).context("this event doesn't say which of your addresses it was sent to")?;
     let mut root = o.ical.clone();
     set_partstat(&mut root, &me.email, partstat);
@@ -520,7 +506,7 @@ pub async fn respond_one(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar
         log_server(paths, &cal.account, "REPLY", o, Some(instance), "", format!("Your answer (one time): {}{}", answer_word(partstat), response.map(said).unwrap_or_else(|| " (without response email)".into())));
         return Ok(format!("{} (this time) {} ({})", answer_word(partstat), if response.is_some() { "sent by Microsoft 365" } else { "recorded without response email" }, cal.account));
     }
-    let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid).context("no event")?;
+    let master = o.ical.master(Some(uid)).context("no event")?;
     let (account, me) = attendee_identity(cfg, master, &cal.account).context("this event doesn't say which of your addresses it was sent to")?;
     let mut root = o.ical.clone();
     let has = root.children.iter().any(|e| e.name == "VEVENT" && e.text("UID") == uid && instance_of(e) == Some(instance));
@@ -632,7 +618,7 @@ pub(crate) fn when_text(inv: &Invite) -> String {
 async fn reply(cfg: &Config, paths: &Paths, account: &str, me: &Addr, root: &Component, partstat: &str, instance: Option<i64>, comment: &str) -> Result<()> {
     let ev = match instance {
         Some(k) => root.children_named("VEVENT").find(|e| instance_of(e) == Some(k)),
-        None => root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()),
+        None => root.master(None),
     }
     .or_else(|| root.children_named("VEVENT").next())
     .context("no event")?;
@@ -647,11 +633,7 @@ async fn reply(cfg: &Config, paths: &Paths, account: &str, me: &Addr, root: &Com
     let from_me = |p: &Prop| Component::param(p, "DELEGATED-FROM").is_some_and(|d| d.trim_matches('"').trim_start_matches("mailto:").eq_ignore_ascii_case(&me.email));
     e.props.retain(|p| p.name != "ATTENDEE" || mine(p) || from_me(p));
     if !e.props.iter().any(|p| p.name == "ATTENDEE" && mine(p)) {
-        let mut p = Prop::new("ATTENDEE", &format!("mailto:{}", me.email));
-        if let Some(n) = &me.name {
-            p.params.push(("CN".into(), format!("\"{n}\"")));
-        }
-        e.props.push(p);
+        e.props.push(person_prop("ATTENDEE", me));
     }
     for p in e.props.iter_mut().filter(|p| p.name == "ATTENDEE" && Person::of(p).email.eq_ignore_ascii_case(&me.email)) {
         p.params.retain(|(k, _)| !k.eq_ignore_ascii_case("PARTSTAT") && !k.eq_ignore_ascii_case("RSVP"));
@@ -661,7 +643,7 @@ async fn reply(cfg: &Config, paths: &Paths, account: &str, me: &Addr, root: &Com
     if !comment.trim().is_empty() {
         e.set_text("COMMENT", comment.trim());
     }
-    e.set_raw("DTSTAMP", &[], &Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string());
+    e.set_raw("DTSTAMP", &[], &calendar::stamp_now());
     let out = itip("REPLY", root, vec![e]);
     let inv = parse(&root.to_string()).context("bad event")?;
     let who = me.name.clone().unwrap_or_else(|| me.email.clone());
@@ -736,9 +718,7 @@ fn comment_text(comment: &str) -> String {
 
 /// An iTIP calendar: METHOD, the zones `root` uses, these events.
 fn itip(method: &str, root: &Component, events: Vec<Component>) -> Component {
-    let mut out = Component::new("VCALENDAR");
-    out.set_raw("VERSION", &[], "2.0");
-    out.set_raw("PRODID", &[], "-//thurn//calendar//EN");
+    let mut out = Component::calendar();
     out.set_raw("METHOD", &[], method);
     out.children.extend(root.children_named("VTIMEZONE").cloned());
     debug_assert!(events.iter().all(|e| e.children_named("VALARM").next().is_none()));
@@ -929,7 +909,7 @@ async fn apply_cancel_as(cfg: &Config, paths: &Paths, inv: &Invite, o: &Object, 
 /// Sends invitations (REQUEST) or a cancellation (CANCEL) for one of your
 /// events to `to` (all invitees if empty), from its identity.
 pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Object, root: &Component, uid: &str, method: &str, to: &[String]) -> Result<String> {
-    let ev = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid).context("No event")?;
+    let ev = root.master(Some(uid)).context("No event")?;
     let (account, from) = identity_of(cfg, ev).context("Choose the organizer's sending identity")?;
     anyhow::ensure!(cfg.account(&account)?.is_me(&from.email) && ev.get("ORGANIZER").is_some_and(|p|
         Person::of(p).email.eq_ignore_ascii_case(&from.email)), "Only the organizer can send invitations or cancellations");
@@ -962,7 +942,7 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
             e.set_raw("STATUS", &[], "CANCELLED");
             advance_sequence(&mut e)?;
         }
-        e.set_raw("DTSTAMP", &[], &Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string());
+        e.set_raw("DTSTAMP", &[], &calendar::stamp_now());
         out.children.push(e);
     }
     let inv = parse(&out.to_string()).context("bad event")?;
@@ -1008,6 +988,12 @@ pub fn people(ev: &Component) -> (Option<Person>, Vec<Person>) {
     (ev.get("ORGANIZER").map(Person::of), ev.all("ATTENDEE").map(Person::of).collect())
 }
 
+fn person_prop(kind: &str, addr: &Addr) -> Prop {
+    let mut p = Prop::new(kind, &format!("mailto:{}", addr.email));
+    if let Some(n) = &addr.name { p.set_display_name(n); }
+    p
+}
+
 /// Preserve existing attendee responses when changing the organizer identity or invitee list.
 fn set_people(ev: &mut Component, account: &str, from: &Addr, invitees: &[Addr]) {
     let old: Vec<Prop> = ev.all("ATTENDEE").cloned().collect();
@@ -1018,15 +1004,9 @@ fn set_people(ev: &mut Component, account: &str, from: &Addr, invitees: &[Addr])
         ev.remove(X_FROM);
         return;
     }
-    let mut org = Prop::new("ORGANIZER", &format!("mailto:{}", from.email));
-    if let Some(n) = &from.name {
-        org.params.push(("CN".into(), format!("\"{n}\"")));
-    }
+    let org = person_prop("ORGANIZER", from);
     ev.props.push(org);
-    let mut me = Prop::new("ATTENDEE", &format!("mailto:{}", from.email));
-    if let Some(n) = &from.name {
-        me.params.push(("CN".into(), format!("\"{n}\"")));
-    }
+    let mut me = person_prop("ATTENDEE", from);
     me.params.push(("PARTSTAT".into(), "ACCEPTED".into()));
     me.params.push(("ROLE".into(), "CHAIR".into()));
     ev.props.push(me);
@@ -1034,10 +1014,7 @@ fn set_people(ev: &mut Component, account: &str, from: &Addr, invitees: &[Addr])
         match old.iter().find(|p| Person::of(p).email.eq_ignore_ascii_case(&a.email)) {
             Some(p) => ev.props.push(p.clone()),
             None => {
-                let mut p = Prop::new("ATTENDEE", &format!("mailto:{}", a.email));
-                if let Some(n) = &a.name {
-                    p.params.push(("CN".into(), format!("\"{n}\"")));
-                }
+                let mut p = person_prop("ATTENDEE", a);
                 p.params.push(("ROLE".into(), "REQ-PARTICIPANT".into()));
                 p.params.push(("PARTSTAT".into(), "NEEDS-ACTION".into()));
                 p.params.push(("RSVP".into(), "TRUE".into()));
@@ -1050,13 +1027,11 @@ fn set_people(ev: &mut Component, account: &str, from: &Addr, invitees: &[Addr])
 }
 
 
-fn utc_stamp(t: Timestamp) -> String {
-    t.strftime("%Y%m%dT%H%M%SZ").to_string()
-}
+use crate::calendar::utc_stamp;
 
 /// The event component for one time (`instance`) or the series (None).
 fn event_for(root: &Component, uid: &str, instance: Option<i64>, length: SignedDuration) -> Result<Component> {
-    let master = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid);
+    let master = root.master(Some(uid));
     match instance {
         Some(k) => match root.children_named("VEVENT").find(|e| e.text("UID") == uid && instance_of(e) == Some(k)) {
             Some(e) => Ok(e.clone()),
@@ -1079,7 +1054,7 @@ pub async fn propose(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, ui
         log_server(paths, &cal.account, "COUNTER", o, instance, "", format!("Proposed: {} – {}{}", Tz::LOCAL.display(start).strftime("%a %-d %b %Y %H:%M"), Tz::LOCAL.display(end).strftime("%H:%M"), said(comment)));
         return Ok(format!("new time proposed by Microsoft 365 ({})", cal.account));
     }
-    let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid).or_else(|| o.ical.children_named("VEVENT").next()).context("no event")?;
+    let master = o.ical.master(Some(uid)).or_else(|| o.ical.children_named("VEVENT").next()).context("no event")?;
     let (account, me) = identity_of(cfg, master).context("this event doesn't say which of your addresses it was sent to")?;
     let organizer = master.get("ORGANIZER").map(Person::of).context("the invitation has no organizer to ask")?;
     if organizer.email.eq_ignore_ascii_case(&me.email) {
@@ -1151,7 +1126,7 @@ fn countered(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64) -> Result
     if crate::graph_calendar::is_graph(&c) && crate::graph_calendar::exchange_meeting(&o) {
         bail!("Microsoft 365 handles proposals for its meetings (answer it in Outlook on the web)");
     }
-    let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).context("no event")?;
+    let master = o.ical.master(None).context("no event")?;
     let (account, me) = identity_of(cfg, master).context("this event doesn't say which of your addresses it's from")?;
     if !master.get("ORGANIZER").is_some_and(|p| Person::of(p).email.eq_ignore_ascii_case(&me.email)) {
         bail!("you don't organize this event");
@@ -1224,7 +1199,7 @@ pub async fn delegate(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, t
         log_server(paths, &cal.account, "REQUEST", o, None, &to.email, format!("Passed on to {}{}", to.email, said(comment)));
         return Ok(format!("passed on to {} by Microsoft 365 ({})", to.email, cal.account));
     }
-    let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).context("no event")?;
+    let master = o.ical.master(None).context("no event")?;
     let (account, me) = identity_of(cfg, master).context("this event doesn't say which of your addresses it was sent to")?;
     let organizer = master.get("ORGANIZER").map(Person::of).context("the invitation has no organizer")?;
     if organizer.email.eq_ignore_ascii_case(&me.email) {
@@ -1241,10 +1216,7 @@ pub async fn delegate(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, t
             p.params.push(("DELEGATED-TO".into(), format!("\"mailto:{}\"", to.email)));
         }
         if !ev.all("ATTENDEE").any(|p| Person::of(p).email.eq_ignore_ascii_case(&to.email)) {
-            let mut p = Prop::new("ATTENDEE", &format!("mailto:{}", to.email));
-            if let Some(n) = &to.name {
-                p.params.push(("CN".into(), format!("\"{n}\"")));
-            }
+            let mut p = person_prop("ATTENDEE", to);
             p.params.push(("ROLE".into(), "REQ-PARTICIPANT".into()));
             p.params.push(("PARTSTAT".into(), "NEEDS-ACTION".into()));
             p.params.push(("RSVP".into(), "TRUE".into()));
@@ -1281,7 +1253,7 @@ pub async fn availability(cfg: &Config, paths: &Paths, cal: &Calendar, me: &str,
     }
     let mut out = itip("REQUEST", &Component::new("VCALENDAR"), vec![]);
     let mut fb = Component::new("VFREEBUSY");
-    fb.set_raw("UID", &[], &crate::addressbook::new_uid());
+    fb.set_raw("UID", &[], &crate::ids::new_uid());
     fb.set_raw("DTSTAMP", &[], &utc_stamp(Timestamp::now()));
     fb.set_raw("DTSTART", &[], &utc_stamp(from));
     fb.set_raw("DTEND", &[], &utc_stamp(to));
@@ -1364,7 +1336,7 @@ pub fn answered_elsewhere(cfg: &Config, paths: &Paths) -> Result<Vec<Elsewhere>>
         if !eligible(cfg, cal, &cal.account) || crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(&o) {
             continue;  // Exchange handles replies for its own meetings.
         }
-        let Some(master) = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| o.ical.children_named("VEVENT").next()) else { continue };
+        let Some(master) = o.ical.master_or_first() else { continue };
         // Prefer the calendar account's address when several identities received the same
         // invitation.
         let Some((_, me)) = identity_in(cfg, master, &cal.account) else { continue };
@@ -1404,7 +1376,7 @@ pub fn answered_elsewhere(cfg: &Config, paths: &Paths) -> Result<Vec<Elsewhere>>
 /// Sends that answer to the organizer, from the address it came to.
 pub async fn send_elsewhere(cfg: &Config, paths: &Paths, e: &Elsewhere) -> Result<String> {
     let (o, _) = existing(cfg, &Store::open(paths)?, &e.account, &e.uid)?.into_iter().find(|(_, c)| c.id == e.calendar_id).context("that event isn't in your calendars any more")?;
-    let master = o.ical.children_named("VEVENT").find(|x| x.get("RECURRENCE-ID").is_none()).or_else(|| o.ical.children_named("VEVENT").next()).context("no event")?;
+    let master = o.ical.master_or_first().context("no event")?;
     // Send from the responding identity even if another identity received the same invitation.
     let (account, me) = match cfg.mail_accounts().find(|a| a.is_me(&e.email)) {
         Some(a) => (a.name.clone(), Addr { name: a.identity(&e.email).and_then(|i| i.name.clone()), email: e.email.clone() }),
@@ -1615,7 +1587,7 @@ async fn apply_one(cfg: &Config, paths: &Paths, inv: &Invite, file: &str, source
     if c.is_local() || c.readonly || (crate::graph_calendar::is_graph(c) && crate::graph_calendar::exchange_meeting(o)) {
         return Ok(None);
     }
-    let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| o.ical.children_named("VEVENT").next()).context("no event")?;
+    let master = o.ical.master_or_first().context("no event")?;
     let Some((account, me)) = identity_in(cfg, master, &source.account) else { return Ok(None) };
     if account != source.account || !cfg.account(&account)?.is_me(&me.email) {
         return Ok(None);
@@ -1641,7 +1613,7 @@ async fn apply_one(cfg: &Config, paths: &Paths, inv: &Invite, file: &str, source
 /// Your answer to an invitation in your calendar (the series), if it says
 /// which of your addresses it came to.
 pub fn my_status(root: &Component, cfg: &Config) -> Option<String> {
-    let m = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| root.children_named("VEVENT").next())?;
+    let m = root.master_or_first()?;
     let (_, me) = identity_of(cfg, m)?;
     my_partstat(m, &me.email)
 }
@@ -2349,4 +2321,11 @@ mod elsewhere_tests {
         assert_eq!((found[0].email.as_str(), found[0].partstat.as_str()), ("alex@work.example", "ACCEPTED"));
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn attendee_quotes_display_names() {
+    let addr = Addr { name: Some("Doe, \"Alex\"".into()), email: "a@example.org".into() };
+    let prop = person_prop("ATTENDEE", &addr);
+    assert_eq!(prop.params, [("CN".into(), "\"Doe, Alex\"".into())]);
 }

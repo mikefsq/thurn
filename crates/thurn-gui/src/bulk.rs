@@ -45,15 +45,7 @@ impl Gui {
             pending.push(rx);
         }
         for rx in pending {
-            loop {
-                match rx.try_recv() {
-                    Ok(()) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        anyhow::bail!("Mail worker stopped during the operation")
-                    }
-                    Err(_) => glib::timeout_future(Duration::from_millis(20)).await,
-                }
-            }
+            crate::jobs::reply(rx).await.map_err(|_| anyhow::anyhow!("Mail worker stopped during the operation"))?;
         }
         Ok(())
     }
@@ -137,7 +129,7 @@ impl Gui {
                     return self.set_status("Folder unavailable", true);
                 };
                 if !self.connectivity.network.online()
-                    && self.cfg().mail_accounts().any(|a| a.name == account)
+                    && self.is_mail_account(&account)
                 {
                     return self
                         .set_status("Offline · Moving server mail requires a connection", false);

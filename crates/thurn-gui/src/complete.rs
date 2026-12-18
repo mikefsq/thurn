@@ -83,9 +83,7 @@ impl AddressCompletion {
     fn update(&self, e: &gtk::Entry) {
         let Some(g) = self.gui.upgrade() else { return };
         let token = Self::token(e);
-        while let Some(r) = self.list.first_child() {
-            self.list.remove(&r);
-        }
+        self.list.remove_all();
         // GTK gives keyboard focus to the entry’s inner text widget.
         let typing = e.root().and_then(|r| r.focus()).is_some_and(|f| f == *e.upcast_ref::<gtk::Widget>() || f.is_ancestor(e));
         let found: Vec<thurn_core::contacts::Contact> = if token.contains('<') || !typing {

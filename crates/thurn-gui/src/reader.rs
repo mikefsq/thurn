@@ -201,18 +201,7 @@ impl Request {
                 )
             })
             .unwrap_or_else(|| (self.row.sender.clone(), String::new()));
-        let address = |a: Option<&mail_parser::Address>| {
-            a.map(|a| {
-                a.iter()
-                    .map(|x| match (x.name(), x.address()) {
-                        (Some(n), Some(e)) => format!("{n} <{e}>"),
-                        (n, e) => n.or(e).unwrap_or_default().to_owned(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default()
-        };
+        use thurn_render::address_list as address;
         let mut to = address(msg.as_ref().and_then(|m| m.to()));
         let cc = address(msg.as_ref().and_then(|m| m.cc()));
         if !cc.is_empty() {

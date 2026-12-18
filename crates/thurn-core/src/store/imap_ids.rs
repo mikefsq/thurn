@@ -67,7 +67,7 @@ fn backfill_preserves_local_rows_and_checks_uidvalidity() -> Result<()> {
         config_file: dir.path().join("config.toml"),
         data_dir: dir.path().into(),
     };
-    let mut store = Store::open(&paths)?;
+    let store = Store::open(&paths)?;
     let folder = store.upsert_folder("work", "INBOX", None, Some("inbox"), true)?;
     store.set_folder_state(
         folder,

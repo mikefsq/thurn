@@ -135,8 +135,8 @@ mod tests {
         store.insert_headers(folder, &headers)?;
         let reader = Store::open_reader(&ctx.paths)?;
         let mut pending =
-            store.pending_downloads(folder, None, i64::MAX as u64, MAX_MESSAGES + 1)?;
-        let (last, last_id) = pending.pop().unwrap();
+            store.downloads_due(folder, None, i64::MAX as u64, MAX_MESSAGES + 1, false)?;
+        let (last, last_id, _) = pending.pop().unwrap();
         let mut batch = BodyBatch::default();
         let mut progress = OfflineProgress::default();
         let body = |_, message| Body {
@@ -144,7 +144,7 @@ mod tests {
             raw: Some(RAW.to_vec()),
             blob: None,
         };
-        for (i, &(uid, message)) in pending.iter().enumerate() {
+        for (i, &(uid, message, _)) in pending.iter().enumerate() {
             assert_eq!(batch.add(body(uid, message)), i + 1 == MAX_MESSAGES);
         }
         assert!(reader.load_body(pending[0].1)?.is_none());
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn exhausted_partial_keeps_local_copy_until_manual_download() -> Result<()> {
-        let (_dir, ctx, mut store, f, _, _) = fixture();
+        let (_dir, ctx, store, f, _, _) = fixture();
         let uid = store.uid_for(f, "part")?;
         store.insert_headers(f, &[parse_header(uid, RAW, None, 100, 0)])?;
         let t = store.capture(store.max_message_id()?, crate::store::IdentityKind::Remote)?.unwrap();
@@ -192,8 +192,8 @@ mod tests {
         let db = rusqlite::Connection::open(ctx.paths.db())?;
         db.execute("UPDATE jmap_body_retries SET retry_at=0", [])?;
         assert_eq!(store.body_retry_status(f, None, 100)?, (None, 0));
-        assert_eq!(store.partial_body_count(f, None, 100)?, 0);
-        assert!(store.partial_downloads(f, None, 100, 10)?.is_empty());
+        assert_eq!(store.body_count(f, None, 100, true)?, 0);
+        assert!(store.downloads_due(f, None, 100, 10, true)?.is_empty());
         assert_eq!(store.load_body(t.id)?.as_deref(), Some(RAW));
         assert!(store.store_body_for(&t, b"Subject: complete\r\n\r\nbody", false)?);
         assert_eq!(db.query_row("SELECT count(*) FROM jmap_body_retries", [], |r| r.get::<_, i64>(0))?, 0);
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn graph_replaced_row_and_local_storage_error_do_not_charge_retries() -> Result<()> {
         use crate::store::IdentityKind::Graph;
-        let (_dir, ctx, mut store, folder, _, _) = fixture();
+        let (_dir, ctx, store, folder, _, _) = fixture();
         let uid = store.uid_for(folder, "original")?;
         let header = || parse_header(uid, RAW, None, 100, 0);
         store.insert_headers(folder, &[header()])?;
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn body_indexing_keeps_substring_search_current() -> Result<()> {
-        let (_dir, _ctx, mut store, folder, _, _events) = fixture();
+        let (_dir, _ctx, store, folder, _, _events) = fixture();
         store.insert_headers(folder, &[parse_header(1, RAW, None, RAW.len() as u32, 0)])?;
         store.store_body(folder, 1, RAW)?;
         assert_eq!(store.search("subject:ckfil", None, 10)?.len(), 1);

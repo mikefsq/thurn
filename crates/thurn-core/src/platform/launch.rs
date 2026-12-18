@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+pub use unix::configured_command;
+#[cfg(unix)]
 pub(crate) use unix::*;
 #[cfg(windows)]
 mod windows;

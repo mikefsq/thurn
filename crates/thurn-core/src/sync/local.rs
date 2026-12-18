@@ -32,7 +32,7 @@ pub(super) async fn worker(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             };
             let result: Result<bool> = tokio::task::block_in_place(|| {
-                let cfg = Config::load_for_setup(&paths.config_file)?;
+                let cfg = Config::existing(&paths.config_file)?;
                 if !cfg.local.iter().any(|a| a.name == local.name && a.path == local.path) {
                     return Ok(false);
                 }

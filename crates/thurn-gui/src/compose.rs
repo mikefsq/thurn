@@ -646,14 +646,7 @@ impl Compose {
         }
     }
 
-    pub(crate) fn say(&self, text: &str, error: bool) {
-        self.message.set_text(text);
-        if error {
-            self.message.add_css_class("error");
-        } else {
-            self.message.remove_css_class("error");
-        }
-    }
+    pub(crate) fn say(&self, text: &str, error: bool) { crate::extra::show_status(&self.message, text, error); }
 
 
     fn pick_files(self: &Rc<Self>) {
@@ -685,9 +678,7 @@ impl Compose {
     }
 
     fn show_attachments(self: &Rc<Self>) {
-        while let Some(ch) = self.attach_box.first_child() {
-            self.attach_box.remove(&ch);
-        }
+        self.attach_box.remove_all();
         let d = self.draft.borrow();
         let mut items: Vec<(String, Option<u64>, Option<usize>, Option<usize>)> = d
             .attachments
@@ -790,7 +781,7 @@ impl Compose {
         let c = self.clone();
         glib::spawn_future_local(async move {
             let (sec, from) = (d.security.clone(), d.from.email.clone());
-            let result = gio::spawn_blocking(move || {
+            let result = crate::jobs::work("unlock", move || {
                 #[cfg(test)]
                 if let Some(rx) = fake { return rx.recv().ok(); }
                 Some(thurn_core::crypto::unlock(&sec, &from).map_err(|e| format!("{e:#}")))
@@ -1021,13 +1012,10 @@ impl Compose {
         let result = SUBMIT.take().unwrap_or_else(|| g.engine.compose(draft, action));
         #[cfg(not(test))]
         let result = g.engine.compose(draft, action);
+        // A failed send must be able to restore the original editor.
         let editor = self.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-            let outcome = match result.try_recv() {
-                Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(_) => Err("The mail engine stopped before confirming the operation.".into()),
-            };
+        glib::spawn_future_local(async move {
+            let outcome = crate::jobs::reply(result).await.unwrap_or_else(|_| Err("The mail engine stopped before confirming the operation.".into()));
             match outcome {
                 Ok(message) => {
                     editor.state.set(SendState::Editing);
@@ -1041,7 +1029,6 @@ impl Compose {
                     g.set_status(&error, true);
                 }
             }
-            glib::ControlFlow::Break
         });
     }
 }

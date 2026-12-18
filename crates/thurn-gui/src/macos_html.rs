@@ -119,7 +119,6 @@ fn completion<F: FnOnce(String) + 'static>(f: F) -> (Handle, ResultFn) {
 struct Reader {
     handle: Handle,
     callbacks: Box<Callbacks>,
-    clock: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
 }
 
 impl Reader {
@@ -137,30 +136,8 @@ impl Reader {
     }
 
     fn position(&self, widget: &gtk::Box) {
-        let Some(native) = widget.native() else {
-            return self.hide();
-        };
-        let Some(surface) = native.surface() else {
-            return self.hide();
-        };
-        let root = native.upcast_ref::<gtk::Widget>();
-        let Some(mut rect) = widget.compute_bounds(root) else {
-            return self.hide();
-        };
-        // The outer preview can scroll if the headers exceed the available height.
-        if let Some(clip) = widget
-            .ancestor(gtk::Viewport::static_type())
-            .and_then(|v| v.compute_bounds(root))
-        {
-            let Some(visible) = rect.intersection(&clip) else {
-                return self.hide();
-            };
-            rect = visible;
-        }
-        if rect.width() < 1. || rect.height() < 1. {
-            return self.hide();
-        }
-        let (dx, dy) = native.surface_transform();
+        let Some(crate::overlay::Visible { rect, transform: (dx, dy), surface }) =
+            crate::overlay::visible(widget) else { return self.hide() };
         // SAFETY: the surface keeps the borrowed native NSWindow alive for this call.
         unsafe {
             let parent = gdk_macos_surface_get_native_window(surface.as_ptr());
@@ -176,9 +153,6 @@ impl Reader {
     }
 
     fn unmap(&self) {
-        if let Some((clock, id)) = self.clock.take() {
-            clock.disconnect(id);
-        }
         self.hide();
     }
 }
@@ -214,7 +188,6 @@ impl HtmlView {
         let reader = Rc::new(Reader {
             handle: unsafe { thurn_html_new(ctx, event) },
             callbacks,
-            clock: RefCell::default(),
         });
         let (copy, all) = (Rc::downgrade(&reader), Rc::downgrade(&reader));
         crate::preview::reader_actions(&widget, move || {
@@ -222,29 +195,7 @@ impl HtmlView {
         }, move || {
             if let Some(reader) = all.upgrade() { unsafe { thurn_html_select_all(reader.handle) }; }
         });
-        // Listen only to GTK frames already being painted. A permanent tick
-        // callback would force the entire mail window to redraw while idle.
-        let weak = Rc::downgrade(&reader);
-        widget.connect_map(move |w| {
-            let Some(r) = weak.upgrade() else { return };
-            let Some(clock) = w.frame_clock() else { return };
-            let weak = weak.clone();
-            let id = clock.connect_after_paint(move |_| {
-                if let Some(r) = weak.upgrade()
-                    && let Some(w) = r.callbacks.widget.upgrade()
-                {
-                    r.position(&w);
-                }
-            });
-            r.clock.replace(Some((clock, id)));
-            r.position(w);
-        });
-        let weak = Rc::downgrade(&reader);
-        widget.connect_unmap(move |_| {
-            if let Some(r) = weak.upgrade() {
-                r.unmap();
-            }
-        });
+        crate::overlay::track(&widget, &reader, |r, w| r.position(w), |r| r.unmap());
         let keys = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(&reader);
         keys.connect_key_pressed(move |_, key, _, modifiers| {
@@ -288,19 +239,7 @@ impl HtmlView {
     }
 
     pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
-        let (stack, text) = (p.stack.downgrade(), p.text.downgrade());
-        let plain = body.plain_text();
-        self.reader
-            .callbacks
-            .fallback
-            .replace(Some(Box::new(move || {
-                if let (Some(stack), Some(text)) = (stack.upgrade(), text.upgrade())
-                    && stack.visible_child_name().as_deref() == Some("html")
-                {
-                    text.buffer().set_text(&plain);
-                    stack.set_visible_child_name("text");
-                }
-            })));
+        self.reader.callbacks.fallback.replace(Some(crate::html_api::show_text(p, body)));
     }
 
     // Keep the CSS alive until the native call has copied the entire style.

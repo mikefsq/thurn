@@ -172,8 +172,8 @@ fn parse_send_at(v: &str, now: jiff::Timestamp) -> Result<Option<i64>> {
         return Ok(None);
     }
     let at = if let Some(rel) = v.strip_prefix('+') {
-        let (n, unit) = rel.split_at_checked(rel.len().saturating_sub(1)).context("Send-At: invalid unit")?;
-        let n: i64 = n.trim().parse().with_context(|| format!("Send-At: {v:?}: like +30m, +2h or +1d"))?;
+        let (n, unit) = crate::config::number_unit(rel).context("Send-At: use +30m, +2h or +1d")?;
+        let n = i64::try_from(n).context("Send-At: out of range")?;
         let secs = match unit {
             "m" => 60,
             "h" => 3600,
@@ -202,47 +202,7 @@ const MISSING_HEADER: &str = "X-Thurn-Missing-Attachment";
 const ORIGIN_HEADER: &str = "X-Thurn-Message-Origin";
 const PRIVATE_HEADERS: [&str; 5] = [SEND_AT_HEADER, SECURITY_HEADER, COMPOSE_ID_HEADER, MISSING_HEADER, ORIGIN_HEADER];
 
-/// A path as header text: printable ASCII stays, other bytes are %XX.
-fn encode_path(p: &std::path::Path) -> String {
-    #[cfg(windows)]
-    if p.to_str().is_none() {
-        use std::os::windows::ffi::OsStrExt;
-        return format!("%W{}", p.as_os_str().encode_wide().map(|u| format!("{u:04X}")).collect::<String>());
-    }
-    p.as_os_str().as_encoded_bytes().iter().map(|&b| if b.is_ascii_graphic() && b != b'%' { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-fn decode_path(v: &str) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(s) = v.trim().strip_prefix("%W")
-        && s.is_ascii() && s.len().is_multiple_of(4)
-        && let Ok(units) = (0..s.len()).step_by(4).map(|i| u16::from_str_radix(&s[i..i+4], 16)).collect::<Result<Vec<_>, _>>()
-    {
-        use std::os::windows::ffi::OsStringExt;
-        return PathBuf::from(std::ffi::OsString::from_wide(&units));
-    }
-    #[cfg(unix)]
-    use std::os::unix::ffi::OsStringExt;
-    let b = v.trim().as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match (b[i], b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())) {
-            (b'%', Some(x)) => {
-                out.push(x);
-                i += 3;
-            }
-            (c, _) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    #[cfg(windows)]
-    return PathBuf::from(String::from_utf8_lossy(&out).as_ref());
-    #[cfg(unix)]
-    PathBuf::from(std::ffi::OsString::from_vec(out))
-}
+use crate::platform::filesystem::{decode_path, encode_path};
 
 fn new_compose_id() -> Result<String> {
     random_hex(12)
@@ -923,7 +883,7 @@ impl Draft {
                         other => bail!("Priority: {other:?} (high, normal or low)"),
                     }
                 }
-                "attach" if !v.is_empty() => attach.push(expand_home(v)),
+                "attach" if !v.is_empty() => attach.push(crate::expand_home(v)),
                 "attach" => {}
                 other => bail!("unknown header {other:?}"),
             }
@@ -1100,13 +1060,6 @@ impl Draft {
     }
 }
 
-fn expand_home(p: &str) -> PathBuf {
-    match p.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
-        None => PathBuf::from(p),
-    }
-}
-
 /// Preserve the original body and public headers when redistributing mail.
 fn outgoing_copy(msg: &mail_parser::Message<'_>, raw: &[u8]) -> Vec<u8> {
     let mut copy = Vec::with_capacity(raw.len());
@@ -1181,6 +1134,14 @@ fn content_type_for(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_line_expands_home() {
+        let cfg = cfg();
+        let mut draft = Draft::new(&cfg, "primary").unwrap();
+        draft.apply_text(&cfg, "From: alex@primary.example\nAttach: ~/x.pdf\n\nbody").unwrap();
+        assert_eq!(draft.attachments, [directories::BaseDirs::new().unwrap().home_dir().join("x.pdf")]);
+    }
 
     fn cfg() -> Config {
         toml::from_str(

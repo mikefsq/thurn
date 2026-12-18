@@ -28,6 +28,9 @@ pub mod privacy;
 pub(crate) mod rename;
 pub(crate) mod deletion;
 mod scan;
+mod locks;
+use locks::{lock, maildir_lock};
+pub(crate) use locks::lock_account;
 mod downloads;
 pub(crate) use downloads::Incoming;
 mod sent_actions;
@@ -38,7 +41,24 @@ macro_rules! action_bits {
     () => { "(EXISTS(SELECT 1 FROM sent_actions a WHERE a.source_account=f.account AND a.source_id=m.message_id AND a.kind=1)
         + 2*EXISTS(SELECT 1 FROM sent_actions a WHERE a.source_account=f.account AND a.source_id=m.message_id AND a.kind=2))" };
 }
-mod jmap_folders;
+// The historical jmap_body_retries table now tracks downloads for every protocol.
+macro_rules! body_window {
+    (join) => { "FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id WHERE " };
+    (missing) => { "m.folder_id=?1 AND m.body_state=0 AND m.received>=?2 AND m.size<=?3" };
+    (partial) => { concat!(body_window!(join), "m.folder_id=?1 AND m.body_state=3 AND m.received>=?2 AND m.size<=?3") };
+}
+macro_rules! message_digest {
+    () => { "coalesce(m.sha256,m.partial_sha256)" };
+}
+macro_rules! row_select {
+    () => { row_select!("(SELECT level FROM checks c WHERE c.message = m.id),
+                         (SELECT new_sender FROM checks c WHERE c.message = m.id)") };
+    ($checks:literal) => { concat!("SELECT m.id, m.folder_id, m.date, m.sender, m.subject, m.flags, m.body_state IN (1, 3), m.message_id, m.refs,
+", $checks, ",
+                        EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
+                        CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!()) };
+}
+mod remote_folders;
 mod imap_ids;
 mod history;
 pub(crate) use history::MailHistory;
@@ -53,7 +73,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_BODY_ATTEMPTS: i64 = 6;
@@ -67,6 +86,24 @@ pub const FORWARDED: u8 = 32;
 
 /// The first supported database format. Only empty databases start at version zero.
 const SCHEMA_VERSION: i64 = 7;
+// Bump for additive changes to the schema or data migrations within this version.
+const SCHEMA_REVISION: i64 = 1;
+
+fn changes_cover(db: &Connection, since: i64) -> Result<bool> {
+    let first: Option<i64> = db.query_row("SELECT min(seq) FROM changes", [], |r| r.get(0))?;
+    Ok(first.is_some_and(|first| first <= since.saturating_add(1)))
+}
+
+fn is_local_dir(dir: &str) -> bool {
+    matches!(dir.as_bytes(), [b'/' | b'\\', ..] | [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..])
+}
+
+fn register_functions(db: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags as F;
+    db.create_scalar_function("is_local_dir", 1, F::SQLITE_UTF8 | F::SQLITE_DETERMINISTIC,
+        |ctx| Ok(is_local_dir(ctx.get_raw(0).as_str()?)))?;
+    Ok(())
+}
 
 /// Cap indexed body text per message to bound storage for very large messages.
 const INDEX_TEXT_LIMIT: usize = 256 * 1024;
@@ -337,14 +374,6 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
 END;
 ";
 
-/// Serialize Maildir moves with external scans so an incomplete move cannot appear as a deletion
-/// and a new delivery.
-static MAILDIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn maildir_lock() -> std::sync::MutexGuard<'static, ()> {
-    MAILDIR_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// The local filters' verdict: spam (S/H/U), spamicity, virus name.
 pub type FilterRow = (Option<String>, Option<f64>, Option<String>);
 
@@ -609,7 +638,9 @@ pub struct Store {
     downloads: downloads::Shared,
     incoming: RefCell<Vec<i64>>,
     db: Connection,
+    write_depth: std::cell::Cell<u32>,
     calendar_changed: std::cell::Cell<bool>,
+    scan_changed: std::cell::Cell<bool>,
     /// Parsed draft headers by content hash, shared by list and search refreshes.
     draft_schedules: RefCell<HashMap<String, Option<DraftSchedule>>>,
     /// Default mail root under the data directory.
@@ -769,23 +800,14 @@ fn hash_string(hash: &[u8]) -> String {
     out
 }
 
-pub(crate) fn lock_account(dir: &Path, account: &str) -> Result<Option<std::fs::File>> {
-    let lock = permissions::private_file().read(true).create(true).truncate(false)
-        .open(dir.join(format!("{}.lock", sha_hex(account.as_bytes()))))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
 impl Store {
     /// Read an initialized index on a worker without rerunning migrations or taking a writer lock.
     pub fn open_reader(paths: &Paths) -> Result<Self> {
         let db = Connection::open_with_flags(paths.db(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         check_schema(&db, false)?;
+        register_functions(&db)?;
         let roots = paths.mail_roots();
-        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() })
     }
 
     /// A list worker may publish reusable thread membership. Ordinary readers
@@ -795,9 +817,10 @@ impl Store {
             return Self::open_reader(paths);
         };
         check_schema(&db, false)?;
+        register_functions(&db)?;
         db.busy_timeout(std::time::Duration::from_millis(100))?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: RefCell::new(paths.mail_roots()), invites: paths.invites() })
     }
 
@@ -812,8 +835,9 @@ impl Store {
 
     /// Use an existing index without touching any Maildirs or starting migrations.
     fn index_only(paths: &Paths, db: Connection) -> Result<Self> {
+        register_functions(&db)?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
+        Ok(Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: Default::default(), mail: paths.mail(),
             roots: Default::default(), invites: paths.invites() })
     }
 
@@ -831,7 +855,7 @@ impl Store {
         // Serialize database initialization because concurrent table creation and WAL setup can
         // conflict.
         static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = SETUP.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = lock(&SETUP);
         #[cfg(unix)]
         if !paths.db().try_exists()? {
             // SQLite inherits the database mode for its WAL and SHM files.
@@ -862,10 +886,10 @@ impl Store {
         }
         initialize_schema(&mut db)?;
         let roots = if maintain_mail { Default::default() } else { paths.mail_roots() };
-        let s = Self { db, downloads: downloads::shared(paths), incoming: Default::default(), calendar_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
+        let s = Self { db, downloads: downloads::shared(paths), incoming: Default::default(), write_depth: Default::default(), calendar_changed: Default::default(), scan_changed: Default::default(), draft_schedules: RefCell::default(), mail: paths.mail(), roots: RefCell::new(roots), invites: paths.invites() };
         if maintain_mail {
             s.move_mail(paths)?;
-            s.resume_jmap_renames()?;
+            s.resume_remote_renames()?;
         }
         Ok(s)
     }
@@ -879,51 +903,50 @@ impl Store {
         special: Option<&str>,
         selectable: bool,
     ) -> Result<i64> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.upsert_folder(account, name, delim, special, selectable));
-        }
-        let existing = self.db.query_row(
-            "SELECT id,dir FROM folders WHERE account=?1 AND name=?2",
-            params![account, name],
-            |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))),
-        ).optional()?;
-        let (id, relative) = if let Some((id, relative)) = existing {
-            // Preserve the original path even if the server's delimiter changes.
-            self.db.execute(
-                "UPDATE folders SET delim=?2,special=?3,selectable=?4 WHERE id=?1",
-                params![id, delim, special, selectable],
-            )?;
-            (id, relative)
-        } else {
-            let relative = self.folder_path(account, name, delim)?;
-            self.check_folder_destination(account, &relative, &HashSet::new())?;
-            let id = self.db.query_row(
-                "INSERT INTO folders (account, name, delim, special, selectable, dir)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
-                params![account, name, delim, special, selectable, relative.to_string_lossy()],
-                |r| r.get(0),
-            )?;
-            (id, relative)
-        };
-        if selectable {
-            let dir = self.root(account).join(relative);
-            // An empty replacement Maildir could turn missing storage into apparent message
-            // deletions.
-            let indexed: bool = self.db.query_row(
-                "SELECT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND file IS NOT NULL)",
-                [id],
-                |r| r.get(0),
-            )?;
-            if !indexed || maildir::intact(&dir) {
-                maildir::create(&dir)?;
+        self.transaction(|_| {
+            let existing = self.db.query_row(
+                "SELECT id,dir FROM folders WHERE account=?1 AND name=?2",
+                params![account, name],
+                |r| Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?))),
+            ).optional()?;
+            let (id, relative) = if let Some((id, relative)) = existing {
+                // Preserve the original path even if the server's delimiter changes.
+                self.db.execute(
+                    "UPDATE folders SET delim=?2,special=?3,selectable=?4 WHERE id=?1",
+                    params![id, delim, special, selectable],
+                )?;
+                (id, relative)
             } else {
-                log::warn!(
-                    "{account}: {name}: {} or its cur/new is missing; not recreated. Restore it (or create empty cur/, new/ and tmp/ to delete its mail on the server)",
-                    dir.display()
-                );
+                let relative = self.folder_path(account, name, delim)?;
+                self.check_folder_destination(account, &relative, &HashSet::new())?;
+                let id = self.db.query_row(
+                    "INSERT INTO folders (account, name, delim, special, selectable, dir)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+                    params![account, name, delim, special, selectable, relative.to_string_lossy()],
+                    |r| r.get(0),
+                )?;
+                (id, relative)
+            };
+            if selectable {
+                let dir = self.root(account).join(relative);
+                // An empty replacement Maildir could turn missing storage into apparent message
+                // deletions.
+                let indexed: bool = self.db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1 AND file IS NOT NULL)",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if !indexed || maildir::intact(&dir) {
+                    maildir::create(&dir)?;
+                } else {
+                    log::warn!(
+                        "{account}: {name}: {} or its cur/new is missing; not recreated. Restore it (or create empty cur/, new/ and tmp/ to delete its mail on the server)",
+                        dir.display()
+                    );
+                }
             }
-        }
-        Ok(id)
+            Ok(id)
+        })
     }
 
     pub fn dir(&self, folder: i64) -> Result<PathBuf> {
@@ -1273,46 +1296,47 @@ impl Store {
         })
     }
 
-    pub fn insert_headers(&mut self, folder: i64, headers: &[Header]) -> Result<usize> {
+    pub fn insert_headers(&self, folder: i64, headers: &[Header]) -> Result<usize> {
         // New replies inherit the muted thread's read state.
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let sent_account: Option<String> = tx.query_row("SELECT account FROM folders WHERE id=?1 AND special='sent'", [folder], |r| r.get(0)).optional()?;
-        let mut muted: HashSet<String> = tx.prepare("SELECT message_id FROM muted")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        let mut added = Vec::new();
-        {
-            let mut ins = tx.prepare_cached(
-                "INSERT OR IGNORE INTO messages
-                   (folder_id, uid, date, sender, sender_addr, recipients, subject, message_id, size, flags, synced_flags, refs, received,
-                    keywords, synced_keywords, priority)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15)",
-            )?;
-            let mut att = tx.prepare_cached("INSERT INTO attachments (message, name, type, size) VALUES (?1, ?2, ?3, ?4)")?;
-            for h in headers {
-                if let Some(account) = &sent_account {
-                    sent_actions::index_sent_header(&tx, account, h.message_id.as_deref(), h.in_reply_to.as_deref(), &h.subject)?;
-                }
-                let mut flags = h.flags;
-                if !muted.is_empty() && (h.message_id.as_ref().is_some_and(|m| muted.contains(m)) || h.refs.split_whitespace().any(|r| muted.contains(r))) {
-                    flags |= SEEN;
-                    if let Some(m) = &h.message_id && muted.insert(m.clone()) {
-                        tx.execute("INSERT INTO muted (message_id) VALUES (?1)", [m])?;
+        let added = self.transaction(|_| {
+            let sent_account: Option<String> = self.db.query_row("SELECT account FROM folders WHERE id=?1 AND special='sent'", [folder], |r| r.get(0)).optional()?;
+            let mut muted: HashSet<String> = self.db.prepare("SELECT message_id FROM muted")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut added = Vec::new();
+            {
+                let mut ins = self.db.prepare_cached(
+                    "INSERT OR IGNORE INTO messages
+                       (folder_id, uid, date, sender, sender_addr, recipients, subject, message_id, size, flags, synced_flags, refs, received,
+                        keywords, synced_keywords, priority)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15)",
+                )?;
+                let mut att = self.db.prepare_cached("INSERT INTO attachments (message, name, type, size) VALUES (?1, ?2, ?3, ?4)")?;
+                for h in headers {
+                    if let Some(account) = &sent_account {
+                        sent_actions::index_sent_header(&self.db, account, h.message_id.as_deref(), h.in_reply_to.as_deref(), &h.subject)?;
                     }
-                }
-                if ins.execute(params![
-                    folder, h.uid, h.date, h.sender, h.sender_addr, h.recipients, h.subject, h.message_id, h.size, flags, h.flags,
-                    h.refs, h.received, h.keywords, h.priority as i8
-                ])? == 1
-                {
-                    let id = tx.last_insert_rowid();
-                    for a in h.attachments.iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
-                        att.execute(params![id, a.name, a.content_type, a.size as i64])?;
+                    let mut flags = h.flags;
+                    if !muted.is_empty() && (h.message_id.as_ref().is_some_and(|m| muted.contains(m)) || h.refs.split_whitespace().any(|r| muted.contains(r))) {
+                        flags |= SEEN;
+                        if let Some(m) = &h.message_id && muted.insert(m.clone()) {
+                            self.db.execute("INSERT INTO muted (message_id) VALUES (?1)", [m])?;
+                        }
                     }
-                    index_headers(&tx, id, &attachment_names(&tx, id)?, true)?;
-                    added.push((id, h.uid, h.message_id.clone()));
+                    if ins.execute(params![
+                        folder, h.uid, h.date, h.sender, h.sender_addr, h.recipients, h.subject, h.message_id, h.size, flags, h.flags,
+                        h.refs, h.received, h.keywords, h.priority as i8
+                    ])? == 1
+                    {
+                        let id = self.db.last_insert_rowid();
+                        for a in h.attachments.iter().filter(|a| !protection_part(&a.name, &a.content_type)) {
+                            att.execute(params![id, a.name, a.content_type, a.size as i64])?;
+                        }
+                        index_headers(&self.db, id, &attachment_names(&self.db, id)?, true)?;
+                        added.push((id, h.uid, h.message_id.clone()));
+                    }
                 }
             }
-        }
-        tx.commit()?;
+            Ok(added)
+        })?;
         // Adopt another client's local copy when its server membership becomes known.
         if !added.is_empty() {
             self.transaction(|s| {
@@ -1336,8 +1360,8 @@ impl Store {
     /// Give a pending local file its UID: rename it and link it to the row.
     fn adopt(&self, folder: i64, id: i64, uid: u32, pending: i64, file: &str) -> Result<()> {
         let dir = self.dir(folder)?;
-        let (sub, name) = file.split_once('/').context("bad pending path")?;
-        let from = Entry::parse(if sub == "new" { "new" } else { "cur" }, name);
+        anyhow::ensure!(file.contains('/'), "bad pending path");
+        let from = Entry::from_rel(file);
         let (local, synced, reset): (u8, u8, bool) = self.db.query_row(
             "SELECT m.flags, m.synced_flags, p.uploaded = 2 FROM messages m, pending p WHERE m.id = ?1 AND p.id = ?2",
             params![id, pending], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -1396,7 +1420,7 @@ impl Store {
                           UNION ALL SELECT file FROM pending WHERE folder_id = ?1")?
                 .query_map([folder], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?.into_iter()
-                .map(|f| Entry::parse("cur", f.split_once('/').map_or(&f[..], |(_, n)| n)).base)
+                .map(|f| Entry::from_rel(&f).base)
                 .collect();
             let mut files = maildir::list(&dir)?;
             files.retain(|e| !in_use.contains(&e.base));
@@ -1441,252 +1465,205 @@ impl Store {
     }
 
 
+    fn sync_rows<T, R>(&self, folder: i64, reported: &HashMap<u32, T>, select: &str, dirty: &str,
+        read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<(u32, R)>) -> Result<Vec<(u32, R)>> {
+        let mut rows = Vec::new();
+        let mut one = self.db.prepare_cached(&format!("{select} WHERE folder_id=?1 AND uid=?2"))?;
+        for uid in reported.keys() {
+            if let Some(row) = one.query_row(params![folder, uid], &read).optional()? { rows.push(row); }
+        }
+        let mut pending = self.db.prepare_cached(&format!("{select} WHERE folder_id=?1 AND {dirty}"))?;
+        for row in pending.query_map([folder], read)? {
+            let row = row?;
+            if !reported.contains_key(&row.0) { rows.push(row); }
+        }
+        Ok(rows)
+    }
+
     /// Compare each flag with its last synced value. For UIDs omitted from the server update,
     /// retain pending local edits. Return additions and removals to push per UID.
-    pub fn merge_flags(&mut self, folder: i64, server: &[(u32, u8)], kind: IdentityKind) -> Result<Vec<(CapturedTarget, u8, u8)>> {
+    pub fn merge_flags(&self, folder: i64, server: &[(u32, u8)], kind: IdentityKind) -> Result<Vec<(CapturedTarget, u8, u8)>> {
         let dir = self.dir(folder)?;
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let reported: HashMap<u32, u8> = server.iter().copied().collect();
-        let mut rows: Vec<(i64, u32, u8, u8, Option<String>)> = Vec::new();
-        {
-            let mut stmt = tx.prepare_cached(
-                "SELECT id, uid, flags, synced_flags, file FROM messages WHERE folder_id = ?1 AND uid = ?2",
-            )?;
-            for uid in reported.keys() {
-                if let Some(r) = stmt
-                    .query_row(params![folder, uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-                    .optional()?
+        self.transaction(|_| {
+            let reported: HashMap<u32, u8> = server.iter().copied().collect();
+            let rows = self.sync_rows(folder, &reported,
+                "SELECT uid,id,flags,synced_flags,file FROM messages", "flags != synced_flags",
+                |r| Ok((r.get(0)?, (r.get::<_, i64>(1)?, r.get::<_, u8>(2)?, r.get::<_, u8>(3)?, r.get::<_, Option<String>>(4)?))))?;
+            let mut pushes = Vec::new();
+            for (uid, (id, local, base, file)) in rows {
+                let server = *reported.get(&uid).unwrap_or(&base);
+                let graph = kind == IdentityKind::Graph;
+                let project = |f| if graph { crate::graph_inbox::graph_verb(f) } else { f };
+                let dirty = project(local) ^ project(base);
+                let mut merged = (local & dirty) | (server & !dirty);
+                if graph {
+                    let verbs = ANSWERED | FORWARDED;
+                    if dirty & verbs != 0 || local & verbs == verbs && server & FORWARDED != 0 {
+                        merged = (merged & !verbs) | (local & verbs);
+                    }
+                }
+                if merged != local
+                    && let Some(file) = &file
                 {
-                    rows.push(r);
+                    let from = Entry::from_rel(file);
+                    let to = from.with_flags(merged);
+                    lock(&self.downloads).expect_file(&self.db, folder, &dir, id, Some(&from), &to);
+                    if maildir::rename(&dir, &from, &to).is_ok() {
+                        self.db.execute("UPDATE messages SET file = ?2 WHERE id = ?1", params![id, to.rel()])?;
+                    }
+                }
+                // The Maildir T flag has no JMAP keyword. Graph also treats
+                // draft status as read-only. Keep these edits local.
+                let writable = match kind {
+                    IdentityKind::Imap => u8::MAX,
+                    IdentityKind::Remote => !DELETED,
+                    IdentityKind::Graph => !(DRAFT | DELETED),
+                };
+                let desired = (project(merged) & writable) | (server & !writable);
+                if desired != server && let Some(t) = Self::capture_from(&self.db, id, kind)? {
+                    pushes.push((t, desired & !server, server & !desired));
+                }
+                if merged != local || server != base {
+                    self.db.execute("UPDATE messages SET flags = ?2, synced_flags = ?3 WHERE id = ?1", params![id, merged, server])?;
                 }
             }
-            let mut dirty = tx.prepare_cached(
-                "SELECT id, uid, flags, synced_flags, file FROM messages WHERE folder_id = ?1 AND flags != synced_flags",
-            )?;
-            for r in dirty.query_map([folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))? {
-                let r = r?;
-                if !reported.contains_key(&r.1) {
-                    rows.push(r);
-                }
-            }
-        }
-        let mut pushes = Vec::new();
-        for (id, uid, local, base, file) in rows {
-            let server = *reported.get(&uid).unwrap_or(&base);
-            let graph = kind == IdentityKind::Graph;
-            let project = |f| if graph { crate::graph_inbox::graph_verb(f) } else { f };
-            let dirty = project(local) ^ project(base);
-            let mut merged = (local & dirty) | (server & !dirty);
-            if graph {
-                let verbs = ANSWERED | FORWARDED;
-                if dirty & verbs != 0 || local & verbs == verbs && server & FORWARDED != 0 {
-                    merged = (merged & !verbs) | (local & verbs);
-                }
-            }
-            if merged != local
-                && let Some(file) = &file
-            {
-                let (sub, name) = file.split_once('/').unwrap_or(("cur", file));
-                let from = Entry::parse(if sub == "new" { "new" } else { "cur" }, name);
-                let to = from.with_flags(merged);
-                self.downloads.lock().unwrap().expect_file(&tx, folder, &dir, id, Some(&from), &to);
-                if maildir::rename(&dir, &from, &to).is_ok() {
-                    tx.execute("UPDATE messages SET file = ?2 WHERE id = ?1", params![id, to.rel()])?;
-                }
-            }
-            // The Maildir T flag has no JMAP keyword. Graph also treats
-            // draft status as read-only. Keep these edits local.
-            let writable = match kind {
-                IdentityKind::Imap => u8::MAX,
-                IdentityKind::Remote => !DELETED,
-                IdentityKind::Graph => !(DRAFT | DELETED),
-            };
-            let desired = (project(merged) & writable) | (server & !writable);
-            if desired != server && let Some(t) = Self::capture_from(&tx, id, kind)? {
-                pushes.push((t, desired & !server, server & !desired));
-            }
-            if merged != local || server != base {
-                tx.execute("UPDATE messages SET flags = ?2, synced_flags = ?3 WHERE id = ?1", params![id, merged, server])?;
-            }
-        }
-        tx.commit()?;
-        Ok(pushes)
+            Ok(pushes)
+        })
     }
 
     /// Apply the three-way merge per keyword and return the additions and removals to push for
     /// each UID.
-    pub(crate) fn merge_keywords(&mut self, folder: i64, server: &[(u32, String)], kind: IdentityKind,
+    pub(crate) fn merge_keywords(&self, folder: i64, server: &[(u32, String)], kind: IdentityKind,
         syncable: impl Fn(&str) -> bool) -> Result<Vec<KeywordEdit>> {
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let reported: HashMap<u32, &str> = server.iter().map(|(u, k)| (*u, k.as_str())).collect();
-        let mut rows: Vec<(i64, u32, String, String)> = Vec::new();
-        {
-            let mut stmt =
-                tx.prepare_cached("SELECT id, uid, keywords, synced_keywords FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
-            for uid in reported.keys() {
-                if let Some(r) = stmt.query_row(params![folder, uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()? {
-                    rows.push(r);
+        self.transaction(|_| {
+            let reported: HashMap<u32, &str> = server.iter().map(|(u, k)| (*u, k.as_str())).collect();
+            let rows = self.sync_rows(folder, &reported,
+                "SELECT uid,id,keywords,synced_keywords FROM messages", "keywords != synced_keywords",
+                |r| Ok((r.get(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))))?;
+            let set = |s: &str| s.split_whitespace().map(str::to_string).collect::<std::collections::BTreeSet<String>>();
+            let mut pushes = Vec::new();
+            #[cfg(test)]
+            keyword_rmw_pause();
+            for (uid, (id, local, base)) in rows {
+                let (l, b) = (set(&local), set(&base));
+                let mut s = reported.get(&uid).map(|k| set(k)).unwrap_or_else(|| b.clone());
+                s.retain(|k| syncable(k));
+                // Merge each keyword independently, preferring local edits since the previous sync.
+                let all: std::collections::BTreeSet<&String> = l.iter().chain(&b).chain(&s).collect();
+                let merged: std::collections::BTreeSet<String> = all
+                    .into_iter()
+                    .filter(|k| if !syncable(k) || l.contains(*k) != b.contains(*k) { l.contains(*k) } else { s.contains(*k) })
+                    .cloned()
+                    .collect();
+                let joined = merged.iter().cloned().collect::<Vec<_>>().join(" ");
+                let server_joined = s.iter().cloned().collect::<Vec<_>>().join(" ");
+                let add: Vec<_> = merged.difference(&s).filter(|k| syncable(k)).cloned().collect();
+                if (!add.is_empty() || !s.is_subset(&merged)) && let Some(t) = Self::capture_from(&self.db, id, kind)? {
+                    pushes.push((t, add, s.difference(&merged).cloned().collect()));
+                }
+                if joined != local || server_joined != base {
+                    self.db.execute("UPDATE messages SET keywords = ?2, synced_keywords = ?3 WHERE id = ?1", params![id, joined, server_joined])?;
                 }
             }
-            let mut dirty = tx.prepare_cached("SELECT id, uid, keywords, synced_keywords FROM messages WHERE folder_id = ?1 AND keywords != synced_keywords")?;
-            for r in dirty.query_map([folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
-                let r = r?;
-                if !reported.contains_key(&r.1) {
-                    rows.push(r);
-                }
-            }
-        }
-        let set = |s: &str| s.split_whitespace().map(str::to_string).collect::<std::collections::BTreeSet<String>>();
-        let mut pushes = Vec::new();
-        #[cfg(test)]
-        keyword_rmw_pause();
-        for (id, uid, local, base) in rows {
-            let (l, b) = (set(&local), set(&base));
-            let mut s = reported.get(&uid).map(|k| set(k)).unwrap_or_else(|| b.clone());
-            s.retain(|k| syncable(k));
-            // Merge each keyword independently, preferring local edits since the previous sync.
-            let all: std::collections::BTreeSet<&String> = l.iter().chain(&b).chain(&s).collect();
-            let merged: std::collections::BTreeSet<String> = all
-                .into_iter()
-                .filter(|k| if !syncable(k) || l.contains(*k) != b.contains(*k) { l.contains(*k) } else { s.contains(*k) })
-                .cloned()
-                .collect();
-            let joined = merged.iter().cloned().collect::<Vec<_>>().join(" ");
-            let server_joined = s.iter().cloned().collect::<Vec<_>>().join(" ");
-            let add: Vec<_> = merged.difference(&s).filter(|k| syncable(k)).cloned().collect();
-            if (!add.is_empty() || !s.is_subset(&merged)) && let Some(t) = Self::capture_from(&tx, id, kind)? {
-                pushes.push((t, add, s.difference(&merged).cloned().collect()));
-            }
-            if joined != local || server_joined != base {
-                tx.execute("UPDATE messages SET keywords = ?2, synced_keywords = ?3 WHERE id = ?1", params![id, joined, server_joined])?;
-            }
-        }
-        tx.commit()?;
-        Ok(pushes)
+            Ok(pushes)
+        })
     }
 
     /// Keep local tag edits pending until acknowledged by the server.
     pub fn set_keyword(&self, id: i64, keyword: &str, on: bool) -> Result<()> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.set_keyword(id, keyword, on));
-        }
-        let kw: String = self.db.query_row("SELECT keywords FROM messages WHERE id = ?1", [id], |r| r.get(0))?;
-        #[cfg(test)]
-        keyword_rmw_pause();
-        let mut set: std::collections::BTreeSet<&str> = kw.split_whitespace().collect();
-        if on {
-            set.insert(keyword);
-        } else {
-            set.remove(keyword);
-        }
-        let joined = set.into_iter().collect::<Vec<_>>().join(" ");
-        self.db.execute("UPDATE messages SET keywords = ?2 WHERE id = ?1", params![id, joined])?;
-        Ok(())
+        self.transaction(|_| {
+            let kw: String = self.db.query_row("SELECT keywords FROM messages WHERE id = ?1", [id], |r| r.get(0))?;
+            #[cfg(test)]
+            keyword_rmw_pause();
+            let mut set: std::collections::BTreeSet<&str> = kw.split_whitespace().collect();
+            if on {
+                set.insert(keyword);
+            } else {
+                set.remove(keyword);
+            }
+            let joined = set.into_iter().collect::<Vec<_>>().join(" ");
+            self.db.execute("UPDATE messages SET keywords = ?2 WHERE id = ?1", params![id, joined])?;
+            Ok(())
+        })
     }
 
     /// The user changed flags in thurn: rename the file, keep it dirty
     /// until the server has it.
     pub fn set_flag(&self, id: i64, flag: u8, on: bool) -> Result<()> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.set_flag(id, flag, on));
-        }
-        let (folder, flags, file, account, folder_dir): (i64, u8, Option<String>, String, String) = self.db.query_row(
-            "SELECT m.folder_id, m.flags, m.file, f.account, f.dir FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-        if Path::new(&folder_dir).is_absolute() {
-            let root = self.state(&account, "local.path")?.context("Local mailbox is no longer attached")?;
-            let local = crate::config::LocalMailbox { name: account, display_name: None, path: root.into() };
-            return self.local_flag(&local, id, flag, on);
-        }
-        let new = if on { flags | flag } else { flags & !flag };
-        let mut file = file;
-        if let Some(f) = &file {
-            let dir = self.dir(folder)?;
-            let (sub, name) = f.split_once('/').unwrap_or(("cur", f));
-            let from = Entry::parse(if sub == "new" { "new" } else { "cur" }, name);
-            let to = from.with_flags(new);
-            self.downloads.lock().unwrap().expect_file(&self.db, folder, &dir, id, Some(&from), &to);
-            if let Err(e) = maildir::rename(&dir, &from, &to) {
-                // A previous attempt may have renamed the file before its SQLite commit.
-                if e.kind() != std::io::ErrorKind::NotFound || !dir.join(to.rel()).is_file() { return Err(e.into()); }
+        self.transaction(|_| {
+            let (folder, flags, file, account, folder_dir): (i64, u8, Option<String>, String, String) = self.db.query_row(
+                "SELECT m.folder_id, m.flags, m.file, f.account, f.dir FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            if is_local_dir(&folder_dir) {
+                let root = self.state(&account, "local.path")?.context("Local mailbox is no longer attached")?;
+                let local = crate::config::LocalMailbox { name: account, display_name: None, path: root.into() };
+                return self.local_flag(&local, id, flag, on);
             }
-            file = Some(to.rel());
-        }
-        self.db.execute("UPDATE messages SET flags = ?2, file = ?3 WHERE id = ?1", params![id, new, file])?;
-        Ok(())
-    }
-
-    pub fn delete_uids(&mut self, folder: i64, uids: &[u32]) -> Result<()> {
-        let dir = self.dir(folder)?;
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut get = tx.prepare_cached("SELECT file FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
-            let mut del = tx.prepare_cached("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
-            for uid in uids {
-                if let Some(Some(file)) = get.query_row(params![folder, uid], |r| r.get::<_, Option<String>>(0)).optional()? {
-                    let _ = std::fs::remove_file(dir.join(file));
+            let new = if on { flags | flag } else { flags & !flag };
+            let mut file = file;
+            if let Some(f) = &file {
+                let dir = self.dir(folder)?;
+                let from = Entry::from_rel(f);
+                let to = from.with_flags(new);
+                lock(&self.downloads).expect_file(&self.db, folder, &dir, id, Some(&from), &to);
+                if let Err(e) = maildir::rename(&dir, &from, &to) {
+                    // A previous attempt may have renamed the file before its SQLite commit.
+                    if e.kind() != std::io::ErrorKind::NotFound || !dir.join(to.rel()).is_file() { return Err(e.into()); }
                 }
-                del.execute(params![folder, uid])?;
+                file = Some(to.rel());
             }
-        }
-        tx.commit()?;
-        Ok(())
+            self.db.execute("UPDATE messages SET flags = ?2, file = ?3 WHERE id = ?1", params![id, new, file])?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_uids(&self, folder: i64, uids: &[u32]) -> Result<()> {
+        let dir = self.dir(folder)?;
+        self.transaction(|_| {
+            {
+                let mut get = self.db.prepare_cached("SELECT file FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
+                let mut del = self.db.prepare_cached("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
+                for uid in uids {
+                    if let Some(Some(file)) = get.query_row(params![folder, uid], |r| r.get::<_, Option<String>>(0)).optional()? {
+                        let _ = std::fs::remove_file(dir.join(file));
+                    }
+                    del.execute(params![folder, uid])?;
+                }
+            }
+            Ok(())
+        })
     }
 
 
-    /// Messages in the body window that still need downloading, newest first.
-    pub fn missing_bodies(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize) -> Result<Vec<(u32, u32)>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT uid, size FROM messages
-             WHERE folder_id = ?1 AND body_state = 0 AND received >= ?2 AND size <= ?3
-             ORDER BY received DESC LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(
-            params![folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    /// Count retries even during backoff. Exhausted partials retain their readable copy.
+    pub(crate) fn body_count(&self, folder: i64, since: Option<i64>, max_size: u64, partial: bool) -> Result<usize> {
+        let sql = if partial {
+            concat!("SELECT count(*) ", body_window!(partial), " AND coalesce(r.attempts,0)<?4")
+        } else {
+            concat!("SELECT count(*) FROM messages m WHERE ", body_window!(missing))
+        };
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let values = [folder, since.unwrap_or(i64::MIN), max_size as i64, MAX_BODY_ATTEMPTS as i64];
+        let count = stmt.parameter_count();
+        Ok(stmt.query_row(rusqlite::params_from_iter(&values[..count]), |r| r.get::<_, i64>(0))?.try_into()?)
     }
 
-    // Retain the readable partial file and its state until a whole message
-    // replaces it. Keep these queries separate to use the partial indexes.
-    pub(crate) fn partial_downloads(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize) -> Result<Vec<(u32, i64, u32)>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT m.uid, m.id, m.size FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
-             WHERE m.folder_id=?1 AND m.body_state=3 AND m.received>=?2 AND m.size<=?3
-               AND (r.retry_at IS NULL OR (r.retry_at<=unixepoch() AND r.attempts<?5))
-             ORDER BY m.received DESC LIMIT ?4")?;
-        Ok(stmt.query_map(params![folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64, MAX_BODY_ATTEMPTS],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Includes temporary download failures, which still need an offline copy.
-    pub(crate) fn pending_body_count(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<usize> {
-        let mut query = self.db.prepare_cached(
-            "SELECT count(*) FROM messages WHERE folder_id=?1 AND body_state=0 AND received>=?2 AND size<=?3"
-        )?;
-        let count: i64 = query.query_row(params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| row.get(0))?;
-        Ok(count.try_into()?)
-    }
-
-    pub(crate) fn partial_body_count(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<usize> {
-        let count: i64 = self.db.query_row(
-            "SELECT count(*) FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
-             WHERE m.folder_id=?1 AND m.body_state=3 AND m.received>=?2 AND m.size<=?3 AND coalesce(r.attempts,0)<?4",
-            params![folder, since.unwrap_or(i64::MIN), max_size as i64, MAX_BODY_ATTEMPTS], |row| row.get(0))?;
-        Ok(count.try_into()?)
-    }
-
-    pub(crate) fn pending_downloads(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize) -> Result<Vec<(u32, i64)>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT m.uid, m.id FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
-             WHERE m.folder_id=?1 AND m.body_state=0 AND m.received>=?2 AND m.size<=?3
-               AND (r.retry_at IS NULL OR r.retry_at<=unixepoch())
-             ORDER BY m.received DESC LIMIT ?4")?;
-        Ok(stmt.query_map(params![folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64],
-            |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    /// Keep literal states so SQLite can select the corresponding partial index.
+    pub(crate) fn downloads_due(&self, folder: i64, since: Option<i64>, max_size: u64, limit: usize, partial: bool) -> Result<Vec<(u32, i64, u32)>> {
+        let sql = if partial {
+            concat!("SELECT m.uid,m.id,m.size ", body_window!(partial),
+                " AND (r.retry_at IS NULL OR (r.retry_at<=unixepoch() AND r.attempts<?5)) ORDER BY m.received DESC LIMIT ?4")
+        } else {
+            concat!("SELECT m.uid,m.id,m.size ", body_window!(join), body_window!(missing),
+                " AND (r.retry_at IS NULL OR r.retry_at<=unixepoch()) ORDER BY m.received DESC LIMIT ?4")
+        };
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let values = [folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64, MAX_BODY_ATTEMPTS as i64];
+        let count = stmt.parameter_count();
+        Ok(stmt.query_map(rusqlite::params_from_iter(&values[..count]),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// A mailbox update may remove an in-flight message and reuse its folder UID.
@@ -1750,66 +1727,65 @@ impl Store {
     }
 
     fn store_message(&self, folder: i64, uid: u32, raw: &[u8], partial: bool) -> Result<()> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.store_message(folder, uid, raw, partial));
-        }
-        let Some((id, date, flags, old_file, first_download)) = self
-            .db
-            .query_row(
-                "SELECT id, date, flags, file,
-                        body_state IN (0, 2) AND file IS NULL AND sha256 IS NULL AND partial_sha256 IS NULL
-                 FROM messages WHERE folder_id = ?1 AND uid = ?2",
-                params![folder, uid],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)),
-            )
-            .optional()?
-        else {
-            return Ok(());
-        };
-        let index = if first_download { TextIndex::Headers } else { TextIndex::ReplaceBody };
-        if partial {
+        self.transaction(|_| {
+            let Some((id, date, flags, old_file, first_download)) = self
+                .db
+                .query_row(
+                    "SELECT id, date, flags, file,
+                            body_state IN (0, 2) AND file IS NULL AND sha256 IS NULL AND partial_sha256 IS NULL
+                     FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                    params![folder, uid],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, u8>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)),
+                )
+                .optional()?
+            else {
+                return Ok(());
+            };
+            let index = if first_download { TextIndex::Headers } else { TextIndex::ReplaceBody };
+            if partial {
+                let sha = sha_hex(raw);
+                let entry = maildir::new_entry(date, &sha, uid, flags);
+                let dir = self.dir(folder)?;
+                lock(&self.downloads).expect_file(&self.db, folder, &dir, id, None, &entry);
+                maildir::deliver_download(&dir, &entry, raw, None)?;
+                if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
+                    let _ = std::fs::remove_file(dir.join(old));
+                }
+                self.db.execute(
+                    "UPDATE messages SET file = ?2, sha256 = NULL, partial_sha256 = ?3, body_state = 3 WHERE id = ?1",
+                    params![id, entry.rel(), sha],
+                )?;
+                return self.index_download(id, raw, index);
+            }
             let sha = sha_hex(raw);
-            let entry = maildir::new_entry(date, &sha, uid, flags);
             let dir = self.dir(folder)?;
-            self.downloads.lock().unwrap().expect_file(&self.db, folder, &dir, id, None, &entry);
-            maildir::deliver_download(&dir, &entry, raw, None)?;
+
+            // Reuse an identical local delivery if another client already stored it.
+            let pending: Option<(i64, String)> = self
+                .db
+                .query_row(
+                    "SELECT id, file FROM pending WHERE folder_id = ?1 AND sha256 = ?2 AND moved_from IS NULL LIMIT 1",
+                    params![folder, sha],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((pid, file)) = pending {
+                return self.adopt(folder, id, uid, pid, &file);
+            }
+
+            let entry = maildir::new_entry(date, &sha, uid, flags);
+            let twin = self.same_content(&sha)?;
+            lock(&self.downloads).expect_file(&self.db, folder, &dir, id, None, &entry);
+            maildir::deliver_download(&dir, &entry, raw, twin.as_deref())?;
             if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
                 let _ = std::fs::remove_file(dir.join(old));
             }
             self.db.execute(
-                "UPDATE messages SET file = ?2, sha256 = NULL, partial_sha256 = ?3, body_state = 3 WHERE id = ?1",
+                "UPDATE messages SET file = ?2, sha256 = ?3, partial_sha256 = NULL, body_state = 1 WHERE id = ?1",
                 params![id, entry.rel(), sha],
             )?;
-            return self.index_download(id, raw, index);
-        }
-        let sha = sha_hex(raw);
-        let dir = self.dir(folder)?;
-
-        // Reuse an identical local delivery if another client already stored it.
-        let pending: Option<(i64, String)> = self
-            .db
-            .query_row(
-                "SELECT id, file FROM pending WHERE folder_id = ?1 AND sha256 = ?2 AND moved_from IS NULL LIMIT 1",
-                params![folder, sha],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((pid, file)) = pending {
-            return self.adopt(folder, id, uid, pid, &file);
-        }
-
-        let entry = maildir::new_entry(date, &sha, uid, flags);
-        let twin = self.same_content(&sha)?;
-        self.downloads.lock().unwrap().expect_file(&self.db, folder, &dir, id, None, &entry);
-        maildir::deliver_download(&dir, &entry, raw, twin.as_deref())?;
-        if let Some(old) = old_file.filter(|o| *o != entry.rel()) {
-            let _ = std::fs::remove_file(dir.join(old));
-        }
-        self.db.execute(
-            "UPDATE messages SET file = ?2, sha256 = ?3, partial_sha256 = NULL, body_state = 1 WHERE id = ?1",
-            params![id, entry.rel(), sha],
-        )?;
-        self.index_download(id, raw, index)
+            self.index_download(id, raw, index)
+        })
     }
 
     /// Path of an existing local file with this content (for hard links).
@@ -1980,10 +1956,21 @@ impl Store {
         }
     }
 
-    /// Run `f` in one write transaction (much faster for batches than a
-    /// transaction per statement).
+    /// Join the caller's transaction. Only the outer owner commits, flushes
+    /// the calendar index and dispatches effects. Propagate nested errors.
+    /// A deferred scanner snapshot owns its own commit and cannot dispatch these effects.
     pub fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        struct Depth<'a>(&'a std::cell::Cell<u32>);
+        impl Drop for Depth<'_> {
+            fn drop(&mut self) { self.0.set(self.0.get() - 1); }
+        }
+        let depth = self.write_depth.get();
+        self.write_depth.set(depth + 1);
+        let _guard = Depth(&self.write_depth);
+        if depth > 0 { return f(self); }
+        anyhow::ensure!(self.db.is_autocommit(), "Cannot join an independent SQLite snapshot");
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        self.scan_changed.set(false);
         self.calendar_changed.set(false);
         self.incoming.borrow_mut().clear();
         let value = f(self)?;
@@ -1993,15 +1980,21 @@ impl Store {
         tx.commit()?;
         if !self.incoming.borrow().is_empty() {
             let mut ids = self.incoming.borrow_mut();
-            if let Some(tx) = &self.downloads.lock().unwrap().incoming {
+            if let Some(tx) = &lock(&self.downloads).incoming {
                 for id in ids.drain(..) { let _ = tx.send(id); }
             }
             ids.clear();
         }
+        if self.scan_changed.replace(false) { self.signal(Self::SCAN_SIGNAL); }
         if self.calendar_changed.replace(false) {
             self.signal(Self::CALENDAR_SIGNAL);
         }
         Ok(value)
+    }
+
+    /// A deferred snapshot takes no writer lock until a scanner applies edits.
+    fn snapshot(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self.db.unchecked_transaction()?)
     }
 
     /// Make all Maildir writes so far durable (call once per batch).
@@ -2110,12 +2103,11 @@ impl Store {
     /// Return changes and the new cursor. An expired cursor or oversized result requires a full
     /// reload.
     pub fn changes_since(&self, seq: i64, limit: usize) -> Result<Option<(i64, Vec<i64>)>> {
-        let oldest: Option<i64> = self.db.query_row("SELECT MIN(seq) FROM changes", [], |r| r.get(0))?;
         let newest = self.change_seq()?;
         if newest == seq {
             return Ok(Some((seq, vec![])));
         }
-        if oldest.is_none_or(|o| o > seq + 1) || newest - seq > limit as i64 * 4 {
+        if !crate::store::changes_cover(&self.db, seq)? || newest - seq > limit as i64 * 4 {
             return Ok(None);
         }
         let mut st = self.db.prepare("SELECT DISTINCT message FROM changes WHERE seq > ?1 AND seq <= ?2")?;
@@ -2304,13 +2296,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(fid) = fid else { return Ok(None) };
-        let dir = self.dir(fid)?;
-        let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::compose::random_hex(8)?);
-        let e = Entry { sub: "new", suffix: "", base, info: String::new() }.with_flags(flags);
-        let path = maildir::deliver(&dir, &e, raw, None)?;
-        self.flush()?;
-        Ok(Some(path))
+        fid.map(|fid| self.deliver_new(fid, raw, flags)).transpose()
     }
 
     /// Create a local copy in the named folder and let sync upload it.
@@ -2320,6 +2306,10 @@ impl Store {
             .query_row("SELECT id FROM folders WHERE account = ?1 AND name = ?2 AND selectable = 1", params![account, folder], |r| r.get(0))
             .optional()?
             .with_context(|| format!("no folder {folder} in {account}"))?;
+        self.deliver_new(fid, raw, flags)
+    }
+
+    fn deliver_new(&self, fid: i64, raw: &[u8], flags: u8) -> Result<PathBuf> {
         let dir = self.dir(fid)?;
         let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::compose::random_hex(8)?);
         let e = Entry { sub: "new", suffix: "", base, info: String::new() }.with_flags(flags);
@@ -2350,29 +2340,28 @@ impl Store {
     /// Forget the exact storage key. A display name can be reused, and a
     /// disabled account still owns its data. Never infer removal from absence.
     pub(crate) fn forget_account(&self, account: &str) -> Result<()> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.forget_account(account));
-        }
-        anyhow::ensure!(!matches!(account, crate::config::LOCAL_PIM | crate::calendar::SUBSCRIPTIONS),
-            "Cannot remove shared local collections as an account");
-        // Preserve other accounts' drafts, even when replying to this account.
-        self.db.execute("DELETE FROM outbox WHERE account=?1", [account])?;
-        self.db.execute("UPDATE outbox SET parent_account=NULL,parent_digest=NULL WHERE parent_account=?1", [account])?;
-        self.db.execute("UPDATE outbox SET answer_account=NULL,answer_folder=NULL,answer_id=NULL WHERE answer_account=?1", [account])?;
-        self.db.execute("DELETE FROM message_marks WHERE account=?1", [account])?;
-        self.db.execute("DELETE FROM sent_actions WHERE source_account=?1 OR sent_account=?1", [account])?;
-        self.db.execute("DELETE FROM spam_training WHERE account=?1", [account])?;
-        self.db.execute("DELETE FROM spam_feedback WHERE account=?1", [account])?;
-        self.db.execute("DELETE FROM applied WHERE file IN (SELECT file FROM invite_sources WHERE account=?1)", [account])?;
-        self.db.execute("DELETE FROM invite_sources WHERE account=?1", [account])?;
-        self.db.execute("DELETE FROM calendar_log WHERE account=?1", [account])?;
-        self.drop_books(account, &[])?;
-        self.drop_calendars(account, &[])?;
-        // Foreign keys remove messages, checks, attachments, pending work and
-        // remote IDs. The messages_fts_delete trigger clears both search indexes.
-        self.db.execute("DELETE FROM folders WHERE account=?1", [account])?;
-        self.db.execute("DELETE FROM account_state WHERE account=?1", [account])?;
-        Ok(())
+        self.transaction(|_| {
+            anyhow::ensure!(!matches!(account, crate::config::LOCAL_PIM | crate::calendar::SUBSCRIPTIONS),
+                "Cannot remove shared local collections as an account");
+            // Preserve other accounts' drafts, even when replying to this account.
+            self.db.execute("DELETE FROM outbox WHERE account=?1", [account])?;
+            self.db.execute("UPDATE outbox SET parent_account=NULL,parent_digest=NULL WHERE parent_account=?1", [account])?;
+            self.db.execute("UPDATE outbox SET answer_account=NULL,answer_folder=NULL,answer_id=NULL WHERE answer_account=?1", [account])?;
+            self.db.execute("DELETE FROM message_marks WHERE account=?1", [account])?;
+            self.db.execute("DELETE FROM sent_actions WHERE source_account=?1 OR sent_account=?1", [account])?;
+            self.db.execute("DELETE FROM spam_training WHERE account=?1", [account])?;
+            self.db.execute("DELETE FROM spam_feedback WHERE account=?1", [account])?;
+            self.db.execute("DELETE FROM applied WHERE file IN (SELECT file FROM invite_sources WHERE account=?1)", [account])?;
+            self.db.execute("DELETE FROM invite_sources WHERE account=?1", [account])?;
+            self.db.execute("DELETE FROM calendar_log WHERE account=?1", [account])?;
+            self.drop_books(account, &[])?;
+            self.drop_calendars(account, &[])?;
+            // Foreign keys remove messages, checks, attachments, pending work and
+            // remote IDs. The messages_fts_delete trigger clears both search indexes.
+            self.db.execute("DELETE FROM folders WHERE account=?1", [account])?;
+            self.db.execute("DELETE FROM account_state WHERE account=?1", [account])?;
+            Ok(())
+        })
     }
 
     /// A Graph cursor and its local UIDs belong to one mailbox transport.
@@ -2547,8 +2536,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )?;
         if let (Some(file), Some(sha)) = (file, sha) {
-            let (sub, name) = file.split_once('/').unwrap_or(("cur", &file));
-            let e = Entry::parse(if sub == "new" { "new" } else { "cur" }, name);
+            let e = Entry::from_rel(&file);
             // The destination folder assigns its own UID.
             let base = match e.base.find(",U=") {
                 Some(i) => e.base[..i].to_string(),
@@ -2732,16 +2720,16 @@ impl Store {
     }
 
     fn save_scan(&self, id: i64, digest: &str, signature: Option<&str>, details: Option<&str>) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute("INSERT OR REPLACE INTO malware_scans(digest,signature,detections) VALUES(?1,?2,?3)", params![digest,signature,details])?;
-        if id > 0 {
-            tx.execute("INSERT INTO filters(message,virus) SELECT id,?2 FROM messages WHERE id=?1
-                        ON CONFLICT(message) DO UPDATE SET virus=excluded.virus", params![id, signature])?;
-        }
-        tx.execute("DELETE FROM checks WHERE message=?1 OR message IN (SELECT id FROM messages WHERE sha256=?2)", params![id, digest])?;
-        tx.commit()?;
-        self.signal(Self::SCAN_SIGNAL);
-        Ok(())
+        self.transaction(|_| {
+            self.db.execute("INSERT OR REPLACE INTO malware_scans(digest,signature,detections) VALUES(?1,?2,?3)", params![digest,signature,details])?;
+            if id > 0 {
+                self.db.execute("INSERT INTO filters(message,virus) SELECT id,?2 FROM messages WHERE id=?1
+                            ON CONFLICT(message) DO UPDATE SET virus=excluded.virus", params![id, signature])?;
+            }
+            self.db.execute("DELETE FROM checks WHERE message=?1 OR message IN (SELECT id FROM messages WHERE sha256=?2)", params![id, digest])?;
+            self.scan_changed.set(true);
+            Ok(())
+        })
     }
 
     // The complete-body predicate matches messages_local_received. Keep the
@@ -2770,18 +2758,18 @@ impl Store {
     }
 
     pub fn save_filtered(&self, id: i64, spam: Option<(&str, f64)>, virus: Option<&str>) -> Result<()> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
-        let explicit: Option<bool> = self.db.query_row("SELECT v.spam FROM messages m JOIN folders f ON f.id=m.folder_id
-            JOIN spam_feedback v ON v.account=f.account AND v.digest=coalesce(m.sha256,m.partial_sha256) WHERE m.id=?1", [id], |r| r.get(0)).optional()?;
-        self.db.execute(
-            "INSERT INTO filters (message, spam, spamicity, virus, scanned) VALUES (?1, ?2, ?3, ?4, 1)
-             ON CONFLICT (message) DO UPDATE SET spam = ?2, spamicity = ?3, virus = coalesce(?4, filters.virus), scanned = 1",
-            params![id, explicit.map(|v| if v { "S" } else { "H" }).or(spam.map(|s| s.0)), spam.filter(|_| explicit.is_none()).map(|s| s.1), virus],
-        )?;
-        // Cached message checks incorporate local scan verdicts.
-        self.db.execute("DELETE FROM checks WHERE message = ?1", [id])?;
-        tx.commit()?;
-        Ok(())
+        self.transaction(|_| {
+            let explicit: Option<bool> = self.db.query_row(concat!("SELECT v.spam FROM messages m JOIN folders f ON f.id=m.folder_id
+                JOIN spam_feedback v ON v.account=f.account AND v.digest=", message_digest!(), " WHERE m.id=?1"), [id], |r| r.get(0)).optional()?;
+            self.db.execute(
+                "INSERT INTO filters (message, spam, spamicity, virus, scanned) VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT (message) DO UPDATE SET spam = ?2, spamicity = ?3, virus = coalesce(?4, filters.virus), scanned = 1",
+                params![id, explicit.map(|v| if v { "S" } else { "H" }).or(spam.map(|s| s.0)), spam.filter(|_| explicit.is_none()).map(|s| s.1), virus],
+            )?;
+            // Cached message checks incorporate local scan verdicts.
+            self.db.execute("DELETE FROM checks WHERE message = ?1", [id])?;
+            Ok(())
+        })
     }
 
     /// (spam verdict, spamicity, virus) for a message, if it was filtered.
@@ -2803,16 +2791,16 @@ impl Store {
         // so start that branch from the small feedback table and look up copies
         // by digest. Only one branch can select a given message.
         let mut stmt = self.db.prepare(
-            "SELECT m.id, f.special IS 'junk', x.trained, m.received
+            concat!("SELECT m.id, f.special IS 'junk', x.trained, m.received
              FROM messages m JOIN folders f ON f.id=m.folder_id
              LEFT JOIN filters x ON x.message=m.id
-             LEFT JOIN spam_feedback v ON v.account=f.account AND v.digest=coalesce(m.sha256,m.partial_sha256)
+             LEFT JOIN spam_feedback v ON v.account=f.account AND v.digest=", message_digest!(), "
              WHERE m.body_state IN (1, 3) AND m.received >= ?1
                AND (f.special = 'junk' OR (m.flags & 1 != 0 AND m.received < ?2
                     AND coalesce(f.special, '') NOT IN ('trash', 'drafts', 'sent')))
                AND x.trained IS NOT (f.special IS 'junk')
                AND v.spam IS NULL
-               AND NOT EXISTS (SELECT 1 FROM spam_training t WHERE t.account=f.account AND t.digest=coalesce(m.sha256,m.partial_sha256)
+               AND NOT EXISTS (SELECT 1 FROM spam_training t WHERE t.account=f.account AND t.digest=", message_digest!(), "
                   AND (t.claimed>unixepoch()-3600 OR t.retry_at>unixepoch()))
              UNION ALL
              SELECT m.id, v.spam, coalesce(v.trained,x.trained), m.received
@@ -2824,7 +2812,7 @@ impl Store {
                AND coalesce(v.trained,x.trained) IS NOT v.spam
                AND NOT EXISTS (SELECT 1 FROM spam_training t WHERE t.account=v.account AND t.digest=v.digest
                   AND (t.claimed>unixepoch()-3600 OR t.retry_at>unixepoch()))
-             ORDER BY received DESC LIMIT ?3",
+             ORDER BY received DESC LIMIT ?3"),
         )?;
         let two_days_ago = jiff::Timestamp::now().as_second() - 2 * 86_400;
         let rows = stmt.query_map(params![since, two_days_ago, limit as i64], |r| {
@@ -2840,17 +2828,17 @@ impl Store {
     }
 
     pub fn record_spam_verdict(&self, id: i64, spam: bool) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute("INSERT INTO filters(message,spam,spamicity,scanned) VALUES(?1,?2,NULL,1)
-                    ON CONFLICT(message) DO UPDATE SET spam=excluded.spam,spamicity=NULL,scanned=1", params![id, if spam { "S" } else { "H" }])?;
-        tx.execute("INSERT INTO spam_feedback(account,digest,spam,trained)
-                    SELECT f.account,coalesce(m.sha256,m.partial_sha256),?2,x.trained FROM messages m
-                    JOIN folders f ON f.id=m.folder_id JOIN filters x ON x.message=m.id
-                    WHERE m.id=?1 AND coalesce(m.sha256,m.partial_sha256) IS NOT NULL
-                    ON CONFLICT(account,digest) DO UPDATE SET spam=excluded.spam", params![id, spam])?;
-        tx.execute("DELETE FROM checks WHERE message=?1", [id])?;
-        tx.commit()?;
-        Ok(())
+        self.transaction(|_| {
+            self.db.execute("INSERT INTO filters(message,spam,spamicity,scanned) VALUES(?1,?2,NULL,1)
+                        ON CONFLICT(message) DO UPDATE SET spam=excluded.spam,spamicity=NULL,scanned=1", params![id, if spam { "S" } else { "H" }])?;
+            self.db.execute(concat!("INSERT INTO spam_feedback(account,digest,spam,trained)
+                        SELECT f.account,", message_digest!(), ",?2,x.trained FROM messages m
+                        JOIN folders f ON f.id=m.folder_id JOIN filters x ON x.message=m.id
+                        WHERE m.id=?1 AND ", message_digest!(), " IS NOT NULL
+                        ON CONFLICT(account,digest) DO UPDATE SET spam=excluded.spam"), params![id, spam])?;
+            self.db.execute("DELETE FROM checks WHERE message=?1", [id])?;
+            Ok(())
+        })
     }
 
     // A crashed trainer's lease expires after an hour. Bogofilter can't commit
@@ -2861,15 +2849,15 @@ impl Store {
         let job = self.transaction(|s| {
             let Some(file) = s.file_path(id)? else { return Ok(None) };
             let claimed = s.db.execute(
-                "INSERT INTO spam_training(account,digest,owner,claimed)
-                 SELECT f.account,coalesce(m.sha256,m.partial_sha256),?3,unixepoch()
+                concat!("INSERT INTO spam_training(account,digest,owner,claimed)
+                 SELECT f.account,", message_digest!(), ",?3,unixepoch()
                  FROM messages m JOIN folders f ON f.id=m.folder_id
                  LEFT JOIN filters x ON x.message=m.id
-                 LEFT JOIN spam_feedback v ON v.account=f.account AND v.digest=coalesce(m.sha256,m.partial_sha256)
-                 WHERE m.id=?1 AND coalesce(m.sha256,m.partial_sha256) IS NOT NULL
+                 LEFT JOIN spam_feedback v ON v.account=f.account AND v.digest=", message_digest!(), "
+                 WHERE m.id=?1 AND ", message_digest!(), " IS NOT NULL
                    AND coalesce(v.spam,f.special IS 'junk')=?2 AND coalesce(v.trained,x.trained) IS NOT ?2
                  ON CONFLICT(account,digest) DO UPDATE SET claimed=unixepoch(),owner=?3
-                   WHERE (claimed IS NULL OR claimed<=unixepoch()-3600) AND retry_at<=unixepoch()",
+                   WHERE (claimed IS NULL OR claimed<=unixepoch()-3600) AND retry_at<=unixepoch()"),
                 params![id,spam,owner])?;
             if claimed == 0 { return Ok(None); }
             let (account,digest,before): (String,String,Option<bool>) = s.db.query_row(
@@ -2893,9 +2881,9 @@ impl Store {
                 // A concurrent correction changes spam, never the target actually trained.
                 s.db.execute("UPDATE spam_feedback SET trained=?3 WHERE account=?1 AND digest=?2",
                              params![account,digest,spam])?;
-                s.db.execute("INSERT INTO filters(message,trained) SELECT m.id,?2 FROM messages m
-                    JOIN folders f ON f.id=m.folder_id WHERE m.id=?1 AND f.account=?3 AND coalesce(m.sha256,m.partial_sha256)=?4
-                    ON CONFLICT(message) DO UPDATE SET trained=excluded.trained", params![id,spam,account,digest])?;
+                s.db.execute(concat!("INSERT INTO filters(message,trained) SELECT m.id,?2 FROM messages m
+                    JOIN folders f ON f.id=m.folder_id WHERE m.id=?1 AND f.account=?3 AND ", message_digest!(), "=?4
+                    ON CONFLICT(message) DO UPDATE SET trained=excluded.trained"), params![id,spam,account,digest])?;
             }
             Ok(result.is_err())
         })
@@ -2957,15 +2945,7 @@ impl Store {
         {
             return *schedule;
         }
-        let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
-        let mut headers = Vec::new();
-        loop {
-            let start = headers.len();
-            if reader.read_until(b'\n', &mut headers).ok()? == 0 || matches!(&headers[start..], b"\r\n" | b"\n") {
-                break;
-            }
-        }
-        let schedule = draft_schedule(&headers);
+        let schedule = header_backfill::read_header(path).ok()?.as_deref().and_then(draft_schedule);
         if let Some(hash) = hash {
             self.draft_schedules.borrow_mut().insert(hash, schedule);
         }
@@ -2977,12 +2957,7 @@ impl Store {
             .query_row([id], |r| self.read_row(r)).optional()?)
     }
 
-    const ROW_SELECT: &str = concat!("SELECT m.id, m.folder_id, m.date, m.sender, m.subject, m.flags, m.body_state IN (1, 3), m.message_id, m.refs,
-                        (SELECT level FROM checks c WHERE c.message = m.id),
-                        (SELECT new_sender FROM checks c WHERE c.message = m.id),
-                        EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
-                        CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!(), "
-                 FROM messages m JOIN folders f ON f.id = m.folder_id");
+    const ROW_SELECT: &str = concat!(row_select!(), " FROM messages m JOIN folders f ON f.id = m.folder_id");
 
     pub fn sender_addr(&self, id: i64) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT sender_addr FROM messages WHERE id = ?1", [id], |r| r.get(0)).optional()?)
@@ -3279,11 +3254,11 @@ impl Store {
     /// Cached events and tasks, optionally filtered by calendar.
     pub fn events(&self, calendar: Option<i64>) -> Result<Vec<ObjectRow>> {
         let mut events = Vec::new();
-        self.visit_events(calendar, |row| events.push(row))?;
+        self.visit_events(calendar, |row| { events.push(row); Ok(()) })?;
         Ok(events)
     }
 
-    pub(crate) fn visit_events(&self, calendar: Option<i64>, mut visit: impl FnMut(ObjectRow)) -> Result<()> {
+    pub(crate) fn visit_events(&self, calendar: Option<i64>, mut visit: impl FnMut(ObjectRow) -> Result<()>) -> Result<()> {
         let sql = if calendar.is_some() {
             "SELECT id, calendar, url, etag, data, graph_versions FROM events WHERE calendar = ?1"
         } else {
@@ -3291,7 +3266,7 @@ impl Store {
         };
         let mut stmt = self.db.prepare(sql)?;
         for row in stmt.query_map(rusqlite::params_from_iter(calendar), ObjectRow::read)? {
-            visit(row?);
+            visit(row?)?;
         }
         Ok(())
     }
@@ -3301,16 +3276,15 @@ impl Store {
     }
 
     pub(crate) fn put_versioned_event(&self, calendar: i64, url: &str, etag: &str, data: &str, versions: Option<&str>) -> Result<()> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.put_versioned_event(calendar, url, etag, data, versions));
-        }
-        self.db.execute(
-            "INSERT INTO events (calendar, url, etag, data, graph_versions, seen) VALUES (?1, ?2, ?3, ?4, ?5, (SELECT listing_gen FROM calendars WHERE id=?1))
-             ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, graph_versions=excluded.graph_versions, seen=excluded.seen",
-            params![calendar, url, etag, data, versions],
-        )?;
-        self.events_changed();
-        Ok(())
+        self.transaction(|_| {
+            self.db.execute(
+                "INSERT INTO events (calendar, url, etag, data, graph_versions, seen) VALUES (?1, ?2, ?3, ?4, ?5, (SELECT listing_gen FROM calendars WHERE id=?1))
+                 ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, graph_versions=excluded.graph_versions, seen=excluded.seen",
+                params![calendar, url, etag, data, versions],
+            )?;
+            self.events_changed();
+            Ok(())
+        })
     }
 
     /// Stream the cached originals and projections for one JMAP account.
@@ -3338,32 +3312,30 @@ impl Store {
     }
 
     pub(crate) fn update_jmap_projections(&self, projections: &[(i64, String, String)]) -> Result<usize> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.update_jmap_projections(projections));
-        }
-        if projections.is_empty() {
-            return Ok(0);
-        }
-        let mut update = self.db.prepare("UPDATE events SET data=?3 WHERE id=?1 AND etag=?2")?;
-        for (id, etag, data) in projections {
-            anyhow::ensure!(update.execute(params![id, etag, data])? == 1, "Calendar event changed during refresh; retry");
-        }
-        self.events_changed();
-        Ok(projections.len())
+        self.transaction(|_| {
+            if projections.is_empty() {
+                return Ok(0);
+            }
+            let mut update = self.db.prepare("UPDATE events SET data=?3 WHERE id=?1 AND etag=?2")?;
+            for (id, etag, data) in projections {
+                anyhow::ensure!(update.execute(params![id, etag, data])? == 1, "Calendar event changed during refresh; retry");
+            }
+            self.events_changed();
+            Ok(projections.len())
+        })
     }
 
     pub(crate) fn put_jmap_event(&self, calendar: i64, url: &str, etag: &str, data: &str, raw: &str) -> Result<usize> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.put_jmap_event(calendar, url, etag, data, raw));
-        }
-        let changed = self.db.execute(
-            "INSERT INTO events (calendar, url, etag, data, jmap_json) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, jmap_json=excluded.jmap_json
-             WHERE events.etag != excluded.etag OR events.jmap_json IS NOT excluded.jmap_json OR events.data != excluded.data",
-            params![calendar, url, etag, data, raw],
-        )?;
-        if changed > 0 { self.events_changed(); }
-        Ok(changed)
+        self.transaction(|_| {
+            let changed = self.db.execute(
+                "INSERT INTO events (calendar, url, etag, data, jmap_json) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, jmap_json=excluded.jmap_json
+                 WHERE events.etag != excluded.etag OR events.jmap_json IS NOT excluded.jmap_json OR events.data != excluded.data",
+                params![calendar, url, etag, data, raw],
+            )?;
+            if changed > 0 { self.events_changed(); }
+            Ok(changed)
+        })
     }
 
     /// Report whether the event existed before removal.
@@ -3518,9 +3490,7 @@ impl Store {
     pub fn list(&self, folders: &[i64]) -> Result<Vec<Row>> {
         let mut out = Vec::new();
         let mut stmt = self.db.prepare_cached(
-            concat!("SELECT m.id, m.folder_id, m.date, m.sender, m.subject, m.flags, m.body_state IN (1, 3), m.message_id, m.refs,
-                    c.level, c.new_sender, EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
-                    CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!(), "
+            concat!(row_select!("c.level, c.new_sender"), "
              FROM messages m JOIN folders f ON f.id = m.folder_id LEFT JOIN checks c ON c.message = m.id WHERE m.folder_id = ?1 ORDER BY m.date DESC"),
         )?;
         for f in folders {
@@ -3553,11 +3523,7 @@ impl Store {
             q.conditions.push(("m.folder_id IN (SELECT value FROM json_each(?))".into(), vec![serde_json::to_string(folders)?]));
         }
         let (sql, mut params) = q.sql(
-            concat!("SELECT m.id, m.folder_id, m.date, m.sender, m.subject, m.flags, m.body_state IN (1, 3), m.message_id, m.refs,
-                    (SELECT level FROM checks c WHERE c.message = m.id),
-                    (SELECT new_sender FROM checks c WHERE c.message = m.id),
-                    EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
-                    CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!()),
+            row_select!(),
             ids.map(<[i64]>::len),
             self.has_body_index(&q)?,
         );
@@ -3656,13 +3622,35 @@ fn check_schema(db: &Connection, allow_empty: bool) -> Result<i64> {
 
 /// A concurrent process may have initialized the database since the first
 /// check. Publish a new version only after all tables and indexes are ready.
+fn schema_current(db: &Connection) -> Result<bool> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='meta')", [], |r| r.get::<_, bool>(0))? {
+        return Ok(false);
+    }
+    // Also invalidate after DDL by an older binary or an external repair.
+    Ok(db.query_row("SELECT value FROM meta WHERE key='schema_revision'", [], |r| r.get::<_, String>(0)).optional()?
+        == Some(format!("{SCHEMA_REVISION}:{}", db.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))?)))
+}
+
 fn initialize_schema(db: &mut Connection) -> Result<()> {
+    register_functions(db)?;
+    let read = db.transaction()?;
+    if schema_current(&read)? {
+        verify::ensure_published(&read)?;
+        return Ok(read.commit()?);
+    }
+    read.commit()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version = check_schema(&tx, true)?;
+    if schema_current(&tx)? {
+        verify::ensure_published(&tx)?;
+        return Ok(tx.commit()?);
+    }
     tx.execute_batch(SCHEMA)?;
     verify::ensure_published(&tx)?;
     update_schema(&tx)?;
     tx.execute_batch(outbox::SCHEMA)?;
+    let cookie: i64 = tx.pragma_query_value(None, "schema_version", |r| r.get(0))?;
+    tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_revision',?1)", [format!("{SCHEMA_REVISION}:{cookie}")])?;
     if version == 0 {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -3956,7 +3944,7 @@ fn update_schema(db: &Connection) -> Result<()> {
     )?;
     db.execute_batch(include_str!("store/sync_work.sql"))?;
     // Old builds could miss a local delivery or rename within one filesystem tick.
-    once("rescan-local-archives", "UPDATE folders SET scan_mtime=0 WHERE substr(dir,1,1)='/' OR substr(dir,1,1)='\\' OR dir GLOB '[A-Za-z]:[\\/]*'")?;
+    once("rescan-local-archives", "UPDATE folders SET scan_mtime=0 WHERE is_local_dir(dir)")?;
     once(
         "seed-pending-checks",
         "INSERT INTO pending_checks SELECT m.id, m.date FROM messages m
@@ -3994,20 +3982,7 @@ pub fn list_date(sent: Option<i64>, received: Option<i64>) -> i64 {
 
 pub fn parse_header(uid: u32, raw: &[u8], internal_date: Option<i64>, size: u32, flags: u8) -> Header {
     let msg = MessageParser::default().parse_headers(raw);
-    let addr_list = |a: Option<&mail_parser::Address>| -> String {
-        a.map(|a| {
-            a.iter()
-                .map(|x| match (x.name(), x.address()) {
-                    (Some(n), Some(e)) => format!("{n} <{e}>"),
-                    (Some(n), None) => n.to_string(),
-                    (None, Some(e)) => e.to_string(),
-                    (None, None) => String::new(),
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
-    };
+    use thurn_render::address_list as addr_list;
     let refs = msg
         .as_ref()
         .map(|m| {
@@ -4090,7 +4065,7 @@ mod tests {
 
     #[test]
     fn bounded_selection_and_folder_read() -> Result<()> {
-        let (mut store, dir) = temp_store("bulk-read");
+        let (store, dir) = temp_store("bulk-read");
         let a = store.upsert_folder("test", "a", None, None, true)?;
         let b = store.upsert_folder("test", "b", None, None, true)?;
         store.insert_headers(a, &(1..=301).map(|uid| parse_header(uid, b"Subject: bulk\n\n", None, 1, 0)).collect::<Vec<_>>())?;
@@ -4123,7 +4098,7 @@ mod tests {
             Ok(s.folders()?.iter().map(|f| (f.total,f.unread)).collect())
         };
         assert_eq!(counts(&store)?, [(2,1),(0,0)]);
-        store.db.execute("DELETE FROM folder_counts", [])?;
+        store.db.execute_batch("DELETE FROM folder_counts; DELETE FROM meta WHERE key='schema_revision'")?;
         initialize_schema(&mut store.db)?;
         assert_eq!(counts(&store)?, [(2,1),(0,0)]);
         store.db.execute("UPDATE messages SET flags=1,folder_id=?1 WHERE uid=1", [b])?;
@@ -4328,7 +4303,7 @@ mod tests {
     #[test]
     fn local_marks_follow_copies_and_restore_current_server_priority() -> Result<()> {
         use browse::{Browse, SortKey};
-        let (mut store, dir) = temp_store("local-marks");
+        let (store, dir) = temp_store("local-marks");
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
         let inbox = store.upsert_folder("home", "INBOX", None, Some("inbox"), true)?;
         let archive = store.upsert_folder("home", "Archive", None, None, true)?;
@@ -4409,7 +4384,7 @@ mod tests {
     #[test]
     fn upgrade_change_log_preserves_cursor_and_distinguishes_reorders() -> Result<()> {
         use browse::{Browse, SortKey};
-        let (mut writer, dir) = temp_store("change-kinds");
+        let (writer, dir) = temp_store("change-kinds");
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
         let a = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         let b = writer.upsert_folder("a", "Archive", None, None, true)?;
@@ -4525,7 +4500,7 @@ mod tests {
         cfg("");
         let raw = msg(1, "Kept");
         {
-            let mut s = Store::open(&paths).unwrap();
+            let s = Store::open(&paths).unwrap();
             let f = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
             s.insert_headers(f, &[parse_header(1, &raw, None, raw.len() as u32, 0)]).unwrap();
             s.store_body(f, 1, &raw).unwrap();
@@ -4559,7 +4534,7 @@ mod tests {
 
     #[test]
     fn downloads_preserve_header_indexes_and_match_across_fields() -> Result<()> {
-        let (mut s, dir) = temp_store("fts-download");
+        let (s, dir) = temp_store("fts-download");
         let f = s.upsert_folder("test", "INBOX", None, None, true)?;
         let raw = msg(1, "Café minutes");
         s.insert_headers(f, &[parse_header(1, &raw, None, raw.len() as u32, 0)])?;
@@ -4616,7 +4591,7 @@ mod tests {
 
     #[test]
     fn copy_and_reindex() {
-        let (mut s, dir) = temp_store("copy");
+        let (s, dir) = temp_store("copy");
         let f = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
         s.upsert_folder("a", "Keep", Some("/"), None, true).unwrap();
         let raw = msg(3, "Copy me");
@@ -4660,7 +4635,7 @@ mod tests {
 
     #[test]
     fn maildir_index_search_and_invites() {
-        let (mut s, dir) = temp_store("basic");
+        let (s, dir) = temp_store("basic");
         let f = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
         let h = parse_header(7, INVITE, None, INVITE.len() as u32, 0);
         assert_eq!((h.sender.as_str(), h.subject.as_str()), ("Alice", "Board meeting"));
@@ -4984,7 +4959,7 @@ mod tests {
         drop(s);
         std::fs::remove_file(dir.join("thurn.db")).unwrap();
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut s = Store::open(&paths).unwrap();
+        let s = Store::open(&paths).unwrap();
         let f = s.upsert_folder("a", "INBOX", Some("/"), None, true).unwrap();
         // A scan before the first sync must recognize cached downloads.
         let c = s.scan("a").unwrap();
@@ -5328,7 +5303,7 @@ mod tests {
         drop(s);
         std::fs::remove_file(dir.join("thurn.db")).unwrap();
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut s = Store::open(&paths).unwrap();
+        let s = Store::open(&paths).unwrap();
         let f = s.upsert_folder("a", "INBOX", Some("/"), None, true).unwrap();
         s.insert_headers(f, &[parse_header(5, &raw, Some(1), raw.len() as u32, SEEN), parse_header(6, &raw, Some(1), raw.len() as u32, SEEN)])
             .unwrap();
@@ -5362,7 +5337,7 @@ mod tests {
 
     #[test]
     fn muted_threads_and_blocked_senders() {
-        let (mut s, dir) = temp_store("mute");
+        let (s, dir) = temp_store("mute");
         let inbox = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
         let mk = |uid: u32, id: &str, refs: &str, from: &str, received: i64| {
             let raw = format!("From: X <{from}>\r\nSubject: s\r\nMessage-ID: <{id}>\r\nReferences: {refs}\r\n\r\nhi\r\n");
@@ -5390,6 +5365,167 @@ mod tests {
         s.set_blocked("spam@bad.example", false).unwrap();
         assert!(s.blocked_in_inbox("a").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn followup_store() -> Result<(tempfile::TempDir, Store, i64)> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
+        let store = Store::open(&paths)?;
+        let f = store.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+        Ok((dir, store, f))
+    }
+
+    #[test]
+    fn transaction_effects_fire_for_header_insert() -> Result<()> {
+        let (dir, store, f) = followup_store()?;
+        let signal = dir.path().join(Store::CALENDAR_SIGNAL);
+        // Headers alone are not calendar objects. Queue an actual calendar
+        // change in the same transaction and ensure the nested insert defers it.
+        let write = |s: &Store| -> Result<()> {
+            s.events_changed();
+            s.insert_headers(f, &[parse_header(1, INVITE, None, 100, 0)])?;
+            assert!(!signal.exists());
+            Ok(())
+        };
+        let failed: Result<()> = store.transaction(|s| { write(s)?; anyhow::bail!("rollback") });
+        assert!(failed.is_err() && !signal.exists());
+        store.transaction(write)?;
+        assert!(signal.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn write_inside_snapshot_is_rejected() -> Result<()> {
+        let (_dir, store, f) = followup_store()?;
+        let snapshot = store.snapshot()?;
+        assert!(store.insert_headers(f, &[parse_header(1, INVITE, None, 100, 0)]).is_err());
+        snapshot.commit()?;
+        assert!(store.uids(f)?.is_empty());
+        assert_eq!(store.insert_headers(f, &[parse_header(1, INVITE, None, 100, 0)])?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_download_lock_recovers() -> Result<()> {
+        let (_dir, store, _) = followup_store()?;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock(&store.downloads);
+            panic!("interrupt worker")
+        }));
+        assert!(store.downloads.is_poisoned());
+        store.transaction(|s| { s.incoming.borrow_mut().push(1); Ok(()) })?;
+        assert!(!store.downloads.is_poisoned());
+        Ok(())
+    }
+
+    #[test]
+    fn schema_revision_tracks_migrations() {
+        let source = include_str!("store.rs").replace("\r\n", "\n");
+        let migration = source.split_once("fn update_schema(").unwrap().1.split_once("fn truncate_utf8(").unwrap().0;
+        let hash = sha_hex([SCHEMA, migration, browse::THREAD_SCHEMA, outbox::SCHEMA, event_index::SCHEMA,
+            marks::SCHEMA, sent_actions::SCHEMA].join("\n").replace("\r\n", "\n").as_bytes());
+        assert_eq!((SCHEMA_REVISION, hash.as_str()), (1, "66c583d3ceb85b88ae2f834e3ada60269efc8935976dae4447c05a6e1899dd51"), "bump SCHEMA_REVISION and record the schema hash");
+    }
+
+    #[test]
+    fn open_migrates_when_revision_old() -> Result<()> {
+        let (_dir, mut store, _) = followup_store()?;
+        store.db.execute("UPDATE meta SET value='0:'||?1 WHERE key='schema_revision'",
+            [store.db.pragma_query_value(None, "schema_version", |r| r.get::<_,i64>(0))?])?;
+        assert!(!schema_current(&store.db)?);
+        initialize_schema(&mut store.db)?;
+        assert!(schema_current(&store.db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_schedule_reads_bounded_header() -> Result<()> {
+        let (dir, store, _) = followup_store()?;
+        let path = dir.path().join("draft");
+        std::fs::write(&path, vec![b'x'; 1024*1024])?;
+        assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
+        std::fs::write(&path, b"X-Thurn-Send-At: 100\r\n\r\nBody")?;
+        assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
+        assert_eq!(store.draft_schedule_for_file(&path, Some("new".into())), Some(DraftSchedule::NeedsReview));
+        Ok(())
+    }
+
+    #[test]
+    fn list_search_and_row_agree() -> Result<()> {
+        let (_dir, mut store, f) = followup_store()?;
+        add(&mut store, f, 1, &msg(1, "sample"), FLAGGED);
+        let rows = store.list(&[f])?;
+        assert_eq!(rows, store.search("sample", Some(&[f]), 5)?);
+        assert_eq!(store.row(rows[0].id)?.as_ref(), rows.first());
+        Ok(())
+    }
+
+    #[test]
+    fn deliver_local_missing_special_returns_none() -> Result<()> {
+        let (_dir, store, _) = followup_store()?;
+        assert!(store.deliver_local("a", "sent", INVITE, 0)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn download_counts_match_lists() -> Result<()> {
+        let (_dir, store, f) = followup_store()?;
+        let headers: Vec<_> = (1..=5).map(|n| parse_header(n, &msg(n, "sample"), Some(n.into()), n*10, 0)).collect();
+        store.insert_headers(f, &headers)?;
+        store.db.execute("UPDATE messages SET body_state=uid-1 WHERE uid<=4", [])?;
+        for partial in [false, true] {
+            let due = store.downloads_due(f, None, 100, 10, partial)?;
+            assert_eq!(store.body_count(f, None, 100, partial)?, due.len());
+            let mut items = due.iter().map(|&(uid,_,size)| (uid,size)).collect::<Vec<_>>();
+            items.sort();
+            assert_eq!(items, if partial { vec![(4,40)] } else { vec![(1,10),(5,50)] });
+            store.defer_body(f, items[0].0)?;
+            assert_eq!(store.body_count(f, None, 100, partial)?, due.len());
+            assert_eq!(store.downloads_due(f, None, 100, 10, partial)?.len(), due.len()-1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changes_cover_edges() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE changes(seq INTEGER)")?;
+        assert!(!changes_cover(&db, 2)?);
+        db.execute("INSERT INTO changes VALUES(4)", [])?;
+        assert!(!changes_cover(&db, 2)?);
+        assert!(changes_cover(&db, 3)?);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_writes_rollback_and_current_schema_needs_no_writer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
+        let store = Store::open(&paths)?;
+        let f = store.upsert_folder("a", "INBOX", None, None, true)?;
+        let write = |s: &Store| -> Result<()> {
+            s.insert_headers(f, &[parse_header(1, b"Subject: test\n\n", None, 1, 0)])?;
+            s.transaction(|s| s.set_flag(s.ids_for_uids(f, &[1])?[0], SEEN, true))
+        };
+        let failed: Result<()> = store.transaction(|s| { write(s)?; anyhow::bail!("rollback") });
+        assert_eq!(failed.unwrap_err().to_string(), "rollback");
+        assert!(store.uids(f)?.is_empty());
+        let mut store = store;
+        let commits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = commits.clone();
+        store.db.commit_hook(Some(move || { count.fetch_add(1, std::sync::atomic::Ordering::Relaxed); false }))?;
+        store.transaction(write)?;
+        assert_eq!(commits.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(store.list(&[f])?[0].flags & SEEN, SEEN);
+        let _writer = rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
+        let mut db = Connection::open(paths.db())?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        initialize_schema(&mut db)?;
+        assert_eq!(db.total_changes(), 0);
+        for (dir, local) in [("/a", true), (r"\a", true), (r"C:\a", true), ("Z:/a", true), ("C:a", false), ("1:/x", false), ("mail", false)] {
+            assert_eq!(db.query_row("SELECT is_local_dir(?1)", [dir], |r| r.get::<_, bool>(0))?, local);
+        }
+        Ok(())
     }
 
     #[test]
@@ -5602,7 +5738,7 @@ sleep 0.35
 
     #[test]
     fn cached_authentication_is_refreshed_once_on_access() -> Result<()> {
-        let (mut store, dir) = temp_store("auth-refresh");
+        let (store, dir) = temp_store("auth-refresh");
         let folder = store.upsert_folder("a", "INBOX", Some("/"), None, true)?;
         store.insert_headers(folder, &[parse_header(1, &msg(1, "test"), None, 10, 0)])?;
         let id = store.ids_for_uids(folder, &[1])?[0];
@@ -5734,7 +5870,7 @@ sleep 0.35
         drop(s);
         std::fs::remove_file(dir.join("thurn.db")).unwrap();
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut s = Store::open(&paths).unwrap();
+        let s = Store::open(&paths).unwrap();
         let f = s.upsert_folder("a", "INBOX", Some("/"), None, true).unwrap();
         // Simulate a crash after header sync but before linking cached bodies.
         s.insert_headers(f, &[parse_header(5, &r5, Some(1), r5.len() as u32, SEEN), parse_header(6, &r6, Some(2), r6.len() as u32, SEEN)])
@@ -5764,7 +5900,7 @@ mod change_tests {
         let dir = std::env::temp_dir().join(format!("thurn-changes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut s = Store::open(&paths).unwrap();
+        let s = Store::open(&paths).unwrap();
         let f = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
         let start = s.change_seq().unwrap();
         let raw = b"From: a@x\r\nSubject: hi\r\nMessage-ID: <c1@x>\r\n\r\nbody\r\n";
@@ -5791,7 +5927,7 @@ mod change_tests {
         let dir = std::env::temp_dir().join(format!("thurn-kw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut s = Store::open(&paths).unwrap();
+        let s = Store::open(&paths).unwrap();
         let f = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
         let raw = b"From: a@x\r\nSubject: hi\r\n\r\nbody\r\n";
         let mut h = parse_header(1, raw, None, raw.len() as u32, 0);
@@ -5819,7 +5955,7 @@ mod change_tests {
         let dir = std::env::temp_dir().join(format!("thurn-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut s = Store::open(&paths).unwrap();
+        let s = Store::open(&paths).unwrap();
         let inbox = s.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true).unwrap();
         let other = s.upsert_folder("a", "Lists", Some("/"), None, true).unwrap();
         let now = jiff::Timestamp::now().as_second();

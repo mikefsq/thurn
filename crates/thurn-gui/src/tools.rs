@@ -78,9 +78,7 @@ impl Gui {
             if let Some(g) = g.upgrade() {
                 g.activity.borrow_mut().clear();
             }
-            while let Some(c) = l.first_child() {
-                l.remove(&c);
-            }
+            l.remove_all();
         });
         let file = self.paths.log();
         log.connect_clicked(move |_| {
@@ -212,39 +210,25 @@ impl KeyPage {
             let (p2, server) = (p.clone(), g.cfg().keyserver().to_string());
             crate::extra::ask_text(&w, "Look Up a Key", "An address (or a fingerprint):", "", "Look Up", move |what| {
                 p2.say(&format!("asking for {what}…"), false);
-                let (tx, rx) = std::sync::mpsc::channel();
                 let s = server.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(crypto::fetch_keys(&[what], &s));
-                });
-                let p3 = p2.clone();
-                glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-                    Ok(results) => {
-                        for (who, r) in results {
-                            match r {
-                                Ok(fprs) => p3.say(&format!("{who}: imported {}", fprs.join(", ")), false),
-                                Err(e) => p3.say(&format!("{who}: {e:#}"), true),
-                            }
+                let p3 = Rc::downgrade(&p2);
+                crate::jobs::run("key-lookup", move || Ok(crypto::fetch_keys(&[what], &s)), move |result| {
+                    let Some(p3) = p3.upgrade() else { return };
+                    let results = match result { Ok(list) => list, Err(e) => return p3.say(&e, true) };
+                    for (who, r) in results {
+                        match r {
+                            Ok(fprs) => p3.say(&format!("{who}: imported {}", fprs.join(", ")), false),
+                            Err(e) => p3.say(&format!("{who}: {e:#}"), true),
                         }
-                        p3.fill();
-                        glib::ControlFlow::Break
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                    Err(_) => glib::ControlFlow::Break,
+                    p3.fill();
                 });
             });
         });
         page
     }
 
-    fn say(&self, text: &str, error: bool) {
-        self.status.set_text(text);
-        if error {
-            self.status.add_css_class("error");
-        } else {
-            self.status.remove_css_class("error");
-        }
-    }
+    fn say(&self, text: &str, error: bool) { crate::extra::show_status(&self.status, text, error); }
 
     fn selected(&self) -> Option<KeyInfo> {
         let i = self.list.selected_row()?.index();
@@ -252,9 +236,7 @@ impl KeyPage {
     }
 
     fn fill(&self) {
-        while let Some(c) = self.list.first_child() {
-            self.list.remove(&c);
-        }
+        self.list.remove_all();
         let keys = match crypto::list_keys(self.protocol) {
             Ok(k) => k,
             Err(e) => {

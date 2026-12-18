@@ -99,7 +99,7 @@ fn report(db: &Connection, cfg: &Config) -> Result<Report> {
          UNION SELECT source_account FROM sent_actions
          UNION SELECT sent_account FROM sent_actions
          EXCEPT SELECT account FROM account_state WHERE key IN ('local.path','mail_move','jmap.mailbox_renames')
-         EXCEPT SELECT account FROM folders WHERE substr(dir,1,1)='/' OR substr(dir,1,1)='\\' OR dir GLOB '[A-Za-z]:[\\/]*'
+         EXCEPT SELECT account FROM folders WHERE is_local_dir(dir)
          ORDER BY 1")?;
     let mut counts = db.prepare(
         "SELECT

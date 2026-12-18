@@ -196,7 +196,7 @@ async fn foreign_host_refused_before_token_read() -> Result<()> {
         assert!(Config::validate(&cfg).unwrap_err().to_string().contains(foreign));
         let acct = &cfg.accounts[0];
         let err = if host.starts_with("imap") { crate::imap::connect(acct, &paths).await.err() }
-            else { crate::send::transport(acct, &paths).await.err() };
+            else { crate::send::test_smtp(acct, &paths).await.err() };
         assert!(err.unwrap().to_string().contains(foreign));
     }
     for dav in ["url='https://foreign.example.org/'",
@@ -204,7 +204,7 @@ async fn foreign_host_refused_before_token_read() -> Result<()> {
         let cfg: Config = toml::from_str(&GOOGLE.replace("cal={enabled=true}", &format!("cal={{{dav}}}")))?;
         assert!(Config::validate(&cfg).is_err());
         let acct = &cfg.accounts[0];
-        let err = crate::addressbook::client_for(acct, &paths, acct.cal.as_ref().unwrap(), thurn_dav::Kind::Calendars).await.err().unwrap();
+        let err = crate::dav_client::client_for(acct, &paths, acct.cal.as_ref().unwrap(), thurn_dav::Kind::Calendars).await.err().unwrap();
         assert!(err.to_string().contains("Google"), "{err:#}");
     }
     let linked = format!("{GOOGLE}{LINK}").replace("apidata.googleusercontent.com", foreign);
@@ -267,7 +267,7 @@ fn graph_renewal(revoked: bool) -> Result<()> {
         );
         assert_eq!(a?, "fresh");
         assert_eq!(b?, "fresh");
-        crate::graph_contacts::tests::second_unauthorized(acct, &paths).await
+        crate::graph::client::tests::second_unauthorized(acct, &paths).await
     })?;
     assert!(server.join().unwrap().1.contains("refresh_token=r+%2B%26"));
     assert_eq!(store_key::read(&paths, &main)?.unwrap().token.refresh_token, "rotated");

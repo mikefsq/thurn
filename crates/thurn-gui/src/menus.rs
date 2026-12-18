@@ -306,16 +306,7 @@ pub(crate) fn refresh_accounts(gui: &Gui) {
 /// Register menu-only commands after the window's shared actions.
 pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     let window = gui.window.clone();
-    let add = |name: &str, f: crate::GuiAction| {
-        let a = gio::SimpleAction::new(name, None);
-        let g = Rc::downgrade(gui);
-        a.connect_activate(move |_, _| {
-            if let Some(g) = g.upgrade() {
-                f(&g);
-            }
-        });
-        window.add_action(&a);
-    };
+    let add = |name: &str, f: crate::GuiAction| crate::add_action(&window, gui, name, f);
     add("new-event", Box::new(|g| g.calendar_window().new_event_now()));
     add("new-task", Box::new(|g| g.calendar_window().show_tasks(true)));
     add("open-file", Box::new(|g| g.open_file_dialog()));
@@ -359,11 +350,11 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     add("today", Box::new(|g| g.calendar_window().go_today()));
     add("sync-folder", Box::new(|g| match g.command_folder() {
         Some(f) => {
-            g.engine.sync_folder(&f.account, &f.name);
+            g.engine.check_now(Some(&f.account), Some(&f.name));
             g.set_status(&format!("checking {} for new mail…", f.name), false);
         }
         None => {
-            g.engine.sync_now();
+            g.engine.check_now(None, None);
             g.set_status("checking for new mail…", false);
         }
     }));
@@ -431,12 +422,8 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         }
     });
     app.add_action(&a);
-    let a = gio::SimpleAction::new("paste-quote", None);
-    let w = Rc::downgrade(gui);
-    let ap = app.clone();
-    a.connect_activate(move |_, _| {
-        let Some(g) = w.upgrade() else { return };
-        let front = ap.active_window();
+    crate::add_action(app, gui, "paste-quote", |g| {
+        let front = g.window.application().and_then(|app| app.active_window());
         let c = g.composers.borrow().iter().find(|c| Some(c.window()) == front.as_ref()).cloned();
         match c {
             Some(c) => c.paste_quoted(),
@@ -449,15 +436,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
             }
         }
     });
-    app.add_action(&a);
-    let a = gio::SimpleAction::new("main-window", None);
-    let w = Rc::downgrade(gui);
-    a.connect_activate(move |_, _| {
-        if let Some(g) = w.upgrade() {
-            g.window.present();
-        }
-    });
-    app.add_action(&a);
+    crate::add_action(app, gui, "main-window", |g| g.window.present());
     let a = gio::SimpleAction::new("front", None);
     let ap = app.clone();
     a.connect_activate(move |_, _| {
@@ -506,7 +485,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     let w = Rc::downgrade(gui);
     a.connect_activate(move |_, v| {
         let (Some(g), Some(name)) = (w.upgrade(), v.and_then(|v| v.get::<String>())) else { return };
-        g.engine.sync_account(&name);
+        g.engine.check_now(Some(&name), None);
         g.set_status(&format!("{}: checking for new mail…", g.account_label(&name)), false);
     });
     window.add_action(&a);
@@ -733,8 +712,8 @@ impl Gui {
         let (paths, dest) = (self.paths.clone(), f.clone());
         let source = self.cfg().account(&f.account).ok().cloned();
         let total = rows.len();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let weak = Rc::downgrade(self);
+        crate::jobs::run("transfer", move || {
             let mut count = 0;
             let result = thurn_core::send::block_on(async {
                 let store = store::Store::open(&paths)?;
@@ -755,13 +734,10 @@ impl Gui {
                 }
                 Ok::<(), anyhow::Error>(())
             });
-            let _ = tx.send((count, result.map_err(|e| format!("{e:#}"))));
-        });
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(150), move || {
-            let Some(g) = weak.upgrade() else { return glib::ControlFlow::Break };
-            match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+            Ok((count, result.map_err(|e| format!("{e:#}"))))
+        }, move |result| {
+            let Some(g) = weak.upgrade() else { return };
+            match result {
                 Err(_) => g.set_status("The transfer was interrupted", true),
                 Ok((count, result)) => {
                     g.engine.sync_account(&f.account);
@@ -776,7 +752,6 @@ impl Gui {
                     }
                 }
             }
-            glib::ControlFlow::Break
         });
     }
 
@@ -870,23 +845,15 @@ impl Gui {
         let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
         self.set_status(&format!("rebuilding the search index of {}…", f.name), false);
         let (paths, fid, name) = (self.paths.clone(), f.id, f.name.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(store::Store::open(&paths).and_then(|s| s.reindex_folder(fid)).map_err(|e| format!("{e:#}")));
-        });
         let w = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            r => {
-                if let (Some(g), Ok(r)) = (w.upgrade(), r) {
-                    match r {
-                        Ok(n) => g.set_status(&format!("{name}: {n} messages indexed again"), false),
-                        Err(e) => g.set_status(&e, true),
-                    }
+        crate::jobs::run("reindex", move ||
+            store::Store::open(&paths).and_then(|s| s.reindex_folder(fid)).map_err(|e| format!("{e:#}")),
+            move |r| if let Some(g) = w.upgrade() {
+                match r {
+                    Ok(n) => g.set_status(&format!("{name}: {n} messages indexed again"), false),
+                    Err(e) => g.set_status(&e, true),
                 }
-                glib::ControlFlow::Break
-            }
-        });
+            });
     }
 
     /// Open a disabled sender rule in Settings for review.
@@ -921,9 +888,11 @@ impl Gui {
         self.set_status(&format!("Running rules on {what}…"), false);
         let paths = self.paths.clone();
         // Limit the result queue as well as the inputs, even if every rule matches.
-        enum Progress { Lines(Vec<String>), Done(anyhow::Result<()>) }
-        let (tx, rx) = std::sync::mpsc::sync_channel(2);
-        std::thread::spawn(move || {
+        let w = Rc::downgrade(self);
+        let finished = w.clone();
+        let count = Rc::new(std::cell::Cell::new(0usize));
+        let n = count.clone();
+        crate::jobs::run_streaming("rules", 2, move |tx| {
             let result = (|| -> anyhow::Result<()> {
                 let cfg = thurn_core::config::Config::load(&paths.config_file)?;
                 let store = store::Store::open_reader(&paths)?;
@@ -943,33 +912,28 @@ impl Gui {
                         let mut lines = lines.into_iter().map(|line| format!("{}: {line}", acct.label()));
                         while lines.len() > 0 {
                             let batch = lines.by_ref().take(crate::bulk::BATCH).collect();
-                            anyhow::ensure!(tx.send(Progress::Lines(batch)).is_ok(), "Activity window closed");
+                            anyhow::ensure!(tx.send_blocking(batch).is_ok(), "Activity window closed");
                         }
                         Ok(())
                     }))?;
                 }
                 Ok(())
             })();
-            let _ = tx.send(Progress::Done(result));
-        });
-        let w = Rc::downgrade(self);
-        let mut n = 0;
-        glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
-            let Some(g) = w.upgrade() else { return glib::ControlFlow::Break };
-            match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(_) => g.set_status("The rules worker stopped", true),
-                Ok(Progress::Lines(lines)) => {
-                    n += lines.len();
-                    for line in lines { g.record_activity(&format!("rule {line}"), false); }
-                    return glib::ControlFlow::Continue;
-                }
-                Ok(Progress::Done(Ok(()))) if n == 0 => g.set_status("No rule matched", false),
-                Ok(Progress::Done(Ok(()))) => g.set_status(&format!("Rules ran {n} actions. See Activity for details."), false),
-                Ok(Progress::Done(Err(e))) => g.set_status(&format!("{e:#}"), true),
+            result.map_err(|e| format!("{e:#}"))
+        }, move |lines: Vec<String>| {
+            let Some(g) = w.upgrade() else { return false };
+            count.set(count.get() + lines.len());
+            for line in lines { g.record_activity(&format!("rule {line}"), false); }
+            true
+        }, move |result| {
+            let Some(g) = finished.upgrade() else { return };
+            let n = n.get();
+            match result {
+                Ok(()) if n == 0 => g.set_status("No rule matched", false),
+                Ok(()) => g.set_status(&format!("Rules ran {n} actions. See Activity for details."), false),
+                Err(e) => g.set_status(&e, true),
             }
             g.reload_rows();
-            glib::ControlFlow::Break
         });
     }
 
@@ -1089,9 +1053,7 @@ impl Gui {
             let (list, lines, status, w) = (list.clone(), lines.clone(), status.clone(), Rc::downgrade(self));
             move || -> usize {
                 let Some(g) = w.upgrade() else { return 0 };
-                while let Some(c) = list.first_child() {
-                    list.remove(&c);
-                }
+                list.remove_all();
                 let cfg = thurn_core::config::Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
                 let plan = thurn_core::accounts::doctor_plan(&cfg);
                 let mut v = vec![];
@@ -1133,53 +1095,54 @@ impl Gui {
             start2.set_label("Checking…");
             let paths = g.paths.clone();
             let cfg = thurn_core::config::Config::load(&paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
-            let (tx, rx) = std::sync::mpsc::channel::<Ev>();
-            std::thread::spawn(move || {
-                for (i, step) in thurn_core::accounts::doctor_plan(&cfg).iter().enumerate() {
-                    let _ = tx.send(Ev::Start(i));
-                    let c = thurn_core::send::block_on(step.run(&paths));
-                    let _ = tx.send(Ev::Done(i, c));
-                }
-            });
             let (start3, status3, lines3) = (start2.clone(), status2.clone(), lines2.clone());
-            let (mut done, mut bad) = (0, 0);
-            glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-                loop {
-                    match rx.try_recv() {
-                        Ok(Ev::Start(i)) => {
-                            if let Some((mark, _, detail)) = lines3.borrow().get(i) {
-                                mark.set_label("…");
-                                detail.set_text("connecting…");
-                                detail.remove_css_class("error");
-                            }
-                            status3.set_text(&format!("checking {} of {}…", i + 1, lines3.borrow().len()));
+            let label = status3.clone();
+            crate::jobs::run_streaming("doctor", 8, move |tx| {
+                let (mut done, mut bad) = (0, 0);
+                for (i, step) in thurn_core::accounts::doctor_plan(&cfg).iter().enumerate() {
+                    if tx.send_blocking(Ev::Start(i)).is_err() { break; }
+                    let c = thurn_core::send::block_on(step.run(&paths));
+                    done += 1;
+                    if c.result.is_err() { bad += 1; }
+                    if tx.send_blocking(Ev::Done(i, c)).is_err() { break; }
+                }
+                Ok((done, bad))
+            }, move |ev| {
+                match ev {
+                    Ev::Start(i) => {
+                        if let Some((mark, _, detail)) = lines3.borrow().get(i) {
+                            mark.set_label("…");
+                            detail.set_text("connecting…");
+                            detail.remove_css_class("error");
                         }
-                        Ok(Ev::Done(i, c)) => {
-                            done += 1;
-                            if let Some((mark, what, detail)) = lines3.borrow().get(i) {
-                                let ok = c.result.is_ok();
-                                mark.set_label(if ok { "✓" } else { "✗" });
-                                mark.remove_css_class("dim");
-                                mark.add_css_class(if ok { "verified" } else { "error" });
-                                what.set_text(&format!("{}  ·  {} ms", c.what, c.millis));
-                                match &c.result {
-                                    Ok(t) => detail.set_text(t),
-                                    Err(e) => {
-                                        bad += 1;
-                                        detail.set_text(e);
-                                        detail.add_css_class("error");
-                                    }
+                        status3.set_text(&format!("checking {} of {}…", i + 1, lines3.borrow().len()));
+                    }
+                    Ev::Done(i, c) => {
+                        if let Some((mark, what, detail)) = lines3.borrow().get(i) {
+                            let ok = c.result.is_ok();
+                            mark.set_label(if ok { "✓" } else { "✗" });
+                            mark.remove_css_class("dim");
+                            mark.add_css_class(if ok { "verified" } else { "error" });
+                            what.set_text(&format!("{}  ·  {} ms", c.what, c.millis));
+                            match &c.result {
+                                Ok(t) => detail.set_text(t),
+                                Err(e) => {
+                                    detail.set_text(e);
+                                    detail.add_css_class("error");
                                 }
                             }
                         }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                     }
                 }
+                true
+            }, move |result| {
                 start3.set_sensitive(true);
                 start3.set_label("Start Again");
-                status3.set_text(&if bad == 0 { format!("All {done} checks passed") } else { format!("{bad} of {done} checks failed") });
-                glib::ControlFlow::Break
+                label.set_text(&match result {
+                    Ok((done, 0)) => format!("All {done} checks passed"),
+                    Ok((done, bad)) => format!("{bad} of {done} checks failed"),
+                    Err(e) => e,
+                });
             });
         });
         window.present();

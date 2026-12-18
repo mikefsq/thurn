@@ -17,6 +17,10 @@ pub struct Args {
 }
 
 pub fn parse_args(rest: &[String], values: &[&str], switches: &[&str], max_positional: usize) -> Result<Args> {
+    parse(rest, values, switches, max_positional).map_err(|e| crate::UsageError(e.to_string()).into())
+}
+
+fn parse(rest: &[String], values: &[&str], switches: &[&str], max_positional: usize) -> Result<Args> {
     let mut args = Args { flags: HashMap::new(), switches: Vec::new(), positional: Vec::new() };
     let mut tokens = rest.iter();
     while let Some(token) = tokens.next() {
@@ -45,6 +49,10 @@ pub fn parse_args(rest: &[String], values: &[&str], switches: &[&str], max_posit
 }
 
 impl Args {
+    pub fn arg(&self, i: usize, what: &str) -> Result<&str> {
+        self.positional.get(i).map(String::as_str).ok_or_else(|| crate::UsageError(format!("missing {what}")).into())
+    }
+
     pub fn get(&self, k: &str) -> Option<String> {
         self.flags.get(k).cloned()
     }
@@ -101,7 +109,7 @@ pub fn passphrase(confirm: bool) -> Result<String> {
 fn add_dav(paths: &Paths, args: &Args) -> Result<()> {
     let p = &args.positional;
     let (Some(name), Some(kind), Some(url), Some(user)) = (p.first(), p.get(1), p.get(2), p.get(3)) else {
-        bail!("thurn-cli account add-dav NAME carddav|caldav URL USER [--password-cmd C | --password P | --oauth-account MAILACCOUNT]")
+        return Err(crate::usage("account"))
     };
     if kind != "carddav" && kind != "caldav" {
         bail!("{kind}: carddav (contacts) or caldav (calendars)");
@@ -336,7 +344,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
 }
 
 pub fn remove(paths: &Paths, args: &Args) -> Result<Config> {
-    let name = args.positional.first().context("which account? thurn-cli account remove NAME [--purge]")?;
+    let name = args.arg(0, "account name")?;
     let cfg = Config::load_for_setup(&paths.config_file)?;
     let key = cfg.account_key(name)?;
     let local = cfg.local.iter().find(|l| l.name == key);
@@ -373,37 +381,31 @@ pub fn remove(paths: &Paths, args: &Args) -> Result<Config> {
 /// Check every selected account and return an error if any probe fails.
 pub fn test(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<()> {
     let name = name.map(|n| cfg.account_key(n)).transpose()?;
-    let mut failed = 0;
-    let mut checked = 0;
-    for archive in cfg.local.iter().filter(|l| name.is_none_or(|n| n == l.name)) {
+    let (mut failed, mut checked) = (0, 0);
+    let mut report = |account: &str, what: &str, ms: u128, result: Result<String, String>| {
         checked += 1;
-        match thurn_core::store::local::validate_root(paths, &archive.path) {
-            Ok(()) => println!("{}: ok    Maildir {}", cfg.account_label(&archive.name), archive.path.display()),
-            Err(error) => {
-                failed += 1;
-                println!("{}: FAIL  Maildir: {error}", cfg.account_label(&archive.name));
-            }
-        }
+        let (mark, text) = match result {
+            Ok(text) => ("ok  ", text),
+            Err(error) => { failed += 1; ("FAIL", error) }
+        };
+        println!("{mark} {:<14} {what} ({ms} ms): {text}", cfg.account_label(account));
+    };
+    for archive in cfg.local.iter().filter(|l| name.is_none_or(|n| n == l.name)) {
+        let start = std::time::Instant::now();
+        let result = thurn_core::store::local::validate_root(paths, &archive.path)
+            .map(|_| archive.path.display().to_string()).map_err(|e| e.to_string());
+        report(&archive.name, "Maildir", start.elapsed().as_millis(), result);
     }
     for step in accounts::doctor_plan(cfg).into_iter().filter(|s| name.is_none_or(|n| n == s.account)) {
-        let check = thurn_core::send::block_on(step.run(paths));
-        checked += 1;
-        match check.result {
-            Ok(message) => println!("{}: ok    {}: {message}", cfg.account_label(&check.account), check.what),
-            Err(error) => {
-                failed += 1;
-                println!("{}: FAIL  {}: {error}", cfg.account_label(&check.account), check.what);
-            }
-        }
+        let c = thurn_core::send::block_on(step.run(paths));
+        report(&c.account, &c.what, c.millis, c.result);
     }
     anyhow::ensure!(checked > 0, "no enabled account services to test");
-    if failed > 0 {
-        bail!("{failed} check(s) failed");
-    }
+    anyhow::ensure!(failed == 0, "{failed} check(s) failed");
     Ok(())
 }
 
-pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
+pub fn cli(profile: crate::Profile, rest: &[String]) -> Result<()> {
     let sub = rest.first().map(String::as_str).unwrap_or("list");
     let tail = rest.get(1..).unwrap_or_default();
     let args = match sub {
@@ -414,16 +416,30 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
         "remove" | "rm" => parse_args(tail, &[], &["purge", "force"], 1)?,
         "sign-out" => parse_args(tail, &[], &["force"], 1)?,
         "test" => parse_args(tail, &[], &[], 1)?,
-        _ => parse_args(tail, &[], &[], 0)?,
+        "list" => parse_args(tail, &[], &[], 0)?,
+        _ => return Err(crate::usage("account")),
     };
+    match sub {
+        "add-local" if args.positional.len() != 2 => return Err(crate::usage("account")),
+        "add-dav" if args.positional.len() != 4 => return Err(crate::usage("account")),
+        "remove" | "rm" | "sign-out" => { args.arg(0, "account name")?; }
+        "add" if args.positional.is_empty() && !args.flags.contains_key("email") && !interactive() =>
+            return Err(crate::UsageError("missing --email".into()).into()),
+        _ => {}
+    }
     if args.flags.contains_key("password") || args.flags.contains_key("client-secret") {
         eprintln!("warning: --password and --client-secret can expose credentials in process lists and shell history. Prefer the prompt or --password-cmd for passwords.");
     }
+    if sub == "list" {
+        let paths = Paths::discover()?;
+        if !paths.config_file.try_exists()? { return list(None, &paths); }
+    }
+    let (ref cfg, ref paths) = profile.settings(matches!(sub, "add" | "add-local" | "add-dav"))?;
     match sub {
-        "list" => list(cfg, paths),
+        "list" => list(Some(cfg), paths),
         "add" => add(paths, &args).map(|_| ()),
         "add-local" => {
-            let [name, dir] = args.positional.as_slice() else { bail!("thurn-cli account add-local NAME PATH [--create]") };
+            let [name, dir] = args.positional.as_slice() else { return Err(crate::usage("account")) };
             let path = std::path::absolute(dir)?;
             if args.has("create") {
                 accounts::create_local(paths, name, &path)?;
@@ -435,8 +451,7 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
         }
         "add-dav" => add_dav(paths, &args),
         "sign-out" => {
-            let name = args.positional.first().context("thurn-cli account sign-out NAME")?;
-            let cfg = cfg.context("no config")?;
+            let name = args.arg(0, "account name")?;
             let key = cfg.account_key(name)?;
             let provider = cfg.account(key)?.oauth_provider().context("This account does not use OAuth.")?;
             eprintln!("{}", thurn_core::oauth::sign_out_notice(provider));
@@ -448,8 +463,8 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
             Ok(())
         }
         "remove" | "rm" => remove(paths, &args).map(|_| ()),
-        "test" => test(cfg.context("no config")?, paths, args.positional.first().map(String::as_str)),
-        _ => bail!("thurn-cli account list | add [EMAIL] | add-local NAME PATH [--create] | add-dav NAME carddav|caldav URL USER [...] | sign-out NAME | remove NAME [--purge] | test [NAME]"),
+        "test" => test(cfg, paths, args.positional.first().map(String::as_str)),
+        _ => Err(crate::usage("account")),
     }
 }
 

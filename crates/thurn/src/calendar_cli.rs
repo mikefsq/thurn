@@ -1,7 +1,7 @@
 //! Command-line calendar and task management.
 
 use anyhow::{Context, Result, anyhow, bail};
-use jiff::{SignedDuration, civil::{Date, DateTime, Time}};
+use jiff::{SignedDuration, civil::{DateTime, Time}};
 use thurn_core::Paths;
 use thurn_core::calendar::{self, Calendar, Edit, Repeat, Tz};
 use thurn_core::config::Config;
@@ -13,62 +13,93 @@ use crate::terminal::{eprintln, println};
 
 /// "2026-12-03 14:00" or "2026-12-03T14:00" or "2026-12-03".
 fn parse_time(s: &str) -> Result<DateTime> {
-    let s = s.replace('T', " ");
-    for f in ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"] {
-        if let Ok(t) = DateTime::strptime(f, &s) {
-            return Ok(t);
-        }
-    }
-    Date::strptime("%Y-%m-%d", &s).map(|d| d.to_datetime(Time::MIN)).map_err(|_| anyhow!("{s}: give a date like 2026-12-03 or 2026-12-03 14:00"))
+    calendar::input::typed_datetime(s, Tz::LOCAL.now().date()).ok_or_else(|| anyhow!("{s}: give a date like 2026-12-03 or 2026-12-03 14:00"))
 }
 
 fn pick(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<Calendar> {
-    let cals: Vec<Calendar> = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().filter(|c| !c.readonly || name.is_some()).collect();
+    let mut cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().filter(|c| !c.readonly || name.is_some());
     match name {
-        Some(n) => {
-            let mut found = cals.into_iter().filter(|c| c.name.eq_ignore_ascii_case(n) || c.url == n);
-            let cal = found.next().ok_or_else(|| anyhow!("no calendar {n:?}"))?;
-            anyhow::ensure!(found.next().is_none(), "Multiple calendars match {n:?}. Use the URL from calendar list.");
-            Ok(cal)
-        }
-        None => cals.into_iter().next().ok_or_else(|| anyhow!("Create a calendar with thurn-cli calendar new-local NAME or sync a calendar account.")),
+        Some(n) => crate::select::one_calendar(cfg, cals, n),
+        None => cals.next().ok_or_else(|| anyhow!("Create a calendar with thurn-cli calendar new-local NAME or sync a calendar account.")),
     }
 }
 
-pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
+type InviteVerb = fn(crate::Profile, &[String]) -> Result<()>;
+
+fn invite_verb(command: &str) -> Option<InviteVerb> {
+    use crate::invite_cli::*;
+    Some(match command {
+        "invite" => organize,
+        "answer" => answer,
+        "propose" => propose,
+        "delegate" => delegate,
+        "busy" => busy,
+        "activity" => activity,
+        "elsewhere" => elsewhere,
+        "cancel" => cancel,
+        "auto-apply" => auto_apply,
+        _ => return None,
+    })
+}
+
+#[test]
+fn calendar_dispatch_routes_invite_verbs() {
+    for verb in ["invite", "answer", "propose", "delegate", "busy", "activity", "elsewhere", "cancel", "auto-apply"] {
+        assert!(invite_verb(verb).is_some(), "{verb}");
+    }
+    for verb in ["add", "agenda", "sync", "tasks"] { assert!(invite_verb(verb).is_none()); }
+}
+
+pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
     let command = args.first().map(String::as_str);
     let tail = args.get(1..).unwrap_or_default();
-    let opts = match command {
-        None | Some("sync") => parse_args(tail, &[], &["force"], 1)?,
-        Some("sharing") => parse_args(tail, &[], &[], 2)?,
-        Some("browse") => parse_args(tail, &[], &[], 1)?,
-        Some("show") => parse_args(tail, &["calendar"], &[], 1)?,
-        Some("tasks") => parse_args(tail, &[], &["all"], 0)?,
-        Some("task-add") => parse_args(tail, &["calendar", "due"], &[], 1)?,
-        Some("task-done") => parse_args(tail, &[], &["undo"], 1)?,
-        Some("import") => parse_args(tail, &["calendar"], &[], 1)?,
-        Some("export") => parse_args(tail, &[], &[], 2)?,
-        Some("subscribe") => parse_args(tail, &["color", "refresh"], &[], 2)?,
-        Some("unsubscribe" | "delete-calendar") => parse_args(tail, &[], &[], 1)?,
-        Some("new-local") => parse_args(tail, &["color"], &[], 1)?,
-        Some("new-calendar") => parse_args(tail, &["color"], &[], 2)?,
-        Some("agenda") => parse_args(tail, &["tz"], &["alerts"], 2)?,
-        Some("add") => parse_args(tail, &["alert", "calendar", "location", "repeat", "tz"], &["all-day"], 3)?,
-        Some("edit") => parse_args(tail, &["title", "location", "alert", "on", "following"], &["overwrite"], 1)?,
-        Some("move") => parse_args(tail, &["to"], &["overwrite"], 1)?,
-        Some("delete") => parse_args(tail, &["on", "following"], &["overwrite"], 1)?,
-        _ => parse_args(tail, &[], &[], 0)?,
+    if let Some(handler) = command.and_then(invite_verb) { return handler(profile, tail); }
+    let parse = |values: &[&str], switches: &[&str], min: usize, max| -> Result<_> {
+        let opts = parse_args(tail, values, switches, max)?;
+        if opts.positional.len() < min { return Err(crate::usage("calendar")); }
+        Ok(opts)
     };
-    anyhow::ensure!(!(opts.flags.contains_key("on") && opts.flags.contains_key("following")), "choose either --on or --following");
+    let opts = match command {
+        None | Some("sync") => parse(&[], &["force"], 0, 1)?,
+        Some("sharing") => parse(&[], &[], 2, 2)?,
+        Some("browse") => parse(&[], &[], 1, 1)?,
+        Some("show") => parse(&["calendar"], &[], 1, 1)?,
+        Some("tasks") => parse(&[], &["all"], 0, 0)?,
+        Some("task-add") => parse(&["calendar", "due"], &[], 1, 1)?,
+        Some("task-done") => parse(&[], &["undo"], 1, 1)?,
+        Some("import") => parse(&["calendar"], &[], 1, 1)?,
+        Some("export") => parse(&[], &[], 1, 2)?,
+        Some("subscribe") => parse(&["color", "refresh"], &[], 2, 2)?,
+        Some("unsubscribe" | "delete-calendar") => parse(&[], &[], 1, 1)?,
+        Some("new-local") => parse(&["color"], &[], 1, 1)?,
+        Some("new-calendar") => parse(&["color"], &[], 2, 2)?,
+        Some("agenda") => parse(&["tz"], &["alerts"], 0, 2)?,
+        Some("add") => parse(&["alert", "calendar", "location", "repeat", "tz"], &["all-day"], 2, 3)?,
+        Some("edit") => parse(&["title", "location", "alert", "on", "following"], &["overwrite"], 1, 1)?,
+        Some("move") => parse(&["to"], &["overwrite"], 1, 1)?,
+        Some("delete") => parse(&["on", "following"], &["overwrite"], 1, 1)?,
+        Some("list") => parse(&[], &[], 0, 0)?,
+        _ => return Err(crate::usage("calendar")),
+    };
     let p = &opts.positional;
+    if opts.flags.contains_key("on") && opts.flags.contains_key("following") {
+        return Err(crate::UsageError("choose either --on or --following".into()).into());
+    }
+    for key in ["on", "following"] {
+        if let Some(day) = opts.get(key) && parse_time(&day).is_err() {
+            return Err(crate::UsageError(format!("--{key} 2026-12-14")).into());
+        }
+    }
+    if command == Some("move") && !opts.flags.contains_key("to") {
+        return Err(crate::UsageError("--to CALENDAR".into()).into());
+    }
+    let (ref cfg, ref paths) = profile.settings(matches!(command, Some("new-local" | "subscribe")))?;
     match command {
         Some("sharing") => {
-            let a = cfg.pim_account(cfg.account_key(p.first().context("Give the calendar account")?)?)?;
-            let name = p.get(1).context("Give the calendar name")?;
-            let mut found = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter()
-                .filter(|c| c.account == a.name && (c.name == *name || c.url == *name));
-            let cal = found.next().context("Calendar not found")?;
-            anyhow::ensure!(found.next().is_none(), "More than one calendar matches. Use its URL.");
+            let a = cfg.pim_account(cfg.account_key(opts.arg(0, "calendar account")?)?)?;
+            let name = opts.arg(1, "calendar name")?;
+            let cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?;
+            let cal = crate::select::one_calendar(cfg, cals.into_iter().filter(|c| c.account == a.name), name)?;
             let list = block_on(calendar::sharing(&a, paths, &cal))?;
             println!("Owner {} · {}", list.owner, if list.may_share { "Can share" } else { list.access.label() });
             for person in list.people {
@@ -80,7 +111,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("browse") => {
-            let a = cfg.pim_account(cfg.account_key(p.first().context("Give the calendar account")?)?)?;
+            let a = cfg.pim_account(cfg.account_key(opts.arg(0, "calendar account")?)?)?;
             for c in block_on(calendar::browse(&a, paths))? {
                 println!("{} [{}] {} {} {}", c.name, c.owner, if c.subscribed { "subscribed" } else { "available" },
                     if c.readonly { "read only" } else { "writable" }, if c.may_share { "can share" } else { "" });
@@ -130,12 +161,11 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("show") => {
-            let key = p.first().context("calendar show needs a title, UID or resource URL")?;
+            let key = opts.arg(0, "title, UID or resource URL")?;
             let store = Store::open(paths)?;
             let mut cals = calendar::visible_calendars(&store, cfg)?;
             if let Some(name) = opts.get("calendar") {
-                cals.retain(|c| c.name.eq_ignore_ascii_case(&name) || c.url == name || format!("{}/{}", c.account, c.name) == name || format!("{}/{}", cfg.account_label(&c.account), c.name) == name);
-                anyhow::ensure!(!cals.is_empty(), "no calendar {name:?}");
+                cals = vec![crate::select::one_calendar(cfg, cals, &name)?];
             }
             let mut matches = calendar::lookup(&store, &cals, calendar::Lookup::Key(key))?.into_iter();
             let record = matches.next().context("no matching event or task")?;
@@ -159,12 +189,12 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("task-add") => {
-            let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let title = &p[0];
             let due = opts.get("due").map(|d| parse_time(&d).map(|t| t.date())).transpose()?;
             let store = Store::open(paths)?;
             let lists: Vec<Calendar> = calendar::visible_calendars(&store, cfg)?.into_iter().filter(|c| c.has_tasks() && !c.readonly).collect();
             let cal = match opts.get("calendar") {
-                Some(n) => lists.into_iter().find(|c| c.name.eq_ignore_ascii_case(&n)).ok_or_else(|| anyhow!("no task list {n:?}"))?,
+                Some(n) => crate::select::one_calendar(cfg, lists, &n)?,
                 None => lists.into_iter().next().ok_or_else(|| anyhow!("no calendar here takes tasks"))?,
             };
             block_on(calendar::create_task(&cfg.pim_account(&cal.account)?, paths, &cal, title, due))?;
@@ -172,7 +202,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("task-done") => {
-            let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let title = &p[0];
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
             let objs = calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?;
@@ -185,7 +215,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("import") => {
-            let file = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let file = &p[0];
             let text = std::fs::read_to_string(file)?;
             let cal = pick(cfg, paths, opts.get("calendar").or(cfg.calendar.default_calendar.clone()).as_deref())?;
             let n = block_on(calendar::import_ics(cfg, paths, &cal, &text))?;
@@ -193,7 +223,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("export") => {
-            let cal = pick(cfg, paths, Some(p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?))?;
+            let cal = pick(cfg, paths, Some(&p[0]))?;
             let text = calendar::export_ics(&Store::open(paths)?, &cal)?;
             match p.get(1) {
                 Some(f) => {
@@ -205,7 +235,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("subscribe") => {
-            let (Some(name), Some(url)) = (p.first(), p.get(1)) else { bail!("{}", crate::USAGE) };
+            let (Some(name), Some(url)) = (p.first(), p.get(1)) else { return Err(crate::usage("calendar")) };
             thurn_core::accounts::add_subscription(&paths.config_file, name, url, opts.get("color").as_deref(), opts.get("refresh").as_deref())?;
             let cfg = Config::load(&paths.config_file)?;
             let n = block_on(calendar::sync_subscriptions(&cfg, paths, true))?;
@@ -213,27 +243,27 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("unsubscribe") => {
-            let name = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let name = &p[0];
             let cfg = thurn_core::accounts::remove_subscription(&paths.config_file, name)?;
             block_on(calendar::sync_subscriptions(&cfg, paths, false))?;
             println!("unsubscribed from {name}");
             Ok(())
         }
         Some("new-local") => {
-            let name = p.first().context("calendar new-local requires a name")?;
+            let name = opts.arg(0, "calendar name")?;
             let acct = cfg.pim_account(thurn_core::config::LOCAL_PIM)?;
             block_on(calendar::create_calendar(&acct, paths, name, opts.get("color").as_deref().unwrap_or("")))?;
             println!("Created local calendar {name}");
             Ok(())
         }
         Some("new-calendar") => {
-            let (Some(acct), Some(name)) = (p.first(), p.get(1)) else { bail!("{}", crate::USAGE) };
+            let (Some(acct), Some(name)) = (p.first(), p.get(1)) else { return Err(crate::usage("calendar")) };
             block_on(calendar::create_calendar(&cfg.pim_account(cfg.account_key(acct)?)?, paths, name, opts.get("color").as_deref().unwrap_or("")))?;
             println!("made calendar {name}");
             Ok(())
         }
         Some("delete-calendar") => {
-            let name = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let name = &p[0];
             let c = pick(cfg, paths, Some(name))?;
             block_on(calendar::delete_calendar(&cfg.pim_account(&c.account)?, paths, &c))?;
             println!("deleted calendar {name}");
@@ -274,8 +304,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("add") => {
-            let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
-            let start = parse_time(p.get(1).ok_or_else(|| anyhow!("{}", crate::USAGE))?)?;
+            let title = &p[0];
+            let start = parse_time(&p[1])?;
             let all_day = opts.has("all-day");
             let end = match p.get(2) {
                 Some(e) => parse_time(e)?,
@@ -305,7 +335,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         }
         Some("edit") => {
             // Calendar edits target the series unless an occurrence is explicitly selected.
-            let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let title = &p[0];
             let (mut object, calendar) = crate::invite_cli::event(cfg, paths, title)?;
             object.graph.overwrite = opts.has("overwrite");
             let (o, cal) = (&object, &calendar);
@@ -313,9 +343,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 .context("event not found")?.text("UID");
             let master = calendar::series_master(o, &uid, Tz::LOCAL).context("event has no start")?;
             let occ = if let Some(day) = opts.get("following").or_else(|| opts.get("on")) {
-                let (start, end) = calendar::day_bounds(Tz::LOCAL, parse_time(&day)?.date())?;
-                calendar::occurrences(std::slice::from_ref(o), start, end).into_iter()
-                    .find(|x| x.recurring && x.uid == uid).ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?
+                crate::invite_cli::recurring_on(o, Some(&uid), parse_time(&day)?.date())?
             } else { master };
             let zone = occ.tzid.as_deref().map(calendar::zone).unwrap_or(Tz::LOCAL);
             if cal.readonly {
@@ -352,8 +380,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("move") => {
-            let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
-            let to = pick(cfg, paths, Some(&opts.get("to").ok_or_else(|| anyhow!("--to CALENDAR"))?))?;
+            let title = &p[0];
+            let to = pick(cfg, paths, Some(&opts.flags["to"]))?;
             let (mut o, from) = crate::invite_cli::event(cfg, paths, title)?;
             o.graph.overwrite = opts.has("overwrite");
             let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
@@ -362,39 +390,29 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("delete") => {
-            let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+            let title = &p[0];
             let (mut o, cal) = crate::invite_cli::event(cfg, paths, title)?;
             o.graph.overwrite = opts.has("overwrite");
             if cal.readonly {
                 bail!("{} is read only", cal.name);
             }
-            if let Some(day) = opts.get("following") {
-                let d = parse_time(&day)?.date();
-                let (start, end) = calendar::day_bounds(Tz::LOCAL, d)?;
-                let occ = calendar::occurrences(std::slice::from_ref(&o), start, end)
-                    .into_iter()
-                    .find(|x| x.recurring)
-                    .ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?;
-                block_on(calendar::end_series(&cfg.pim_account(&cal.account)?, paths, &cal, &o, &occ))?;
-                println!("deleted {title} from {day} on");
-                return Ok(());
-            }
-            if let Some(day) = opts.get("on") {
-                // Limit the edit to the selected recurrence date.
-                let d = parse_time(&day)?.date();
-                let (start, end) = calendar::day_bounds(Tz::LOCAL, d)?;
-                let occ = calendar::occurrences(std::slice::from_ref(&o), start, end)
-                    .into_iter()
-                    .find(|x| x.recurring)
-                    .ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?;
-                block_on(calendar::delete_one(&cfg.pim_account(&cal.account)?, paths, &cal, &o, &occ))?;
-                println!("deleted {title} on {day}");
+            if let Some(day) = opts.get("following").or_else(|| opts.get("on")) {
+                let uid = o.ical.master_or_first().map(|e| e.text("UID"));
+                let occ = crate::invite_cli::recurring_on(&o, uid.as_deref(), parse_time(&day)?.date())?;
+                let account = cfg.pim_account(&cal.account)?;
+                if opts.flags.contains_key("following") {
+                    block_on(calendar::end_series(&account, paths, &cal, &o, &occ))?;
+                    println!("deleted {title} from {day} on");
+                } else {
+                    block_on(calendar::delete_one(&account, paths, &cal, &o, &occ))?;
+                    println!("deleted {title} on {day}");
+                }
                 return Ok(());
             }
             block_on(calendar::delete(&cfg.pim_account(&cal.account)?, paths, &cal, &o))?;
             println!("deleted {title}");
             Ok(())
         }
-        Some(x) => bail!("thurn-cli calendar {x}: unknown\n{}", crate::USAGE),
+        Some(_) => Err(crate::usage("calendar")),
     }
 }

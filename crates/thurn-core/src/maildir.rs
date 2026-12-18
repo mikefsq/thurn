@@ -34,6 +34,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub(crate) fn from_rel(file: &str) -> Self {
+        let (sub, name) = file.split_once('/').unwrap_or(("cur", file));
+        Self::parse(if sub == "new" { "new" } else { "cur" }, name)
+    }
+
     pub fn parse(sub: &'static str, name: &str) -> Self {
         for suffix in [":2,", "!2,"] {
             if let Some((base, info)) = name.rsplit_once(suffix)
@@ -339,6 +344,16 @@ pub(crate) fn fixture_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_from_rel_round_trip() {
+        for sub in ["new", "cur"] {
+            for name in ["msg", "msg:2,", "msg:2,FS", "msg!2,S"] {
+                let entry = Entry::parse(sub, name);
+                assert_eq!(Entry::from_rel(&entry.rel()), entry);
+            }
+        }
+    }
 
     #[test]
     fn windows_names_are_distinct_and_bounded() {

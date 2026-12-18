@@ -15,6 +15,7 @@ mod macos;
 use macos as badge;
 mod bulk;
 mod calact;
+mod jobs;
 mod calendar;
 mod vcalendar;
 mod vault;
@@ -35,6 +36,11 @@ use theme::application_style;
 #[cfg_attr(target_os = "macos", path = "macos_html.rs")]
 #[cfg_attr(windows, path = "windows_html.rs")]
 mod htmlview;
+#[cfg(has_html_view)]
+mod html_api;
+#[cfg(all(has_html_view, any(test, windows, target_os = "macos")))]
+#[cfg_attr(test, allow(dead_code))]
+mod overlay;
 mod list;
 mod lazy_drag;
 mod live;
@@ -76,7 +82,6 @@ const SHORTCUT: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
 /// Sending waits this long, with Undo in the status bar.
 const UNDO_SEND: Duration = Duration::from_secs(10);
 
-type QueuedJobs<T> = RefCell<std::collections::VecDeque<Box<dyn FnOnce(&Rc<T>)>>>;
 
 struct Pending {
     due: Instant,
@@ -181,6 +186,28 @@ columnview.messages > header > button:not(:first-child), .column-grip {
 enum View {
     AllInboxes,
     Folder(i64),
+}
+
+fn add_action(map: &impl IsA<gio::ActionMap>, gui: &Rc<Gui>, name: &str, f: impl Fn(&Rc<Gui>) + 'static) {
+    let action = gio::SimpleAction::new(name, None);
+    let weak = Rc::downgrade(gui);
+    action.connect_activate(move |_, _| if let Some(g) = weak.upgrade() { f(&g) });
+    map.add_action(&action);
+}
+
+fn context_popover(menu: &gio::Menu, parent: &impl IsA<gtk::Widget>) -> gtk::PopoverMenu {
+    let pop = gtk::PopoverMenu::from_model_full(menu, gtk::PopoverMenuFlags::NESTED);
+    pop.set_parent(parent);
+    pop.set_has_arrow(false);
+    let p = pop.clone();
+    parent.connect_destroy(move |_| p.unparent());
+    pop
+}
+
+fn popup_at(pop: &gtk::PopoverMenu, from: &gtk::Widget, to: &impl IsA<gtk::Widget>, x: f64, y: f64) {
+    let at = from.compute_point(to, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
+    pop.popup();
 }
 
 pub(crate) type GuiAction = Box<dyn Fn(&Rc<Gui>)>;
@@ -502,14 +529,9 @@ impl Gui {
     }
 
     fn set_status(&self, text: &str, error: bool) {
-        self.status.set_text(text);
+        extra::show_status(&self.status, text, error);
         self.status_at.set(Instant::now());
         self.wake_at(self.status_at.get() + Duration::from_secs(if error { 15 } else { 5 }));
-        if error {
-            self.status.add_css_class("error");
-        } else {
-            self.status.remove_css_class("error");
-        }
     }
 
     fn reload_folders(&self) {
@@ -633,7 +655,7 @@ impl Gui {
 
     pub(crate) fn open_mailto(self: &Rc<Self>, uri: &str) {
         let Some((to, subject, body)) = thurn_core::compose::parse_mailto(uri) else { return };
-        let Some(account) = self.mail_account(self.list.selected()) else { return };
+        let Some(account) = self.mail_account_for(self.list.selected().map(|r| r.folder_id)) else { return };
         let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg(), &account) else { return };
         let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
         for kv in query.split('&') {
@@ -656,12 +678,12 @@ impl Gui {
         use thurn_core::compose::SentAction;
         let copies = match self.store.sent_history(id) {
             Ok(rows) => rows.into_iter().filter(|(_, r)| self.account_of(r.folder_id)
-                .is_some_and(|account| self.cfg().mail_accounts().any(|a| a.name == account))).collect::<Vec<_>>(),
+                .is_some_and(|account| self.is_mail_account(&account))).collect::<Vec<_>>(),
             Err(e) => return self.set_status(&format!("Could not look up sent messages: {e}"), true),
         };
         let popover = gtk::Popover::new();
         // Return focus to this row when the picker closes so GTK keeps its scroll position.
-        popover.set_parent(anchor);
+        crate::extra::attach_popover(&popover, anchor, None);
         let choices = gtk::Box::new(gtk::Orientation::Vertical, 2);
         if copies.is_empty() {
             choices.append(&gtk::Label::new(Some("No matching sent copy is available.")));
@@ -680,7 +702,6 @@ impl Gui {
         }
         popover.set_child(Some(&gtk::ScrolledWindow::builder().child(&choices).max_content_height(360)
             .propagate_natural_height(true).propagate_natural_width(true).build()));
-        popover.connect_closed(|p| p.unparent());
         popover.popup();
     }
 
@@ -1435,7 +1456,7 @@ impl Gui {
                 write.connect_clicked(move |_| {
                     let Some(g) = g.upgrade() else { return };
                     mb.popdown();
-                    let Some(account) = g.account_of(folder_id).filter(|n| g.cfg().mail_accounts().any(|a| a.name == *n)).or_else(|| g.cfg().mail_accounts().next().map(|a| a.name.clone())) else { return };
+                    let Some(account) = g.mail_account_for(Some(folder_id)) else { return };
                     match thurn_core::compose::Draft::new(&g.cfg(), &account) {
                         Ok(mut d) => {
                             d.to = thurn_core::compose::parse_addrs(&addr);
@@ -1509,15 +1530,10 @@ impl Gui {
         row.append(&copy);
         b.append(&row);
         let pop = gtk::Popover::builder().child(&b).build();
-        pop.set_parent(parent);
-        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        crate::extra::attach_popover(&pop, parent, Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         copy.connect_clicked(move |b| {
             b.clipboard().set_text(&t);
             status.set_text("Address copied");
-        });
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
         });
         pop.popup();
         copy.grab_focus();
@@ -1833,15 +1849,20 @@ impl Gui {
         self.compose_for_row(mode, self.list.selected(), &pane);
     }
 
-    fn mail_account(&self, row: Option<Row>) -> Option<String> {
-        let account = row.and_then(|r| self.account_of(r.folder_id)).filter(|n| self.cfg().mail_accounts().any(|a| a.name == *n)).or_else(|| self.cfg().mail_accounts().next().map(|a| a.name.clone()));
+    fn is_mail_account(&self, name: &str) -> bool {
+        self.cfg().mail_accounts().any(|a| a.name == name)
+    }
+
+    fn mail_account_for(&self, folder: Option<i64>) -> Option<String> {
+        let account = folder.and_then(|id| self.account_of(id)).filter(|n| self.is_mail_account(n))
+            .or_else(|| self.cfg().mail_accounts().next().map(|a| a.name.clone()));
         if account.is_none() { self.set_status("Add a sending account in Account Settings to send mail.", false); }
         account
     }
 
     fn compose_for_row(self: &Rc<Self>, mode: &str, row: Option<Row>, pane: &Pane) {
         use thurn_core::compose::{Draft, ReplyKind};
-        let Some(account) = self.mail_account(row.clone()) else { return };
+        let Some(account) = self.mail_account_for(row.as_ref().map(|r| r.folder_id)) else { return };
         if mode == "compose" {
             match Draft::new(&self.cfg(), &account) {
                 Ok(d) => {
@@ -2036,7 +2057,7 @@ impl Gui {
 
     fn can_move(&self, rows: &[Row]) -> bool {
         if !self.connectivity.network.online() && rows.iter().any(|r|
-            self.account_of(r.folder_id).is_some_and(|name| self.cfg().mail_accounts().any(|a| a.name == name)))
+            self.account_of(r.folder_id).is_some_and(|name| self.is_mail_account(&name)))
         {
             self.set_status("Offline · Moving server mail requires a connection", false);
             return false;
@@ -2425,8 +2446,7 @@ impl Gui {
         // Give errors a longer display time than routine status messages.
         let keep = if self.status.has_css_class("error") { Duration::from_secs(15) } else { Duration::from_secs(5) };
         if !self.status.text().is_empty() && self.status_at.get().elapsed() > keep {
-            self.status.set_text("");
-            self.status.remove_css_class("error");
+            extra::show_status(&self.status, "", false);
         }
         if self.last_act.borrow().as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(20)) {
             self.last_act.borrow_mut().take();
@@ -3065,18 +3085,9 @@ fn build_ui(
     });
     gui.list.view.add_controller(keys);
 
-    let add = |name: &str, f: GuiAction| {
-        let a = gio::SimpleAction::new(name, None);
-        let g = Rc::downgrade(&gui);
-        a.connect_activate(move |_, _| {
-            if let Some(g) = g.upgrade() {
-                f(&g);
-            }
-        });
-        window.add_action(&a);
-    };
+    let add = |name: &str, f: GuiAction| add_action(&window, &gui, name, f);
     add("sync", Box::new(|g| {
-        g.engine.sync_now();
+        g.engine.check_now(None, None);
         g.set_status(if g.connectivity.network.online() { "Checking for new mail…" } else { "Offline · Mail will sync on reconnect" }, false);
     }));
     add("find", Box::new(|g| {
@@ -3294,7 +3305,7 @@ fn build_ui(
     menu.append_section(None, &section(&[("Create Rule from Message…", "clicked.rule-from-message"), ("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
     menu.append_section(None, &section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]));
     menu.append_section(None, &section(&[("Save As…", "win.save-messages"), ("Print…", "win.print")]));
-    let popover = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
+    let popover = context_popover(&menu, &gui.list.view);
     marks::color_flags(popover.upcast_ref());
     // Right-clicking one of several selected messages preserves the selection.
     // Only the clicked row supplies the sender and account for a new rule.
@@ -3309,10 +3320,6 @@ fn build_ui(
     });
     clicked.add_action(&rule);
     popover.insert_action_group("clicked", Some(&clicked));
-    popover.set_parent(&gui.list.view);
-    let p2 = popover.clone();
-    gui.list.view.connect_destroy(move |_| p2.unparent());
-    popover.set_has_arrow(false);
     let g = Rc::downgrade(&gui);
     *gui.list.context.borrow_mut() = Some(Rc::new(move |pos, w, x, y| {
         let Some(g) = g.upgrade() else { return };
@@ -3331,24 +3338,16 @@ fn build_ui(
             let (label, read) = g.list.read_menu_action();
             flags.prepend(Some(label), Some(if read { "win.mark-selection-read" } else { "win.mark-selection-unread" }));
         }
-        let at = w.compute_point(&g.list.view, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
-        popover.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
-        popover.popup();
+        popup_at(&popover, w, &g.list.view, x, y);
     }));
     let folder_scans = gio::Menu::new();
-    let fpop = gtk::PopoverMenu::from_model_full(&folder_menu(&folder_scans), gtk::PopoverMenuFlags::NESTED);
-    fpop.set_parent(&gui.folders.view);
-    let p2 = fpop.clone();
-    gui.folders.view.connect_destroy(move |_| p2.unparent());
-    fpop.set_has_arrow(false);
+    let fpop = context_popover(&folder_menu(&folder_scans), &gui.folders.view);
     let g = Rc::downgrade(&gui);
     *gui.folders.context.borrow_mut() = Some(Rc::new(move |pos, w, x, y| {
         let Some(g) = g.upgrade() else { return };
         g.folders.selection.set_selected(pos);
         g.scan_menu(&folder_scans, false);
-        let at = w.compute_point(&g.folders.view, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
-        fpop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
-        fpop.popup();
+        popup_at(&fpop, w, &g.folders.view, x, y);
     }));
 
     let f = &gui.preview.find_entry;
@@ -3451,25 +3450,10 @@ fn build_ui(
     });
 
     for name in ["compose", "reply", "reply-all", "reply-list", "forward"] {
-        let a = gio::SimpleAction::new(name, None);
-        let g = Rc::downgrade(&gui);
-        let mode = name.to_string();
-        a.connect_activate(move |_, _| {
-            if let Some(g) = g.upgrade() {
-                g.start_compose(&mode);
-            }
-        });
-        window.add_action(&a);
+        add(name, Box::new(move |g| g.start_compose(name)));
     }
     add("mute", Box::new(|g| g.toggle_mute()));
-    let a = gio::SimpleAction::new("block", None);
-    let g = Rc::downgrade(&gui);
-    a.connect_activate(move |_, _| {
-        if let Some(g) = g.upgrade() {
-            g.toggle_block();
-        }
-    });
-    window.add_action(&a);
+    add("block", Box::new(|g| g.toggle_block()));
     // Internal drops file messages. External drops export .eml files.
     let g = Rc::downgrade(&gui);
     *gui.list.drag.borrow_mut() = Some(Rc::new(move |pos| g.upgrade()?.drag_content(pos)));
@@ -3483,22 +3467,8 @@ fn build_ui(
             g.drop_on_folder(folder, ids, moving);
         }
     }));
-    let a = gio::SimpleAction::new("move", None);
-    let g = Rc::downgrade(&gui);
-    a.connect_activate(move |_, _| {
-        if let Some(g) = g.upgrade() {
-            g.move_dialog();
-        }
-    });
-    window.add_action(&a);
-    let a = gio::SimpleAction::new("settings", None);
-    let g = Rc::downgrade(&gui);
-    a.connect_activate(move |_, _| {
-        if let Some(g) = g.upgrade() {
-            settings::Settings::open(&g);
-        }
-    });
-    window.add_action(&a);
+    add("move", Box::new(|g| g.move_dialog()));
+    add("settings", Box::new(|g| settings::Settings::open(g)));
     menus::install(&gui, app);
     gui.install_lifetime(app);
 
@@ -4379,3 +4349,66 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod local_pim_test;
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn registered_actions_match_the_menu_contract() -> anyhow::Result<()> {
+    let (app, g, ..) = live::tests::test_mailboxes()?;
+    let names = |actions: Vec<glib::GString>| {
+        let mut list: Vec<_> = actions.iter().map(|name| name.as_str()).collect();
+        list.sort_unstable();
+        list.join(" ")
+    };
+    assert_eq!(names(app.list_actions()), "close-window front main-window paste-quote quit show-message window");
+    assert_eq!(names(g.window.list_actions()), [
+        "about accounts-export accounts-import activity add-sender address-book apply-rules archive",
+        "block browser cal-export cal-import calendar calendar-activity col-account col-attach",
+        "col-date col-flag col-from col-mailbox col-priority col-size col-status col-tags col-to",
+        "compose copy default-body-view delete doctor edit-copy edit-cut edit-new edit-paste",
+        "edit-redo edit-select-all edit-undo empty-junk empty-trash export-pdf find find-message",
+        "find-next find-prev flag-color folder-delete folder-new folder-next folder-pane folder-prev",
+        "folder-read folder-rename forward forward-attached from-template go-back go-folder",
+        "go-forward go-next go-next-thread go-next-unread go-prev go-prev-thread go-prev-unread",
+        "headers junk keys links mark-selection-read mark-selection-unread move move-again mute",
+        "new-event new-task open-conversation open-data open-file open-log open-window print redirect",
+        "reindex-folder reply reply-all reply-list rescan-account rescan-folder rescan-message",
+        "rule-from-message rules run-rules-folder save-attachments save-messages saved-search-new",
+        "scan-account scan-cancel scan-folder scan-message select-thread send-again set-priority",
+        "settings shortcuts sort source subscriptions sync sync-account sync-folder tag-0 tag-1 tag-2",
+        "tag-3 tag-4 tag-5 tasks threads threads-collapse threads-expand today toggle-flag",
+        "toggle-read undo zoom-in zoom-out zoom-reset",
+    ].join(" "));
+    app.activate_action("main-window", None);
+    live::tests::wait(|| g.window.is_visible());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn context_menus_enable_expected_actions() -> anyhow::Result<()> {
+    use live::tests::wait;
+    let (_app, g, ..) = live::tests::test_mailboxes()?;
+    g.window.present();
+    wait(|| g.row_load.borrow().is_none() && g.list.total() > 0);
+    for (view, commands) in [
+        (g.list.view.upcast_ref::<gtk::Widget>(), &["reply", "forward", "archive", "move", "copy", "delete"][..]),
+        (g.folders.view.upcast_ref::<gtk::Widget>(), &["folder-new", "folder-rename", "folder-delete", "folder-read", "subscriptions"][..]),
+    ] {
+        let gesture = |w: &gtk::Widget| {
+            w.observe_controllers().iter::<glib::Object>().flatten()
+                .filter_map(|c| c.downcast::<gtk::GestureClick>().ok()).find(|g| g.button() == 3)
+        };
+        let find = || local_pim_test::find(view, &|w: &gtk::Widget| w.is_mapped() && gesture(w).is_some())
+            .and_then(|w| gesture(&w));
+        wait(|| find().is_some());
+        find().unwrap().emit_by_name::<()>("pressed", &[&1i32, &2f64, &2f64]);
+        let popup = || local_pim_test::find(view, &|p: &gtk::PopoverMenu| p.is_mapped());
+        wait(|| popup().is_some());
+        for name in commands {
+            assert!(g.window.is_action_enabled(name), "disabled {name}");
+        }
+        popup().unwrap().popdown();
+        wait(|| popup().is_none());
+    }
+    Ok(())
+}

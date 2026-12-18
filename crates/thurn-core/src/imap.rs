@@ -122,10 +122,7 @@ pub async fn password(acct: &Account) -> Result<String> {
 }
 
 pub(crate) async fn run_password_cmd(cmd: &str) -> Result<String> {
-    #[cfg(windows)]
     let out = tokio::process::Command::from(crate::configured_command(cmd)?).output().await?;
-    #[cfg(unix)]
-    let out = tokio::process::Command::new("sh").arg("-c").arg(cmd).output().await?;
     if !out.status.success() {
         bail!("password_cmd failed with {}", out.status);
     }

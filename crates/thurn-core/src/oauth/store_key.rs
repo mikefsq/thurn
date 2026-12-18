@@ -365,7 +365,7 @@ impl Locked<'_> {
 pub fn migrate(paths: &Paths) -> Result<Vec<String>> {
     // A Graph test uses its supplied token. Reject malformed overrides before
     // inventorying the profile, even if sync hasn't made its first request.
-    if crate::graph_contacts::fixture_token()?.is_some() {
+    if crate::graph::client::fixture_token()?.is_some() {
         return Ok(Vec::new());
     }
     let held = lock(paths)?;

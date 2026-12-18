@@ -334,7 +334,7 @@ impl Card {
             let (scheme, handle) = text.split_once(':').filter(|(s, _)| !s.contains('@') && !s.contains(' ')).map(|(s, h)| (s.to_string(), h.to_string())).unwrap_or((String::new(), text.clone()));
             let service = if !legacy.is_empty() {
                 legacy.to_string()
-            } else if let Some(s) = Card::param(p, "X-SERVICE-TYPE") {
+            } else if let Some(s) = p.param("X-SERVICE-TYPE") {
                 s.trim_matches('"').to_string()
             } else {
                 match scheme.as_str() {
@@ -396,14 +396,10 @@ impl Card {
         ["X-AIM", "X-JABBER", "X-SKYPE", "X-SKYPE-USERNAME", "X-ICQ", "X-MSN", "X-YAHOO", "X-GOOGLE-TALK", "X-GTALK", "X-QQ", "X-GADUGADU"].contains(&name)
     }
 
-    fn param<'a>(p: &'a Prop, key: &str) -> Option<&'a str> {
-        p.params.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
-    }
-
     /// The birthday: "1980-03-15", or "--03-15" without a year.
     pub fn birthday(&self) -> String {
         let Some(p) = self.get("BDAY") else { return String::new() };
-        let omit = Card::param(p, "X-APPLE-OMIT-YEAR");
+        let omit = p.param("X-APPLE-OMIT-YEAR");
         date_text(p.text().trim(), omit).unwrap_or_else(|| p.text())
     }
 
@@ -448,7 +444,7 @@ impl Card {
             let bytes = base64::engine::general_purpose::STANDARD.decode(data.replace(['\r', '\n', ' '], "")).ok()?;
             return Some((bytes, mime));
         }
-        let enc = Card::param(p, "ENCODING").unwrap_or("");
+        let enc = p.param("ENCODING").unwrap_or("");
         if !(enc.eq_ignore_ascii_case("b") || enc.eq_ignore_ascii_case("base64")) {
             return None;
         }

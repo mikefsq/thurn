@@ -1249,8 +1249,7 @@ pub async fn test(acct: &Account, paths: &Paths) -> Vec<(String, Result<()>)> {
         out.push(("sending via JMAP submission".into(), result));
     } else if let Some(smtp) = &acct.smtp {
         let r = async {
-            let t = crate::send::transport(acct, paths).await?;
-            anyhow::ensure!(t.test_connection().await?, "server did not accept the connection");
+            crate::send::test_smtp(acct, paths).await?;
             Ok(())
         }
         .await;
@@ -1384,8 +1383,7 @@ impl Step {
                 .and_then(|c| crate::jmap::require_capability(&c, "urn:ietf:params:jmap:submission"))
                 .map(|_| "JMAP submission available".to_owned()).map_err(|e| format!("{e:#}")),
             StepKind::Send(acct) => async {
-                let t = crate::send::transport(acct, paths).await?;
-                anyhow::ensure!(t.test_connection().await?, "server did not accept the connection");
+                crate::send::test_smtp(acct, paths).await?;
                 Ok(())
             }
             .await
@@ -1397,9 +1395,9 @@ impl Step {
                     crate::oauth::graph_send_token(acct, paths).await?;
                     return Ok("allowed (nothing sent)".to_string());
                 }
-                let g = crate::graph_contacts::Graph::new(crate::oauth::graph_token(acct, paths).await?)?;
+                let g = crate::graph::client::Graph::new(crate::oauth::graph_token(acct, paths).await?)?;
                 let path = if *check == GraphCheck::Calendars { "me/calendars?$select=name" } else { "me/contactFolders?$select=displayName" };
-                let (_, v) = g.call(crate::graph_contacts::Operation::Get, &format!("{}/{path}", crate::graph_contacts::base()), None, None).await?;
+                let (_, v) = g.call(crate::graph::client::Operation::Get, &format!("{}/{path}", crate::graph::client::base()), None, None).await?;
                 let names: Vec<String> = v["value"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().or(x["displayName"].as_str()).map(String::from)).collect();
                 Ok::<_, anyhow::Error>(match check {
                     GraphCheck::Calendars => format!("{} found: {}", names.len(), names.join(", ")),
@@ -1410,7 +1408,7 @@ impl Step {
             .await
             .map_err(|e| format!("{e:#}")),
             StepKind::Dav(acct, d, kind) => async {
-                let c = crate::addressbook::client_for(acct, paths, d, *kind).await?;
+                let c = crate::dav_client::client_for(acct, paths, d, *kind).await?;
                 let cols = c.collections(*kind).await?;
                 Ok::<_, anyhow::Error>(format!("{} found: {}", cols.len(), cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")))
             }
@@ -1429,7 +1427,7 @@ pub fn store_password(config_file: &Path, name: &str, kind: &str, password: &str
         let a = cfg.account(name)?;
         if a.cal.as_ref().is_some_and(|c| c.password.is_none() && c.password_cmd.is_none() && c.oauth_account.is_none())
             && crate::secrets::lookup("cal", name)?.is_none() {
-            anyhow::ensure!(crate::addressbook::identical_dav_scopes(a)?, "Set the calendar password first. The two DAV services allow different origins.");
+            anyhow::ensure!(crate::dav_client::identical_dav_scopes(a)?, "Set the calendar password first. The two DAV services allow different origins.");
             crate::secrets::set("cal", name, &old)?;
             anyhow::ensure!(crate::secrets::lookup("cal", name)?.as_deref() == Some(&old), "Calendar password verification failed");
         }
@@ -1646,25 +1644,11 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
         let owners = store_key::owners(&previous).chain(store_key::owners(&cfg)).collect::<std::collections::BTreeSet<_>>();
         Inventory::profile(paths, owners)?.preserve(&held)?;
     }
-    let mut tokens = Vec::new();
+    let mut tokens = crate::platform::secret_file::Tokens::default();
     for (key, value) in grants {
-        let previous = store_key::read(paths, &key)?;
-        #[cfg(windows)]
-        {
-            let path = paths.credentials().join(format!("{}.json", key.name()));
-            let incoming = stage(&path, &crate::oauth::encode_token(value.as_bytes())?)?;
-            let backup = if previous.is_some() { Some(stage(&path, &std::fs::read(&path)?)?.into_temp_path()) } else { None };
-            tokens.push((path, incoming, backup));
-        }
-        #[cfg(unix)]
-        {
-            drop(previous);
-            tokens.push((key.name(),value));
-        }
+        tokens.stage(paths, key, value)?;
     }
     crate::store::rename::restore_maildirs(paths, &cfg)?;
-    #[cfg(windows)]
-    let mut installed = Vec::new();
     let mut keyring = Vec::new();
     let install = || -> Result<(Config, Vec<String>)> {
         for (key, secret) in &b.secrets {
@@ -1672,15 +1656,7 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
             let legacy = kind == "dav" && !b.scoped_contacts.iter().any(|n| n == name);
             restore_secret(kind, name, secret, legacy, &mut keyring)?;
         }
-        #[cfg(windows)]
-        for (path, incoming, backup) in tokens {
-            incoming.persist(&path)?;
-            installed.push((path, backup));
-        }
-        #[cfg(unix)]
-        for (name, token) in tokens {
-            restore_secret(store_key::KIND, &name, &token, false, &mut keyring)?;
-        }
+        tokens.install(|name, token| restore_secret(store_key::KIND, name, token, false, &mut keyring))?;
         if let Some(old) = old {
             let backup = paths.config_file.with_extension("toml.bak");
             stage(&backup, &old)?.persist(&backup)?;
@@ -1705,18 +1681,7 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
                     recovery.push(format!("keyring entry {kind}:{name}: {e:#}"));
                 }
             }
-            #[cfg(windows)]
-            for (path, previous) in installed.into_iter().rev() {
-                if let Some(file) = previous {
-                    if let Err(e) = file.persist(&path) {
-                        let cause = e.error;
-                        let backup = e.path.keep().map(|p| p.display().to_string()).unwrap_or_else(|e| e.to_string());
-                        recovery.push(format!("{}: {cause}. Previous token: {backup}", path.display()));
-                    }
-                } else if let Err(e) = std::fs::remove_file(&path) {
-                    recovery.push(format!("{}: {e}", path.display()));
-                }
-            }
+            tokens.rollback(&mut recovery);
             if !recovery.is_empty() {
                 return Err(error.context(format!("Credential recovery requires attention: {}", recovery.join(", "))));
             }

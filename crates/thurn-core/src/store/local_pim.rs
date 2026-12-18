@@ -295,9 +295,7 @@ pub(crate) fn import_calendar(paths: &Paths, cal: &Calendar, root: Component) ->
             component.set_text("UID", &uid);
         }
         let item = items.entry(uid).or_insert_with(|| {
-            let mut item = Component::new("VCALENDAR");
-            item.set_raw("VERSION", &[], "2.0");
-            item.set_raw("PRODID", &[], "-//thurn//calendar//EN");
+            let mut item = Component::calendar();
             item.children.extend(zones.iter().cloned());
             item
         });

@@ -123,19 +123,17 @@ impl CalActivity {
         if !Refresh::begin(&self.refresh_state) { return; }
         let w = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(job).await;
+            let result = crate::jobs::work("activity", job).await;
             let Some(me) = w.upgrade() else { return };
             if Refresh::end(&me.refresh_state) { return me.refresh(); }
-            let (pending, history) = result.unwrap_or_else(|_| (Err("Worker interrupted".into()), vec![]));
+            let (pending, history) = result.unwrap_or_else(|e| (Err(e), vec![]));
             me.fill(pending, history);
         });
     }
 
     fn fill(self: &Rc<Self>, pending: Pending, history: Vec<Record>) {
         let was = self.list.selected_row().map(|r| r.widget_name().to_string());
-        while let Some(c) = self.list.first_child() {
-            self.list.remove(&c);
-        }
+        self.list.remove_all();
         let mut items = vec![];
         let (answers, arrived) = match pending {
             Ok(p) => p,
@@ -194,9 +192,7 @@ impl CalActivity {
     }
 
     fn clear_detail(&self) {
-        while let Some(c) = self.detail.first_child() {
-            self.detail.remove(&c);
-        }
+        crate::extra::clear_box(&self.detail);
     }
 
     fn show(self: &Rc<Self>, item: &Item) {
@@ -434,7 +430,7 @@ fn refresh_after_interruption() -> anyhow::Result<()> {
     let other = gui.calact_win.borrow().clone().unwrap();
     wait(|| other.refresh_state.get() == Refresh::Idle);
     release.send(())?;
-    wait(|| done.try_recv().is_ok());
+    wait(|| done.try_recv().is_ok()); // test-only receiver
     glib::MainContext::default().block_on(glib::timeout_future(std::time::Duration::from_millis(50)));
     assert!(weak.upgrade().is_none());
     assert!(crate::local_pim_test::find(other.list.upcast_ref(),

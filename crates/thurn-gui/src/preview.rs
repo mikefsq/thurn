@@ -755,9 +755,7 @@ impl Preview {
 
     /// Show images embedded in the message without requesting remote resources.
     pub fn set_images(&self, images: &[(String, gdk::Texture)]) {
-        while let Some(c) = self.images.first_child() {
-            self.images.remove(&c);
-        }
+        crate::extra::clear_box(&self.images);
         for (name, tex) in images {
             let pic = gtk::Picture::for_paintable(tex);
             pic.set_can_shrink(true);
@@ -880,16 +878,12 @@ impl Preview {
     pub fn clear_attachments(&self) {
         self.rescan.reset();
         self.attach_bar.reset();
-        while let Some(c) = self.attachments.first_child() {
-            self.attachments.remove(&c);
-        }
+        self.attachments.remove_all();
     }
 
     pub fn clear_conversation(&self) {
         self.conversation_bar.reset();
-        while let Some(c) = self.conversation.first_child() {
-            self.conversation.remove(&c);
-        }
+        crate::extra::clear_box(&self.conversation);
     }
 
     /// Expand conversation messages inline with their quoted history collapsed.

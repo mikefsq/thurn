@@ -111,7 +111,7 @@ pub struct Opening {
 impl OpeningCache {
     fn folder(&self, store: &Store, folder: i64, ascending: bool, revision: i64) -> Result<Headers> {
         let slot = {
-            let mut entries = self.entries.lock().unwrap();
+            let mut entries = crate::store::lock(&self.entries);
             let previous = entries
                 .iter()
                 .position(|e| e.folder == folder && e.ascending == ascending)
@@ -129,7 +129,7 @@ impl OpeningCache {
         };
         // Coalesce concurrent reads of one mailbox without blocking another
         // mailbox's opening screen on unrelated draft files or disk I/O.
-        let mut saved = slot.lock().unwrap();
+        let mut saved = crate::store::lock(&slot);
         if let Some(rows) = saved.as_ref() {
             return Ok(rows.clone());
         }
@@ -426,8 +426,7 @@ impl Browse {
         if newest == seq || (self.shared && self.store.folder_revision(&self.folders)? == self.revision) {
             return Ok(Some((newest, vec![], None)));
         }
-        let oldest: Option<i64> = tx.query_row("SELECT min(seq) FROM changes", [], |r| r.get(0))?;
-        if newest < seq || newest - seq > 4096 || oldest.is_none_or(|first| first > seq + 1) {
+        if newest < seq || newest - seq > 4096 || !crate::store::changes_cover(&tx, seq)? {
             return Ok(None);
         }
         let mut changed = HashSet::new();

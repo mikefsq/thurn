@@ -257,7 +257,7 @@ pub(crate) fn next_due(store: &Store, account: &str) -> Result<Option<i64>> {
     while let Some(row) = rows.next()? {
         if row.get::<_, String>(1)? != "scheduled" { return Ok(Some(0)); }
         let key = (account.to_owned(), row.get::<_, String>(0)?);
-        let retry = RETRY.lock().unwrap().get(&key).copied().unwrap_or(0);
+        let retry = crate::store::lock(&RETRY).get(&key).copied().unwrap_or(0);
         let at = row.get::<_, i64>(2)?.max(retry);
         next = Some(next.map_or(at, |t| t.min(at)));
     }
@@ -266,7 +266,7 @@ pub(crate) fn next_due(store: &Store, account: &str) -> Result<Option<i64>> {
 
 fn retry_wait(account: &str, key: &str) -> bool {
     let now = jiff::Timestamp::now().as_second();
-    let mut retry = RETRY.lock().unwrap();
+    let mut retry = crate::store::lock(&RETRY);
     retry.retain(|_, at| *at > now);
     retry.contains_key(&(account.to_string(), key.to_string()))
 }
@@ -395,9 +395,7 @@ async fn process_jobs(
                             "UPDATE outbox SET state='scheduled' WHERE account=?1 AND draft_id=?2 AND state='claimed'",
                             params![acct.name, key],
                         )?;
-                        RETRY
-                            .lock()
-                            .unwrap()
+                        crate::store::lock(&RETRY)
                             .insert((acct.name.clone(), key.clone()), jiff::Timestamp::now().as_second() + RETRY_AFTER);
                         return Err(e.context("Not sent. Trying again in five minutes"));
                     }
@@ -638,9 +636,9 @@ password="unused"
         assert_eq!(next_due(&store, "a").unwrap(), Some(100));
         assert_eq!(next_due(&store, "other").unwrap(), None);
         let key = ("a".to_string(), built.message_id);
-        RETRY.lock().unwrap().insert(key.clone(), jiff::Timestamp::now().as_second() + 300);
+        crate::store::lock(&RETRY).insert(key.clone(), jiff::Timestamp::now().as_second() + 300);
         assert!(next_due(&store, "a").unwrap().unwrap() > 100);
-        RETRY.lock().unwrap().remove(&key);
+        crate::store::lock(&RETRY).remove(&key);
         for (state, due) in [("claimed", Some(0)), ("accepted", Some(0)), ("review", None), ("uncertain", None)] {
             store.db.execute("UPDATE outbox SET state=?1", [state]).unwrap();
             assert_eq!(next_due(&store, "a").unwrap(), due);
@@ -718,7 +716,7 @@ password="unused"
 
     #[tokio::test]
     async fn ambiguous_graph_sends_stay_held_after_restart() {
-        use crate::graph_contacts::{Operation, tests::after_accept};
+        use crate::graph::client::{Operation, tests::after_accept};
         for status in [503, 0] {
             let (_dir, paths, cfg, mut store, folder) = fixture();
             let raw = fs::read(send::postpone(&store, &draft(&cfg)).unwrap().unwrap()).unwrap();
@@ -1046,16 +1044,16 @@ password="unused"
         assert!(!files.exists());
         // A prolonged outage must never exhaust the retries for a confirmed unsent message.
         for attempt in 2..=20 {
-            RETRY.lock().unwrap().remove(&("a".to_string(), key.clone()));
+            crate::store::lock(&RETRY).remove(&("a".to_string(), key.clone()));
             process_with(&cfg, &cfg.accounts[0], &paths, &offline).await.unwrap();
             assert_eq!(calls.get(), attempt);
             assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         }
-        RETRY.lock().unwrap().remove(&("a".to_string(), key.clone()));
+        crate::store::lock(&RETRY).remove(&("a".to_string(), key.clone()));
         let notes = process(&cfg, &cfg.accounts[0], &paths).await.unwrap();
         assert!(notes.iter().all(|n| n.as_ref().is_err_and(|e| e.contains("Trying again"))), "{notes:?}");
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
-        RETRY.lock().unwrap().remove(&("a".to_string(), key.clone()));
+        crate::store::lock(&RETRY).remove(&("a".to_string(), key.clone()));
         let accept = async |_: &Account, _: &Paths, _: &Built| Ok(send::Route::Smtp);
         process_with(&cfg, &cfg.accounts[0], &paths, &accept).await.unwrap();
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Accepted));

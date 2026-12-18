@@ -68,7 +68,7 @@ impl Pending {
         })
     }
 
-    pub(super) fn record(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    pub(super) fn record(&self, tx: &rusqlite::Connection) -> Result<()> {
         tx.execute("INSERT INTO pending_conversions
             (archive_id,old_account,source,target,root_inode,parent_inode,original_hash,updated_hash,root_identity,parent_identity)
             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -259,7 +259,7 @@ pub(crate) fn ensure_published(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_profile(paths: &Paths) -> Result<()> {
+pub(crate) fn check_profile(paths: &Paths) -> Result<()> {
     if paths.db().try_exists()? {
         let db = Connection::open_with_flags(paths.db(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         ensure_published(&db)?;

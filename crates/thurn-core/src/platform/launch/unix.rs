@@ -77,3 +77,9 @@ mod tests {
         Ok(())
     }
 }
+
+pub fn configured_command(line: &str) -> Result<std::process::Command> {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(line);
+    Ok(cmd)
+}

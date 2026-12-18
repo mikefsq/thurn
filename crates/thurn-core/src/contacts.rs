@@ -146,7 +146,7 @@ impl Book {
         let mut sources = self.0.build.lock().unwrap();
         loop {
             let generation = self.0.state.lock().unwrap().generation;
-            let cfg = Config::load_for_setup(&paths.config_file)?;
+            let cfg = Config::existing(&paths.config_file)?;
             let identities: Vec<_> = cfg.accounts.iter().flat_map(|a| &a.identities).map(|i| i.address.clone()).collect();
             let books: Vec<_> = crate::addressbook::accounts(&cfg).into_iter().map(|a| a.name).collect();
             let mut directory_read = None;
@@ -351,7 +351,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let paths = crate::Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().join("data") };
         std::fs::write(&paths.config_file, "")?;
-        let mut store = Store::open(&paths)?;
+        let store = Store::open(&paths)?;
         let sent = store.upsert_folder("test", "Sent", None, Some("sent"), true)?;
         let book = Book::default();
         let checker = book.clone();

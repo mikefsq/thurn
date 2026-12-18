@@ -35,7 +35,7 @@ impl Target {
 // attachment under the lock so a settings change cannot redirect an old command.
 fn lock_local(paths: &Paths, local: &LocalMailbox) -> Result<std::fs::File> {
     let lock = crate::store::lock_account(&paths.data_dir, &local.name)?.context("Local Maildir is busy. Try again when indexing finishes.")?;
-    anyhow::ensure!(Config::load_for_setup(&paths.config_file)?.local.contains(local), "Local Maildir account changed");
+    anyhow::ensure!(Config::existing(&paths.config_file)?.local.contains(local), "Local Maildir account changed");
     crate::store::local::validate_root(paths, &local.path)?;
     Ok(lock)
 }

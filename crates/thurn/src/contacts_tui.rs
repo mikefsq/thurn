@@ -6,7 +6,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use crate::calendar_tui::{Jobs, sync_each, sync_result};
+use crate::jobs::{Jobs, sync_each, sync_result};
 use thurn_core::Paths;
 use thurn_core::addressbook::{self, Book, Entry};
 use thurn_core::compose::Addr;
@@ -104,13 +104,7 @@ impl ContactsView {
             .all
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                q.is_empty()
-                    || e.card.name().to_lowercase().contains(&q)
-                    || e.card.org().to_lowercase().contains(&q)
-                    || e.card.emails().iter().any(|x| x.1.to_lowercase().contains(&q))
-                    || e.card.phones().iter().any(|x| x.1.contains(&q))
-            })
+            .filter(|(_, e)| e.card.matches(&q))
             .map(|(i, _)| i)
             .collect();
         self.sel = self.sel.min(self.shown.len().saturating_sub(1));
@@ -325,7 +319,7 @@ impl ContactsView {
                 let email = c.emails().first().map(|e| e.1.clone()).unwrap_or_default();
                 let mark = if c.is_group() { "👥 " } else { "" };
                 let text = format!(" {mark}{}  {email}", c.name());
-                let text: String = text.chars().take(w).collect();
+                let text = crate::text::fit(&text, w);
                 if i == self.sel { Line::styled(text, Style::new().add_modifier(Modifier::REVERSED)) } else { Line::raw(text) }
             })
             .collect();
@@ -333,18 +327,8 @@ impl ContactsView {
         let detail: Vec<Line> = match self.current() {
             Some(e) => {
                 let book = self.book_of(e).map(|b| format!("{} ({})", b.name, b.account)).unwrap_or_default();
-                let name = e.card.name();
-                let mut v: Vec<Line> = crate::contacts_cli::describe(&e.card)
-                    .lines()
-                    .filter_map(|l| match l.strip_prefix("  name: ") {
-                        // Omit structured name fields when they duplicate the display name.
-                        Some(parts) => {
-                            let words = parts.split('|').map(str::trim).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
-                            (words != name).then(|| format!("  name: {words}"))
-                        }
-                        None => Some(l.to_string()),
-                    })
-                    .map(Line::raw)
+                let mut v: Vec<Line> = crate::contact_text::describe(&e.card, false)
+                    .lines().map(|l| Line::raw(l.to_owned()))
                     .collect();
                 if let Some(first) = v.first_mut() {
                     *first = Line::styled(first.to_string(), Style::new().add_modifier(Modifier::BOLD));

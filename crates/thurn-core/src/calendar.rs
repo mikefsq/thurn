@@ -13,6 +13,11 @@ use thurn_dav::{Client, Kind};
 use jiff::{SignedDuration, Timestamp, ToSpan, civil};
 mod zone;
 pub use crate::jmap_calendar::{Access, Share, Sharing, sharing, change_share, subscribe};
+pub mod collections;
+pub mod input;
+mod backend;
+use backend::Backend;
+pub(crate) use backend::{client, insert_invitation, put_back};
 mod recurrence;
 pub use zone::{CalendarTime, Tz, at_local, local_zone, zone_names};
 
@@ -171,7 +176,7 @@ pub fn objects(store: &Store) -> Result<Vec<Object>> {
 
 pub(crate) fn objects_in(store: &Store, calendar: Option<i64>) -> Result<Vec<Object>> {
     let mut objects = Vec::new();
-    visit_objects(store, calendar, |object| objects.push(object))?;
+    visit_objects(store, calendar, |object| { objects.push(object); Ok(()) })?;
     Ok(objects)
 }
 
@@ -180,18 +185,22 @@ pub(crate) fn objects_in(store: &Store, calendar: Option<i64>) -> Result<Vec<Obj
 pub fn visit_calendar_objects(store: &Store, cal: &Calendar, mut visit: impl FnMut(Object)) -> Result<()> {
     let graph = crate::graph_calendar::is_graph(cal);
     visit_objects(store, Some(cal.id), |o| {
-        if !graph || !crate::graph_calendar::hidden_import(store, &o).unwrap_or(false) {
+        if !graph || !crate::graph_calendar::hidden_import(store, &o)? {
             visit(o);
         }
+        Ok(())
     })
 }
 
 /// Parse one item at a time so reminder scheduling need not retain a calendar.
-fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Object)) -> Result<()> {
+fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Object) -> Result<()>) -> Result<()> {
     store.visit_events(calendar, |r| {
         if let Some(ical) = parse_ical(&r.data) {
-            visit(Object { graph: r.versions(), id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical });
+            visit(Object { graph: r.versions(), id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical })?;
+        } else {
+            log::warn!("calendar: skipping unreadable event {}", crate::logging::request_ref(&r.url));
         }
+        Ok(())
     })
 }
 
@@ -207,12 +216,6 @@ pub fn accounts(cfg: &Config) -> Vec<Account> {
     v
 }
 
-pub(crate) async fn client(acct: &Account, paths: &Paths) -> Result<Client> {
-    anyhow::ensure!(!acct.jmap_calendars(), "This operation requires CalDAV");
-    let Some(dav) = &acct.cal else { bail!("account {} has no calendars turned on", acct.name) };
-    crate::addressbook::client_for(acct, paths, dav, Kind::Calendars).await
-}
-
 /// A server calendar, including calendars not yet added to this device.
 #[derive(Clone, Debug)]
 pub struct AvailableCalendar {
@@ -225,10 +228,10 @@ pub struct AvailableCalendar {
 }
 
 pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalendar>> {
-    if acct.jmap_calendars() {
+    if Backend::of(acct, None) == Backend::Jmap {
         return crate::jmap_calendar::browse(acct, paths).await;
     }
-    if crate::graph_calendar::uses_graph(acct) {
+    if Backend::of(acct, None) == Backend::Graph {
         return crate::graph_calendar::browse(acct, paths).await;
     }
     let c = client(acct, paths).await?;
@@ -273,8 +276,8 @@ async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collecti
 }
 
 async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Result<crate::SyncOutcome> {
-    if acct.jmap_calendars() { return crate::jmap_calendar::sync(acct, paths).await.map(Into::into); }
-    if crate::graph_calendar::uses_graph(acct) {
+    if Backend::of(acct, None) == Backend::Jmap { return crate::jmap_calendar::sync(acct, paths).await.map(Into::into); }
+    if Backend::of(acct, None) == Backend::Graph {
         return crate::graph_calendar::sync(acct, paths).await.map(Into::into);
     }
     let c = client(acct, paths).await?;
@@ -314,42 +317,17 @@ fn keep_delegated(cached: &[crate::store::CalendarRow], account: &str, found: &m
 
 
 pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str, color: &str) -> Result<()> {
-    if acct.name == LOCAL_PIM { return local_pim::create_calendar(paths, name, color); }
-    if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, None, name, color, false).await; }
-    if crate::graph_calendar::uses_graph(acct) {
-        return crate::graph_calendar::create_calendar(acct, paths, name).await;
-    }
-    let c = client(acct, paths).await?;
-    c.make_calendar(name, color).await?;
-    sync(acct, paths).await.map(|_| ())
+    Backend::of(acct, None).create_collection(acct, paths, name, color).await
 }
 
 /// Empty fields leave the existing name or color unchanged.
 pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
-    if cal.is_local() { return local_pim::set_calendar(paths, cal, name, color); }
-    if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), name, color, false).await; }
-    if crate::graph_calendar::is_graph(cal) {
-        return crate::graph_calendar::rename_calendar(acct, paths, cal, name, color).await;
-    }
-    let c = client(acct, paths).await?;
-    c.set_props(&cal.url, name, color).await?;
-    let store = Store::open(paths)?;
-    store.upsert_calendar(&cal.account, &cal.url, if name.is_empty() { &cal.name } else { name }, if color.is_empty() { &cal.color } else { color }, cal.readonly, cal.delegated)?;
-    Ok(())
+    Backend::of(acct, Some(cal)).rename_collection(acct, paths, cal, name, color).await
 }
 
 /// Deletion removes the collection and its contents on the server.
 pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
-    if cal.is_local() { return local_pim::delete_calendar(paths, cal); }
-    if acct.jmap_calendars() { return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), "", "", true).await; }
-    if crate::graph_calendar::is_graph(cal) {
-        return crate::graph_calendar::delete_calendar(acct, paths, cal).await;
-    }
-    let c = client(acct, paths).await?;
-    c.delete_collection(&cal.url).await?;
-    let store = Store::open(paths)?;
-    let keep: Vec<i64> = store.calendars()?.into_iter().filter(|k| k.account == cal.account && k.id != cal.id).map(|k| k.id).collect();
-    store.drop_calendars(&cal.account, &keep)
+    Backend::of(acct, Some(cal)).delete_collection(acct, paths, cal).await
 }
 
 
@@ -407,7 +385,10 @@ pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Res
             Ok(r) if r.status() == reqwest::StatusCode::NOT_MODIFIED => store.set_calendar_state(id, &etag, &now.to_string())?,
             Ok(r) if r.status().is_success() => {
                 let tag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                let body = r.text().await.unwrap_or_default();
+                let body = match r.text().await {
+                    Ok(body) => body,
+                    Err(e) => { errors.push(format!("{}: {e}", s.name)); continue; }
+                };
                 if ical::parse(&body).is_none() {
                     errors.push(format!("{}: not a calendar", s.name));
                     continue;
@@ -646,7 +627,7 @@ fn match_vtimezone(vtz: &Component) -> Option<&'static str> {
     let std_off = std.map(|x| x.1).or_else(|| vtz.children_named("STANDARD").next().and_then(|p| parse_offset(&p.text("TZOFFSETTO"))))?;
     let canonical = |n: &str| ["America/", "Europe/", "Asia/", "Africa/", "Australia/", "Pacific/", "Atlantic/", "Indian/"].iter().any(|p| n.starts_with(p));
     let mid = |m| Tz::UTC.resolve(civil::date(year, m, 15).at(0, 0, 0, 0)).unwrap();
-    calcard_next::common::timezone::IanaTz::all().filter(|z| canonical(z.name())).find(|z| {
+    zone::IanaTz::all().filter(|z| canonical(z.name())).find(|z| {
         let zone = z.time_zone();
         let offset = |t| zone.to_offset(t).seconds();
         let Some((d_at, d_off)) = dst else { return offset(mid(1)) == std_off && offset(mid(7)) == std_off };
@@ -1191,11 +1172,7 @@ pub enum Alert {
 impl Repeat {
     pub fn of(rrule: Option<&str>) -> Repeat {
         let Some(r) = rrule else { return Repeat::Never };
-        let parts: Vec<&str> = r.split(';').collect();
-        if parts.len() != 1 {
-            return Repeat::Custom(r.to_string());
-        }
-        match parts[0].to_ascii_uppercase().as_str() {
+        match r.to_ascii_uppercase().as_str() {
             "FREQ=DAILY" => Repeat::Daily,
             "FREQ=WEEKLY" => Repeat::Weekly,
             "FREQ=MONTHLY" => Repeat::Monthly,
@@ -1238,9 +1215,8 @@ pub struct Edit {
     pub detach: Vec<String>,
 }
 
-fn stamp_now() -> String {
-    Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string()
-}
+pub(crate) fn utc_stamp(t: Timestamp) -> String { t.strftime("%Y%m%dT%H%M%SZ").to_string() }
+pub(crate) fn stamp_now() -> String { utc_stamp(Timestamp::now()) }
 
 /// Apply the recurrence rule only when editing the series.
 fn apply(ev: &mut Component, e: &Edit, series: bool, editor: Option<(&Account, &Paths)>) -> Result<()> {
@@ -1341,8 +1317,8 @@ pub(crate) fn advance_if_organizer(event: &mut Component, account: &Account, pat
     if event.get(crate::invite::X_FROM).is_some_and(|p| !crate::invite::Person::of(p).email.eq_ignore_ascii_case(&organizer.email)) {
         return Ok(());
     }
-    let owns = account.is_me(&organizer.email) || (paths.config_file.is_file() &&
-        Config::load_for_setup(&paths.config_file)?.accounts.iter().any(|a| a.is_me(&organizer.email)));
+    let owns = account.is_me(&organizer.email) || Config::read(&paths.config_file)?
+        .is_some_and(|cfg| cfg.accounts.iter().any(|a| a.is_me(&organizer.email)));
     if owns {
         crate::invite::advance_sequence(event)?;
     }
@@ -1365,52 +1341,26 @@ pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> 
     if cal.readonly {
         bail!("{} is read only", cal.name);
     }
-    if crate::graph_calendar::is_graph(cal) {
+    if Backend::of(acct, Some(cal)) == Backend::Graph {
         return crate::graph_calendar::create(acct, paths, cal, e).await;
     }
-    let uid = crate::addressbook::new_uid();
+    let uid = crate::ids::new_uid();
     let mut ev = Component::new("VEVENT");
     ev.set_text("UID", &uid);
     ev.set_raw("CREATED", &[], &stamp_now());
     apply(&mut ev, e, true, None)?;
-    let mut root = Component::new("VCALENDAR");
-    root.set_raw("VERSION", &[], "2.0");
-    root.set_raw("PRODID", &[], "-//thurn//calendar//EN");
+    let mut root = Component::calendar();
     root.children.push(ev);
-    if cal.is_local() { return local_pim::save_event(paths, cal, None, &root); }
-    if acct.jmap_calendars() { return crate::jmap_calendar::put(acct, paths, cal, &root, None, None).await; }
-    let c = client(acct, paths).await?;
-    let url = c.new_url(Kind::Calendars, &cal.url, &uid)?;
-    let data = root.to_string();
-    let etag = c.put(Kind::Calendars, &url, &data, None).await?;
-    store_after_put(&c, paths, cal, &url, etag, &data).await?;
-    Ok(url)
+    backend::insert(acct, paths, cal, root, &uid).await
 }
 
 pub(crate) fn master_mut<'a>(root: &'a mut Component, uid: &str) -> Option<&'a mut Component> {
-    root.children.iter_mut().find(|c| c.name == "VEVENT" && c.get("RECURRENCE-ID").is_none() && c.text("UID") == uid)
-}
-
-/// Require the cached server version before replacing the event.
-pub(crate) async fn put_back(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, mut root: Component) -> Result<()> {
-    if cal.readonly {
-        bail!("{} is read only", cal.name);
-    }
-    if cal.is_local() { return local_pim::save_event(paths, cal, Some(o), &root).map(drop); }
-    if crate::graph_calendar::is_graph(cal) {
-        return crate::graph_calendar::put_ical(acct, paths, cal, &root, Some(o)).await.map(|_| ());
-    }
-    no_scheduling(&mut root);
-    if acct.jmap_calendars() { return crate::jmap_calendar::put(acct, paths, cal, &root, Some(o), None).await.map(|_| ()); }
-    let c = client(acct, paths).await?;
-    let data = root.to_string();
-    let etag = c.put(Kind::Calendars, &o.url, &data, Some(&o.etag)).await?;
-    store_after_put(&c, paths, cal, &o.url, etag, &data).await
+    root.master_mut(Some(uid))
 }
 
 /// The actual master, even when its first occurrence was moved or excluded.
 pub fn series_master(o: &Object, uid: &str, tz: Tz) -> Option<Occurrence> {
-    let master = o.ical.children_named("VEVENT").find(|c| c.get("RECURRENCE-ID").is_none() && c.text("UID") == uid)?;
+    let master = o.ical.master(Some(uid))?;
     let (start, len) = span(master)?;
     occurrence(o, master, start, len, tz, master.get("RRULE").is_some() || master.get("RDATE").is_some())
 }
@@ -1503,26 +1453,14 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
     if let Some(e) = edit {
         apply_series(&mut root, uid, e, Some((from_acct, paths)))?;
     }
-    no_scheduling(&mut root);
-    let data = root.to_string();
-    // Write the destination before removing the source so a failed move preserves the event.
-    if from_acct.jmap_calendars() && to_acct.jmap_calendars() && from.account == to.account && crate::jmap_calendar::same_source(from, to)? {
+    // A move within one backend can preserve the original remote identity.
+    let dest = Backend::of(to_acct, Some(to));
+    if dest == Backend::Local && from.is_local() { return local_pim::move_event(paths, from, to, o, &root); }
+    if dest == Backend::Jmap && from_acct.jmap_calendars() && from.account == to.account && crate::jmap_calendar::same_source(from, to)? {
+        no_scheduling(&mut root);
         return crate::jmap_calendar::put(to_acct, paths, to, &root, Some(o), Some(from)).await;
     }
-    let url = if to.is_local() {
-        if from.is_local() { return local_pim::move_event(paths, from, to, o, &root); }
-        local_pim::save_event(paths, to, None, &root)?
-    } else if to_acct.jmap_calendars() {
-        crate::jmap_calendar::put(to_acct, paths, to, &root, None, None).await?
-    } else if crate::graph_calendar::is_graph(to) {
-        crate::graph_calendar::put_ical(to_acct, paths, to, &root, None).await.with_context(|| format!("adding it to {}", to.name))?
-    } else {
-        let tc = client(to_acct, paths).await?;
-        let url = tc.new_url(Kind::Calendars, &to.url, uid)?;
-        let etag = tc.put(Kind::Calendars, &url, &data, None).await.with_context(|| format!("adding it to {}", to.name))?;
-        store_after_put(&tc, paths, to, &url, etag, &data).await?;
-        url
-    };
+    let url = backend::insert(to_acct, paths, to, root, uid).await.with_context(|| format!("adding it to {}", to.name))?;
     delete(from_acct, paths, from, o).await.with_context(|| format!("it is now in {} too, but removing it from {} failed", to.name, from.name))?;
     Ok(url)
 }
@@ -1579,7 +1517,7 @@ pub async fn update_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Objec
 }
 
 pub(crate) fn rule_count(rule: &str) -> Option<u32> {
-    rule.split(';').filter_map(|s| s.split_once('=')).find(|(k, _)| k.eq_ignore_ascii_case("COUNT"))?.1.parse().ok()
+    thurn_dav::ical::RRule::parse(rule)?.count()
 }
 
 struct SplitRules {
@@ -1610,8 +1548,10 @@ fn split_rules(master: &Component, instance: i64, edit: &Repeat, graph: bool) ->
         else { prev.strftime("%Y%m%dT%H%M%SZ").to_string() }
     };
     let mut successor = if *edit == Repeat::Keep { Repeat::of(Some(rule)) } else { edit.clone() };
-    let mut old = format!("{};UNTIL={until}", rule.split(';').filter(|s| !s.to_ascii_uppercase().starts_with("UNTIL=")
-        && !s.to_ascii_uppercase().starts_with("COUNT=")).collect::<Vec<_>>().join(";"));
+    let mut prefix = thurn_dav::ical::RRule::parse(rule).context("invalid recurrence rule")?;
+    prefix.remove("COUNT");
+    prefix.set("UNTIL", until);
+    let mut old = prefix.to_string();
     let parsed = recurrence::Rule::new(rule, start).context("invalid recurrence rule")?;
     let ended = parsed.until.is_some_and(|until| until < boundary);
     if ended { old = rule.clone(); }
@@ -1627,12 +1567,14 @@ fn split_rules(master: &Component, instance: i64, edit: &Repeat, graph: bool) ->
         let next = parsed.between(boundary, Timestamp::MAX, 1)?.into_iter().next();
         anyhow::ensure!(next.is_some() || total == Some(before) || ended, "could not establish the next regular occurrence");
         if let Some(total) = total {
-            let replace_count = |r: &str, n| r.split(';').map(|s| if s.to_ascii_uppercase().starts_with("COUNT=") {
-                format!("COUNT={n}")
-            } else { s.to_owned() }).collect::<Vec<_>>().join(";");
-            if before > 0 { old = replace_count(rule, before); }
+            let replace_count = |r: &str, n| -> Result<String> {
+                let mut fields = thurn_dav::ical::RRule::parse(r).context("invalid recurrence rule")?;
+                fields.set("COUNT", n);
+                Ok(fields.to_string())
+            };
+            if before > 0 { old = replace_count(rule, before)?; }
             if let Some(r) = successor.rule() && rule_count(&r) == Some(total) {
-                successor = if before == total { Repeat::Never } else { Repeat::Custom(replace_count(&r, total - before)) };
+                successor = if before == total { Repeat::Never } else { Repeat::Custom(replace_count(&r, total - before)?) };
             }
         }
         // An extra Tuesday in a Monday series must not turn every future Monday into Tuesday.
@@ -1725,7 +1667,7 @@ async fn shorten_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Objec
 pub async fn end_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence) -> Result<()> {
     anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
     let instance = occ.instance.context("not part of a series")?;
-    let master = o.ical.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == occ.uid).context("no event")?;
+    let master = o.ical.master(Some(&occ.uid)).context("no event")?;
     if master.get("DTSTART").and_then(when_of) == Some(instance) {
         return delete(acct, paths, cal, o).await;
     }
@@ -1746,38 +1688,24 @@ fn split_content(mut root: Component) -> String {
 pub async fn update_following(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence, e: &Edit) -> Result<()> {
     anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
     let instance = occ.instance.context("not part of a series")?;
-    let master = o.ical.children_named("VEVENT").find(|c| c.get("RECURRENCE-ID").is_none() && c.text("UID") == occ.uid).context("no event")?;
+    let master = o.ical.master(Some(&occ.uid)).context("no event")?;
     if master.get("DTSTART").and_then(when_of) == Some(instance) {
         return update(acct, paths, cal, o, &occ.uid, e).await;
     }
-    let graph = crate::graph_calendar::is_graph(cal);
+    let backend = Backend::of(acct, Some(cal));
+    let graph = backend == Backend::Graph;
     let rules = split_rules(master, instance, &e.repeat, graph)?;
     let edit = Edit { repeat: rules.successor, ..e.clone() };
     let uid = crate::store::digest(format!("{}\0{}\0{instance}", o.url, occ.uid).as_bytes());
-    let root = successor_root(o, &occ.uid, instance, &uid, &edit, e.repeat == Repeat::Never, rules.next_slot)?;
-    if cal.is_local() {
-        let prefix = shortened(acct, paths, o, &occ.uid, instance, &rules.prefix)?;
-        return local_pim::split_series(paths, cal, o, &prefix, &root);
-    }
-    if acct.jmap_calendars() {
-        crate::jmap_calendar::create_successor(acct, paths, cal, o, &root).await?;
-    } else if graph {
-        crate::graph_calendar::create_successor(acct, paths, cal, o, &edit, &root, instance).await?;
-    } else {
-        let c = client(acct, paths).await?;
-        let url = c.new_url(Kind::Calendars, &cal.url, &uid)?;
-        let data = root.to_string();
-        match c.put(Kind::Calendars, &url, &data, None).await {
-            Ok(etag) => store_after_put(&c, paths, cal, &url, etag, &data).await?,
-            Err(error) => {
-                // The server may already have accepted a previous attempt.
-                let saved = c.fetch(Kind::Calendars, &cal.url, std::slice::from_ref(&url)).await.unwrap_or_default();
-                let Some(item) = saved.iter().find(|item| item.url == url && parse_ical(&item.data).is_some_and(|r| split_content(r) == split_content(root.clone()))) else {
-                    return Err(error.context("could not confirm creation of the successor series"));
-                };
-                Store::open(paths)?.put_event(cal.id, &url, &item.etag, &item.data)?;
-            }
+    let mut root = successor_root(o, &occ.uid, instance, &uid, &edit, e.repeat == Repeat::Never, rules.next_slot)?;
+    match backend {
+        Backend::Local => {
+            let prefix = shortened(acct, paths, o, &occ.uid, instance, &rules.prefix)?;
+            return local_pim::split_series(paths, cal, o, &prefix, &root);
         }
+        Backend::Jmap => crate::jmap_calendar::create_successor(acct, paths, cal, o, &root).await?,
+        Backend::Graph => crate::graph_calendar::create_successor(acct, paths, cal, o, &edit, &root, instance).await?,
+        Backend::CalDav => { backend::insert_dav(acct, paths, cal, &mut root, &uid, true).await?; }
     }
     shorten_series(acct, paths, cal, o, &occ.uid, instance, &rules.prefix).await
         .context("the successor was saved, but shortening the original series did not finish")
@@ -1841,35 +1769,12 @@ fn shift_values(p: &Prop, delta: SignedDuration) -> String {
         .join(",")
 }
 
-pub(crate) async fn store_after_put(c: &Client, paths: &Paths, cal: &Calendar, url: &str, etag: Option<String>, data: &str) -> Result<()> {
-    let store = Store::open(paths)?;
-    match etag {
-        Some(t) => store.put_event(cal.id, url, &t, data),
-        None => {
-            for item in c.fetch(Kind::Calendars, &cal.url, &[url.to_string()]).await? {
-                store.put_event(cal.id, &item.url, &item.etag, &item.data)?;
-            }
-            Ok(())
-        }
-    }
-}
-
 /// Delete the entire series, including exceptions.
 pub async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
     if cal.readonly {
         bail!("{} is read only", cal.name);
     }
-    if cal.is_local() { return local_pim::delete_event(paths, cal, o); }
-    if crate::graph_calendar::is_graph(cal) {
-        return crate::graph_calendar::delete(acct, paths, o).await;
-    }
-    if acct.jmap_calendars() {
-        return crate::jmap_calendar::delete(acct, paths, cal, o).await;
-    }
-    let c = client(acct, paths).await?;
-    c.delete(&o.url, Some(&o.etag)).await?;
-    Store::open(paths)?.delete_event(o.calendar, &o.url)?;
-    Ok(())
+    Backend::of(acct, Some(cal)).remove(acct, paths, cal, o).await
 }
 
 /// Add an EXDATE for the selected slot.
@@ -1934,10 +1839,8 @@ pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary:
     if cal.readonly {
         bail!("{} is read only", cal.name);
     }
-    if crate::graph_calendar::is_graph(cal) {
-        bail!("Microsoft 365 keeps tasks in Microsoft To Do, which thurn doesn't reach yet");
-    }
-    let uid = crate::addressbook::new_uid();
+    Backend::of(acct, Some(cal)).require_tasks()?;
+    let uid = crate::ids::new_uid();
     let mut t = Component::new("VTODO");
     t.set_text("UID", &uid);
     t.set_text("SUMMARY", summary.trim());
@@ -1947,20 +1850,13 @@ pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary:
     if let Some(d) = due {
         t.set_raw("DUE", &[("VALUE", "DATE")], &d.strftime("%Y%m%d").to_string());
     }
-    let mut root = Component::new("VCALENDAR");
-    root.set_raw("VERSION", &[], "2.0");
-    root.set_raw("PRODID", &[], "-//thurn//calendar//EN");
+    let mut root = Component::calendar();
     root.children.push(t);
-    if cal.is_local() { return local_pim::save_event(paths, cal, None, &root); }
-    let c = client(acct, paths).await?;
-    let url = c.new_url(Kind::Calendars, &cal.url, &uid)?;
-    let data = root.to_string();
-    let etag = c.put(Kind::Calendars, &url, &data, None).await?;
-    store_after_put(&c, paths, cal, &url, etag, &data).await?;
-    Ok(url)
+    backend::insert(acct, paths, cal, root, &uid).await
 }
 
 pub async fn set_task_done(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, done: bool) -> Result<()> {
+    Backend::of(acct, Some(cal)).require_tasks()?;
     let mut root = o.ical.clone();
     let t = root.children.iter_mut().find(|c| c.name == "VTODO" && c.text("UID") == uid).context("no such task")?;
     if done {
@@ -1987,12 +1883,9 @@ pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str)
     if cal.is_local() { return local_pim::import_calendar(paths, cal, root); }
     let mut n = 0;
     for uid in import_uids(&mut root) {
-        let mut one = Component::new("VCALENDAR");
-        one.set_raw("VERSION", &[], "2.0");
-        one.set_raw("PRODID", &[], "-//thurn//calendar//EN");
+        let mut one = Component::calendar();
         one.children.extend(root.children_named("VTIMEZONE").cloned());
         one.children.extend(root.children_named("VEVENT").filter(|e| e.text("UID") == uid).cloned());
-        no_scheduling(&mut one);
         let store = Store::open(paths)?;
         let matches = store.calendar_matches(cal.id, &Lookup::Uid(&uid))?;
         let mut existing = matches.iter();
@@ -2001,16 +1894,8 @@ pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str)
             anyhow::ensure!(!(crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o)),
                 "This meeting is already managed by Microsoft 365");
             put_back(&acct, paths, cal, o, one).await?;
-        } else if acct.jmap_calendars() {
-            crate::jmap_calendar::put(&acct, paths, cal, &one, None, None).await?;
-        } else if crate::graph_calendar::is_graph(cal) {
-            crate::graph_calendar::put_ical(&acct, paths, cal, &one, None).await?;
         } else {
-            let c = client(&acct, paths).await?;
-            let url = c.new_url(Kind::Calendars, &cal.url, &uid)?;
-            let data = one.to_string();
-            let etag = c.put(Kind::Calendars, &url, &data, None).await?;
-            store_after_put(&c, paths, cal, &url, etag, &data).await?;
+            backend::insert(&acct, paths, cal, one, &uid).await?;
         }
         n += 1;
     }
@@ -2022,7 +1907,7 @@ fn import_uids(root: &mut Component) -> Vec<String> {
     for event in root.children.iter_mut().filter(|c| c.name == "VEVENT") {
         let mut uid = event.text("UID");
         if uid.is_empty() {
-            uid = crate::addressbook::new_uid();
+            uid = crate::ids::new_uid();
             event.set_text("UID", &uid);
         }
         if !uids.contains(&uid) {
@@ -2034,9 +1919,7 @@ fn import_uids(root: &mut Component) -> Vec<String> {
 
 /// A calendar as one .ics text (its events and the time zones they use).
 pub fn export_ics(store: &Store, cal: &Calendar) -> Result<String> {
-    let mut out = Component::new("VCALENDAR");
-    out.set_raw("VERSION", &[], "2.0");
-    out.set_raw("PRODID", &[], "-//thurn//calendar//EN");
+    let mut out = Component::calendar();
     out.set_text("X-WR-CALNAME", &cal.name);
     let mut zones: Vec<String> = vec![];
     for o in objects_in(store, Some(cal.id))? {
@@ -2064,54 +1947,7 @@ pub fn week_start(d: Date) -> Date {
 pub const DAY_CODES: [(&str, &str); 7] = [("MO", "Mon"), ("TU", "Tue"), ("WE", "Wed"), ("TH", "Thu"), ("FR", "Fri"), ("SA", "Sat"), ("SU", "Sun")];
 pub const NTH: [(i32, &str); 5] = [(1, "first"), (2, "second"), (3, "third"), (4, "fourth"), (-1, "last")];
 
-/// A repeat rule in words: "Every 2 weeks on Mon, Wed, 10 times".
-pub fn describe_rule(rule: &str) -> String {
-    let mut freq = "";
-    let (mut interval, mut count, mut until, mut byday, mut bymonthday) = (1, None, None, String::new(), None);
-    for kv in rule.split(';') {
-        let Some((k, v)) = kv.split_once('=') else { continue };
-        match k.to_ascii_uppercase().as_str() {
-            "FREQ" => freq = match v.to_ascii_uppercase().as_str() {
-                "DAILY" => "day",
-                "WEEKLY" => "week",
-                "MONTHLY" => "month",
-                "YEARLY" => "year",
-                _ => "time",
-            },
-            "INTERVAL" => interval = v.parse().unwrap_or(1),
-            "COUNT" => count = v.parse::<i64>().ok(),
-            "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
-            "BYDAY" => byday = v.to_string(),
-            "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
-            _ => {}
-        }
-    }
-    let mut out = if interval == 1 { format!("Every {freq}") } else { format!("Every {interval} {freq}s") };
-    if !byday.is_empty() {
-        let days: Vec<String> = byday
-            .split(',')
-            .map(|d| {
-                let Some((ordinal, code)) = d.split_at_checked(d.len().saturating_sub(2)) else { return d.to_string() };
-                let name = DAY_CODES.iter().find(|(c, _)| *c == code).map(|(_, n)| *n).unwrap_or(code);
-                match ordinal.parse::<i32>().ok().and_then(|n| NTH.iter().find(|(x, _)| *x == n)) {
-                    Some((_, nth)) => format!("the {nth} {name}"),
-                    None => name.to_string(),
-                }
-            })
-            .collect();
-        out += &format!(" on {}", days.join(", "));
-    }
-    if let Some(d) = bymonthday {
-        out += &format!(" on day {d}");
-    }
-    if let Some(n) = count {
-        out += &format!(", {n} times");
-    }
-    if let Some(u) = until {
-        out += &format!(", until {}", u.strftime("%-d %b %Y"));
-    }
-    out
-}
+pub use recurrence::describe_rule;
 
 #[cfg(test)]
 mod tests {
@@ -2357,6 +2193,27 @@ method = "password"
         assert_eq!(m.text("RDATE"), "20260312T100000");
         assert_eq!(root.children[1].text("RECURRENCE-ID"), "20260322T100000");
         assert_eq!(root.children[1].text("DTSTART"), "20260322T180000Z");
+    }
+
+    #[test]
+    fn split_preserves_unknown_rule_parts() {
+        let o = obj(&SERIES.replace("COUNT=10", "COUNT=10;X-CUSTOM=mIx"));
+        let instance = (day(2026, 12, 4) + SignedDuration::from_hours(15)).instant.as_second();
+        let rules = split_rules(o.ical.master(None).unwrap(), instance, &Repeat::Keep, false).unwrap();
+        assert!(rules.prefix.contains("X-CUSTOM=mIx"));
+        assert!(rules.successor.rule().unwrap().contains("X-CUSTOM=mIx"));
+    }
+
+    #[test]
+    fn unreadable_event_is_logged_not_fatal() -> Result<()> {
+        let (_dir, _, store, ..) = crate::sync::maildir_tests::fixture();
+        let cal = store.upsert_calendar("a", "cal", "Work", "", false, false)?;
+        store.put_event(cal, "bad", "1", "invalid")?;
+        store.put_event(cal, "good", "2", SERIES)?;
+        let objects = objects_in(&store, Some(cal))?;
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].url, "good");
+        Ok(())
     }
 
     #[test]

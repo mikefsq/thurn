@@ -1133,12 +1133,12 @@ pub fn parse_window(s: &str) -> Result<Window> {
         "none" => return Ok(Window::None),
         _ => {}
     }
-    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u32 = num.parse().with_context(|| format!("bad window {s:?}"))?;
+    let (n, unit) = number_unit(&s)?;
+    let n = u32::try_from(n).context("sync window too large")?;
     let scale = match unit {
         "d" => 1,
         "w" => 7,
-        "m" => 30,
+        "m" | "mo" => 30,
         "y" => 365,
         _ => bail!("bad window {s:?}: use all, none, or e.g. 30d, 12w, 6m, 2y"),
     };
@@ -1148,20 +1148,14 @@ pub fn parse_window(s: &str) -> Result<Window> {
 pub fn parse_size(s: &str) -> Result<u64> {
     let s = s.trim().to_ascii_uppercase();
     let s = s.trim_end_matches('B');
-    let (num, mult) = match s.chars().last() {
-        Some('K') => (&s[..s.len() - 1], 1 << 10),
-        Some('M') => (&s[..s.len() - 1], 1 << 20),
-        Some('G') => (&s[..s.len() - 1], 1 << 30),
-        _ => (s, 1),
-    };
-    num.trim().parse::<u64>().with_context(|| format!("bad size {s:?}"))?
-        .checked_mul(mult).filter(|&size| size <= i64::MAX as u64).context("size too large")
+    let (n, unit) = number_unit(s)?;
+    let mult = match unit { "K" => 1 << 10, "M" => 1 << 20, "G" => 1 << 30, "" => 1, _ => bail!("bad size {s:?}") };
+    n.checked_mul(mult).filter(|&size| size <= i64::MAX as u64).context("size too large")
 }
 
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
-    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u64 = num.parse().with_context(|| format!("bad duration {s:?}"))?;
+    let (n, unit) = number_unit(s)?;
     let scale = match unit {
         "s" | "" => 1,
         "m" => 60,
@@ -1194,6 +1188,7 @@ fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
 }
 
 pub const EXAMPLE: &str = r#"# thurn configuration. One [[account]] block per mailbox.
+# Sync windows use m or mo for 30 days. Poll intervals and relative Send-At use m for minutes.
 
 # [[account]]
 # Use Add Account or thurn-cli account add to generate a fresh ID.
@@ -1293,10 +1288,21 @@ impl Config {
                 Err(e) => return Err(e.into()),
             }
         }
-        let text = std::fs::read_to_string(path)?;
-        let cfg: Config =
-            toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-        #[cfg(unix)]
+        Self::existing(path)
+    }
+
+    pub fn existing(path: &std::path::Path) -> Result<Self> {
+        Self::read(path)?.with_context(|| format!("Missing configuration {}", path.display()))
+    }
+
+    /// Read an existing profile without creating files or directories.
+    pub fn read(path: &std::path::Path) -> Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let cfg: Config = toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
         if cfg.readable_secrets(crate::platform::permissions::mode(&std::fs::metadata(path)?)) {
             let path = path.to_string_lossy();
             let path = crate::terminal_text(&path, false);
@@ -1306,7 +1312,7 @@ impl Config {
         // Keep offline mail and Settings available for older profiles. Each
         // transport also validates its destination before connecting.
         Self::validate_structure(&cfg)?;
-        Ok(cfg)
+        Ok(Some(cfg))
     }
 
     /// Reject insecure endpoints before publishing new or edited settings.
@@ -1350,19 +1356,20 @@ impl Config {
     }
 
     pub(crate) fn validate_structure(cfg: &Config) -> Result<()> {
-        #[cfg(windows)]
-        {
-            let mut keys = std::collections::HashSet::new();
-            for key in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)) {
-                crate::maildir::validate_name(key)?;
-                anyhow::ensure!(keys.insert(key.to_lowercase()), "Account storage keys collide on Windows");
-            }
+        let mut keys = std::collections::HashSet::new();
+        for key in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)) {
+            #[cfg(windows)]
+            crate::maildir::validate_name(key)?;
+            // Match the credential store's platform folding. Preserve distinct
+            // Unix keys on case-sensitive systems and old names when reading.
+            let folded = if cfg!(any(windows, target_os = "macos")) { key.to_lowercase() } else { key.clone() };
+            anyhow::ensure!(keys.insert(folded), "Account storage keys collide");
         }
         for a in &cfg.accounts {
             if let Some(leaf) = &a.maildir_name { crate::maildir::validate_name(leaf)?; }
             anyhow::ensure!(!a.mail_archived || !a.mail_enabled,
                 "Mail was archived for {}. Add a new account to sync mail again.", a.label());
-            crate::addressbook::validate_oauth(cfg, a)?;
+            crate::dav_client::validate_oauth(cfg, a)?;
             if let Some(cal) = &a.cal && let Some(name) = cal.mail_accounts.iter().find(|n| cfg.account(n).is_err()) {
                 bail!("account {}: calendar invitation source {name:?} is not a configured mail account", a.name);
             }
@@ -1433,7 +1440,7 @@ impl Config {
             }
             if let Some(source) = &d.oauth_account {
                 let kind = if d.kind == DavKind::Caldav { thurn_dav::Kind::Calendars } else { thurn_dav::Kind::Contacts };
-                crate::addressbook::check_bearer(cfg.account(source)?, &d.url, &d.settings(), kind)?;
+                crate::dav_client::check_bearer(cfg.account(source)?, &d.url, &d.settings(), kind)?;
             }
             if let Some(m) = &d.mail_accounts {
                 if d.kind != DavKind::Caldav && !m.is_empty() {
@@ -1508,7 +1515,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     fn readable_secrets(&self, mode: u32) -> bool {
         mode & 0o077 != 0 && !self.plain_passwords().is_empty()
     }
@@ -1765,4 +1771,92 @@ password="fixture""#,
         assert!(cfg.readable_secrets(0o644));
         assert!(!cfg.readable_secrets(0o600));
     }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct BootstrapAccount {
+    #[serde(alias = "id")]
+    pub(crate) name: String,
+    pub(crate) mail_dir: Option<String>,
+    pub(crate) maildir_name: Option<String>,
+    #[serde(default)]
+    pub(crate) mail_archived: bool,
+}
+// A malformed section must not hide unrelated settings. A missing
+// section is empty, but an invalid archive list must block destructive work.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Section<T> { Valid(T), Invalid(serde::de::IgnoredAny) }
+
+impl<T: Default> Default for Section<T> {
+    fn default() -> Self { Self::Valid(T::default()) }
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct Bootstrap {
+    logging: Section<LogPrefs>,
+    account: Section<Vec<BootstrapAccount>>,
+    local: Section<Vec<LocalMailbox>>,
+}
+
+impl Bootstrap {
+    pub(crate) fn read(path: &std::path::Path) -> Result<Self> {
+        Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+    }
+
+    pub(crate) fn logging(&self) -> LogPrefs {
+        match &self.logging { Section::Valid(p) => p.clone(), _ => LogPrefs::default() }
+    }
+
+    pub(crate) fn account_names(self) -> Vec<String> {
+        match self.account { Section::Valid(a) => a.into_iter().map(|a| a.name).collect(), _ => vec![] }
+    }
+
+    pub(crate) fn locations(self) -> Result<(Vec<BootstrapAccount>, Vec<LocalMailbox>)> {
+        let Section::Valid(accounts) = self.account else { bail!("Invalid account mail locations") };
+        let Section::Valid(local) = self.local else { bail!("Invalid local archive locations") };
+        Ok((accounts, local))
+    }
+}
+
+#[test]
+fn bootstrap_tolerates_invalid_accounts() -> Result<()> {
+    for account in ["name='old'", "name=2"] {
+        let cfg: Bootstrap = toml::from_str(&format!("[logging]\nlevel='warn'\n[[account]]\n{account}"))?;
+        assert_eq!(cfg.logging().level.as_deref(), Some("warn"));
+    }
+    Ok(())
+}
+
+#[test]
+fn bootstrap_sections_fail_independently() -> Result<()> {
+    let text = "[logging]\nunexpected=true\n[[account]]\nid='a'\nmail_dir='/custom'";
+    let cfg: Bootstrap = toml::from_str(text)?;
+    assert_eq!(cfg.locations()?.0[0].mail_dir.as_deref(), Some("/custom"));
+    assert_eq!(toml::from_str::<Bootstrap>(text)?.logging(), LogPrefs::default());
+    let text = "[logging]\nlevel='warn'\n[[local]]\nname=42";
+    assert_eq!(toml::from_str::<Bootstrap>(text)?.logging().level.as_deref(), Some("warn"));
+    assert!(toml::from_str::<Bootstrap>(text)?.locations().is_err());
+    Ok(())
+}
+
+pub(crate) fn number_unit(s: &str) -> Result<(u64, &str)> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    Ok((n.parse().with_context(|| format!("Invalid quantity {s:?}"))?, unit.trim_start()))
+}
+
+#[test]
+fn only_setup_creates_config() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("private/config.toml");
+    assert!(Config::read(&path)?.is_none());
+    assert!(Config::existing(&path).is_err());
+    assert!(!path.parent().unwrap().exists());
+    Config::load_for_setup(&path)?;
+    assert!(Config::read(&path)?.is_some());
+    assert_eq!(parse_window("1mo")?, parse_window("1m")?);
+    assert_eq!(parse_duration("1m")?.as_secs(), 60);
+    Ok(())
 }

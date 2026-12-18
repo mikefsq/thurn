@@ -5,12 +5,12 @@ use crate::sync::body_batch::{Body, BodyBatch};
 use crate::{
     Paths,
     config::{Account, Attachments, SyncPolicy, Window},
-    graph_contacts::{Graph, base, is_not_found},
+    graph::client::{Graph, base, is_not_found},
     store::{self, Header, Store},
     sync::{self, Ctx, Event, Kick, Remote},
 };
 use anyhow::{Context, Result, bail, ensure};
-use crate::graph_contacts::Operation;
+use crate::graph::client::Operation;
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -136,8 +136,7 @@ fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 
 pub(crate) struct GraphRemote {
     graph: Arc<Graph>,
-    store: Store,
-    account: String,
+    index: sync::RemoteIndex,
 }
 
 impl GraphRemote {
@@ -146,18 +145,8 @@ impl GraphRemote {
         store.check_graph_cache(acct)?;
         Ok(Self {
             graph: Arc::new(Graph::for_mail(acct, paths).await?),
-            store,
-            account: acct.name.clone(),
+            index: sync::RemoteIndex::new(store, acct),
         })
-    }
-
-    fn mailbox(&self, name: &str) -> Result<(i64, String)> {
-        self.store
-            .remote_folders(&self.account)?
-            .into_iter()
-            .find(|(_, n, _)| n == name)
-            .map(|(fid, _, id)| (fid, id))
-            .with_context(|| format!("Unknown Graph folder {name}"))
     }
 
     async fn mime(&mut self, id: &str, limit: u64) -> Result<Option<Vec<u8>>> {
@@ -205,7 +194,7 @@ impl Remote for GraphRemote {
 
     async fn edit(&mut self, store: &mut Store, targets: &[CapturedTarget], delta: &EditDelta) -> Result<()> {
         let Some(first) = targets.first() else { return Ok(()) };
-        let (_, mailbox) = self.mailbox(&first.name)?;
+        let (_, mailbox) = self.index.mailbox(&first.name)?;
         let (add, rem) = match delta {
             EditDelta::Flags(add, rem) => (*add, *rem),
             EditDelta::Keywords(add, rem) => {
@@ -259,7 +248,7 @@ impl Remote for GraphRemote {
     }
 
     async fn move_msg(&mut self, t: &CapturedTarget, to: &str, _: bool) -> Result<()> {
-        let (_, mailbox) = self.mailbox(&t.name)?;
+        let (_, mailbox) = self.index.mailbox(&t.name)?;
         self.change(
             Operation::Post,
             &[
@@ -269,14 +258,14 @@ impl Remote for GraphRemote {
                 t.rid()?,
                 "move",
             ],
-            Some(&json!({"destinationId":self.mailbox(to)?.1})),
+            Some(&json!({"destinationId":self.index.mailbox(to)?.1})),
         )
         .await?;
         Ok(())
     }
 
     async fn delete_msg(&mut self, t: &CapturedTarget) -> Result<()> {
-        let (_, mailbox) = self.mailbox(&t.name)?;
+        let (_, mailbox) = self.index.mailbox(&t.name)?;
         let id = t.rid()?;
         let mut url = endpoint(&["mailFolders", &mailbox, "messages", id])?;
         url.query_pairs_mut()
@@ -314,7 +303,7 @@ impl Remote for GraphRemote {
 
     async fn create_folder(&mut self, parent: Option<&str>, name: &str, _: &str) -> Result<()> {
         let url = if let Some(n) = parent {
-            endpoint(&["mailFolders", &self.mailbox(n)?.1, "childFolders"])?
+            endpoint(&["mailFolders", &self.index.mailbox(n)?.1, "childFolders"])?
         } else {
             endpoint(&["mailFolders"])?
         };
@@ -331,7 +320,7 @@ impl Remote for GraphRemote {
     async fn rename_folder(&mut self, folder: &str, name: &str, _: &str) -> Result<()> {
         self.change(
             Operation::Patch,
-            &["mailFolders", &self.mailbox(folder)?.1],
+            &["mailFolders", &self.index.mailbox(folder)?.1],
             Some(&json!({"displayName":name})),
         )
         .await?;
@@ -340,7 +329,7 @@ impl Remote for GraphRemote {
     async fn delete_folder(&mut self, folder: &str) -> Result<()> {
         self.change(
             Operation::Delete,
-            &["mailFolders", &self.mailbox(folder)?.1],
+            &["mailFolders", &self.index.mailbox(folder)?.1],
             None,
         )
         .await?;
@@ -349,7 +338,7 @@ impl Remote for GraphRemote {
 
     async fn append(&mut self, folder: &str, raw: &[u8], _: u8, _: i64) -> Result<()> {
         use base64::Engine;
-        let (_, mb) = self.mailbox(folder)?;
+        let (_, mb) = self.index.mailbox(folder)?;
         let url = endpoint(&["mailFolders", &mb, "messages"])?;
         let mime = base64::engine::general_purpose::STANDARD.encode(raw);
         self.graph
@@ -595,7 +584,7 @@ async fn sync_folder(
             _ => saved.clone(),
         }
     } else if let Some((remote_id, window, url)) = baseline
-        && remote_id == folder.id && window == policy && crate::graph_contacts::on_graph(&url, &base())
+        && remote_id == folder.id && window == policy && crate::graph::client::on_graph(&url, &base())
     {
         if url != first {
             ctx.status(format!("{}: resuming Graph header sync from saved page", folder.name));
@@ -635,7 +624,7 @@ async fn sync_folder(
             (None, Some(Value::String(d))) => (d, false),
             _ => bail!("Invalid Graph delta continuation"),
         };
-        ensure!(crate::graph_contacts::on_graph(link, &base()), "Invalid Graph delta continuation");
+        ensure!(crate::graph::client::on_graph(link, &base()), "Invalid Graph delta continuation");
         // A normal baseline page only needs local indexing now. Sparse updates
         // and draft refreshes can still need Graph, so finish those pages first.
         if fresh && more
@@ -874,19 +863,6 @@ struct Session {
 
 async fn refresh_folders(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Store, active: &mut Vec<TrackedFolder>) -> Result<()> {
     let folders = ctx.network.read(discover(&remote.graph)).await?;
-    let names: HashMap<_, _> = folders
-        .iter()
-        .map(|f| (f.id.as_str(), f.name.as_str()))
-        .collect();
-    let account = &ctx.acct.name;
-    let paths: HashSet<_> = folders
-        .iter()
-        .map(|f| crate::maildir::folder_dir(account, &f.name, Some("/")))
-        .collect();
-    ensure!(
-        paths.len() == folders.len(),
-        "Graph folders collide in the local Maildir"
-    );
     // Preserve rotated delta links and avoid rewriting identical mappings.
     if !active.is_empty() {
         let previous: HashSet<_> = active.iter().map(|f| (&f.folder.id, &f.folder.name, f.folder.role)).collect();
@@ -896,42 +872,17 @@ async fn refresh_folders(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Store,
             .collect();
         if current == previous { return Ok(()); }
     }
-    let retired: HashSet<_> = store
-        .remote_folders(account)?
-        .into_iter()
-        .filter(|(_, _, id)| !names.contains_key(id.as_str()))
-        .map(|(fid, _, _)| fid)
-        .collect();
-    if !retired.is_empty() {
-        let keep = store
-            .folders()?
-            .into_iter()
-            .filter(|f| f.account == *account && !retired.contains(&f.id))
-            .map(|f| f.id)
-            .collect::<Vec<_>>();
-        store.retain_folders(account, &keep, &HashSet::new())?;
-    }
-    store.rename_jmap_folders(account, &names)?;
-    active.clear();
-    let mut keep = Vec::new();
-    for f in folders {
-        if ctx.acct.sync.exclude.contains(&f.name) {
-            continue;
-        }
-        let role = ctx.acct.folders.role(&f.name, f.role);
-        let fid = store.upsert_folder(account, &f.name, Some("/"), role, true)?;
-        store.set_folder_remote(fid, &f.id)?;
-        active.push(TrackedFolder { folder: f, fid, idle_cursor: None });
-        keep.push(fid);
-    }
-    store.retain_folders(account, &keep, &HashSet::new())?;
+    let ids = sync::mirror_folders(&ctx.acct, store, folders.iter().map(|f|
+        (f.id.as_str(), f.name.as_str(), ctx.acct.folders.role(&f.name, f.role))), &HashSet::new())?;
+    *active = folders.into_iter().zip(ids).filter_map(|(folder, fid)|
+        Some(TrackedFolder { folder, fid: fid?, idle_cursor: None })).collect();
     active.sort_by_key(|f| f.folder.role != Some("inbox"));
     ctx.send(Event::Folders);
     Ok(())
 }
 
 fn body_failure(e: &anyhow::Error) -> bool {
-    if e.is::<crate::graph_contacts::RenewalFailed>() || e.is::<sync::network::NetworkChanged>() { return false; }
+    if e.is::<crate::graph::client::RenewalFailed>() || e.is::<sync::network::NetworkChanged>() { return false; }
     if let Some(status) = e.downcast_ref::<reqwest::StatusCode>() {
         return status.is_server_error() || status.as_u16() == 429;
     }
@@ -1054,14 +1005,14 @@ async fn sync_once(
             }
             const BATCH_SIZE: usize = 50;
             let missing =
-                store.pending_downloads(fid, policy.bodies.since(), policy.max_body_size, BATCH_SIZE)?;
+                store.downloads_due(fid, policy.bodies.since(), policy.max_body_size, BATCH_SIZE, false)?;
             if missing.is_empty() { continue; }
             let until = Instant::now() + Duration::from_secs(120);
             let mut more = missing.len() == BATCH_SIZE;
             progress.begin(ctx, store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
             let mut ready = BodyBatch::default();
             let mut requested = false;
-            for (uid, message) in missing {
+            for (uid, message, _) in missing {
                 let Some(target) = store.capture(message, IdentityKind::Graph)? else { continue };
                 if target.folder != fid || target.uid != uid { continue; }
                 requested = true;
@@ -1170,7 +1121,7 @@ pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: b
                 if connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
                 ctx.sync_failure(&e, once, attempt);
                 if !once {
-                    let retry_at = Instant::now() + sync::backoff(attempt);
+                    let retry_at = Instant::now() + sync::retry::backoff(attempt);
                     loop {
                         tokio::select! {
                             biased;

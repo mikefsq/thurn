@@ -14,7 +14,7 @@ pub(super) type Shared = Arc<Mutex<Downloads>>;
 pub(super) fn shared(paths: &Paths) -> Shared {
     static PROFILES: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<Downloads>>>>> =
         LazyLock::new(Default::default);
-    let mut profiles = PROFILES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut profiles = crate::store::lock(&PROFILES);
     if let Some(shared) = profiles.get(&paths.data_dir).and_then(Weak::upgrade) {
         return shared;
     }
@@ -258,7 +258,7 @@ impl Incoming {
         let cancel = stop.clone();
         let paths = paths.clone();
         let worker = std::thread::spawn(move || crate::filters::scan_incoming(&paths, rx, &cancel, events));
-        profile.lock().unwrap().incoming = Some(tx);
+        crate::store::lock(&profile).incoming = Some(tx);
         Self {
             profile,
             stop,
@@ -270,7 +270,7 @@ impl Incoming {
 
 impl Drop for Incoming {
     fn drop(&mut self) {
-        self.profile.lock().unwrap().incoming.take();
+        crate::store::lock(&self.profile).incoming.take();
         // A one-shot CLI sync waits for its deliveries. Interactive shutdown
         // leaves unprocessed messages available for a later manual scan.
         if !self.once {

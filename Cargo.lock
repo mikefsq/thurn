@@ -5082,6 +5082,7 @@ dependencies = [
  "thurn-dav",
  "thurn-render",
  "toml 1.2.3+spec-1.1.0",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
@@ -5156,6 +5157,7 @@ name = "thurn-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel 2.5.0",
  "cc",
  "futures-util",
  "gio",

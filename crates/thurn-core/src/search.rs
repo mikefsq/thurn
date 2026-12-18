@@ -1,4 +1,5 @@
 //! Search queries.
+//! Relative mail age uses sync windows (m or mo means 30 days). Durations use m for minutes.
 //!
 //! ```text
 //! budget report            match every word and allow prefix matches on the last
@@ -274,7 +275,7 @@ mod tests {
 
     #[test]
     fn search_input_is_bound() -> Result<()> {
-        let (_dir, ctx, mut store, folder, _, _) = crate::sync::maildir_tests::fixture();
+        let (_dir, ctx, store, folder, _, _) = crate::sync::maildir_tests::fixture();
         let header = crate::store::parse_header(1, b"Subject: marker\r\n\r\n", None, 19, 0);
         store.insert_headers(folder, &[header])?;
         let conn = rusqlite::Connection::open(ctx.paths.db())?;

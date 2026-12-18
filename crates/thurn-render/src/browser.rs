@@ -108,18 +108,7 @@ pub fn print_document(pages: &str) -> String {
 /// Headers and body alternatives for one printed message.
 pub fn print_page(raw: &[u8]) -> String {
     let msg = mail_parser::MessageParser::default().parse_headers(raw);
-    let addr = |a: Option<&mail_parser::Address>| {
-        a.map(|a| {
-            a.iter()
-                .map(|x| match (x.name(), x.address()) {
-                    (Some(n), Some(e)) => format!("{n} <{e}>"),
-                    (n, e) => n.or(e).unwrap_or("").to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
-    };
+    use crate::address_list as addr;
     let m = msg.as_ref();
     let date = m.and_then(|m| m.date()).map(|d| d.to_rfc822()).unwrap_or_default();
     let mut head = String::new();

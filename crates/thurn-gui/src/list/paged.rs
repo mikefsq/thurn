@@ -523,7 +523,7 @@ mod tests {
             config_file: dir.join("config.toml"),
             data_dir: dir.clone(),
         };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         let other = writer.upsert_folder("b", "INBOX", None, Some("inbox"), true)?;
         let headers: Vec<_> = (1..=1024)
@@ -594,7 +594,7 @@ mod tests {
     fn search_pages_past_the_old_limit_without_loading_every_header() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("thurn-search-test-{}", std::process::id()));
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         let other = writer.upsert_folder("b", "INBOX", None, Some("inbox"), true)?;
         let raw = b"Subject: Project update\r\n\r\n";
@@ -631,7 +631,7 @@ mod tests {
             config_file: dir.join("config.toml"),
             data_dir: dir.clone(),
         };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
         let headers: Vec<_> = (1..=1024)
             .map(|n| {

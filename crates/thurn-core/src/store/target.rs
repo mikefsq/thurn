@@ -99,14 +99,13 @@ impl Store {
     }
 
     pub fn store_body_for(&self, t: &CapturedTarget, raw: &[u8], partial: bool) -> Result<bool> {
-        if self.db.is_autocommit() {
-            return self.transaction(|s| s.store_body_for(t, raw, partial));
-        }
-        if !self.still_current(t)? {
-            return Ok(false);
-        }
-        self.store_message(t.folder, t.uid, raw, partial)?;
-        Ok(true)
+        self.transaction(|_| {
+            if !self.still_current(t)? {
+                return Ok(false);
+            }
+            self.store_message(t.folder, t.uid, raw, partial)?;
+            Ok(true)
+        })
     }
 
     /// Advance only the baseline covered by a successful server command.
@@ -204,7 +203,7 @@ mod tests {
     #[test]
     fn keyword_read_modify_write_excludes_a_second_writer() -> Result<()> {
         for merge in [false, true] {
-            let (_dir, ctx, mut db, folder, _, _) = fixture();
+            let (_dir, ctx, db, folder, _, _) = fixture();
             db.insert_headers(folder, &[parse_header(1, b"Subject: test\r\n\r\n", None, 20, 0)])?;
             let id = db.max_message_id()?;
             let other = Store::open(&ctx.paths)?;
@@ -233,7 +232,7 @@ mod tests {
 
     #[test]
     fn graph_last_verb_and_local_only_tag_converge_without_writes() -> Result<()> {
-        let (_dir, _, mut db, folder, _, _) = fixture();
+        let (_dir, _, db, folder, _, _) = fixture();
         let uid = db.uid_for(folder, "r1")?;
         db.insert_headers(folder, &[parse_header(uid, b"Subject: test\r\n\r\n", None, 20, 0)])?;
         let id = db.max_message_id()?;
@@ -264,7 +263,7 @@ mod tests {
     #[test]
     fn unrepresentable_maildir_flags_stay_local() -> Result<()> {
         for (kind, flag) in [(IdentityKind::Graph, DRAFT), (IdentityKind::Remote, DELETED)] {
-            let (_dir, _, mut db, folder, _, _) = fixture();
+            let (_dir, _, db, folder, _, _) = fixture();
             let uid = db.uid_for(folder, "r1")?;
             db.insert_headers(folder, &[parse_header(uid, b"Subject: test\r\n\r\n", None, 20, 0)])?;
             let id = db.max_message_id()?;
@@ -281,7 +280,7 @@ mod tests {
 
     #[test]
     fn changed_remote_id_invalidates_body_and_ack_even_on_same_row() -> Result<()> {
-        let (_dir, _, mut db, folder, _, _) = fixture();
+        let (_dir, _, db, folder, _, _) = fixture();
         let uid = db.uid_for(folder, "r1")?;
         db.insert_headers(folder, &[parse_header(uid, b"Subject: test\r\n\r\n", None, 20, 0)])?;
         let id = db.max_message_id()?;

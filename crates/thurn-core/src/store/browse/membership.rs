@@ -323,8 +323,7 @@ impl Browse {
             return Ok(Some(HashSet::new()));
         }
         let db = &self.store.db;
-        let oldest: Option<i64> = db.query_row("SELECT min(seq) FROM changes", [], |r| r.get(0))?;
-        if self.seq < prior || oldest.is_none_or(|s| s > prior + 1) {
+        if self.seq < prior || !crate::store::changes_cover(db, prior)? {
             return Ok(None);
         }
         let folders = ids(&self.folders);
@@ -456,7 +455,7 @@ mod tests {
             data_dir: dir.path().into(),
             config_file: dir.path().join("config.toml"),
         };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, None, true)?;
         let make = |uid| parse_header(uid, b"Subject: Test\r\n\r\n", Some(uid as i64), 20, 1);
         let open = || Browse::new(Store::open_browser(&paths)?, &[folder], true, None, &[]);
@@ -521,7 +520,7 @@ mod tests {
             data_dir: dir.path().into(),
             config_file: dir.path().join("config.toml"),
         };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, None, true)?;
         let make = |uid: u32| {
             let mut h = parse_header(uid, b"Subject: Test\r\n\r\n", Some(uid as i64), 20, 1);
@@ -595,7 +594,7 @@ mod tests {
             data_dir: dir.path().into(),
             config_file: dir.path().join("config.toml"),
         };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, None, true)?;
         let raw = b"Subject: Test\r\n\r\n";
         writer.insert_headers(
@@ -638,7 +637,7 @@ mod tests {
     fn shared_order_reads_live_flags_and_keeps_optimistic_edits_private() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = Paths { data_dir: dir.path().into(), config_file: dir.path().join("config.toml") };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         let raw = b"Subject: Test\r\n\r\n";
         let mut headers = (1..=4).map(|uid| parse_header(uid, raw, Some(uid as i64), 50, 1)).collect::<Vec<_>>();
@@ -701,7 +700,7 @@ mod tests {
             data_dir: dir.path().into(),
             config_file: dir.path().join("config.toml"),
         };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let a = writer.upsert_folder("a", "INBOX", None, None, true)?;
         let b = writer.upsert_folder("b", "INBOX", None, None, true)?;
         let header = |i, refs: &str| {

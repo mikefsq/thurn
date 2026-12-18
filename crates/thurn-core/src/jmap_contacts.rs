@@ -6,8 +6,8 @@ use crate::{
     config::Account,
     store::Store,
 };
-use anyhow::{Context, Result, bail, ensure};
-use crate::jmap::collections::{CollectionApi, array, field, revision};
+use anyhow::{Context, Result, ensure};
+use crate::jmap::collections::{CollectionApi, array, field, revision, pointer_escape, set_result};
 use calcard_next::{jscontact::JSContact, vcard::VCard};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -15,22 +15,6 @@ use thurn_dav::vcard::Card;
 
 const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 const STATE: &str = "jmap.contacts.snapshot";
-
-impl CollectionApi {
-    async fn current(&self, entry: &Entry) -> Result<(Value, String)> {
-        let res = self
-            .call("ContactCard/get", json!({"ids":[entry.url]}))
-            .await?;
-        let card = array(&res, "list")?
-            .first()
-            .context("Contact no longer exists")?;
-        ensure!(
-            field(card, "id")? == entry.url && revision(card) == entry.etag,
-            "Contact changed on the server; sync before editing"
-        );
-        Ok((card.clone(), field(&res, "state")?.into()))
-    }
-}
 
 fn as_vcard(card: &Value) -> Result<String> {
     let mut object = card.as_object().context("Invalid ContactCard")?.clone();
@@ -66,6 +50,10 @@ pub(crate) async fn test(acct: &Account, paths: &Paths) -> Result<usize> {
 
 pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
+    sync_with(acct, paths, &c).await
+}
+
+async fn sync_with(acct: &Account, paths: &Paths, c: &CollectionApi) -> Result<usize> {
     let store = Store::open(paths)?;
     let previous = store.state(&acct.name, STATE)?;
     let (books, initial) = c.list_and_state("AddressBook/get", "ContactCard/get").await?;
@@ -131,7 +119,7 @@ fn patch(old: &Value, new: &Value, prefix: &str, out: &mut Map<String, Value>) {
     }
     if let (Some(a), Some(b)) = (old.as_object(), new.as_object()) {
         for k in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
-            let part = k.replace('~', "~0").replace('/', "~1");
+            let part = pointer_escape(k);
             let path = if prefix.is_empty() {
                 part
             } else {
@@ -144,22 +132,6 @@ fn patch(old: &Value, new: &Value, prefix: &str, out: &mut Map<String, Value>) {
     }
 }
 
-fn set_ok(res: &Value, op: &str, failure: &str, id: &str) -> Result<()> {
-    if let Some(err) = res[failure].get(id) {
-        bail!(
-            "Contact {op} failed: {}",
-            err["type"].as_str().unwrap_or("unknown JMAP error")
-        );
-    }
-    let success = if op == "destroyed" {
-        array(res, op)?.iter().any(|v| v == id)
-    } else {
-        res[op].get(id).is_some()
-    };
-    ensure!(success, "Missing contact {op} result");
-    Ok(())
-}
-
 pub(crate) async fn save(
     acct: &Account,
     paths: &Paths,
@@ -170,7 +142,7 @@ pub(crate) async fn save(
     let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
     let mut new = as_js(card)?;
     let id = if let Some(e) = entry {
-        let (_, state) = c.current(e).await?;
+        let (_, state) = c.current("ContactCard", &e.url, &e.etag, "Contact").await?;
         let old = as_js(&e.card)?;
         let mut changes = Map::new();
         patch(&old, &new, "", &mut changes);
@@ -183,23 +155,22 @@ pub(crate) async fn save(
                 json!({"ifInState":state,"update":{(&e.url):changes}}),
             )
             .await?;
-        set_ok(&res, "updated", "notUpdated", &e.url)?;
+        set_result(&res, "Contact", "update", &e.url)?;
         e.url.clone()
     } else {
         new["addressBookIds"] = json!({(&book.url):true});
         let res = c
             .call("ContactCard/set", json!({"create":{"new":new}}))
             .await?;
-        set_ok(&res, "created", "notCreated", "new")?;
-        field(&res["created"]["new"], "id")?.into()
+        set_result(&res, "Contact", "create", "new")?
     };
-    sync(acct, paths).await?;
+    sync_with(acct, paths, &c).await?;
     Ok(id)
 }
 
 pub(crate) async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Result<()> {
     let c = CollectionApi::connect(acct, paths, CONTACTS).await?;
-    let (card, state) = c.current(entry).await?;
+    let (card, state) = c.current("ContactCard", &entry.url, &entry.etag, "Contact").await?;
     let memberships = card["addressBookIds"]
         .as_object()
         .context("Missing contact memberships")?;
@@ -221,7 +192,7 @@ pub(crate) async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Resu
                 json!({"ifInState":state,"update":{(&entry.url):{"addressBookIds":keep}}}),
             )
             .await?;
-        set_ok(&res, "updated", "notUpdated", &entry.url)?;
+        set_result(&res, "Contact", "update", &entry.url)?;
     } else {
         let res = c
             .call(
@@ -229,9 +200,9 @@ pub(crate) async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Resu
                 json!({"ifInState":state,"destroy":[entry.url]}),
             )
             .await?;
-        set_ok(&res, "destroyed", "notDestroyed", &entry.url)?;
+        set_result(&res, "Contact", "destroy", &entry.url)?;
     }
-    sync(acct, paths).await?;
+    sync_with(acct, paths, &c).await?;
     Ok(())
 }
 

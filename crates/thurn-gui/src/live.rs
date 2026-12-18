@@ -65,6 +65,9 @@ impl LiveSync {
             e.browsed();
         }
     }
+    pub(super) fn check_now(&self, account: Option<&str>, folder: Option<&str>) {
+        if let Some(e) = self.current.borrow().as_ref() { e.check_now(account, folder); }
+    }
     pub(super) fn sync_now(&self) {
         if let Some(e) = self.current.borrow().as_ref() {
             e.sync_now();
@@ -75,11 +78,7 @@ impl LiveSync {
             e.sync_account(key);
         }
     }
-    pub(super) fn sync_folder(&self, key: &str, folder: &str) {
-        if let Some(e) = self.current.borrow().as_ref() {
-            e.sync_folder(key, folder);
-        }
-    }
+
     pub(super) fn refresh_maildir_watches(&self) {
         if let Some(e) = self.current.borrow().as_ref() {
             e.refresh_maildir_watches();
@@ -255,7 +254,7 @@ impl Gui {
                     let edit = job.map(|change| change(&paths));
                     let start = (|| {
                         let store = Store::open(&paths)?;
-                        let cfg = Config::load_for_setup(&paths.config_file)?;
+                        let cfg = Config::existing(&paths.config_file)?;
                         let engine =
                             Engine::start_with_network(&cfg, &paths, tx, false, &store, network)?;
                         anyhow::Ok((cfg, engine))
@@ -351,7 +350,7 @@ password="unused"
         use std::os::unix::fs::PermissionsExt;
         #[cfg(unix)]
         std::fs::set_permissions(&paths.config_file, std::fs::Permissions::from_mode(0o600))?;
-        let mut db = Store::open(&paths)?;
+        let db = Store::open(&paths)?;
         let first = db.upsert_folder("first", "INBOX", None, Some("inbox"), true)?;
         let second = db.upsert_folder("second", "INBOX", None, Some("inbox"), true)?;
         let raw = b"Subject: Test\r\n\r\nHello";
@@ -552,7 +551,7 @@ password="unused"
     #[test]
     #[ignore = "requires the isolated GTK harness"]
     fn not_spam_result_ignores_next_message() -> anyhow::Result<()> {
-        let (_app, g, mut db, _, _) = test_mailboxes()?;
+        let (_app, g, db, _, _) = test_mailboxes()?;
         let junk = db.upsert_folder("first", "Junk", None, Some("junk"), true)?;
         for uid in 1..=2 {
             let raw = format!("Subject: Junk {uid}\r\nMessage-ID: <{uid}@test>\r\n\r\nHello");
@@ -798,7 +797,7 @@ password="unused"
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn unread_badge_tracks_inboxes_and_live_settings() -> anyhow::Result<()> {
-        let (_app, g, mut db, first, second) = test_mailboxes()?;
+        let (_app, g, db, first, second) = test_mailboxes()?;
         let junk = db.upsert_folder("first", "Spam", None, Some("junk"), true)?;
         let removed = db.upsert_folder("removed", "INBOX", None, Some("inbox"), true)?;
         for folder in [first, second, junk, removed] {
@@ -827,7 +826,7 @@ password="unused"
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn preview_read_delay_tracks_selection_and_live_changes() -> anyhow::Result<()> {
-        let (_app, g, mut db, first, _) = test_mailboxes()?;
+        let (_app, g, db, first, _) = test_mailboxes()?;
         wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
         for uid in [201, 202] {
             let raw = format!("Subject: Unread {uid}\r\n\r\nBody");

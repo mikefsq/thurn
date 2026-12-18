@@ -108,8 +108,7 @@ pub struct CalendarWin {
     body: gtk::Box,
     search: gtk::SearchEntry,
     status: gtk::Label,
-    busy: Cell<bool>,
-    jobs: crate::QueuedJobs<Self>,
+    jobs: crate::jobs::Serial<Self>,
     toggles: RefCell<Vec<(View, gtk::ToggleButton)>>,
     area: RefCell<Option<gtk::DrawingArea>>,
     hits: RefCell<Vec<Hit>>,
@@ -173,20 +172,7 @@ fn hm() -> &'static str {
     if TWELVE.with(Cell::get) { "%-I:%M %p" } else { "%H:%M" }
 }
 
-/// A time as typed: 14:30, 1430, 2:30 pm, 2:30PM, 2pm, 14.
-fn parse_time(text: &str) -> Option<Time> {
-    let t = text.trim().to_ascii_uppercase().replace('.', ":");
-    let t = t.replace("A.M", "AM").replace("P.M", "PM");
-    // Accept an hour without minutes as a whole-hour time.
-    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let t = if !digits.is_empty() && digits.len() <= 2 && !t[digits.len()..].contains(':') { format!("{digits}:00{}", &t[digits.len()..]) } else { t };
-    for f in ["%H:%M", "%I:%M %p", "%I:%M%p", "%H%M"] {
-        if let Ok(v) = Time::strptime(f, &t) {
-            return Some(v);
-        }
-    }
-    None
-}
+use thurn_core::calendar::input::typed_time as parse_time;
 
 /// A time field: type a time, or pick one (every 15 minutes) from its menu.
 fn time_field(t: Time) -> gtk::Entry {
@@ -219,8 +205,7 @@ fn time_field(t: Time) -> gtk::Entry {
         let scroll = gtk::ScrolledWindow::builder().child(&list).min_content_height(240).hscrollbar_policy(gtk::PolicyType::Never).build();
         let pop = gtk::Popover::builder().child(&scroll).build();
         let (at, rect) = anchor(e.upcast_ref(), gtk::gdk::Rectangle::new(0, 0, e.width(), e.height()));
-        pop.set_parent(&at);
-        pop.set_pointing_to(Some(&rect));
+        crate::extra::attach_popover(&pop, &at, Some(&rect));
         let (e2, p2) = (e.downgrade(), pop.downgrade());
         list.connect_row_activated(move |_, row| {
             // Use the same clock format as the visible row.
@@ -228,10 +213,6 @@ fn time_field(t: Time) -> gtk::Entry {
                 e2.set_text(&v.strftime(hm()).to_string());
             }
             if let Some(p) = p2.upgrade() { p.popdown(); }
-        });
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
         });
         pop.popup();
         if let Some(r) = current {
@@ -332,7 +313,7 @@ impl CalendarWin {
 
     /// Read current subscriptions because Settings can change while the calendar is open.
     fn config(&self) -> Option<Config> {
-        self.gui().and_then(|g| Config::load_for_setup(&g.paths.config_file).ok())
+        self.gui().and_then(|g| Config::existing(&g.paths.config_file).ok())
     }
 
     #[cfg(target_os = "linux")]
@@ -417,7 +398,7 @@ impl CalendarWin {
         self.fill_side();
         self.redraw();
         self.fill_tasks();
-        if self.cals.borrow().is_empty() && !self.busy.get() {
+        if self.cals.borrow().is_empty() && !self.jobs.busy() {
             self.status.set_text(if cal::accounts(&cfg).is_empty() {
                 "Choose + Calendar and select On this computer, or add a calendar account."
             } else {
@@ -428,9 +409,7 @@ impl CalendarWin {
 
     fn fill_side(self: &Rc<Self>) {
         let b = &self.side_cals;
-        while let Some(c) = b.first_child() {
-            b.remove(&c);
-        }
+        crate::extra::clear_box(b);
         let cals = self.cals.borrow().clone();
         let Some(g) = self.gui() else { return };
         let cfg = g.pim_config();
@@ -533,13 +512,8 @@ impl CalendarWin {
         }
         pop.set_child(Some(&b));
         let (at, rect) = anchor(at.upcast_ref(), gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1));
-        pop.set_parent(&at);
-        pop.set_pointing_to(Some(&rect));
+        crate::extra::attach_popover(&pop, &at, Some(&rect));
         self.track(&pop);
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
-        });
         let (w, c2, p2) = (Rc::downgrade(self), c.clone(), pop.clone());
         info.connect_clicked(move |_| {
             p2.popdown();
@@ -579,8 +553,8 @@ impl CalendarWin {
         let label = |t: &str| gtk::Label::builder().label(t).xalign(1.0).css_classes(["dim"]).build();
         let mut freq = "WEEKLY".to_string();
         let (mut interval, mut count, mut until, mut byday, mut bymonthday) = (1.0, None, None, vec![], None);
-        for kv in current.unwrap_or("").split(';') {
-            let Some((k, v)) = kv.split_once('=') else { continue };
+        let fields = current.and_then(thurn_dav::ical::RRule::parse).unwrap_or_default();
+        for (k, v) in fields.fields() {
             match k.to_ascii_uppercase().as_str() {
                 "FREQ" => freq = v.to_ascii_uppercase(),
                 "INTERVAL" => interval = v.parse().unwrap_or(1.0),
@@ -678,42 +652,43 @@ impl CalendarWin {
         let (d2, dn) = (dlg.clone(), done.clone());
         ok.connect_clicked(move |_| {
             let f = freq_dd.selected();
-            let mut parts = vec![format!("FREQ={}", ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"][f as usize])];
+            let mut parts = thurn_dav::ical::RRule::default();
+            parts.set("FREQ", ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"][f as usize]);
             let n = every.value() as i64;
             if n > 1 {
-                parts.push(format!("INTERVAL={n}"));
+                parts.set("INTERVAL", n);
             }
             match f {
                 1 => {
                     let picked: Vec<&str> = day_btns.iter().filter(|(_, b)| b.is_active()).map(|(c, _)| *c).collect();
                     if !picked.is_empty() {
-                        parts.push(format!("BYDAY={}", picked.join(",")));
+                        parts.set("BYDAY", picked.join(","));
                     }
                 }
                 2 | 3 => {
                     if f == 3 {
-                        parts.push(format!("BYMONTH={}", start.month()));
+                        parts.set("BYMONTH", start.month());
                     }
                     if on_nth.is_active() {
                         let n = if last_week && nth >= 4 { -1 } else { nth };
-                        parts.push(format!("BYDAY={n}{}", DAY_CODES[start.weekday().to_monday_zero_offset() as usize].0));
+                        parts.set("BYDAY", format!("{n}{}", DAY_CODES[start.weekday().to_monday_zero_offset() as usize].0));
                     } else {
-                        parts.push(format!("BYMONTHDAY={}", bymonthday.unwrap_or(start.day() as i64)));
+                        parts.set("BYMONTHDAY", bymonthday.unwrap_or(start.day() as i64));
                     }
                 }
                 _ => {}
             }
             match end_dd.selected() {
-                1 => parts.push(format!("COUNT={}", times.value() as i64)),
+                1 => parts.set("COUNT", times.value() as i64),
                 2 => {
                     let d = until_cal.date();
                     if let Some(u) = selected_date(&d) {
-                        parts.push(format!("UNTIL={}T235959Z", u.strftime("%Y%m%d")));
+                        parts.set("UNTIL", format!("{}T235959Z", u.strftime("%Y%m%d")));
                     }
                 }
                 _ => {}
             }
-            dn(Some(parts.join(";")));
+            dn(Some(parts.to_string()));
             d2.close();
         });
         let dn = done.clone();
@@ -736,9 +711,7 @@ impl CalendarWin {
     /// The Tasks panel's list: not done (by due date), then done if shown.
     fn fill_tasks(self: &Rc<Self>) {
         let l = &self.tasks_list;
-        while let Some(c) = l.first_child() {
-            l.remove(&c);
-        }
+        l.remove_all();
         let hidden = self.hidden.borrow().clone();
         let today = self.today();
         let show_done = self.tasks_done.is_active();
@@ -1259,9 +1232,7 @@ impl CalendarWin {
             b.set_active(true);
             return;
         }
-        while let Some(c) = self.body.first_child() {
-            self.body.remove(&c);
-        }
+        crate::extra::clear_box(&self.body);
         *self.area.borrow_mut() = None;
         self.hits.borrow_mut().clear();
         self.chips.borrow_mut().clear();
@@ -1558,13 +1529,8 @@ impl CalendarWin {
         }
         pop.set_child(Some(&b));
         let (at, rect) = anchor(at, gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1));
-        pop.set_parent(&at);
-        pop.set_pointing_to(Some(&rect));
+        crate::extra::attach_popover(&pop, &at, Some(&rect));
         self.track(&pop);
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
-        });
         pop.popup();
     }
 
@@ -2220,15 +2186,15 @@ impl CalendarWin {
     }
 
     fn run_job(self: &Rc<Self>, what: &str, form: Option<gtk::Widget>, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
-        if self.busy.replace(true) {
+        if self.jobs.begin_or_queue() {
             let what = what.to_owned();
-            self.jobs.borrow_mut().push_back(Box::new(move |me| me.run_job(&what, form, job)));
+            self.jobs.enqueue(Box::new(move |me| me.run_job(&what, form, job)));
             return;
         }
         if self.current() { self.status.set_text(&format!("{what}…")); }
         let me = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(job).await.unwrap_or_else(|_| Err("Calendar operation interrupted".into()));
+            let result = crate::jobs::work("calendar", job).await.and_then(|r| r);
             if let Some(g) = me.gui() {
                 g.refresh_invitations();
                 match &result {
@@ -2249,10 +2215,7 @@ impl CalendarWin {
                     gtk::AlertDialog::builder().message("The calendar was not changed").detail(&e).build().show(Some(&me.window));
                 }
             }
-            me.busy.set(false);
-            crate::dispatch::wake();
-            let next = me.jobs.borrow_mut().pop_front();
-            if let Some(next) = next { next(&me); }
+            me.jobs.complete(&me);
         });
     }
 
@@ -2304,7 +2267,7 @@ impl CalendarWin {
     }
 
     fn exchange_file_rows(self: &Rc<Self>, list: &gtk::Box, account: &str, event: &str, files: &[EventAttachment]) {
-        while let Some(child) = list.first_child() { list.remove(&child); }
+        crate::extra::clear_box(list);
         if files.is_empty() { list.append(&gtk::Label::new(Some("No attachments"))); }
         for file in files {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -3350,7 +3313,7 @@ impl Gui {
             css.load_from_string(CSS);
             gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
-        let prefs = Config::load_for_setup(&self.paths.config_file).map(|c| c.calendar).unwrap_or_default();
+        let prefs = Config::existing(&self.paths.config_file).map(|c| c.calendar).unwrap_or_default();
         let tz_support = prefs.timezone_support;
         TWELVE.with(|t| t.set(prefs.twelve_hour()));
         let window = gtk::Window::builder().title("Calendar — thurn").default_width(1180).default_height(800).build();
@@ -3487,8 +3450,7 @@ impl Gui {
             body,
             search: search.clone(),
             status,
-            busy: Cell::new(false),
-            jobs: RefCell::default(),
+            jobs: Default::default(),
             toggles: RefCell::new(vec![(View::Day, day.clone()), (View::Week, week.clone()), (View::Month, month.clone()), (View::Year, year.clone())]),
             area: Default::default(),
             hits: Default::default(),
@@ -3735,7 +3697,7 @@ impl Gui {
     /// One calendar sync (and, after it, invitations applied if that's
     /// on, and answers given on another device found).
     pub(crate) fn refresh_calendar_if_due(self: &Rc<Self>) {
-        if self.calwin.borrow().as_ref().is_some_and(|w| w.busy.get()) || !self.calendar_sync.start() { return; }
+        if self.calwin.borrow().as_ref().is_some_and(|w| w.jobs.busy()) || !self.calendar_sync.start() { return; }
         {
             let g = self.clone();
             let (cfg, paths) = (g.pim_config(), g.paths.clone());
@@ -3745,8 +3707,8 @@ impl Gui {
             }
             let network = g.connectivity.network.clone();
             let check_invites = g.invite_check_due.replace(false);
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let w = Rc::downgrade(&g);
+            crate::jobs::run("calendar-sync", move || {
                 let mut out = vec![];
                 let mut retry = false;
                 for a in cal::accounts(&cfg) {
@@ -3782,32 +3744,22 @@ impl Gui {
                     }
                     elsewhere = invite::answered_elsewhere(&now, &paths).unwrap_or_default();
                 }
-                let _ = tx.send((out, elsewhere, retry));
-            });
-            let w = Rc::downgrade(&g);
-            glib::timeout_add_local(std::time::Duration::from_millis(500), move || match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Ok((lines, elsewhere, retry)) => {
-                    if let Some(g) = w.upgrade() {
-                        g.calendar_sync.finish(retry);
-                        if retry && check_invites { g.invite_check_due.set(true); }
-                        for (l, err) in &lines {
-                            g.record_activity(l, *err);
-                        }
-                        let win = g.calwin.borrow().clone();
-                        if let Some(win) = win {
-                            win.reload();
-                            win.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
-                        }
-                        g.refresh_invitations();
-                        g.ask_elsewhere(elsewhere);
-                    }
-                    glib::ControlFlow::Break
+                Ok((out, elsewhere, retry))
+            }, move |result| {
+                let Some(g) = w.upgrade() else { return };
+                let (lines, elsewhere, retry) = result.unwrap_or_else(|e| (vec![(e, true)], vec![], false));
+                g.calendar_sync.finish(retry);
+                if retry && check_invites { g.invite_check_due.set(true); }
+                for (l, err) in &lines {
+                    g.record_activity(l, *err);
                 }
-                Err(_) => {
-                    if let Some(g) = w.upgrade() { g.calendar_sync.finish(false); }
-                    glib::ControlFlow::Break
+                let win = g.calwin.borrow().clone();
+                if let Some(win) = win {
+                    win.reload();
+                    win.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
                 }
+                g.refresh_invitations();
+                g.ask_elsewhere(elsewhere);
             });
         }
     }
@@ -3921,17 +3873,17 @@ fn stale_edit_stays_open_until_saved() -> anyhow::Result<()> {
     use crate::live::tests::{click_dialog, test_mailboxes, wait};
     let (_app, g, _db, _, _) = test_mailboxes()?;
     let calendar = g.calendar_window();
-    wait(|| !calendar.busy.get());
+    wait(|| !calendar.jobs.busy());
     let edit = gtk::Entry::builder().text("Unsaved edit").build();
     calendar.editor.set_child(Some(&edit));
     calendar.editor.set_visible(true);
     calendar.run_edit("Saving", || Err(graph_calendar::Conflict::Changed.to_string()));
-    wait(|| !calendar.busy.get());
+    wait(|| !calendar.jobs.busy());
     click_dialog("Close");
     assert!(calendar.editor.is_visible() && edit.is_sensitive());
     assert_eq!(edit.text(), "Unsaved edit");
     calendar.run_edit("Saving", || Ok("Saved".into()));
-    wait(|| !calendar.busy.get());
+    wait(|| !calendar.jobs.busy());
     assert!(!calendar.editor.is_visible());
     Ok(())
 }
@@ -3976,8 +3928,8 @@ fn editor_and_closed_jobs_release_widgets() -> anyhow::Result<()> {
     w.run("Next", move || { tx.send(()).unwrap(); Ok("done".into()) });
     w.window.close();
     let other = g.calendar_window();
-    wait(|| !w.busy.get());
-    rx.try_recv()?;
+    wait(|| !w.jobs.busy());
+    rx.try_recv()?; // test-only receiver
     assert!(!w.current() && other.current());
     assert_eq!(g.status.text(), "done");
     assert!(g.activity.borrow().iter().any(|e| e.error && e.text == "closed calendar error"));

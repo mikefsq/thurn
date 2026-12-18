@@ -1,5 +1,4 @@
 //! Desktop connectivity is supplied by the GUI. CLI syncs use their normal connection attempts.
-use std::io::ErrorKind;
 use tokio::sync::watch;
 
 #[derive(Clone)]
@@ -62,48 +61,7 @@ impl Network {
 
 /// Some mail libraries stringify resolver and socket errors before returning them.
 pub fn interrupted(error: &anyhow::Error) -> bool {
-    if error.is::<NetworkChanged>() {
-        return true;
-    }
-    if let Some(jmap_client::Error::Transport(req)) = error.downcast_ref::<jmap_client::Error>() {
-        if req.is_body() || req.is_timeout() {
-            return true;
-        }
-    }
-    error.chain().any(|cause| {
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if matches!(
-                io.kind(),
-                ErrorKind::TimedOut
-                    | ErrorKind::NetworkUnreachable
-                    | ErrorKind::HostUnreachable
-                    | ErrorKind::NetworkDown
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::NotConnected
-                    | ErrorKind::BrokenPipe
-            ) {
-                return true;
-            }
-        }
-        if let Some(req) = cause.downcast_ref::<reqwest::Error>() {
-            if req.is_timeout() {
-                return true;
-            }
-        }
-        let message = cause.to_string().to_ascii_lowercase();
-        [
-            "temporary failure in name resolution",
-            "network is unreachable",
-            "network is down",
-            "no route to host",
-            "operation timed out",
-            "connection timed out",
-            "connection reset by peer",
-        ]
-        .iter()
-        .any(|reason| message.contains(reason))
-    })
+    super::retry::classify(error) == super::retry::Class::Interrupted
 }
 
 #[derive(Debug)]

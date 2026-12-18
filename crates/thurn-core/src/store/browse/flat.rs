@@ -43,8 +43,7 @@ impl Browse {
         if self.store.change_seq()? == self.seq || self.store.folder_revision(&self.folders)? == self.revision {
             return Ok(Some(d));
         }
-        let oldest: Option<i64> = db.query_row("SELECT min(seq) FROM changes", [], |r| r.get(0))?;
-        if oldest.is_none_or(|first| first > self.seq + 1) {
+        if !crate::store::changes_cover(db, self.seq)? {
             return Ok(None);
         }
         // For repeated moves the first old location and final location suffice.
@@ -121,7 +120,7 @@ impl Browse {
     }
 
     pub(super) fn flat_locate(&self, id: i64) -> Result<Option<(usize, i64, Option<usize>)>> {
-        let _tx = self.store.db.unchecked_transaction()?;
+        let _tx = self.store.snapshot()?;
         let d = self.delta()?.context("mailbox needs a refresh")?;
         let Some(key) = self.old_key(&d, id)? else {
             return Ok(None);
@@ -195,7 +194,7 @@ impl Browse {
     pub(super) fn flat_ids(&self) -> Result<Vec<i64>> {
         // Explicit bulk actions may request the whole list. Avoid filling the
         // header cache or allocating a Slot for every message.
-        let _tx = self.store.db.unchecked_transaction()?;
+        let _tx = self.store.snapshot()?;
         let d = self.delta()?.context("mailbox needs a refresh")?;
         Ok(self
             .scan(&d, self.ascending, None, false, 0, self.roots)?
@@ -209,9 +208,9 @@ impl Browse {
         if limit == 0 {
             return Ok(vec![]);
         }
-        let _tx = self.store.db.unchecked_transaction()?;
+        let _tx = self.store.snapshot()?;
         let d = self.delta()?.context("mailbox needs a refresh")?;
-        let (backwards, anchor, offset) = match *self.flat.cursor.lock().unwrap() {
+        let (backwards, anchor, offset) = match *crate::store::lock(&self.flat.cursor) {
             Some((_, _, end, key)) if pos == end => (false, Some(key), 0),
             Some((start, key, _, _)) if pos + limit == start => (true, Some(key), 0),
             _ if pos > self.roots / 2 => (true, None, self.roots - pos - limit),
@@ -222,7 +221,7 @@ impl Browse {
             rows.reverse();
         }
         if let (Some(&first), Some(&last)) = (rows.first(), rows.last()) {
-            *self.flat.cursor.lock().unwrap() = Some((pos, first, pos + rows.len(), last));
+            *crate::store::lock(&self.flat.cursor) = Some((pos, first, pos + rows.len(), last));
         }
         Ok(rows
             .into_iter()
@@ -236,7 +235,7 @@ impl Browse {
     }
 
     pub(super) fn flat_neighbor(&self, id: Option<i64>, forward: bool, unread: bool) -> Result<Option<i64>> {
-        let _tx = self.store.db.unchecked_transaction()?;
+        let _tx = self.store.snapshot()?;
         let d = self.delta()?.context("mailbox needs a refresh")?;
         let anchor = id.map(|id| self.old_key(&d, id)).transpose()?.flatten();
         Ok(self
@@ -267,7 +266,7 @@ impl Browse {
         if hide && ids.len() + self.flat.hidden.len() > 512 {
             return Ok(None);
         }
-        let tx = self.store.db.unchecked_transaction()?;
+        let tx = self.store.snapshot()?;
         if self.store.change_seq()? != self.seq {
             return Ok(None);
         }
@@ -292,7 +291,7 @@ impl Browse {
     }
 
     pub(super) fn flat_refresh(&mut self, cached: &HashSet<i64>) -> Result<Option<(i64, Vec<Row>, Option<Splice>)>> {
-        let tx = self.store.db.unchecked_transaction()?;
+        let tx = self.store.snapshot()?;
         let newest = self.store.change_seq()?;
         if newest == self.seq {
             return Ok(Some((newest, vec![], None)));
@@ -359,7 +358,7 @@ mod tests {
     fn hidden_row_returns_after_failure_or_move_within_the_view() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let paths = Paths { data_dir: dir.path().into(), config_file: dir.path().join("config.toml") };
-        let mut db = Store::open(&paths)?;
+        let db = Store::open(&paths)?;
         let a = db.upsert_folder("a", "INBOX", None, None, true)?;
         let b = db.upsert_folder("b", "INBOX", None, None, true)?;
         let headers = (1..=3).map(|i| parse_header(i, b"Subject: test\r\n\r\n", Some(i as i64), 16, 0)).collect::<Vec<_>>();
@@ -392,7 +391,7 @@ mod tests {
                 data_dir: dir.path().into(),
                 config_file: dir.path().join("config.toml"),
             };
-            let mut db = Store::open(&paths)?;
+            let db = Store::open(&paths)?;
             let a = db.upsert_folder("a", "INBOX", None, None, true)?;
             let b = db.upsert_folder("b", "INBOX", None, None, true)?;
             let other = db.upsert_folder("b", "Other", None, None, true)?;

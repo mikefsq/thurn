@@ -527,7 +527,7 @@ impl RichEditor {
         b.append(&entry);
         b.append(&ok);
         let pop = gtk::Popover::builder().child(&b).build();
-        pop.set_parent(anchor);
+        crate::extra::attach_popover(&pop, anchor, None);
         let (w, p2, e2) = (Rc::downgrade(self), pop.clone(), entry.clone());
         let apply = Rc::new(move || {
             let Some(ed) = w.upgrade() else { return };
@@ -555,10 +555,6 @@ impl RichEditor {
         let a = apply.clone();
         ok.connect_clicked(move |_| a());
         entry.connect_activate(move |_| apply());
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            glib::idle_add_local_once(move || p.unparent());
-        });
         pop.popup();
         entry.grab_focus();
     }

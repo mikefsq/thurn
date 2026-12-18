@@ -333,7 +333,7 @@ mod tests {
         let cfg: Config = toml::from_str("[[account]]\nname = 'a'\n[[account.identity]]\naddress = 'me@example.com'\n[account.imap]\nhost = 'h'\nuser = 'u'\n[account.auth]\nmethod = 'password'\npassword = 'p'\n[account.cal]\n")?;
         let dir = tempfile::tempdir()?;
         let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
-        let mut store = Store::open(&paths)?;
+        let store = Store::open(&paths)?;
         // Both calendars contain the same meeting with Bob already accepted.
         let mine = OLD.replace("alice@example.com", "me@example.com").replace("PARTSTAT=ACCEPTED:mailto:me@example.com", "PARTSTAT=ACCEPTED:mailto:bob@example.com");
         for url in ["/one", "/two"] {
@@ -341,7 +341,7 @@ mod tests {
             store.put_event(c, "event", "1", &mine)?;
         }
         let reply = |partstat: &str| mine.replace("VERSION:2.0", "METHOD:REPLY\r\nVERSION:2.0").replace("PARTSTAT=ACCEPTED", &format!("PARTSTAT={partstat}"));
-        let mut receive = |folder: &str, role: &str, uid: u32, from: &str, part: &str| -> Result<()> {
+        let receive = |folder: &str, role: &str, uid: u32, from: &str, part: &str| -> Result<()> {
             let raw = format!("From: {from}\r\nTo: me@example.com\r\nSubject: Board\r\nMessage-ID: <{uid}@x>\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar; charset=utf-8\r\n\r\n{part}");
             let f = store.upsert_folder("a", folder, Some("/"), Some(role), true)?;
             store.insert_headers(f, &[crate::store::parse_header(uid, raw.as_bytes(), Some(1), raw.len() as u32, 0)])?;

@@ -17,10 +17,6 @@ pub(super) struct NewFile {
     partial: bool,
 }
 
-fn base(file: &str) -> String {
-    Entry::parse("cur", file.split_once('/').map_or(file, |(_, name)| name)).base
-}
-
 /// Retry the entire scan on a concurrent rename or removal. Keep folders dirty until a stable
 /// snapshot commits.
 #[derive(Debug)]
@@ -73,7 +69,7 @@ impl Store {
     /// deliveries for upload. Skip folders with unchanged cur/ and new/ timestamps.
     pub fn scan(&self, account: &str) -> Result<LocalChanges> {
         let _lock = maildir_lock();
-        self.finish_jmap_renames(account)?;
+        self.finish_remote_renames(account)?;
         for attempt in 0..3 {
             match self.scan_once(account) {
                 Err(e) if e.is::<Changed>() => continue,
@@ -93,7 +89,7 @@ impl Store {
     }
 
     fn scan_once(&self, account: &str) -> Result<LocalChanges> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.snapshot()?;
         let plan = self.prepare_scan(account)?;
         let changes = self.apply_scan(account, plan)?;
         tx.commit()?;
@@ -126,7 +122,7 @@ impl Store {
             let now = snapshot.mtime();
             plan.snapshots.push((dir.clone(), snapshot));
             let cacheable = now > 0 && now < cache_before;
-            if self.downloads.lock().unwrap().accounted_for(&self.db, fid, last, snapshot, cacheable) {
+            if crate::store::lock(&self.downloads).accounted_for(&self.db, fid, last, snapshot, cacheable) {
                 if cacheable && now != last {
                     plan.stamps.push((fid, now));
                 }
@@ -154,7 +150,7 @@ impl Store {
                     let files = maildir::list(&self.dir(m.folder)?)?;
                     slot.insert(files.into_iter().map(|e| e.base).collect::<HashSet<_>>());
                 }
-                if checked[&m.folder].contains(&base(&m.file)) {
+                if checked[&m.folder].contains(&Entry::from_rel(&m.file).base) {
                     return Err(Changed.into());
                 }
             }
@@ -247,7 +243,7 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .map(|(id, uid, file, flags)| (base(&file), (id, uid, file, flags)))
+            .map(|(id, uid, file, flags)| (Entry::from_rel(&file).base, (id, uid, file, flags)))
             .collect();
         let pending: HashMap<String, (i64, String)> = self
             .db
@@ -255,7 +251,7 @@ impl Store {
             .query_map([fid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .map(|(id, file)| (base(&file), (id, file)))
+            .map(|(id, file)| (Entry::from_rel(&file).base, (id, file)))
             .collect();
 
         let mut present = HashSet::new();
@@ -412,10 +408,10 @@ impl Store {
                             .is_some_and(|prefix| prefix.len() == 16 && hash.starts_with(prefix)),
                     }
             };
-            let dest_base = base(&file);
+            let dest_base = Entry::from_rel(&file).base;
             let source = missing
                 .iter()
-                .position(|m| matches(m) && base(&m.file) == dest_base)
+                .position(|m| matches(m) && Entry::from_rel(&m.file).base == dest_base)
                 .or_else(|| missing.iter().position(matches));
             if let Some(i) = source {
                 let path = self.dir(dest)?.join(&file);
@@ -613,7 +609,7 @@ mod tests {
     fn fixture() -> Result<(tempfile::TempDir, Paths, Store, i64, PathBuf)> {
         let tmp = tempfile::tempdir()?;
         let paths = Paths { data_dir: tmp.path().into(), config_file: tmp.path().join("config.toml") };
-        let mut store = Store::open(&paths)?;
+        let store = Store::open(&paths)?;
         let fid = store.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         store.set_folder_state(fid, FolderState { uidvalidity: 1, ..Default::default() })?;
         let dir = store.dir(fid)?;
@@ -668,7 +664,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn flag_changes_across_connections_skip_folder_comparison() -> Result<()> {
-        let (_tmp, paths, mut sync, fid, dir) = fixture()?;
+        let (_tmp, paths, sync, fid, dir) = fixture()?;
         let ui = Store::open(&paths)?;
         sync.store_body(fid, 1, RAW)?;
         let id = sync.ids_for_uids(fid, &[1])?[0];
@@ -700,9 +696,11 @@ mod tests {
         sync.store_body(fid, 1, RAW)?;
         let id = sync.ids_for_uids(fid, &[1])?[0];
         sync.scan("a")?;
-        let tx = ui.db.unchecked_transaction()?;
-        ui.set_flag(id, SEEN, true)?;
-        tx.rollback()?;
+        let result: Result<()> = ui.transaction(|s| {
+            s.set_flag(id, SEEN, true)?;
+            anyhow::bail!("rollback")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "rollback");
         assert_eq!(sync.scan("a")?.flagged, [fid]);
         assert_eq!(sync.row(id)?.unwrap().flags, SEEN);
         Ok(())
@@ -725,9 +723,11 @@ mod tests {
     #[test]
     fn uncommitted_delivery_needs_reconciliation() -> Result<()> {
         let (_tmp, _paths, store, fid, dir) = fixture()?;
-        let tx = store.db.unchecked_transaction()?;
-        store.store_body(fid, 1, RAW)?;
-        tx.rollback()?;
+        let result: Result<()> = store.transaction(|s| {
+            s.store_body(fid, 1, RAW)?;
+            anyhow::bail!("rollback")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "rollback");
         assert_eq!(maildir::list(&dir)?.len(), 1);
         let plan = store.prepare_scan("a")?;
         assert_eq!(plan.inspected, 1);
@@ -769,7 +769,7 @@ mod tests {
         let other = Store::open(&paths)?;
         other.db.busy_timeout(Duration::ZERO)?;
         fs::write(dir.join("new/external"), RAW)?;
-        let tx = store.db.unchecked_transaction()?;
+        let tx = store.snapshot()?;
         let plan = store.prepare_scan("a")?;
         assert_eq!(plan.deliveries.len(), 1);
         // This write would fail immediately if comparison held the writer lock.
@@ -780,7 +780,7 @@ mod tests {
         tx.rollback()?;
         assert!(store.uploads("a")?.is_empty());
 
-        let tx = store.db.unchecked_transaction()?;
+        let tx = store.snapshot()?;
         let plan = store.prepare_scan("a")?;
         fs::rename(dir.join("cur"), dir.join("old"))?;
         fs::create_dir(dir.join("cur"))?;

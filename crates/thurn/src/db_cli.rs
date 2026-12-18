@@ -1,8 +1,7 @@
 use crate::terminal::{print, println};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::io::{self, Write};
 use thurn_core::{
-    Paths,
     store::maintenance::{self, Report},
 };
 
@@ -54,18 +53,20 @@ fn show(report: &Report) {
     }
 }
 
-pub fn run(paths: &Paths, args: &[String]) -> Result<()> {
+pub fn run(profile: crate::Profile, args: &[String]) -> Result<()> {
     let [command] = args else {
-        bail!("usage: thurn-cli db check|clean|vacuum|permissions")
+        return Err(crate::usage("db"))
     };
     match command.as_str() {
         "check" => {
+            let paths = &profile.open()?;
             println!("Checking {}", paths.db().display());
             let report = maintenance::check(paths)?;
             println!("SQLite integrity and foreign key checks passed.");
             show(&report);
         }
         "clean" => {
+            let paths = &profile.open()?;
             println!("Database: {}", paths.db().display());
             let (removed, credentials) = maintenance::clean(paths, |report| {
                 show(report);
@@ -103,13 +104,15 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<()> {
         "permissions" => {
             #[cfg(unix)]
             {
+                let paths = &profile.open()?;
                 let count = thurn_core::store::privacy::repair(paths)?;
                 println!("Protected private storage. Updated {count} message and invitation files.");
             }
             #[cfg(windows)]
-            bail!("Windows uses access control lists for Thurn storage.");
+            anyhow::bail!("Windows uses access control lists for Thurn storage.");
         }
         "vacuum" => {
+            let paths = &profile.open()?;
             println!("Compacting {}", paths.db().display());
             let (before, after) = maintenance::vacuum(paths)?;
             println!(
@@ -118,7 +121,7 @@ pub fn run(paths: &Paths, args: &[String]) -> Result<()> {
                 mib(after.bytes)
             );
         }
-        _ => bail!("usage: thurn-cli db check|clean|vacuum|permissions"),
+        _ => return Err(crate::usage("db")),
     }
     Ok(())
 }

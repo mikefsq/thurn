@@ -208,7 +208,7 @@ fn as_ical(event: &Value) -> Result<String> {
                     None => (&mut instance, path.as_str()),
                 };
                 let parent = parent.as_object_mut().context("Invalid override parent")?;
-                let key = leaf.replace("~1", "/").replace("~0", "~");
+                let key = crate::jmap::collections::pointer_unescape(leaf);
                 if value.is_null() {
                     parent.remove(&key);
                 } else {
@@ -353,8 +353,12 @@ async fn refresh_projections(
 
 pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     let client = crate::jmap::session(acct, paths).await?;
+    sync_with(acct, paths, &client).await
+}
+
+async fn sync_with(acct: &Account, paths: &Paths, client: &crate::jmap::Client) -> Result<usize> {
     let store = Store::open(paths)?;
-    let sources = scopes(acct, &client)?;
+    let sources = scopes(acct, client)?;
     let mut changed = 0;
     for scope in &sources {
         changed += sync_scope(acct, &store, scope)
@@ -636,7 +640,7 @@ fn event_patch(
                 }
                 continue;
             }
-            let escaped = key.replace('~', "~0").replace('/', "~1");
+            let escaped = crate::jmap::collections::pointer_escape(key);
             let child = if path.is_empty() {
                 escaped
             } else {
@@ -685,48 +689,7 @@ async fn set(
         args["onDestroyRemoveEvents"] = json!(true);
     }
     let result = api.call(&format!("{kind}/set"), args).await?;
-    let (ok, failed) = match op {
-        "create" => ("created", "notCreated"),
-        "update" => ("updated", "notUpdated"),
-        "destroy" => ("destroyed", "notDestroyed"),
-        _ => unreachable!(),
-    };
-    if let Some(error) = result[failed].get(key) {
-        anyhow::bail!(
-            "{kind} {op} failed: {} {}",
-            error["type"].as_str().unwrap_or("unknown"),
-            error
-                .get("description")
-                .or(error.get("properties"))
-                .unwrap_or(&Value::Null)
-        );
-    }
-    if op == "create" {
-        return Ok(field(&result[ok][key], "id")?.into());
-    }
-    ensure!(
-        if op == "update" {
-            result[ok].get(key).is_some()
-        } else {
-            array(&result, ok)?.iter().any(|v| v == key)
-        },
-        "Missing {kind} {op} result"
-    );
-    Ok(key.into())
-}
-
-async fn current(api: &CollectionApi, o: &Object) -> Result<(Value, String)> {
-    let page = api
-        .call("CalendarEvent/get", json!({"ids":[o.url]}))
-        .await?;
-    let event = array(&page, "list")?
-        .first()
-        .context("This event no longer exists")?;
-    ensure!(
-        field(event, "id")? == o.url && revision(event) == o.etag,
-        "Event changed on the server. Sync and reopen it before editing."
-    );
-    Ok((event.clone(), field(&page, "state")?.into()))
+    crate::jmap::collections::set_result(&result, kind, op, key)
 }
 
 pub(crate) async fn put(
@@ -741,7 +704,7 @@ pub(crate) async fn put(
     let api = for_calendar(acct, paths, cal).await?;
     let mut data = event_data(root)?;
     let key = if let Some(o) = original {
-        let (remote, state) = current(&api, o).await?;
+        let (remote, state) = api.current("CalendarEvent", &o.url, &o.etag, "Event").await?;
         let mut patch = serde_json::Map::new();
         event_patch(&event_data(&o.ical)?, &data, &remote, "", &mut patch);
         if let Some(source) = move_from {
@@ -776,7 +739,7 @@ pub(crate) async fn put(
         data["calendarIds"] = json!({(id):true});
         set(&api, "CalendarEvent", "create", "event", data, None).await?
     };
-    sync(acct, paths)
+    sync_with(acct, paths, &api.client)
         .await
         .context("Calendar event saved on the server, but refreshing the local copy failed")?;
     Ok(key)
@@ -791,7 +754,7 @@ pub(crate) async fn create_successor(
     root: &Component,
 ) -> Result<()> {
     let api = for_calendar(acct, paths, cal).await?;
-    let (remote, state) = current(&api, original).await?;
+    let (remote, state) = api.current("CalendarEvent", &original.url, &original.etag, "Event").await?;
     ensure!(
         remote["isOrigin"] != false,
         "The organizer controls this series"
@@ -837,7 +800,7 @@ pub(crate) async fn create_successor(
             "The successor series already exists with different details"
         );
     }
-    sync(acct, paths).await?;
+    sync_with(acct, paths, &api.client).await?;
     Ok(())
 }
 
@@ -848,7 +811,7 @@ pub(crate) async fn delete(
     o: &Object,
 ) -> Result<()> {
     let api = for_calendar(acct, paths, cal).await?;
-    let (event, state) = current(&api, o).await?;
+    let (event, state) = api.current("CalendarEvent", &o.url, &o.etag, "Event").await?;
     let mut ids = event["calendarIds"]
         .as_object()
         .context("Missing calendar memberships")?
@@ -878,7 +841,7 @@ pub(crate) async fn delete(
         )
         .await?;
     }
-    sync(acct, paths)
+    sync_with(acct, paths, &api.client)
         .await
         .context("Event removed on the server, but refreshing the local calendar failed")?;
     Ok(())
@@ -918,7 +881,7 @@ pub(crate) async fn change_calendar(
     };
     let key = cal.map(calendar_id).transpose()?.unwrap_or("calendar");
     set(&api, "Calendar", op, key, data, None).await?;
-    sync(acct, paths)
+    sync_with(acct, paths, &api.client)
         .await
         .context("Calendar changed on the server, but refreshing the local copy failed")?;
     Ok(())

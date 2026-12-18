@@ -48,18 +48,7 @@ fn level() -> log::LevelFilter {
 // A private salt keeps request references stable across restarts of this profile.
 static LOG_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 
-fn private_log_file(file: std::fs::File) -> std::io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(std::io::Error::other("Expected a regular log file without other links"));
-        }
-        crate::store::privacy::restrict(&file, &meta).map_err(std::io::Error::other)?;
-    }
-    Ok(file)
-}
+use crate::platform::permissions::private_log_file;
 
 fn load_key(directory: &std::path::Path) -> std::io::Result<[u8; 32]> {
     let path = directory.join("log-key");
@@ -307,36 +296,20 @@ pub fn init(paths: &Paths) -> std::io::Result<PathBuf> {
     let path = paths.log();
     if let Some(dir) = path.parent() {
         crate::platform::permissions::private_dir().recursive(true).create(dir)?;
-        #[cfg(unix)]
-        crate::store::privacy::directory(dir).map_err(std::io::Error::other)?;
-        #[cfg(windows)]
-        crate::platform::permissions::profile(dir)?;
+        crate::platform::permissions::private_state_dir(dir)?;
     }
     if let Some(dir) = path.parent() && let Ok(key) = load_key(dir) {
         let _ = LOG_KEY.set(key);
     }
     let f = open(&path)?;
     let size = f.metadata()?.len();
-    // Read existing preferences directly because loading the config normally creates a starter file.
-    #[derive(serde::Deserialize)]
-    struct NamedAccount {
-        #[serde(alias = "id")]
-        name: String,
-    }
-    #[derive(serde::Deserialize, Default)]
-    struct Only {
-        #[serde(default)]
-        logging: crate::config::LogPrefs,
-        #[serde(default)]
-        account: Vec<NamedAccount>,
-    }
-    let prefs = std::fs::read_to_string(&paths.config_file).ok().and_then(|t| toml::from_str::<Only>(&t).ok()).unwrap_or_default();
-    configure(&prefs.logging);
+    let prefs = crate::config::Bootstrap::read(&paths.config_file).unwrap_or_default();
+    configure(&prefs.logging());
     if let Some(l) = crate::env("LOG").and_then(|v| v.into_string().ok()).as_deref().and_then(level_of) {
         LEVEL.store(l as usize, Ordering::Relaxed);
         FROM_ENV.store(true, Ordering::Relaxed);
     }
-    let names = prefs.account.into_iter().map(|a| a.name).collect();
+    let names = prefs.account_names();
     let logger = FileLog { out: Mutex::new((f, size)), accounts: Mutex::new(names), path: path.clone() };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(log::LevelFilter::Trace);

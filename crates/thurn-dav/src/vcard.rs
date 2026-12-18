@@ -11,6 +11,33 @@ pub struct Prop {
 }
 
 impl Prop {
+    pub fn set_display_name(&mut self, name: &str) {
+        self.params.retain(|(key, _)| !key.eq_ignore_ascii_case("CN"));
+        self.params.push(("CN".into(), format!("\"{}\"", name.replace(['"', '\r', '\n'], ""))));
+    }
+
+    pub fn param(&self, key: &str) -> Option<&str> {
+        self.params.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim_matches('"'))
+    }
+
+    pub(crate) fn write(&self, out: &mut String) {
+        let mut line = String::new();
+        if !self.group.is_empty() {
+            line.push_str(&self.group);
+            line.push('.');
+        }
+        line.push_str(&self.name);
+        for (k, v) in &self.params {
+            line.push(';');
+            line.push_str(k);
+            line.push('=');
+            line.push_str(v);
+        }
+        line.push(':');
+        line.push_str(&self.value);
+        fold(&line, out);
+    }
+
     pub fn new(name: &str, value: &str) -> Prop {
         Prop { group: String::new(), name: name.to_ascii_uppercase(), params: vec![], value: value.to_string() }
     }
@@ -260,6 +287,13 @@ impl Card {
     pub fn emails(&self) -> Vec<(Vec<String>, String)> {
         self.all("EMAIL").map(|p| (p.types(), p.text().trim().to_string())).filter(|e| !e.1.is_empty()).collect()
     }
+    /// The caller folds the query once for the whole collection.
+    pub fn matches(&self, query: &str) -> bool {
+        query.is_empty() || self.name().to_lowercase().contains(query) || self.org().to_lowercase().contains(query)
+            || self.emails().iter().any(|(_, e)| e.to_lowercase().contains(query))
+            || self.phones().iter().any(|(_, p)| p.contains(query))
+    }
+
     pub fn phones(&self) -> Vec<(Vec<String>, String)> {
         self.all("TEL").map(|p| (p.types(), p.text().trim().trim_start_matches("tel:").to_string())).filter(|e| !e.1.is_empty()).collect()
     }
@@ -316,21 +350,7 @@ impl Card {
         }
         props.extend(self.props.iter().filter(|p| p.name != "VERSION"));
         for p in props {
-            let mut line = String::new();
-            if !p.group.is_empty() {
-                line.push_str(&p.group);
-                line.push('.');
-            }
-            line.push_str(&p.name);
-            for (k, v) in &p.params {
-                line.push(';');
-                line.push_str(k);
-                line.push('=');
-                line.push_str(v);
-            }
-            line.push(':');
-            line.push_str(&p.value);
-            fold(&line, &mut out);
+            p.write(&mut out);
         }
         out.push_str("END:VCARD\r\n");
         out
@@ -350,7 +370,7 @@ fn escape_list_value(name: &str, v: &str) -> String {
 }
 
 /// The 75-byte folding limit applies to UTF-8 bytes. Keep characters intact.
-pub(crate) fn fold(line: &str, out: &mut String) {
+fn fold(line: &str, out: &mut String) {
     let mut n = 0;
     for c in line.chars() {
         if n + c.len_utf8() > 75 {
@@ -431,4 +451,22 @@ mod tests {
         assert!(v4.is_group());
         assert_eq!(v4.members(), vec!["z"]);
     }
+}
+
+#[test]
+fn contact_filter_includes_phones_and_secondary_addresses() {
+    let mut c = Card::new("id", "Änne");
+    c.set_list("EMAIL", &[(vec![], "first@example.org".into()), (vec![], "Other@example.org".into())]);
+    c.set_list("TEL", &[(vec![], "+1 (222) 555-0100".into())]);
+    for q in ["", "änn", "other@", "(222)", "555-01"] { assert!(c.matches(q), "{q}"); }
+    assert!(!c.matches("unknown"));
+    let mut org = Card::new("org", "");
+    org.set_text("ORG", "Example Company");
+    assert!(org.matches("company"));
+}
+
+#[test]
+fn quoted_params_are_unquoted() {
+    let card = parse("BEGIN:VCARD\r\nBDAY;X-APPLE-OMIT-YEAR=\"1604\":1604-03-15\r\nEND:VCARD\r\n").unwrap();
+    assert_eq!(card.birthday(), "--03-15");
 }

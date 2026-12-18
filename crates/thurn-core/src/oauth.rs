@@ -263,8 +263,10 @@ impl Cancellation {
         self.0.store(true, Ordering::Release);
     }
 
+    pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::Acquire) }
+
     pub(crate) fn check(&self) -> Result<()> {
-        anyhow::ensure!(!self.0.load(Ordering::Acquire), "Sign-in cancelled");
+        anyhow::ensure!(!self.is_cancelled(), "Sign-in cancelled");
         Ok(())
     }
 }
@@ -602,7 +604,7 @@ pub async fn graph_send_token(acct: &Account, paths: &Paths) -> Result<String> {
 }
 
 async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str>, what: &'static str, rejected: Option<&str>) -> Result<String> {
-    if let Some(t) = crate::graph_contacts::fixture_token()? {
+    if let Some(t) = crate::graph::client::fixture_token()? {
         return Ok(t);
     }
     anyhow::ensure!(acct.is_microsoft(), "Graph requires Microsoft OAuth");
@@ -761,8 +763,8 @@ mod http_tests {
                        immediate(graph_send_token(acct, &paths)), immediate(access_token(acct, &paths))] {
             if valid { assert_eq!(result?, "test-only"); } else { assert!(result.is_err()); }
         }
-        assert_eq!(crate::graph_contacts::Graph::new("unused".into()).is_ok(), valid);
-        assert_eq!(immediate(crate::graph_contacts::Graph::for_mail(acct, &paths)).is_ok(), valid);
+        assert_eq!(crate::graph::client::Graph::new("unused".into()).is_ok(), valid);
+        assert_eq!(immediate(crate::graph::client::Graph::for_mail(acct, &paths)).is_ok(), valid);
         // A synchronous lookup can complete on the first poll, even without Tokio.
         assert_eq!(migrate(&paths).is_ok(), valid);
         assert!(!crate::secrets::credentials_read());

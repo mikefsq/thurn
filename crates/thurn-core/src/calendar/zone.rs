@@ -1,6 +1,6 @@
 //! One source of timezone rules for calendar data, editors and display.
 //! Jiff checks system zoneinfo first, with calcard's bundled tzdb as fallback.
-use calcard_next::common::timezone::IanaTz;
+pub(super) use calcard_next::common::timezone::IanaTz;
 use jiff::{SignedDuration, Timestamp, civil, tz};
 use std::{
     cmp::Ordering,

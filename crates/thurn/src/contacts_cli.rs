@@ -9,9 +9,10 @@ use thurn_core::send::block_on;
 use thurn_core::store::Store;
 use thurn_dav::vcard::{self, Card};
 
-pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let Some((cmd, rest)) = args.split_first() else { return sync(cfg, paths) };
-    let (values, switches, max): (&[&str], &[&str], usize) = match cmd.as_str() {
+pub fn run(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let cmd = args.first().map_or("sync", String::as_str);
+    let rest = args.get(1..).unwrap_or_default();
+    let (values, switches, max): (&[&str], &[&str], usize) = match cmd {
         "list" | "edit" | "delete" | "import" => (&["book"], &[], 1),
         "show" => (&["book"], &["raw"], 1),
         "add" | "group" => (&["book"], &[], usize::MAX),
@@ -19,19 +20,23 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         "collected" | "new-local" => (&[], &[], 1),
         "forget" => (&[], &[], usize::MAX),
         "books" | "sync" => (&[], &[], 0),
-        _ => bail!("thurn-cli contacts {cmd}: unknown\n{}", crate::USAGE),
+        _ => return Err(crate::usage("contacts")),
     };
     let opts = crate::accounts_ui::parse_args(rest, values, switches, max)?;
+    if !matches!(cmd, "list" | "collected" | "books" | "sync" | "export") && opts.positional.is_empty() {
+        return Err(crate::usage("contacts"));
+    }
+    let (ref cfg, ref paths) = profile.settings(cmd == "new-local")?;
     let book_flag = opts.get("book");
     let plain = &opts.positional;
-    let arg = || plain.first().ok_or_else(|| anyhow!("{}", crate::USAGE));
+    let arg = || plain.first().ok_or_else(|| crate::usage("contacts"));
     let selected_books = |store: &Store| -> Result<Vec<Book>> {
         match book_flag.as_deref() {
             Some(name) => Ok(vec![pick_book(cfg, paths, Some(name))?]),
             None => addressbook::books(store, cfg),
         }
     };
-    match cmd.as_str() {
+    match cmd {
         "sync" => sync(cfg, paths),
         "list" => {
             let store = Store::open(paths)?;
@@ -39,7 +44,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             let q = plain.first().map(|s| s.to_lowercase()).unwrap_or_default();
             let mut all = addressbook::entries(&store, &books)?;
             all.sort_by_key(|e| e.card.name().to_lowercase());
-            for e in all.iter().filter(|e| q.is_empty() || matches(e, &q)) {
+            for e in all.iter().filter(|e| e.card.matches(&q)) {
                 let book = books.iter().find(|b| b.id == e.book).map(|b| b.name.as_str()).unwrap_or("");
                 if e.card.is_group() {
                     println!("{} (group, {} members) [{book}]", e.card.name(), e.card.members().len());
@@ -66,7 +71,6 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             Ok(())
         }
         "forget" => {
-            anyhow::ensure!(!plain.is_empty(), "{}", crate::USAGE);
             Store::open(paths)?.forget_addresses(plain)?;
             println!("removed {} from Collected Addresses (back when you write to them again)", plain.join(", "));
             Ok(())
@@ -89,7 +93,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             if opts.has("raw") {
                 crate::terminal::export(&e.card.to_string().replace("\r\n", "\n"));
             } else {
-                std::print!("{}", describe(&e.card));
+                std::print!("{}", crate::contact_text::describe(&e.card, true));
             }
             Ok(())
         }
@@ -148,6 +152,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 return Ok(());
             }
             let mut n = 0;
+            let total = cards.len();
             for card in cards {
                 let name = card.name();
                 match block_on(addressbook::import_card(acct, paths, &book, card)) {
@@ -156,6 +161,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 }
             }
             println!("imported {n} into {}", book.name);
+            anyhow::ensure!(n == total, "{} of {total} cards failed to import", total - n);
             Ok(())
         }
         "export" => {
@@ -199,6 +205,7 @@ pub fn calendars(cfg: &Config, paths: &Paths, account: Option<&str>) -> Result<(
     if accts.is_empty() {
         bail!("No account is available for calendar discovery. Enable calendars on an account or add a CalDAV account.");
     }
+    let (total, mut failed) = (accts.len(), 0);
     for a in accts {
         match block_on(addressbook::calendars(&a, paths)) {
             Ok(cals) => {
@@ -206,14 +213,11 @@ pub fn calendars(cfg: &Config, paths: &Paths, account: Option<&str>) -> Result<(
                     println!("{} [{}] {} {}", c.name, a.name, c.components.join(","), c.url);
                 }
             }
-            Err(e) => eprintln!("{}: {e:#}", a.label()),
+            Err(e) => { failed += 1; eprintln!("{}: {e:#}", a.label()); }
         }
     }
+    anyhow::ensure!(failed == 0, "{failed} of {total} servers failed");
     Ok(())
-}
-
-fn matches(e: &Entry, q: &str) -> bool {
-    e.card.name().to_lowercase().contains(q) || e.card.emails().iter().any(|x| x.1.to_lowercase().contains(q))
 }
 
 /// The one contact matching a name or address.
@@ -224,7 +228,7 @@ fn find(store: &Store, books: &[Book], what: &str) -> Result<Entry> {
         .iter()
         .filter(|e| e.card.name().to_lowercase() == q || e.card.emails().iter().any(|x| x.1.to_lowercase() == q))
         .collect();
-    let found: Vec<&Entry> = if exact.is_empty() { all.iter().filter(|e| matches(e, &q)).collect() } else { exact };
+    let found: Vec<&Entry> = if exact.is_empty() { all.iter().filter(|e| e.card.matches(&q)).collect() } else { exact };
     match found.as_slice() {
         [one] => Ok((*one).clone()),
         [] => bail!("no contact matches {what:?}"),
@@ -242,51 +246,7 @@ fn book_of(cfg: &Config, paths: &Paths, e: &Entry) -> Result<Book> {
 fn pick_book(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<Book> {
     let books = addressbook::books(&Store::open(paths)?, cfg)?;
     match name {
-        Some(n) => {
-            let mut found = books.into_iter().filter(|b| b.name.eq_ignore_ascii_case(n) || b.url == n);
-            let book = found.next().ok_or_else(|| anyhow!("no address book {n:?}"))?;
-            anyhow::ensure!(found.next().is_none(), "Multiple address books match {n:?}. Use the URL from contacts books.");
-            Ok(book)
-        }
+        Some(n) => crate::select::one_book(cfg, books, n),
         None => books.into_iter().next().ok_or_else(|| anyhow!("Create an address book with thurn-cli contacts new-local NAME or sync an address book account.")),
     }
-}
-
-/// A card as lines of "label: value".
-pub fn describe(c: &Card) -> String {
-    let mut out = format!("{}\n", thurn_core::terminal_text(&c.name(), false));
-    let mut line = |k: &str, v: &str| {
-        if !v.trim().is_empty() {
-            out += &format!("  {}: {}\n", thurn_core::terminal_text(k, false), thurn_core::terminal_text(&v.trim().replace('\n', " / "), false));
-        }
-    };
-    let p = c.name_parts();
-    line("name", format!("{} | {} | {} | {} | {}", p[0], p[1], p[2], p[3], p[4]).trim_matches(|ch| ch == ' ' || ch == '|'));
-    line("nickname", &c.text("NICKNAME"));
-    line("maiden name", &c.text("X-MAIDENNAME"));
-    line("phonetic", &format!("{} {}", c.text("X-PHONETIC-FIRST-NAME"), c.text("X-PHONETIC-LAST-NAME")));
-    let (co, dept) = c.company();
-    line("company", &[co, dept].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "));
-    line("job title", &c.text("TITLE"));
-    if c.is_company() {
-        line("shown as", "company");
-    }
-    for (kind, what) in [("TEL", "phone"), ("EMAIL", "email"), ("URL", "web"), ("X-ABDATE", "date"), ("X-ABRELATEDNAMES", "related"), ("X-SOCIALPROFILE", "social")] {
-        for f in c.fields(kind) {
-            line(&format!("{what} ({})", f.label), &f.value);
-        }
-    }
-    for a in c.postal() {
-        let city = [a.city.as_str(), a.region.as_str(), a.code.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
-        line(&format!("address ({})", a.label), &[a.street.clone(), city, a.country.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "));
-    }
-    for f in c.ims() {
-        line(&format!("im ({})", f.label), &f.value);
-    }
-    line("birthday", &c.birthday());
-    if let Some((b, m)) = c.photo() {
-        line("photo", &format!("{m}, {} KB", b.len().div_ceil(1024)));
-    }
-    line("note", &c.text("NOTE"));
-    out
 }

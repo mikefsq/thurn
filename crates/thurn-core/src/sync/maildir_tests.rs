@@ -122,7 +122,7 @@ async fn watcher_detects_delivery_under_tmp() -> Result<()> {
     cfg.accounts.push(ctx.acct);
     let (kick, mut kicks) = unbounded_channel();
     let (cmd, _commands) = unbounded_channel();
-    let accounts = HashMap::from([(account, Handles { cmd, kick })]);
+    let accounts = HashMap::from([(account, Handles { cmd, kick, manual: tokio::sync::watch::channel(()).0 })]);
     let _watcher = watch_maildir(&cfg, &paths, &accounts)?;
 
     let entry = maildir::new_entry(42, "0123456789abcdef", 42, 0);
@@ -214,7 +214,7 @@ async fn rejected_upload_is_held_once_without_blocking_other_files() {
 
 async fn delayed_fetch(remote: bool) -> Result<()> {
     let (_dir, ctx, mut store, fid, _, _) = fixture();
-    let mut other = Store::open(&ctx.paths)?;
+    let other = Store::open(&ctx.paths)?;
     let uid = if remote { store.uid_for(fid, "r1")? } else { 7 };
     store.insert_headers(fid, &[store::parse_header(uid, b"Subject: old\r\n\r\n", None, 100, 0)])?;
     let id = store.max_message_id()?;
@@ -728,5 +728,77 @@ async fn delayed_network_recovery_reconnects_with_bounded_attempts() -> Result<(
             }
         } => worker.abort(),
     }
+    Ok(())
+}
+
+async fn syncer(ctx: Ctx, rx: UnboundedReceiver<Kick>, once: bool) {
+    let (_check, manual) = tokio::sync::watch::channel(());
+    supervise::syncer(ctx, rx, once, manual).await;
+}
+
+#[test]
+fn retired_id_frees_its_name_for_a_new_folder() -> Result<()> {
+    let (_dir, ctx, store, _, _, _) = fixture();
+    let mirror = |rid| mirror_folders(&ctx.acct, &store, [(rid,"Reuse",None)].into_iter(), &Default::default());
+    let first = mirror("old")?[0].unwrap();
+    store.insert_headers(first, &[store::parse_header(1, b"Subject: old\r\n\r\n", None, 20, 0)])?;
+    let next = mirror("new")?[0].unwrap();
+    assert!(store.uids(next)?.is_empty());
+    assert_eq!(store.remote_folders("a")?, [(next,"Reuse".into(),"new".into())]);
+    Ok(())
+}
+
+#[test]
+fn colliding_paths_are_rejected() {
+    let (_dir, ctx, store, _, _, _) = fixture();
+    let before = store.remote_folders("a").unwrap();
+    let err = mirror_folders(&ctx.acct, &store, [("one","same",None),("two","same",None)].into_iter(), &Default::default()).unwrap_err();
+    assert!(err.to_string().contains("same Maildir"));
+    assert_eq!(store.remote_folders("a").unwrap(), before);
+}
+
+#[tokio::test]
+async fn imap_interactive_reconnects_once_after_a_failed_store() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_dir, mut ctx, mut store, fid, _, events) = fixture();
+    let t = target(&mut store, fid, 7)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let im = ctx.acct.imap.as_mut().unwrap();
+    im.host = "127.0.0.1".into();
+    im.port = Some(listener.local_addr()?.port());
+    im.security = crate::config::Security::Plain;
+    let (tx, rx) = unbounded_channel();
+    let (kick, _recv) = unbounded_channel();
+    tx.send(Cmd::SetFlag { id:t.id, flag:store::SEEN, on:true }).unwrap();
+    drop(tx);
+    let server = async {
+        for reply in ["NO try again", "OK stored"] {
+            let mut peer = BufReader::new(listener.accept().await?.0);
+            peer.get_mut().write_all(b"* OK hello\r\n").await?;
+            loop {
+                let mut line = String::new();
+                peer.read_line(&mut line).await?;
+                let (tag,cmd) = line.trim_end().split_once(' ').unwrap();
+                let data = match cmd.split_whitespace().next().unwrap() {
+                    "LOGIN" => "",
+                    "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
+                    "SELECT" => "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n",
+                    "UID" if cmd.starts_with("UID STORE ") => {
+                        peer.get_mut().write_all(format!("{tag} {reply}\r\n").as_bytes()).await?;
+                        break;
+                    }
+                    _ => panic!("unexpected {cmd}")
+                };
+                peer.get_mut().write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await?;
+            }
+        }
+        Ok::<_,anyhow::Error>(())
+    };
+    let (_,result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(interactive::<Link>(ctx,rx,kick,None),server)
+    }).await?;
+    result?;
+    assert!(!events.try_iter().any(|e| matches!(e, Event::Error(_))));
+    assert_eq!(store.row(t.id)?.unwrap().flags & store::SEEN, store::SEEN);
     Ok(())
 }

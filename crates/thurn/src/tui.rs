@@ -14,7 +14,8 @@ use ratatui::Frame;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use crate::text::fit;
+pub(crate) use crate::text::fmt_date;
 use thurn_core::Paths;
 use thurn_core::config::Config;
 use thurn_core::crypto::Tone;
@@ -26,30 +27,6 @@ const FROM_W: usize = 26;
 const DATE_W: usize = 16;
 const MAILBOX_W: usize = 14;
 const SEARCH_LIMIT: usize = 5000;
-
-pub fn fmt_date(ts: i64) -> String {
-    jiff::Timestamp::from_second(ts).ok()
-        .map(|d| d.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "?".into())
-}
-
-/// Truncate or pad by display columns so wide characters align.
-fn fit(s: &str, w: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0;
-    for c in s.chars().map(|c| if c.is_control() { ' ' } else { c }) {
-        let cw = c.width().unwrap_or(0);
-        if used + cw > w.saturating_sub(1) && s.width() > w {
-            out.push('…');
-            used += 1;
-            break;
-        }
-        out.push(c);
-        used += cw;
-    }
-    out.extend(std::iter::repeat_n(' ', w.saturating_sub(used)));
-    out
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Focus {
@@ -367,7 +344,7 @@ struct App {
     people: Option<crate::contacts_tui::ContactsView>,
     /// Calendar / Contacts actions still running after their screen closed;
     /// their results go to the status line.
-    background: Vec<crate::calendar_tui::Jobs>,
+    background: Vec<crate::jobs::Jobs>,
     contacts: thurn_core::contacts::Book,
     /// Set by the background checker when it stored new results.
     checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1509,7 +1486,7 @@ impl App {
             KeyCode::Char('t') => self.toggle_folders(),
             KeyCode::Char('/') => self.input = Some(String::new()),
             KeyCode::Char('$') => {
-                self.engine.sync_now();
+                self.engine.check_now(None, None);
                 self.status = "syncing…".into();
             }
             KeyCode::Char('m') => self.start_compose(None)?,
@@ -1882,7 +1859,7 @@ impl App {
 
     /// Reload the config and restart syncing with it.
     fn restart(&mut self) -> Result<()> {
-        let cfg = Config::load_for_setup(&self.paths.config_file)?;
+        let cfg = Config::existing(&self.paths.config_file)?;
         let (tx, rx) = mpsc::channel();
         self.engine = Engine::start(&cfg, &self.paths, tx, false)?;
         self.rx = rx;
@@ -2427,18 +2404,7 @@ fn render_message(
     let Some(msg) = MessageParser::default().parse(raw) else {
         return (vec![Line::raw("(unreadable message)")], None);
     };
-    let addrs = |a: Option<&mail_parser::Address>| {
-        a.map(|a| {
-            a.iter()
-                .map(|x| match (x.name(), x.address()) {
-                    (Some(n), Some(e)) => format!("{n} <{e}>"),
-                    (n, e) => n.or(e).unwrap_or("").to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
-    };
+    use thurn_render::address_list as addrs;
     // Draw security findings outside the message body so sender content cannot imitate the report.
     let mut lines: Vec<Line<'static>> = security
         .iter()
@@ -2645,13 +2611,6 @@ fn scrollbar_survives_zero_height() {
     let bar = Bar { pane: Pane::List, track: Rect::new(0, 0, 1, 0), total: 10, view: 5, offset: 2 };
     assert_eq!(bar.offset_at(3), 2);
     assert_eq!(bar.thumb(), (0, 0));
-}
-
-#[test]
-fn fit_pads_and_truncates() {
-    assert_eq!(fit("abc", 5), "abc  ");
-    assert_eq!(fit("abcdef", 4), "abc…");
-    assert_eq!(fit("日本語テキスト", 6).width(), 6);
 }
 
 const HELP: &str = "\

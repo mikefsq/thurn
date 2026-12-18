@@ -4,7 +4,7 @@
 use crate::Paths;
 use crate::compose::Built;
 use crate::config::Account;
-use crate::graph_contacts::{Graph, base};
+use crate::graph::client::{Graph, base};
 use anyhow::{Result, bail};
 use base64::Engine;
 use mail_parser::MessageParser;
@@ -58,7 +58,7 @@ pub async fn send(acct: &Account, paths: &Paths, built: &Built) -> Result<()> {
     let (mime, g) = prepared.await.map_err(|e| e.context(crate::send::NotSent))?;
     let body = base64::engine::general_purpose::STANDARD.encode(&mime).into_bytes();
     let url = format!("{}/me/sendMail", base());
-    g.call_raw(crate::graph_contacts::Operation::Post, &url, Some(("text/plain", body)), None)
+    g.call_raw(crate::graph::client::Operation::Post, &url, Some(("text/plain", body)), None)
         .await
         .map_err(|e| e.context(format!("sending through Microsoft Graph for {}", acct.name)))?;
     Ok(())

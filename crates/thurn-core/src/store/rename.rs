@@ -5,6 +5,7 @@ use crate::{
     config::{Config, account_id},
 };
 use crate::platform::filesystem;
+pub(crate) use super::locks::location_lock;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use std::{
@@ -15,18 +16,6 @@ use std::{
 
 const NAME: &str = "maildir_name";
 const OWNER: &str = ".thurn-maildir-id";
-
-// Watch registration and parent relocation must never create the old name
-// between the filesystem rename and publication of the new paths.
-pub(crate) fn location_lock(paths: &Paths, exclusive: bool) -> Result<fs::File> {
-    let lock = filesystem::directory_lock(&paths.data_dir, "mail-location.lock")?;
-    if exclusive {
-        lock.lock()?;
-    } else {
-        lock.lock_shared()?;
-    }
-    Ok(lock)
-}
 
 fn owned(path: &Path, key: &str) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())

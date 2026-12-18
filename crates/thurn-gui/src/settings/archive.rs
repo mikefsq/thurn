@@ -1,6 +1,6 @@
 use super::Settings;
 use gtk::prelude::*;
-use gtk::{gio, glib};
+use gtk::gio;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use thurn_core::store::verify::Verified;
 
@@ -173,36 +173,25 @@ impl Settings {
         let paths = gui.paths.clone();
         let account = key.to_owned();
         let key = account.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (finished, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let weak = Rc::downgrade(self);
+        let current = dialog.downgrade();
+        let job = crate::jobs::run_streaming("verify", 1, move |tx| {
             let mut last = std::time::Instant::now();
             let check = thurn_core::store::verify::verify(&paths, &key, |done, total| {
                 if done != 0 && last.elapsed() < std::time::Duration::from_millis(100) {
                     return true;
                 }
                 last = std::time::Instant::now();
-                tx.send((done, total)).is_ok()
+                tx.force_send((done, total)).is_ok()
             });
-            let _ = finished.send(check);
-        });
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(120), move || {
-            let Some(s) = weak
-                .upgrade()
-                .filter(|s| s.window.is_visible() && dialog.is_visible())
-            else {
-                return glib::ControlFlow::Break;
-            };
-            if let Some((done, total)) = rx.try_iter().last() {
-                status.set_text(&format!("Checked {done} of {total} messages"));
-                progress.set_fraction((done as f64 / total as f64).min(1.0));
-            }
-            let checked = match result.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Err(_) => Err(anyhow::anyhow!("Verification was interrupted.")),
-                Ok(r) => r,
-            };
+            check.map_err(|e| format!("{e:#}"))
+        }, move |(done, total)| {
+            status.set_text(&format!("Checked {done} of {total} messages"));
+            progress.set_fraction((done as f64 / total.max(1) as f64).min(1.0));
+            true
+        }, move |checked| {
+            let Some(dialog) = current.upgrade().filter(|w| w.is_visible()) else { return };
+            let Some(s) = weak.upgrade().filter(|s| s.window.is_visible()) else { return };
             dialog.close();
             match checked {
                 Err(e) => gtk::AlertDialog::builder()
@@ -212,8 +201,8 @@ impl Settings {
                     .show(Some(&s.window)),
                 Ok(v) => s.archives.record(&account, v),
             }
-            glib::ControlFlow::Break
         });
+        dialog.connect_unmap(move |_| job.abort());
     }
 }
 

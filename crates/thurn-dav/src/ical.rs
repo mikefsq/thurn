@@ -1,7 +1,10 @@
 //! Represent iCalendar data (RFC 5545) as nested components with ordered content lines.
-//! Preserve unedited properties when writing changes.
+//! This tree owns stored data and preserves unedited properties. Conversion
+//! adapters handle JMAP JSON, time zones and recurrence expansion separately.
+mod rrule;
+pub use rrule::RRule;
 
-use crate::vcard::{Prop, escape, fold, parse_line, unescape, unfold};
+use crate::vcard::{Prop, escape, parse_line, unescape, unfold};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Component {
@@ -35,6 +38,33 @@ pub fn parse(s: &str) -> Option<Component> {
 }
 
 impl Component {
+    pub fn calendar() -> Self {
+        Self::calendar_with_product("-//thurn//calendar//EN")
+    }
+
+    pub fn calendar_with_product(product: &str) -> Self {
+        let mut root = Self::new("VCALENDAR");
+        root.set_raw("VERSION", &[], "2.0");
+        root.set_raw("PRODID", &[], product);
+        root
+    }
+
+    pub fn master(&self, uid: Option<&str>) -> Option<&Self> {
+        self.children.iter().find(|e| e.is_master(uid))
+    }
+
+    fn is_master(&self, uid: Option<&str>) -> bool {
+        self.name == "VEVENT" && self.get("RECURRENCE-ID").is_none() && uid.is_none_or(|u| self.text("UID") == u)
+    }
+
+    pub fn master_mut(&mut self, uid: Option<&str>) -> Option<&mut Self> {
+        self.children.iter_mut().find(|e| e.is_master(uid))
+    }
+
+    pub fn master_or_first(&self) -> Option<&Self> {
+        self.master(None).or_else(|| self.children_named("VEVENT").next())
+    }
+
     pub fn new(name: &str) -> Component {
         Component { name: name.to_ascii_uppercase(), ..Default::default() }
     }
@@ -71,7 +101,7 @@ impl Component {
         self.props.retain(|p| !p.name.eq_ignore_ascii_case(name));
     }
     pub fn param<'a>(p: &'a Prop, key: &str) -> Option<&'a str> {
-        p.params.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim_matches('"'))
+        p.param(key)
     }
 
     /// Children of a kind (VEVENT, VTIMEZONE…).
@@ -82,21 +112,7 @@ impl Component {
     fn write(&self, out: &mut String) {
         out.push_str(&format!("BEGIN:{}\r\n", self.name));
         for p in &self.props {
-            let mut line = String::new();
-            if !p.group.is_empty() {
-                line.push_str(&p.group);
-                line.push('.');
-            }
-            line.push_str(&p.name);
-            for (k, v) in &p.params {
-                line.push(';');
-                line.push_str(k);
-                line.push('=');
-                line.push_str(v);
-            }
-            line.push(':');
-            line.push_str(&p.value);
-            fold(&line, out);
+            p.write(out);
         }
         for c in &self.children {
             c.write(out);
@@ -145,4 +161,50 @@ mod tests {
         assert_eq!(ev.get("DTSTART").unwrap().value, "20261204");
         assert!(ev.get("LOCATION").is_none());
     }
+}
+
+#[test]
+fn series_lookup_keeps_exception_fallback_explicit() {
+    let mut root = Component::calendar();
+    let mut ev = Component::new("VEVENT");
+    ev.set_text("UID", "series");
+    ev.set_raw("RECURRENCE-ID", &[("VALUE", "DATE")], "20261216");
+    root.children.push(ev.clone());
+    assert!(root.master(None).is_none());
+    assert_eq!(root.master_or_first(), Some(&ev));
+    ev.remove("RECURRENCE-ID");
+    root.children.push(ev.clone());
+    assert_eq!(root.master(Some("series")), Some(&ev));
+    assert!(root.master(Some("other")).is_none());
+    assert_eq!(root.master_or_first(), Some(&ev));
+}
+
+#[test]
+fn shared_property_writer_preserves_quoted_parameters_and_groups() {
+    let raw = format!("item1.X-EXTRA;X-KEY=\"a:b\":{}", "日本語".repeat(18));
+    let mut c = Component::calendar();
+    let p = parse_line(&raw).unwrap();
+    assert_eq!(p.param("x-key"), Some("a:b"));
+    c.props.push(p.clone());
+    let text = c.to_string();
+    assert!(text.contains("\r\n "));
+    assert!(text.lines().all(|s| s.len() <= 75));
+    assert_eq!(parse(&text).unwrap().get("X-EXTRA"), Some(&p));
+}
+
+#[test]
+fn wrapper_and_master_characterization() {
+    let mut cal = Component::calendar();
+    assert_eq!(cal.to_string(), "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//thurn//calendar//EN\r\nEND:VCALENDAR\r\n");
+    for (uid, exception) in [("a",true),("b",false),("a",false)] {
+        let mut ev = Component::new("VEVENT");
+        ev.set_text("UID", uid);
+        if exception { ev.set_raw("RECURRENCE-ID", &[], "20261201T000000Z"); }
+        cal.children.push(ev);
+    }
+    assert_eq!(cal.master(None).unwrap().text("UID"), "b");
+    cal.master_mut(Some("a")).unwrap().set_text("SUMMARY", "master");
+    assert_eq!(cal.master(Some("a")).unwrap().text("SUMMARY"), "master");
+    assert!(cal.children[0].get("SUMMARY").is_none());
+    assert!(cal.master(Some("c")).is_none());
 }

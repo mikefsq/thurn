@@ -79,8 +79,7 @@ pub struct AddressBook {
     rebuilding_lists: Cell<bool>,
     loading: Cell<bool>,
     again: Cell<bool>,
-    busy: Cell<bool>,
-    jobs: crate::QueuedJobs<Self>,
+    jobs: crate::jobs::Serial<Self>,
     title: gtk::Label,
     /// a list's name (a contact's is in its form)
     name: gtk::Entry,
@@ -154,9 +153,7 @@ impl AddressBook {
         // Restore the selected book after the list is rebuilt.
         self.rebuilding_lists.set(true);
         let selected = self.pick();
-        while let Some(c) = self.books_list.first_child() {
-            self.books_list.remove(&c);
-        }
+        self.books_list.remove_all();
         let row = |text: &str, sub: &str| {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
             b.append(&gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build());
@@ -231,20 +228,16 @@ impl AddressBook {
             _ => None,
         };
         self.rebuilding_lists.set(true);
-        while let Some(c) = self.people.first_child() {
-            self.people.remove(&c);
-        }
+        self.people.remove_all();
         let mut shown = vec![];
         let cards = !matches!(pick, Pick::Collected);
         for (i, e) in entries.iter().enumerate() {
             if !cards || book.as_ref().is_some_and(|b| b.id != e.book) {
                 continue;
             }
+            if !(dirty && keep == Some(e.id)) && !e.card.matches(&q) { continue; }
             let name = e.card.name();
             let emails = e.card.emails();
-            if !(dirty && keep == Some(e.id)) && !q.is_empty() && !name.to_lowercase().contains(&q) && !emails.iter().any(|x| x.1.to_lowercase().contains(&q)) && !e.card.org().to_lowercase().contains(&q) {
-                continue;
-            }
             let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             b.set_margin_top(3);
             b.set_margin_bottom(3);
@@ -308,7 +301,7 @@ impl AddressBook {
         drop(entries);
         self.rebuilding_lists.set(false);
         if !dirty { self.selection_changed(); }
-        if !self.busy.get() {
+        if !self.jobs.busy() {
             let mut parts = vec![];
             if cards {
                 parts.push(format!("{n_cards} contacts"));
@@ -528,9 +521,9 @@ impl AddressBook {
     }
 
     fn run_job(self: &Rc<Self>, what: &str, saving: bool, job: impl FnOnce() -> Result<String, String> + Send + 'static, after: impl FnOnce(&Rc<Self>, &str) + 'static) {
-        if self.busy.replace(true) {
+        if self.jobs.begin_or_queue() {
             let what = what.to_owned();
-            self.jobs.borrow_mut().push_back(Box::new(move |me| me.run_job(&what, saving, job, after)));
+            self.jobs.enqueue(Box::new(move |me| me.run_job(&what, saving, job, after)));
             return;
         }
         if self.current() {
@@ -539,7 +532,7 @@ impl AddressBook {
         }
         let me = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(job).await.unwrap_or_else(|_| Err("Address book operation interrupted".into()));
+            let result = crate::jobs::work("contacts", job).await.and_then(|r| r);
             if let Some(g) = me.gui() {
                 if let Err(e) = &result { g.set_status(e, true); }
                 g.reload_contacts();
@@ -566,10 +559,7 @@ impl AddressBook {
                     }
                 }
             }
-            me.busy.set(false);
-            crate::dispatch::wake();
-            let next = me.jobs.borrow_mut().pop_front();
-            if let Some(next) = next { next(&me); }
+            me.jobs.complete(&me);
         });
     }
 
@@ -1111,8 +1101,7 @@ impl Gui {
             rebuilding_lists: Cell::new(false),
             loading: Cell::new(false),
             again: Cell::new(false),
-            busy: Cell::new(false),
-            jobs: RefCell::default(),
+            jobs: Default::default(),
             title,
             name,
             name_row: grid.clone(),
@@ -1286,7 +1275,7 @@ impl Gui {
     }
 
     pub(crate) fn compose_to(self: &Rc<Self>, to: Vec<Addr>) {
-        let Some(account) = self.mail_account(self.list.selected()) else { return };
+        let Some(account) = self.mail_account_for(self.list.selected().map(|r| r.folder_id)) else { return };
         let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg(), &account) else { return };
         d.to = to;
         crate::compose::Compose::open(self, d, None, None);
@@ -1298,17 +1287,10 @@ impl Gui {
         self.contacts_generation.set(generation);
         let rx = self.contacts.reload(&self.paths);
         let g = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
-            let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
-            if g.contacts_generation.get() != generation { return glib::ControlFlow::Break; }
-            match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Ok(()) => {
-                    if let Some(w) = g.abook.borrow().as_ref() { w.reload(); }
-                }
-                Err(_) => {}
-            }
-            glib::ControlFlow::Break
+        glib::spawn_future_local(async move {
+            if crate::jobs::reply(rx).await.is_err() { return; }
+            if let Some(g) = g.upgrade() && g.contacts_generation.get() == generation
+                && let Some(w) = g.abook.borrow().as_ref() { w.reload(); }
         });
     }
 
@@ -1327,13 +1309,13 @@ impl Gui {
     }
 
     pub(crate) fn refresh_contacts_if_due(self: &Rc<Self>) {
-        if self.abook.borrow().as_ref().is_some_and(|w| w.busy.get()) || !self.contact_sync.start() { return; }
+        if self.abook.borrow().as_ref().is_some_and(|w| w.jobs.busy()) || !self.contact_sync.start() { return; }
         let accounts = ab::accounts(&self.pim_config());
         if accounts.is_empty() { self.contact_sync.finish(false); return; }
         let network = self.connectivity.network.clone();
         let paths = self.paths.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let weak = Rc::downgrade(self);
+        crate::jobs::run("contact-sync", move || {
             let mut lines = Vec::new();
             let mut retry = false;
             for a in accounts {
@@ -1348,25 +1330,17 @@ impl Gui {
                     Err(e) => lines.push((format!("{}: address book: {e:#}", a.label()), true)),
                 }
             }
-            let _ = tx.send((lines, retry));
-        });
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-            let Some(g) = weak.upgrade() else { return glib::ControlFlow::Break };
-            match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                Ok((lines, retry)) => {
-                    g.contact_sync.finish(retry);
-                    for (line, error) in &lines { g.record_activity(line, *error); }
-                    if let Some(book) = g.abook.borrow().as_ref() {
-                        book.reload();
-                        book.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
-                    }
-                    if lines.iter().any(|(_, error)| !error) { g.reload_contacts(); }
-                }
-                Err(_) => g.contact_sync.finish(false),
+            Ok((lines, retry))
+        }, move |result| {
+            let Some(g) = weak.upgrade() else { return };
+            let (lines, retry) = result.unwrap_or_else(|e| (vec![(e, true)], false));
+            g.contact_sync.finish(retry);
+            for (line, error) in &lines { g.record_activity(line, *error); }
+            if let Some(book) = g.abook.borrow().as_ref() {
+                book.reload();
+                book.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
             }
-            glib::ControlFlow::Break
+            if lines.iter().any(|(_, error)| !error) { g.reload_contacts(); }
         });
     }
 }
@@ -1469,5 +1443,35 @@ fn contact_edits_survive_navigation_refresh_and_failed_save() -> anyhow::Result<
     g.request_quit();
     click_dialog("Discard");
     wait(|| g.quitting.get());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn search_refresh_keeps_selection_state() -> anyhow::Result<()> {
+    use crate::live::tests::{test_mailboxes, wait};
+    let (_app, gui, _store, _, _) = test_mailboxes()?;
+    local_pim::create_book(&gui.paths, "Friends")?;
+    let book = gui.address_book();
+    wait(|| !book.loading.get());
+    let target = book.books.borrow()[0].clone();
+    let account = gui.cfg().pim_account(&target.account)?;
+    for name in ["Alice", "Bob"] {
+        let card = Card::new(&ab::new_uid(), name);
+        thurn_core::send::block_on(ab::save(&account, &gui.paths, &target, None, &card))?;
+    }
+    book.reload();
+    wait(|| !book.loading.get() && book.people.row_at_index(1).is_some());
+    book.people.select_row(book.people.row_at_index(1).as_ref());
+    let delete = crate::local_pim_test::find(book.window.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Delete")).unwrap();
+    let selected = || matches!(&*book.editing.borrow(), Editing::Old(e) if e.card.name() == "Bob");
+    wait(selected);
+    book.search.set_text("Bob");
+    wait(|| book.people.row_at_index(1).is_none());
+    book.reload();
+    wait(|| !book.loading.get());
+    assert!(selected() && delete.is_sensitive());
+    assert_eq!(book.people.selected_rows().len(), 1);
+    book.window.close();
     Ok(())
 }

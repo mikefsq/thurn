@@ -170,7 +170,7 @@ impl Store {
         let mut query = self.db.prepare_cached("SELECT dir FROM folders WHERE account=?1")?;
         let mut rows = query.query([&local.name])?;
         while let Some(row) = rows.next()? {
-            ensure!(Path::new(&row.get::<_, String>(0)?).is_absolute(),
+            ensure!(super::is_local_dir(&row.get::<_, String>(0)?),
                 "This account name already belongs to a different mailbox");
         }
         ensure!(

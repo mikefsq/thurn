@@ -95,6 +95,7 @@ pub(crate) enum Kick {
 
 #[derive(Clone)]
 struct Handles {
+    manual: tokio::sync::watch::Sender<()>,
     cmd: UnboundedSender<Cmd>,
     kick: UnboundedSender<Kick>,
 }
@@ -174,6 +175,7 @@ impl Engine {
             }
             let (cmd_tx, cmd_rx) = unbounded_channel();
             let (kick_tx, kick_rx) = unbounded_channel();
+            let (manual, check) = tokio::sync::watch::channel(());
             let ctx = Ctx {
                 acct: acct.clone(), paths: paths.clone(), ev: ev.clone(), network: network.clone(),
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -182,31 +184,31 @@ impl Engine {
             if acct.receives_graph() {
                 rt.spawn(crate::graph_inbox::syncer(ctx.clone(), kick_rx, once));
                 if !once {
-                    drain.push(rt.spawn(crate::jmap::interactive::<crate::graph_inbox::GraphRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
+                    drain.push(rt.spawn(interactive::<crate::graph_inbox::GraphRemote>(ctx.clone(), cmd_rx, kick_tx.clone(), None)));
                     drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
                 }
-                accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
+                accounts.insert(acct.name.clone(), Handles { manual, cmd: cmd_tx, kick: kick_tx });
                 continue;
             }
             if acct.is_jmap() {
-                rt.spawn(crate::jmap::syncer(ctx.clone(), kick_rx, once));
+                rt.spawn(supervise::syncer(ctx.clone(), kick_rx, once, check));
                 if !once {
-                    drain.push(rt.spawn(crate::jmap::interactive::<crate::jmap::JmapRemote>(ctx.clone(), cmd_rx, kick_tx.clone())));
+                    drain.push(rt.spawn(interactive::<crate::jmap::JmapRemote>(ctx.clone(), cmd_rx, kick_tx.clone(), None)));
                     drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
                     rt.spawn(crate::jmap::pusher(ctx.clone(), kick_tx.clone()));
                 }
-                accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
+                accounts.insert(acct.name.clone(), Handles { manual, cmd: cmd_tx, kick: kick_tx });
                 continue;
             }
-            rt.spawn(syncer(ctx.clone(), kick_rx, once));
+            rt.spawn(supervise::syncer(ctx.clone(), kick_rx, once, check));
             if !once {
-                drain.push(rt.spawn(interactive(ctx.clone(), cmd_rx, kick_tx.clone(), None)));
+                drain.push(rt.spawn(interactive::<Link>(ctx.clone(), cmd_rx, kick_tx.clone(), None)));
                 drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
                 for folder in &acct.sync.watch {
-                    rt.spawn(idler(ctx.clone(), folder.clone(), kick_tx.clone()));
+                    rt.spawn(supervise::push_worker(ctx.clone(), kick_tx.clone(), Some(folder.clone())));
                 }
             }
-            accounts.insert(acct.name.clone(), Handles { cmd: cmd_tx, kick: kick_tx });
+            accounts.insert(acct.name.clone(), Handles { manual, cmd: cmd_tx, kick: kick_tx });
         }
         let (rewatch, mut changes) = tokio::sync::watch::channel(());
         if !once && !accounts.is_empty() {
@@ -237,7 +239,7 @@ impl Engine {
             let (cmd, commands) = unbounded_channel();
             let (kick, kicks) = unbounded_channel();
             drain.push(rt.spawn(local::worker(mailbox.clone(), paths.clone(), ev.clone(), commands, kicks, once)));
-            accounts.insert(mailbox.name.clone(), Handles { cmd, kick });
+            accounts.insert(mailbox.name.clone(), Handles { cmd, kick, manual: tokio::sync::watch::channel(()).0 });
         }
         Ok(Self {
             rt: Some(rt), accounts, rewatch, stop, drain, incoming, profile: Some(profile),
@@ -294,6 +296,17 @@ impl Engine {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if let Some(activity) = &self.activity {
             activity.browsed();
+        }
+    }
+
+    /// A user request may interrupt backoff. Push, automatic refresh and
+    /// post-edit reconciliation share the kick queue but cannot bypass it.
+    pub fn check_now(&self, account: Option<&str>, folder: Option<&str>) {
+        for (key, h) in &self.accounts {
+            if account.is_none_or(|name| name == key) {
+                let _ = h.kick.send(folder.map_or(Kick::All, |f| Kick::Folder(f.into())));
+                let _ = h.manual.send(());
+            }
         }
     }
 
@@ -413,9 +426,9 @@ impl OfflineProgress {
         // since the pass began, and JMAP can have additional downloads on hold.
         if new_pass || batch < limit || self.remaining < batch || self.counted.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             let policy = &ctx.acct.sync;
-            let mut remaining = store.pending_body_count(fid, policy.bodies.since(), policy.max_body_size)?;
+            let mut remaining = store.body_count(fid, policy.bodies.since(), policy.max_body_size, false)?;
             if policy.attachments == crate::config::Attachments::All {
-                remaining += store.partial_body_count(fid, policy.bodies.since(), policy.max_body_size)?;
+                remaining += store.body_count(fid, policy.bodies.since(), policy.max_body_size, true)?;
             }
             if ctx.acct.receives_graph() {
                 let (_, deferred) = store.body_retry_status(fid, policy.bodies.since(), policy.max_body_size)?;
@@ -910,35 +923,11 @@ pub(crate) fn brief(e: &anyhow::Error) -> String {
     format!("Unreadable IMAP response [reference {}]", crate::logging::request_ref(input))
 }
 
-pub(crate) fn backoff(attempt: u32) -> Duration {
-    Duration::from_secs((15u64 << attempt.min(5)).min(600))
-}
+pub(crate) mod retry;
+use retry::backoff;
 
 
-async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: bool) {
-    let mut attempt = 0;
-    loop {
-        let mut connection = ctx.network.connected().await;
-        match run_syncer(&ctx, &mut kicks, once, &mut attempt, &mut connection).await {
-            Ok(()) => {
-                ctx.send(Event::Done(ctx.acct.name.clone()));
-                return;
-            }
-            Err(e) => {
-                if e.is::<crate::sync::network::NetworkChanged>() || connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
-                ctx.sync_failure(&e, once, attempt);
-                if once {
-                    ctx.send(Event::Done(ctx.acct.name.clone()));
-                    return;
-                }
-                tokio::select! {
-                    _ = connection.changed() => attempt = 0,
-                    _ = sleep(backoff(attempt)) => attempt += 1,
-                }
-            }
-        }
-    }
-}
+pub(crate) mod supervise;
 
 async fn run_syncer(
     ctx: &Ctx,
@@ -1041,7 +1030,10 @@ async fn run_syncer(
         }
         tokio::select! {
             _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),
-            k = kicks.recv() => pending.extend(k),
+            k = kicks.recv() => match k {
+                Some(kick) => pending.push(kick),
+                None => return Ok(()),
+            },
             _ = sleep_until(next_poll) => {}
             _ = sleep(Duration::from_secs(600)) => { link.c.session.noop().await?; }
         }
@@ -1419,7 +1411,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
         touched.push(*fid);
     }
     for up in store.uploads(&ctx.acct.name)? {
-        let raw = match std::fs::read(&up.path) {
+        let raw = match tokio::fs::read(&up.path).await {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => { ctx.error(format!("Cannot read {}: {e}", up.path.display())); continue; }
@@ -1636,10 +1628,10 @@ type Writer = tokio::task::JoinHandle<Result<usize>>;
 async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, name: &str, progress: &mut OfflineProgress) -> Result<usize> {
     let policy = &ctx.acct.sync;
     let limit = BODY_BATCH_MAX * BODY_BATCHES_PER_CALL;
-    let mut missing = store.missing_bodies(fid, policy.bodies.since(), policy.max_body_size, limit)?;
+    let mut missing = store.downloads_due(fid, policy.bodies.since(), policy.max_body_size, limit, false)?.into_iter().map(|(uid, _, size)| (uid, size)).collect::<Vec<_>>();
     let upgrading = missing.is_empty() && policy.attachments == crate::config::Attachments::All;
     if upgrading {
-        missing.extend(store.partial_downloads(fid, policy.bodies.since(), policy.max_body_size, limit)?
+        missing.extend(store.downloads_due(fid, policy.bodies.since(), policy.max_body_size, limit, true)?
             .into_iter().map(|(uid, _, size)| (uid, size)));
     }
     if missing.is_empty() {
@@ -1690,7 +1682,54 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
 }
 
 
-async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSender<Kick>, mut link: Option<Link>) {
+/// Mirror a complete listing. Keep excluded positions so callers can pair
+/// each ID with its protocol-specific state without another remote lookup.
+pub(crate) fn mirror_folders<'a>(
+    acct: &Account, store: &Store, folders: impl Iterator<Item=(&'a str, &'a str, Option<&'a str>)>,
+    skip: &std::collections::HashSet<&str>,
+) -> Result<Vec<Option<i64>>> {
+    use std::collections::HashSet;
+    let account = &acct.name;
+    let folders: Vec<_> = folders.collect();
+    let names: HashMap<_, _> = folders.iter().map(|&(id, name, _)| (id, name)).collect();
+    anyhow::ensure!(names.len() == folders.len(), "Duplicate remote folder ID");
+    let dirs: HashSet<_> = names.values().map(|name| crate::maildir::folder_dir(account, name, Some("/"))).collect();
+    anyhow::ensure!(dirs.len() == folders.len(), "Multiple remote folders map to the same Maildir");
+    // Retire vanished IDs before a new folder can reuse the same path.
+    let retired: HashSet<_> = store.remote_folders(account)?.into_iter()
+        .filter(|(_, _, rid)| !names.contains_key(rid.as_str())).map(|(fid, _, _)| fid).collect();
+    if !retired.is_empty() {
+        let remaining: Vec<_> = store.folders()?.into_iter()
+            .filter(|f| f.account == *account && !retired.contains(&f.id)).map(|f| f.id).collect();
+        store.retain_folders(account, &remaining, &HashSet::new())?;
+    }
+    store.rename_remote_folders(account, &names)?;
+    let mut ids = Vec::with_capacity(folders.len());
+    for (id, name, role) in folders {
+        ids.push(if acct.sync.exclude.iter().any(|n| n == name) || skip.contains(name) { None } else {
+            let fid = store.upsert_folder(account, name, Some("/"), role, true)?;
+            store.set_folder_remote(fid, id)?;
+            Some(fid)
+        });
+    }
+    store.retain_folders(account, &ids.iter().flatten().copied().collect::<Vec<_>>(), skip)?;
+    Ok(ids)
+}
+
+pub(crate) struct RemoteIndex { store: Store, account: String }
+impl RemoteIndex {
+    pub(crate) fn new(store: Store, acct: &Account) -> Self { Self { store, account: acct.name.clone() } }
+    pub(crate) fn mailbox(&self, folder: &str) -> Result<(i64, String)> {
+        self.store
+            .remote_folders(&self.account)?
+            .into_iter()
+            .find(|(_, n, _)| n == folder)
+            .map(|(f, _, m)| (f, m))
+            .with_context(|| format!("unknown mailbox {folder}"))
+    }
+}
+
+pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSender<Kick>, mut remote: Option<R>) {
     let mut store = match Store::open(&ctx.paths) {
         Ok(s) => s,
         Err(e) => return ctx.error(e),
@@ -1699,22 +1738,18 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
     while let Some(cmd) = rx.recv().await {
         if let Cmd::BatchEnd(done) = cmd { let _ = done.send(()); continue; }
         if connection.has_changed().unwrap_or(false) {
-            link = None;
+            remote = None;
             connection.borrow_and_update();
         }
         if ctx.offline_command(&store, &cmd) { continue; }
-        // Sending is never retried blindly (it could go out twice).
-        match cmd {
-            Cmd::Transmit(built) => {
-                match crate::send::transmit(&ctx.acct, &ctx.paths, &built).await {
-                    Ok(_) => ctx.status(format!("redirected to {}", built.recipients.join(", "))),
-                    Err(e) => ctx.error(format!("not sent: {e:#}")),
-                }
-                continue;
-            }
+        let r = match cmd {
+            Cmd::Transmit(built) => crate::send::transmit(&ctx.acct, &ctx.paths, &built)
+                .await
+                .map(|_| ctx.status(format!("redirected to {}", built.recipients.join(", "))))
+                .map_err(|e| e.context("not sent")),
             Cmd::Compose { draft, action, reply } => {
                 finish_compose(&ctx, &mut store, *draft, action, reply, &kick).await;
-                continue;
+                Ok(())
             }
             Cmd::ServerSearch(words) => {
                 ctx.status("searching the server…");
@@ -1722,81 +1757,83 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
                     Ok(ids) => {
                         ctx.status(format!("server: {} matches", ids.len()));
                         ctx.send(Event::Found(ids));
+                        Ok(())
                     }
-                    Err(e) => ctx.error(format!("server search: {e:#}")),
+                    Err(e) => Err(e.context("server search")),
                 }
-                continue;
-            }
-            Cmd::Folder(op) => {
-                let r = async {
-                    if link.is_none() {
-                        link = Some(Link::open(&ctx).await?);
-                    }
-                    crate::actions::folder_op(link.as_mut().unwrap(), &mut store, &ctx.acct.name, &op).await
-                }
-                .await;
-                match r {
-                    Ok(msg) => ctx.status(msg),
-                    Err(e) => {
-                        link = None;
-                        ctx.error(format!("{e:#}"));
-                    }
-                }
-                ctx.send(Event::Folders);
-                let _ = kick.send(Kick::All);
-                continue;
             }
             Cmd::Act { id, source, target } => {
                 let fid = store.folder_of(id).ok().flatten();
                 let r = async {
-                    if link.is_none() {
-                        link = Some(Link::open(&ctx).await?);
+                    if remote.is_none() {
+                        remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
                     }
                     anyhow::ensure!(store.folder_of(id)? == Some(source), "Message changed folders before move");
-                    crate::actions::apply(link.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target, true).await
+                    crate::actions::apply(remote.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target, true).await
                 }
                 .await;
-                match r {
-                    Ok(msg) => ctx.status(msg),
-                    Err(e) => {
-                        link = None;
-                        if let Some(FolderChanged(name)) = e.downcast_ref() {
-                            let _ = kick.send(Kick::Folder(name.clone()));
-                        }
-                        ctx.error(format!("{e:#}"));
-                    }
-                }
                 if let Some(f) = fid {
                     ctx.send(Event::Changed(f));
                 }
-                continue;
+                r.map(|msg| {
+                    let _ = kick.send(Kick::All);
+                    ctx.status(msg)
+                })
             }
-            _ => {}
-        }
-        let t = match prepare::<Link>(&ctx, &store, &cmd) {
-            Ok(Some(t)) => t,
-            Ok(None) => continue,
-            Err(e) => { ctx.error(format!("{e:#}")); continue; }
-        };
-        for attempt in 0..2 {
-            match handle(&ctx, &mut store, &mut link, &cmd, &t).await {
-                Ok(()) => break,
-                Err(e) => {
-                    link = None;
-                    if e.is::<FolderChanged>() {
-                        let _ = kick.send(Kick::Folder(t.name.clone()));
-                        ctx.error(format!("{e:#}"));
-                        break;
+            Cmd::Folder(op) => {
+                let r = async {
+                    if remote.is_none() {
+                        remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
                     }
-                    if network::interrupted(&e) {
-                        ctx.sync_failure(&e, false, 0);
-                        break;
+                    crate::actions::folder_op(remote.as_mut().unwrap(), &mut store, &ctx.acct.name, &op).await
+                }
+                .await;
+                ctx.send(Event::Folders);
+                let _ = kick.send(Kick::All);
+                r.map(|msg| ctx.status(msg))
+            }
+            cmd => {
+                let operation = match &cmd {
+                    Cmd::FetchBody(_) => "download message",
+                    Cmd::Complete(_) => "download complete message",
+                    Cmd::SetFlag { .. } => "update message flag",
+                    Cmd::SetKeyword { .. } => "update message keyword",
+                    _ => unreachable!(),
+                };
+                let result = async {
+                    let Some(t) = prepare::<R>(&ctx, &store, &cmd)? else { return Ok(()) };
+                    let first = handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
+                    if let Err(e) = &first && R::KIND == IdentityKind::Imap {
+                        if !network::interrupted(e) && !e.is::<FolderChanged>() {
+                            remote = None;
+                            return handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
+                        }
                     }
-                    if attempt == 1 {
-                        ctx.error(format!("{e:#}"));
+                    if let Err(e) = &first && R::KIND == IdentityKind::Remote && retry::unauthorized(e)
+                        && let Some(session) = remote.take()
+                    {
+                        ctx.network.check()?;
+                        if matches!(ctx.acct.auth, crate::config::Auth::Oauth2 { .. }) {
+                            crate::oauth::access_token_except(&ctx.acct, &ctx.paths, session.bearer()).await?;
+                        }
+                        return handle(&ctx, &mut store, &mut remote, &cmd, &t).await.map_err(crate::jmap::sign_in_error);
                     }
+                    first
+                }.await.with_context(|| format!("{}: {operation}", match R::KIND { IdentityKind::Graph => "Graph", IdentityKind::Remote => "JMAP", IdentityKind::Imap => "IMAP" }));
+                match result {
+                    Err(error) if network::interrupted(&error) => {
+                        remote = None;
+                        ctx.sync_failure(&error, false, 0);
+                        Ok(())
+                    }
+                    result => result,
                 }
             }
+        };
+        if let Err(e) = r {
+            if let Some(FolderChanged(name)) = e.downcast_ref() { let _ = kick.send(Kick::Folder(name.clone())); }
+            remote = None;
+            ctx.error(format!("{e:#}"));
         }
     }
 }
@@ -2004,31 +2041,6 @@ async fn scheduler(ctx: Ctx, settings: tokio::sync::watch::Receiver<Arc<Config>>
 }
 
 
-async fn idler(ctx: Ctx, folder: String, kick: UnboundedSender<Kick>) {
-    let mut attempt = 0;
-    loop {
-        let mut connection = ctx.network.connected().await;
-        let result = tokio::select! {
-            biased;
-            _ = connection.changed() => { attempt = 0; continue; }
-            result = run_idle(&ctx, &folder, &kick, &mut attempt) => result,
-        };
-        match result {
-            Ok(false) => {
-                ctx.status("server has no IDLE; relying on polling");
-                return;
-            }
-            Ok(true) => {}
-            Err(e) if network::interrupted(&e) => {},
-            Err(e) => ctx.status(format!("push for {folder} interrupted: {e:#}")),
-        }
-        tokio::select! {
-            _ = connection.changed() => attempt = 0,
-            _ = sleep(backoff(attempt)) => attempt += 1,
-        }
-    }
-}
-
 /// Returns Ok(false) if the server can't IDLE at all.
 async fn run_idle(ctx: &Ctx, folder: &str, kick: &UnboundedSender<Kick>, attempt: &mut u32) -> Result<bool> {
     let c = imap::connect(&ctx.acct, &ctx.paths).await?;
@@ -2072,3 +2084,8 @@ mod utf7_tests {
 
 #[cfg(test)]
 pub(crate) mod maildir_tests;
+
+#[test]
+fn account_backoff_is_bounded() {
+    assert_eq!([0, 1, 5, 6, u32::MAX].map(|n| backoff(n).as_secs()), [15, 30, 480, 480, 480]);
+}

@@ -1864,7 +1864,7 @@ mod tests {
         use thurn_core::{Paths, store::{Store, parse_header, browse::Browse}};
         let dir = std::env::temp_dir().join(format!("thurn-swap-test-{}", std::process::id()));
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
-        let mut writer = Store::open(&paths)?;
+        let writer = Store::open(&paths)?;
         let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
         let raw = b"Subject: Test\r\n\r\n";
         writer.insert_headers(folder, &(1..=1024).map(|uid| {

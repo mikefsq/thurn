@@ -1,6 +1,8 @@
 //! A local archive is a snapshot of the last complete server listing.
 //! Verification reads the cache, never fetches mail or changes the sync policy.
 mod recovery;
+pub(super) use recovery::check_profile;
+pub(crate) use super::locks::{profile_lock, sync_guard};
 pub use recovery::{recover, recovery_needed};
 pub(crate) use recovery::ensure_published;
 
@@ -63,33 +65,6 @@ impl Store {
         }
         Ok(())
     }
-}
-
-pub(crate) fn profile_lock(paths: &Paths) -> Result<fs::File> {
-    crate::platform::permissions::private_dir().recursive(true).create(&paths.data_dir)?;
-    Ok(crate::platform::permissions::private_file()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .open(paths.data_dir.join("mail-sync.lock"))?)
-}
-
-pub(crate) fn sync_guard(paths: &Paths, cfg: &Config) -> Result<fs::File> {
-    let file = profile_lock(paths)?;
-    file.try_lock_shared()
-        .context("Mail archive conversion or account removal is in progress")?;
-    recovery::check_profile(paths)?;
-    // A second process may have read its configuration before the handoff.
-    if paths.config_file.exists() {
-        let roots = paths.read_mail_roots()?;
-        for a in cfg.mail_accounts() {
-            ensure!(
-                roots.contains_key(&a.name),
-                "Account changed. Reopen Thurn before syncing."
-            );
-        }
-    }
-    Ok(file)
 }
 
 pub struct Verified {
@@ -519,18 +494,18 @@ fn convert_with_sync(
     let store = Store::open_index(paths, false)?;
     store.db.pragma_update(None, "synchronous", "FULL")?;
     let file = accounts::ConfigEdit::lock(&paths.config_file)?;
-    let tx =
-        rusqlite::Transaction::new_unchecked(&store.db, rusqlite::TransactionBehavior::Immediate)?;
-    let pending = convert_locked(&store, paths, request, &text, acct, &cfg)?;
-    ensure!(
-        fs::read_to_string(&file.path)? == text,
-        "Account settings changed. Verify again."
-    );
-    super::event_index::flush(&tx)?;
-    pending.record(&tx)?;
-    #[cfg(test)]
-    super::checkpoint("before_commit");
-    tx.commit()?;
+    let pending = store.transaction(|s| {
+        let pending = convert_locked(s, paths, request, &text, acct, &cfg)?;
+        ensure!(
+            fs::read_to_string(&file.path)? == text,
+            "Account settings changed. Verify again."
+        );
+        s.events_changed();
+        pending.record(&s.db)?;
+        #[cfg(test)]
+        super::checkpoint("before_commit");
+        Ok(pending)
+    })?;
     #[cfg(test)]
     super::checkpoint("after_commit");
     let warning = pending.finish(&store.db, paths, &file)
@@ -651,7 +626,7 @@ mod tests {
             ),
         )?;
         let cfg = Config::load(&paths.config_file)?;
-        let mut s = Store::open(&paths)?;
+        let s = Store::open(&paths)?;
         let f = s.upsert_folder("test", "INBOX", Some("/"), Some("inbox"), true)?;
         s.insert_headers(f, &[parse_header(1, RAW, None, RAW.len() as u32, SEEN)])?;
         s.set_folder_state(
@@ -923,7 +898,7 @@ mod tests {
         let child = s.upsert_folder("test", "Saved/Work", Some("/"), None, true)?;
         assert_eq!(s.dir(child)?, dest.join("Saved/Work"));
         s.set_folder_remote(child, "box")?;
-        s.rename_jmap_folders("test", &std::collections::HashMap::from([("box", "Filed")]))?;
+        s.rename_remote_folders("test", &std::collections::HashMap::from([("box", "Filed")]))?;
         assert_eq!(s.dir(child)?, dest.join("Filed"));
         assert!(!root.exists());
         let next = Store::rename_maildir(&paths, "test", &dest, "Renamed")?;
@@ -1067,7 +1042,7 @@ mod tests {
             INSERT INTO sent_actions(sent_account,sent_id,source_account,source_id,kind)
                 VALUES('other','sent','test','original',1);
         ")?;
-        let mut other = Store::open(&paths)?;
+        let other = Store::open(&paths)?;
         let old = other.upsert_folder("retained", "INBOX", None, Some("inbox"), true)?;
         other.insert_headers(old, &[parse_header(1, RAW, None, RAW.len() as u32, SEEN)])?;
         other.store_body(old, 1, RAW)?;
@@ -1484,7 +1459,7 @@ mod tests {
                 .to_string()
                 .contains("1 have deferred")
         );
-        assert_eq!(s.partial_downloads(f, None, 1000, 1)?.len(), 1);
+        assert_eq!(s.downloads_due(f, None, 1000, 1, true)?.len(), 1);
         s.store_body(f, 1, RAW)?;
         assert!(verify(&paths, "test", |_, _| false).is_err());
         let proof = check()?.request(true, true);

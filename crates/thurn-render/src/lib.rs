@@ -284,6 +284,20 @@ pub fn parsed_inline_parts(msg: &mail_parser::Message) -> Vec<(String, String, V
         .collect()
 }
 
+/// Display names and addresses as a comma-separated header.
+pub fn address_list(a: Option<&mail_parser::Address>) -> String {
+        a.map(|a| {
+            a.iter()
+                .map(|x| match (x.name(), x.address()) {
+                    (Some(n), Some(e)) => format!("{n} <{e}>"),
+                    (n, e) => n.or(e).unwrap_or("").to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+    }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,4 +352,11 @@ mod tests {
         assert!(s.html && s.auto_reason == Some("the text version only points to the HTML"));
         assert!(!render_message(&alt("FTN", &long), 80, Choice::Text).html);
     }
+}
+
+#[test]
+fn address_list_formats_names_and_bare_addresses() {
+    let msg = mail_parser::MessageParser::default().parse_headers(&b"From: \"A B\" <a@x>, c@y, Group: d@z;\r\n\r\n"[..]).unwrap();
+    assert_eq!(address_list(msg.from()), "A B <a@x>, c@y, d@z");
+    assert_eq!(address_list(None), "");
 }

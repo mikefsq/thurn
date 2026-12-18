@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
-use lettre::{AsyncSmtpTransport, Tokio1Executor, address::Envelope};
+use lettre::address::Envelope;
 use std::path::PathBuf;
 
 /// The account's SMTP sign-in: credentials and mechanisms (none for the
@@ -32,20 +32,12 @@ async fn smtp_login(acct: &Account, paths: &Paths) -> Result<Option<(Credentials
 }
 
 /// The account's SMTP connection settings, signed in (password or XOAUTH2).
-pub async fn transport(acct: &Account, paths: &Paths) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
+pub(crate) async fn test_smtp(acct: &Account, paths: &Paths) -> Result<()> {
     let smtp = acct.smtp.as_ref().context("no [account.smtp] configured")?;
     let host = smtp.security.connect_host(&smtp.host, "SMTP")?;
     let login = smtp_login(acct, paths).await?;
-    let mut b = match smtp.security {
-        Security::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&smtp.host)?,
-        Security::Starttls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&smtp.host)?,
-        Security::Plain => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host),
-    }
-    .port(smtp.port());
-    if let Some((creds, mechanisms)) = login {
-        b = b.credentials(creds).authentication(mechanisms);
-    }
-    Ok(b.build())
+    let _ = smtp_connect(smtp, host, &login).await?.quit().await;
+    Ok(())
 }
 
 /// Establish the SMTP session before submission so any failure here is safe to retry.
@@ -417,7 +409,7 @@ mod tests {
 
     /// Exercise TLS setup with the crypto providers linked into the production binary.
     #[tokio::test]
-    async fn tls_transports_build() {
+    async fn tls_modes_require_login() {
         let cfg: crate::config::Config = toml::from_str(
             r#"
             [[account]]
@@ -437,13 +429,14 @@ mod tests {
         .unwrap();
         let paths = Paths { config_file: "/nonexistent".into(), data_dir: std::env::temp_dir() };
         let mut acct = cfg.accounts[0].clone();
-        transport(&acct, &paths).await.unwrap();
+        assert!(smtp_login(&acct, &paths).await.unwrap().is_some());
         acct.smtp.as_mut().unwrap().security = Security::Starttls;
-        transport(&acct, &paths).await.unwrap();
+        assert!(smtp_login(&acct, &paths).await.unwrap().is_some());
     }
 
     #[derive(Clone, Copy)]
     enum Script {
+        DropAfterLogin,
         /// Hang up after the client's EHLO.
         DropAfterEhlo,
         /// Refuse the recipient.
@@ -596,6 +589,7 @@ mod tests {
                             _ => b"250 queued\r\n",
                         }
                     }
+                    ("QUIT", Script::DropAfterLogin) => return,
                     ("QUIT", _) => b"221 bye\r\n",
                     _ => b"250 ok\r\n",
                 };
@@ -618,7 +612,7 @@ mod tests {
         imap.security = Security::Plain;
         let err = imap::connect(&acct, &paths()).await.err().unwrap();
         assert!(err.to_string().contains("TLS or STARTTLS for remote IMAP"));
-        let err = transport(&acct, &paths()).await.err().unwrap();
+        let err = test_smtp(&acct, &paths()).await.err().unwrap();
         assert!(err.to_string().contains("TLS or STARTTLS for remote SMTP"));
         let err = transmit(&acct, &paths(), &built).await.unwrap_err();
         assert!(not_sent(&err) && format!("{err:#}").contains("TLS or STARTTLS for remote SMTP"));
@@ -626,6 +620,14 @@ mod tests {
 
     /// Nothing listening, or the session ended before MAIL FROM: certainly
     /// not sent. Only a hang-up after the message data is uncertain.
+    #[tokio::test]
+    async fn smtp_check_uses_the_sending_path() {
+        for (script, ok) in [(Script::Accept, true), (Script::DropAfterLogin, true), (Script::DropAfterEhlo, false)] {
+            let (acct, _) = local(fake_smtp(script).await);
+            assert_eq!(test_smtp(&acct, &paths()).await.is_ok(), ok);
+        }
+    }
+
     #[tokio::test]
     async fn smtp_failures_before_the_data_are_not_sent() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

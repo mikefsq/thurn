@@ -193,3 +193,57 @@ pub(crate) fn test_directory(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     File::open(path)
 }
+
+use std::path::PathBuf;
+/// A path as header text: printable ASCII stays, other bytes are %XX.
+pub(crate) fn encode_path(p: &std::path::Path) -> String {
+    #[cfg(windows)]
+    if p.to_str().is_none() {
+        use std::os::windows::ffi::OsStrExt;
+        return format!("%W{}", p.as_os_str().encode_wide().map(|u| format!("{u:04X}")).collect::<String>());
+    }
+    p.as_os_str().as_encoded_bytes().iter().map(|&b| if b.is_ascii_graphic() && b != b'%' { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+pub(crate) fn decode_path(v: &str) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(s) = v.trim().strip_prefix("%W")
+        && s.is_ascii() && s.len().is_multiple_of(4)
+        && let Ok(units) = (0..s.len()).step_by(4).map(|i| u16::from_str_radix(&s[i..i+4], 16)).collect::<Result<Vec<_>, _>>()
+    {
+        use std::os::windows::ffi::OsStringExt;
+        return PathBuf::from(std::ffi::OsString::from_wide(&units));
+    }
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    let b = v.trim().as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+            (b'%', Some(x)) => {
+                out.push(x);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    #[cfg(windows)]
+    return PathBuf::from(String::from_utf8_lossy(&out).as_ref());
+    #[cfg(unix)]
+    PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+pub(crate) fn portable_name(s: String) -> String {
+    #[cfg(windows)]
+    let s = {
+        let mut s = s;
+        s.truncate(s.trim_end_matches(['.', ' ']).len());
+        if s.is_empty() || crate::maildir::windows_reserved(&s) { s.insert(0, '_'); }
+        s
+    };
+    s
+}

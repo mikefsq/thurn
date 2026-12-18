@@ -34,6 +34,8 @@ try:
     code, out = run(home, "account", "list")
     check("No accounts" in out, "empty setup says how to add one")
     config = Path(home) / "config.toml"
+    check(not config.exists(), "listing accounts leaves a fresh profile untouched")
+    config.touch(mode=0o600)
     if os.name == "posix":
         target = config.rename(Path(home) / "settings.toml")
         config.symlink_to(target.name)
@@ -58,9 +60,10 @@ try:
     check("process lists" in out and "cannot-save" not in out, "warn about command-line secrets without echoing them")
     check(code != 0 and config.read_bytes() == before, "no plaintext fallback with secure storage disabled")
     code, out = run(home, "account", "add", "test@example.com", "--name", "t", "--password-cmd", PASSWORD_COMMAND, *TEST_SERVER)
-    check(code == 0 and "ok    IMAP" in out and "ok    SMTP" in out, "added; IMAP and SMTP logins tested")
+    checks = [line.split()[:3] for line in out.splitlines()]
+    check(code == 0 and ["ok", "t", "IMAP"] in checks and ["ok", "t", "SMTP"] in checks, "added; IMAP and SMTP logins tested")
     code, out = run(home, "account", "add", "bad@example.com", "--name", "bad", "--password-cmd", PASSWORD_COMMAND, *TEST_SERVER, THURN_TEST_PASSWORD="wrong")
-    check(code != 0 and "FAIL  IMAP" in out, "wrong password reported by the test")
+    check(code != 0 and any(line.split()[:3] == ["FAIL", "bad", "IMAP"] for line in out.splitlines()), "wrong password reported by the test")
     code, out = run(home, "account", "add", "me@outlook.com", "--name", "no-preset", "--no-test")
     check(code != 0 and "--imap-host" in out, "an Outlook address alone does not select a provider")
     code, out = run(home, "account", "add", "me@outlook.com", "--name", "o", "--provider", "microsoft", "--client-id", "abc123", "--no-test")
@@ -133,7 +136,7 @@ try:
         check((Path(home) / "data/mail" / other_key / "INBOX").is_dir(), "ordinary removal kept the Maildir")
     cfg = open(os.path.join(home, "config.toml")).read()
     live = [l for l in cfg.splitlines() if l.strip().startswith("[[account]]")]
-    check(not live and "# thurn configuration" in cfg, "config has no accounts left, comments kept")
+    check(not live and "# repaired" in cfg, "config has no accounts left, comments kept")
 finally:
     shutil.rmtree(home, ignore_errors=True)
     shutil.rmtree(other, ignore_errors=True)

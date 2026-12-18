@@ -421,49 +421,6 @@ fn unwrap(outer: &[u8], entity: &[u8], report: &mut Report, depth: u8) -> Option
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_parts_byte_exact() {
-        let body = b"preamble\r\n--B\r\nContent-Type: text/plain\r\n\r\nsigned text\r\n--B\r\nContent-Type: application/pgp-signature\r\n\r\nSIG\r\n--B--\r\n";
-        let parts = split_parts(body, "B");
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0], b"Content-Type: text/plain\r\n\r\nsigned text");
-        assert_eq!(parts[1], b"Content-Type: application/pgp-signature\r\n\r\nSIG");
-    }
-
-    #[test]
-    fn security_line() {
-        let mut s = Security::default();
-        assert_eq!(s.header(), "none");
-        assert_eq!(s.parse("sign, encrypt smime").unwrap(), Some(Protocol::Smime));
-        assert!(s.sign && s.encrypt && s.protocol == Protocol::Smime);
-        assert_eq!(s.header(), "sign encrypt smime");
-        assert_eq!(s.parse("none").unwrap(), None);
-        assert!(!s.sign && !s.encrypt && s.protocol == Protocol::Smime);
-        assert!(s.parse("sing").is_err());
-    }
-
-    #[test]
-    fn entity_split_keeps_content_headers() {
-        let raw = b"From: a@x\r\nContent-Type: text/plain;\r\n charset=utf-8\r\nMIME-Version: 1.0\r\nSubject: s\r\n\r\nhi\n";
-        let (outer, ent) = split_entity(raw).unwrap();
-        assert_eq!(outer, b"From: a@x\r\nSubject: s\r\n");
-        assert_eq!(ent, b"Content-Type: text/plain;\r\n charset=utf-8\r\n\r\nhi\r\n");
-    }
-
-    #[test]
-    fn splices_outer_headers() {
-        let outer = b"From: a@x.org\r\nSubject: s\r\nContent-Type: multipart/signed;\r\n boundary=B\r\nContent-Disposition: attachment;\r\n filename=smime.p7m\r\nMIME-Version: 1.0\r\n\r\nbody";
-        let out = splice(outer, b"Content-Type: text/plain\r\n\r\nhi");
-        let s = String::from_utf8_lossy(&out);
-        assert!(s.starts_with("From: a@x.org\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhi"), "{s}");
-    }
-}
-
-
 /// When an identity encrypts new messages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -953,4 +910,46 @@ pub fn delete_key(p: Protocol, fingerprint: &str) -> Result<()> {
     let key = ctx.get_key(fingerprint).with_context(|| format!("no key {fingerprint}"))?;
     ctx.delete_key(&key).context("deleting")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_parts_byte_exact() {
+        let body = b"preamble\r\n--B\r\nContent-Type: text/plain\r\n\r\nsigned text\r\n--B\r\nContent-Type: application/pgp-signature\r\n\r\nSIG\r\n--B--\r\n";
+        let parts = split_parts(body, "B");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], b"Content-Type: text/plain\r\n\r\nsigned text");
+        assert_eq!(parts[1], b"Content-Type: application/pgp-signature\r\n\r\nSIG");
+    }
+
+    #[test]
+    fn security_line() {
+        let mut s = Security::default();
+        assert_eq!(s.header(), "none");
+        assert_eq!(s.parse("sign, encrypt smime").unwrap(), Some(Protocol::Smime));
+        assert!(s.sign && s.encrypt && s.protocol == Protocol::Smime);
+        assert_eq!(s.header(), "sign encrypt smime");
+        assert_eq!(s.parse("none").unwrap(), None);
+        assert!(!s.sign && !s.encrypt && s.protocol == Protocol::Smime);
+        assert!(s.parse("sing").is_err());
+    }
+
+    #[test]
+    fn entity_split_keeps_content_headers() {
+        let raw = b"From: a@x\r\nContent-Type: text/plain;\r\n charset=utf-8\r\nMIME-Version: 1.0\r\nSubject: s\r\n\r\nhi\n";
+        let (outer, ent) = split_entity(raw).unwrap();
+        assert_eq!(outer, b"From: a@x\r\nSubject: s\r\n");
+        assert_eq!(ent, b"Content-Type: text/plain;\r\n charset=utf-8\r\n\r\nhi\r\n");
+    }
+
+    #[test]
+    fn splices_outer_headers() {
+        let outer = b"From: a@x.org\r\nSubject: s\r\nContent-Type: multipart/signed;\r\n boundary=B\r\nContent-Disposition: attachment;\r\n filename=smime.p7m\r\nMIME-Version: 1.0\r\n\r\nbody";
+        let out = splice(outer, b"Content-Type: text/plain\r\n\r\nhi");
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.starts_with("From: a@x.org\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhi"), "{s}");
+    }
 }

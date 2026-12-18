@@ -1,4 +1,4 @@
-//! Move Maildir contents with their JMAP mailbox ID, including nested folders and name exchanges.
+//! Move Maildir contents with their remote folder ID, including nested folders and name exchanges.
 use super::{Store, maildir, maildir_lock};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// Preserve the original key so recovery also works across upgrades.
 const JOURNAL: &str = "jmap.mailbox_renames";
 const PARTS: [&str; 3] = ["cur", "new", "tmp"];
 
@@ -26,9 +27,9 @@ struct Plan {
 }
 
 impl Store {
-    pub(crate) fn rename_jmap_folders(&self, account: &str, names: &HashMap<&str, &str>) -> Result<()> {
+    pub(crate) fn rename_remote_folders(&self, account: &str, names: &HashMap<&str, &str>) -> Result<()> {
         let _guard = maildir_lock();
-        self.finish_jmap_renames(account)?;
+        self.finish_remote_renames(account)?;
         self.transaction(|s| {
             let mut moves = Vec::new();
             for (id, old_name, remote) in s.remote_folders(account)? {
@@ -103,10 +104,10 @@ impl Store {
             };
             s.set_state(account, JOURNAL, Some(&serde_json::to_string(&plan)?))
         })?;
-        self.finish_jmap_renames(account)
+        self.finish_remote_renames(account)
     }
 
-    pub(crate) fn resume_jmap_renames(&self) -> Result<()> {
+    pub(crate) fn resume_remote_renames(&self) -> Result<()> {
         let accounts = self
             .db
             .prepare("SELECT account FROM account_state WHERE key = ?1")?
@@ -114,14 +115,14 @@ impl Store {
             .collect::<rusqlite::Result<Vec<String>>>()?;
         for account in accounts {
             let _guard = maildir_lock();
-            self.finish_jmap_renames(&account)?;
+            self.finish_remote_renames(&account)?;
         }
         Ok(())
     }
 
     // Commit each directory location with its rename phase so an interrupted move can resume from
     // disk.
-    pub(super) fn finish_jmap_renames(&self, account: &str) -> Result<()> {
+    pub(super) fn finish_remote_renames(&self, account: &str) -> Result<()> {
         while self.state(account, JOURNAL)?.is_some() {
             self.transaction(|s| {
                 let Some(json) = s.state(account, JOURNAL)? else {
@@ -207,7 +208,7 @@ mod tests {
         let mapped = maildir::folder_dir("a", "cur", None);
         let collision = format!("Work/{}", mapped.file_name().unwrap().to_string_lossy());
         let names = HashMap::from([("one", "Work/cur"), ("two", collision.as_str())]);
-        assert!(store.rename_jmap_folders("a", &names).is_err());
+        assert!(store.rename_remote_folders("a", &names).is_err());
         assert!(store.state("a", JOURNAL)?.is_none());
         assert!(maildir::intact(&store.dir(inbox)?));
         assert!(maildir::intact(&store.dir(archive)?));

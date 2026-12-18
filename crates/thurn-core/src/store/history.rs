@@ -58,8 +58,7 @@ impl MailHistory {
             .prepare("SELECT id FROM folders WHERE special='sent' ORDER BY id")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
-        let oldest: Option<i64> = tx.query_row("SELECT min(seq) FROM changes", [], |r| r.get(0))?;
-        let mut full = prev.is_none_or(|p| p > seq || (p != seq && oldest.is_none_or(|s| s > p + 1)));
+        let mut full = match prev { Some(p) => p > seq || (p != seq && !crate::store::changes_cover(&tx, p)?), None => true };
         let mut reread_sent = sent != self.sent_folders;
         let mut senders = HashSet::new();
         let mut appended = Vec::new();
@@ -164,7 +163,7 @@ mod tests {
             config_file: dir.path().join("config.toml"),
             data_dir: dir.path().join("data"),
         };
-        let mut store = Store::open(&paths)?;
+        let store = Store::open(&paths)?;
         let inbox = store.upsert_folder("a", "Inbox", None, Some("inbox"), true)?;
         let sent = store.upsert_folder("a", "Sent", None, Some("sent"), true)?;
         let header = |uid| {

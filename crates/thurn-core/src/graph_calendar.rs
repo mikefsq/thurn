@@ -7,13 +7,13 @@
 use crate::Paths;
 use crate::calendar::{self, Calendar, Edit, Object, Occurrence, Repeat, Tz};
 use crate::config::{Account, Auth, Config, Provider};
-use crate::graph_contacts::{Graph, base};
+use crate::graph::client::{Graph, base};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp, civil::{Date, DateTime, Time}};
 use thurn_dav::ical::Component;
 use thurn_dav::vcard::{Prop, escape};
-use crate::graph_contacts::Operation;
+use crate::graph::client::Operation;
 use serde_json::{Value, json};
 
 /// Exchange extended property holding the original imported invitation.
@@ -75,21 +75,25 @@ pub async fn fetch_file(acct: &Account, cfg: &Config, paths: &Paths, event: &str
     let dir = crate::platform::permissions::temp_dir(&tmp, "exchange-")?;
     let name = attachment.filename();
     let path = dir.path().join(&name);
-    let mut file = std::fs::File::create_new(&path)?;
+    let mut file = tokio::fs::File::create_new(&path).await?;
     graph(acct, paths).await?.download(attachment_url(event, Some(&attachment.id))?.as_str(), &mut file).await?;
+    tokio::io::AsyncWriteExt::flush(&mut file).await?;
     drop(file);
-    crate::filters::Filters::check_download(cfg, paths, &path, confirmed_unscanned)?;
-    let _ = crate::platform::quarantine::mark_from_mail(&path);
-    if let Some(dest) = destination {
-        let mut output = tempfile::NamedTempFile::new_in(dest.parent().context("No destination directory")?)?;
-        std::io::copy(&mut std::fs::File::open(&path)?, &mut output)?;
-        output.persist(dest)?;
-        Ok(crate::platform::quarantine::mark_from_mail(dest))
-    } else {
-        open_downloaded(attachment, &path, crate::attachments::open_path)?;
-        let _ = dir.keep(); // The desktop application may open the file after we return.
-        Ok(None)
-    }
+    let (cfg, paths, attachment, destination) = (cfg.clone(), paths.clone(), attachment.clone(), destination.map(|d| d.to_owned()));
+    tokio::task::spawn_blocking(move || {
+        crate::filters::Filters::check_download(&cfg, &paths, &path, confirmed_unscanned)?;
+        let _ = crate::platform::quarantine::mark_from_mail(&path);
+        if let Some(dest) = destination.as_deref() {
+            let mut output = tempfile::NamedTempFile::new_in(dest.parent().context("No destination directory")?)?;
+            std::io::copy(&mut std::fs::File::open(&path)?, &mut output)?;
+            output.persist(dest)?;
+            Ok(crate::platform::quarantine::mark_from_mail(dest))
+        } else {
+            open_downloaded(&attachment, &path, crate::attachments::open_path)?;
+            let _ = dir.keep(); // The desktop application may open the file after we return.
+            Ok(None)
+        }
+    }).await?
 }
 
 fn open_downloaded(file: &EventAttachment, path: &std::path::Path, launch: impl FnOnce(&std::path::Path) -> Result<()>) -> Result<()> {
@@ -217,8 +221,8 @@ fn rrule_of(r: &Value) -> Option<String> {
 fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
     let mut freq = "";
     let (mut interval, mut count, mut until, mut byday, mut bymonthday, mut bymonth) = (1i64, None, None, vec![], None, None);
-    for kv in rrule.split(';') {
-        let (k, v) = kv.split_once('=')?;
+    let fields = thurn_dav::ical::RRule::parse(rrule)?;
+    for (k, v) in fields.fields() {
         match k.to_ascii_uppercase().as_str() {
             "FREQ" => freq = match v.to_ascii_uppercase().as_str() {
                 "DAILY" => "daily",
@@ -278,7 +282,7 @@ fn person(name: &str, who: &Value) -> Prop {
     let mut p = Prop::new(name, &format!("mailto:{}", s(&who["emailAddress"], "address")));
     let cn = s(&who["emailAddress"], "name");
     if !cn.is_empty() && !cn.contains('@') {
-        p.params.push(("CN".into(), format!("\"{}\"", cn.replace('"', ""))));
+        p.set_display_name(cn);
     }
     p
 }
@@ -365,7 +369,7 @@ pub fn to_vevent(e: &Value) -> Component {
         }
     }
     if let Some(stored) = invitation_data(e)
-        && let Some(master) = stored.children_named("VEVENT").find(|x| x.get("RECURRENCE-ID").is_none()) {
+        && let Some(master) = stored.master(None) {
         copy_invitation_fields(&mut v, master);
     }
     v
@@ -540,9 +544,7 @@ pub struct Versions {
 
 fn project(e: &Value, view: &[Value], lo: Timestamp, hi: Timestamp) -> (Component, Versions) {
     let mut versions = Versions { change_key: s(e, "changeKey").into(), ..Default::default() };
-    let mut root = Component::new("VCALENDAR");
-    root.set_raw("VERSION", &[], "2.0");
-    root.set_raw("PRODID", &[], "-//thurn//Microsoft 365//EN");
+    let mut root = Component::calendar_with_product("-//thurn//Microsoft 365//EN");
     let master = to_vevent(e);
     let series_id = s(e, "id");
     if s(e, "type") == "seriesMaster" {
@@ -616,8 +618,7 @@ pub(crate) fn allow_delete(o: &Object) -> Result<()> {
 
 fn graph_id(o: &Object) -> Result<String> {
     o.ical
-        .children_named("VEVENT")
-        .find(|e| e.get("RECURRENCE-ID").is_none())
+        .master(None)
         .map(|e| e.text(X_GRAPH_ID))
         .filter(|i| !i.is_empty())
         .or_else(|| o.url.rsplit('/').next().map(str::to_string))
@@ -789,7 +790,7 @@ async fn copy_split_exceptions(g: &Graph, id: &str, changes: Vec<(Date, Option<V
 /// Preserve Exchange's HTML body and Teams links when the description is unchanged.
 fn changed_fields(o: &Object, e: &Edit, series: bool) -> Value {
     let mut v = fields(e, series);
-    let before = o.ical.children_named("VEVENT").find(|x| x.get("RECURRENCE-ID").is_none()).map(|x| x.text("DESCRIPTION")).unwrap_or_default();
+    let before = o.ical.master(None).map(|x| x.text("DESCRIPTION")).unwrap_or_default();
     if before.trim() == e.description.trim()
         && let Some(m) = v.as_object_mut() {
             m.remove("body");
@@ -840,7 +841,7 @@ pub async fn update_one(acct: &Account, paths: &Paths, o: &Object, occ: &Occurre
 
 async fn remove(g: &Graph, id: &str, tag: Option<&str>) -> Result<()> {
     match g.call(Operation::Delete, &format!("{}/me/events/{id}", base()), None, tag).await {
-        Err(e) if crate::graph_contacts::is_not_found(&e) => Ok(()),
+        Err(e) if crate::graph::client::is_not_found(&e) => Ok(()),
         r => r.map(|_| ()),
     }
 }
@@ -982,7 +983,7 @@ pub(crate) async fn write_ical(acct: &Account, paths: &Paths, cal: &Calendar, ro
 // event. A second PATCH would either conflict with our own edit or race it.
 pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, root: &Component, existing: Option<&Object>, invite: Option<&[crate::compose::Addr]>) -> Result<Option<String>> {
     let g = graph(acct, paths).await?;
-    let ev = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).context("no event")?;
+    let ev = root.master(None).context("no event")?;
     let occ = calendar::occurrences(
         &[Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() }],
         Tz::UTC.now() - SignedDuration::from_hours(24 * 366 * 30),
@@ -1275,7 +1276,7 @@ mod tests {
                          "start": {"dateTime": at("2026-03-18", 19), "timeZone": "UTC"}, "end": {"dateTime": at("2026-03-18", 20), "timeZone": "UTC"}}));
         let (lo, hi) = ("2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap(), "2026-06-01T00:00:00Z".parse::<Timestamp>().unwrap());
         let root = series_root(&master, &view, lo, hi);
-        let m = root.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_none()).unwrap();
+        let m = root.master(None).unwrap();
         let st = m.get("DTSTART").unwrap();
         assert_eq!((st.value.as_str(), Component::param(st, "TZID")), ("20260203T130000", Some("America/New_York")));
         assert!(m.get("EXDATE").is_none(), "no occurrence is missing: {root}");
@@ -1333,7 +1334,7 @@ mod tests {
             // Verify both observed offsets and the series zone as independent date sources.
             for view in [view, vec![exception]] {
                 let root = series_root(&master, &view, lo, hi);
-                let m = root.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_none()).unwrap();
+                let m = root.master(None).unwrap();
                 let ex = root.children_named("VEVENT").find(|v| v.get("RECURRENCE-ID").is_some()).expect(iana);
                 assert_eq!(ex.get("RECURRENCE-ID").unwrap().value, "20260317", "{iana}: {root}");
                 if view.len() > 1 {

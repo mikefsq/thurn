@@ -3,6 +3,7 @@ pub(crate) mod filesystem;
 pub(crate) mod launch;
 pub(crate) mod permissions;
 pub(crate) mod random;
+pub(crate) mod secret_file;
 #[cfg(windows)]
 pub(crate) mod windows;
 

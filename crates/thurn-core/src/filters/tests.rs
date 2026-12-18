@@ -11,8 +11,8 @@ fn mailbox(dir: &Path) -> Result<(Paths, Store, i64, i64, i64)> {
         config_file: dir.join("config.toml"),
         data_dir: dir.join("data"),
     };
-    let mut db = Store::open(&paths)?;
-    let mut folder = |account, name| -> Result<i64> {
+    let db = Store::open(&paths)?;
+    let folder = |account, name| -> Result<i64> {
         let f = db.upsert_folder(account, name, None, None, true)?;
         db.insert_headers(
             f,

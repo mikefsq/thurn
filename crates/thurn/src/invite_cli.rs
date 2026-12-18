@@ -1,7 +1,7 @@
 //! Handle incoming invitations and send event invitations from the command line. Replies
 //! use the original recipient identity.
 
-use jiff::{SignedDuration, Timestamp, civil::{Date, DateTime}};
+use jiff::{SignedDuration, Timestamp, civil::Date};
 use anyhow::{Result, anyhow, bail};
 use crate::terminal::println;
 use thurn_core::Paths;
@@ -45,28 +45,30 @@ fn destination(cfg: &Config, paths: &Paths, inv: &Invite, choice: Option<String>
     let mut calendars: Vec<_> = matches.into_iter().map(|(_, c)| c).collect();
     if allow_new && (calendars.is_empty() || choice.is_some()) {
         calendars = calendar::visible_calendars(&store, cfg)?.into_iter().filter(|c| invite::eligible(cfg, c, &inv.receiving_account)).collect();
-        if choice.is_none() && let Some(name) = preferred {
-            if let [c] = calendars.iter().filter(|c| c.name == name || format!("{}/{}", c.account, c.name) == name).collect::<Vec<_>>().as_slice() {
-                return Ok((*c).clone());
-            }
+        if choice.is_none() && let Some(name) = preferred
+            && let Ok(c) = crate::select::one_calendar(cfg, calendars.iter().cloned(), &name)
+        {
+            return Ok(c);
         }
     }
     if let Some(name) = choice {
-        calendars.retain(|c| c.name.eq_ignore_ascii_case(&name) || format!("{}/{}", c.account, c.name).eq_ignore_ascii_case(&name) || format!("{}/{}", cfg.account_label(&c.account), c.name).eq_ignore_ascii_case(&name) || c.url == name);
+        return crate::select::one_calendar(cfg, calendars, &name);
     }
     anyhow::ensure!(calendars.len() <= 1, "Multiple calendars match. Select one with --calendar NAME or --calendar URL.");
     calendars.pop().ok_or_else(|| anyhow!("No matching writable calendar in {}", inv.receiving_account))
 }
 
-pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
+pub fn run(args: &[String], open: impl FnOnce() -> Result<(Config, Paths)>) -> Result<()> {
     let flags: &[&str] = match args.first().map(String::as_str) {
         Some("accept" | "maybe" | "decline" | "add") => &["account", "calendar", "comment"],
         Some("take-time" | "keep-time") => &["account", "calendar", "comment"],
         Some("apply") => &["account", "calendar"],
-        _ => &["account"],
+        Some("show") => &["account"],
+        _ => return Err(crate::usage("invite")),
     };
     let opts = parse_args(args.get(1..).unwrap_or_default(), flags, &[], 1)?;
-    let msgid = opts.positional.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+    let msgid = opts.positional.first().ok_or_else(|| crate::usage("invite"))?;
+    let (ref cfg, ref paths) = open()?;
     match args.first().map(String::as_str) {
         Some("show") => {
             let (account, raw, inv) = load(cfg, paths, msgid, opts.get("account"))?;
@@ -134,7 +136,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             println!("{msg}");
             Ok(())
         }
-        _ => bail!("{}", crate::USAGE),
+        _ => Err(crate::usage("invite")),
     }
 }
 
@@ -151,7 +153,7 @@ fn apply_uses_the_selected_account_and_cancels_only_one_occurrence() -> Result<(
         imap = {{host = "localhost", user = "{name}"}}
         auth = {{method = "password"}}
     "#)).concat())?;
-    let mut store = Store::open(&paths)?;
+    let store = Store::open(&paths)?;
     let cal = store.upsert_calendar(LOCAL_PIM, "/local", "Local", "", false, false)?;
     let series = concat!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:weekly\r\nSUMMARY:Weekly\r\n",
@@ -171,12 +173,12 @@ fn apply_uses_the_selected_account_and_cancels_only_one_occurrence() -> Result<(
         store.store_body(folder, 1, mail.as_bytes())?;
     }
     let mut args = vec!["apply".into(), "cancel@example.org".into()];
-    assert!(run(&cfg, &paths, &args).unwrap_err().to_string().contains("--account"));
+    assert!(run(&args, || Ok((cfg.clone(), paths.clone()))).unwrap_err().to_string().contains("--account"));
     args.extend(["--account".into(), "one".into()]);
-    assert!(run(&cfg, &paths, &args).unwrap_err().to_string().contains("didn't confirm"));
+    assert!(run(&args, || Ok((cfg.clone(), paths.clone()))).unwrap_err().to_string().contains("didn't confirm"));
     assert_eq!(store.events(Some(cal))?[0].data, series);
     *args.last_mut().unwrap() = "two".into();
-    run(&cfg, &paths, &args)?;
+    run(&args, || Ok((cfg.clone(), paths.clone())))?;
     let events = store.events(Some(cal))?;
     assert_eq!(events.len(), 1);
     let updated = events[0].data.replace("EXDATE:20270108T120000Z\r\n", "");
@@ -203,20 +205,26 @@ pub(crate) fn event(cfg: &Config, paths: &Paths, title: &str) -> Result<(calenda
 }
 
 fn local_time(s: &str) -> Result<Timestamp> {
-    let n = DateTime::strptime("%Y-%m-%dT%H:%M", s).or_else(|_| DateTime::strptime("%Y-%m-%d %H:%M", s)).map_err(|_| anyhow!("{s}: use 2026-12-10T15:00"))?;
+    let n = calendar::input::typed_datetime(s, calendar::Tz::LOCAL.now().date())
+        .filter(|_| s.contains(':')).ok_or_else(|| anyhow!("{s}: use 2026-12-10T15:00"))?;
     calendar::Tz::LOCAL.strict(n).ok_or_else(|| anyhow!("{s} doesn't exist here"))
 }
 
 /// Propose a new local start and end time, optionally for one recurrence date.
-pub fn propose(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &["comment", "on"], &[], 3)?;
-    let (Some(title), Some(start), Some(end)) = (opts.positional.first(), opts.positional.get(1), opts.positional.get(2)) else { bail!("{}", crate::USAGE) };
+pub fn propose(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &["comment", "on"], &[], 3)?;
+    let (Some(title), Some(start), Some(end)) = (opts.positional.first(), opts.positional.get(1), opts.positional.get(2)) else { return Err(crate::usage("calendar")) };
+    if opts.get("on").is_some_and(|day| typed_day(&day).is_none()) {
+        return Err(crate::UsageError("--on 2026-12-14".into()).into());
+    }
+    let (ref cfg, ref paths) = profile.configured()?;
     let (o, cal) = event(cfg, paths, title)?;
     let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
     let (instance, length) = match opts.get("on") {
         Some(day) => {
             let occ = on_day(&o, &day)?;
-            (occ.instance, occ.end - occ.start)
+            let key = occ.instance.ok_or_else(|| anyhow!("not part of a series"))?;
+            (Some(key), occ.end - occ.start)
         }
         None => (None, SignedDuration::from_hours(1)),
     };
@@ -226,9 +234,10 @@ pub fn propose(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 }
 
 /// Forward an invitation to a delegate and notify the organizer.
-pub fn delegate(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &["comment"], &[], 2)?;
-    let (Some(title), Some(to)) = (opts.positional.first(), opts.positional.get(1)) else { bail!("{}", crate::USAGE) };
+pub fn delegate(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &["comment"], &[], 2)?;
+    let (Some(title), Some(to)) = (opts.positional.first(), opts.positional.get(1)) else { return Err(crate::usage("calendar")) };
+    let (ref cfg, ref paths) = profile.configured()?;
     let (o, cal) = event(cfg, paths, title)?;
     let to = thurn_core::compose::parse_addrs(to).into_iter().next().ok_or_else(|| anyhow!("{to}: not an address"))?;
     println!("{}", block_on(invite::delegate(cfg, paths, &o, &cal, &to, &opts.get("comment").unwrap_or_default()))?);
@@ -236,13 +245,14 @@ pub fn delegate(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 }
 
 /// Request availability for the selected addresses on one day.
-pub fn busy(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &["calendar", "as", "who", "day"], &[], 0)?;
-    let name = opts.get("calendar").ok_or_else(|| anyhow!("--calendar NAME (asks its server)"))?;
-    let cal = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().find(|c| c.name.eq_ignore_ascii_case(&name)).ok_or_else(|| anyhow!("no calendar {name:?}"))?;
-    let me = opts.get("as").ok_or_else(|| anyhow!("--as ADDRESS (yours)"))?;
+pub fn busy(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &["calendar", "as", "who", "day"], &[], 0)?;
+    let name = opts.get("calendar").ok_or_else(|| crate::UsageError("--calendar NAME (asks its server)".into()))?;
+    let me = opts.get("as").ok_or_else(|| crate::UsageError("--as ADDRESS (yours)".into()))?;
     let who: Vec<String> = thurn_core::compose::parse_addrs(&opts.get("who").unwrap_or_default()).into_iter().map(|a| a.email).collect();
-    let day = Date::strptime("%Y-%m-%d", &opts.get("day").unwrap_or_default()).map_err(|_| anyhow!("--day 2026-12-10"))?;
+    let day = opts.get("day").and_then(|d| typed_day(&d)).ok_or_else(|| crate::UsageError("--day 2026-12-10".into()))?;
+    let (ref cfg, ref paths) = profile.configured()?;
+    let cal = crate::select::one_calendar(cfg, calendar::visible_calendars(&Store::open(paths)?, cfg)?, &name)?;
     let (from, to) = calendar::day_bounds(calendar::Tz::LOCAL, day)?;
     for (w, b) in block_on(invite::availability(cfg, paths, &cal, &me, &who, from.instant, to.instant))? {
         match b {
@@ -259,8 +269,12 @@ pub fn busy(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 }
 
 /// Review responses changed on another device and choose whether to notify the organizer.
-pub fn elsewhere(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &[], &[], 2)?;
+pub fn elsewhere(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &[], &[], 2)?;
+    if let Some(action) = opts.positional.first()
+        && (!matches!(action.as_str(), "keep" | "send") || opts.positional.get(1).and_then(|n| n.parse::<usize>().ok()).is_none())
+    { return Err(crate::usage("calendar")); }
+    let (ref cfg, ref paths) = profile.configured()?;
     let list = invite::answered_elsewhere(cfg, paths)?;
     match (opts.positional.first().map(String::as_str), opts.positional.get(1).and_then(|n| n.parse::<usize>().ok())) {
         (Some("send"), Some(n)) => println!("{}", block_on(invite::send_elsewhere(cfg, paths, list.get(n.wrapping_sub(1)).ok_or_else(|| anyhow!("no {n}"))?))?),
@@ -270,15 +284,19 @@ pub fn elsewhere(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 println!("{}. {} (was {}; send from {})", i + 1, e.describe(), e.was.to_lowercase(), e.email);
             }
         }
-        _ => bail!("{}", crate::USAGE),
+        _ => return Err(crate::usage("calendar")),
     }
     Ok(())
 }
 
 /// List pending calendar mail before completed actions. Dismiss by activity number.
-pub fn activity(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &[], &[], 2)?;
+pub fn activity(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &[], &[], 2)?;
     use thurn_core::calendar_activity as act;
+    if let Some(action) = opts.positional.first()
+        && (!matches!(action.as_str(), "dismiss") || opts.positional.get(1).and_then(|n| n.parse::<usize>().ok()).is_none())
+    { return Err(crate::usage("calendar")); }
+    let (ref cfg, ref paths) = profile.configured()?;
     let (answers, arrived) = act::pending(cfg, paths)?;
     if let (Some("dismiss"), Some(n)) = (opts.positional.first().map(String::as_str), opts.positional.get(1).and_then(|n| n.parse::<usize>().ok())) {
         let i = arrived.get(n.wrapping_sub(answers.len() + 1)).ok_or_else(|| anyhow!("no {n} (only arrived mail can be dismissed)"))?;
@@ -317,7 +335,9 @@ pub fn activity(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 }
 
 /// Run automatic calendar processing only when enabled in configuration.
-pub fn auto_apply(cfg: &Config, paths: &Paths) -> Result<()> {
+pub fn auto_apply(profile: crate::Profile, args: &[String]) -> Result<()> {
+    parse_args(args, &[], &[], 0)?;
+    let (ref cfg, ref paths) = profile.configured()?;
     if !cfg.calendar.auto_apply {
         bail!("set auto_apply = true under [calendar] first");
     }
@@ -327,25 +347,26 @@ pub fn auto_apply(cfg: &Config, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+fn typed_day(text: &str) -> Option<Date> {
+    calendar::input::typed_date(text, calendar::Tz::LOCAL.now().date()).filter(|_| !text.trim().is_empty())
+}
+
 fn on_day(o: &calendar::Object, day: &str) -> Result<calendar::Occurrence> {
-    let d = Date::strptime("%Y-%m-%d", day).map_err(|_| anyhow!("--on 2026-12-14"))?;
-    let (start, end) = calendar::day_bounds(calendar::Tz::LOCAL, d)?;
-    let occ = calendar::occurrences(std::slice::from_ref(o), start, end)
-        .into_iter()
-        .find(|x| x.recurring)
-        .ok_or_else(|| anyhow!("it doesn't repeat on {day}"))?;
-    occ.instance.ok_or_else(|| anyhow!("not part of a series"))?;
+    let d = typed_day(day).ok_or_else(|| anyhow!("--on 2026-12-14"))?;
+    let uid = o.ical.master_or_first().map(|e| e.text("UID"));
+    let occ = recurring_on(o, uid.as_deref(), d)?;
     Ok(occ)
 }
 
 /// Update the invitee list and sending identity. Send meeting mail only when requested.
-pub fn organize(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &["from", "to"], &["send"], 1)?;
-    let title = opts.positional.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+pub fn organize(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &["from", "to"], &["send"], 1)?;
+    let title = opts.positional.first().ok_or_else(|| crate::usage("calendar"))?;
+    let from_addr = opts.get("from").ok_or_else(|| crate::UsageError("--from ADDRESS (one of your identities)".into()))?;
+    let (ref cfg, ref paths) = profile.configured()?;
     let (o, calendar) = event(cfg, paths, title)?;
     let cal = &calendar;
     let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
-    let from_addr = opts.get("from").ok_or_else(|| anyhow!("--from ADDRESS (one of your identities)"))?;
     let acct = cfg.accounts.iter().find(|a| a.is_me(&from_addr)).ok_or_else(|| anyhow!("{from_addr} isn't one of your addresses"))?;
     let from = Addr { name: acct.identity(&from_addr).and_then(|i| i.name.clone()), email: from_addr.clone() };
     let to: Vec<Addr> = opts.get("to").map(|t| thurn_core::compose::parse_addrs(&t)).unwrap_or_default();
@@ -356,9 +377,10 @@ pub fn organize(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 }
 
 /// Notify invitees before deleting the event.
-pub fn cancel(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &[], &[], 1)?;
-    let title = opts.positional.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
+pub fn cancel(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &[], &[], 1)?;
+    let title = opts.positional.first().ok_or_else(|| crate::usage("calendar"))?;
+    let (ref cfg, ref paths) = profile.configured()?;
     let (o, calendar) = event(cfg, paths, title)?;
     let cal = &calendar;
     anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
@@ -371,15 +393,19 @@ pub fn cancel(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
 }
 
 /// Reply from the identity that originally received the invitation.
-pub fn answer(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
-    let opts = parse_args(args.get(1..).unwrap_or_default(), &["comment", "on"], &["no-response"], 2)?;
-    let (Some(title), Some(verb)) = (opts.positional.first(), opts.positional.get(1)) else { bail!("{}", crate::USAGE) };
+pub fn answer(profile: crate::Profile, args: &[String]) -> Result<()> {
+    let opts = parse_args(args, &["comment", "on"], &["no-response"], 2)?;
+    let (Some(title), Some(verb)) = (opts.positional.first(), opts.positional.get(1)) else { return Err(crate::usage("calendar")) };
     let ps = match verb.as_str() {
         "accept" => "ACCEPTED",
         "maybe" => "TENTATIVE",
         "decline" => "DECLINED",
         v => bail!("{v}: accept, maybe or decline"),
     };
+    if opts.get("on").is_some_and(|day| typed_day(&day).is_none()) {
+        return Err(crate::UsageError("--on 2026-12-14".into()).into());
+    }
+    let (ref cfg, ref paths) = profile.configured()?;
     let (o, calendar) = event(cfg, paths, title)?;
     let cal = &calendar;
     let notify = !opts.switches.iter().any(|s| s == "no-response");
@@ -387,16 +413,56 @@ pub fn answer(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     let response = notify.then(|| opts.get("comment").unwrap_or_default());
     if let Some(day) = opts.get("on") {
         // Scope the response to the selected occurrence.
-        let d = Date::strptime("%Y-%m-%d", &day).map_err(|_| anyhow!("--on 2026-12-14"))?;
-        let (start, end) = calendar::day_bounds(calendar::Tz::LOCAL, d)?;
-        let occ = calendar::occurrences(std::slice::from_ref(&o), start, end)
-            .into_iter()
-            .find(|x| x.recurring)
-            .ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?;
+        let occ = on_day(&o, &day)?;
         let k = occ.instance.ok_or_else(|| anyhow!("not part of a series"))?;
         println!("{}", block_on(invite::respond_one(cfg, paths, &o, cal, &occ.uid, k, occ.end - occ.start, ps, response.as_deref()))?);
         return Ok(());
     }
     println!("{}", block_on(invite::respond(cfg, paths, &o, cal, ps, response.as_deref()))?);
     Ok(())
+}
+
+pub(crate) fn recurring_on(o: &calendar::Object, uid: Option<&str>, day: Date) -> Result<calendar::Occurrence> {
+    let (start, end) = calendar::day_bounds(calendar::Tz::LOCAL, day)?;
+    calendar::occurrences(std::slice::from_ref(o), start, end).into_iter()
+        .find(|x| x.recurring && uid.is_none_or(|u| u == x.uid))
+        .ok_or_else(|| {
+            let title = o.ical.master_or_first().map(|e| e.text("SUMMARY")).unwrap_or_default();
+            anyhow!("{title:?} doesn't repeat on {day}")
+        })
+}
+
+#[test]
+fn recurring_on_matches_current_lookups() {
+    let event = |id, props| format!("BEGIN:VEVENT\nUID:{id}\nSUMMARY:{id}\n{props}\nEND:VEVENT\n");
+    let moved = event("a", "RECURRENCE-ID:20260301T080000\nDTSTART:20260302T080000");
+    let weekly = "DTSTART:20260301T080000\nRRULE:FREQ=WEEKLY\nEXDATE:20260308T080000";
+    for (events, days, multi) in [
+        (event("a", weekly) + &moved, &[1, 2, 8, 15][..], false),
+        (moved, &[1, 2], false),
+        (event("a", "DTSTART;VALUE=DATE:20260301\nRRULE:FREQ=WEEKLY"), &[1, 2, 8], false),
+        (event("a", "DTSTART;TZID=Pacific/Auckland:20260302T080000\nRRULE:FREQ=DAILY"), &[1, 2], false),
+        (event("a", "DTSTART;TZID=America/Los_Angeles:20260307T080000\nRRULE:FREQ=DAILY"), &[7, 8, 9], false),
+        (event("b", weekly) + &event("a", weekly), &[1], true),
+    ] {
+        let o = calendar::Object {
+            graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(),
+            ical: thurn_dav::ical::parse(&format!("BEGIN:VCALENDAR\n{events}END:VCALENDAR\n")).unwrap(),
+        };
+        for &n in days {
+            let day = Date::new(2026, 3, n).unwrap();
+            let (start, end) = calendar::day_bounds(calendar::Tz::LOCAL, day).unwrap();
+            let old = calendar::occurrences(std::slice::from_ref(&o), start, end);
+            let key = |x: &calendar::Occurrence| (x.uid.clone(), x.instance);
+            let any = old.iter().find(|x| x.recurring).map(key);
+            let named = old.iter().find(|x| x.recurring && x.uid == "a").map(key);
+            let actual = recurring_on(&o, Some("a"), day);
+            assert_eq!(actual.as_ref().ok().map(key), named);
+            assert_eq!(recurring_on(&o, None, day).as_ref().ok().map(key), any);
+            if multi { assert_eq!(actual.unwrap().uid, "a"); } else {
+                assert_eq!(any, named);
+                assert_eq!(actual.ok().and_then(|x| x.instance), any.and_then(|x| x.1));
+            }
+        }
+    }
 }

@@ -431,7 +431,6 @@ struct Reader {
     back: RefCell<Option<View>>,
     pending: RefCell<Option<Pending>>,
     fallback: RefCell<Option<Box<dyn FnOnce()>>>,
-    clock: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
     query: RefCell<String>,
     zoom: Cell<f64>,
 }
@@ -460,23 +459,9 @@ impl Reader {
     }
 
     fn bounds(&self) -> Option<RECT> {
-        let widget = self.widget.upgrade().filter(|w| w.is_mapped())?;
-        let native = widget.native()?;
-        let root = native.upcast_ref::<gtk::Widget>();
-        let mut rect = widget.compute_bounds(root)?;
-        if let Some(clip) = widget
-            .ancestor(gtk::Viewport::static_type())
-            .and_then(|v| v.compute_bounds(root))
-        {
-            rect = rect.intersection(&clip)?;
-        }
-        if rect.width() < 1. || rect.height() < 1. {
-            return None;
-        }
-        // compute_bounds is relative to the GTK root. Include the window's
-        // decoration inset when converting to parent HWND client pixels.
-        let (dx, dy) = native.surface_transform();
-        let scale = native.surface()?.scale();
+        let crate::overlay::Visible { rect, transform: (dx, dy), surface } =
+            crate::overlay::visible(&self.widget.upgrade()?)?;
+        let scale = surface.scale();
         let px = |n: f32, offset: f64| ((f64::from(n) + offset) * scale).round() as i32;
         Some(RECT {
             left: px(rect.x(), dx),
@@ -493,9 +478,6 @@ impl Reader {
     }
 
     fn unmap(&self) {
-        if let Some((clock, id)) = self.clock.take() {
-            clock.disconnect(id);
-        }
         if let Some(v) = self.front.borrow().as_ref() {
             v.position(None);
         }
@@ -709,7 +691,6 @@ impl HtmlView {
             back: RefCell::default(),
             pending: RefCell::default(),
             fallback: RefCell::default(),
-            clock: RefCell::default(),
             query: RefCell::default(),
             zoom: Cell::new(1.),
         });
@@ -732,25 +713,7 @@ impl HtmlView {
                 execute(&view.web, "window.getSelection().selectAllChildren(document.body)", |_| {});
             }
         });
-        let weak = Rc::downgrade(&reader);
-        widget.connect_map(move |w| {
-            let Some(r) = weak.upgrade() else { return };
-            let Some(clock) = w.frame_clock() else { return };
-            let weak = weak.clone();
-            let id = clock.connect_after_paint(move |_| {
-                if let Some(r) = weak.upgrade() {
-                    r.position();
-                }
-            });
-            r.clock.replace(Some((clock, id)));
-            r.position();
-        });
-        let weak = Rc::downgrade(&reader);
-        widget.connect_unmap(move |_| {
-            if let Some(r) = weak.upgrade() {
-                r.unmap();
-            }
-        });
+        crate::overlay::track(&widget, &reader, |r, _| r.position(), |r| r.unmap());
         Self { widget, reader }
     }
 
@@ -771,7 +734,7 @@ impl HtmlView {
             return;
         }
         let page = if let Some(bg) = bg {
-            let css = crate::theme::theme_css(&self.widget, bg);
+            let css = crate::theme::theme_css(&self.widget, bg).replace('<', "\\3c ");
             page.replacen(
                 "</head>",
                 &format!(r#"<style id="thurn-theme">{css}</style></head>"#),
@@ -803,16 +766,7 @@ impl HtmlView {
     }
 
     pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
-        let (stack, text) = (p.stack.downgrade(), p.text.downgrade());
-        let plain = body.plain_text();
-        self.reader.fallback.replace(Some(Box::new(move || {
-            if let (Some(stack), Some(text)) = (stack.upgrade(), text.upgrade())
-                && stack.visible_child_name().as_deref() == Some("html")
-            {
-                text.buffer().set_text(&plain);
-                stack.set_visible_child_name("text");
-            }
-        })));
+        self.reader.fallback.replace(Some(crate::html_api::show_text(p, body)));
     }
 
     pub fn refresh_theme(&self, bg: gdk::RGBA) {
@@ -848,7 +802,7 @@ impl HtmlView {
         }
     }
     pub fn scroll_lines(&self, n: f64) {
-        self.script(&format!("window.scrollBy(0, {n} * 18)"), |_| {});
+        self.script(&crate::html_api::scroll_js(n), |_| {});
     }
     pub fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
         self.script("window.getSelection().toString()", move |s| {
@@ -1072,6 +1026,15 @@ mod tests {
         load(&view, &clean, Some(gdk::RGBA::WHITE));
         assert_eq!(evaluate(&view, "document.body.innerText.trim()"), r#""Clean reader""#);
         assert_eq!(evaluate(&view, "!!document.querySelector('#thurn-theme')"), "true");
+        let theme = "document.querySelector('#thurn-theme').textContent";
+        let light = evaluate(&view, theme);
+        view.refresh_theme(gdk::RGBA::BLACK);
+        assert_ne!(evaluate(&view, theme), light);
+        evaluate(&view, "document.body.style.height='4000px'");
+        view.scroll_lines(6.);
+        assert_eq!(evaluate(&view, "window.scrollY>0"), "true");
+        view.scroll_lines(-8.);
+        assert_eq!(evaluate(&view, "window.scrollY"), "0");
         evaluate(&view, "document.querySelector('a').click()");
         wait_for(|| !clicked.borrow().is_empty());
         assert_eq!(clicked.take(), "Clean reader https://example.invalid/preview?a=1&b=2");

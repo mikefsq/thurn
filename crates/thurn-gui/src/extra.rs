@@ -132,7 +132,7 @@ impl Gui {
         let parent = self.command_folder();
         let (account, parent_name) = match &parent {
             Some(f) => (f.account.clone(), Some(f.name.clone())),
-            None => { let Some(account) = self.mail_account(None) else { return }; (account, None) },
+            None => { let Some(account) = self.mail_account_for(None) else { return }; (account, None) },
         };
         let label = self.account_label(&account);
         let inside = parent_name.as_deref().map(|p| format!("A new folder inside {p} ({label}):")).unwrap_or_else(|| format!("A new folder in {label}:"));
@@ -723,16 +723,13 @@ impl Gui {
         cancel.connect_clicked(move |_| d.close());
 
         let rows: Rc<RefCell<Vec<(thurn_core::actions::ServerFolder, gtk::CheckButton)>>> = Default::default();
-        let (tx, rx) = std::sync::mpsc::channel();
         let (a2, p2) = (acct.clone(), self.paths.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(thurn_core::send::block_on(thurn_core::actions::server_folders(&a2, &p2)).map_err(|e| format!("{e:#}")));
-        });
         let (l2, r2, s2, ld, ap, only2) = (list.clone(), rows.clone(), scroll.clone(), loading.clone(), apply.clone(), only.clone());
         let was_only = thurn_core::actions::subscribed_only(&self.store, &account);
         only2.set_active(was_only);
-        glib::timeout_add_local(std::time::Duration::from_millis(150), move || match rx.try_recv() {
-            Ok(Ok(folders)) => {
+        crate::jobs::run("folders", move ||
+            thurn_core::send::block_on(thurn_core::actions::server_folders(&a2, &p2)).map_err(|e| format!("{e:#}")), move |r| match r {
+            Ok(folders) => {
                 for f in folders {
                     let depth = f.delim.as_deref().map_or(0, |d| f.name.matches(d).count());
                     let leaf = f.delim.as_deref().and_then(|d| f.name.rsplit(d).next()).unwrap_or(&f.name).to_string();
@@ -752,14 +749,8 @@ impl Gui {
                 ld.set_visible(false);
                 s2.set_visible(true);
                 ap.set_sensitive(true);
-                glib::ControlFlow::Break
             }
-            Ok(Err(e)) => {
-                ld.set_text(&format!("No response from the server: {e}"));
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(_) => glib::ControlFlow::Break,
+            Err(e) => ld.set_text(&format!("No response from the server: {e}")),
         });
         let l3 = list.clone();
         filter.connect_search_changed(move |f| {
@@ -774,15 +765,14 @@ impl Gui {
                 rows.borrow().iter().filter(|(f, c)| c.is_active() != f.subscribed).map(|(f, c)| (f.clone(), c.is_active())).collect();
             let only_now = only.is_active();
             btn.set_sensitive(false);
-            let (tx, rx) = std::sync::mpsc::channel();
             let (a3, p3) = (acct.clone(), g.paths.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(thurn_core::send::block_on(thurn_core::actions::set_subscriptions(&a3, &p3, &changes)).map_err(|e| format!("{e:#}")));
-            });
             let (g2, d2, account) = (Rc::downgrade(&g), d.clone(), acct.name.clone());
-            glib::timeout_add_local(std::time::Duration::from_millis(150), move || match rx.try_recv() {
-                Ok(r) => {
-                    let Some(g) = g2.upgrade() else { return glib::ControlFlow::Break };
+            let button = btn.downgrade();
+            crate::jobs::run("subscribe", move ||
+                thurn_core::send::block_on(thurn_core::actions::set_subscriptions(&a3, &p3, &changes)).map_err(|e| format!("{e:#}")),
+                move |r| {
+                    if let Some(button) = button.upgrade() { button.set_sensitive(true); }
+                    let Some(g) = g2.upgrade() else { return };
                     match r {
                         Ok(()) => {
                             let _ = thurn_core::actions::set_subscribed_only(&g.store, &account, only_now);
@@ -792,11 +782,7 @@ impl Gui {
                         }
                         Err(e) => g.set_status(&format!("subscriptions: {e}"), true),
                     }
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(_) => glib::ControlFlow::Break,
-            });
+                });
         });
         dlg.present();
     }
@@ -865,4 +851,22 @@ fn print_text(text: String, parent: &gtk::Window, to_file: Option<std::path::Pat
     if let Err(e) = r {
         log::warn!("print: {e}");
     }
+}
+
+pub(crate) fn show_status(label: &gtk::Label, text: &str, error: bool) {
+    label.set_text(text);
+    if error { label.add_css_class("error"); } else { label.remove_css_class("error"); }
+}
+
+pub(crate) fn clear_box(b: &gtk::Box) {
+    while let Some(child) = b.first_child() { b.remove(&child); }
+}
+
+pub(crate) fn attach_popover(pop: &gtk::Popover, parent: &impl IsA<gtk::Widget>, at: Option<&gdk::Rectangle>) {
+    pop.set_parent(parent);
+    pop.set_pointing_to(at);
+    pop.connect_closed(|p| {
+        let p = p.clone();
+        glib::idle_add_local_once(move || if p.parent().is_some() { p.unparent(); });
+    });
 }

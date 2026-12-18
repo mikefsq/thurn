@@ -34,6 +34,7 @@ cc = "1"
 anyhow = "1.0.105"
 jiff.workspace = true
 gtk = { version = "0.10", package = "gtk4", features = ["v4_12"] }
+async-channel = "2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gio = { version = "0.21", features = ["v2_74"] } # ListStore::find
 thurn-core = { version = "0.1.0", path = "../thurn-core" }

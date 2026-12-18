@@ -363,19 +363,10 @@ impl Settings {
         Config::load_for_setup(&self.config_file()).ok()
     }
 
-    fn say(&self, text: &str, error: bool) {
-        self.status.set_text(text);
-        if error {
-            self.status.add_css_class("error");
-        } else {
-            self.status.remove_css_class("error");
-        }
-    }
+    fn say(&self, text: &str, error: bool) { crate::extra::show_status(&self.status, text, error); }
 
     fn fill_list(&self, select: Option<&str>) {
-        while let Some(c) = self.list.first_child() {
-            self.list.remove(&c);
-        }
+        self.list.remove_all();
         let Some(cfg) = self.config() else { return };
         {
             let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1693,38 +1684,28 @@ impl Settings {
             }
             let (paths, name) = (gui.paths.clone(), r.name.clone());
             s.say(&format!("Running {name}…"), false);
-            let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
-            std::thread::spawn(move || {
-                let res = (|| {
-                    let cfg = Config::load(&paths.config_file).map_err(|e| format!("{e:#}"))?;
-                    let mut out = vec![];
-                    for a in &cfg.accounts {
-                        let lines = thurn_core::send::block_on(thurn_core::rules::run_now(&cfg, a, &paths, Some(&name))).map_err(|e| format!("{}: {e:#}", a.label()))?;
-                        out.extend(lines.into_iter().map(|l| format!("{}: {l}", a.label())));
-                    }
-                    Ok(out)
-                })();
-                let _ = tx.send(res);
-            });
             let w = Rc::downgrade(&s);
-            glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                r => {
-                    if let (Some(s), Ok(r)) = (w.upgrade(), r) {
-                        match r {
-                            Ok(lines) => {
-                                if let Some(g) = s.gui.upgrade() {
-                                    for l in &lines {
-                                        g.record_activity(&format!("rule {l}"), false);
-                                    }
-                                    g.reload_rows();
-                                }
-                                s.say(&format!("{} message{} (details in Activity)", lines.len(), if lines.len() == 1 { "" } else { "s" }), false);
+            crate::jobs::run("rules", move || {
+                let cfg = Config::load(&paths.config_file).map_err(|e| format!("{e:#}"))?;
+                let mut out = vec![];
+                for a in &cfg.accounts {
+                    let lines = thurn_core::send::block_on(thurn_core::rules::run_now(&cfg, a, &paths, Some(&name))).map_err(|e| format!("{}: {e:#}", a.label()))?;
+                    out.extend(lines.into_iter().map(|l| format!("{}: {l}", a.label())));
+                }
+                Ok(out)
+            }, move |r| {
+                let Some(s) = w.upgrade() else { return };
+                match r {
+                    Ok(lines) => {
+                        if let Some(g) = s.gui.upgrade() {
+                            for l in &lines {
+                                g.record_activity(&format!("rule {l}"), false);
                             }
-                            Err(e) => s.say(&e, true),
+                            g.reload_rows();
                         }
+                        s.say(&format!("{} message{} (details in Activity)", lines.len(), if lines.len() == 1 { "" } else { "s" }), false);
                     }
-                    glib::ControlFlow::Break
+                    Err(e) => s.say(&e, true),
                 }
             });
         });
@@ -1981,8 +1962,8 @@ impl Settings {
             let Ok(acct) = cfg.pim_account(&name) else { return };
             self.say("testing… (saved settings)", false);
             let paths = g.paths.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let w = Rc::downgrade(self);
+            crate::jobs::run("test-dav", move || {
                 let r = thurn_core::send::block_on(async {
                     let (dav, kind) = match (&acct.dav, &acct.cal) {
                         (Some(d), _) => (d.clone(), thurn_dav::Kind::Contacts),
@@ -1993,21 +1974,11 @@ impl Settings {
                     let cols = c.collections(kind).await?;
                     Ok(format!("OK: {}", cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")))
                 });
-                let _ = tx.send(r.map_err(|e| format!("{e:#}")));
-            });
-            let w = Rc::downgrade(self);
-            glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-                Ok(r) => {
-                    if let Some(s) = w.upgrade() {
-                        match r {
-                            Ok(m) => s.say(&m, false),
-                            Err(e) => s.say(&e, true),
-                        }
-                    }
-                    glib::ControlFlow::Break
+                r.map_err(|e| format!("{e:#}"))
+            }, move |result| {
+                if let Some(s) = w.upgrade() {
+                    match result { Ok(m) => s.say(&m, false), Err(e) => s.say(&e, true) }
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(_) => glib::ControlFlow::Break,
             });
             return;
         }
@@ -2016,24 +1987,17 @@ impl Settings {
         };
         self.say("testing… (saved settings)", false);
         let paths = g.paths.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let r = thurn_core::send::block_on(accounts::test(&acct, &paths));
-            let _ = tx.send(r.into_iter().map(|(what, r)| (what, r.map_err(|e| format!("{e:#}")))).collect::<Vec<_>>());
-        });
         let w = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-            Ok(results) => {
-                if let Some(s) = w.upgrade() {
-                    let ok = results.iter().all(|(_, r)| r.is_ok());
-                    let text: Vec<String> =
-                        results.iter().map(|(what, r)| format!("{what}: {}", r.as_ref().map(|_| "OK".to_string()).unwrap_or_else(|e| e.clone()))).collect();
-                    s.say(&text.join("   ·   "), !ok);
-                }
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(_) => glib::ControlFlow::Break,
+        crate::jobs::run("test-mail", move || {
+            let r = thurn_core::send::block_on(accounts::test(&acct, &paths));
+            Ok(r.into_iter().map(|(what, r)| (what, r.map_err(|e| format!("{e:#}")))).collect::<Vec<_>>())
+        }, move |result| {
+            let Some(s) = w.upgrade() else { return };
+            let results = match result { Ok(list) => list, Err(e) => return s.say(&e, true) };
+            let ok = results.iter().all(|(_, r)| r.is_ok());
+            let text: Vec<String> =
+                results.iter().map(|(what, r)| format!("{what}: {}", r.as_ref().map(|_| "OK".to_string()).unwrap_or_else(|e| e.clone()))).collect();
+            s.say(&text.join("   ·   "), !ok);
         });
     }
 
@@ -2085,33 +2049,16 @@ impl Settings {
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let acct2 = acct.clone();
         let paths = g.paths.clone();
-        let cancel = s.cancellation();
-        dlg.connect_unmap(move |_| cancel.cancel());
         b.append(&gtk::Label::builder().label("Waiting for the browser to come back…").xalign(0.0).build());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(thurn_core::oauth::finish(&acct2, &paths, s, None).map_err(|e| format!("{e:#}")));
-        });
-        let acct_name = acct.name.clone();
-        let (w, d2, m2) = (Rc::downgrade(self), dlg.clone(), msg.clone());
-        glib::timeout_add_local(std::time::Duration::from_millis(300), move || match rx.try_recv() {
-            Ok(Ok(warning)) => {
-                d2.close();
-                if let Some(s) = w.upgrade() {
-                    s.fill_list(Some(&acct_name));
-                    s.reconnect();
-                    if let Some(warning) = warning { s.permission_warning(warning); }
-                    else { s.say("Signed in.", false); }
-                }
-                glib::ControlFlow::Break
-            }
-            Ok(Err(e)) => {
-                m2.set_text(&e);
-                glib::ControlFlow::Break
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(_) => glib::ControlFlow::Break,
-        });
+        let (w, acct_name) = (Rc::downgrade(self), acct.name.clone());
+        wait_for_sign_in(&dlg, &msg, s.cancellation(), move ||
+            thurn_core::oauth::finish(&acct2, &paths, s, None).map_err(|e| format!("{e:#}")),
+            move |warning| if let Some(s) = w.upgrade() {
+                s.fill_list(Some(&acct_name));
+                s.reconnect();
+                if let Some(warning) = warning { s.permission_warning(warning); }
+                else { s.say("Signed in.", false); }
+            });
         b.append(&msg);
         dlg.set_child(Some(&b));
         dlg.present();
@@ -3144,7 +3091,7 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     use crate::local_pim_test::find;
     use thurn_core::store;
 
-    let (_app, gui, mut db, first_folder, second) = test_mailboxes()?;
+    let (_app, gui, db, first_folder, second) = test_mailboxes()?;
     wait(|| gui.row_load.borrow().is_none() && gui.list.total() == 400);
     gui.list.selection.unselect_all();
     Settings::open_rules(&gui, None);
@@ -3205,5 +3152,107 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     assert_eq!(s.config().unwrap().rules, all);
     s.window.close();
     gui.window.close();
+    Ok(())
+}
+
+fn wait_for_sign_in<T: Send + 'static>(
+    dlg: &gtk::Window, msg: &gtk::Label, cancel: thurn_core::oauth::Cancellation,
+    finish: impl FnOnce() -> Result<T, String> + Send + 'static, signed_in: impl FnOnce(T) + 'static,
+) {
+    let (window, label) = (dlg.downgrade(), msg.downgrade());
+    let job = crate::jobs::run("sign-in", finish, move |result| {
+        let Some(dlg) = window.upgrade().filter(|d| d.is_mapped()) else { return };
+        match result {
+            Ok(value) => { dlg.close(); signed_in(value); }
+            Err(e) => if let Some(msg) = label.upgrade() { msg.set_text(&e); },
+        }
+    });
+    dlg.connect_unmap(move |_| { cancel.cancel(); job.abort(); });
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn sign_in_cancel_discards_result() {
+    use crate::live::tests::wait;
+    gtk::init().unwrap();
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let open = || {
+        let dlg = gtk::Window::new();
+        let label = gtk::Label::new(None);
+        dlg.set_child(Some(&label));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let calls = calls.clone();
+        let cancel = thurn_core::oauth::Cancellation::default();
+        wait_for_sign_in(&dlg, &label, cancel.clone(), move || rx.recv().unwrap(), move |_| calls.set(calls.get()+1));
+        dlg.present();
+        wait(|| dlg.is_mapped());
+        (dlg, label, tx, cancel)
+    };
+    let (first, _, old, cancel) = open();
+    first.close();
+    assert!(cancel.is_cancelled());
+    let (second, label, next, _) = open();
+    let _ = old.send(Ok(()));
+    next.send(Err("HTTP 500".into())).unwrap();
+    wait(|| label.text() == "HTTP 500");
+    glib::MainContext::default().block_on(glib::timeout_future(std::time::Duration::from_millis(200)));
+    assert_eq!(calls.get(), 0);
+    assert!(second.is_mapped());
+    second.close();
+    let (third, _, retry, _) = open();
+    retry.send(Ok(())).unwrap();
+    wait(|| calls.get() == 1);
+    assert!(!third.is_mapped());
+}
+
+#[test]
+#[ignore = "requires isolated GTK and an empty temporary THURN_HOME"]
+fn loopback_sign_in_error_and_no_answer() -> anyhow::Result<()> {
+    use crate::live::tests::wait;
+    use std::io::Write;
+    use thurn_core::{oauth, secrets, Paths, config::Config};
+    gtk::init()?;
+    let paths = Paths::discover()?;
+    let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+    assert!(home.is_absolute() && home.read_dir()?.next().is_none() && paths.data_dir.starts_with(&home));
+    secrets::open_vault(&paths, secrets::MasterPassword::new("temporary vault".into()), true)?;
+    std::fs::write(&paths.config_file, r#"[[account]]
+name="test"
+imap={host="outlook.office365.com",user="user@example.org"}
+identity=[{address="user@example.org"}]
+auth={method="oauth2",provider="microsoft",client_id="fixture"}
+"#)?;
+    let cfg = Config::existing(&paths.config_file)?;
+    for respond in [true, false] {
+        let account = cfg.accounts[0].clone();
+        let sign = oauth::begin(&account, false, &cfg)?;
+        let state = sign.url.split("state=").nth(1).unwrap().split('&').next().unwrap().to_owned();
+        let host = sign.redirect().trim_start_matches("http://").trim_end_matches('/').to_owned();
+        let cancel = sign.cancellation();
+        let dlg = gtk::Window::new();
+        let label = gtk::Label::new(None);
+        dlg.set_child(Some(&label));
+        let paths = paths.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready = started.clone();
+        wait_for_sign_in(&dlg, &label, cancel.clone(), move || {
+            ready.store(true, std::sync::atomic::Ordering::Release);
+            let result = oauth::finish(&account, &paths, sign, None).map_err(|e| format!("{e:#}"));
+            tx.send(result.clone()).unwrap();
+            result
+        }, |_| panic!("unexpected sign-in"));
+        dlg.present();
+        wait(|| dlg.is_mapped() && started.load(std::sync::atomic::Ordering::Acquire));
+        if respond {
+            let mut peer = std::net::TcpStream::connect(&host)?;
+            write!(peer, "GET /?error=access_denied&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
+            wait(|| label.text().contains("access_denied"));
+        }
+        dlg.close();
+        wait(|| cancel.is_cancelled());
+        let err = rx.recv_timeout(std::time::Duration::from_secs(3))?.unwrap_err();
+        assert!(err.contains(if respond { "access_denied" } else { "cancelled" }), "{err}");
+    }
     Ok(())
 }

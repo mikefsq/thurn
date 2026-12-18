@@ -26,7 +26,7 @@ impl ArchiveTransfer<'_> {
     pub async fn transfer(&self, row: &Row) -> Result<()> {
         ensure!(row.folder_id != self.destination.id, "Message is already in the destination folder");
         let s = self.store;
-        let cfg = Config::load_for_setup(&self.paths.config_file)?;
+        let cfg = Config::existing(&self.paths.config_file)?;
         let loc = s.location(row.id)?.context("Source message disappeared")?;
         self.check_source(row, &loc)?;
         let source = cfg.local.iter().find(|a| a.name == loc.account);
@@ -40,7 +40,7 @@ impl ArchiveTransfer<'_> {
         for local in locals {
             locks.push(self.lock(local).await?);
         }
-        let current = Config::load_for_setup(&self.paths.config_file)?;
+        let current = Config::existing(&self.paths.config_file)?;
         ensure!(
             current.local.contains(self.archive)
                 && source.is_none_or(|l| current.local.contains(l)),
@@ -315,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn archive_copy_rechecks_source_after_fetch() -> Result<()> {
-        let (temp, ctx, mut store, inbox, _, _) = fixture();
+        let (temp, ctx, store, inbox, _, _) = fixture();
         let cfg = accounts::create_local(&ctx.paths, "Disk", &temp.path().join("Disk"))?;
         let archive = &cfg.local[0];
         store.scan_local(archive)?;
@@ -329,7 +329,7 @@ mod tests {
         let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         server.message = raw.to_vec();
         server.gate = Some(gate.clone());
-        let mut other = Store::open(&ctx.paths)?;
+        let other = Store::open(&ctx.paths)?;
         let replace = async {
             gate.wait().await;
             other.delete_uids(inbox, &[7]).unwrap();
@@ -344,7 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn partial_mail_is_archived_in_full_and_a_failed_move_can_be_retried() -> Result<()> {
-        let (temp, ctx, mut store, inbox, _, _) = fixture();
+        let (temp, ctx, store, inbox, _, _) = fixture();
         let cfg = accounts::create_local(&ctx.paths, "Disk", &temp.path().join("Disk"))?;
         let archive = &cfg.local[0];
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn delivery_is_indexed_after_restart_even_with_an_unchanged_timestamp() -> Result<()> {
-        let (temp, ctx, mut store, inbox, _, _) = fixture();
+        let (temp, ctx, store, inbox, _, _) = fixture();
         let cfg = accounts::create_local(&ctx.paths, "Disk", &temp.path().join("Disk"))?;
         let archive = &cfg.local[0];
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3000);

@@ -91,6 +91,10 @@ jobs:
           exec > >(tee "$RUNNER_TEMP/security-tests.log") 2>&1
           git rev-parse HEAD
           pkg-config --modversion webkitgtk-6.0 gtk4 gpgme
+          # One-result GTK jobs must wake the main loop, never poll for completion.
+          if grep -rnE '\.try_recv\(' crates/thurn-gui/src --include='*.rs' | grep -vE 'self\.rx\.try_recv|/jobs.rs:|// test-only receiver'; then
+            exit 1
+          fi
           cargo test --workspace --locked
           python3 -I scripts/e2e_graph_mail.py
           # The WebKit network probe listens on the proxy port 9.
