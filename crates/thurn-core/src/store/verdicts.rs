@@ -265,7 +265,41 @@ impl Store {
         }, version)))
     }
 
-    /// Messages with a local copy but no checks yet: (id, sender, date), newest first.
+    /// Keep warnings visible until the background checker replaces them.
+    /// Only v2 generated false conflicts for supplemental fields. Scan the
+    /// checks table once, without opening every file in the Maildir.
+    pub(crate) fn queue_auth_conflicts(&self) -> Result<()> {
+        let queued: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key='auth_v2_conflicts_queued')", [], |r| r.get(0))?;
+        if queued { return Ok(()); }
+        self.transaction(|s| {
+            s.db.execute(
+                "INSERT OR IGNORE INTO pending_checks(message,date)
+                 SELECT c.message,m.date FROM checks c CROSS JOIN messages m ON m.id=c.message
+                 WHERE c.auth_version=2 AND instr(c.findings,?1)>0 AND m.body_state IN (1,3)",
+                [crate::checks::AUTH_CONFLICT])?;
+            s.db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('auth_v2_conflicts_queued',1)", [])?;
+            Ok(())
+        })
+    }
+
+    /// Gmail can also label a submitted message Inbox or All Mail. A shared
+    /// Message-ID alone does not prove it is the copy in this account's Sent.
+    pub(crate) fn has_sent_copy(&self, id: i64) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m JOIN folders f ON f.id=m.folder_id
+             JOIN messages copy ON copy.sha256=m.sha256
+             JOIN folders sent ON sent.id=copy.folder_id AND sent.account=f.account
+             WHERE m.id=?1 AND m.sha256<>'' AND sent.special='sent')", [id], |r| r.get(0))?)
+    }
+
+    /// A missing file should neither erase an existing warning nor stall the queue.
+    pub(crate) fn skip_missing_check(&self, id: i64) -> Result<()> {
+        self.db.execute("DELETE FROM pending_checks WHERE message=?1", [id])?;
+        Ok(())
+    }
+
+    /// Messages awaiting checks: (id, sender, date), newest first.
     pub fn unchecked(&self, limit: usize) -> Result<Vec<(i64, String, i64)>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT q.message, m.sender_addr, q.date FROM pending_checks q

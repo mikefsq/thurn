@@ -229,7 +229,7 @@ fn cached_authentication_is_refreshed_once_on_access() -> Result<()> {
     let id = store.ids_for_uids(folder, &[1])?[0];
     store.save_checks(id, &Default::default())?;
     let cfg = toml::from_str("")?;
-    for version in [0, 1] {
+    for version in [0, 1, 2] {
         store.db.execute("UPDATE checks SET auth_version=?1, level=0", [version])?;
         let report = crate::checks::cached(&store, &cfg, id, || Ok(crate::checks::Report { level: 2, ..Default::default() }))?;
         assert_eq!(report.unwrap().level, 2);
@@ -342,4 +342,74 @@ fn check_results_are_stored_and_reused() {
     s.save_filtered(id, Some(("S", 0.99)), None).unwrap();
     assert!(s.load_checks(id).unwrap().is_none());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn old_conflicts_are_rechecked_for_unopened_rows() -> Result<()> {
+    use crate::checks;
+    let (_dir, mut store, folder) = followup_store()?;
+    let cfg = toml::from_str(r#"
+        [[account]]
+        name="a"
+        [[account.identity]]
+        address="me@example.org"
+        [account.imap]
+        host="imap.fastmail.com"
+        user="me@example.org"
+        [account.auth]
+        method="password"
+        password="unused"
+    "#)?;
+    let raw = b"Authentication-Results: mx.messagingengine.com; bimi=none\r\nAuthentication-Results: mx.messagingengine.com; dmarc=pass header.from=bank.example\r\nFrom: alice@bank.example\r\nSubject: test\r\n\r\nhello";
+    for uid in 1..=3 {
+        add(&mut store, folder, uid, raw, SEEN);
+    }
+    let ids = store.ids_for_uids(folder, &[1,2,3])?;
+    for (id, version, finding) in [(ids[0], 2, checks::AUTH_CONFLICT), (ids[1], 3, checks::AUTH_CONFLICT), (ids[2], 2, "other")] {
+        store.db.execute("INSERT INTO checks(message,level,findings,auth_version) VALUES (?1,2,?2,?3)",
+            params![id,format!("2\t{finding}"),version])?;
+    }
+    assert!(store.unchecked(10)?.is_empty());
+    assert_eq!(store.load_checks(ids[0])?.unwrap().level, 2);
+    assert_eq!(checks::backfill(&store, &cfg, &Default::default(), 10)?, 1);
+    let report = store.load_checks(ids[0])?.unwrap();
+    assert!(!report.needs_dmarc_notice() && report.level < 2, "{report:?}");
+    assert!(report.findings.iter().any(|f| f.text.contains("DMARC pass")));
+    assert_eq!(checks::backfill(&store, &cfg, &Default::default(), 10)?, 0);
+    Ok(())
+}
+
+#[test]
+fn unsigned_google_mail_needs_an_identical_sent_copy_in_this_account() -> Result<()> {
+    use crate::checks;
+    let (_dir, mut store, folder) = followup_store()?;
+    let cfg: crate::config::Config = toml::from_str(r#"
+        [[account]]
+        name="a"
+        [[account.identity]]
+        address="me@example.org"
+        [account.imap]
+        host="imap.gmail.com"
+        user="me@example.org"
+        [account.auth]
+        method="password"
+        password="unused"
+    "#)?;
+    let account = &cfg.accounts[0];
+    let other = store.upsert_folder("b", "Sent", Some("/"), Some("sent"), true)?;
+    let sent = store.upsert_folder("a", "Sent", Some("/"), Some("sent"), true)?;
+    let raw = b"From: me@example.org\r\nMessage-ID: <test@example.org>\r\n\r\nbody";
+    let parsed = mail_parser::MessageParser::default().parse_headers(&raw[..]).unwrap();
+    add(&mut store, folder, 1, raw, SEEN);
+    let id = store.ids_for_uids(folder, &[1])?[0];
+    add(&mut store, other, 1, raw, SEEN);
+    add(&mut store, sent, 1, &[&raw[..], b" changed"].concat(), SEEN);
+    assert!(!checks::internal_delivery(&store, id, account, &parsed));
+    add(&mut store, sent, 2, raw, SEEN);
+    assert!(checks::internal_delivery(&store, id, account, &parsed));
+    assert!(checks::verified_sender(&parsed, &checks::trust_for(account)).is_none());
+    let fail = [b"Authentication-Results: mx.google.com; dmarc=fail\r\n".as_slice(), raw].concat();
+    let parsed = mail_parser::MessageParser::default().parse_headers(&fail[..]).unwrap();
+    assert!(!checks::internal_delivery(&store, id, account, &parsed));
+    Ok(())
 }

@@ -179,7 +179,7 @@ impl Request {
         // the checks came from a cached report created by an older version.
         let missing_dmarc = checks.as_ref().map_or(true, |r| r.needs_dmarc_notice())
             && !self.cfg.account(&self.account).is_ok_and(|account| {
-                let internal = |m: &mail_parser::Message| checks::internal_exchange_delivery(account, m);
+                let internal = |m: &mail_parser::Message| checks::internal_delivery(&store, self.row.id, account, m);
                 if opened.display.is_some() {
                     parser.parse_headers(raw).as_ref().is_some_and(internal)
                 } else {

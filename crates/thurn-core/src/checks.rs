@@ -288,35 +288,51 @@ fn parse_ar(v: &str) -> (Option<String>, Vec<AuthResult>) {
         let head = f.split_whitespace().next().unwrap_or("");
         if !head.contains('=') {
             id = Some(head.to_ascii_lowercase());
-            // "id; ..." or "id method=result"
+            // The authserv-id may include a numeric version before ';'.
+            // Also accept servers that omit this first separator.
             let rest = f[head.len()..].trim();
-            first = (!rest.is_empty()).then_some(rest);
+            first = (!rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest);
         }
     }
     for p in first.into_iter().chain(parts) {
         let mut words = p.split_whitespace();
-        let Some((method, result)) = words.next().and_then(|w| w.split_once('=')) else { continue };
+        // "none" and malformed clauses cannot be discarded as auxiliary results.
+        let Some((method, result)) = words.next().and_then(|w| w.split_once('=')) else { return (id, vec![]) };
         let props = words.filter_map(|w| w.split_once('=')).map(|(k, v)| (k.to_ascii_lowercase(), v.trim_matches('"').to_ascii_lowercase())).collect();
         out.push((method.to_ascii_lowercase(), result.to_ascii_lowercase(), props));
     }
     (id, out)
 }
 
-/// Keep each header independent. Exchange owns only the first header, even
-/// when it is malformed or names another server.
+/// Only the receiving hop can vouch for the sender. Stay in its contiguous
+/// block, even if an older hop used the same provider. Never pool properties
+/// across fields. Exchange owns only the first field, including a malformed one.
 fn verdicts<'a>(msg: &'a mail_parser::Message, trust: &'a Trust, about: About<'a>) -> impl Iterator<Item = Verdict> + 'a {
     let limit = if matches!(trust, Trust::Exchange) { 1 } else { usize::MAX };
-    msg.headers().iter().filter(|h| h.name().eq_ignore_ascii_case("Authentication-Results"))
-        .take(limit).filter_map(move |h| {
+    let mut server = None;
+    msg.headers().iter()
+        .skip_while(|h| !h.name().eq_ignore_ascii_case("Authentication-Results"))
+        .take_while(|h| h.name().eq_ignore_ascii_case("Authentication-Results"))
+        .take(limit)
+        .map_while(move |h| {
             let HeaderValue::Text(v) = h.value() else { return None };
             let (id, results) = parse_ar(v);
-            let ours = match (trust, id.as_deref()) {
-                (Trust::Server(suffix), Some(id)) => id == suffix || id.ends_with(&format!(".{suffix}")),
-                (Trust::Exchange, None | Some("mx.microsoft.com")) => true,
-                _ => false,
-            };
-            ours.then(|| verdict(&results, about))
+            match (trust, id.as_deref()) {
+                (Trust::Server(suffix), Some(id)) if id == suffix || id.ends_with(&format!(".{suffix}")) => {
+                    if server.get_or_insert_with(|| id.to_owned()) != id { return None; }
+                }
+                (Trust::Exchange, None | Some("mx.microsoft.com")) => {}
+                _ => return None,
+            }
+            Some(results)
         })
+        // Fastmail splits reputation, logo and ARC checks into separate
+        // fields. They say nothing about From. An explicit "none", malformed
+        // field or inconclusive sender check must still block authorization.
+        .filter(|results| results.is_empty() || !results.iter().all(|(method, _, _)|
+            matches!(method.as_str(), "x-csa" | "x-me-sender" | "x-ptr" | "bimi" | "arc" | "iprev"
+                | "x-arc-dkim" | "x-arc-dmarc" | "x-arc-spf")))
+        .map(move |results| verdict(&results, about))
 }
 
 /// What the account's own server said about a message's From domain.
@@ -358,7 +374,7 @@ fn exact_domain(d: &str) -> String {
 impl About<'_> {
     fn names(self, d: &str) -> bool {
         match self {
-            About::Site(from_site) => site(d.trim_start_matches('@')) == from_site,
+            About::Site(from_site) => site(&exact_domain(d)) == from_site,
             About::Exact(from) => exact_domain(d) == exact_domain(from),
         }
     }
@@ -369,7 +385,10 @@ fn verdict(results: &[AuthResult], about: About) -> Verdict {
     let dmarc = get("dmarc").map(|(_, r, _)| r.as_str()).next();
     let compauth = get("compauth").map(|(_, r, _)| r.as_str()).next();
     let aligned = |props: &HashMap<String, String>, key: &str| props.get(key).is_some_and(|d| about.names(d));
-    let dkim_ok = get("dkim").any(|(_, r, p)| r == "pass" && aligned(p, "header.d"));
+    // Gmail often reports only the signing identity. Its domain can be a
+    // subdomain of the signer, so never use it for automatic actions.
+    let dkim_ok = get("dkim").any(|(_, r, p)| r == "pass" && (aligned(p, "header.d")
+        || (matches!(about, About::Site(_)) && !p.contains_key("header.d") && aligned(p, "header.i"))));
     let spf_ok = get("spf").any(|(_, r, p)| r == "pass" && (aligned(p, "smtp.mailfrom") || aligned(p, "smtp.mail")));
     // An unnamed DMARC domain is sufficient for display only. A different domain cannot
     // authenticate this sender.
@@ -402,6 +421,20 @@ pub fn verified_sender(msg: &mail_parser::Message, trust: &Trust) -> Option<Stri
         }
     }
     confirmed.then_some(address)
+}
+
+/// Display only. A matching domain or a Google trace header alone cannot
+/// distinguish a local submission from an unverified incoming message.
+pub fn internal_delivery(store: &crate::store::Store, id: i64, account: &Account, msg: &mail_parser::Message) -> bool {
+    match trust_for(account) {
+        Trust::Exchange => internal_exchange_delivery(account, msg),
+        Trust::Server(server) if server == "mx.google.com" => {
+            msg.header("Authentication-Results").is_none()
+                && message_sender(msg).is_some_and(|addr| account.is_me(&addr) || account.user().eq_ignore_ascii_case(&addr))
+                && store.has_sent_copy(id).unwrap_or(false)
+        }
+        _ => false,
+    }
 }
 
 /// Exchange can deliver mail within the organization without running DMARC.
@@ -441,7 +474,20 @@ pub(crate) fn message_sender(msg: &mail_parser::Message) -> Option<String> {
 
 fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, out: &mut Vec<Finding>) {
     let mut checks = verdicts(msg, trust, About::Site(from_site));
-    let Some(verdict) = checks.next() else { return };
+    let Some(first) = checks.next() else { return };
+    // Complementary passes can be split across fields. Prefer DMARC when
+    // they agree, but retain the receiver's first verdict on a conflict.
+    let outcome = |v| match v { Verdict::Failed => -1, Verdict::Unconfirmed => 0, _ => 1 };
+    let mut verdict = first;
+    let mut conflict = false;
+    for other in checks {
+        if outcome(other) != outcome(first) {
+            conflict = true;
+            verdict = first;
+            break;
+        }
+        if other == Verdict::Dmarc { verdict = other; }
+    }
     out.push(match verdict {
         Verdict::Dmarc => found(0, format!("{DMARC_PASS}{from_site})")),
         Verdict::Failed => {
@@ -452,8 +498,8 @@ fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, ou
         Verdict::Spf => found(0, format!("Sent from a server {from_site} allows (SPF)")),
         Verdict::Unconfirmed => found(1, format!("{UNCONFIRMED}{from_site}")),
     });
-    if checks.any(|other| other != verdict) {
-        out.push(found(2, "Your server reported conflicting authentication results.".into()));
+    if conflict {
+        out.push(found(2, AUTH_CONFLICT.into()));
     }
     if matches!(trust, Trust::Exchange)
         && let Some(scl) = msg.header("X-MS-Exchange-Organization-SCL").and_then(|v| v.as_text()).and_then(|t| t.trim().parse::<i32>().ok())
@@ -677,10 +723,11 @@ pub fn get(store: &crate::store::Store, cfg: &crate::config::Config, history: &H
     }
 }
 
-pub(crate) const AUTH_VERSION: i64 = 2;
+pub(crate) const AUTH_VERSION: i64 = 3;
+pub(crate) const AUTH_CONFLICT: &str = "Your server reported conflicting authentication results.";
 
-/// Old reports may have merged authentication headers. Refresh on access
-/// without queuing a mailbox-wide backfill.
+/// Refresh older authentication rules on access. The background checker
+/// also revisits cached conflicts so unopened rows lose stale warnings.
 pub fn cached(
     store: &crate::store::Store,
     cfg: &crate::config::Config,
@@ -743,15 +790,16 @@ pub fn evaluate_parsed(store: &crate::store::Store, cfg: &crate::config::Config,
     Ok(report)
 }
 
-/// Check up to `limit` messages that have a local copy but no result yet,
+/// Check up to `limit` local messages with missing or stale results,
 /// newest first. Returns how many were done.
 pub fn backfill(store: &crate::store::Store, cfg: &crate::config::Config, history: &History, limit: usize) -> anyhow::Result<usize> {
+    store.queue_auth_conflicts()?;
     let todo = store.unchecked(limit)?;
     for (id, _, _) in &todo {
         if let Some(raw) = store.load_body(*id)? {
             run(store, cfg, history, *id, &raw)?;
         } else {
-            store.save_checks(*id, &Report::default())?;  // Stop retrying if the local message has disappeared.
+            store.skip_missing_check(*id)?;
         }
     }
     Ok(todo.len())
@@ -891,6 +939,60 @@ mod tests {
             let r = check(&mail(first, second), &trust, &History::default(), seen(3));
             assert!(r.findings[0].text.starts_with(expected));
             assert!(r.findings.iter().any(|f| f.text.contains("conflicting authentication results")));
+        }
+    }
+
+    #[test]
+    fn fastmail_separates_sender_checks_from_arc_and_reputation() {
+        let trust = Trust::Server("messagingengine.com".into());
+        let mx = "Authentication-Results: mx1.messagingengine.com;";
+        let pass = "dkim2=none; dkim=pass header.d=bank.example;\r\n dmarc=pass header.from=bank.example; spf=fail";
+        let aux = format!("{mx} x-csa=none; x-me-sender=none; x-ptr=pass\r\n{mx} bimi=none\r\n{mx} arc=pass (i=1);\r\n x-arc-dkim=pass; x-arc-dmarc=pass header.from=bank.example; x-arc-spf=pass");
+        let mail = |headers: &str| msg(&format!("{headers}\r\nFrom: Alice <alice@bank.example>"));
+        let verify = |raw: &[u8]| verified_sender(&MessageParser::default().parse(raw).unwrap(), &trust);
+        let report = |raw: &[u8]| check(raw, &trust, &History::default(), seen(3));
+        let direct = mail(&format!("{aux}\r\n{mx} {pass}"));
+        assert_eq!(verify(&direct).as_deref(), Some("alice@bank.example"));
+        assert_eq!(report(&direct).level, 0);
+        assert!(!report(&direct).needs_dmarc_notice());
+        assert_eq!(verify(&mail(&aux)), None);
+        assert!(report(&mail(&aux)).needs_dmarc_notice());
+
+        let fail = "dmarc=fail header.from=bank.example";
+        for previous in [mx, "Authentication-Results: mx.google.com;"] {
+            let relay = "Received: from relay.example by mx1.messagingengine.com";
+            let forwarded = mail(&format!("{aux}\r\n{mx} {pass}\r\n{relay}\r\n{previous} {fail}"));
+            assert_eq!(report(&forwarded).level, 0);
+            assert!(verify(&forwarded).is_some());
+            let bad = mail(&format!("{aux}\r\n{mx} {fail}\r\n{relay}\r\n{previous} {pass}"));
+            assert_eq!(report(&bad).level, 3);
+            assert_eq!(verify(&bad), None);
+            assert_eq!(verify(&mail(&format!("{aux}\r\n{relay}\r\n{previous} {pass}"))), None);
+        }
+        for other in ["mx2.messagingengine.com", "mx.google.com"] {
+            let raw = mail(&format!("{aux}\r\nAuthentication-Results: {other}; {pass}"));
+            assert_eq!(verify(&raw), None);
+        }
+        let raw = mail(&format!("{mx} dkim=pass header.d=bank.example\r\n{mx} {pass}"));
+        assert_eq!(report(&raw).level, 0);
+        assert!(!report(&raw).needs_dmarc_notice());
+        assert!(verify(&raw).is_some());
+        assert_eq!(verify(&mail(&format!("{mx} arc=pass; none\r\n{mx} {pass}"))), None);
+    }
+
+    #[test]
+    fn gmail_signing_identity_is_only_a_display_hint() {
+        let trust = Trust::Server("mx.google.com".into());
+        for (result, expected, verified) in [
+            ("dkim=pass header.i=@bank.example", "Signed by", false),
+            ("dkim=pass header.i=jane@bank.example header.d=other.example", UNCONFIRMED, false),
+            ("spf=pass smtp.mailfrom=bounce@bank.example", "Sent from", true),
+            ("dkim=pass header.i=@bank.example; dmarc=fail header.from=bank.example", DMARC_FAILURE, false),
+        ] {
+            let raw = msg(&format!("Authentication-Results: mx.google.com; {result}\r\nFrom: Jane <jane@bank.example>"));
+            let report = check(&raw, &trust, &History::default(), seen(3));
+            assert!(report.findings[0].text.starts_with(expected), "{report:?}");
+            assert_eq!(verified_sender(&MessageParser::default().parse(&raw[..]).unwrap(), &trust).is_some(), verified);
         }
     }
 
