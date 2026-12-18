@@ -57,7 +57,7 @@ calendars and contacts through CalDAV, CardDAV, or Microsoft Graph.
 View events by day, week, month, or year. The reader blocks
 remote content and shows link destinations. Sign and encrypt messages
 with OpenPGP or S/MIME."""
-depends = "$auto, ca-certificates"
+depends = "$auto, ca-certificates, libgpgme11t64 (>= 1.24.2) | libgpgme45 (>= 2.0.0), libgtk-4-1 (>= 4.12), libwebkitgtk-6.0-4 (>= 2.54.3), bubblewrap, xdg-dbus-proxy"
 recommends = "gnupg, gpgsm, hunspell-en-us | hunspell-dictionary"
 suggests = "thurn-cli"
 assets = [

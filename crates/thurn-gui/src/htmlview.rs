@@ -28,8 +28,7 @@ pub struct HtmlView {
     pub widget: gtk::Box,
     pending: Rc<RefCell<Option<PendingPage>>>,
     current: RefCell<Option<webkit6::WebView>>,
-    settings: webkit6::Settings,
-    session: webkit6::NetworkSession,
+    parts: Option<(webkit6::Settings, webkit6::NetworkSession)>,
     on_link: OnLink,
     on_hover: OnHover,
     on_count: CountFn,
@@ -60,13 +59,11 @@ impl HtmlView {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.set_vexpand(true);
         widget.set_hexpand(true);
-        let (settings, session) = locked_parts();
         let h = Self {
             widget,
             pending: Default::default(),
             current: RefCell::new(None),
-            settings,
-            session,
+            parts: crate::html_enabled().then(locked_parts),
             on_link,
             on_hover,
             on_count: Default::default(),
@@ -75,7 +72,7 @@ impl HtmlView {
             style: Default::default(),
             page: Default::default(),
         };
-        h.fresh_view();  // Provide a widget for GTK measurement before the first message loads.
+        if h.parts.is_some() { h.fresh_view(); }
         h
     }
 
@@ -98,8 +95,9 @@ impl HtmlView {
     }
 
     fn fresh_view(&self) -> webkit6::WebView {
-        self.settings.set_enable_smooth_scrolling(SMOOTH.with(Cell::get));
-        let view = web_view(&self.settings, &self.session);
+        let (settings, session) = self.parts.as_ref().expect("WebKit sandbox required");
+        settings.set_enable_smooth_scrolling(SMOOTH.with(Cell::get));
+        let view = web_view(settings, session);
         view.set_vexpand(true);
         view.set_hexpand(true);
         // Place the link panel at the click position.
@@ -256,7 +254,7 @@ impl HtmlView {
 
     /// Measure the scroll distance in body-text lines. Negative values scroll up.
     pub fn scroll_lines(&self, n: f64) {
-        scroll_by_lines(&self.view(), n);
+        if let Some(view) = self.current.borrow().as_ref() { scroll_by_lines(view, n); }
     }
 
     pub fn set_zoom(&self, z: f64) {
@@ -268,7 +266,7 @@ impl HtmlView {
 
     /// Report the match count asynchronously through `done`.
     pub fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
-        let Some(fc) = self.view().find_controller() else { return };
+        let Some(fc) = self.current.borrow().as_ref().and_then(|view| view.find_controller()) else { return done(0) };
         if text.is_empty() {
             fc.search_finish();
             done(0);
@@ -281,7 +279,7 @@ impl HtmlView {
     }
 
     pub fn find_again(&self, forward: bool) {
-        if let Some(fc) = self.view().find_controller() {
+        if let Some(fc) = self.current.borrow().as_ref().and_then(|view| view.find_controller()) {
             if forward { fc.search_next() } else { fc.search_previous() }
         }
     }
@@ -326,7 +324,8 @@ impl HtmlView {
 
     /// Return the selection for quoting in a reply. A blank selection yields None.
     pub fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
-        self.view().evaluate_javascript("window.getSelection().toString()", None, None, None::<&gtk::gio::Cancellable>, move |r| {
+        let Some(view) = self.current.borrow().clone() else { return done(None) };
+        view.evaluate_javascript("window.getSelection().toString()", None, None, None::<&gtk::gio::Cancellable>, move |r| {
             let text = r.ok().filter(|v| v.is_string()).map(|v| v.to_str().to_string()).filter(|s| !s.trim().is_empty());
             done(text);
         });

@@ -336,6 +336,21 @@ fn verdict(result: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_paths_are_shell_arguments() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["$(touch MARKER)", "`touch MARKER`", r#""; touch MARKER; ""#] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"test")?;
+            let mut cmd = Command::new("sh");
+            cmd.current_dir(dir.path()).args(["-c", r#"test -f "$1" && printf '%s: OK\n' "$1""#, "scanner"]);
+            assert_eq!(scan_once(&mut cmd, &path)?, None);
+            assert!(!dir.path().join("MARKER").exists());
+        }
+        Ok(())
+    }
+
     #[test]
     #[cfg(unix)]
     fn batch_file_list_checks_every_verdict() -> Result<()> {

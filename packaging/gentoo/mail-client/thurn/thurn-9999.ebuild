@@ -25,12 +25,12 @@ IUSE="+webkit"
 DEPEND="
 	>=gui-libs/gtk-4.12:4
 	>=dev-libs/glib-2.74:2
-	app-crypt/gpgme:=
+	>=app-crypt/gpgme-1.24.2:=
 	dev-libs/libical:=
 	x11-libs/cairo
 	x11-libs/gdk-pixbuf:2
 	x11-libs/pango
-	webkit? ( net-libs/webkit-gtk:6 )
+	webkit? ( >=net-libs/webkit-gtk-2.54.3:6[seccomp] )
 "
 RDEPEND="${DEPEND}
 	app-crypt/gnupg

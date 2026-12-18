@@ -252,10 +252,7 @@ fn clean(html: &str, inline: &[(String, String, Vec<u8>)], keep_links: bool, kee
                     Some(Cow::Borrowed(value))
                 }
             }
-            "href" => {
-                let v = value.trim().to_ascii_lowercase();
-                (keep_links && (v.starts_with("http://") || v.starts_with("https://") || v.starts_with("mailto:"))).then_some(Cow::Borrowed(value))
-            }
+            "href" => (keep_links && allowed_link(value)).then_some(Cow::Borrowed(value)),
             "src" if !value.trim().to_ascii_lowercase().starts_with("data:") => None,
             _ => Some(Cow::Borrowed(value)),
         })
@@ -280,6 +277,11 @@ fn placeholder(w: u32, h: u32, host: &str) -> String {
     format!("data:image/svg+xml,{}", svg.replace(' ', "%20").replace('"', "%22").replace('#', "%23"))
 }
 
+fn allowed_link(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    v.starts_with("http://") || v.starts_with("https://") || v.starts_with("mailto:")
+}
+
 fn rewrite(html: &str, cids: &HashMap<String, String>, disable_links: bool, keep_layout: bool) -> Result<String, lol_html::errors::RewritingError> {
     use lol_html::html_content::ContentType;
     use lol_html::{RewriteStrSettings, element, rewrite_str};
@@ -293,7 +295,7 @@ fn rewrite(html: &str, cids: &HashMap<String, String>, disable_links: bool, keep
                     }
                     let href = el.get_attribute("href").unwrap_or_default();
                     el.remove_attribute("href");
-                    if !href.trim().is_empty() && !href.starts_with('#') {
+                    if allowed_link(&href) {
                         n.set(n.get() + 1);
                         let info = crate::links::inspect(n.get(), "", &href);
                         let shown = if info.target != href.trim() { format!("{} → {}", href.trim(), info.target) } else { info.target.clone() };
@@ -360,6 +362,22 @@ fn rewrite(html: &str, cids: &HashMap<String, String>, disable_links: bool, keep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_html_cannot_run_scripts() {
+        let html = r#"<meta http-equiv="refresh" content="0;url=https://tracker.invalid/">
+            <p>Readable</p><script>document.title='bad'</script>
+            <img src="https://tracker.invalid/i" onerror="document.title='bad'">
+            <iframe src="https://tracker.invalid/frame"></iframe>
+            <a href="javascript:alert(1)" onclick="alert(2)">Link</a>"#;
+        for page in [for_viewer(html, &[]), for_clean(html, &[], ""), sanitize(html, "", &[])] {
+            let page = page.to_ascii_lowercase();
+            assert!(page.contains("readable") && page.contains("default-src 'none'"));
+            for bad in ["<script", "onerror", "onclick", "javascript:", "<iframe", "refresh", "//tracker.invalid"] {
+                assert!(!page.contains(bad), "retained {bad} in {page}");
+            }
+        }
+    }
 
     #[test]
     fn viewer_keeps_web_links_only() {

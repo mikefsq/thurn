@@ -18,6 +18,12 @@ pub use revoke::notice as sign_out_notice;
 pub(crate) mod store_key;
 pub use store_key::migrate;
 
+/// Tokens must not be printable by diagnostic logging.
+/// ```compile_fail,E0277
+/// fn token_cannot_be_debug_printed(token: &thurn_core::oauth::Token) {
+///     let _ = format!("{token:?}");
+/// }
+/// ```
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Token {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -886,6 +892,7 @@ client_secret="test-secret"
     fn check_browser_callback(config: &crate::config::Config, expected_id: &str, expected_secret: Option<&str>) {
         let acct = &config.accounts[0];
         let sign = begin(acct, false, config).unwrap();
+        check_authorization(config, &sign, expected_secret);
         assert!(!sign.paste);
         let addr = sign.listener.as_ref().unwrap().local_addr().unwrap();
         assert!(addr.ip().is_loopback() && addr.port() != 0);
@@ -903,8 +910,11 @@ client_secret="test-secret"
         write!(browser, "GET /?code=sample&state={} HTTP/1.1\r\nHost: {host}:{}\r\n\r\n", sign.state, addr.port()).unwrap();
         let token = exchange_with_config(acct, cfg, sign, None).unwrap();
         assert_eq!(token.bearer(), "access");
-        let (_, body) = server.join().unwrap();
+        assert!(std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_err());
+        let (mime, body) = server.join().unwrap();
+        assert_eq!(mime, "application/x-www-form-urlencoded");
         let form: std::collections::HashMap<_, _> = form_urlencoded::parse(body.as_bytes()).collect();
+        assert_eq!(form["grant_type"], "authorization_code");
         assert_eq!(form["redirect_uri"], redirect);
         assert_eq!(form["code"], "sample");
         assert_eq!(form.get("client_secret").map(|v| v.as_ref()), expected_secret);
@@ -974,6 +984,34 @@ provider="google"
     assert!(custom.client_secret.is_none());
 }
 
+#[cfg(test)]
+fn check_authorization(cfg: &crate::config::Config, sign: &SignIn, secret: Option<&str>) {
+    let url = reqwest::Url::parse(&sign.url).unwrap();
+    assert_eq!(url.scheme(), "https");
+    assert!(url.fragment().is_none() && url.username().is_empty() && url.password().is_none());
+    assert_eq!(sign.listener.as_ref().unwrap().local_addr().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
+    for (key, value) in url.query_pairs() {
+        assert!(matches!(&*key, "client_id" | "response_type" | "redirect_uri" | "scope" | "code_challenge"
+            | "code_challenge_method" | "state" | "login_hint" | "prompt" | "access_type" | "resource"));
+        assert!(!value.contains(&sign.verifier));
+        assert!(!secret.is_some_and(|s| value.contains(s)));
+    }
+    let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(params["response_type"], "code");
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(params["code_challenge"].len(), 43);
+    assert_eq!(params["code_challenge"], URL_SAFE_NO_PAD.encode(Sha256::digest(sign.verifier.as_bytes())));
+    assert_eq!(params["state"], sign.state);
+    let next = begin(&cfg.accounts[0], false, cfg).unwrap();
+    assert!(next.state != sign.state && next.verifier != sign.verifier);
+}
+
+#[cfg(test)]
+pub(crate) fn test_tls(url: &str) -> Result<()> {
+    oauth_client()?.get(url).send()?;
+    Ok(())
+}
+
 #[test]
 fn fastmail_sign_in_uses_loopback_pkce_and_enabled_resources() {
     let cfg: crate::config::Config = toml::from_str(r#"[[account]]
@@ -991,6 +1029,7 @@ client_id="https://thurn.example/oauth/client.json"
 enabled=true
 "#).unwrap();
     let signin = begin(&cfg.accounts[0], false, &cfg).unwrap();
+    check_authorization(&cfg, &signin, None);
     assert!(signin.redirect().starts_with("http://127.0.0.1:"));
     let url = reqwest::Url::parse(&signin.url).unwrap();
     assert_eq!(url.host_str(), Some("api.fastmail.com"));

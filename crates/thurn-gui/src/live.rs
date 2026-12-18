@@ -415,6 +415,32 @@ password="unused"
 
     #[cfg(has_webkit)]
     #[test]
+    #[ignore = "scripts/test-webkit.sh supplies an isolated desktop and HTML message"]
+    fn sandbox_message() -> anyhow::Result<()> {
+        use webkit6::prelude::*;
+        let (_app, g, ..) = test_mailboxes()?;
+        g.open_eml(std::path::Path::new(&std::env::var("THURN_TEST_MESSAGE")?));
+        wait(|| !g.message_windows.borrow().is_empty());
+        let w = g.message_windows.borrow().last().unwrap().upgrade().unwrap();
+        let pane = w.pane();
+        if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() {
+            wait(|| {
+                let buffer = pane.p.text.buffer();
+                buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("SandboxMarker")
+            });
+            assert_eq!(pane.p.stack.visible_child_name().as_deref(), Some("text"));
+            assert!(pane.html.widget.first_child().is_none());
+        } else {
+            wait(|| pane.p.stack.visible_child_name().as_deref() == Some("html") && !pane.p.holding_content());
+            let view = pane.html.view();
+            let js = "document.body.innerText.includes('SandboxMarker') && document.title !== 'BAD' && !performance.getEntriesByType('resource').some(r => r.name.startsWith('http'))";
+            assert!(glib::MainContext::default().block_on(view.evaluate_javascript_future(js, None, None))?.to_boolean());
+        }
+        Ok(())
+    }
+
+    #[cfg(has_webkit)]
+    #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn live_theme_preserves_open_message() -> anyhow::Result<()> {
         use webkit6::prelude::*;

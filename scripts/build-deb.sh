@@ -60,7 +60,9 @@ for name in files.split(b"\0"):
         path = Path(os.fsdecode(name))
         dest = Path(sys.argv[1]) / path
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dest, follow_symlinks=False)
+        # Cargo may have compiled an older snapshot after the source was edited.
+        # A fresh mtime keeps that cached binary out of this package.
+        shutil.copy(path, dest, follow_symlinks=False)
 PYTHON
 else
     git archive HEAD | tar -xf - -C "$SRC"

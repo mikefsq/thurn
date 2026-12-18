@@ -273,3 +273,27 @@ fn graph_renewal(revoked: bool) -> Result<()> {
     assert_eq!(store_key::read(&paths, &main)?.unwrap().token.refresh_token, "rotated");
     Ok(())
 }
+
+#[test]
+fn tokens_never_reach_plain_files() -> Result<()> {
+    let (root, paths, cfg) = profile(GOOGLE)?;
+    let acct = &cfg.accounts[0];
+    let t = exchange_google(&cfg, r#"{"access_token":"unique-access-token-4019","refresh_token":"unique-refresh-token-4019"}"#)?;
+    t.store(acct, &paths)?;
+    assert!(signed_in(acct, &paths));
+    let mut dirs = vec![root.path().to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let data = fs::read(&path)?;
+            for marker in [&t.access_token, &t.refresh_token] {
+                assert!(!data.windows(marker.len()).any(|b| b == marker.as_bytes()), "{path:?}");
+            }
+        }
+    }
+    Ok(())
+}

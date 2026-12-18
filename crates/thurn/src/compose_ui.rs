@@ -223,6 +223,27 @@ pub fn edit_loop(cfg: &Config, paths: &Paths, mut draft: Draft) -> Result<(Decis
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn untrusted_paths_are_shell_arguments() -> Result<()> {
+        // Isolate VISUAL and the editor's signal handlers from other tests.
+        if std::env::var_os("THURN_TEST_EDITOR_CHILD").is_none() {
+            let dir = tempfile::tempdir()?;
+            let run = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "compose_ui::tests::untrusted_paths_are_shell_arguments"])
+                .env("THURN_TEST_EDITOR_CHILD", "1").env("VISUAL", "printf edited >")
+                .current_dir(dir.path()).output()?;
+            assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+            return Ok(());
+        }
+        for name in ["$(touch MARKER)", "`touch MARKER`", r#""; touch MARKER; ""#] {
+            run_editor(Path::new(name))?;
+            assert_eq!(std::fs::read(name)?, b"edited");
+            assert!(!Path::new("MARKER").exists());
+        }
+        Ok(())
+    }
+
     #[test]
     fn edited_card_classifies() -> Result<()> {
         let old = Card::new("person", "Original");

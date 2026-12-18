@@ -279,6 +279,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn search_input_is_bound() -> Result<()> {
+        let (_dir, ctx, mut store, folder, _, _) = crate::sync::maildir_tests::fixture();
+        let header = crate::store::parse_header(1, b"Subject: marker\r\n\r\n", None, 19, 0);
+        store.insert_headers(folder, &[header])?;
+        let conn = rusqlite::Connection::open(ctx.paths.db())?;
+        let snapshot = || conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM messages), group_concat(sql) FROM sqlite_schema", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        );
+        let before = snapshot()?;
+        assert_eq!(before.0, 1);
+        for input in ["'; DROP TABLE messages; --", "\" OR 1=1 --", "%", "_"] {
+            let (sql, params) = parse(input)?.sql("SELECT m.id", None, true);
+            assert!(!params.is_empty());
+            assert_eq!(conn.prepare(&sql)?.parameter_count(), params.len());
+            assert!(store.search(input, None, 10)?.is_empty());
+            assert_eq!(snapshot()?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn which_searches_need_the_text() {
         for q in ["invoice", "from:a body:paid", "\"quarterly report\"", "has:attachment", "filename:pdf", "subject:x total"] {
             assert!(needs_body(q), "{q}");

@@ -248,7 +248,7 @@ impl Request {
         };
         self.check()?;
         #[cfg(has_html_view)]
-        let page = if body.html
+        let page = if crate::html_enabled() && body.html
             && let Some(html) = bodies.and_then(|b| b.html)
             && let Some(m) = visible
         {

@@ -360,6 +360,9 @@ mod tests {
             None
         );
         let uri = format!("http://{addr}/");
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let error = receive(listener.try_clone().unwrap(), &uri, "s", deadline, &cancelled).unwrap_err();
+        assert!(error.to_string().contains("timed out") && Instant::now() >= deadline);
         let _stalled = TcpStream::connect(addr).unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
         let error = receive(

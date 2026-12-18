@@ -183,6 +183,22 @@ mod tests {
     const MSG: &[u8] = b"From: a@x.org\r\nSubject: s\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nhi\r\n--B\r\nContent-Type: application/pdf; name=\"../../etc/report.pdf\"\r\nContent-Disposition: attachment; filename=\"../../etc/report.pdf\"\r\n\r\nPDFDATA\r\n--B--\r\n";
 
     #[test]
+    fn attachment_names_stay_in_folder() -> Result<()> {
+        for name in ["../x", "/etc/x", r"..\\x", "CON.txt", &"a".repeat(300)] {
+            let dir = tempfile::tempdir()?;
+            let raw = String::from_utf8_lossy(MSG).replace("../../etc/report.pdf", name);
+            let file = &list(raw.as_bytes())[0].name;
+            assert!(!file.is_empty() && file.len() <= 200 && !file.contains(['/', '\\']));
+            #[cfg(windows)]
+            assert!(!crate::maildir::windows_reserved(file));
+            let saved = save(raw.as_bytes(), 0, dir.path())?;
+            assert_eq!(saved, dir.path().join(file));
+            assert_eq!(std::fs::read(saved)?, b"PDFDATA");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn an_unnamed_attachment_is_listed_under_one_name_before_and_after_its_download() {
         let on_server = b"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: message/external-body; access-type=x-thurn; size=7\r\n\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\n--B--\r\n";
         let downloaded = b"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment\r\n\r\nPDFDATA\r\n--B--\r\n";

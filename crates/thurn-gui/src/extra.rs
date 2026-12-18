@@ -453,8 +453,10 @@ impl Gui {
                         }
                         let display = o.display.as_deref().unwrap_or(&raw);
                         #[cfg(has_webkit)]
-                        pages.push_str(&thurn_render::browser::print_page(display));
-                        #[cfg(not(has_webkit))]
+                        if crate::html_enabled() {
+                            pages.push_str(&thurn_render::browser::print_page(display));
+                            continue;
+                        }
                         append_print_text(&mut pages,display);
                     }
                     Ok((pages,skipped))
@@ -468,8 +470,9 @@ impl Gui {
                 if skipped { g.set_status("Encrypted messages that can't be read were left out", true); }
                 if pages.is_empty() { return; }
                 #[cfg(has_webkit)]
-                crate::htmlview::HtmlView::print(&thurn_render::browser::print_document(&pages),g.window.upcast_ref(),to_file);
-                #[cfg(not(has_webkit))]
+                if crate::html_enabled() {
+                    return crate::htmlview::HtmlView::print(&thurn_render::browser::print_document(&pages),g.window.upcast_ref(),to_file);
+                }
                 print_text(pages,g.window.upcast_ref(),to_file);
             });
         });
@@ -743,7 +746,6 @@ impl Gui {
 
 /// Printing without WebKit: each message's headers and text, paginated
 /// (to the printer, or straight to a PDF file).
-#[cfg(not(has_webkit))]
 fn append_print_text(text: &mut String, raw: &[u8]) {
     let m = mail_parser::MessageParser::default().parse_headers(raw);
     let h = |name: &str| m.as_ref().and_then(|m| m.header_raw(name)).map(|v| v.trim().to_string()).unwrap_or_default();
@@ -758,7 +760,6 @@ fn append_print_text(text: &mut String, raw: &[u8]) {
     text.push_str("\n\n\u{c}");
 }
 
-#[cfg(not(has_webkit))]
 fn print_text(text: String, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
     let pages: Rc<RefCell<Vec<(usize, usize)>>> = Default::default();
     let op = gtk::PrintOperation::new();

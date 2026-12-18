@@ -1001,9 +1001,10 @@ impl CalendarWin {
         }
         html += "</body></html>";
         #[cfg(has_webkit)]
-        crate::htmlview::HtmlView::print(&html, &self.window, std::env::var("THURN_SHOT_PRINT").ok().map(std::path::PathBuf::from));
-        #[cfg(not(has_webkit))]
-        self.status.set_text("Printing needs thurn built with WebKit");
+        if crate::html_enabled() {
+            return crate::htmlview::HtmlView::print(&html, &self.window, std::env::var("THURN_SHOT_PRINT").ok().map(std::path::PathBuf::from));
+        }
+        self.status.set_text("Calendar printing requires sandboxed WebKit");
     }
 
     fn dialog(&self, title: &str, rows: &[(&str, gtk::Widget)], ok: &str) -> (gtk::Window, gtk::Button) {

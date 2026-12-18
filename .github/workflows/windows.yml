@@ -6,7 +6,13 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    uses: ./.github/workflows/audit.yml
+    with:
+      targets: x86_64-pc-windows-gnu
+
   native:
+    needs: security
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -34,6 +40,9 @@ jobs:
         run: |
           set -euo pipefail
           # Only compiler and native build inputs should invalidate Rust artifacts.
+          pkg-config --atleast-version=4.12 gtk4
+          pkg-config --atleast-version=1.24.2 gpgme
+          pacman -Q mingw-w64-ucrt-x86_64-{gtk4,gpgme,libical} >> "$(cygpath -u "$GITHUB_STEP_SUMMARY")"
           versions=$( {
             rustc -vV
             cargo -V

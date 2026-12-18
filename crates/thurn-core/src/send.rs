@@ -498,6 +498,84 @@ mod tests {
         (cfg.accounts[0].clone(), d.build().unwrap())
     }
 
+    #[tokio::test]
+    async fn self_signed_certificates_are_rejected() {
+        use tokio_rustls::{TlsAcceptor, rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer}};
+        crate::ensure_crypto();
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls = ServerConfig::builder().with_no_client_auth().with_single_cert(
+            vec![cert.cert.der().clone()], PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        ).unwrap();
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (socket, _) = listener.accept().await.unwrap();
+                assert!(acceptor.accept(socket).await.is_err());
+            }
+        });
+        let (mut acct, built) = local(addr.port());
+        acct.imap.as_mut().unwrap().port = Some(addr.port());
+        acct.smtp.as_mut().unwrap().security = Security::Tls;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let imap = imap::connect(&acct, &paths()).await.err().unwrap();
+            let smtp = transmit(&acct, &paths(), &built).await.unwrap_err();
+            let oauth = tokio::task::spawn_blocking(move || crate::oauth::test_tls(&format!("https://{addr}/")))
+                .await.unwrap().unwrap_err();
+            for e in [imap, smtp, oauth] {
+                assert!(format!("{e:#}").to_lowercase().contains("certificate"), "{e:#}");
+            }
+            server.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_starttls_fails_closed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for advertise in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                for smtp in [false, true] {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    let (r, mut w) = sock.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let cap = if advertise { " STARTTLS" } else { "" };
+                    if smtp {
+                        w.write_all(b"220 test ESMTP\r\n").await.unwrap();
+                        assert!(lines.next_line().await.unwrap().unwrap().starts_with("EHLO "));
+                        let cap = if advertise { "250-STARTTLS\r\n" } else { "" };
+                        w.write_all(format!("250-test\r\n{cap}250 AUTH PLAIN LOGIN\r\n").as_bytes()).await.unwrap();
+                    } else {
+                        w.write_all(format!("* OK [CAPABILITY IMAP4rev1{cap}] ready\r\n").as_bytes()).await.unwrap();
+                    }
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        if smtp {
+                            if line == "QUIT" { break; }
+                            assert_eq!(line, "STARTTLS");
+                            w.write_all(b"454 TLS unavailable\r\n").await.unwrap();
+                        } else {
+                            let (tag, verb) = line.split_once(' ').unwrap();
+                            assert_eq!(verb, "STARTTLS");
+                            w.write_all(format!("{tag} NO TLS unavailable\r\n").as_bytes()).await.unwrap();
+                        }
+                    }
+                }
+            });
+            let (mut acct, built) = local(port);
+            let imap = acct.imap.as_mut().unwrap();
+            imap.port = Some(port);
+            imap.security = Security::Starttls;
+            acct.smtp.as_mut().unwrap().security = Security::Starttls;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                assert!(imap::connect(&acct, &paths()).await.is_err());
+                assert!(not_sent(&transmit(&acct, &paths(), &built).await.unwrap_err()));
+                server.await.unwrap();
+            }).await.unwrap();
+        }
+    }
+
     /// Serve one SMTP session following `script`; returns the port.
     async fn fake_smtp(script: Script) -> u16 {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

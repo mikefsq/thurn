@@ -1336,7 +1336,7 @@ impl Gui {
         }
         self.set_invite(p, self.account_of(row.folder_id), ready.invite);
         let s = ready.body;
-        let embedded_html = cfg!(has_html_view) && ready.has_html;
+        let embedded_html = html_enabled() && ready.has_html;
         #[cfg(all(windows, has_html_view))]
         let embedded_html = embedded_html && pane.html.available() && (!s.html || ready.page.is_some());
         p.text_btn.set_visible(s.both);
@@ -4073,11 +4073,26 @@ fn wait_for_exit(pid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+fn html_enabled() -> bool {
+    #[cfg(has_webkit)]
+    if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() { return false; }
+    cfg!(has_html_view)
+}
+
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{}", thurn_core::build::version("thurn"));
         return glib::ExitCode::SUCCESS;
+    }
+    #[cfg(has_webkit)]
+    if std::env::var_os("GST_REGISTRY").is_none() {
+        // WebKit's bindGStreamerData mounts the registry's parent writable.
+        // Its implicit path would expose the entire cache to the page process.
+        // https://github.com/WebKit/WebKit/blob/main/Source/WebKit/UIProcess/Launcher/glib/BubblewrapLauncher.cpp
+        let file = glib::user_cache_dir().join("gstreamer-1.0").join(format!("registry.{}.bin", std::env::consts::ARCH));
+        // SAFETY: Before GTK, WebKit or worker threads start.
+        unsafe { std::env::set_var("GST_REGISTRY", file) };
     }
     #[cfg(all(windows, has_html_view))]
     let _apartment = htmlview::init();
@@ -4126,6 +4141,11 @@ fn main() -> glib::ExitCode {
         let _ = thurn_core::logging::init(&paths);
     }
     log::info!("thurn {} started", thurn_core::build::describe());
+    #[cfg(has_webkit)]
+    if !html_enabled() {
+        log::warn!("WebKit sandbox disabled. Showing HTML mail as text.");
+        if args.iter().any(|a| a == "--compare-clean") { return glib::ExitCode::FAILURE; }
+    }
     #[cfg(has_webkit)]
     if let Some(i) = args.iter().position(|a| a == "--compare-clean") {
         let (list, out) = (args.get(i + 1).cloned().unwrap_or_default(), args.get(i + 2).cloned().unwrap_or_else(|| "clean-report.txt".into()));

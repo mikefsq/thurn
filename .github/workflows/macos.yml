@@ -7,7 +7,13 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    uses: ./.github/workflows/audit.yml
+    with:
+      targets: aarch64-apple-darwin
+
   native:
+    needs: security
     name: Apple Silicon
     runs-on: macos-15
     timeout-minutes: 60
@@ -62,6 +68,9 @@ jobs:
         id: toolchain
         shell: bash
         run: |
+          pkg-config --atleast-version=4.12 gtk4
+          pkg-config --atleast-version=1.24.2 gpgme
+          brew list --versions gtk4 libical gpgme >> "$GITHUB_STEP_SUMMARY"
           versions=$( { rustc -vV; cargo -V; xcodebuild -version; brew list --versions gtk4 glib libical gpgme libgpg-error librsvg; } | shasum -a 256)
           echo "hash=${versions%% *}" >> "$GITHUB_OUTPUT"
 

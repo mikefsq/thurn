@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import stat
 import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -262,7 +263,8 @@ def main():
         worker.start()
         env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2")
         def cli(*args, ok=True):
-            result = subprocess.run([CLI, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=25)
+            result = subprocess.run([CLI, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                    umask=0o022 if os.name == "posix" else -1, timeout=25)
             assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
             return result.stdout
 
@@ -280,6 +282,13 @@ def main():
         Mailbox.mode = "initial"
         Mailbox.requests.clear()
         progress = cli("sync","--once")
+        if os.name == "posix":
+            for path in Path(home).rglob("*"):
+                if path == Path(home) / ".thurn-fixture-profile":
+                    continue  # Created by the harness.
+                mode = stat.S_IMODE(path.lstat().st_mode)
+                assert mode == (0o700 if path.is_dir() else 0o600), (path, oct(mode))
+            print("PASS private profile after Graph sync")
         assert "INBOX: resuming Graph header sync from saved page" in progress, progress
         assert "INBOX: offline downloads · 0 of 2 messages processed (2 remaining)" in progress, progress
         assert "INBOX: offline downloads · 2 of 2 messages processed (0 remaining)" in progress, progress
