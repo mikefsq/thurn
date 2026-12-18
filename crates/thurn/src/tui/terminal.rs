@@ -124,5 +124,14 @@ fn suspended_restores_and_reinits() -> Result<()> {
         assert_eq!(active, 2);
         assert_eq!(outcome, result);
     }
+    let mut active = 1;
+    let mut restored = false;
+    let error = with_terminal(&mut active, || restored = true, || (), || anyhow::bail!("init failed")).unwrap_err();
+    assert!(restored && active == 1 && error.to_string() == "init failed");
+    restored = false;
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_terminal(&mut active, || restored = true, || panic!("editor"), || Ok(2))
+    }));
+    assert!(panic.is_err() && restored && active == 1);
     Ok(())
 }

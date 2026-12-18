@@ -1,6 +1,7 @@
 #!/bin/sh
 # Check prerequisites for the default native workspace build and local install.
-# Keep versions aligned with Cargo dependencies and packaging/gentoo.
+# Keep native requirements aligned with packaging/debian/build-deps.txt, the Gentoo ebuild,
+# macos.yml and windows.yml.
 set -u
 failed=0
 os=$(uname -s)

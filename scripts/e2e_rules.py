@@ -3,29 +3,16 @@ is processed only when rules run explicitly.
 
 Usage: python3 -I -u scripts/e2e_rules.py
 """
-import imaplib, os, re, shutil, subprocess, sys, tempfile, time
+import imaplib, os, shutil, sys, tempfile, time
+
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI as THURN
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, JMAP_URL, STALWART_IMAP, boxes, flags, imap, locations
 
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
-
-
-def run(home, *args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
-    return p.returncode, (p.stdout + p.stderr).strip()
-
-
-def imap(port, user):
-    m = imaplib.IMAP4("127.0.0.1", port)
-    m.login(user, "pass")
-    return m
+check = Checks()
+run = partial(lib.run, timeout=300)
 
 
 def deliver(port, user, msgid, frm, subject, body="hello"):
@@ -36,28 +23,10 @@ def deliver(port, user, msgid, frm, subject, body="hello"):
 
 
 def where(port, user, msgid):
-    """(folder, flags) of a message on the server, or (None, '')."""
-    m = imap(port, user)
-    for name in boxes(m):
-        if m.select(f'"{name}"')[0] != "OK":
-            continue
-        _, d = m.uid("SEARCH", None, f'HEADER Message-ID "{msgid}"')
-        if d[0].split():
-            _, f = m.uid("FETCH", d[0].split()[-1], "(FLAGS)")
-            m.logout()
-            return name, f[0].decode()
-    m.logout()
+    with imap(port, user) as conn:
+        for name, uid in locations(conn, msgid):
+            return name, flags(conn, uid)
     return None, ""
-
-
-def boxes(m):
-    out = []
-    for b in m.list()[1]:
-        s = b.decode()
-        flags, _, name = re.match(r'\((.*?)\) (".*?"|NIL) (.+)$', s).groups()
-        if "\\Noselect" not in flags:
-            out.append(name.strip('"'))
-    return out
 
 
 def clean(port, user):
@@ -150,13 +119,13 @@ def suite(label, account_toml, port, user, account_name):
     shutil.rmtree(home)
 
 
-IMAP = """[[account]]
+IMAP = f"""[[account]]
 name = "imap"
 [[account.identity]]
 address = "test@example.com"
 [account.imap]
 host = "127.0.0.1"
-port = 31143
+port = {DOVECOT_IMAP}
 security = "plain"
 user = "other"
 [account.auth]
@@ -165,12 +134,12 @@ password = "pass"
 [account.sync]
 headers = "7d"
 """
-JMAP = """[[account]]
+JMAP = f"""[[account]]
 name = "jtest"
 [[account.identity]]
 address = "test@example.com"
 [account.jmap]
-url = "http://127.0.0.1:31880"
+url = "{JMAP_URL}"
 user = "test"
 [account.auth]
 method = "password"
@@ -178,8 +147,8 @@ password = "pass"
 [account.sync]
 headers = "7d"
 """
-suite("IMAP (Dovecot)", IMAP, 31143, "other", "imap")
-suite("JMAP (Stalwart)", JMAP, 31243, "test", "jtest")
+suite("IMAP (Dovecot)", IMAP, DOVECOT_IMAP, "other", "imap")
+suite("JMAP (Stalwart)", JMAP, STALWART_IMAP, "test", "jtest")
 
 # Invalid rules fail during configuration loading.
 home = tempfile.mkdtemp(prefix="thurn-rules-")
@@ -190,5 +159,4 @@ code, out = run(home, "rules")
 check(code != 0 and "rule \"Bad\"" in out, f"a bad search is reported → {out!r}")
 shutil.rmtree(home)
 
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

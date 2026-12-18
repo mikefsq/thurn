@@ -19,6 +19,12 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_HOME: ${{ github.workspace }}\target\ci-cargo
       CARGO_TARGET_DIR: target/windows
+      # Keep native requirements aligned with macos.yml, scripts/check-deps.sh,
+      # packaging/debian/build-deps.txt and the Gentoo ebuild.
+      UCRT64_BUILD_PACKAGES: >-
+        mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+        mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-gpgme
+        mingw-w64-ucrt-x86_64-libgpg-error mingw-w64-ucrt-x86_64-libical
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,12 +34,7 @@ jobs:
           msystem: UCRT64
           path-type: minimal
           update: true
-          install: >-
-            git mingw-w64-ucrt-x86_64-jq mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
-            mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-gpgme mingw-w64-ucrt-x86_64-libgpg-error
-            mingw-w64-ucrt-x86_64-gnupg mingw-w64-ucrt-x86_64-gtk4
-            mingw-w64-ucrt-x86_64-libical
+          install: git mingw-w64-ucrt-x86_64-jq mingw-w64-ucrt-x86_64-gnupg ${{ env.UCRT64_BUILD_PACKAGES }}
       - name: Identify the UCRT64 toolchain
         id: toolchain
         shell: msys2 {0}
@@ -43,10 +44,11 @@ jobs:
           pkg-config --atleast-version=4.12 gtk4
           pkg-config --atleast-version=1.24.2 gpgme
           pacman -Q mingw-w64-ucrt-x86_64-{gtk4,gpgme,libical} >> "$(cygpath -u "$GITHUB_STEP_SUMMARY")"
+          read -r -a packages <<< "$UCRT64_BUILD_PACKAGES"
           versions=$( {
             rustc -vV
             cargo -V
-            pacman -Q mingw-w64-ucrt-x86_64-{rust,gcc,binutils,pkgconf,gtk4,gpgme,libgpg-error,libical}
+            pacman -Q "${packages[@]}"
             pkg-config --modversion glib-2.0 gio-2.0 cairo pango gdk-pixbuf-2.0 graphene-1.0
           } | sha256sum)
           echo "hash=${versions%% *}" >> "$(cygpath -u "$GITHUB_OUTPUT")"

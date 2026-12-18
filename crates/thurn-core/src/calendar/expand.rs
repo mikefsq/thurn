@@ -330,3 +330,6 @@ pub fn series_master(o: &Object, uid: &str, tz: Tz) -> Option<Occurrence> {
     let (start, len) = span(master)?;
     occurrence(o, master, start, len, tz, master.get("RRULE").is_some() || master.get("RDATE").is_some())
 }
+
+#[cfg(test)]
+mod tests;

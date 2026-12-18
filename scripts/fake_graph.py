@@ -2,13 +2,17 @@
 and weekly UTC recurrences with modified or deleted occurrences, and
 sendMail with a MIME message (kept; GET /_sent lists them).
 
-usage: python3 -I scripts/fake_graph.py PORT   (prints "ready" when up)
+usage: python3 -I scripts/fake_graph.py PORT   (port 0 prints the assigned port, otherwise "ready")
 GET /_log: what was asked of it; POST /_reset: empty again.
 """
 import base64, json, re, sys, uuid
 from datetime import datetime, timedelta
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2e_lib import QuietHandler
 
 EXT = "String {00020329-0000-0000-C000-000000000046} Name thurn-ical"
 state = {}
@@ -78,18 +82,7 @@ def public(ev):
     return e
 
 
-class H(BaseHTTPRequestHandler):
-    def log_message(self, *a):
-        pass
-
-    def send(self, code, obj=None):
-        body = json.dumps(obj).encode() if obj is not None else b""
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
+class H(QuietHandler):
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
@@ -272,5 +265,5 @@ class H(BaseHTTPRequestHandler):
 
 
 srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H)
-print("ready", flush=True)
+print(srv.server_port if sys.argv[1] == "0" else "ready", flush=True)
 srv.serve_forever()

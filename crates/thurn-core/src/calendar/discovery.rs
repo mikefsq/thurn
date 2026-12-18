@@ -113,3 +113,6 @@ pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &
 pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
     Backend::of(acct, Some(cal)).delete_collection(acct, paths, cal).await
 }
+
+#[cfg(test)]
+mod tests;

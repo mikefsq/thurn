@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use super::*;
 
 /// The first supported database format. Only empty databases start at version zero.

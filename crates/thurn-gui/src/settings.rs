@@ -1872,9 +1872,15 @@ impl Settings {
     fn saved(&self) {
         self.archives.clear();
         self.say("Settings applied.", false);
-        if let (Some(g), Some(cfg)) = (self.gui.upgrade(), self.on_disk_config()) {
-            g.apply_settings(cfg, false);
+        if let Some(g) = self.gui.upgrade() {
+            glib::spawn_future_local(async move { g.reload_config().await });
         }
+    }
+
+    fn account_saved(&self, cfg: Config) {
+        self.archives.clear();
+        self.say("Settings applied.", false);
+        if let Some(g) = self.gui.upgrade() { g.apply_settings(cfg, false); }
     }
 
     fn reconnect(&self) {
@@ -2168,7 +2174,7 @@ impl Settings {
                 Ok(cfg) => {
                     d.close();
                     s.show_account(&name);
-                    s.saved();
+                    s.account_saved(cfg.clone());
                     if auth == "oauth2" && let Ok(account) = cfg.account(&name) { s.sign_in(account); }
                 }
                 Err(e) => message.set_text(&format!("{e:#}")),
@@ -2600,7 +2606,7 @@ impl Settings {
                     s.fill_list(Some(&a.name));
                     if let Some(token) = token {
                         let stored = token.store(a, &paths);
-                        s.saved();
+                        s.account_saved(cfg.clone());
                         match stored {
                             Ok(Some(warning)) => { s.fill_list(Some(&a.name)); s.permission_warning(warning); }
                             Err(e) => s.say(&format!("Account added. Sign in again to save credentials: {e:#}"), true),
@@ -2609,7 +2615,7 @@ impl Settings {
                     } else if matches!(a.auth, thurn_core::config::Auth::Oauth2 { .. }) {
                         s.sign_in(a);
                     } else {
-                        s.saved();
+                        s.account_saved(cfg);
                     }
                     Ok::<_, anyhow::Error>(())
                 }.await;
@@ -2670,7 +2676,7 @@ impl Settings {
                 Ok(cfg) => {
                     dialog.close();
                     s.fill_list(cfg.local.last().map(|l| l.name.as_str()));
-                    s.saved();
+                    s.account_saved(cfg);
                 }
                 Err(e) => error.set_text(&format!("{e:#}")),
             }

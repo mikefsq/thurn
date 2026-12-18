@@ -64,7 +64,7 @@ def assert_no_request(probe, phase):
         probe.setblocking(True)
 
 
-def check(binary, test, disabled):
+def check_sandbox(binary, test, disabled):
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as probe:
         base = Path(tmp)
         profile, cache = base / "profile", base / ".cache"
@@ -138,4 +138,13 @@ if __name__ == "__main__":
         return binary
     app, tests = build("build"), build("test", "--no-run")
     for disabled in (False, True):
-        check(app, tests, disabled)
+        check_sandbox(app, tests, disabled)
+    # Both sandbox checks have released the proxy port. This test binds it itself.
+    with tempfile.TemporaryDirectory() as tmp:
+        result = subprocess.check_output(
+            [tests, "--ignored", "--exact", "htmlview::tests::content_policy_blocks_remote_requests", "--nocapture"],
+            env=dict(os.environ, HOME=tmp, THURN_HOME=tmp, THURN_KEYRING="0", GTK_A11Y="none",
+                     XDG_CACHE_HOME=str(Path(tmp) / ".cache"), XDG_CONFIG_HOME=str(Path(tmp) / "config")),
+            timeout=100, text=True)
+        print(result)
+        assert "1 passed" in result, result

@@ -188,3 +188,6 @@ impl Store {
         Ok(candidates.len())
     }
 }
+
+#[cfg(test)]
+mod tests;

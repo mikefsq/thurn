@@ -11,12 +11,11 @@ import sqlite3
 import stat
 import subprocess
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from e2e_lib import QuietHandler, serve
 import fixture
 
 DATE = "2026-12-11T12:00:00Z"
@@ -32,7 +31,7 @@ def message(rid, subject, read=False):
                 **{"from": {"emailAddress": {"name": "Sender", "address": "sender@example.test"}}})
 
 
-class Mailbox(BaseHTTPRequestHandler):
+class Mailbox(QuietHandler):
     mode = "initial"
     child = "Project"
     requests = []
@@ -40,17 +39,9 @@ class Mailbox(BaseHTTPRequestHandler):
     batches = []
     clients = []
 
-    def log_message(self, *args):
-        pass
-
     def reply(self, status, payload):
-        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-        self.send_response(status)
-        if status in (429, 503):
-            self.send_header("Retry-After", "0")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        headers = {"Retry-After": "0"} if status in (429, 503) else None
+        self.send(status, payload, headers)
 
     def write(self):
         assert self.headers["Authorization"] == "Bearer fixture"
@@ -193,10 +184,9 @@ class Mailbox(BaseHTTPRequestHandler):
 
 
 def recovery(cli_path):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Mailbox) as server, fixture.fixture_profile() as home:
+    with serve(Mailbox) as server, fixture.fixture_profile() as home:
         Mailbox.mode = "recovery"
         env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2")
-        Thread(target=server.serve_forever, daemon=True).start()
         def cli(*args, ok=True):
             Mailbox.requests.clear()
             run = subprocess.run([cli_path, *args], env=env, capture_output=True, text=True,
@@ -249,18 +239,15 @@ def recovery(cli_path):
         cli("complete", "bad2@example.test")
         assert states()["bad2"] == 1
         db.close()
-        server.shutdown()
-        Mailbox.requests.clear()
-        Mailbox.batches.clear()
-        Mailbox.clients.clear()
+    Mailbox.requests.clear()
+    Mailbox.batches.clear()
+    Mailbox.clients.clear()
 
 
 def main():
     CLI = fixture.fixture_cli()
     recovery(CLI)
-    with ThreadingHTTPServer(("127.0.0.1", 0), Mailbox) as server, fixture.fixture_profile() as home:
-        worker = Thread(target=server.serve_forever, daemon=True)
-        worker.start()
+    with serve(Mailbox) as server, fixture.fixture_profile() as home:
         env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2")
         def cli(*args, ok=True):
             result = subprocess.run([CLI, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
@@ -427,7 +414,6 @@ def main():
         assert "[account.imap]" in config.read_text() and "receive = true" not in config.read_text()
         cli("sync", "--once", ok=False)
         db.close()
-        server.shutdown()
     print("Graph account setup, scheduled delta polls, connection reuse, folder discovery, MIME, offline search, pagination, incremental changes, category updates, folder creation, moves, invalid links, expired cursors and cache isolation passed.")
 
 

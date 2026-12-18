@@ -266,3 +266,6 @@ fn stamp_like(name: &str, start: &Prop, instance: i64) -> Result<Prop> {
     p.params = params;
     Ok(p)
 }
+
+#[cfg(test)]
+mod tests;

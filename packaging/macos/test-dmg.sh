@@ -50,4 +50,4 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 run "$cli" sync --once
 run "$cli" search --ids Portabilitycheck | grep -F Portabilitycheck
 run "$cli" db check
-run "$gui" --check-render
+run /usr/bin/perl -e 'alarm 60; exec @ARGV or die $!' "$gui" --check-render

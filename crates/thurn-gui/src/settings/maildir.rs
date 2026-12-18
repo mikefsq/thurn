@@ -254,7 +254,7 @@ password="unused"
     let archive = home.join("local");
     let cfg = thurn_core::accounts::create_local(&paths, "Local", &archive)?;
     let key = cfg.local[0].name.clone();
-    s.saved();
+    s.account_saved(cfg);
     assert!(g.engine.applying.get());
     let create = |name: &str| {
         crate::Cmd::Folder(thurn_core::actions::FolderOp::Create {
@@ -368,7 +368,7 @@ password="unused"
     if protected {
         let config = std::fs::read_to_string(&paths.config_file)?;
         std::fs::write(&paths.config_file, format!("{config}\n{original}"))?;
-        s.saved();
+        s.account_saved(thurn_core::config::Config::existing(&paths.config_file)?);
         applied();
         g.change_storage(|paths| {
             thurn_core::accounts::remove_account(paths, "test", true).map(|(_, _, warning)| warning)

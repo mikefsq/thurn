@@ -315,6 +315,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         compose_headers: RefCell::new(st.compose_headers.clone()),
         shown: Cell::new(None),
         shown_at: Cell::new(None),
+        render_check: Cell::default(),
         original: Cell::new(false),
         default_view_action,
         scroll_lines: Cell::new(0.0),
@@ -346,7 +347,6 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         undo_act,
         last_act: RefCell::new(None),
         saved_btn,
-        searches: RefCell::new(vec![]),
         restart_requested: Cell::new(false),
         archive_request: RefCell::new(None),
         #[cfg(has_html_view)]
@@ -454,7 +454,6 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         });
         sw.add_controller(wheel);
     }
-    *gui.searches.borrow_mut() = gui.cfg().searches.clone();
     gui.fill_saved_searches();
     gtk::style_context_add_provider_for_display(
         &gdk::Display::default().expect("display"),
@@ -674,22 +673,22 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
     add("browser", Box::new(|g| g.view_in_browser()));
     add("links", Box::new(|g| g.preview.links_btn.popup()));
     let g = Rc::downgrade(gui);
-    gui.default_view_action.connect_change_state(move |_, value| {
+    gui.default_view_action.connect_change_state(move |action, value| {
         let Some(g) = g.upgrade() else { return };
         let Some(key @ ("clean" | "original" | "text")) = value.and_then(|v| v.str()) else { return };
         let view = DefaultView::parse(key);
         if view != g.default_view() {
             let edit = (vec!["view", "default"], thurn_core::accounts::Value::Str(key.into()));
             match thurn_core::accounts::update(&g.paths.config_file, "", &[edit]) {
-                Ok(cfg) => g.apply_settings(cfg, false),
+                Ok(cfg) => Arc::make_mut(&mut g.cfg.borrow_mut()).view.default = cfg.view.default,
                 Err(e) => {
                     g.set_status(&format!("Could not save the default message format: {e:#}"), true);
                     return;
                 }
             }
         }
-        g.apply_default_view(view);
-        g.show_selected_again();
+        // The format buttons control the current message. This is the default for the next one.
+        action.set_state(&key.to_variant());
     });
     window.add_action(&gui.default_view_action);
     let threads = gio::SimpleAction::new_stateful("threads", None, &gui.threaded.get().to_variant());

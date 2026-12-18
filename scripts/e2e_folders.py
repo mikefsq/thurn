@@ -3,30 +3,17 @@ Stalwart. Verify the resulting server state over IMAP.
 
 Usage: python3 -I -u scripts/e2e_folders.py
 """
-import imaplib, os, subprocess, sys, time
+import imaplib, os, sys, time
+
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CACHE, CLI as THURN
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, STALWART_IMAP, imap
+from test_paths import CACHE
 
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
-
-
-def run(home, *args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home), capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=180)
-    return p.returncode, (p.stdout + p.stderr).strip()
-
-
-def imap(port):
-    m = imaplib.IMAP4("127.0.0.1", port)
-    m.login("test", "pass")
-    return m
+check = Checks()
+run = partial(lib.run, timeout=180)
 
 
 def folders(port):
@@ -114,7 +101,6 @@ def suite(label, home, account, port, trash):
     check("trashed" not in out, "local Trash empty too")
 
 
-suite("IMAP (Dovecot)", f"{CACHE}/home", "test", 31143, "Trash")
-suite("JMAP (Stalwart)", f"{CACHE}/home-jmap", "jtest", 31243, "Deleted Items")
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+suite("IMAP (Dovecot)", f"{CACHE}/home", "test", DOVECOT_IMAP, "Trash")
+suite("JMAP (Stalwart)", f"{CACHE}/home-jmap", "jtest", STALWART_IMAP, "Deleted Items")
+check.finish()

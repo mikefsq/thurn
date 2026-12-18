@@ -3,40 +3,19 @@
 
 Usage: scripts/testserver.sh seed 2000 && python3 -I -u scripts/e2e_actions.py
 """
-import glob, imaplib, os, shutil, subprocess, sys, tempfile
+import glob, os, shutil, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from e2e_lib import Checks, DOVECOT_IMAP, STALWART_IMAP, imap, locations, run
 from test_paths import CACHE, CLI as THURN
 from scan_fixture import scan_message
 
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
-
-
-def run(home, *args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home), capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=120)
-    return p.returncode, (p.stdout + p.stderr).strip()
+check = Checks()
 
 
 def where(port, msgid):
-    m = imaplib.IMAP4("127.0.0.1", port)
-    m.login("test", "pass")
-    found = []
-    for line in m.list()[1]:
-        name = line.decode().rsplit(' "/" ', 1)[-1].strip('"')
-        if m.select(f'"{name}"')[0] != "OK":
-            continue
-        _, d = m.uid("SEARCH", None, f'HEADER Message-ID "{msgid}"')
-        if d[0].split():
-            found.append(name)
-    m.logout()
-    return found
+    with imap(port) as conn:
+        return [name for name, _ in locations(conn, msgid)]
 
 
 def local_files(home, account, folder, msgid):
@@ -92,7 +71,6 @@ def suite(label, home, account, port, trash):
     shutil.rmtree(d)
 
 
-suite("IMAP (Dovecot)", f"{CACHE}/home", "test", 31143, "Trash")
-suite("JMAP (Stalwart)", f"{CACHE}/home-jmap", "jtest", 31243, "Deleted Items")
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+suite("IMAP (Dovecot)", f"{CACHE}/home", "test", DOVECOT_IMAP, "Trash")
+suite("JMAP (Stalwart)", f"{CACHE}/home-jmap", "jtest", STALWART_IMAP, "Deleted Items")
+check.finish()

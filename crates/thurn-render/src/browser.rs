@@ -6,6 +6,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+pub const VIEWER_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'";
+pub const CLEAN_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
+pub const PRINT_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -15,7 +19,7 @@ pub fn sanitize(html: &str, title: &str, inline: &[(String, String, Vec<u8>)]) -
     let clean = clean(html, inline, false, true);
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"{VIEWER_POLICY}\">\
          <meta name=\"referrer\" content=\"no-referrer\"><title>{}</title><style>{}</style>\
          <style>.thurn-url{{font:12px monospace;color:#555;background:#f2f2f2;padding:0 3px;word-break:break-all}}\
          .thurn-banner{{font:13px sans-serif;background:#fff6d5;border:1px solid #e0c870;padding:6px 10px;margin-bottom:12px}}\
@@ -36,7 +40,7 @@ pub fn for_viewer(html: &str, inline: &[(String, String, Vec<u8>)]) -> String {
     let styles = format!("{styles}\nimg[alt]:not([src]){{font:13px -apple-system,sans-serif!important}}");
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"{VIEWER_POLICY}\">\
          <meta name=\"referrer\" content=\"no-referrer\"><style>{}</style>\
          <style>.thurn-img{{font:12px monospace;color:#777;border:1px dashed #bbb;padding:0 3px}}</style></head><body>\n{}\n</body></html>\n",
         styles,
@@ -87,7 +91,7 @@ fn style_sheets(html: &str) -> String {
 pub fn for_clean(html: &str, inline: &[(String, String, Vec<u8>)], css: &str) -> String {
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"{CLEAN_POLICY}\">\
          <meta name=\"referrer\" content=\"no-referrer\"><style>{CLEAN_CSS}{css}</style></head><body>\n{}\n</body></html>\n",
         simplify(html, inline)
     )
@@ -97,7 +101,7 @@ pub fn for_clean(html: &str, inline: &[(String, String, Vec<u8>)], css: &str) ->
 pub fn print_document(pages: &str) -> String {
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"{PRINT_POLICY}\">\
          <style>{CLEAN_CSS}body{{color:#000;background:#fff;font:11pt sans-serif;margin:0}}a{{color:#000}}\
          table.head{{margin-bottom:12px;border-bottom:1px solid #999;width:100%}}table.head th{{text-align:right;color:#555;font-weight:normal;width:5em;padding-right:8px}}\
          pre{{font:10pt monospace}}.page+.page{{break-before:page}}</style></head><body>{}</body></html>\n",

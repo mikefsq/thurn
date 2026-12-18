@@ -2,30 +2,23 @@
 
 Usage: python3 -I -u scripts/e2e_accounts.py
 """
-import os, shutil, sqlite3, subprocess, sys, tempfile, tomllib
+import os, shutil, sqlite3, sys, tempfile, tomllib
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI as THURN, PASSWORD_COMMAND
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, SMTP
+from test_paths import PASSWORD_COMMAND
 
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 def run(home, *args, **env):
-    e = dict(os.environ, THURN_HOME=home, THURN_KEYRING="0", THURN_TEST_PASSWORD="pass")
-    e.update(env)
-    p = subprocess.run([THURN, *args], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
-    return p.returncode, p.stdout + p.stderr
+    return lib.run(home, *args, strip=False, env={"THURN_TEST_PASSWORD": "pass", **env})
 
 
-TEST_SERVER = ["--imap-host", "127.0.0.1", "--imap-port", "31143", "--imap-security", "plain",
-               "--smtp-host", "127.0.0.1", "--smtp-port", "31025", "--smtp-security", "plain", "--user", "test"]
+TEST_SERVER = ["--imap-host", "127.0.0.1", "--imap-port", str(DOVECOT_IMAP), "--imap-security", "plain",
+               "--smtp-host", "127.0.0.1", "--smtp-port", str(SMTP), "--smtp-security", "plain", "--user", "test"]
 
 home = tempfile.mkdtemp(prefix="thurn-acct-")
 other = tempfile.mkdtemp(prefix="thurn-acct2-")
@@ -141,5 +134,4 @@ finally:
     shutil.rmtree(home, ignore_errors=True)
     shutil.rmtree(other, ignore_errors=True)
 
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

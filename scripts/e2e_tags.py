@@ -3,40 +3,27 @@ keywords.
 
 Usage: python3 -I -u scripts/e2e_tags.py
 """
-import imaplib, os, subprocess, sys
+import os, subprocess, sys
+
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, STALWART_IMAP, imap, search
 from test_paths import CACHE, CLI as THURN
 
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
-
-
-def run(home, *args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home), capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=180)
-    return p.returncode, (p.stdout + p.stderr).strip()
+check = Checks()
+run = partial(lib.run, timeout=180)
 
 
 def server_flags(port, msgid):
-    m = imaplib.IMAP4("127.0.0.1", port)
-    m.login("test", "pass")
-    m.select("INBOX")
-    _, d = m.uid("SEARCH", None, f'HEADER Message-ID "{msgid}"')
-    uid = d[0].split()[0]
-    _, f = m.uid("FETCH", uid, "(FLAGS)")
-    m.logout()
-    return f[0].decode(), uid
+    with imap(port) as conn:
+        uid = search(conn, "INBOX", f'HEADER Message-ID "{msgid}"')[0]
+        return lib.flags(conn, uid), uid
 
 
 def server_store(port, uid, op, kw):
-    m = imaplib.IMAP4("127.0.0.1", port)
-    m.login("test", "pass")
+    m = imap(port)
     m.select("INBOX")
     m.uid("STORE", uid, op, f"({kw})")
     m.logout()
@@ -70,7 +57,6 @@ def suite(label, home, port, msgid):
     check(out == "tags: $label1 $label2", f"changes made elsewhere arrive → {out}")
 
 
-suite("IMAP (Dovecot)", f"{CACHE}/home", 31143, "m1997@example.com")
-suite("JMAP (Stalwart)", f"{CACHE}/home-jmap", 31243, "m1997@example.com")
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+suite("IMAP (Dovecot)", f"{CACHE}/home", DOVECOT_IMAP, "m1997@example.com")
+suite("JMAP (Stalwart)", f"{CACHE}/home-jmap", STALWART_IMAP, "m1997@example.com")
+check.finish()

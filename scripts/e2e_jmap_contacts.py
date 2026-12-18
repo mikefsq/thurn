@@ -1,14 +1,13 @@
 """Exercise native contacts through the CLI with a local JMAP server."""
 import json
 import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2e_lib import QuietHandler, serve
 from test_paths import CLI
 
 CORE = "urn:ietf:params:jmap:core"
@@ -16,18 +15,7 @@ CONTACTS = "urn:ietf:params:jmap:contacts"
 MAIL = "urn:ietf:params:jmap:mail"
 
 
-class Server(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, data):
-        body = json.dumps(data).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
+class Server(QuietHandler):
     def do_GET(self):
         url = f"http://127.0.0.1:{self.server.server_port}"
         core = dict(maxSizeUpload=100000, maxConcurrentUpload=1, maxSizeRequest=100000,
@@ -92,11 +80,10 @@ class Server(BaseHTTPRequestHandler):
         return [method, result, tag]
 
 
-with HTTPServer(('127.0.0.1', 0), Server) as server, tempfile.TemporaryDirectory() as home:
+with serve(Server, threaded=False) as server, tempfile.TemporaryDirectory() as home:
     server.pairs = 0
     server.cards = {}
     server.version = 1
-    Thread(target=server.serve_forever, daemon=True).start()
     root = Path(home)
     (root / 'config.toml').write_text(f'''[[account]]
 name = "local"
@@ -141,5 +128,4 @@ token = "fixture"
     del server.cards[beta['id']]
     server.version += 1
     assert '0 contacts in 1 address books' in contacts('sync')
-    server.shutdown()
 print('PASS: native JMAP contact sync, paging, creation, editing, conflict detection, deletion')

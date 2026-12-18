@@ -69,6 +69,15 @@ fn margins(w: &impl IsA<gtk::Widget>, n: i32) {
     w.set_margin_bottom(n);
 }
 
+fn shortcut_keys(keys: &[&str]) -> Vec<String> {
+    let mut all = Vec::new();
+    #[cfg(target_os = "macos")]
+    all.extend(keys.iter().filter(|key| key.starts_with("<Control>") && **key != "<Control>m")
+        .map(|key| key.replace("<Control>", "<Meta>"))); // Command-M minimizes.
+    all.extend(keys.iter().map(|s| s.to_string()));
+    all
+}
+
 // An empty action denotes a list-only shortcut handled by the key controller.
 type Shortcut = (&'static str, &'static [&'static str], &'static str);
 const SHORTCUTS: &[(&str, &[Shortcut])] = &[
@@ -132,6 +141,20 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
     ]),
 ];
 
+#[cfg(test)]
+pub(crate) fn menu_actions(menu: &gio::MenuModel) -> Vec<String> {
+    let mut actions = Vec::new();
+    for i in 0..menu.n_items() {
+        if let Some(action) = menu.item_attribute_value(i, "action", None) {
+            actions.push(action.str().unwrap().to_string());
+        }
+        for key in ["section", "submenu"] {
+            if let Some(child) = menu.item_link(i, key) { actions.extend(menu_actions(&child)); }
+        }
+    }
+    actions
+}
+
 #[test]
 #[ignore = "requires isolated GTK"]
 fn every_menu_action_is_registered() -> anyhow::Result<()> {
@@ -145,17 +168,7 @@ fn every_menu_action_is_registered() -> anyhow::Result<()> {
             _ => false,
         }, "{action}");
     };
-    fn walk(menu: &gio::MenuModel, check: &impl Fn(&str)) {
-        for i in 0..menu.n_items() {
-            if let Some(action) = menu.item_attribute_value(i, "action", None) {
-                check(action.str().unwrap());
-            }
-            for key in ["section", "submenu"] {
-                if let Some(child) = menu.item_link(i, key) { walk(&child, check); }
-            }
-        }
-    }
-    walk(&app.menubar().unwrap(), &check);
+    for action in menu_actions(&app.menubar().unwrap()) { check(&action); }
     shortcuts_window(&g.window);
     let help = gtk::Window::list_toplevels().into_iter().find(|x|
         x.downcast_ref::<gtk::Window>().is_some_and(|w| w.title().as_deref() == Some("Keyboard Shortcuts — thurn"))).unwrap();
@@ -164,12 +177,16 @@ fn every_menu_action_is_registered() -> anyhow::Result<()> {
         if action.is_empty() { continue; }
         check(action);
         let actual = app.accels_for_action(action);
-        for &key in keys {
+        let keys = shortcut_keys(keys);
+        for key in &keys {
             let parsed = gtk::accelerator_parse(key).unwrap();
             assert!(actual.iter().any(|a| gtk::accelerator_parse(a) == Some(parsed)), "{action} {key}");
         }
-        #[cfg(not(target_os = "macos"))]
         assert_eq!(actual.len(), keys.len(), "{action}");
+        #[cfg(target_os = "macos")]
+        if action == "win.compose" {
+            assert!(crate::local_pim_test::find(&help, &|l: &gtk::Label| l.text().to_uppercase().contains("⌘N")).is_some());
+        }
     }
     help.downcast::<gtk::Window>().unwrap().close();
     Ok(())

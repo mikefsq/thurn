@@ -1563,10 +1563,21 @@ fn search_refresh_keeps_selection_state() -> anyhow::Result<()> {
     book.fill_people();
     assert_eq!(book.people.visible.n_items(), 3000);
     let row = book.people.rows.item(1).unwrap();
+    let mutations = Rc::new(std::cell::Cell::new(0));
+    let count = mutations.clone();
+    let handler = book.people.rows.connect_items_changed(move |_, _, removed, added|
+        count.set(count.get() + removed + added));
+    book.people.selection.select_item(0, false);
+    assert_eq!(book.selected_items().len(), 2);
+    book.search.set_text("o");
+    wait(|| book.people.visible.n_items() == 2999);
+    assert_eq!(book.selected_items().len(), 1);
     book.search.set_text("Bob");
     wait(|| book.people.visible.n_items() == 1);
     assert_eq!(book.people.visible.item(0), Some(row));
     assert!(book.people.selection.is_selected(0));
+    assert_eq!(mutations.get(), 0);
+    book.people.rows.disconnect(handler);
     book.reload();
     wait(|| !book.loading.get());
     assert!(selected() && delete.is_sensitive());

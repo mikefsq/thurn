@@ -20,3 +20,11 @@ pub(super) fn add(s: &mut Store, f: i64, uid: u32, raw: &[u8], flags: u8) {
     s.store_body(f, uid, raw).unwrap();
     s.set_folder_state(f, FolderState { uidvalidity: 1, ..Default::default() }).unwrap();
 }
+
+pub(super) fn followup_store() -> Result<(tempfile::TempDir, Store, i64)> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
+    let store = Store::open(&paths)?;
+    let f = store.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+    Ok((dir, store, f))
+}

@@ -266,12 +266,13 @@ pub const EXAMPLE: &str = include_str!("config/example.toml");
 
 #[test]
 fn parses_example_account() -> Result<()> {
-    let example = EXAMPLE.split_once("# [[account]]").unwrap().1;
-    let account = example.split_once("# Microsoft 365").unwrap().0;
-    let text = account.lines().filter_map(|line| line.strip_prefix("# "))
-        .filter(|line| line.starts_with('[') || line.contains(" = ")).collect::<Vec<_>>().join("\n");
-    let cfg: Config = toml::from_str(&format!("[[account]]\n{text}"))?;
+    let text = EXAMPLE.lines().filter_map(|line| line.strip_prefix("# "))
+        .filter(|line| !line.starts_with('#') && (line.starts_with('[') || line.contains(" = ")))
+        .collect::<Vec<_>>().join("\n");
+    let cfg: Config = toml::from_str(&text)?;
+    Config::validate_structure(&cfg)?;
     assert_eq!(cfg.account("home")?.imap.as_ref().unwrap().host, "imap.example.com");
+    assert!(cfg.account("work")?.is_microsoft());
     Ok(())
 }
 

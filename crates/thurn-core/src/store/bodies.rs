@@ -295,3 +295,6 @@ impl Store {
         Ok(self.db.query_row("SELECT body_state = 3 FROM messages WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or(false))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -7,17 +7,12 @@ Usage: python3 -I -u scripts/e2e_crypto.py   (requires running test servers)
 import imaplib, os, shutil, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from e2e_lib import Checks, DOVECOT_IMAP, SMTP, compose, imap, mailpit
 from test_paths import CACHE, ROOT, CLI as THURN
 
 HOME = os.path.join(CACHE, "home-crypt")
 GNUPG = subprocess.run([os.path.join(ROOT, "scripts/test_gnupg.sh")], capture_output=True, text=True, check=True).stdout.strip()
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 def tool(cmd, data, home=GNUPG):
@@ -107,8 +102,7 @@ shutil.rmtree(OTHER)
 
 shutil.rmtree(os.path.join(CACHE, "vmail/crypt"), ignore_errors=True)
 time.sleep(0.5)
-m = imaplib.IMAP4("127.0.0.1", 31143)
-m.login("crypt", "pass")
+m = imap(user="crypt")
 for msg in messages:
     m.append("INBOX", None, imaplib.Time2Internaldate(time.time()), msg)
 m.logout()
@@ -117,7 +111,7 @@ shutil.rmtree(HOME, ignore_errors=True)
 os.makedirs(HOME)
 with open(os.path.join(HOME, "config.toml"), "w") as fh:
     fh.write('[[account]]\nname = "crypt"\n[[account.identity]]\naddress = "test@example.com"\n[account.imap]\nhost = "127.0.0.1"\n'
-             'port = 31143\nsecurity = "plain"\nuser = "crypt"\n[account.smtp]\nhost = "127.0.0.1"\nport = 31025\nsecurity = "plain"\n'
+             f'port = {DOVECOT_IMAP}\nsecurity = "plain"\nuser = "crypt"\n[account.smtp]\nhost = "127.0.0.1"\nport = {SMTP}\nsecurity = "plain"\n'
              'save_sent = "client"\n[account.auth]\nmethod = "password"\npassword = "pass"\n')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
 env = dict(os.environ, THURN_HOME=HOME, GNUPGHOME=GNUPG)
@@ -156,22 +150,11 @@ found = subprocess.run(["grep", "-rl", "Secret plans inside", os.path.join(HOME,
 check(not found, "decrypted text was never written to disk")
 
 print("4. sending: sign, encrypt, replies, drafts")
-import glob, json, urllib.request
-MAILPIT = "http://127.0.0.1:31080/api/v1"
-EDITOR = f"python3 -I {os.path.join(ROOT, 'scripts/fake_editor.py')}"
-
-
-def mailpit(path, method="GET"):
-    with urllib.request.urlopen(urllib.request.Request(MAILPIT + path, method=method)) as r:
-        body = r.read()
-    return json.loads(body) if body[:1] in (b"{", b"[") else body
+import glob
 
 
 def write(args, answer="y\n", **edits):
-    e = dict(env, EDITOR=EDITOR, **{f"FAKE_{k.upper()}": v for k, v in edits.items()})
-    e.pop("VISUAL", None)
-    p = subprocess.run([THURN, *args], env=e, input=answer, capture_output=True, text=True, timeout=60)
-    return p.stdout + p.stderr
+    return compose(HOME, *args, env=env, answer=answer, **edits)
 
 
 def sent_raw():
@@ -179,15 +162,14 @@ def sent_raw():
     msgs = mailpit("/messages?limit=1")["messages"]
     if not msgs:
         return b""
-    raw = mailpit(f"/message/{msgs[0]['ID']}/raw")
+    raw = mailpit(f"/message/{msgs[0]['ID']}/raw", raw=True)
     return raw[raw.index(b"From: "):] if b"From: " in raw else raw
 
 
 def roundtrip(raw, msgid):
     """Deliver what was sent back into the test mailbox and read it with thurn."""
     raw = raw.replace(b"Message-ID: <", f"Message-ID: <{msgid}-".encode(), 1)
-    c = imaplib.IMAP4("127.0.0.1", 31143)
-    c.login("crypt", "pass")
+    c = imap(user="crypt")
     c.append("INBOX", None, imaplib.Time2Internaldate(time.time()), raw)
     c.logout()
     subprocess.run([THURN, "sync", "--once"], env=env, capture_output=True, timeout=120)
@@ -266,5 +248,4 @@ p = subprocess.run([THURN, "key", "fetch", "0123456789ABCDEF0123456789ABCDEF0123
 check(p.returncode == 1 and "imported" not in p.stdout, f"key fetch from an unreachable keyserver fails cleanly ({time.time() - t0:.0f}s)")
 open(cfg_path, "w").write(orig)
 
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

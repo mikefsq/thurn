@@ -10,8 +10,12 @@ pub(super) fn shortcuts_window(parent: &gtk::ApplicationWindow) {
         grid.attach(&gtk::Label::builder().label(*title).xalign(0.0).css_classes(["heading"]).margin_top(if row == 0 { 0 } else { 10 }).build(), 0, row, 2, 1);
         row += 1;
         for &(action, keys, what) in *keys {
-            let k = keys.iter().map(|key| {
-                if !action.is_empty() && let Some((key, mods)) = gtk::accelerator_parse(*key) {
+            let k = shortcut_keys(keys).iter().map(|key| {
+                if !action.is_empty() && let Some((key, mods)) = gtk::accelerator_parse(key) {
+                    #[cfg(target_os = "macos")]
+                    if mods.contains(gtk::gdk::ModifierType::META_MASK) {
+                        return format!("⌘{}", gtk::accelerator_get_label(key, mods - gtk::gdk::ModifierType::META_MASK));
+                    }
                     return gtk::accelerator_get_label(key, mods).to_string();
                 }
                 (*key).to_string()
@@ -21,8 +25,6 @@ pub(super) fn shortcuts_window(parent: &gtk::ApplicationWindow) {
             row += 1;
         }
     }
-    #[cfg(target_os = "macos")]
-    b.append(&gtk::Label::new(Some("Command also works for Ctrl shortcuts except Ctrl+M.")));
     b.append(&grid);
     w.set_child(Some(&gtk::ScrolledWindow::builder().child(&b).build()));
     w.present();

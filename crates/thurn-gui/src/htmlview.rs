@@ -806,3 +806,6 @@ fn print_releases_window() -> anyhow::Result<()> {
     parent.destroy();
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

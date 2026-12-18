@@ -255,3 +255,6 @@ pub(super) fn normalize_zones(root: &mut Component) {
     }
     walk(root, &renames);
 }
+
+#[cfg(test)]
+mod tests;

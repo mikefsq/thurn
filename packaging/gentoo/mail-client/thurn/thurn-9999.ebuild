@@ -22,6 +22,8 @@ LICENSE+="
 SLOT="0"
 IUSE="+webkit"
 
+# Keep native requirements aligned with packaging/debian/build-deps.txt, scripts/check-deps.sh,
+# macos.yml and windows.yml.
 DEPEND="
 	>=gui-libs/gtk-4.12:4
 	>=dev-libs/glib-2.74:2

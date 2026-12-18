@@ -186,6 +186,11 @@ pub(super) fn run() -> glib::ExitCode {
     let screenshot = args.iter().position(|a| a == "--screenshot").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
     let demo = args.iter().position(|a| a == "--demo-compose").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
     let demo_settings = args.iter().position(|a| a == "--demo-settings").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
+    let check_render = args.iter().any(|a| a == "--check-render");
+    if check_render && let Err(error) = check_profile() {
+        eprintln!("thurn: --check-render: {error:#}");
+        return glib::ExitCode::FAILURE;
+    }
     if let Ok(paths) = Paths::discover() {
         let _ = thurn_core::logging::init(&paths);
     }
@@ -204,11 +209,6 @@ pub(super) fn run() -> glib::ExitCode {
     }
     // Route external mail links and files to the running instance. Development profiles run
     // separately.
-    let check_render = args.iter().any(|a| a == "--check-render");
-    if check_render && std::env::var_os("THURN_HOME").is_none_or(|p| p.is_empty()) {
-        eprintln!("thurn: --check-render requires an isolated THURN_HOME");
-        return glib::ExitCode::FAILURE;
-    }
     let dev = check_render || screenshot.is_some() || demo.is_some() || demo_settings.is_some() || args.iter().any(|a| a.starts_with("--demo"));
     let flags = if dev { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::HANDLES_OPEN };
     #[cfg(target_os = "linux")]
@@ -370,23 +370,77 @@ pub(super) fn run() -> glib::ExitCode {
     }
     #[cfg(has_webkit)]
     let _shutdown = htmlview::Shutdown;
+    if check_render {
+        // Cover startup prompts too, before a reader window exists.
+        let app = app.downgrade();
+        let success = render_ok.clone();
+        glib::timeout_add_local_once(Duration::from_secs(30), move || {
+            success.set(false);
+            eprintln!("thurn: timed out waiting for the first message to render");
+            if let Some(gui) = GUI.with(|g| g.borrow().clone()) { gui.request_quit(); }
+            if let Some(app) = app.upgrade() { app.quit(); }
+        });
+    }
     let result = app.run_with_args(&pass);
     if check_render && !render_ok.get() { glib::ExitCode::FAILURE } else { result }
 }
 
-// Installed-package smoke test. No scripted actions or files are exposed by the release build.
+// Package scripts seed a fresh profile with a single offline Maildir.
+fn check_profile() -> anyhow::Result<()> {
+    anyhow::ensure!(std::env::var_os("THURN_HOME").is_some_and(|p| std::path::Path::new(&p).is_absolute()),
+        "set THURN_HOME to an isolated test profile");
+    let paths = Paths::discover()?;
+    anyhow::ensure!(!paths.data_dir.join("gui-state").try_exists()?, "use a fresh THURN_HOME for the render check");
+    let cfg = Config::existing(&paths.config_file)?;
+    anyhow::ensure!(cfg.local.len() == 1 && cfg.accounts.is_empty() && cfg.dav.is_empty() && cfg.subscriptions.is_empty(),
+        "expected only a local test mailbox");
+    anyhow::ensure!(paths.db().is_file() && Store::open_browser(&paths)?.max_message_id()? > 0,
+        "index a test message first");
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum RenderCheck {
+    #[default]
+    Off,
+    Waiting,
+    Loaded(i64, bool),
+    Failed,
+}
+
 fn check_package(gui: &Rc<Gui>, success: Rc<Cell<bool>>) {
-    let gui = gui.clone();
-    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
-        if gui.list.len() > 0 { gui.list.selection.select_item(0, true); }
-        let window = gui.window.clone();
-        glib::timeout_add_local_once(Duration::from_secs(2), move || {
-            let snapshot = gtk::Snapshot::new();
-            gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, window.width().into(), window.height().into());
-            let rendered = snapshot.to_node().zip(window.renderer())
-                .is_some_and(|(node, renderer)| renderer.render_texture(&node, None).save_to_png_bytes().len() >= 1024);
-            success.set(rendered);
-            if let Some(app) = window.application() { app.quit(); }
-        });
+    gui.render_check.set(RenderCheck::Waiting);
+    let weak = gui.weak.clone();
+    glib::timeout_add_local(Duration::from_millis(50), move || {
+        let Some(gui) = weak.upgrade() else { return glib::ControlFlow::Break };
+        match gui.render_check.get() {
+            RenderCheck::Waiting => {
+                if gui.list.len() > 0 && !gui.list.selection.is_selected(0) {
+                    gui.list.selection.select_item(0, true);
+                }
+                return glib::ControlFlow::Continue;
+            }
+            RenderCheck::Loaded(id, html) => {
+                let window = &gui.window;
+                let body = &gui.preview;
+                let page = if html { "html" } else { "text" };
+                if gui.list.row_at(0).is_some_and(|r| r.id == id)
+                    && body.stack.visible_child_name().as_deref() == Some(page)
+                    && (html || body.text.buffer().char_count() > 0)
+                    && body.stack.is_mapped()
+                {
+                    let snap = gtk::Snapshot::new();
+                    gtk::WidgetPaintable::new(Some(window)).snapshot(&snap, window.width().into(), window.height().into());
+                    success.set(snap.to_node().zip(window.renderer()).is_some_and(|(node, renderer)|
+                        renderer.render_texture(&node, None).save_to_png_bytes().len() >= 1024));
+                }
+                // The first paint can follow publication of the body by a frame.
+                if !success.get() { return glib::ControlFlow::Continue; }
+            }
+            RenderCheck::Failed | RenderCheck::Off => {}
+        }
+        if !success.get() { eprintln!("thurn: first message failed to render"); }
+        gui.request_quit();
+        glib::ControlFlow::Break
     });
 }

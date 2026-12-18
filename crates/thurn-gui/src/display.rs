@@ -250,7 +250,15 @@ impl Gui {
         p.date.set_text(&full_date(row.date));
         p.subject.set_text(&ready.subject);
         p.show_content();
-        if std::ptr::eq(p, &self.preview) && p.arm_read.replace(false) && row.flags & store::SEEN == 0 {
+        if !std::ptr::eq(p, &self.preview) { return; }
+        if matches!(self.render_check.get(), startup::RenderCheck::Waiting) {
+            self.render_check.set(if s.html && html_enabled() && !html_ready {
+                startup::RenderCheck::Failed
+            } else {
+                startup::RenderCheck::Loaded(row.id, html_ready)
+            });
+        }
+        if p.arm_read.replace(false) && row.flags & store::SEEN == 0 && matches!(self.render_check.get(), startup::RenderCheck::Off) {
             let now = Instant::now();
             self.shown_at.set(Some(now));
             self.wake_at(now + self.cfg().view.mark_read_delay());

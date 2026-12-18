@@ -151,3 +151,6 @@ pub(super) fn date_values(p: &Prop) -> Result<Vec<When>> {
 pub fn week_start(d: Date) -> Date {
     d - d.weekday().to_monday_zero_offset().days()
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,7 +1,9 @@
 [package]
 name = "thurn-render"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -11,9 +13,9 @@ description = "Message rendering for thurn"
 ammonia = "4.2.5"
 cssparser = { version = "0.36", default-features = false }
 psl = "2"
-base64 = "0.23.1"
+base64.workspace = true
 html2text = "0.17.4"
-idna = "1.1.0"
+idna.workspace = true
 lol_html = "3.0.3"
-mail-parser = "0.11.9"
-url = "2.5.9"
+mail-parser.workspace = true
+url.workspace = true

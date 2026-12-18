@@ -4,53 +4,22 @@ invitations. Sending requires an explicit action.
 
 Usage: python3 -I -u scripts/e2e_invites.py
 """
-import base64, imaplib, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
+import imaplib, os, re, shutil, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI as THURN
+import e2e_lib as lib
+from e2e_lib import Checks, DAV, DOVECOT_IMAP, SMTP, dav, dav_hrefs, imap, mailpit
 
-DAV = "http://127.0.0.1:31232"
 CAL = "/test/calendar/"
-MAILPIT = "http://127.0.0.1:31080/api/v1"
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 def run(*args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home, TZ="UTC"), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
-    return p.returncode, (p.stdout + p.stderr).strip()
-
-
-def dav(method, path, body=None, headers=None):
-    req = urllib.request.Request(DAV + path, data=body.encode() if body else None, method=method)
-    req.add_header("Authorization", "Basic " + base64.b64encode(b"other:pass" if path.startswith("/other/") else b"test:pass").decode())
-    for k, v in (headers or {}).items():
-        req.add_header(k, v)
-    try:
-        with urllib.request.urlopen(req) as r:
-            return r.status, r.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+    return lib.run(home, *args, env={"TZ": "UTC"}, timeout=300)
 
 
 def hrefs():
-    return collection_hrefs(CAL) + collection_hrefs("/other/calendar/")
-
-def collection_hrefs(path):
-    _, listing = dav("PROPFIND", path, '<?xml version="1.0"?><propfind xmlns="DAV:"><prop><getetag/></prop></propfind>', {"Depth": "1"})
-    return re.findall(r"<(?:\w+:)?href>([^<]+\.ics)</", listing)
-
-
-def mailpit(path, method="GET"):
-    req = urllib.request.Request(MAILPIT + path, method=method)
-    with urllib.request.urlopen(req) as r:
-        body = r.read()
-    return json.loads(body) if body[:1] in (b"{", b"[") else body.decode()
+    return dav_hrefs(CAL) + dav_hrefs("/other/calendar/")
 
 
 def sent():
@@ -68,8 +37,7 @@ def deliver(user, msgid, subject, frm, to, ics, method, vouched=True):
     msg = (f"{auth}From: {frm}\r\nTo: {to}\r\nSubject: {subject}\r\nMessage-ID: <{msgid}>\r\nDate: Wed, 02 Dec 2026 10:00:00 +0000\r\n"
            f"MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n{subject}\r\n"
            f"--b\r\nContent-Type: text/calendar; method={method}; charset=utf-8\r\n\r\n{ics}\r\n--b--\r\n")
-    m = imaplib.IMAP4("127.0.0.1", 31143)
-    m.login(user, "pass")
+    m = imap(user=user)
     m.append("INBOX", None, imaplib.Time2Internaldate(time.time()), msg.encode())
     m.logout()
 
@@ -90,8 +58,7 @@ for h in hrefs():
     dav("DELETE", h)
 mailpit("/messages", "DELETE")
 for user in ("test", "other"):
-    m = imaplib.IMAP4("127.0.0.1", 31143)
-    m.login(user, "pass")
+    m = imap(user=user)
     for box, q in (("INBOX", 'SUBJECT "e2e-invite"'), ("Sent", 'SUBJECT "Board meeting"'), ("Sent", 'SUBJECT "Review"'), ("Sent", 'SUBJECT "Offsite"')):
         m.select(box)
         _, d = m.search(None, q)
@@ -102,7 +69,7 @@ for user in ("test", "other"):
 
 home = tempfile.mkdtemp(prefix="thurn-inv-")
 with open(os.path.join(home, "config.toml"), "w") as f:
-    f.write("""[[account]]
+    f.write(f"""[[account]]
 name = "gmail"
 trusted_auth = "test.example"
 [[account.identity]]
@@ -110,12 +77,12 @@ address = "test@example.com"
 name = "Test User"
 [account.imap]
 host = "127.0.0.1"
-port = 31143
+port = {DOVECOT_IMAP}
 security = "plain"
 user = "test"
 [account.smtp]
 host = "127.0.0.1"
-port = 31025
+port = {SMTP}
 security = "plain"
 save_sent = "client"
 [account.auth]
@@ -124,7 +91,7 @@ password = "pass"
 [account.sync]
 headers = "30d"
 [account.cal]
-url = "http://127.0.0.1:31232/"
+url = "{DAV}/"
 user = "test"
 password = "pass"
 
@@ -136,12 +103,12 @@ address = "boss@second.example"
 name = "The Boss"
 [account.imap]
 host = "127.0.0.1"
-port = 31143
+port = {DOVECOT_IMAP}
 security = "plain"
 user = "other"
 [account.smtp]
 host = "127.0.0.1"
-port = 31025
+port = {SMTP}
 security = "plain"
 save_sent = "server"
 [account.auth]
@@ -150,7 +117,7 @@ password = "pass"
 [account.sync]
 headers = "30d"
 [account.cal]
-url = "http://127.0.0.1:31232/"
+url = "{DAV}/"
 user = "other"
 password = "pass"
 """)
@@ -184,8 +151,7 @@ if msgs:
     check("Accepted: Board meeting" in m["Subject"], f"subject: {m['Subject']}")
 
 run("sync", "--once")
-m = imaplib.IMAP4("127.0.0.1", 31143)
-m.login("test", "pass")
+m = imap()
 m.select("Sent")
 _, d = m.search(None, 'SUBJECT "Accepted: Board meeting"')
 m.logout()
@@ -265,8 +231,7 @@ outlook = ("From: Dana Lee <dana@corp.example>\r\nTo: test@example.com\r\nSubjec
            "--m\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Join the meeting</p>\r\n"
            f"--a\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--a--\r\n"
            f"--m\r\nContent-Type: application/ics; name=invite.ics\r\nContent-Disposition: attachment; filename=invite.ics\r\nContent-Transfer-Encoding: base64\r\n\r\n{enc}\r\n--m--\r\n")
-m = imaplib.IMAP4("127.0.0.1", 31143)
-m.login("test", "pass")
+m = imap()
 m.append("INBOX", None, imaplib.Time2Internaldate(time.time()), outlook.encode())
 m.logout()
 run("sync", "--once")
@@ -506,5 +471,4 @@ if os.environ.get("THURN_KEEP"):
     print(f"kept {home}")
 else:
     shutil.rmtree(home)
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

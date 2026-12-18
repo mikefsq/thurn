@@ -83,7 +83,10 @@ impl Gui {
             let Some(g) = w.upgrade() else { return };
             match r {
                 Ok(0) => match thurn_core::accounts::update(&g.paths.config_file, "", &[(vec!["security", "warn_plain_passwords"], thurn_core::accounts::Value::Bool(false))]) {
-                    Ok(cfg) => { g.apply_settings(cfg, false); g.set_status("no more warnings about credentials in config.toml (Settings → General → Passwords turns them back on)", false); },
+                    Ok(cfg) => {
+                        std::sync::Arc::make_mut(&mut g.cfg.borrow_mut()).security.warn_plain_passwords = cfg.security.warn_plain_passwords;
+                        g.set_status("no more warnings about credentials in config.toml (Settings → General → Passwords turns them back on)", false);
+                    }
                     Err(e) => g.set_status(&format!("{e:#}"), true),
                 },
                 Ok(2) => match thurn_core::accounts::move_passwords_to_keyring(&g.paths.config_file) {

@@ -82,8 +82,8 @@ jobs:
       - name: Install GTK and headless Wayland
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev \
-            libgpgme-dev libical-dev clang libclang-dev mold weston dbus-daemon bubblewrap xdg-dbus-proxy \
+          grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends \
+            weston dbus-daemon bubblewrap xdg-dbus-proxy \
             python3-dbus python3-gi gir1.2-glib-2.0 fonts-dejavu-core
       - name: Test security controls without release credentials
         shell: bash

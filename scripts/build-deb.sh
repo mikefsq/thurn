@@ -38,7 +38,7 @@ cd "$(dirname "$0")/.."
 # CI preloads the build image with BuildKit. Local builds reuse their own image.
 IMAGE=${THURN_DEB_IMAGE:-}
 if [ -z "$IMAGE" ]; then
-    IMAGE=thurn-deb-build:$target-$(sha256sum packaging/Dockerfile.debian | cut -c1-12)
+    IMAGE=thurn-deb-build:$target-$(cat packaging/Dockerfile.debian packaging/debian/build-deps.txt | sha256sum | cut -c1-12)
     docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build --build-arg BASE_IMAGE="$base_image" -t "$IMAGE" -f packaging/Dockerfile.debian packaging
 fi
 WORK=$(mktemp -d)

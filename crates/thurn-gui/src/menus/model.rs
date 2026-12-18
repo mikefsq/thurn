@@ -182,14 +182,7 @@ pub(crate) fn build(app: &gtk::Application) {
 
     for &(action, keys, _) in SHORTCUTS.iter().flat_map(|(_, group)| *group) {
         if action.is_empty() { continue; }
-        #[cfg(target_os = "macos")]
-        let commands: Vec<_> = keys.iter()
-            .filter(|key| key.starts_with("<Control>") && **key != "<Control>m") // Cmd+M minimizes.
-            .map(|key| key.replace("<Control>", "<Meta>"))
-            .collect();
-        #[cfg(target_os = "macos")]
-        let keys = &commands.iter().map(String::as_str).chain(keys.iter().copied()).collect::<Vec<_>>();
-        app.set_accels_for_action(action, keys);
+        app.set_accels_for_action(action, &shortcut_keys(keys).iter().map(String::as_str).collect::<Vec<_>>());
     }
 }
 

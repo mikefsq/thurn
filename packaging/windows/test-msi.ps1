@@ -84,6 +84,13 @@ try {
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     & $cli --version
     if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
+    $mail = Join-Path $work 'Installed archive'
+    & $cli account add-local Test $mail --create
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create test archive' }
+    [IO.File]::WriteAllText((Join-Path $mail 'new\fixture'),
+        "From: test@example.org`r`nSubject: Msicheck`r`nMessage-ID: <msi@example.org>`r`nContent-Type: text/html`r`n`r`n<p>Test body</p>`r`n")
+    & $cli sync --once
+    if ($LASTEXITCODE -ne 0) { throw 'Could not index test mail' }
     $reader = Start-Process $exe -PassThru -ArgumentList '--check-render'
     if (!$reader.WaitForExit(60000)) { $reader.Kill(); $reader.WaitForExit(); throw 'Installed desktop timed out' }
     if ($reader.ExitCode -ne 0) { throw 'Installed desktop failed' }

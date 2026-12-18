@@ -11,6 +11,8 @@ pub(super) struct LiveSync {
     tx: thurn_core::sync::EventSender,
     pub(super) applying: Cell<bool>,
     again: Cell<bool>,
+    #[cfg(test)]
+    starts: Cell<usize>,
     pending: RefCell<Vec<(String, Cmd)>>,
 }
 
@@ -21,6 +23,8 @@ impl LiveSync {
             tx,
             applying: Cell::new(false),
             again: Cell::new(false),
+            #[cfg(test)]
+            starts: Cell::new(0),
             pending: Default::default(),
         }
     }
@@ -119,7 +123,7 @@ impl Gui {
             let result = gio::spawn_blocking(move || Config::load_for_setup(&file)).await;
             if !Arc::ptr_eq(&before, &self.cfg()) { continue; }
             match result {
-                Ok(Ok(cfg)) => self.apply_settings(cfg, false),
+                Ok(Ok(cfg)) => { self.refresh_settings(cfg, false); }
                 Ok(Err(e)) => self.set_status(&format!("Cannot reload settings: {e:#}"), true),
                 Err(_) => self.set_status("Settings loader stopped.", true),
             }
@@ -181,8 +185,7 @@ impl Gui {
             .iter()
             .map(|t| (t.keyword(), t.color.clone(), t.name.clone()))
             .collect();
-        *self.searches.borrow_mut() = cfg.searches.clone();
-        self.fill_saved_searches();
+        if old.searches != cfg.searches { self.fill_saved_searches(); }
         if accounts_changed {
             self.account_style
                 .load_from_string(&folders::account_css(&cfg));
@@ -286,6 +289,8 @@ impl Gui {
                         }
                         start.and_then(|(cfg, engine)| {
                             g.store.refresh_roots(&g.paths)?;
+                            #[cfg(test)]
+                            g.engine.starts.set(g.engine.starts.get() + 1);
                             g.engine.current.replace(Some(engine));
                             if storage && !g.engine.again.get() {
                                 g.refresh_settings(cfg, true);
@@ -398,6 +403,118 @@ password="unused"
         g.window.set_focusable(false);
         g.window.set_opacity(0.0);
         Ok((app, g, db, first, second))
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK"]
+    fn saving_search_during_apply_starts_engine_once() -> anyhow::Result<()> {
+        let (_app, g, ..) = test_mailboxes()?;
+        let archive = g.paths.config_file.parent().unwrap().join("new-account");
+        let cfg = thurn_core::accounts::create_local(&g.paths, "Local", &archive)?;
+        g.apply_settings(cfg, false);
+        assert!(g.engine.applying.get());
+        g.update_searches(thurn_core::accounts::add_search(&g.paths.config_file, "Active", "is:unread")?);
+        g.default_view_action.change_state(&"text".to_variant());
+        glib::MainContext::default().block_on(g.reload_config());
+        wait(|| !g.engine.applying.get());
+        assert_eq!(g.engine.starts.get(), 1);
+        assert_eq!(g.cfg().searches[0].name, "Active");
+        assert_eq!(g.default_view().as_str(), "text");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK"]
+    fn saved_search_round_trip() -> anyhow::Result<()> {
+        let (_app, g, ..) = test_mailboxes()?;
+        let file = &g.paths.config_file;
+        g.update_searches(thurn_core::accounts::add_search(file, "Pending", "is:unread")?);
+        let popover = g.saved_btn.popover().unwrap();
+        let button = |name: &str| crate::local_pim_test::find(popover.upcast_ref(),
+            &|b: &gtk::Button| b.label().as_deref() == Some(name)).unwrap();
+        button("Pending").emit_clicked();
+        assert_eq!(g.search.text(), "is:unread");
+        assert_eq!(Config::existing(file)?.searches, g.cfg().searches);
+        button("✕").emit_clicked();
+        assert!(g.cfg().searches.is_empty() && Config::existing(file)?.searches.is_empty());
+        assert_eq!(g.engine.starts.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK"]
+    fn reload_config_retries_after_replacement() -> anyhow::Result<()> {
+        let (_app, g, ..) = test_mailboxes()?;
+        let mut loading = std::pin::pin!(g.reload_config());
+        // Poll once to capture the old snapshot and dispatch the read. Replace
+        // both the file and the live snapshot before GTK can deliver the result.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(loading.as_mut().poll(&mut cx).is_pending());
+        let cfg = thurn_core::accounts::add_search(&g.paths.config_file, "New", "is:read")?;
+        g.update_searches(cfg);
+        let installed = g.cfg();
+        glib::MainContext::default().block_on(loading);
+        assert!(!Arc::ptr_eq(&installed, &g.cfg()));
+        assert_eq!(g.cfg().searches, Config::existing(&g.paths.config_file)?.searches);
+        assert_eq!(g.cfg().searches[0].name, "New");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK"]
+    fn undo_restores_moved_rows() -> anyhow::Result<()> {
+        let (_app, g, db, ..) = test_mailboxes()?;
+        let archive = g.paths.config_file.parent().unwrap().join("undo-mail");
+        let cfg = thurn_core::accounts::create_local(&g.paths, "Undo", &archive)?;
+        let account = cfg.local[0].name.clone();
+        for i in [1, 2] {
+            std::fs::write(archive.join(format!("new/msg{i}")),
+                format!("Message-ID: <undo{i}@example.org>\r\nSubject: Undo {i}\r\n\r\nTest"))?;
+        }
+        g.apply_settings(cfg, false);
+        wait(|| !g.engine.applying.get() && db.folder_named(&account, "INBOX").unwrap().is_some());
+        let inbox = db.folder_named(&account, "INBOX")?.unwrap();
+        g.reload_folders();
+        wait(|| g.folders.select_folder(inbox));
+        wait(|| g.list.total() == 2 && g.rows.load.borrow().is_none());
+        let rows = db.list(&[inbox])?;
+        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+        g.finish_move(rows, thurn_core::actions::Target::Trash);
+        assert!(g.undo_act.is_visible());
+        wait(|| db.list(&[inbox]).unwrap().is_empty());
+        g.undo_last();
+        wait(|| ids.iter().all(|&id| g.list.contains_id(id)) && db.list(&[inbox]).unwrap().len() == 2);
+        assert!(!g.undo_act.is_visible());
+        Ok(())
+    }
+
+    #[cfg(has_webkit)]
+    #[test]
+    #[ignore = "requires isolated WebKitGTK"]
+    fn prepare_failure_falls_back_to_text() -> anyhow::Result<()> {
+        use webkit6::prelude::*;
+        let _shutdown = crate::htmlview::Shutdown;
+        let (_app, g, db, folder, _) = test_mailboxes()?;
+        db.store_body(folder, 100, b"Subject: Failure\r\nContent-Type: text/html\r\n\r\n<p>Fallback body</p>")?;
+        wait(|| g.list.total() == 400 && g.rows.load.borrow().is_none());
+        g.window.set_opacity(1.0);
+        let view = g.html.view();
+        view.connect_load_changed(|view, event| {
+            if event == webkit6::LoadEvent::Started {
+                let error = glib::Error::new(gio::IOErrorEnum::Failed, "test load failure");
+                view.emit_by_name::<bool>("load-failed", &[&event, &"about:blank", &error]);
+            }
+        });
+        g.render_check.set(crate::startup::RenderCheck::Waiting);
+        g.list.go_to(100);
+        wait(|| g.preview.subject.text() == "Failure");
+        assert!(matches!(g.render_check.get(), crate::startup::RenderCheck::Failed));
+        assert!(!g.preview.original_btn.is_visible());
+        assert_eq!(g.preview.stack.visible_child_name().as_deref(), Some("text"));
+        let buf = g.preview.text.buffer();
+        let body = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+        assert!(body.contains("Fallback body") && body.contains("HTML preview unavailable"), "{body}");
+        Ok(())
     }
 
     #[track_caller]
@@ -732,8 +849,12 @@ password="unused"
                 observed.set(p.holding_content() && !p.empty.is_visible() && p.subject.text() == "First");
             }
         });
-        g.apply_default_view(DefaultView::Original);
+        let current = g.shown.get();
+        g.default_view_action.change_state(&"original".to_variant());
+        assert_eq!(g.shown.get(), current);
+        assert!(!g.original.get());
         g.list.go_to(101);
+        wait(|| g.original.get());
         wait(|| p.subject.text() == "Second");
         view.disconnect(handler);
         assert!(held.get());

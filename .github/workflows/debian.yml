@@ -76,7 +76,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/deb-cache/target/ci-deps
-          key: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian') }}
+          key: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}
           restore-keys: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-
 
       - name: Compile release binaries and tests on a cache miss

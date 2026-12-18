@@ -1,7 +1,9 @@
 [package]
 name = "thurn-core"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -12,9 +14,9 @@ graph-fixture = []
 
 [dependencies]
 age = "0.13.0"
-anyhow = "1.0.105"
+anyhow.workspace = true
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
-base64 = "0.23.1"
+base64.workspace = true
 bytes = "1"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 jiff.workspace = true
@@ -24,27 +26,27 @@ futures = "0.3.34"
 getrandom = { version = "0.4", features = ["std"] }
 gpgme = "0.11.0"
 httparse = "1.10.1"
-idna = "1.1.0"
+idna.workspace = true
 jmap-client = { version = "0.4.5", default-features = false, features = ["async", "ring"] }
 lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "smtp-transport"] }
-libc = "0.2.191"
-log = { version = "0.4.35", features = ["std", "kv"] }
+libc.workspace = true
+log = { workspace = true, features = ["std", "kv"] }
 mail-builder = "2.0.1"
-mail-parser = "0.11.9"
-thurn-dav = { version = "0.1.0", path = "../thurn-dav" }
-thurn-render = { version = "0.1.0", path = "../thurn-render" }
+mail-parser.workspace = true
+thurn-dav.workspace = true
+thurn-render.workspace = true
 notify = "9.0.0"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "blocking", "stream"] }
+reqwest = { workspace = true, features = ["json", "blocking", "stream"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
 scrypt = { version = "0.12", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json.workspace = true
 sha2 = "0.11.3"
 socket2 = { version = "0.6", features = ["all"] }
-tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
-toml = "1.2.3"
+toml.workspace = true
 toml_edit = "0.25.21"
 uuid = { version = "1", features = ["v4", "v5"] }
 zeroize = "1.9"
@@ -66,7 +68,7 @@ secret-service = { version = "6.0.0", features = ["crypto-rust"] }
 inotify = { version = "0.11.5", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security",
     "Win32_Security_Authorization", "Win32_Security_Credentials",
     "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
@@ -75,4 +77,4 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }

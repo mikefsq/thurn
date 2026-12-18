@@ -3,6 +3,10 @@ use crate::html_api::HtmlApi as _;
 use super::*;
 
 impl Gui {
+    pub(super) fn update_searches(self: &Rc<Self>, cfg: Config) {
+        Arc::make_mut(&mut self.cfg.borrow_mut()).searches = cfg.searches;
+        self.fill_saved_searches();
+    }
     /// Multiply the current zoom by the requested factor. Zero restores the theme size.
     pub(crate) fn zoom_by(&self, by: f64) {
         let z = if by == 0.0 { 1.0 } else { (self.zoom.get() * by).clamp(0.5, 3.0) };
@@ -43,7 +47,8 @@ impl Gui {
         b.set_margin_end(4);
         b.set_margin_top(4);
         b.set_margin_bottom(4);
-        let searches = self.searches.borrow().clone();
+        let cfg = self.cfg();
+        let searches = &cfg.searches;
         if searches.is_empty() {
             b.append(&gtk::Label::builder().label("No saved searches yet.").xalign(0.0).css_classes(["dim"]).build());
         }
@@ -66,7 +71,7 @@ impl Gui {
                 let Some(g) = g.upgrade() else { return };
                 match thurn_core::accounts::remove_search(&g.paths.config_file, &name) {
                     Ok(c) => {
-                        g.apply_settings(c, false);
+                        g.update_searches(c);
                     }
                     Err(e) => g.set_status(&format!("{e:#}"), true),
                 }
@@ -90,7 +95,7 @@ impl Gui {
                 let Some(g) = g2.upgrade() else { return };
                 match thurn_core::accounts::add_search(&g.paths.config_file, &name, &q) {
                     Ok(c) => {
-                        g.apply_settings(c, false);
+                        g.update_searches(c);
                         g.set_status(&format!("saved the search “{name}”"), false);
                     }
                     Err(e) => g.set_status(&format!("{e:#}"), true),

@@ -1,36 +1,50 @@
 """Check binary selection and actual Graph requests in separate CLI processes."""
-from contextlib import ExitStack
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from threading import Thread
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixture
+from e2e_lib import Checks, QuietHandler, run, serve
 
 SCRIPT = Path(fixture.__file__)
 PROD = b"thurn-build-features:;"
 TEST = b"thurn-build-features:graph-fixture;"
 
 
-class Recorder(BaseHTTPRequestHandler):
+class Recorder(QuietHandler):
     def do_GET(self):
         self.server.calls.append(self.headers.get("Authorization"))
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b'{"id":"inbox"}')
+        self.send(200, {"id": "inbox"})
 
     do_CONNECT = do_POST = do_GET
 
-    def log_message(self, *args):
-        pass
-
 
 class FixtureTests(unittest.TestCase):
+    def test_independent_checks(self):
+        failed = Checks()
+        with redirect_stdout(StringIO()) as output:
+            failed(False, "intentional failure")
+            Checks().finish()
+            with self.assertRaises(SystemExit) as error:
+                failed.finish()
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("FAIL intentional failure", output.getvalue())
+
+    def test_scenario_environment(self):
+        with tempfile.TemporaryDirectory(prefix="test profile ") as home:
+            env = {"VISUAL": "wrong editor", "THURN_HOME": "wrong profile"}
+            code, out = run(home, "-I", "-c", "import os; print(os.getenv('THURN_HOME'), "
+                            "os.getenv('EDITOR'), os.getenv('VISUAL'), input())",
+                            cli=sys.executable, env=env, editor="editor", stdin="test", strip=False)
+            self.assertEqual((code, out), (0, f"{home} editor None test\n"))
+            self.assertEqual(env["VISUAL"], "wrong editor")
+
     def test_staged_files(self):
         with tempfile.TemporaryDirectory() as root:
             binary = Path(root) / "thurn.exe"
@@ -73,12 +87,8 @@ class FixtureTests(unittest.TestCase):
         slots = fixture.supplied()
         prod = slots.get("THURN_TEST_CLI") or fixture.build("dev", kind="production")
         test = slots.get("THURN_FIXTURE_CLI") or fixture.build("dev")
-        with fixture.fixture_profile() as home, ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as server, \
-                ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as proxy, ExitStack() as cleanup:
-            for recorder in [server, proxy]:
-                recorder.calls = []
-                Thread(target=recorder.serve_forever, daemon=True).start()
-                cleanup.callback(recorder.shutdown)
+        with fixture.fixture_profile() as home, serve(Recorder) as server, serve(Recorder) as proxy:
+            server.calls, proxy.calls = [], []
             url = f"http://127.0.0.1:{proxy.server_port}"
             env = fixture.environment(home, server.server_port, "dummy-bearer", HTTP_PROXY=url, HTTPS_PROXY=url,
                                       http_proxy=url, https_proxy=url, NO_PROXY="", no_proxy="")
@@ -97,6 +107,23 @@ class FixtureTests(unittest.TestCase):
             subprocess.run([test, "doctor"], env=env, check=True, timeout=10, capture_output=True)
             self.assertEqual(server.calls, ["Bearer dummy-bearer"])
             self.assertEqual(proxy.calls, [])
+
+            # Plain SMTP is reserved for the loopback refusal stub in e2e_graph.
+            config = Path(home) / "config.toml"
+            original = config.read_text()
+            def validate(cli, host="127.0.0.1", security="plain", allowed=False):
+                config.write_text(original.replace("smtp.office365.com", host).replace("starttls", security))
+                code, out = run(home, "account", "list", cli=cli, env=env)
+                self.assertEqual(code == 0, allowed, out)
+                if not allowed:
+                    self.assertRegex(out, "secure Microsoft server|marked THURN_HOME")
+
+            validate(prod)
+            validate(test, allowed=True)
+            validate(test, host="example.invalid")
+            validate(test, security="tls")
+            marker.unlink()
+            validate(test)
 
     def refused(self, binary, env):
         result = subprocess.run([binary, "doctor"], env=env, timeout=10, capture_output=True)

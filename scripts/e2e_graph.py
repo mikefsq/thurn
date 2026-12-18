@@ -6,30 +6,30 @@ Send mail through Graph: when set up for it, and when Microsoft refuses SMTP.
 Usage: python3 -I -u scripts/e2e_graph.py. Uses THURN_FIXTURE_CLI or builds
 with --features graph-fixture --target-dir target/fixture.
 """
-import imaplib, json, os, socket, socketserver, subprocess, sys, threading, time, urllib.request
+import atexit, imaplib, json, os, socketserver, subprocess, sys, threading, time, urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, SMTP, imap, mailpit
 import fixture
 from fixture import ROOT
 
 THURN = fixture.fixture_cli()
 
-MAILPIT = "http://127.0.0.1:31080/api/v1"
-failures = 0
+check = Checks()
 
 
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+fake = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "scripts/fake_graph.py"), "0"],
+                        stdout=subprocess.PIPE, text=True)
 
 
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-port = s.getsockname()[1]
-s.close()
-fake = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "scripts/fake_graph.py"), str(port)], stdout=subprocess.PIPE, text=True)
-fake.stdout.readline()
+@atexit.register
+def stop_graph():
+    fake.terminate()
+    fake.wait(timeout=5)
+
+
+port = int(fake.stdout.readline())
 GRAPH = f"http://127.0.0.1:{port}"
 
 
@@ -41,15 +41,11 @@ def g(path, body=None, method=None):
     return json.loads(b) if b else None
 
 
-def mailpit(path, method="GET"):
-    req = urllib.request.Request(MAILPIT + path, method=method)
-    with urllib.request.urlopen(req) as r:
-        b = r.read()
-    return json.loads(b) if b[:1] in (b"{", b"[") else b.decode()
-
-
 profile = fixture.fixture_profile()
 home = profile.name
+
+
+smtp_commands = []
 
 
 class RefusingSmtp(socketserver.StreamRequestHandler):
@@ -59,6 +55,7 @@ class RefusingSmtp(socketserver.StreamRequestHandler):
         self.wfile.write(b"220 stub ESMTP\r\n")
         for line in self.rfile:
             verb = line[:4].upper()
+            smtp_commands.append(verb)
             if verb in (b"EHLO", b"HELO"):
                 self.wfile.write(b"250-stub\r\n250 8BITMIME\r\n")
             elif verb == b"MAIL":
@@ -76,37 +73,23 @@ threading.Thread(target=stub.serve_forever, daemon=True).start()
 
 
 def compose(account, **edits):
-    """Write and send a message with the test editor (answers y to Send)."""
-    env = fixture.environment(home, port, "test-token", TZ="UTC",
-               EDITOR=f"{sys.executable} -I {os.path.join(ROOT, 'scripts/fake_editor.py')}", **{f"FAKE_{k.upper()}": v for k, v in edits.items()})
-    env.pop("VISUAL", None)
-    p = subprocess.run([THURN, "compose", account], env=env, input="y\n", capture_output=True, text=True, timeout=120)
-    return (p.stdout + p.stderr).strip()
-
+    env = fixture.environment(home, port, "test-token", TZ="UTC")
+    return lib.compose(home, "compose", account, cli=THURN, env=env, timeout=120, **edits).strip()
 
 
 def run(*args):
     env = fixture.environment(home, port, "test-token", TZ="UTC")
-    p = subprocess.run([THURN, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
-    return p.returncode, (p.stdout + p.stderr).strip()
+    return lib.run(home, *args, cli=THURN, env=env, timeout=300)
 
 
 with open(os.path.join(home, "config.toml"), "w") as f:
-    f.write("""[[account]]
+    f.write(f"""[[account]]
 name = "o365"
 [[account.identity]]
 address = "me@o365.example"
 name = "Me"
-[account.imap]
-host = "127.0.0.1"
-port = 31143
-security = "plain"
-user = "other"
-[account.smtp]
-host = "127.0.0.1"
-port = 31025
-security = "plain"
-save_sent = "server"
+[account.graph]
+receive = true
 [account.auth]
 method = "oauth2"
 provider = "microsoft"
@@ -119,12 +102,12 @@ address = "test@example.com"
 name = "Test User"
 [account.imap]
 host = "127.0.0.1"
-port = 31143
+port = {DOVECOT_IMAP}
 security = "plain"
 user = "test"
 [account.smtp]
 host = "127.0.0.1"
-port = 31025
+port = {SMTP}
 security = "plain"
 save_sent = "server"
 [account.auth]
@@ -137,11 +120,8 @@ headers = "30d"
 name = "o365graph"
 [[account.identity]]
 address = "me2@o365.example"
-[account.imap]
-host = "127.0.0.1"
-port = 31143
-security = "plain"
-user = "other"
+[account.graph]
+receive = true
 [account.auth]
 method = "oauth2"
 provider = "microsoft"
@@ -151,11 +131,8 @@ provider = "microsoft"
 name = "o365fallback"
 [[account.identity]]
 address = "me3@o365.example"
-[account.imap]
-host = "127.0.0.1"
-port = 31143
-security = "plain"
-user = "other"
+[account.graph]
+receive = true
 [account.smtp]
 host = "127.0.0.1"
 port = SMTP_STUB_PORT
@@ -296,8 +273,7 @@ ics = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "METHOD:REQUEST", "BEGIN:VE
                    "ATTENDEE;CN=Test User;RSVP=TRUE;PARTSTAT=NEEDS-ACTION:mailto:test@example.com", "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com", "END:VEVENT", "END:VCALENDAR"]) + "\r\n"
 msg = ("From: Alice <alice@example.com>\r\nTo: test@example.com\r\nSubject: e2e-graph Coffee chat\r\nMessage-ID: <gm-inv-1@example.com>\r\nDate: Wed, 02 Dec 2026 10:00:00 +0000\r\n"
        f"MIME-Version: 1.0\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n{ics}")
-m = imaplib.IMAP4("127.0.0.1", 31143)
-m.login("test", "pass")
+m = imap()
 m.select("INBOX")
 _, d = m.search(None, 'SUBJECT "e2e-graph"')
 for n in d[0].split():
@@ -307,6 +283,8 @@ m.append("INBOX", None, imaplib.Time2Internaldate(time.time()), msg.encode())
 m.logout()
 run("sync", "--once")
 code, out = run("invite", "accept", "gm-inv-1@example.com", "--calendar", "Calendar")
+check(code != 0 and 'no calendar "Calendar"' in out, f"named calendar in another account refused → {out!r}")
+code, out = run("invite", "accept", "gm-inv-1@example.com")
 check(code != 0 and "No matching writable calendar in gmail" in out, f"cross-account invitation refused → {out!r}")
 check(not any(x[0] == "POST event" and x[1]["subject"] == "Coffee chat" for x in g("/_log")), "no event created in the other account")
 check(not mailpit("/messages")["messages"], "no reply sent")
@@ -332,6 +310,7 @@ print("== Microsoft refuses SMTP: sent through Graph instead")
 out = compose("o365fallback", to="carol@example.com", subject="fallback-e2e", body="SMTP said no\n")
 sent = g("/_sent")
 check("sent to 1 recipient from me3@o365.example (through Microsoft Graph" in out and "no Sent folder" not in out, f"sent, no second Sent copy → {out[-300:]!r}")
+check(b"MAIL" in smtp_commands and b"AUTH" not in smtp_commands, "SMTP stub refused MAIL without receiving credentials")
 check(len(sent) == 2 and "Subject: fallback-e2e" in sent[1], "through Graph after the SMTP refusal")
 
 for fault in ["503", "disconnect"]:
@@ -356,7 +335,6 @@ check(line("o365graph", "Sending (Microsoft Graph)").startswith("ok "), f"sendin
 check("CalDAV" not in out and "CardDAV" not in out and ".well-known" not in out, "no DAV server guessed from the address's domain")
 
 stub.shutdown()
-fake.terminate()
+stub.server_close()
 profile.cleanup()
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

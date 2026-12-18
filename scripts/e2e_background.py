@@ -17,8 +17,6 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
-from http.server import ThreadingHTTPServer
-from threading import Thread
 from urllib.parse import urlsplit
 
 import dbus
@@ -27,6 +25,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2e_lib import serve
 from e2e_graph_mail import Mailbox, message
 from profile_thurn import sample, TICKS
 import fixture
@@ -375,6 +374,32 @@ END:VCALENDAR
         bus.close()
 
 
+def check_render(root, address, cli):
+    for kind, body in (("plain", "Text body"), ("html", "<p>HTML body</p>")):
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            home = Path(tmp)
+            env = dict(os.environ, THURN_HOME=tmp, THURN_KEYRING="0", GTK_A11Y="none",
+                       DBUS_SESSION_BUS_ADDRESS=address, XDG_CONFIG_HOME=str(home/"config"))
+            def check(expected):
+                r = subprocess.run([cli.with_name("thurn"), "--check-render"], env=env, timeout=40)
+                assert r.returncode == expected, (kind, r.returncode)
+
+            mail = home / "archive"
+            subprocess.run([cli, "account", "add-local", "Test", mail, "--create"], env=env, check=True)
+            if kind == "plain":
+                check(1)
+            (mail / "new" / kind).write_bytes((
+                f"From: test@example.org\r\nSubject: Render {kind}\r\nMessage-ID: <{kind}@example.org>\r\n"
+                f"Content-Type: text/{kind}\r\n\r\n{body}\r\n").encode())
+            subprocess.run([cli, "sync", "--once"], env=env, check=True, capture_output=True)
+            check(0)
+            check(1)  # The profile now has saved GUI state.
+            unread = subprocess.check_output([cli, "search", "--ids", "is:unread"], env=env, text=True)
+            assert f"Render {kind}" in unread, unread
+            assert not any("S" in p.name.partition(":2,")[2] for p in (mail / "cur").iterdir())
+    print("Empty mailbox refused and text and HTML rendered without marking mail read")
+
+
 def gtk_tests(home, address, profile):
     """Run each display test in its own process, including WebKit teardown."""
     build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run", *fixture.OPTIONS, "--profile", profile,
@@ -387,6 +412,11 @@ def gtk_tests(home, address, profile):
         "reader::tests::rapid_preview_changes_keep_latest_body_and_scan_gate",
         "reader::tests::signed_attachment_drag_after_scan",
         "background::tests::background_windows_and_settings",
+        "live::tests::saving_search_during_apply_starts_engine_once",
+        "live::tests::saved_search_round_trip",
+        "live::tests::reload_config_retries_after_replacement",
+        "live::tests::undo_restores_moved_rows",
+        "live::tests::prepare_failure_falls_back_to_text",
         "live::tests::junk_after_selection_change_keeps_undo",
         "live::tests::training_failure_is_reported",
         "live::tests::not_spam_result_ignores_next_message",
@@ -459,10 +489,9 @@ def main():
         parser.error("Use a nonnegative profile duration and run Python with assertions enabled")
     profile = "release" if args.release else "dev"
     cli = fixture.build(profile, gui=True)
-    with fixture.fixture_profile() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Inbox) as server:
+    with fixture.fixture_profile() as tmp, serve(Inbox) as server:
         home = Path(tmp)
         server.reads, server.mail = [], []
-        Thread(target=server.serve_forever, daemon=True).start()
         config = home / "bus.conf"
         config.write_text(BUS)
         with subprocess.Popen(["dbus-daemon", "--nofork", "--print-address=1", f"--config-file={config}"],
@@ -472,10 +501,10 @@ def main():
                 assert address.startswith("unix:")
                 run(args, home, server, address, cli)
                 if args.gtk_tests:
+                    check_render(home, address, cli)
                     gtk_tests(home, address, profile)
             finally:
                 daemon.terminate()
-                server.shutdown()
 
 
 if __name__ == "__main__":

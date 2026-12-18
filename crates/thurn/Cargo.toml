@@ -1,7 +1,9 @@
 [package]
 name = "thurn"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -15,24 +17,24 @@ path = "src/main.rs"
 graph-fixture = ["thurn-core/graph-fixture"]
 
 [dependencies]
-libc = "0.2.191"
-log = "0.4.35"
-anyhow = "1.0.105"
+libc.workspace = true
+log.workspace = true
+anyhow.workspace = true
 jiff.workspace = true
-mail-parser = "0.11.9"
+mail-parser.workspace = true
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-rendered-line-info"] }
 ratatui-textarea = "0.9.5"
 unicode-segmentation = "1"
 unicode-width = "0.2.3"
-thurn-core = { version = "0.1.0", path = "../thurn-core" }
-thurn-dav = { version = "0.1.0", path = "../thurn-dav" }
-thurn-render = { version = "0.1.0", path = "../thurn-render" }
+thurn-core.workspace = true
+thurn-dav.workspace = true
+thurn-render.workspace = true
 rpassword = "7.5.5"
-base64 = "0.23.1"
-toml = "1.2.3"
+base64.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile.workspace = true
 
 [package.metadata.deb]
 name = "thurn-cli"

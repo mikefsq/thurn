@@ -1,7 +1,9 @@
 [package]
 name = "thurn-gui"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -25,24 +27,24 @@ webkit6 = { version = "0.5", optional = true }
 [target.'cfg(windows)'.dependencies]
 webview2-com = { version = "0.39.1", optional = true }
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"], optional = true }
-serde_json = { version = "1", optional = true }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+serde_json = { workspace = true, optional = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
 [dependencies]
-anyhow = "1.0.105"
+anyhow.workspace = true
 jiff.workspace = true
 gtk = { version = "0.10", package = "gtk4", features = ["v4_12"] }
 async-channel = "2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gio = { version = "0.21", features = ["v2_74"] } # ListStore::find
-thurn-core = { version = "0.1.0", path = "../thurn-core" }
-thurn-dav = { version = "0.1.0", path = "../thurn-dav" }
-thurn-render = { version = "0.1.0", path = "../thurn-render" }
-log = "0.4.35"
-mail-parser = "0.11.9"
+thurn-core.workspace = true
+thurn-dav.workspace = true
+thurn-render.workspace = true
+log.workspace = true
+mail-parser.workspace = true
 spellbook = "0.4"
 pangocairo = "0.21"
 

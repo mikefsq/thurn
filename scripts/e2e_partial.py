@@ -5,23 +5,17 @@ Usage: python3 -I -u scripts/e2e_partial.py   (requires running test servers)
 import glob, os, shutil, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CACHE, ROOT, CLI as THURN
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, JMAP_URL, seed_dovecot
+from test_paths import CACHE, CLI as THURN
 from scan_fixture import scan_message
 
 HOME = os.path.join(CACHE, "home-att")
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 def run(*args, stdin=None):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=HOME), capture_output=True, text=True,
-                       input=stdin, timeout=120)
-    return p.returncode, (p.stdout + p.stderr).strip()
+    return lib.run(HOME, *args, stdin=stdin)
 
 
 def config(attachments):
@@ -36,7 +30,7 @@ name = "att"
 address = "att@example.com"
 [account.imap]
 host = "127.0.0.1"
-port = 31143
+port = {DOVECOT_IMAP}
 security = "plain"
 user = "att"
 [account.auth]
@@ -61,12 +55,7 @@ def local_mb():
     return sum(os.path.getsize(p) for p in glob.glob(os.path.join(HOME, "data/mail/att/*/*/*"))) / 1e6
 
 
-shutil.rmtree(os.path.join(CACHE, "vmail/att"), ignore_errors=True)
-subprocess.run(["python3", "-I", os.path.join(ROOT, "scripts/seed_maildir.py"), os.path.join(CACHE, "vmail/att/mail"), "300", "50"],
-               check=True, capture_output=True)
-# Subscribe the fixture folders so the default folder view includes them.
-for box in subprocess.run(["docker", "exec", "thurn-dovecot", "doveadm", "mailbox", "list", "-u", "att"], capture_output=True, text=True).stdout.split():
-    subprocess.run(["docker", "exec", "thurn-dovecot", "doveadm", "mailbox", "subscribe", "-u", "att", box], capture_output=True)
+seed_dovecot("att", 300, 50)
 shutil.rmtree(os.path.join(HOME, "data"), ignore_errors=True)
 
 print("1. attachments = \"none\"")
@@ -119,7 +108,7 @@ import json, time, urllib.request
 
 
 def admin(path, body=None, method=None):
-    req = urllib.request.Request("http://127.0.0.1:31880" + path, data=json.dumps(body).encode() if body is not None else None,
+    req = urllib.request.Request(JMAP_URL + path, data=json.dumps(body).encode() if body is not None else None,
                                  method=method or ("POST" if body is not None else "GET"),
                                  headers={"Content-Type": "application/json", "Authorization": "Basic YWRtaW46YWRtaW5wYXNz"})
     with urllib.request.urlopen(req) as r:
@@ -128,7 +117,7 @@ def admin(path, body=None, method=None):
 
 user = f"att{int(time.time())}"  # Avoid Stalwart’s cached credentials for previously deleted accounts.
 admin("/api/principal", {"type": "individual", "name": user, "secrets": ["pass"], "emails": [f"{user}@example.com"], "roles": ["user"]})
-subprocess.run([os.path.join(CACHE, "stalwart-cli"), "-u", "http://127.0.0.1:31880", "-c", "admin:adminpass", "import", "messages",
+subprocess.run([os.path.join(CACHE, "stalwart-cli"), "-u", JMAP_URL, "-c", "admin:adminpass", "import", "messages",
                 "-f", "maildir", user, os.path.join(CACHE, "vmail/att/mail")], check=True, capture_output=True)
 shutil.rmtree(os.path.join(HOME, "data"), ignore_errors=True)
 with open(os.path.join(HOME, "config.toml"), "w") as fh:
@@ -139,7 +128,7 @@ name = "att"
 [[account.identity]]
 address = "{user}@example.com"
 [account.jmap]
-url = "http://127.0.0.1:31880"
+url = "{JMAP_URL}"
 user = "{user}"
 [account.auth]
 method = "password"
@@ -161,5 +150,4 @@ check(code == 0 and b"access-type=x-thurn" not in open(file_of("m3@example.com")
 for name in [p["name"] for p in admin("/api/principal?types=individual")["data"]["items"] if p["name"].startswith("att") and p["name"] != user]:
     admin(f"/api/principal/{name}", method="DELETE")
 
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

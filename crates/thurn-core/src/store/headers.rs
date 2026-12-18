@@ -270,3 +270,15 @@ pub fn parse_header(uid: u32, raw: &[u8], internal_date: Option<i64>, size: u32,
         keywords: String::new(),
     }
 }
+
+#[test]
+fn draft_schedule_reads_bounded_header() -> Result<()> {
+    let (dir, store, _) = test_util::followup_store()?;
+    let path = dir.path().join("draft");
+    std::fs::write(&path, vec![b'x'; 1024*1024])?;
+    assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
+    std::fs::write(&path, b"X-Thurn-Send-At: 100\r\n\r\nBody")?;
+    assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
+    assert_eq!(store.draft_schedule_for_file(&path, Some("new".into())), Some(DraftSchedule::NeedsReview));
+    Ok(())
+}

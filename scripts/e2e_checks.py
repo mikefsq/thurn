@@ -6,17 +6,13 @@ Usage: python3 -I -u scripts/e2e_checks.py   (requires running test servers)
 import imaplib, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, imap
 from test_paths import CACHE, CLI as THURN
 from scan_fixture import install_scanner
 
 HOME = os.path.join(CACHE, "home-checks")
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 def mail(msgid, sender, subject, extra="", body="hello", date="Mon, 01 Jun 2026 10:00:00 +0000"):
@@ -34,8 +30,7 @@ EXE = (b"From: Accounts <ap@supplier.example>\r\nTo: test@example.com\r\nSubject
 
 shutil.rmtree(os.path.join(CACHE, "vmail/checks"), ignore_errors=True)
 time.sleep(0.3)
-c = imaplib.IMAP4("127.0.0.1", 31143)
-c.login("checks", "pass")
+c = imap(user="checks")
 c.create("Sent")
 # Seed a known recipient name and address.
 c.append("Sent", "(\\Seen)", imaplib.Time2Internaldate(time.time()),
@@ -54,7 +49,7 @@ shutil.rmtree(HOME, ignore_errors=True)
 os.makedirs(HOME)
 with open(os.path.join(HOME, "config.toml"), "w") as fh:
     fh.write('[filters]\nvirus="console"\n[[account]]\nname = "checks"\ntrusted_auth = "test.example"\n[[account.identity]]\naddress = "test@example.com"\n'
-             '[account.imap]\nhost = "127.0.0.1"\nport = 31143\nsecurity = "plain"\nuser = "checks"\n'
+             f'[account.imap]\nhost = "127.0.0.1"\nport = {DOVECOT_IMAP}\nsecurity = "plain"\nuser = "checks"\n'
              '[account.auth]\nmethod = "password"\npassword = "pass"\n')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
 env = dict(os.environ, THURN_HOME=HOME)
@@ -62,8 +57,7 @@ subprocess.run([THURN, "sync", "--once"], env=env, capture_output=True, timeout=
 
 
 def run(*args):
-    p = subprocess.run([THURN, *args], env=env, capture_output=True, text=True, timeout=60)
-    return p.stdout + p.stderr
+    return lib.run(HOME, *args, timeout=60, strip=False)[1]
 
 
 print("1. authentication: only your server's results count")
@@ -106,8 +100,7 @@ esac
 os.chmod(os.path.join(fake, "bogofilter"), 0o755)
 os.symlink(shutil.which("grep"), os.path.join(fake, "grep"))
 install_scanner(fake)
-c = imaplib.IMAP4("127.0.0.1", 31143)
-c.login("checks", "pass")
+c = imap(user="checks")
 c.create("Junk")
 now = time.time()
 c.append("INBOX", None, imaplib.Time2Internaldate(now), mail("spam1@x", "Deals <d@deals.example>", "cheap pills", body="VIAGRA now"))
@@ -133,5 +126,4 @@ out = subprocess.run([THURN, "check"], env=dict(env, PATH=os.path.join(fake, "ab
 check("no active filters" in out, "without the programs: nothing to do, no error")
 shutil.rmtree(fake)
 
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

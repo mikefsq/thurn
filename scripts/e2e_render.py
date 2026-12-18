@@ -5,16 +5,11 @@ Usage: python3 -I -u scripts/e2e_render.py   (requires running test servers)
 import imaplib, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from e2e_lib import Checks, DOVECOT_IMAP, imap
 from test_paths import CACHE, CLI as THURN
 
 HOME = os.path.join(CACHE, "home-render")
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 def head(msgid, subject, ctype):
@@ -45,8 +40,7 @@ Also see www.example.org, and the login at https://xn--pple-43d.com/signin.\r\n"
 
 shutil.rmtree(os.path.join(CACHE, "vmail/render"), ignore_errors=True)
 time.sleep(0.3)
-c = imaplib.IMAP4("127.0.0.1", 31143)
-c.login("render", "pass")
+c = imap(user="render")
 for m in (PHISH, BOTH, PLAIN):
     c.append("INBOX", None, imaplib.Time2Internaldate(time.time()), m)
 c.logout()
@@ -54,7 +48,7 @@ shutil.rmtree(HOME, ignore_errors=True)
 os.makedirs(HOME)
 with open(os.path.join(HOME, "config.toml"), "w") as fh:
     fh.write('[[account]]\nname = "render"\n[[account.identity]]\naddress = "render@example.com"\n[account.imap]\nhost = "127.0.0.1"\n'
-             'port = 31143\nsecurity = "plain"\nuser = "render"\n[account.auth]\nmethod = "password"\npassword = "pass"\n')
+             f'port = {DOVECOT_IMAP}\nsecurity = "plain"\nuser = "render"\n[account.auth]\nmethod = "password"\npassword = "pass"\n')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
 env = dict(os.environ, THURN_HOME=HOME)
 subprocess.run([THURN, "sync", "--once"], env=env, capture_output=True, timeout=120)
@@ -94,5 +88,4 @@ check("[1] https://nam12.safelinks.protection.outlook.com" in page and "→ http
       "each link's real address shown as text")
 check("[image from track.evil.example not loaded]" in page, "remote image named, not loaded")
 
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

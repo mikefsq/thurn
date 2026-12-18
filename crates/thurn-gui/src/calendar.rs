@@ -505,7 +505,10 @@ fn new_subscription_updates_cfg() -> anyhow::Result<()> {
     assert!(w.hidden.borrow().contains(&id));
     thurn_core::accounts::add_search(&g.paths.config_file, "Saved", "is:read")?;
     glib::MainContext::default().block_on(g.reload_config());
-    assert!(g.searches.borrow().iter().any(|s| s.name == "Saved"));
+    let disk = thurn_core::config::Config::existing(&g.paths.config_file)?;
+    assert_eq!(g.cfg().subscriptions, disk.subscriptions);
+    assert_eq!(g.cfg().searches, disk.searches);
+    assert!(g.cfg().searches.iter().any(|s| s.name == "Saved"));
     assert_eq!(g.cfg().subscriptions.len(), 1);
     w.window.close();
     Ok(())

@@ -5,22 +5,15 @@ Usage: python3 -I -u scripts/e2e_subscriptions.py
 """
 import os, subprocess, sys
 
+from functools import partial
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CACHE, CLI as THURN
+import e2e_lib as lib
+from e2e_lib import Checks
+from test_paths import CACHE
 
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
-
-
-def run(home, *args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home), capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=180)
-    return p.returncode, (p.stdout + p.stderr).strip()
+check = Checks()
+run = partial(lib.run, timeout=180)
 
 
 def sql(home, query):
@@ -78,5 +71,4 @@ def suite(label, home, account, folder):
 
 suite("IMAP (Dovecot)", f"{CACHE}/home", "test", "Studio")
 suite("JMAP (Stalwart)", f"{CACHE}/home-jmap", "jtest", "Studio")
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

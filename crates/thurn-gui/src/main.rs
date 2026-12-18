@@ -277,13 +277,13 @@ struct Gui {
     /// The message shown, its Text/HTML choice, and when it was shown.
     shown: Cell<Option<(i64, thurn_render::Choice)>>,
     shown_at: Cell<Option<Instant>>,
+    render_check: Cell<startup::RenderCheck>,
     /// Per-message preference for the sender's Original layout.
     original: Cell<bool>,
     /// Retain the original folder for each moved message until the undo action expires.
     last_act: RefCell<Option<(Vec<UndoMove>, Instant)>>,
     undo_act: gtk::Button,
     saved_btn: gtk::MenuButton,
-    searches: RefCell<Vec<thurn_core::config::SavedSearch>>,
     /// Notify only for messages above this inbox ID watermark.
     notified_upto: Cell<i64>,
     notification_pending: Cell<bool>,
@@ -448,6 +448,15 @@ fn context_menus_enable_expected_actions() -> anyhow::Result<()> {
         find().unwrap().emit_by_name::<()>("pressed", &[&1i32, &2f64, &2f64]);
         let popup = || local_pim_test::find(view, &|p: &gtk::PopoverMenu| p.is_mapped());
         wait(|| popup().is_some());
+        let mut actions = menus::menu_actions(&popup().unwrap().menu_model().unwrap());
+        let expected = if commands.contains(&"reply") {
+            "reply reply-all reply-list forward forward-attached redirect edit-new tag-1 tag-2 tag-3 tag-4 tag-5 tag-0 mark-selection-unread flag-color toggle-flag set-priority archive move copy junk delete clicked.rule-from-message mute block browser source save-messages print"
+        } else {
+            "folder-new folder-rename folder-delete folder-read empty-trash empty-junk subscriptions"
+        };
+        actions.dedup();
+        let names: Vec<_> = actions.iter().map(|a| a.strip_prefix("win.").unwrap_or(a)).collect();
+        assert_eq!(names.join(" "), expected);
         for name in commands {
             assert!(g.window.is_action_enabled(name), "disabled {name}");
         }

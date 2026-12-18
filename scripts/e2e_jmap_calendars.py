@@ -4,13 +4,12 @@ import os
 import sqlite3
 import subprocess
 import tempfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2e_lib import QuietHandler, serve
 from test_paths import CLI
 
 CORE = "urn:ietf:params:jmap:core"
@@ -19,18 +18,7 @@ MAIL = "urn:ietf:params:jmap:mail"
 PRINCIPALS = "urn:ietf:params:jmap:principals"
 
 
-class Server(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def reply(self, value):
-        body = json.dumps(value).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
+class Server(QuietHandler):
     def do_GET(self):
         base = f"http://127.0.0.1:{self.server.server_port}"
         core = dict(maxSizeUpload=100000, maxConcurrentUpload=1, maxSizeRequest=100000,
@@ -153,7 +141,7 @@ class Server(BaseHTTPRequestHandler):
         return [method, result, tag]
 
 
-with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server) as server:
+with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as server:
     def run(*args, success=True):
         r = subprocess.run([CLI, *args], env=dict(os.environ, THURN_HOME=home),
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
@@ -183,7 +171,6 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
         "day": {"@type": "Event", "id": "day", "uid": "uid-day", "calendarIds": {"Home": True},
                 "title": "Holiday", "start": "2026-10-21T00:00:00", "showWithoutTime": True, "duration": "P1D"},
     }
-    Thread(target=server.serve_forever, daemon=True).start()
     run("account", "add", "test@example.org", "--name", "local", "--incoming", "jmap",
         "--jmap-url", f"http://127.0.0.1:{server.server_port}", "--jmap-calendars",
         "--auth", "token", "--password-cmd", "printf fixture", "--no-test")
@@ -347,5 +334,4 @@ with tempfile.TemporaryDirectory() as home, HTTPServer(("127.0.0.1", 0), Server)
     run("calendar", "delete-calendar", "Another")
     run("calendar", "delete", "Updated series")
     assert not server.events
-    server.shutdown()
 print("PASS: JMAP calendar setup, recurring events, time zones, writes, stale edits, read-only access, changes and recovery")

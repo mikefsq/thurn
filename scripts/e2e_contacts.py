@@ -3,41 +3,14 @@ against Radicale. Calendar discovery is read-only.
 
 Usage: python3 -I -u scripts/e2e_contacts.py
 """
-import base64, os, shutil, subprocess, sys, tempfile, urllib.request
+import os, shutil, sys, tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CACHE, CLI as THURN
+from e2e_lib import Checks, DAV, DOVECOT_IMAP, dav, imap, run
+from test_paths import CACHE
 
-DAV = "http://127.0.0.1:31232"
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
-
-
-def run(home, *args, editor=None, umask=-1):
-    env = dict(os.environ, THURN_HOME=home)
-    if editor:
-        env["EDITOR"] = editor
-        env.pop("VISUAL", None)
-    p = subprocess.run([THURN, *args], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, umask=umask)
-    return p.returncode, (p.stdout + p.stderr).strip()
-
-
-def dav(method, path, body=None, headers=None):
-    req = urllib.request.Request(DAV + path, data=body.encode() if body else None, method=method)
-    req.add_header("Authorization", "Basic " + base64.b64encode(b"test:pass").decode())
-    for k, v in (headers or {}).items():
-        req.add_header(k, v)
-    try:
-        with urllib.request.urlopen(req) as r:
-            return r.status, r.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+check = Checks()
 
 
 status, listing = dav("PROPFIND", "/test/contacts/", '<?xml version="1.0"?><propfind xmlns="DAV:"><prop><getetag/></prop></propfind>', {"Depth": "1"})
@@ -50,20 +23,20 @@ dav("PUT", "/test/contacts/seed.vcf",
 
 home = tempfile.mkdtemp(prefix="thurn-contacts-")
 with open(os.path.join(home, "config.toml"), "w") as f:
-    f.write("""[[account]]
+    f.write(f"""[[account]]
 name = "test"
 [[account.identity]]
 address = "test@example.com"
 [account.imap]
 host = "127.0.0.1"
-port = 31143
+port = {DOVECOT_IMAP}
 security = "plain"
 user = "test"
 [account.auth]
 method = "password"
 password = "pass"
 [account.dav]
-url = "http://127.0.0.1:31232/"
+url = "{DAV}/"
 """)
 os.chmod(os.path.join(home, "config.toml"), 0o600)
 
@@ -210,8 +183,7 @@ import imaplib, time
 mailhome = os.path.join(CACHE, "home")
 msg = ("From: Test User <test@example.com>\r\nTo: Collected Person <collected@dest.example>\r\n"
        "Subject: e2e collected\r\nMessage-ID: <e2e-collected@example.com>\r\nDate: Wed, 02 Dec 2026 10:00:00 +0000\r\n\r\nhello\r\n")
-m = imaplib.IMAP4("127.0.0.1", 31143)
-m.login("test", "pass")
+m = imap()
 m.append("Sent", "(\\Seen)", imaplib.Time2Internaldate(time.time()), msg.encode())
 m.logout()
 run(mailhome, "sync", "--once")
@@ -223,8 +195,7 @@ code, out = run(mailhome, "contacts", "forget", "collected@dest.example")
 check(code == 0, f"forget → {out!r}")
 code, out = run(mailhome, "contacts", "collected", "collected@dest.example")
 check(out == "", f"no longer offered → {out!r}")
-m = imaplib.IMAP4("127.0.0.1", 31143)
-m.login("test", "pass")
+m = imap()
 m.select("Sent")
 _, d = m.uid("SEARCH", None, 'HEADER Message-ID "e2e-collected@example.com"')
 for uid in d[0].split():
@@ -241,10 +212,9 @@ db.close()
 print("== wrong password")
 cfg = open(os.path.join(home, "config.toml")).read()
 with open(os.path.join(home, "config.toml"), "w") as f:
-    f.write(cfg.replace('url = "http://127.0.0.1:31232/"', 'url = "http://127.0.0.1:31232/"\npassword = "wrong"'))
+    f.write(cfg.replace(f'url = "{DAV}/"', f'url = "{DAV}/"\npassword = "wrong"'))
 code, out = run(home, "contacts", "sync")
 check(code != 0 and "refused the sign-in" in out, f"clear error → {out.splitlines()[0] if out else out!r}")
 
 shutil.rmtree(home)
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

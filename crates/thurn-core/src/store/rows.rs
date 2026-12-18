@@ -125,3 +125,6 @@ pub fn list_date(sent: Option<i64>, received: Option<i64>) -> i64 {
         _ => 0,
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -3,43 +3,23 @@ and remote edits and deletions. Verify that calendar operations do not send mail
 
 Usage: python3 -I -u scripts/e2e_calendar.py
 """
-import base64, os, re, shutil, subprocess, sys, tempfile, urllib.request
+import os, shutil, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CLI as THURN, PASSWORD_COMMAND
+import e2e_lib as lib
+from e2e_lib import Checks, DAV, DOVECOT_IMAP, dav, dav_hrefs, serve
+from test_paths import PASSWORD_COMMAND
 
-DAV = "http://127.0.0.1:31232"
 CAL = "/test/calendar/"
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 def run(home, *args):
-    p = subprocess.run([THURN, *args], env=dict(os.environ, THURN_HOME=home, TZ="UTC", THURN_TEST_PASSWORD="pass"), capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=120)
-    return p.returncode, (p.stdout + p.stderr).strip()
-
-
-def dav(method, path, body=None, headers=None):
-    req = urllib.request.Request(DAV + path, data=body.encode() if body else None, method=method)
-    req.add_header("Authorization", "Basic " + base64.b64encode(b"test:pass").decode())
-    for k, v in (headers or {}).items():
-        req.add_header(k, v)
-    try:
-        with urllib.request.urlopen(req) as r:
-            return r.status, r.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+    return lib.run(home, *args, env={"TZ": "UTC", "THURN_TEST_PASSWORD": "pass"})
 
 
 def hrefs():
-    _, listing = dav("PROPFIND", CAL, '<?xml version="1.0"?><propfind xmlns="DAV:"><prop><getetag/></prop></propfind>', {"Depth": "1"})
-    return re.findall(r"<(?:\w+:)?href>([^<]+\.ics)</", listing)
+    return dav_hrefs(CAL)
 
 
 def put(name, body):
@@ -82,20 +62,20 @@ END:VCALENDAR
 
 home = tempfile.mkdtemp(prefix="thurn-cal-")
 with open(os.path.join(home, "config.toml"), "w") as f:
-    f.write("""[[account]]
+    f.write(f"""[[account]]
 name = "test"
 [[account.identity]]
 address = "test@example.com"
 [account.imap]
 host = "127.0.0.1"
-port = 31143
+port = {DOVECOT_IMAP}
 security = "plain"
 user = "test"
 [account.auth]
 method = "password"
 password = "pass"
 [account.cal]
-url = "http://127.0.0.1:31232/"
+url = "{DAV}/"
 """)
 os.chmod(os.path.join(home, "config.toml"), 0o600)
 
@@ -250,28 +230,26 @@ code, out = run(home, "calendar", "list")
 check("Work" not in out, "gone")
 
 print("== subscriptions (read only)")
-import http.server, threading, functools
+import http.server, functools
 feed_dir = tempfile.mkdtemp(prefix="thurn-feed-")
 with open(os.path.join(feed_dir, "holidays.ics"), "w") as f:
     f.write("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//e2e//EN\r\nBEGIN:VEVENT\r\nUID:h1\r\nSUMMARY:Winter Holiday\r\nDTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:h2\r\nSUMMARY:New Year\r\nDTSTART;VALUE=DATE:20270101\r\nDTEND;VALUE=DATE:20270102\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=feed_dir))
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-feed = f"http://127.0.0.1:{srv.server_address[1]}/holidays.ics"
-code, out = run(home, "calendar", "subscribe", "Holidays", feed, "--color", "#dc2626")
-check(code == 0 and "subscribed to Holidays (1 fetched)" in out, f"subscribe → {out!r}")
-code, out = run(home, "calendar", "list")
-check("Holidays [subscription] (read only)" in out, f"listed read only → {out!r}")
-code, out = run(home, "calendar", "agenda", "2026-12-24", "10")
-check("Fri 2026-12-25 all day  Winter Holiday [Holidays]" in out and "New Year [Holidays]" in out, f"its events → {out!r}")
-code, out = run(home, "calendar", "edit", "Winter Holiday", "--title", "Mine now")
-check(code != 0 and "read only" in out, f"can't be changed → {out!r}")
-code, out = run(home, "calendar", "unsubscribe", "Holidays")
-code, out = run(home, "calendar", "agenda", "2026-12-24", "10")
-check("Holiday" not in out, "unsubscribed: gone")
-srv.shutdown()
+with serve(functools.partial(Quiet, directory=feed_dir)) as srv:
+    feed = f"http://127.0.0.1:{srv.server_address[1]}/holidays.ics"
+    code, out = run(home, "calendar", "subscribe", "Holidays", feed, "--color", "#dc2626")
+    check(code == 0 and "subscribed to Holidays (1 fetched)" in out, f"subscribe → {out!r}")
+    code, out = run(home, "calendar", "list")
+    check("Holidays [subscription] (read only)" in out, f"listed read only → {out!r}")
+    code, out = run(home, "calendar", "agenda", "2026-12-24", "10")
+    check("Fri 2026-12-25 all day  Winter Holiday [Holidays]" in out and "New Year [Holidays]" in out, f"its events → {out!r}")
+    code, out = run(home, "calendar", "edit", "Winter Holiday", "--title", "Mine now")
+    check(code != 0 and "read only" in out, f"can't be changed → {out!r}")
+    code, out = run(home, "calendar", "unsubscribe", "Holidays")
+    code, out = run(home, "calendar", "agenda", "2026-12-24", "10")
+    check("Holiday" not in out, "unsubscribed: gone")
 shutil.rmtree(feed_dir)
 
 print("== import and export")
@@ -320,7 +298,7 @@ check(not os.path.exists(cache) or not os.listdir(cache), "nothing queued to sen
 
 # Duplicate UIDs across accounts must resolve against the selected destination’s DAV credentials.
 code, out = run(home, "account", "add", "other@example.com", "--name", "other",
-                "--imap-host", "127.0.0.1", "--imap-port", "31143", "--imap-security", "plain",
+                "--imap-host", "127.0.0.1", "--imap-port", str(DOVECOT_IMAP), "--imap-security", "plain",
                 "--smtp-host", "none", "--user", "other", "--password-cmd", PASSWORD_COMMAND, "--caldav-url", DAV + "/", "--no-test")
 check(code == 0, f"configured the destination account → {out!r}")
 code, out = run(home, "calendar", "new-calendar", "other", "Travel")
@@ -341,5 +319,4 @@ code, out = run(home, "calendar", "agenda", "2026-12-18", "1")
 check("Imported one [Calendar]" in out and "[Travel]" not in out, "removing the destination preserves the original")
 
 shutil.rmtree(home)
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

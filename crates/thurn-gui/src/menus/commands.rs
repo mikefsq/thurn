@@ -76,7 +76,7 @@ impl Gui {
                 let Some(g) = w2.upgrade() else { return };
                 match thurn_core::accounts::add_search(&g.paths.config_file, &name, &q) {
                     Ok(c) => {
-                        g.apply_settings(c, false);
+                        g.update_searches(c);
                         g.set_status(&format!("saved the search “{name}”"), false);
                     }
                     Err(e) => g.set_status(&format!("{e:#}"), true),

@@ -3,10 +3,29 @@ resolver = "2"
 members = ["crates/thurn-core", "crates/thurn-render", "crates/thurn", "crates/thurn-gui", "crates/thurn-dav"]
 
 [workspace.dependencies]
+thurn-core = { path = "crates/thurn-core" }
+thurn-dav = { path = "crates/thurn-dav" }
+thurn-render = { path = "crates/thurn-render" }
+
+anyhow = "1.0.105"
+base64 = "0.23.1"
+idna = "1.1.0"
 jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tz-fat", "perf-inline"] }
+libc = "0.2.191"
+log = "0.4.35"
+mail-parser = "0.11.9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = "1.54.1"
+toml = "1.2.3"
+url = "2.5.9"
+windows-sys = "0.61"
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.91"
+publish = false
 version = "0.1.0"
 license = "GPL-3.0-or-later"
 authors = ["Thurn contributors"]

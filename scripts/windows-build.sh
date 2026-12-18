@@ -77,7 +77,7 @@ exe=target/windows/release/thurn-cli.exe
 "$exe" paths
 archive="$profile/Local archive"
 "$exe" account add-local Test "$(cygpath -aw "$archive")" --create
-printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test@example.org>\r\n\r\nTest body\r\n' > "$archive/new/fixture"
+printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test@example.org>\r\nContent-Type: text/html\r\n\r\n<p>Test body</p>\r\n' > "$archive/new/fixture"
 "$exe" sync --once
 "$exe" search --ids Portabilitycheck | grep -F Portabilitycheck
 "$exe" db check

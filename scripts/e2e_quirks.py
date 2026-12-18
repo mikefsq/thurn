@@ -3,20 +3,16 @@ multipart with size -1 must allow header sync and subsequent body retrieval.
 
 Usage: python3 -I -u scripts/e2e_quirks.py   (requires running test servers)
 """
-import asyncio, glob, imaplib, os, re, shutil, subprocess, sys, threading, time
+import asyncio, glob, imaplib, os, re, shutil, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_paths import CACHE, CLI as THURN
+import e2e_lib as lib
+from e2e_lib import Checks, DOVECOT_IMAP, imap
+from test_paths import CACHE
 
 HOME = os.path.join(CACHE, "home-quirks")
 PROXY_PORT = 31144
-failures = 0
-
-
-def check(cond, what):
-    global failures
-    print(("  ok   " if cond else "  FAIL ") + what)
-    failures += 0 if cond else 1
+check = Checks()
 
 
 BROKEN = re.compile(rb'\("application" "x-thurn-broken" [^\n]*?"[^"]*" \d+ NIL NIL NIL NIL\)', re.I)
@@ -42,7 +38,7 @@ def from_server(line):
 
 
 async def handle(cr, cw):
-    sr, sw = await asyncio.open_connection("127.0.0.1", 31143)
+    sr, sw = await asyncio.open_connection("127.0.0.1", DOVECOT_IMAP)
     await asyncio.gather(pipe(sr, cw, from_server), pipe(cr, sw, lambda d: d))
 
 
@@ -57,8 +53,7 @@ time.sleep(0.3)
 
 shutil.rmtree(os.path.join(CACHE, "vmail/quirk"), ignore_errors=True)
 time.sleep(0.3)
-c = imaplib.IMAP4("127.0.0.1", 31143)
-c.login("quirk", "pass")
+c = imap(user="quirk")
 for i in range(1, 121):
     if i == 60:
         body = (b"Content-Type: application/x-thurn-broken\r\n\r\nodd one\r\n")
@@ -93,8 +88,7 @@ env = dict(os.environ, THURN_HOME=HOME)
 
 
 def run(*args):
-    p = subprocess.run([THURN, *args], env=env, capture_output=True, text=True, timeout=180)
-    return p.returncode, p.stdout + p.stderr
+    return lib.run(HOME, *args, timeout=180, strip=False)
 
 
 print("1. Exchange's unreadable BODYSTRUCTURE (header chunk with one bad message)")
@@ -119,5 +113,4 @@ code, out = run("sync", "--once")
 after = open(os.path.join(HOME, "data/thurn.log")).read()[before:]
 check("ERROR" not in after and "WARN" not in after, "no errors or warnings once synced")
 
-print(f"\n{'PASS' if failures == 0 else f'{failures} FAILED'}")
-sys.exit(1 if failures else 0)
+check.finish()

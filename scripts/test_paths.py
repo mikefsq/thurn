@@ -1,4 +1,4 @@
-"""Paths shared by the standalone end-to-end scenarios."""
+"""Binary and profile paths. Shared scenario helpers live in e2e_lib.py."""
 import os
 from pathlib import Path
 from fixture import ROOT, require

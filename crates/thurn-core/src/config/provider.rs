@@ -33,10 +33,19 @@ impl Account {
             Ok(())
         };
         if let Some(i) = &self.imap { check(&i.host, i.security, imap)?; }
-        if let Some(s) = &self.smtp { check(&s.host, s.security, smtp)?; }
         if let Some(j) = &self.jmap {
             anyhow::ensure!(provider == Provider::Fastmail && j.url.trim_end_matches('/') == "https://api.fastmail.com",
                 "{}: JMAP sign-in requires a Fastmail incoming server and Fastmail OAuth", self.label());
+        }
+        if let Some(s) = &self.smtp {
+            // The Graph fallback test uses an unauthenticated SMTP refusal stub.
+            // Plain SMTP never sends credentials (see smtp_login).
+            #[cfg(feature = "graph-fixture")]
+            if provider == Provider::Microsoft && self.receives_graph() && s.security == Security::Plain
+                && s.host == "127.0.0.1" && crate::graph::client::fixture_token()?.is_some() {
+                return Ok(());
+            }
+            check(&s.host, s.security, smtp)?;
         }
         Ok(())
     }
