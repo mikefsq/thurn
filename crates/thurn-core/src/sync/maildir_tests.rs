@@ -7,11 +7,12 @@ pub(crate) struct Server {
     pub(crate) message: Vec<u8>,
     uploads: Vec<Vec<u8>>,
     disconnect: bool,
+    pub(crate) gate: Option<std::sync::Arc<tokio::sync::Barrier>>,
 }
 
 impl Remote for Server {
-    async fn move_msg(&mut self, from: &str, uid: u32, to: &str) -> Result<()> {
-        self.moves.push((from.into(), uid, to.into()));
+    async fn move_msg(&mut self, t: &CapturedTarget, to: &str, _: bool) -> Result<()> {
+        self.moves.push((t.name.clone(), t.uid, to.into()));
         if self.moves.len() == 1 {
             anyhow::bail!("injected move failure");
         }
@@ -29,16 +30,13 @@ impl Remote for Server {
         Ok(())
     }
 
-    async fn delete_msg(&mut self, _: &str, _: u32) -> Result<()> {
+    async fn delete_msg(&mut self, _: &CapturedTarget) -> Result<()> {
         panic!("unexpected server deletion")
     }
-    async fn store_flags(&mut self, _: &str, _: &[u32], _: u8, _: u8) -> Result<()> {
-        unreachable!()
+    async fn edit(&mut self, store: &mut Store, targets: &[CapturedTarget], delta: &EditDelta) -> Result<()> {
+        store.ack(targets, delta)
     }
-    async fn delete_msgs(&mut self, _: &str, _: &[u32]) -> Result<()> {
-        unreachable!()
-    }
-    async fn store_keywords(&mut self, _: &str, _: &[u32], _: &[String], _: &[String]) -> Result<()> {
+    async fn delete_msgs(&mut self, _: &[CapturedTarget]) -> Result<()> {
         unreachable!()
     }
     async fn create_folder(&mut self, _: Option<&str>, _: &str, _: &str) -> Result<()> {
@@ -50,8 +48,12 @@ impl Remote for Server {
     async fn delete_folder(&mut self, _: &str) -> Result<()> {
         unreachable!()
     }
-    async fn fetch_message(&mut self, _: &str, _: i64, _: u32) -> Result<Vec<u8>> {
+    async fn fetch_message(&mut self, _: &CapturedTarget) -> Result<Vec<u8>> {
         anyhow::ensure!(!self.message.is_empty(), "unexpected fetch");
+        if let Some(gate) = &self.gate {
+            gate.wait().await;
+            gate.wait().await;
+        }
         Ok(self.message.clone())
     }
 }
@@ -208,4 +210,341 @@ async fn rejected_upload_is_held_once_without_blocking_other_files() {
     assert_eq!(errors.iter().filter(|e| e.contains("three failures")).count(), 1);
     assert_eq!(errors.iter().filter(|e| e.contains("attachments")).count(), 1);
     assert!(dir.join("bad").is_file() && dir.join("partial").is_file());
+}
+
+async fn delayed_fetch(remote: bool) -> Result<()> {
+    let (_dir, ctx, mut store, fid, _, _) = fixture();
+    let mut other = Store::open(&ctx.paths)?;
+    let uid = if remote { store.uid_for(fid, "r1")? } else { 7 };
+    store.insert_headers(fid, &[store::parse_header(uid, b"Subject: old\r\n\r\n", None, 100, 0)])?;
+    let id = store.max_message_id()?;
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut server = Server { gate: Some(gate.clone()), message: b"Subject: old\r\n\r\nstale body".to_vec(), ..Default::default() };
+    let replace = async {
+        gate.wait().await;
+        other.delete_uids(fid, &[uid])?;
+        if remote {
+            other.drop_rid(fid, uid)?;
+            assert_eq!(other.uid_for(fid, "r2")?, uid);
+        } else {
+            other.set_folder_state(fid, FolderState { uidvalidity: 2, ..Default::default() })?;
+        }
+        other.insert_headers(fid, &[store::parse_header(uid, b"Subject: replacement\r\n\r\n", None, 100, 0)])?;
+        gate.wait().await;
+        anyhow::Ok(())
+    };
+    let (result, replaced) = tokio::join!(crate::rules::download(&mut server, &mut store, id), replace);
+    replaced?;
+    let new = store.max_message_id()?;
+    assert_ne!(new, id);
+    assert!(store.load_body(new)?.is_none(), "old body landed on the replacement");
+    result?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_fetch_after_uid_reuse() -> Result<()> { delayed_fetch(true).await }
+
+#[tokio::test]
+async fn folder_recreated_during_select() -> Result<()> { delayed_fetch(false).await }
+
+// A scripted second client has already marked UID 5 deleted. Only a targeted
+// UID EXPUNGE is safe. The transcript also catches commands after a failed SELECT.
+async fn script(ctx: &Ctx, uidplus: bool, move_cmd: bool, mut reply: impl FnMut(&str) -> Option<String> + Send + 'static)
+    -> Result<(Link, tokio::task::JoinHandle<Vec<String>>)> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (client, server) = tokio::io::duplex(4096);
+    let transcript = tokio::spawn(async move {
+        let mut io = BufReader::new(server);
+        let mut commands = vec![];
+        loop {
+            let mut line = String::new();
+            if io.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+            let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+            let text = if cmd.starts_with("LOGIN ") { "OK login".to_owned() } else {
+                commands.push(cmd.to_owned());
+                let Some(text) = reply(cmd) else { break };
+                text
+            };
+            let (data, status) = text.rsplit_once("\r\n").map_or(("", text.as_str()), |(a,b)| (&text[..a.len()+2], b));
+            io.get_mut().write_all(format!("{data}{tag} {status}\r\n").as_bytes()).await.unwrap();
+        }
+        commands
+    });
+    let client = async_imap::Client::new(Box::new(client) as Box<dyn imap::Io>);
+    let session = client.login("u", "p").await.map_err(|(e, _)| e)?;
+    let c = Connected { session, condstore: false, objectid: false, idle: false, move_cmd, uidplus };
+    Ok((Link { c, selected: None, epoch: None, object_mailbox: None, acct: ctx.acct.clone(), paths: ctx.paths.clone() }, transcript))
+}
+
+fn selected(epoch: u32) -> String {
+    format!("* 2 EXISTS\r\n* OK [UIDVALIDITY {epoch}] epoch\r\n* 1 FETCH (UID 5 FLAGS (\\Deleted))\r\nOK selected")
+}
+
+fn target(store: &mut Store, fid: i64, uid: u32) -> Result<CapturedTarget> {
+    store.insert_headers(fid, &[store::parse_header(uid, b"Subject: example\r\n\r\n", None, 20, 0)])?;
+    Ok(store.capture(store.ids_for_uids(fid, &[uid])?[0], IdentityKind::Imap)?.unwrap())
+}
+
+#[tokio::test]
+async fn recreated_folder_blocks_interactive_commands_even_during_select() -> Result<()> {
+    for i in 0..4 {
+        let (_dir, ctx, mut db, fid, _, events) = fixture();
+        let t = target(&mut db, fid, 7)?;
+        let mut other = Store::open(&ctx.paths)?;
+        let (link, transcript) = script(&ctx, true, true, move |cmd| {
+            if cmd.starts_with("SELECT ") {
+                if i == 3 {
+                    other.delete_uids(fid, &[7]).unwrap();
+                    other.set_folder_state(fid, FolderState { uidvalidity: 2, ..Default::default() }).unwrap();
+                    target(&mut other, fid, 7).unwrap();
+                }
+                Some(selected(2))
+            } else { Some("OK unexpected".into()) }
+        }).await?;
+        let (tx, rx) = unbounded_channel();
+        let (kick, mut kicks) = unbounded_channel();
+        tx.send(match i {
+            0 => Cmd::SetFlag { id:t.id, flag:store::SEEN, on:true },
+            1 => Cmd::SetKeyword { id:t.id, keyword:"test".into(), on:true },
+            2 => Cmd::FetchBody(t.id),
+            _ => Cmd::Complete(t.id),
+        })?;
+        drop(tx);
+        interactive(ctx, rx, kick, Some(link)).await;
+        let cmds = transcript.await?;
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
+        assert!(cmds[0].starts_with("SELECT "));
+        assert_eq!(kicks.try_recv()?, Kick::Folder("INBOX".into()));
+        assert!(events.try_iter().any(|e| matches!(e, Event::Error(_))));
+        assert!(db.load_body(db.max_message_id()?)?.is_none());
+        if i == 0 { assert_eq!(db.merge_flags(fid, &[], IdentityKind::Imap)?.len(), 1); }
+        if i == 1 { assert_eq!(db.merge_keywords(fid, &[], IdentityKind::Imap, |_| true)?.len(), 1); }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tagged_rejection_only_acknowledges_the_successful_store() -> Result<()> {
+    let (_dir, ctx, mut db, fid, _, _) = fixture();
+    let t = target(&mut db, fid, 9)?;
+    db.merge_flags(fid, &[(9, store::FLAGGED)], IdentityKind::Imap)?;
+    db.set_flag(t.id, store::SEEN, true)?;
+    db.set_flag(t.id, store::FLAGGED, false)?;
+    let (mut link, transcript) = script(&ctx, true, false, |cmd| Some(
+        if cmd.starts_with("SELECT") { selected(1) }
+        else if cmd.contains("-FLAGS") { "NO refused".into() } else { "OK changed".into() }
+    )).await?;
+    let edits = db.merge_flags(fid, &[], IdentityKind::Imap)?;
+    assert!(push(&mut link, &mut db, edits, vec![]).await.is_err());
+    assert_eq!(db.merge_flags(fid, &[], IdentityKind::Imap)?, [(t, 0, store::FLAGGED)]);
+    drop(link);
+    assert_eq!(transcript.await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_message_operations_never_expunge_other_deleted_mail() -> Result<()> {
+    for (uidplus, move_cmd) in [(false,false),(true,false),(false,true)] {
+        let (_dir, ctx, mut db, fid, _, _) = fixture();
+        let t = target(&mut db, fid, 9)?;
+        let (mut link, transcript) = script(&ctx, uidplus, move_cmd, |cmd| Some(
+            if cmd.starts_with("SELECT ") { selected(1) } else { "OK done".into() }
+        )).await?;
+        if move_cmd {
+            link.move_msg(&t, "Archive", true).await?;
+        } else {
+            assert_eq!(link.delete_msg(&t).await.is_ok(), uidplus);
+            if !uidplus { assert!(link.move_msg(&t, "Archive", true).await.is_err()); }
+        }
+        drop(link);
+        let cmds = transcript.await?;
+        if move_cmd {
+            assert_eq!(cmds.len(), 2);
+            assert!(cmds[1].starts_with("UID MOVE 9 "));
+        } else if uidplus {
+            assert_eq!(&cmds[1..], [r"UID STORE 9 +FLAGS.SILENT (\Deleted)", "UID EXPUNGE 9"]);
+        } else { assert!(cmds.is_empty()); }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_folder_still_expunges_without_uidplus() -> Result<()> {
+    let (_dir, ctx, mut db, fid, _, _) = fixture();
+    let targets = [target(&mut db, fid, 9)?];
+    let (mut link, transcript) = script(&ctx, false, false, |cmd| Some(
+        if cmd.starts_with("SELECT ") { selected(1) } else { "OK done".into() }
+    )).await?;
+    link.delete_msgs(&targets).await?;
+    drop(link);
+    assert_eq!(transcript.await?.last().unwrap(), "EXPUNGE");
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_confirmed_copyuid_allows_source_removal() -> Result<()> {
+    for response in [None, Some("OK missing"), Some("NO refused"), Some("OK [COPYUID 1 8 2] wrong"),
+                     Some("OK [COPYUID 1 9 2] copied")] {
+        let (_dir, ctx, mut db, fid, _, _) = fixture();
+        let t = target(&mut db, fid, 9)?;
+        let (mut link, transcript) = script(&ctx, true, false, move |cmd| {
+            if cmd.starts_with("SELECT ") { Some(selected(1)) }
+            else if cmd.starts_with("UID COPY ") { response.map(str::to_owned) }
+            else { Some("OK done".into()) }
+        }).await?;
+        let success = response.is_some_and(|s| s.ends_with(" copied"));
+        let result = link.move_msg(&t, "Archive", true).await;
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        drop(link);
+        let cmds = transcript.await?;
+        assert_eq!(cmds[1], "UID COPY 9 \"Archive\"");
+        if success {
+            assert_eq!(&cmds[2..], [r"UID STORE 9 +FLAGS.SILENT (\Deleted)", "UID EXPUNGE 9"]);
+            db.relocate(t.id, db.folder_named("a", "Archive")?.unwrap())?;
+            assert!(db.unfinished_copies("a")?.is_empty());
+        } else {
+            assert_eq!(cmds.len(), 2);
+            drop(db);
+            let mut db = Store::open(&ctx.paths)?;
+            let (mut link, transcript) = script(&ctx, true, false, |_| Some(selected(1))).await?;
+            link.recover_moves(&ctx, &mut db).await?;
+            assert!(link.move_msg(&t, "Archive", false).await.is_err());
+            link.c.move_cmd = true;
+            assert!(link.move_msg(&t, "Archive", false).await.is_err());
+            assert!(db.still_current(&t)?);
+            drop(link);
+            assert!(transcript.await?.iter().all(|c| c.starts_with("SELECT")));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_verifies_the_copied_destination_before_removing_the_source() -> Result<()> {
+    for case in ["present", "absent", "recreated", "copying", "deleted", "rejected"] {
+        let (_dir, ctx, mut db, fid, _, _) = fixture();
+        let t = target(&mut db, fid, 9)?;
+        assert!(db.begin_copy(&t, "Archive", false)?);
+        if case != "copying" { db.record_copy(t.id, Some((4, 42)))?; }
+        drop(db);
+        let mut db = Store::open(&ctx.paths)?;
+        let (mut link, transcript) = script(&ctx, true, false, move |cmd| Some(
+            if case == "deleted" { "NO unknown mailbox".into() }
+            else if cmd == "UID FETCH 42 (UID)" && case == "rejected" { "* 2 FETCH (UID 42)\r\nNO rejected".into() }
+            else if cmd.starts_with("SELECT ") && cmd.contains("Archive") { selected(if case == "recreated" { 5 } else { 4 }) }
+            else if cmd.starts_with("SELECT ") { selected(1) }
+            else if cmd == "UID FETCH 42 (UID)" && case == "present" { "* 2 FETCH (UID 42)\r\nOK done".into() }
+            else { "OK done".into() }
+        )).await?;
+        link.recover_moves(&ctx, &mut db).await?;
+        link.recover_moves(&ctx, &mut db).await?;
+        assert_eq!(db.still_current(&t)?, case != "present");
+        assert!(db.unfinished_copies("a")?.is_empty());
+        drop(link);
+        let cmds = transcript.await?;
+        assert!(!cmds.iter().any(|c| c.contains("COPY")));
+        assert_eq!(cmds.iter().filter(|c| c.starts_with("UID STORE")).count(), usize::from(case == "present"));
+        assert_eq!(cmds.iter().filter(|c| c.as_str() == "UID EXPUNGE 9").count(), usize::from(case == "present"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_edits_survive_changes_between_command_and_ack() -> Result<()> {
+    for case in ["flag", "toggle", "tag", "replace", "disconnect"] {
+        let (_dir, ctx, mut db, fid, _, _) = fixture();
+        let t = target(&mut db, fid, 9)?;
+        let mut other = Store::open(&ctx.paths)?;
+        if case == "tag" { db.set_keyword(t.id, "$a", true)?; }
+        else { db.set_flag(t.id, store::SEEN, true)?; }
+        let mut first = true;
+        let (mut link, mut transcript) = script(&ctx, true, false, move |cmd| {
+            if cmd.starts_with("SELECT ") { return Some(selected(1)); }
+            assert!(cmd.starts_with("UID STORE 9 "));
+            if std::mem::take(&mut first) {
+                match case {
+                    "flag" => other.set_flag(t.id, store::FLAGGED, true).unwrap(),
+                    "toggle" => other.set_flag(t.id, store::SEEN, false).unwrap(),
+                    "tag" => other.set_keyword(t.id, "$b", true).unwrap(),
+                    "replace" => {
+                        other.delete_uids(fid, &[9]).unwrap();
+                        target(&mut other, fid, 9).unwrap();
+                    }
+                    _ => return None,
+                }
+            }
+            Some("OK stored".into())
+        }).await?;
+        let mut commands = Vec::new();
+        for round in 0..3 {
+            let flags = db.merge_flags(fid, &[], IdentityKind::Imap)?;
+            let tags = db.merge_keywords(fid, &[], IdentityKind::Imap, |_| true)?;
+            let wanted = round == 0 || round == 1 && case != "replace";
+            assert_eq!(flags.len() + tags.len(), usize::from(wanted), "{case}, round {round}");
+            if round == 1 && case == "disconnect" {
+                let (new, log) = script(&ctx, true, false, |cmd| Some(if cmd.starts_with("SELECT") { selected(1) } else { "OK stored".into() })).await?;
+                drop(link);
+                commands.extend(transcript.await?);
+                link = new;
+                transcript = log;
+            }
+            let result = push(&mut link, &mut db, flags, tags).await;
+            assert_eq!(result.is_err(), round == 0 && case == "disconnect");
+        }
+        drop(link);
+        commands.extend(transcript.await?);
+        let stores: Vec<_> = commands.iter().filter(|cmd| cmd.starts_with("UID STORE")).collect();
+        assert!(stores[0].contains(if case == "tag" { "$a" } else { "\\Seen" }));
+        match case {
+            "flag" => assert!(stores[1].ends_with("(\\Flagged)")),
+            "toggle" => assert!(stores[1].contains("-FLAGS.SILENT (\\Seen)")),
+            "tag" => assert!(stores[1].ends_with("($b)")),
+            "replace" => assert_eq!(stores.len(), 1),
+            _ => assert_eq!(stores[0], stores[1]),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_local_deletions_keep_the_row_even_in_trash() -> Result<()> {
+    for in_trash in [false, true] {
+        let (_dir, mut ctx, mut db, inbox, _, events) = fixture();
+        let fid = if in_trash { db.special_folder("a", "trash")?.unwrap().0 } else {
+            ctx.acct.sync.local_delete = LocalDelete::Expunge;
+            inbox
+        };
+        let t = target(&mut db, fid, 9)?;
+        db.store_body(fid, 9, b"Subject: test\r\n\r\ntext")?;
+        db.scan("a")?;
+        std::fs::remove_file(db.file_path(t.id)?.unwrap())?;
+        let (mut link, transcript) = script(&ctx, false, true, |_| Some(selected(1))).await?;
+        push_local(&ctx, &mut link, &mut db).await?;
+        assert!(db.still_current(&t)?);
+        assert!(events.try_iter().any(|e| matches!(e, Event::Error(..))));
+        drop(link);
+        let cmds = transcript.await?;
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].starts_with("SELECT "));
+    }
+    Ok(())
+}
+
+#[test]
+fn backfill_skips_reused_uids_for_arrivals_and_missing_bodies() -> Result<()> {
+    let (_dir, ctx, mut db, fid, _, _) = fixture();
+    for uid in 1..=3 { target(&mut db, fid, uid)?; }
+    let pending = db.capture_uids(fid, &[1,2,3], IdentityKind::Imap)?;
+    db.delete_uids(fid, &[1,2])?;
+    let a = target(&mut db, fid, 1)?;
+    let b = target(&mut db, fid, 2)?;
+    let raw = b"Subject: original\r\n\r\nText";
+    store_batch(&ctx.paths, pending, vec![(1,raw.to_vec(),false),(3,raw.to_vec(),false)], false)?;
+    for t in [a,b] {
+        assert!(db.load_body(t.id)?.is_none());
+        assert_eq!(db.pending_body_attempts(t.id, fid, t.uid)?, Some(0));
+    }
+    assert_eq!(db.load_body(db.ids_for_uids(fid, &[3])?[0])?.unwrap(), raw);
+    Ok(())
 }

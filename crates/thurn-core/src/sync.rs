@@ -5,6 +5,7 @@
 
 pub(crate) mod body_batch;
 mod local;
+mod moves;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -14,6 +15,7 @@ use network::Network;
 
 use crate::config::{Account, Config, LocalDelete, Window};
 use crate::imap::{self, Connected, uid_set};
+use crate::store::{CapturedTarget, EditDelta, IdentityKind};
 use crate::store::{self, FolderState, Header, Store};
 use crate::Paths;
 use anyhow::{Context, Result};
@@ -197,7 +199,7 @@ impl Engine {
             }
             rt.spawn(syncer(ctx.clone(), kick_rx, once));
             if !once {
-                drain.push(rt.spawn(interactive(ctx.clone(), cmd_rx, kick_tx.clone())));
+                drain.push(rt.spawn(interactive(ctx.clone(), cmd_rx, kick_tx.clone(), None)));
                 drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
                 for folder in &acct.sync.watch {
                     rt.spawn(idler(ctx.clone(), folder.clone(), kick_tx.clone()));
@@ -445,6 +447,7 @@ impl OfflineProgress {
 pub(crate) struct Link {
     c: Connected,
     selected: Option<String>,
+    epoch: Option<u32>,
     object_mailbox: Option<(u32, String)>,
     acct: Account,
     paths: Paths,
@@ -465,17 +468,19 @@ impl Link {
         log::info!(account = acct.name.as_str(); "connecting to {server}");
         let c = imap::connect(acct, paths).await.with_context(|| format!("connecting to {server}"))?;
         log::info!(account = acct.name.as_str(); "connected (CONDSTORE {})", if c.condstore { "yes" } else { "no" });
-        Ok(Self { c, selected: None, object_mailbox: None, acct: acct.clone(), paths: paths.clone() })
+        Ok(Self { c, selected: None, epoch: None, object_mailbox: None, acct: acct.clone(), paths: paths.clone() })
     }
 
     /// Reconnect and reselect the folder after a parse error leaves the IMAP session state
     /// unknown.
     async fn reconnect(&mut self) -> Result<()> {
         let folder = self.selected.take();
+        let epoch = self.epoch.take();
         log::info!(account = self.acct.name.as_str(); "reconnecting");
         self.c = imap::connect(&self.acct, &self.paths).await.context("reconnecting")?;
         if let Some(f) = folder {
             self.select(&f).await?;
+            anyhow::ensure!(self.epoch == epoch && epoch.is_some(), "Mailbox changed during reconnect");
         }
         Ok(())
     }
@@ -553,6 +558,7 @@ impl Link {
 
     async fn select(&mut self, name: &str) -> Result<imap::object_ids::Selection> {
         self.selected = None;
+        self.epoch = None;
         self.object_mailbox = None;
         let mb = if self.c.objectid {
             imap::object_ids::select(&mut self.c.session, name, self.c.condstore).await
@@ -568,6 +574,7 @@ impl Link {
             }
         };
         self.object_mailbox = mb.uid_validity.zip(mb.mailbox_id.clone());
+        self.epoch = mb.uid_validity;
         self.selected = Some(name.to_string());
         Ok(mb)
     }
@@ -575,6 +582,16 @@ impl Link {
     async fn ensure_selected(&mut self, name: &str) -> Result<()> {
         if self.selected.as_deref() != Some(name) {
             self.select(name).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_epoch(&mut self, folder: &str, epoch: u32) -> Result<()> {
+        self.ensure_selected(folder).await?;
+        if epoch == 0 || self.epoch != Some(epoch) {
+            self.selected = None;
+            self.epoch = None;
+            anyhow::bail!(FolderChanged(folder.to_owned()));
         }
         Ok(())
     }
@@ -598,35 +615,26 @@ impl Link {
         Ok(self.c.session.uid_fetch(set, query).await?.try_collect().await?)
     }
 
-    async fn store_op(&mut self, set: &str, op: &str, flags: u8) -> Result<()> {
-        let _: Vec<Fetch> =
-            self.c.session.uid_store(set, format!("{op}FLAGS.SILENT ({})", flag_names(flags))).await?.try_collect().await?;
+    // The streaming uid_store/uid_expunge adapters discard tagged NO and BAD.
+    // A drained stream therefore cannot acknowledge an edit.
+    async fn store_op(&mut self, set: &str, op: &str, flags: &str) -> Result<()> {
+        self.c.session.run_command_and_check_ok(format!("UID STORE {set} {op}FLAGS.SILENT ({flags})")).await?;
         Ok(())
     }
 
-    /// Mark the UID deleted and expunge it. Without UIDPLUS, EXPUNGE also removes
-    /// every other message marked deleted in the selected folder.
-    async fn expunge_uid(&mut self, uid: u32) -> Result<()> {
-        self.store_op(&uid.to_string(), "+", store::DELETED).await?;
-        if self.c.uidplus {
-            let _: Vec<_> = self.c.session.uid_expunge(uid.to_string()).await?.try_collect().await?;
-        } else {
-            let _: Vec<_> = self.c.session.expunge().await?.try_collect().await?;
-        }
-        Ok(())
-    }
+}
 
-    async fn move_to(&mut self, from: &str, uid: u32, to: &str) -> Result<()> {
-        self.ensure_selected(from).await?;
-        if self.c.move_cmd {
-            self.c.session.uid_mv(uid.to_string(), to).await?;
-        } else {
-            // Without MOVE, the copy is followed by an expunge in the source folder.
-            self.c.session.uid_copy(uid.to_string(), to).await?;
-            self.expunge_uid(uid).await?;
-        }
-        Ok(())
+#[derive(Debug)]
+struct FolderChanged(String);
+impl std::fmt::Display for FolderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} changed on the server. Sync it before trying again.", self.0)
     }
+}
+impl std::error::Error for FolderChanged {}
+
+impl IndexedRemote for Link {
+    async fn connect(acct: &Account, paths: &Paths) -> Result<Self> { Self::connect(acct, paths).await }
 }
 
 pub(crate) trait IndexedRemote: Remote + Sized {
@@ -638,27 +646,20 @@ pub(crate) trait IndexedRemote: Remote + Sized {
 pub(crate) trait Remote: Send {
     /// IMAP UIDs are valid only in the epoch in which the file was downloaded.
     fn matches_uidvalidity(&mut self, _folder: &str, _epoch: u32) -> impl Future<Output = Result<bool>> + Send { async { Ok(true) } }
-    fn store_flags(&mut self, folder: &str, uids: &[u32], add: u8, rem: u8) -> impl Future<Output = Result<()>> + Send;
-    fn move_msg(&mut self, from: &str, uid: u32, to: &str) -> impl Future<Output = Result<()>> + Send;
-    fn delete_msg(&mut self, folder: &str, uid: u32) -> impl Future<Output = Result<()>> + Send;
-    async fn retire_archived(&mut self, folder: &str, uid: u32, trash: Option<&str>) -> Result<()> {
-        match trash {
-            Some(trash) => self.move_msg(folder, uid, trash).await,
-            None => self.delete_msg(folder, uid).await,
-        }
-    }
+    const KIND: IdentityKind = IdentityKind::Imap;
+    /// Commit each confirmed command before issuing another. No lock spans a network await.
+    fn edit(&mut self, store: &mut Store, targets: &[CapturedTarget], delta: &EditDelta) -> impl Future<Output = Result<()>> + Send;
+    fn move_msg(&mut self, t: &CapturedTarget, to: &str, explicit: bool) -> impl Future<Output = Result<()>> + Send;
+    fn delete_msg(&mut self, t: &CapturedTarget) -> impl Future<Output = Result<()>> + Send;
     fn append(&mut self, folder: &str, raw: &[u8], flags: u8, date: i64) -> impl Future<Output = Result<()>> + Send;
     /// Permanently delete the messages when emptying a folder.
-    fn delete_msgs(&mut self, folder: &str, uids: &[u32]) -> impl Future<Output = Result<()>> + Send;
-    /// Add and remove keywords (tags).
-    fn store_keywords(&mut self, folder: &str, uids: &[u32], add: &[String], rem: &[String]) -> impl Future<Output = Result<()>> + Send;
+    fn delete_msgs(&mut self, targets: &[CapturedTarget]) -> impl Future<Output = Result<()>> + Send;
     /// `full`: the new folder's whole name; `parent` + `name`: its parts.
     fn create_folder(&mut self, parent: Option<&str>, name: &str, full: &str) -> impl Future<Output = Result<()>> + Send;
     /// `name`: the new last part; `full`: the new whole name.
     fn rename_folder(&mut self, folder: &str, name: &str, full: &str) -> impl Future<Output = Result<()>> + Send;
     fn delete_folder(&mut self, folder: &str) -> impl Future<Output = Result<()>> + Send;
-    /// The whole message (`fid`: its folder's id here, for JMAP).
-    fn fetch_message(&mut self, folder: &str, fid: i64, uid: u32) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    fn fetch_message(&mut self, target: &CapturedTarget) -> impl Future<Output = Result<Vec<u8>>> + Send;
 }
 
 /// A folder name as IMAP wants it (modified UTF-7, RFC 3501 5.1.3).
@@ -698,44 +699,47 @@ fn imap_folder_path(full: &str, name: &str) -> Result<String> {
 }
 
 impl Remote for Link {
-    async fn retire_archived(&mut self, folder: &str, uid: u32, trash: Option<&str>) -> Result<()> {
-        // A plain EXPUNGE would also remove unrelated mail marked deleted by another client.
-        anyhow::ensure!(self.c.uidplus || (trash.is_some() && self.c.move_cmd),
-            "This IMAP server cannot safely remove a single archived message");
-        match trash {
-            Some(trash) => self.move_msg(folder, uid, trash).await,
-            None => self.delete_msg(folder, uid).await,
-        }
-    }
-
     async fn matches_uidvalidity(&mut self, folder: &str, epoch: u32) -> Result<bool> {
         Ok(self.select(folder).await?.uid_validity == Some(epoch))
     }
 
-    async fn fetch_message(&mut self, folder: &str, _fid: i64, uid: u32) -> Result<Vec<u8>> {
-        self.ensure_selected(folder).await?;
-        self.fetch_full(folder, uid).await
+    async fn fetch_message(&mut self, t: &CapturedTarget) -> Result<Vec<u8>> {
+        self.check_epoch(&t.name, t.epoch()?).await?;
+        self.fetch_full(&t.name, t.uid).await
     }
 
-    async fn store_flags(&mut self, folder: &str, uids: &[u32], add: u8, rem: u8) -> Result<()> {
-        self.ensure_selected(folder).await?;
-        let set = uid_set(uids);
-        if add != 0 {
-            self.store_op(&set, "+", add).await?;
-        }
-        if rem != 0 {
-            self.store_op(&set, "-", rem).await?;
+    async fn edit(&mut self, store: &mut Store, targets: &[CapturedTarget], delta: &EditDelta) -> Result<()> {
+        let Some(first) = targets.first() else { return Ok(()) };
+        anyhow::ensure!(targets.iter().all(|t| t.folder == first.folder && t.identity == first.identity), "Mixed IMAP generations");
+        self.check_epoch(&first.name, first.epoch()?).await?;
+        let set = uid_set(&targets.iter().map(|t| t.uid).collect::<Vec<_>>());
+        for (op, adding) in [("+", true), ("-", false)] {
+            let applied = match delta {
+                EditDelta::Flags(add, rem) => {
+                    let bits = if adding { *add } else { *rem };
+                    if bits == 0 { continue; }
+                    self.store_op(&set, op, &flag_names(bits)).await?;
+                    if adding { EditDelta::Flags(bits, 0) } else { EditDelta::Flags(0, bits) }
+                }
+                EditDelta::Keywords(add, rem) => {
+                    let keys: Vec<_> = (if adding { add } else { rem }).iter()
+                        .filter(|k| self.acct.validate_keyword(k).is_ok()).cloned().collect();
+                    if keys.is_empty() { continue; }
+                    self.store_op(&set, op, &keys.join(" ")).await?;
+                    if adding { EditDelta::Keywords(keys, vec![]) } else { EditDelta::Keywords(vec![], keys) }
+                }
+            };
+            store.ack(targets, &applied)?;
         }
         Ok(())
     }
 
-    async fn move_msg(&mut self, from: &str, uid: u32, to: &str) -> Result<()> {
-        self.move_to(from, uid, to).await
+    async fn move_msg(&mut self, t: &CapturedTarget, to: &str, explicit: bool) -> Result<()> {
+        self.move_to(t, to, explicit).await
     }
 
-    async fn delete_msg(&mut self, folder: &str, uid: u32) -> Result<()> {
-        self.ensure_selected(folder).await?;
-        self.expunge_uid(uid).await
+    async fn delete_msg(&mut self, t: &CapturedTarget) -> Result<()> {
+        self.expunge_uid(t).await
     }
 
     async fn append(&mut self, folder: &str, raw: &[u8], flags: u8, date: i64) -> Result<()> {
@@ -744,38 +748,20 @@ impl Remote for Link {
         Ok(self.c.session.append(folder, Some(&flags), date.as_deref(), raw).await?)
     }
 
-    async fn store_keywords(&mut self, folder: &str, uids: &[u32], add: &[String], rem: &[String]) -> Result<()> {
-        // Skip unsupported keywords in legacy pending edits. The server never stored them, so
-        // removal needs no command.
-        for keyword in add.iter().filter(|k| self.acct.validate_keyword(k).is_err()) {
-            log::warn!(account = self.acct.name.as_str(); "{folder}: tag {keyword:?} cannot be stored on the server");
-        }
-        self.ensure_selected(folder).await?;
-        let set = uid_set(uids);
-        for (op, kws) in [("+", add), ("-", rem)] {
-            let kws: Vec<&str> = kws.iter().map(String::as_str).filter(|k| self.acct.validate_keyword(k).is_ok()).collect();
-            if !kws.is_empty() {
-                let _: Vec<Fetch> = self.c.session.uid_store(&set, format!("{op}FLAGS.SILENT ({})", kws.join(" "))).await?.try_collect().await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn delete_msgs(&mut self, folder: &str, uids: &[u32]) -> Result<()> {
-        if uids.is_empty() {
-            return Ok(());
-        }
-        self.ensure_selected(folder).await?;
+    async fn delete_msgs(&mut self, targets: &[CapturedTarget]) -> Result<()> {
+        let Some(first) = targets.first() else { return Ok(()) };
+        self.check_epoch(&first.name, first.epoch()?).await?;
+        let uids: Vec<_> = targets.iter().map(|t| t.uid).collect();
         for chunk in uids.chunks(500) {
             let set = uid_set(chunk);
-            self.store_op(&set, "+", store::DELETED).await?;
+            self.store_op(&set, "+", &flag_names(store::DELETED)).await?;
             if self.c.uidplus {
-                let _: Vec<_> = self.c.session.uid_expunge(&set).await?.try_collect().await?;
+                self.c.session.run_command_and_check_ok(format!("UID EXPUNGE {set}")).await?;
             }
         }
         if !self.c.uidplus {
             // EXPUNGE includes messages marked deleted by other clients.
-            let _: Vec<_> = self.c.session.expunge().await?.try_collect().await?;
+            self.c.session.run_command_and_check_ok("EXPUNGE").await?;
         }
         Ok(())
     }
@@ -792,6 +778,7 @@ impl Remote for Link {
         if self.selected.as_deref() == Some(folder) {
             self.c.session.close().await?;
             self.selected = None;
+            self.epoch = None;
         }
         self.c.session.rename(folder, &wire_name).await?;
         let _ = self.c.session.unsubscribe(folder).await;
@@ -803,6 +790,7 @@ impl Remote for Link {
         if self.selected.as_deref() == Some(folder) {
             self.c.session.close().await?;
             self.selected = None;
+            self.epoch = None;
         }
         self.c.session.delete(folder).await?;
         let _ = self.c.session.unsubscribe(folder).await;
@@ -954,6 +942,7 @@ async fn run_syncer(
 
     let (mut folders, mut complete) = list_folders(&mut link, &mut store, &ctx.acct).await?;
     ctx.send(Event::Folders);
+    link.recover_moves(ctx, &mut store).await?;
     push_local(ctx, &mut link, &mut store).await?;
     for (id, name) in &folders {
         complete &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
@@ -1254,6 +1243,9 @@ async fn sync_folder(
         // Wait for all headers before relinking cached files so an interrupted pass cannot
         // misclassify them as stale.
         let n = store.relink(fid)?;
+        // New rows may already have local edits. Bind them to the selected
+        // generation before pushing, without advancing the sync cursor.
+        if uidvalidity != 0 { store.set_folder_state(fid, st)?; }
         if n > 0 {
             ctx.status(format!("{name}: relinked {n} Maildir files using current server flags"));
         }
@@ -1277,15 +1269,14 @@ async fn sync_folder(
             server_keywords = fetches.iter().filter_map(|f| Some((f.uid?, keywords_of(f)))).collect();
         }
     }
-    let kw_pushes = store.merge_keywords(fid, &server_keywords)?;
+    let kw_pushes = store.merge_keywords(fid, &server_keywords, IdentityKind::Imap, |k| ctx.acct.validate_keyword(k).is_ok())?;
     changed |= !kw_pushes.is_empty();
-    push_keywords(link, store, fid, name, &kw_pushes).await?;
-    let pushes = store.merge_flags(fid, &server_flags)?;
+    let pushes = store.merge_flags(fid, &server_flags, IdentityKind::Imap)?;
     if !server_flags.is_empty() {
         store.flush()?;
     }
     changed |= !server_flags.is_empty() || !pushes.is_empty();
-    push_flags(link, store, fid, name, &pushes).await?;
+    push(link, store, pushes, kw_pushes).await?;
 
     // Check for expunges when the server count disagrees with the index.
     let expected = st.server_exists as usize + total;
@@ -1327,37 +1318,19 @@ async fn backfill_object_ids(link: &mut Link, store: &mut Store, fid: i64, name:
     Ok(if uids.len() == HEADER_CHUNK { i64::from(first) } else { 0 })
 }
 
-/// Push merged flags to the server, batched by identical change.
-pub(crate) async fn push_flags<R: Remote>(
-    remote: &mut R,
-    store: &mut Store,
-    fid: i64,
-    folder: &str,
-    pushes: &[(u32, u8, u8)],
-) -> Result<()> {
-    let mut groups: HashMap<(u8, u8), Vec<u32>> = HashMap::new();
-    for (uid, add, rem) in pushes {
-        groups.entry((*add, *rem)).or_default().push(*uid);
+/// Batch equal edits without looking up a reused UID after the merge.
+pub(crate) async fn push<R: Remote>(remote: &mut R, store: &mut Store,
+    flags: Vec<(CapturedTarget, u8, u8)>, tags: Vec<store::KeywordEdit>) -> Result<()> {
+    let mut groups: HashMap<EditDelta, Vec<CapturedTarget>> = HashMap::new();
+    for (t, add, rem) in flags {
+        groups.entry(EditDelta::Flags(add, rem)).or_default().push(t);
     }
-    for ((add, rem), mut uids) in groups {
-        uids.sort_unstable();
-        remote.store_flags(folder, &uids, add, rem).await?;
-        store.mark_synced(fid, &uids)?;
+    for (t, add, rem) in tags {
+        groups.entry(EditDelta::Keywords(add, rem)).or_default().push(t);
     }
-    Ok(())
-}
-
-/// Push merged keywords (tags) to the server.
-pub(crate) async fn push_keywords<R: Remote>(
-    remote: &mut R,
-    store: &mut Store,
-    fid: i64,
-    folder: &str,
-    pushes: &[(u32, Vec<String>, Vec<String>)],
-) -> Result<()> {
-    for (uid, add, rem) in pushes {
-        remote.store_keywords(folder, &[*uid], add, rem).await?;
-        store.mark_keywords_synced(fid, &[*uid])?;
+    for (delta, mut targets) in groups {
+        targets.sort_unstable_by_key(|t| t.uid);
+        remote.edit(store, &targets, &delta).await?;
     }
     Ok(())
 }
@@ -1382,7 +1355,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
         .find(|f| f.account == ctx.acct.name && f.special.as_deref() == Some("trash"))
         .map(|f| f.name);
     let mut valid = HashMap::new();
-    for (fid, name, _) in &changes.deleted {
+    for (fid, name, _, _) in &changes.deleted {
         valid.insert(*fid, name);
     }
     for (fid, name, _, _) in &changes.moved {
@@ -1397,32 +1370,34 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
     }
     let mut held = 0;
     let mut applied = 0;
-    for (fid, name, uid) in &changes.deleted {
+    for (fid, name, uid, id) in &changes.deleted {
         ctx.network.check()?;
         if reset.contains(fid) { continue; }
-        match ctx.acct.sync.local_delete {
-            LocalDelete::Ignore => store.detach(*fid, *uid)?,
+        let Some(t) = store.capture(*id, R::KIND)? else { continue };
+        if (t.folder, t.uid) != (*fid, *uid) { continue; }
+        let result = match ctx.acct.sync.local_delete {
+            LocalDelete::Ignore => {
+                store.detach(*fid, *uid)?;
+                continue;
+            }
             LocalDelete::Trash if trash.is_none() => {
                 held += 1;
                 continue;
             }
-            LocalDelete::Trash if trash.as_deref().is_some_and(|t| t != name) => {
-                remote.move_msg(name, *uid, trash.as_deref().unwrap()).await?;
-                store.forget(*fid, *uid)?;
-            }
-            _ => {
-                remote.delete_msg(name, *uid).await?;
-                store.forget(*fid, *uid)?;
-            }
-        }
+            LocalDelete::Trash if trash.as_deref() != Some(name) => remote.move_msg(&t, trash.as_deref().unwrap(), false).await,
+            _ => remote.delete_msg(&t).await,
+        };
+        if moves::held(ctx, result)? { continue; }
+        store.transaction(|s| if s.still_current(&t)? { s.forget(*fid, *uid) } else { Ok(()) })?;
         touched.push(*fid);
         applied += 1;
     }
-    for (fid, name, uid, to) in &changes.moved {
+    for (fid, _, uid, to) in &changes.moved {
         if reset.contains(fid) { continue; }
         ctx.network.check()?;
         let Some(source) = store.move_source(*fid, *uid, to)? else { continue };
-        remote.move_msg(name, *uid, to).await?;
+        let Some(t) = store.capture(source, R::KIND)? else { continue };
+        if (t.folder, t.uid) != (*fid, *uid) || moves::held(ctx, remote.move_msg(&t, to, false).await)? { continue; }
         store.finish_move(source)?;
         applied += 1;
         touched.extend(store.folder_named(&ctx.acct.name, to)?);
@@ -1476,26 +1451,28 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
     Ok(touched)
 }
 
-/// Store each batch in its own transaction on a blocking thread so downloads can continue. Return
-/// the UIDs committed.
 type Downloaded = Vec<(u32, Vec<u8>, bool)>;
 
-fn store_batch(paths: &Paths, fid: i64, bodies: Downloaded) -> Result<std::collections::HashSet<u32>> {
+/// Validate both successful and missing replies under the same write lock.
+fn store_batch(paths: &Paths, mut requested: HashMap<u32, CapturedTarget>, bodies: Downloaded, upgrading: bool) -> Result<usize> {
     let store = Store::open(paths)?;
-    let got = store.transaction(|s| {
-        let mut got = std::collections::HashSet::new();
-        for (uid, raw, partial) in &bodies {
-            if *partial {
-                s.store_partial(fid, *uid, raw)?;
-            } else {
-                s.store_body(fid, *uid, raw)?;
+    let n = requested.len();
+    store.transaction(|s| {
+        for (uid, raw, partial) in bodies {
+            if let Some(t) = requested.remove(&uid)
+                && s.pending_body_attempts(t.id, t.folder, uid)?.is_some() {
+                s.store_body_for(&t, &raw, partial)?;
             }
-            got.insert(*uid);
         }
-        Ok(got)
+        for (uid, t) in requested {
+            if !s.still_current(&t)? || s.pending_body_attempts(t.id, t.folder, uid)?.is_none() { continue; }
+            if upgrading { s.defer_jmap_body(t.folder, uid)?; }
+            else { s.mark_body_unavailable(t.folder, &[uid])?; }
+        }
+        Ok(())
     })?;
     store.flush()?;
-    Ok(got)
+    Ok(n)
 }
 
 /// Decode a MIME parameter value: RFC 2231 (`name*` = charset''%xx) and
@@ -1637,8 +1614,7 @@ async fn fetch_without_attachments(link: &mut Link, batch: &[u32], limit: u64) -
     Ok(out)
 }
 
-/// Bodies being written in the background: their uids, and the task.
-type Writer = (Vec<u32>, tokio::task::JoinHandle<Result<std::collections::HashSet<u32>>>);
+type Writer = tokio::task::JoinHandle<Result<usize>>;
 
 /// Overlap downloading the next batch with storing the previous one. Limit work per call so push
 /// notifications can interrupt backfill.
@@ -1668,23 +1644,13 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
         b.push(uid);
         *bytes += size as u64;
     }
-    link.ensure_selected(name).await?;
     let mut writer: Option<Writer> = None;
     let mut handled = 0;
-    let mut finish = |store: &mut Store, requested: Vec<u32>, got: std::collections::HashSet<u32>| -> Result<()> {
-        // Messages the server wouldn't return are skipped, not retried forever.
-        let completed = requested.len();
-        let skipped: Vec<u32> = requested.into_iter().filter(|u| !got.contains(u)).collect();
-        if upgrading {
-            for uid in skipped { store.defer_jmap_body(fid, uid)?; }
-        } else {
-            store.mark_body_unavailable(fid, &skipped)?;
-        }
-        progress.advance(ctx, name, completed);
-        Ok(())
-    };
     for (mut batch, _) in batches {
         batch.sort_unstable();
+        let requested = store.capture_uids(fid, &batch, IdentityKind::Imap)?;
+        let Some(first) = requested.values().next() else { continue };
+        link.check_epoch(name, first.epoch()?).await?;
         let bodies = match policy.attachments {
             crate::config::Attachments::All => {
                 let fetches = ctx.network.read(link.uid_fetch(&uid_set(&batch), "(UID BODY.PEEK[])")).await?;
@@ -1692,29 +1658,28 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
             }
             crate::config::Attachments::UpTo(limit) => ctx.network.read(fetch_without_attachments(link, &batch, limit)).await?,
         };
-        if let Some((requested, h)) = writer.take() {
-            finish(store, requested, h.await??)?;
+        if let Some(h) = writer.take() {
+            progress.advance(ctx, name, h.await??);
             ctx.send(Event::Changed(fid));
         }
         ctx.downloaded(bodies.len(), bodies.iter().map(|(_, raw, _)| raw.len()).sum());
         handled += batch.len();
         let paths = ctx.paths.clone();
-        writer = Some((batch, tokio::task::spawn_blocking(move || store_batch(&paths, fid, bodies))));
+        writer = Some(tokio::task::spawn_blocking(move || store_batch(&paths, requested, bodies, upgrading)));
     }
-    if let Some((requested, h)) = writer.take() {
-        finish(store, requested, h.await??)?;
+    if let Some(h) = writer {
+        progress.advance(ctx, name, h.await??);
     }
     ctx.send(Event::Changed(fid));
     Ok(handled)
 }
 
 
-async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSender<Kick>) {
+async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSender<Kick>, mut link: Option<Link>) {
     let mut store = match Store::open(&ctx.paths) {
         Ok(s) => s,
         Err(e) => return ctx.error(e),
     };
-    let mut link: Option<Link> = None;
     let mut connection = ctx.network.subscribe();
     while let Some(cmd) = rx.recv().await {
         if let Cmd::BatchEnd(done) = cmd { let _ = done.send(()); continue; }
@@ -1773,13 +1738,16 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
                         link = Some(Link::open(&ctx).await?);
                     }
                     anyhow::ensure!(store.folder_of(id)? == Some(source), "Message changed folders before move");
-                    crate::actions::apply(link.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target).await
+                    crate::actions::apply(link.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target, true).await
                 }
                 .await;
                 match r {
                     Ok(msg) => ctx.status(msg),
                     Err(e) => {
                         link = None;
+                        if let Some(FolderChanged(name)) = e.downcast_ref() {
+                            let _ = kick.send(Kick::Folder(name.clone()));
+                        }
                         ctx.error(format!("{e:#}"));
                     }
                 }
@@ -1790,11 +1758,21 @@ async fn interactive(ctx: Ctx, mut rx: UnboundedReceiver<Cmd>, kick: UnboundedSe
             }
             _ => {}
         }
+        let t = match prepare::<Link>(&ctx, &store, &cmd) {
+            Ok(Some(t)) => t,
+            Ok(None) => continue,
+            Err(e) => { ctx.error(format!("{e:#}")); continue; }
+        };
         for attempt in 0..2 {
-            match handle(&ctx, &mut store, &mut link, &cmd).await {
+            match handle(&ctx, &mut store, &mut link, &cmd, &t).await {
                 Ok(()) => break,
                 Err(e) => {
                     link = None;
+                    if e.is::<FolderChanged>() {
+                        let _ = kick.send(Kick::Folder(t.name.clone()));
+                        ctx.error(format!("{e:#}"));
+                        break;
+                    }
                     if network::interrupted(&e) {
                         ctx.sync_failure(&e, false, 0);
                         break;
@@ -1826,60 +1804,55 @@ pub(crate) async fn finish_compose(
     ctx.send(Event::Folders);
 }
 
-async fn handle(ctx: &Ctx, store: &mut Store, link: &mut Option<Link>, cmd: &Cmd) -> Result<()> {
+pub(crate) fn prepare<R: Remote>(ctx: &Ctx, store: &Store, cmd: &Cmd) -> Result<Option<CapturedTarget>> {
     let id = match cmd {
         Cmd::FetchBody(id) | Cmd::Complete(id) | Cmd::SetFlag { id, .. } | Cmd::SetKeyword { id, .. } => *id,
-        Cmd::BatchEnd(_) | Cmd::Compose { .. } | Cmd::Act { .. } | Cmd::ServerSearch(_) | Cmd::Folder(_) | Cmd::Transmit(_) => return Ok(()),
+        _ => return Ok(None),
     };
-    let Some(loc) = store.location(id)? else { return Ok(()) };
-    let fid = store.folder_of(id)?.unwrap_or_default();
+    if matches!(cmd, Cmd::FetchBody(_)) && store.load_body(id)?.is_some() {
+        ctx.send(Event::Body(id));
+        return Ok(None);
+    }
+    let Some(t) = store.capture(id, R::KIND)? else { return Ok(None) };
     match cmd {
-        Cmd::FetchBody(_) if store.load_body(id)?.is_some() => {
-            ctx.send(Event::Body(id));
-            return Ok(());
-        }
-        // Rename locally first so an offline edit is visible and can be pushed on reconnect.
-        Cmd::SetFlag { flag, on, .. } => {
-            store.set_flag(id, *flag, *on)?;
-            ctx.send(Event::Changed(fid));
-        }
+        Cmd::SetFlag { flag, on, .. } => store.set_flag(id, *flag, *on)?,
         Cmd::SetKeyword { keyword, on, .. } => {
-            if *on {
-                ctx.acct.validate_keyword(keyword)?;  // Unsupported keywords can still be removed locally.
-            }
+            if *on { ctx.acct.validate_keyword(keyword)?; }
             store.set_keyword(id, keyword, *on)?;
-            ctx.send(Event::Changed(fid));
         }
-        _ => {}
+        _ => return Ok(Some(t)),
     }
-    if !ctx.network.online() { return Ok(()); }
-    if link.is_none() {
-        *link = Some(Link::open(ctx).await?);
-    }
-    let l = link.as_mut().unwrap();
-    l.ensure_selected(&loc.folder).await?;
-    match cmd {
-        Cmd::FetchBody(_) | Cmd::Complete(_) => {
-            let body = ctx.network.read(l.fetch_full(&loc.folder, loc.uid)).await?;
-            store.store_body(fid, loc.uid, &body)?;
-            store.flush()?;
-            ctx.send(Event::Body(id));
-        }
-        Cmd::SetFlag { flag, on, .. } => {
-            l.store_op(&loc.uid.to_string(), if *on { "+" } else { "-" }, *flag).await?;
-            store.mark_synced(fid, &[loc.uid])?;
-        }
-        Cmd::SetKeyword { keyword, on, .. } => {
-            let k = std::slice::from_ref(keyword);
-            let (add, rem): (&[String], &[String]) = if *on { (k, &[]) } else { (&[], k) };
-            l.store_keywords(&loc.folder, &[loc.uid], add, rem).await?;
-            store.mark_keywords_synced(fid, &[loc.uid])?;
-        }
-        Cmd::BatchEnd(_) | Cmd::Compose { .. } | Cmd::Act { .. } | Cmd::ServerSearch(_) | Cmd::Folder(_) | Cmd::Transmit(_) => {}
-    }
-    Ok(())
+    ctx.send(Event::Changed(t.folder));
+    Ok(Some(t))
 }
 
+pub(crate) async fn handle<R: IndexedRemote>(ctx: &Ctx, store: &mut Store, link: &mut Option<R>, cmd: &Cmd, t: &CapturedTarget) -> Result<()> {
+    if !ctx.network.online() || t.uid == 0 { return Ok(()); }
+    if link.is_none() { *link = Some(R::connect(&ctx.acct, &ctx.paths).await?); }
+    let remote = link.as_mut().unwrap();
+    let delta = match cmd {
+        Cmd::FetchBody(_) | Cmd::Complete(_) => {
+            let raw = ctx.network.read(remote.fetch_message(t)).await?;
+            if store.store_body_for(t, &raw, false)? {
+                store.flush()?;
+                ctx.send(Event::Body(t.id));
+            } else { log::debug!("Discarded a stale message download"); }
+            return Ok(());
+        }
+        Cmd::SetFlag { flag, on, .. } => {
+            if R::KIND == IdentityKind::Graph && flag & (store::ANSWERED | store::FORWARDED) != 0 {
+                let Some(row) = store.row(t.id)? else { return Ok(()) };
+                crate::graph_inbox::verb_delta(row.flags)
+            } else if *on { EditDelta::Flags(*flag, 0) } else { EditDelta::Flags(0, *flag) }
+        }
+        Cmd::SetKeyword { keyword, on, .. } => {
+            if *on { EditDelta::Keywords(vec![keyword.clone()], vec![]) }
+            else { EditDelta::Keywords(vec![], vec![keyword.clone()]) }
+        }
+        _ => return Ok(()),
+    };
+    remote.edit(store, std::slice::from_ref(t), &delta).await
+}
 
 // FSEvents can coalesce successive timestamp-only changes to one file.
 // Poll just the outbox signal on macOS so a scheduled send wakes promptly.

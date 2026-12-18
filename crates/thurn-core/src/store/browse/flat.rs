@@ -13,7 +13,7 @@ type Key = (i64, i64); // date, id
 
 #[derive(Default, Clone)]
 pub(super) struct Flat {
-    pub hidden: HashSet<i64>,
+    pub(super) hidden: HashSet<i64>,
     // Adjacent pages use a range seek, even deep in a combined inbox.
     cursor: Arc<Mutex<Option<(usize, Key, usize, Key)>>>,
 }
@@ -55,14 +55,16 @@ impl Browse {
         let mut seen = HashSet::new();
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
-            if self.flat.hidden.contains(&id) || !seen.insert(id) {
+            if !seen.insert(id) {
                 continue;
             }
             if seen.len() > 4096 {
                 return Ok(None);
             }
             let old = match row.get::<_, Option<i64>>(1)? {
-                Some(folder) if self.folders.contains(&folder) => Some((row.get(2)?, id)),
+                // A hidden row had no position in the displayed snapshot. Even a
+                // same-date move between two included folders must insert it again.
+                Some(folder) if self.folders.contains(&folder) && !self.flat.hidden.contains(&id) => Some((row.get(2)?, id)),
                 _ => None,
             };
             let new = self.current_key(id)?;
@@ -261,8 +263,8 @@ impl Browse {
         Ok(Some((roots, Splice { prefix, suffix, survivors: Default::default() })))
     }
 
-    pub(super) fn flat_hide(&mut self, ids: &[i64]) -> Result<Option<Splice>> {
-        if ids.len() + self.flat.hidden.len() > 512 {
+    pub(super) fn flat_visibility(&mut self, ids: &[i64], hide: bool) -> Result<Option<Splice>> {
+        if hide && ids.len() + self.flat.hidden.len() > 512 {
             return Ok(None);
         }
         let tx = self.store.db.unchecked_transaction()?;
@@ -272,8 +274,9 @@ impl Browse {
         let mut d = Delta::default();
         let mut seen = HashSet::new();
         for &id in ids {
-            if seen.insert(id) && !self.flat.hidden.contains(&id) {
-                d.before.extend(self.current_key(id)?);
+            if seen.insert(id) && self.flat.hidden.contains(&id) != hide {
+                let keys = if hide { &mut d.before } else { &mut d.after };
+                keys.extend(self.current_key(id)?);
             }
         }
         let Some((roots, span)) = self.flat_span(&d)? else {
@@ -281,6 +284,7 @@ impl Browse {
         };
         drop(tx);
         self.flat.hidden.extend(d.before.iter().map(|k| k.1));
+        for key in d.after { self.flat.hidden.remove(&key.1); }
         self.flat.cursor = Default::default();
         self.roots = roots;
         self.messages = roots;
@@ -334,7 +338,7 @@ impl Browse {
             self.messages = roots;
             Some(span)
         };
-        for id in confirmed {
+        for id in confirmed.into_iter().chain(d.after.iter().map(|k| k.1)) {
             self.flat.hidden.remove(&id);
         }
         self.seq = newest;
@@ -350,6 +354,35 @@ mod tests {
         Paths,
         store::{Store, browse::SortKey, parse_header},
     };
+
+    #[test]
+    fn hidden_row_returns_after_failure_or_move_within_the_view() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths { data_dir: dir.path().into(), config_file: dir.path().join("config.toml") };
+        let mut db = Store::open(&paths)?;
+        let a = db.upsert_folder("a", "INBOX", None, None, true)?;
+        let b = db.upsert_folder("b", "INBOX", None, None, true)?;
+        let headers = (1..=3).map(|i| parse_header(i, b"Subject: test\r\n\r\n", Some(i as i64), 16, 0)).collect::<Vec<_>>();
+        db.insert_headers(a, &headers)?;
+        let mut v = Browse::new(Store::open_reader(&paths)?, &[a,b], false, Some((SortKey::Date, true)), &[])?;
+        let ids = v.message_ids()?;
+        let id = ids[1];
+        assert!(v.hide(&[id])?.is_some());
+        assert_eq!(v.roots, 2);
+        assert!(v.unhide(&[id, id])?.is_some());
+        assert_eq!(v.message_ids()?, ids);
+        assert_eq!(v.roots, 3);
+        for sql in ["UPDATE messages SET folder_id=?1 WHERE id=?2", "UPDATE messages SET date=?1+100 WHERE id=?2"] {
+            assert!(v.hide(&[id])?.is_some());
+            db.db.execute(sql, [b, id])?;
+            assert_eq!(v.message_ids()?, [ids[0], ids[2]]);
+            assert!(v.refresh_since(v.seq, &HashSet::new())?.unwrap().2.is_some());
+            assert_eq!(v.roots, 3);
+            assert!(v.flat.hidden.is_empty());
+        }
+        assert_eq!(v.message_ids()?, [ids[0], ids[2], id]);
+        Ok(())
+    }
 
     #[test]
     fn combined_pages_are_stable_until_refresh() -> Result<()> {

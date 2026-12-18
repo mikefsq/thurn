@@ -445,8 +445,8 @@ mod model {
             Ok(Some((next, anchor)))
         }
 
-        pub(super) fn hide(&self, ids: &[i64]) -> anyhow::Result<bool> {
-            let span = self.imp().paged.borrow_mut().as_mut().unwrap().hide(ids)?;
+        pub(super) fn visibility(&self, ids: &[i64], hide: bool) -> anyhow::Result<bool> {
+            let span = self.imp().paged.borrow_mut().as_mut().unwrap().visibility(ids, hide)?;
             let Some(span) = span else { return Ok(false) };
             self.splice(span);
             Ok(true)
@@ -1200,10 +1200,14 @@ impl MessageList {
         Ok(Some(next))
     }
 
+    pub(super) fn unhide(&self, ids: &[i64]) -> bool {
+        self.is_paged() && self.lines().visibility(ids, false).unwrap_or(false)
+    }
+
     /// Apply small-list updates or an optimistic removal before a move completes.
     pub fn apply(&self, rows: Vec<Row>, gone: &[i64], threaded: bool) -> bool {
         if self.is_paged() {
-            return rows.is_empty() && (gone.is_empty() || self.lines().hide(gone)
+            return rows.is_empty() && (gone.is_empty() || self.lines().visibility(gone, true)
                 .inspect_err(|e| log::warn!("Updating message positions: {e:#}")).unwrap_or(false));
         }
         let in_thread = |id: i64| self.lines().kids().values().any(|v| v.iter().any(|k| k.row.id == id));
@@ -1939,6 +1943,16 @@ mod tests {
         assert_eq!(list.lines().item(200).unwrap(), live);
         assert_eq!(list.total(), 1024);
         assert_eq!(*signals.borrow(), [(0,0,1), (0,1,0)]);
+        if !threaded {
+            // The worker rejected the move without writing to the change log.
+            assert!(list.apply(vec![], &[1024], false));
+            assert_eq!(list.total(), 1023);
+            assert!(list.unhide(&[1024]));
+            assert_eq!(list.total(), 1024);
+            assert_eq!(list.selected().unwrap().id, 824);
+            assert_eq!(list.lines().item(200).unwrap(), live);
+            assert_eq!(&signals.borrow()[2..], [(0,1,0), (0,0,1)]);
+        }
         if threaded {
             // A reply near the top folds into the first row. A new message
             // arrives after the opening rows were read. Keep the row below

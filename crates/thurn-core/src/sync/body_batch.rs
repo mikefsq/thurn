@@ -10,8 +10,7 @@ const MAX_BYTES: usize = 2 << 20;
 const MAX_WAIT: Duration = Duration::from_millis(400);
 
 pub(crate) struct Body {
-    pub message: i64,
-    pub uid: u32,
+    pub target: crate::store::CapturedTarget,
     pub raw: Option<Vec<u8>>, // None: skipped by policy or no longer available
     pub blob: Option<String>, // JMAP retry diagnostics
 }
@@ -69,19 +68,21 @@ impl BodyBatch {
             for body in &self.bodies {
                 // Recheck identity under the write lock. Another fetch or a
                 // move can have completed while this batch was filling.
-                let Some(attempts) = s.pending_body_attempts(body.message, folder, body.uid)?
+                let t = &body.target;
+                if t.folder != folder || !s.still_current(t)? { continue; }
+                let Some(attempts) = s.pending_body_attempts(t.id, folder, t.uid)?
                 else {
                     continue;
                 };
                 if let Some(raw) = &body.raw {
-                    s.store_body(folder, body.uid, raw)?;
+                    s.store_body(folder, t.uid, raw)?;
                     if attempts > 0
                         && let Some(blob) = &body.blob
                     {
                         recovered.push((crate::logging::request_ref(blob), attempts, raw.len()));
                     }
                 } else {
-                    s.mark_body_unavailable(folder, &[body.uid])?;
+                    s.mark_body_unavailable(folder, &[t.uid])?;
                 }
                 count += 1;
             }
@@ -123,9 +124,8 @@ mod tests {
         let (last, last_id) = pending.pop().unwrap();
         let mut batch = BodyBatch::default();
         let mut progress = OfflineProgress::default();
-        let body = |uid, message| Body {
-            message,
-            uid,
+        let body = |_, message| Body {
+            target: reader.capture(message, crate::store::IdentityKind::Imap).unwrap().unwrap(),
             raw: Some(RAW.to_vec()),
             blob: None,
         };

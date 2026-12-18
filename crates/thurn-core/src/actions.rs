@@ -52,7 +52,7 @@ pub(crate) async fn apply_blocked<R: Remote>(remote: &mut R, store: &mut Store, 
         return;
     };
     for id in ids {
-        match apply(remote, store, account, id, &Target::Folder(junk.clone())).await {
+        match apply(remote, store, account, id, &Target::Folder(junk.clone()), false).await {
             Ok(_) => log::info!(account; "mail from a blocked sender moved to {junk}"),
             Err(e) => log::warn!(account; "moving blocked mail: {e:#}"),
         }
@@ -128,7 +128,11 @@ pub(crate) async fn folder_op<R: Remote>(remote: &mut R, store: &mut Store, acco
             let f = find(folder)?;
             let msgs = store.uids_in(f.id)?;
             let uids: Vec<u32> = msgs.iter().map(|(_, u)| *u).filter(|u| *u > 0).collect();
-            remote.delete_msgs(folder, &uids).await?;
+            let mut captured = store.capture_uids(f.id, &uids, R::KIND)?;
+            let targets = msgs.iter().filter(|(_, uid)| *uid > 0).map(|(id, uid)| {
+                captured.remove(uid).filter(|t| t.id == *id).context("Folder changed before emptying")
+            }).collect::<Result<Vec<_>>>()?;
+            remote.delete_msgs(&targets).await?;
             for (id, _) in &msgs {
                 store.discard(*id)?;
             }
@@ -145,14 +149,16 @@ pub fn mark_folder_read(store: &Store, paths: &Paths, cfg: &Config, account: &st
     store.mark_folder_read(folder)
 }
 
-pub(crate) async fn apply<R: Remote>(remote: &mut R, store: &mut Store, account: &str, id: i64, target: &Target) -> Result<String> {
+pub(crate) async fn apply<R: Remote>(remote: &mut R, store: &mut Store, account: &str, id: i64, target: &Target, explicit: bool) -> Result<String> {
     let loc = store.location(id)?.context("message no longer exists")?;
     if loc.account != account {
         bail!("message belongs to account {}", loc.account);
     }
+    let source = store.capture(id, R::KIND)?.filter(|t| t.uid == loc.uid && t.name == loc.folder)
+        .context("Message changed before the operation");
     if *target == Target::Delete {
         if loc.uid > 0 {
-            remote.delete_msg(&loc.folder, loc.uid).await?; // (0: never uploaded)
+            remote.delete_msg(&source?).await?; // (0: never uploaded)
         }
         store.discard(id)?;
         return Ok("deleted".into());
@@ -166,13 +172,13 @@ pub(crate) async fn apply<R: Remote>(remote: &mut R, store: &mut Store, account:
     };
     if to_name == loc.folder {
         if *target == Target::Trash {
-            remote.delete_msg(&loc.folder, loc.uid).await?;
+            remote.delete_msg(&source?).await?;
             store.discard(id)?;
             return Ok("deleted permanently".into());
         }
         return Ok(format!("already in {to_name}"));
     }
-    remote.move_msg(&loc.folder, loc.uid, &to_name).await?;
+    remote.move_msg(&source?, &to_name, explicit).await?;
     store.relocate(id, to_fid)?;
     Ok(target.moved_to(&to_name))
 }
@@ -204,13 +210,13 @@ pub async fn run(cfg: &Config, paths: &Paths, account: &str, id: i64, target: &T
     let acct = cfg.account(account)?;
     if acct.receives_graph() {
         let mut r = crate::graph_inbox::GraphRemote::connect(acct, paths).await?;
-        apply(&mut r, &mut store, &acct.name, id, target).await
+        apply(&mut r, &mut store, &acct.name, id, target, true).await
     } else if acct.is_jmap() {
         let mut r = crate::jmap::JmapRemote::connect(acct, paths).await?;
-        apply(&mut r, &mut store, &acct.name, id, target).await
+        apply(&mut r, &mut store, &acct.name, id, target, true).await
     } else {
         let mut r = crate::sync::Link::connect(acct, paths).await?;
-        apply(&mut r, &mut store, &acct.name, id, target).await
+        apply(&mut r, &mut store, &acct.name, id, target, true).await
     }
 }
 
@@ -334,19 +340,21 @@ pub async fn run_folder(cfg: &Config, paths: &Paths, account: &str, op: &FolderO
 /// complete.
 pub async fn complete(acct: &Account, paths: &Paths, id: i64) -> Result<bool> {
     let store = Store::open(paths)?;
-    let loc = store.location(id)?.context("message no longer exists")?;
-    let fid = store.folder_of(id)?.context("message no longer exists")?;
+    use crate::store::IdentityKind;
+    let kind = if acct.receives_graph() || acct.is_jmap() { IdentityKind::Remote } else { IdentityKind::Imap };
     if store.load_body(id)?.is_some() && !store.is_partial(id)? {
         return Ok(false);
     }
+    anyhow::ensure!(store.account_of(id)?.as_deref() == Some(&acct.name), "Message is no longer in this account");
+    let t = store.capture(id, kind)?.context("message no longer exists")?;
     let raw = if acct.receives_graph() {
-        crate::graph_inbox::GraphRemote::connect(acct, paths).await?.fetch_full(fid, loc.uid).await?
+        crate::graph_inbox::GraphRemote::connect(acct, paths).await?.fetch_message(&t).await?
     } else if acct.is_jmap() {
-        crate::jmap::JmapRemote::connect(acct, paths).await?.fetch_full(fid, loc.uid).await?
+        crate::jmap::JmapRemote::connect(acct, paths).await?.fetch_message(&t).await?
     } else {
-        crate::sync::Link::connect(acct, paths).await?.fetch_full(&loc.folder, loc.uid).await?
+        crate::sync::Link::connect(acct, paths).await?.fetch_message(&t).await?
     };
-    store.store_body(fid, loc.uid, &raw)?;
+    anyhow::ensure!(store.store_body_for(&t, &raw, false)?, "Message changed during download");
     store.flush()?;
     Ok(true)
 }

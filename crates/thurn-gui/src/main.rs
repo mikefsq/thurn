@@ -861,7 +861,7 @@ impl Gui {
                 Ok(Some(folder)) => folders.contains(&folder),
                 Ok(None) => false,
                 Err(_) => true,
-            }) {
+            }) && !self.list.unhide(&pending) {
                 return false;
             }
         }
@@ -2040,6 +2040,15 @@ impl Gui {
             }
         }
         let undo = self.enqueue_moves(&rows, target);
+        // Even a failed local action, a no-op or a stopped worker must end the
+        // optimistic removal. Those paths need not write to the change log.
+        let accounts = rows.iter().filter_map(|r| self.account_of(r.folder_id)).collect();
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let Some(gui) = weak.upgrade() else { return };
+            let _ = gui.wait_for_batch(accounts).await;
+            if !gui.pending_removals.borrow().is_empty() { gui.refresh_rows(); }
+        });
         self.undo_act.set_visible(!undo.is_empty());
         self.wake_at(Instant::now() + Duration::from_secs(20));
         *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));

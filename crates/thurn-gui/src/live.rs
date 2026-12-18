@@ -597,7 +597,7 @@ password="unused"
         g.refresh_settings(cfg, false);
         assert_eq!(g.badge.count(), 2);
         for (folder, remaining) in [(second, 1), (first, 0)] {
-            db.merge_flags(folder, &[(201, store::SEEN)])?;
+            db.merge_flags(folder, &[(201, store::SEEN)], store::IdentityKind::Imap)?;
             g.engine.tx.send(Event::Changed(folder))?;
             wait(|| g.badge.count() == remaining);
         }

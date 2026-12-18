@@ -462,9 +462,10 @@ impl Paged {
         (start as u32, (end - start) as u32, (new_end - start) as u32)
     }
 
-    pub fn hide(&mut self, ids: &[i64]) -> anyhow::Result<Option<(u32, u32, u32)>> {
+    pub fn visibility(&mut self, ids: &[i64], hide: bool) -> anyhow::Result<Option<(u32, u32, u32)>> {
         let old = self.index.roots;
-        Ok(self.index.hide(ids)?.map(|s| self.splice(old, s)))
+        let span = if hide { self.index.hide(ids)? } else { self.index.unhide(ids)? };
+        Ok(span.map(|s| self.splice(old, s)))
     }
 
     pub fn refresh_since(

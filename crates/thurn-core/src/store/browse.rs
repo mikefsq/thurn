@@ -496,7 +496,7 @@ impl Browse {
     pub fn hide(&mut self, ids: &[i64]) -> Result<Option<Splice>> {
         if self.shared { return Ok(None); }
         if self.direct() {
-            return self.flat_hide(ids);
+            return self.flat_visibility(ids, true);
         }
         let tx = self.store.db.unchecked_transaction()?;
         let Some(edit) = self.edit(&ids.iter().copied().collect(), true)? else {
@@ -504,6 +504,11 @@ impl Browse {
         };
         tx.commit()?;
         Ok(Some(self.publish(edit)))
+    }
+
+    /// Undo an optimistic removal. A changed snapshot or non-flat order needs a refresh.
+    pub fn unhide(&mut self, ids: &[i64]) -> Result<Option<Splice>> {
+        if self.direct() { self.flat_visibility(ids, false) } else { Ok(None) }
     }
 
     fn publish(&mut self, edit: edits::Edit) -> Splice {

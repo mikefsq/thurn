@@ -18,7 +18,7 @@ pub(crate) struct MessageIds {
     pub thread: Option<String>,
 }
 
-async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>)) -> Result<()> {
+async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>)) -> Result<Option<(u32, u32, u32)>> {
     let tag = conn.run_command(cmd).await?;
     loop {
         let data = conn
@@ -31,11 +31,20 @@ async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>
                 status,
                 outcome,
             } if got == &tag => {
-                ensure!(
-                    *status == Status::Ok,
-                    "IMAP command failed: {status:?} {outcome:?}"
-                );
-                return Ok(());
+                if *status == Status::No {
+                    anyhow::bail!(async_imap::error::Error::No(format!("{outcome:?}")));
+                }
+                ensure!(*status == Status::Ok, "IMAP command failed: {status:?} {outcome:?}");
+                use async_imap::imap_proto::rfc4315::UidSetMember::*;
+                let one = |items: &[_]| match items {
+                    [Uid(n)] => Some(*n),
+                    [UidRange(r)] if r.start() == r.end() => Some(*r.start()),
+                    _ => None,
+                };
+                return Ok(match &outcome.code {
+                    Some(ResponseCode::CopyUid(epoch, src, dest)) => one(src).zip(one(dest)).map(|(a,b)| (*epoch,a,b)),
+                    _ => None,
+                });
             }
             Response::Data {
                 status: Status::Bye,
@@ -44,6 +53,26 @@ async fn command(conn: &mut Conn, cmd: &str, mut visit: impl FnMut(&Response<'_>
             resp => visit(resp),
         }
     }
+}
+
+pub(crate) async fn has_uid(conn: &mut Conn, uid: u32) -> Result<bool> {
+    let mut found = false;
+    command(conn, &format!("UID FETCH {uid} (UID)"), |r| {
+        if let Response::Fetch(_, attrs) = r {
+            found |= attrs.iter().any(|a| matches!(a, AttributeValue::Uid(n) if *n == uid));
+        }
+    }).await?;
+    Ok(found)
+}
+
+/// Accept only the tagged mapping for the single source UID we actually copied.
+pub(crate) async fn copy_uid(conn: &mut Conn, uid: u32, to: &str) -> Result<(u32, u32)> {
+    ensure!(!to.contains(['\r', '\n', '\0']), "Invalid mailbox name");
+    let quoted = to.replace('\\', "\\\\").replace('"', "\\\"");
+    let (epoch, source, dest) = command(conn, &format!("UID COPY {uid} \"{quoted}\""), |_| {}).await?
+        .context("Missing COPYUID")?;
+    ensure!(source == uid && epoch > 0 && dest > 0, "Invalid COPYUID");
+    Ok((epoch, dest))
 }
 
 pub(crate) async fn select(conn: &mut Conn, name: &str, condstore: bool) -> Result<Selection> {

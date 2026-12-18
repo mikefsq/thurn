@@ -88,21 +88,22 @@ async fn run<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account
 }
 
 /// Fetch the complete message when rules need missing content.
-async fn download<R: Remote>(remote: &mut R, store: &mut Store, id: i64) -> Result<()> {
+pub(crate) async fn download<R: Remote>(remote: &mut R, store: &mut Store, id: i64) -> Result<()> {
     if store.load_body(id)?.is_some() && !store.is_partial(id)? {
         return Ok(());
     }
-    let loc = store.location(id)?.context("the message is gone")?;
-    let fid = store.folder_of(id)?.context("the message is gone")?;
-    let raw = remote.fetch_message(&loc.folder, fid, loc.uid).await?;
-    store.store_body(fid, loc.uid, &raw)?;
+    let t = store.capture(id, R::KIND)?.context("the message is gone")?;
+    let raw = remote.fetch_message(&t).await?;
+    if !store.store_body_for(&t, &raw, false)? {
+        log::debug!("rules: skipped stale download for {id}");
+        return Ok(());
+    }
     store.flush()?;
     Ok(())
 }
 
 /// Report whether the actions moved the message out of the inbox.
 async fn act<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account: &str, rule: &Rule, id: i64) -> Result<bool> {
-    let loc = store.location(id)?.context("the message is gone")?;
     let keyword = rule.tag.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|name| {
         cfg.tags.iter().find(|t| t.name.eq_ignore_ascii_case(name)).map(|t| t.keyword()).unwrap_or_else(|| name.to_string())
     });
@@ -111,22 +112,18 @@ async fn act<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account
     }
     // Apply flags and tags before moving the message so the destination inherits them.
     let add = if rule.mark_read { SEEN } else { 0 } | if rule.flag { FLAGGED } else { 0 };
+    let t = store.capture(id, R::KIND)?;
     if add != 0 {
-        if loc.uid > 0 {
-            remote.store_flags(&loc.folder, &[loc.uid], add, 0).await?;
-        }
-        for f in [SEEN, FLAGGED].into_iter().filter(|f| add & f != 0) {
-            store.set_flag(id, f, true)?;
+        store.set_flag(id, add, true)?;
+        if let Some(t) = &t && t.uid > 0 {
+            remote.edit(store, std::slice::from_ref(t), &crate::store::EditDelta::Flags(add, 0)).await?;
         }
     }
     if let Some(kw) = keyword {
-        if loc.uid > 0 {
-            remote.store_keywords(&loc.folder, &[loc.uid], std::slice::from_ref(&kw), &[]).await?;
-        }
         store.set_keyword(id, &kw, true)?;
-    }
-    if loc.uid > 0 {
-        store.mark_message_synced(id)?;
+        if let Some(t) = &t && t.uid > 0 {
+            remote.edit(store, std::slice::from_ref(t), &crate::store::EditDelta::Keywords(vec![kw], vec![])).await?;
+        }
     }
     let target = if rule.trash {
         Some(Target::Trash)
@@ -138,7 +135,7 @@ async fn act<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account
     };
     match target {
         Some(t) => {
-            crate::actions::apply(remote, store, account, id, &t).await?;
+            crate::actions::apply(remote, store, account, id, &t, false).await?;
             Ok(true)
         }
         None => Ok(false),
@@ -216,4 +213,22 @@ async fn run_filtered(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>
 pub fn try_rule(store: &Store, account: &str, when: &str) -> Result<usize> {
     let ids = store.inbox_ids_after(account, 0)?;
     Ok(store.matching(when, &ids)?.len())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rule_ack_leaves_unrelated_edit_pending() -> Result<()> {
+    use crate::sync::maildir_tests::{Server, fixture};
+    let (_dir, ctx, mut db, fid, _, _) = fixture();
+    let mut cfg: Config = toml::from_str("")?;
+    cfg.accounts.push(ctx.acct);
+    let rule: Rule = toml::from_str("name='tag'\nwhen='subject:test'\ntag='$rule'")?;
+    db.insert_headers(fid, &[crate::store::parse_header(1, b"Subject: test\r\n\r\n", None, 20, 0)])?;
+    let id = db.max_message_id()?;
+    db.set_keyword(id, "$pending", true)?;
+    act(&mut Server::default(), &mut db, &cfg, "a", &rule, id).await?;
+    let edits = db.merge_keywords(fid, &[], crate::store::IdentityKind::Imap, |_| true)?;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].1, ["$pending"]);
+    Ok(())
 }

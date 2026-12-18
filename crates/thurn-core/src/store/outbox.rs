@@ -563,11 +563,12 @@ pub(crate) async fn remove_draft(store: &mut Store, acct: &Account, paths: &Path
     }
 }
 
-async fn remove_from(remote: &mut impl Remote, store: &mut Store, source: &DraftSource) -> Result<bool> {
+async fn remove_from<R: Remote>(remote: &mut R, store: &mut Store, source: &DraftSource) -> Result<bool> {
     let Some(id) = store.source_draft(source)? else { return Ok(false) };
     let Some(loc) = store.location(id)? else { return Ok(false) };
     if loc.uid > 0 {
-        remote.delete_msg(&loc.folder, loc.uid).await?;
+        let Some(t) = store.capture(id, R::KIND)? else { return Ok(false) };
+        remote.delete_msg(&t).await?;
     }
     if store.source_draft(source)? == Some(id) {
         store.discard(id)?;

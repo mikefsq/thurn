@@ -130,6 +130,7 @@ impl ArchiveTransfer<'_> {
         loc: &Location,
         cached: Option<Vec<u8>>,
     ) -> Result<()> {
+        let target = self.store.capture(row.id, R::KIND)?.context("Message is gone")?;
         let epoch = self.store.folder_state(row.folder_id)?.uidvalidity;
         ensure!(
             loc.uid != 0 && remote.matches_uidvalidity(&loc.folder, epoch).await?,
@@ -140,10 +141,12 @@ impl ArchiveTransfer<'_> {
             Some(raw) => raw,
             None => {
                 remote
-                    .fetch_message(&loc.folder, row.folder_id, loc.uid)
+                    .fetch_message(&target)
                     .await?
             }
         };
+        self.check_source(row, loc)?;
+        ensure!(self.store.still_current(&target)?, "Source changed while downloading");
         self.deliver(row, &raw)?;
         if self.moving {
             self.check_source(row, loc)?;
@@ -151,7 +154,10 @@ impl ArchiveTransfer<'_> {
                 .store
                 .special_folder(&loc.account, "trash")?
                 .filter(|(fid, _)| *fid != row.folder_id);
-            remote.retire_archived(&loc.folder, loc.uid, trash.as_ref().map(|(_, name)| name.as_str())).await
+            match &trash {
+                Some((_, name)) => remote.move_msg(&target, name, true).await,
+                None => remote.delete_msg(&target).await,
+            }
                 .context("Message saved in the archive, but the server did not confirm removal from the source folder")?;
             self.store
                 .retire_archive_source(row.id, row.folder_id, loc.uid, trash.map(|(fid, _)| fid))
@@ -304,6 +310,35 @@ mod tests {
         for sub in ["new", "cur"] {
             crate::platform::filesystem::test_directory(&local.path.join(sub))?.set_modified(stamp)?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_copy_rechecks_source_after_fetch() -> Result<()> {
+        let (temp, ctx, mut store, inbox, _, _) = fixture();
+        let cfg = accounts::create_local(&ctx.paths, "Disk", &temp.path().join("Disk"))?;
+        let archive = &cfg.local[0];
+        store.scan_local(archive)?;
+        let folder = store.folders()?.into_iter().find(|f| f.account == archive.name).unwrap();
+        let raw = b"Subject: old\r\n\r\nOriginal message";
+        store.insert_headers(inbox, &[store::parse_header(7, raw, None, raw.len() as u32, 0)])?;
+        let row = store.list(&[inbox])?.pop().unwrap();
+        let loc = store.location(row.id)?.unwrap();
+        let transfer = ArchiveTransfer { paths: &ctx.paths, store: &store, destination: &folder, archive, moving: false };
+        let mut server = Server::default();
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        server.message = raw.to_vec();
+        server.gate = Some(gate.clone());
+        let mut other = Store::open(&ctx.paths)?;
+        let replace = async {
+            gate.wait().await;
+            other.delete_uids(inbox, &[7]).unwrap();
+            other.insert_headers(inbox, &[store::parse_header(7, b"Subject: new\r\n\r\n", None, 20, 0)]).unwrap();
+            gate.wait().await;
+        };
+        let (result, ()) = tokio::join!(transfer.from_remote(&mut server, &row, &loc, None), replace);
+        assert!(result.is_err());
+        assert!(crate::maildir::list(&transfer.destination_dir()?)?.is_empty());
         Ok(())
     }
 

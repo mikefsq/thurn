@@ -276,7 +276,7 @@ impl Store {
                     plan.partials.push((*id, hash));
                 }
                 if *file != e.rel() {
-                    let new_flags = e.flags() | (flags & !(SEEN | ANSWERED | FLAGGED | DELETED | DRAFT));
+                    let new_flags = e.flags() | (flags & !maildir::MAILDIR_BITS);
                     plan.flags.push((*id, e.rel(), new_flags));
                     flag_changes = true;
                 }
@@ -596,7 +596,7 @@ impl Store {
                 .optional()?
                 .flatten();
             if file.as_ref() == Some(&m.file) && !dir.join(&m.file).try_exists()? {
-                out.deleted.push((m.folder, m.name, m.uid));
+                out.deleted.push((m.folder, m.name, m.uid, m.id));
             }
         }
         Ok(())
@@ -626,6 +626,21 @@ mod tests {
             parse_header(2, RAW, Some(2), RAW.len() as u32, SEEN),
         ])?;
         Ok((tmp, paths, store, fid, dir))
+    }
+
+    #[test]
+    fn scan_clears_forwarded_removed_from_filename() -> Result<()> {
+        let (_tmp, _, store, fid, dir) = fixture()?;
+        let id = store.ids_for_uids(fid, &[2])?[0];
+        store.store_body(fid, 2, RAW)?;
+        store.set_flag(id, FORWARDED, true)?;
+        store.scan("a")?;
+        let e = maildir::list(&dir)?.into_iter().find(|e| e.uid() == Some(2)).unwrap();
+        assert_eq!(e.flags(), FORWARDED | SEEN);
+        maildir::rename(&dir, &e, &e.with_flags(SEEN))?;
+        store.scan("a")?;
+        assert_eq!(store.row(id)?.unwrap().flags, SEEN);
+        Ok(())
     }
 
     #[test]
@@ -662,9 +677,10 @@ mod tests {
         ui.set_flag(id, FLAGGED, false)?;
         assert_eq!(sync.prepare_scan("a")?.inspected, 0);
         assert_eq!(sync.prepare_scan("a")?.inspected, 0);
-        assert_eq!(sync.merge_flags(fid, &[(1, 0)])?, [(1, SEEN, 0)]);
-        sync.mark_synced(fid, &[1])?;
-        sync.merge_flags(fid, &[(1, SEEN | FLAGGED)])?;
+        let pushes = sync.merge_flags(fid, &[(1, 0)], IdentityKind::Imap)?;
+        let [(t, SEEN, 0)] = pushes.as_slice() else { panic!("{pushes:?}") };
+        sync.ack(std::slice::from_ref(t), &EditDelta::Flags(SEEN, 0))?;
+        sync.merge_flags(fid, &[(1, SEEN | FLAGGED)], IdentityKind::Imap)?;
         assert_eq!(sync.prepare_scan("a")?.inspected, 0);
 
         // An external rename right after our own edit is still reconciled.
@@ -701,7 +717,7 @@ mod tests {
         fs::write(dir.join("new/local"), b"Subject: separate delivery\r\n\r\nother")?;
         store.store_body(fid, 2, RAW)?;
         let changes = store.scan("a")?;
-        assert_eq!(changes.deleted, [(fid, "INBOX".into(), 1)]);
+        assert_eq!(changes.deleted, [(fid, "INBOX".into(), 1, store.ids_for_uids(fid, &[1])?[0])]);
         assert_eq!(store.uploads("a")?.len(), 1);
         Ok(())
     }

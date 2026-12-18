@@ -11,8 +11,15 @@ use std::time::{Duration, Instant};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub(crate) const MAILDIR_BITS: u8 = DRAFT | FLAGGED | FORWARDED | ANSWERED | SEEN | DELETED;
+
 /// Maildir requires flags in alphabetical order.
 const LETTERS: [(char, u8); 6] = [('D', DRAFT), ('F', FLAGGED), ('P', FORWARDED), ('R', ANSWERED), ('S', SEEN), ('T', DELETED)];
+
+#[test]
+fn maildir_bits_match_letters() {
+    assert_eq!(MAILDIR_BITS, LETTERS.iter().fold(0, |bits, (_, bit)| bits | bit));
+}
 
 pub(crate) const FLAGS: &str = if cfg!(windows) { "!2," } else { ":2," };
 

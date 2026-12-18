@@ -112,6 +112,13 @@ CREATE TABLE IF NOT EXISTS folders (
     remote_id TEXT,                          -- JMAP/Graph mailbox id
     UNIQUE (account, name)
 );
+-- The source row owns its receipt. Retiring that exact row clears it atomically.
+CREATE TABLE IF NOT EXISTS imap_moves (
+    message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    source TEXT NOT NULL, epoch INTEGER NOT NULL, uid INTEGER NOT NULL, destination TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('copying','copied','held')),
+    dest_epoch INTEGER, dest_uid INTEGER
+);
 -- JMAP/Graph identify messages by strings; the rest of the store uses a
 -- small per-folder number (the IMAP UID, or one assigned here).
 CREATE TABLE IF NOT EXISTS remote_ids (
@@ -396,8 +403,18 @@ pub fn digest(bytes: &[u8]) -> String {
     sha_hex(bytes)
 }
 
-/// A message's tags that changed on the server: uid, added, removed.
-pub type KeywordChange = (u32, Vec<String>, Vec<String>);
+#[cfg(test)]
+thread_local! {
+    static KEYWORD_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+#[cfg(test)]
+fn keyword_rmw_pause() {
+    if let Some(f) = KEYWORD_PAUSE.take() { f(); }
+}
+
+mod target;
+pub use target::{CapturedTarget, IdentityKind, RemoteIdentity};
+pub(crate) use target::{EditDelta, KeywordEdit};
 
 /// Return false across filesystems so the caller can switch to resumable copy.
 fn rename_tree(from: &Path, to: &Path) -> Result<bool> {
@@ -697,8 +714,8 @@ pub struct Location {
 /// External Maildir changes awaiting reconciliation with the server.
 #[derive(Debug, Default)]
 pub struct LocalChanges {
-    /// (folder id, folder name, uid): file deleted locally.
-    pub deleted: Vec<(i64, String, u32)>,
+    /// (folder id, folder name, uid, message id): file deleted locally.
+    pub deleted: Vec<(i64, String, u32, i64)>,
     /// (from folder id, from name, uid, to folder name): file moved locally.
     pub moved: Vec<(i64, String, u32, String)>,
     /// Folder ids whose flags changed locally (pushed by the folder sync).
@@ -1412,7 +1429,7 @@ impl Store {
 
     /// Compare each flag with its last synced value. For UIDs omitted from the server update,
     /// retain pending local edits. Return additions and removals to push per UID.
-    pub fn merge_flags(&mut self, folder: i64, server: &[(u32, u8)]) -> Result<Vec<(u32, u8, u8)>> {
+    pub fn merge_flags(&mut self, folder: i64, server: &[(u32, u8)], kind: IdentityKind) -> Result<Vec<(CapturedTarget, u8, u8)>> {
         let dir = self.dir(folder)?;
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let reported: HashMap<u32, u8> = server.iter().copied().collect();
@@ -1442,7 +1459,16 @@ impl Store {
         let mut pushes = Vec::new();
         for (id, uid, local, base, file) in rows {
             let server = *reported.get(&uid).unwrap_or(&base);
-            let merged = (local & (local ^ base)) | (server & !(local ^ base));
+            let graph = kind == IdentityKind::Graph;
+            let project = |f| if graph { crate::graph_inbox::graph_verb(f) } else { f };
+            let dirty = project(local) ^ project(base);
+            let mut merged = (local & dirty) | (server & !dirty);
+            if graph {
+                let verbs = ANSWERED | FORWARDED;
+                if dirty & verbs != 0 || local & verbs == verbs && server & FORWARDED != 0 {
+                    merged = (merged & !verbs) | (local & verbs);
+                }
+            }
             if merged != local
                 && let Some(file) = &file
             {
@@ -1454,12 +1480,19 @@ impl Store {
                     tx.execute("UPDATE messages SET file = ?2 WHERE id = ?1", params![id, to.rel()])?;
                 }
             }
-            if merged != server {
-                pushes.push((uid, merged & !server, server & !merged));
-                // Advance synced_flags only after the remote flag update succeeds.
+            // The Maildir T flag has no JMAP keyword. Graph also treats
+            // draft status as read-only. Keep these edits local.
+            let writable = match kind {
+                IdentityKind::Imap => u8::MAX,
+                IdentityKind::Remote => !DELETED,
+                IdentityKind::Graph => !(DRAFT | DELETED),
+            };
+            let desired = (project(merged) & writable) | (server & !writable);
+            if desired != server && let Some(t) = Self::capture_from(&tx, id, kind)? {
+                pushes.push((t, desired & !server, server & !desired));
+            }
+            if merged != local || server != base {
                 tx.execute("UPDATE messages SET flags = ?2, synced_flags = ?3 WHERE id = ?1", params![id, merged, server])?;
-            } else {
-                tx.execute("UPDATE messages SET flags = ?2, synced_flags = ?2 WHERE id = ?1", params![id, merged])?;
             }
         }
         tx.commit()?;
@@ -1468,20 +1501,20 @@ impl Store {
 
     /// Apply the three-way merge per keyword and return the additions and removals to push for
     /// each UID.
-    pub fn merge_keywords(&mut self, folder: i64, server: &[(u32, String)]) -> Result<Vec<KeywordChange>> {
+    pub(crate) fn merge_keywords(&mut self, folder: i64, server: &[(u32, String)], kind: IdentityKind,
+        syncable: impl Fn(&str) -> bool) -> Result<Vec<KeywordEdit>> {
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let reported: HashMap<u32, &str> = server.iter().map(|(u, k)| (*u, k.as_str())).collect();
         let mut rows: Vec<(i64, u32, String, String)> = Vec::new();
         {
             let mut stmt =
-                self.db.prepare_cached("SELECT id, uid, keywords, synced_keywords FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
+                tx.prepare_cached("SELECT id, uid, keywords, synced_keywords FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             for uid in reported.keys() {
                 if let Some(r) = stmt.query_row(params![folder, uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()? {
                     rows.push(r);
                 }
             }
-            let mut dirty = self
-                .db
-                .prepare_cached("SELECT id, uid, keywords, synced_keywords FROM messages WHERE folder_id = ?1 AND keywords != synced_keywords")?;
+            let mut dirty = tx.prepare_cached("SELECT id, uid, keywords, synced_keywords FROM messages WHERE folder_id = ?1 AND keywords != synced_keywords")?;
             for r in dirty.query_map([folder], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
                 let r = r?;
                 if !reported.contains_key(&r.1) {
@@ -1491,40 +1524,41 @@ impl Store {
         }
         let set = |s: &str| s.split_whitespace().map(str::to_string).collect::<std::collections::BTreeSet<String>>();
         let mut pushes = Vec::new();
-        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        #[cfg(test)]
+        keyword_rmw_pause();
         for (id, uid, local, base) in rows {
             let (l, b) = (set(&local), set(&base));
-            let s = reported.get(&uid).map(|k| set(k)).unwrap_or_else(|| b.clone());
+            let mut s = reported.get(&uid).map(|k| set(k)).unwrap_or_else(|| b.clone());
+            s.retain(|k| syncable(k));
             // Merge each keyword independently, preferring local edits since the previous sync.
             let all: std::collections::BTreeSet<&String> = l.iter().chain(&b).chain(&s).collect();
             let merged: std::collections::BTreeSet<String> = all
                 .into_iter()
-                .filter(|k| if l.contains(*k) != b.contains(*k) { l.contains(*k) } else { s.contains(*k) })
+                .filter(|k| if !syncable(k) || l.contains(*k) != b.contains(*k) { l.contains(*k) } else { s.contains(*k) })
                 .cloned()
                 .collect();
             let joined = merged.iter().cloned().collect::<Vec<_>>().join(" ");
             let server_joined = s.iter().cloned().collect::<Vec<_>>().join(" ");
-            if merged != s {
-                pushes.push((uid, merged.difference(&s).cloned().collect(), s.difference(&merged).cloned().collect()));
+            let add: Vec<_> = merged.difference(&s).filter(|k| syncable(k)).cloned().collect();
+            if (!add.is_empty() || !s.is_subset(&merged)) && let Some(t) = Self::capture_from(&tx, id, kind)? {
+                pushes.push((t, add, s.difference(&merged).cloned().collect()));
+            }
+            if joined != local || server_joined != base {
                 tx.execute("UPDATE messages SET keywords = ?2, synced_keywords = ?3 WHERE id = ?1", params![id, joined, server_joined])?;
-            } else {
-                tx.execute("UPDATE messages SET keywords = ?2, synced_keywords = ?2 WHERE id = ?1", params![id, joined])?;
             }
         }
         tx.commit()?;
         Ok(pushes)
     }
 
-    pub fn mark_keywords_synced(&self, folder: i64, uids: &[u32]) -> Result<()> {
-        for uid in uids {
-            self.db.execute("UPDATE messages SET synced_keywords = keywords WHERE folder_id = ?1 AND uid = ?2", params![folder, uid])?;
-        }
-        Ok(())
-    }
-
     /// Keep local tag edits pending until acknowledged by the server.
     pub fn set_keyword(&self, id: i64, keyword: &str, on: bool) -> Result<()> {
+        if self.db.is_autocommit() {
+            return self.transaction(|s| s.set_keyword(id, keyword, on));
+        }
         let kw: String = self.db.query_row("SELECT keywords FROM messages WHERE id = ?1", [id], |r| r.get(0))?;
+        #[cfg(test)]
+        keyword_rmw_pause();
         let mut set: std::collections::BTreeSet<&str> = kw.split_whitespace().collect();
         if on {
             set.insert(keyword);
@@ -1533,16 +1567,6 @@ impl Store {
         }
         let joined = set.into_iter().collect::<Vec<_>>().join(" ");
         self.db.execute("UPDATE messages SET keywords = ?2 WHERE id = ?1", params![id, joined])?;
-        Ok(())
-    }
-
-    pub fn mark_synced(&self, folder: i64, uids: &[u32]) -> Result<()> {
-        for uid in uids {
-            self.db.execute(
-                "UPDATE messages SET synced_flags = flags WHERE folder_id = ?1 AND uid = ?2",
-                params![folder, uid],
-            )?;
-        }
         Ok(())
     }
 
@@ -2991,12 +3015,6 @@ impl Store {
         }
         out.sort_unstable();
         Ok(out)
-    }
-
-    /// The server has this message's flags and tags as they are here.
-    pub fn mark_message_synced(&self, id: i64) -> Result<()> {
-        self.db.execute("UPDATE messages SET synced_flags = flags, synced_keywords = keywords WHERE id = ?1", [id])?;
-        Ok(())
     }
 
     pub fn blocked_in_inbox(&self, account: &str) -> Result<Vec<i64>> {
@@ -4661,15 +4679,15 @@ mod tests {
 
         let c = s.scan("a").unwrap();
         assert_eq!(c.flagged, vec![inbox]);
-        assert_eq!(c.deleted, vec![(inbox, "INBOX".to_string(), 2)]);
+        assert_eq!(c.deleted, vec![(inbox, "INBOX".to_string(), 2, s.ids_for_uids(inbox, &[2]).unwrap()[0])]);
         assert_eq!(c.moved, vec![(inbox, "INBOX".to_string(), 3, "Archive".to_string())]);
         let ups = s.uploads("a").unwrap();
         assert_eq!(ups.len(), 1);
         assert!(ups[0].path.ends_with("new/1702.M2P2.laptop"));
 
         // A stale server listing must preserve an unacknowledged local flag edit.
-        let pushes = s.merge_flags(inbox, &[(1, SEEN)]).unwrap();
-        assert_eq!(pushes, vec![(1, FLAGGED, 0)]);
+        let pushes = s.merge_flags(inbox, &[(1, SEEN)], IdentityKind::Imap).unwrap();
+        assert_eq!(pushes.iter().map(|(t, a, r)| (t.uid, *a, *r)).collect::<Vec<_>>(), [(1, FLAGGED, 0)]);
 
         // Adopt the moved file when the destination reports its new UID.
         let retry = s.scan("a").unwrap();
@@ -4807,7 +4825,7 @@ mod tests {
         // An intact listing can confirm a deletion.
         let e = maildir::list(&idir).unwrap().into_iter().find(|e| e.uid() == Some(2)).unwrap();
         std::fs::remove_file(idir.join(e.rel())).unwrap();
-        assert_eq!(s.scan("a").unwrap().deleted, [(inbox, "INBOX".into(), 2)]);
+        assert_eq!(s.scan("a").unwrap().deleted, [(inbox, "INBOX".into(), 2, s.ids_for_uids(inbox, &[2]).unwrap()[0])]);
         // An intact empty folder can confirm deletion of its last message.
         for e in maildir::list(&idir).unwrap() {
             std::fs::remove_file(idir.join(e.rel())).unwrap();
@@ -4890,7 +4908,7 @@ mod tests {
         s.set_folder_state(f, FolderState { uidvalidity: 1, ..Default::default() }).unwrap();
         assert_eq!(s.relink(f).unwrap(), 1);
         assert_eq!(maildir::list(&s.dir(f).unwrap()).unwrap()[0].flags(), FLAGGED);
-        assert!(s.merge_flags(f, &[(5, FLAGGED)]).unwrap().is_empty(), "stale file flags must not be pushed");
+        assert!(s.merge_flags(f, &[(5, FLAGGED)], IdentityKind::Imap).unwrap().is_empty(), "stale file flags must not be pushed");
         assert!(s.scan("a").unwrap().deleted.is_empty() && s.uploads("a").unwrap().is_empty());
         assert!(s.list(&[f]).unwrap()[0].has_body);
         assert_eq!(s.search("widgets", None, 10).unwrap().len(), 1);
@@ -5274,8 +5292,8 @@ mod tests {
         assert_ne!(flags("r1@x") & SEEN, 0, "reply in a muted thread arrives read");
         assert_ne!(flags("r2@x") & SEEN, 0, "and replies to it");
         assert_eq!(flags("other@x") & SEEN, 0, "other mail untouched");
-        let pushed = s.merge_flags(inbox, &[(2, 0), (4, 0)]).unwrap();
-        assert!(pushed.contains(&(2, SEEN, 0)) && pushed.contains(&(4, SEEN, 0)));
+        let pushed = s.merge_flags(inbox, &[(2, 0), (4, 0)], IdentityKind::Imap).unwrap();
+        assert!([2, 4].iter().all(|u| pushed.iter().any(|(t, a, r)| (t.uid, *a, *r) == (*u, SEEN, 0))));
         assert!(s.is_muted("r1@x").unwrap());
         // Blocking affects only subsequent arrivals.
         s.set_blocked("spam@bad.example", true).unwrap();
@@ -5578,15 +5596,16 @@ mod change_tests {
         assert_eq!(s.row(id).unwrap().unwrap().keywords, "$label1", "from the server at first sync");
         // Apply disjoint local and remote keyword edits together.
         s.set_keyword(id, "$label2", true).unwrap();
-        let pushes = s.merge_keywords(f, &[(1, "$label5".into())]).unwrap();
+        let pushes = s.merge_keywords(f, &[(1, "$label5".into())], IdentityKind::Imap, |_| true).unwrap();
         assert_eq!(s.row(id).unwrap().unwrap().keywords, "$label2 $label5");
-        assert_eq!(pushes, vec![(1, vec!["$label2".to_string()], vec![])], "only our change goes up");
-        s.mark_keywords_synced(f, &[1]).unwrap();
-        assert!(s.merge_keywords(f, &[(1, "$label2 $label5".into())]).unwrap().is_empty(), "in agreement");
+        let target = s.capture(id, IdentityKind::Imap).unwrap().unwrap();
+        assert_eq!(pushes, vec![(target.clone(), vec!["$label2".to_string()], vec![])], "only our change goes up");
+        s.ack(std::slice::from_ref(&target), &EditDelta::Keywords(vec!["$label2".into()], vec![])).unwrap();
+        assert!(s.merge_keywords(f, &[(1, "$label2 $label5".into())], IdentityKind::Imap, |_| true).unwrap().is_empty(), "in agreement");
         // Preserve a pending local removal despite stale server flags.
         s.set_keyword(id, "$label5", false).unwrap();
-        let pushes = s.merge_keywords(f, &[]).unwrap();
-        assert_eq!(pushes, vec![(1, vec![], vec!["$label5".to_string()])]);
+        let pushes = s.merge_keywords(f, &[], IdentityKind::Imap, |_| true).unwrap();
+        assert_eq!(pushes, vec![(target, vec![], vec!["$label5".to_string()])]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

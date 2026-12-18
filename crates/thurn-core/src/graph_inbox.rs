@@ -1,5 +1,6 @@
 //! Exchange mailbox sync. Baseline scans checkpoint each applied page. A folder's
 //! final delta link is committed after reconciliation and pending local changes.
+use crate::store::{CapturedTarget, EditDelta, IdentityKind};
 use crate::sync::body_batch::{Body, BodyBatch};
 use crate::{
     Paths,
@@ -159,19 +160,12 @@ impl GraphRemote {
             .with_context(|| format!("Unknown Graph folder {name}"))
     }
 
-    fn rid(&self, fid: i64, uid: u32) -> Result<String> {
-        self.store
-            .rid_for(fid, uid)?
-            .context("Message has no Graph ID")
-    }
-
-    async fn mime(&mut self, fid: i64, uid: u32, limit: u64) -> Result<Option<Vec<u8>>> {
-        let id = self.rid(fid, uid)?;
+    async fn mime(&mut self, id: &str, limit: u64) -> Result<Option<Vec<u8>>> {
         let mut response = self
             .graph
             .request(
                 Operation::Get,
-                endpoint(&["messages", &id, "$value"])?.as_str(),
+                endpoint(&["messages", id, "$value"])?.as_str(),
                 None,
                 None,
             )
@@ -187,12 +181,6 @@ impl GraphRemote {
             bytes.extend_from_slice(&chunk);
         }
         Ok(Some(bytes))
-    }
-
-    pub(crate) async fn fetch_full(&mut self, fid: i64, uid: u32) -> Result<Vec<u8>> {
-        self.mime(fid, uid, u64::MAX)
-            .await?
-            .context("Message exceeds size limit")
     }
 
     async fn change(
@@ -215,12 +203,48 @@ impl sync::IndexedRemote for GraphRemote {
     }
 }
 
+const VERBS: u8 = store::ANSWERED | store::FORWARDED;
+
+pub(crate) fn graph_verb(flags: u8) -> u8 {
+    if flags & store::FORWARDED != 0 { flags & !store::ANSWERED } else { flags }
+}
+
+pub(crate) fn verb_delta(flags: u8) -> EditDelta {
+    let verb = graph_verb(flags) & VERBS;
+    EditDelta::Flags(verb, VERBS & !verb)
+}
+
 impl Remote for GraphRemote {
-    async fn fetch_message(&mut self, _: &str, fid: i64, uid: u32) -> Result<Vec<u8>> {
-        self.fetch_full(fid, uid).await
+    const KIND: IdentityKind = IdentityKind::Graph;
+
+    async fn fetch_message(&mut self, t: &CapturedTarget) -> Result<Vec<u8>> {
+        self.mime(t.rid()?, u64::MAX).await?.context("Message exceeds size limit")
     }
 
-    async fn store_flags(&mut self, folder: &str, uids: &[u32], add: u8, rem: u8) -> Result<()> {
+    async fn edit(&mut self, store: &mut Store, targets: &[CapturedTarget], delta: &EditDelta) -> Result<()> {
+        let Some(first) = targets.first() else { return Ok(()) };
+        let (_, mailbox) = self.mailbox(&first.name)?;
+        let (add, rem) = match delta {
+            EditDelta::Flags(add, rem) => (*add, *rem),
+            EditDelta::Keywords(add, rem) => {
+                for t in targets {
+                    let id = t.rid()?;
+                    let mut url = endpoint(&["mailFolders", &mailbox, "messages", id])?;
+                    url.query_pairs_mut().append_pair("$select", "categories");
+                    let (_, v) = self.graph.call(Operation::Get, url.as_str(), None, None).await?;
+                    let mut names: Vec<String> = serde_json::from_value(v["categories"].clone())?;
+                    names.retain(|n| !rem.contains(n));
+                    for n in add {
+                        if !names.contains(n) { names.push(n.clone()); }
+                    }
+                    let tag = v["@odata.etag"].as_str().context("Missing Graph category version")?;
+                    self.graph.call(Operation::Patch, endpoint(&["mailFolders", &mailbox, "messages", id])?.as_str(),
+                        Some(&json!({"categories":names})), Some(tag)).await?;
+                    store.ack(std::slice::from_ref(t), delta)?;
+                }
+                return Ok(());
+            }
+        };
         let mut patch = json!({});
         if (add | rem) & store::SEEN != 0 {
             patch["isRead"] = json!(add & store::SEEN != 0);
@@ -242,62 +266,25 @@ impl Remote for GraphRemote {
         if patch.as_object().unwrap().is_empty() {
             return Ok(());
         }
-        let (fid, mailbox) = self.mailbox(folder)?;
-        for &uid in uids {
-            self.change(
-                Operation::Patch,
-                &["mailFolders", &mailbox, "messages", &self.rid(fid, uid)?],
-                Some(&patch),
-            )
-            .await?;
+        let mask = store::SEEN | store::FLAGGED | VERBS;
+        let add = graph_verb(add) & mask;
+        let rem = (rem & mask) | if (add | rem) & VERBS != 0 { VERBS & !add } else { 0 };
+        for t in targets {
+            self.change(Operation::Patch, &["mailFolders", &mailbox, "messages", t.rid()?], Some(&patch)).await?;
+            store.ack(std::slice::from_ref(t), &EditDelta::Flags(add, rem))?;
         }
         Ok(())
     }
 
-    async fn store_keywords(
-        &mut self,
-        folder: &str,
-        uids: &[u32],
-        add: &[String],
-        rem: &[String],
-    ) -> Result<()> {
-        let (fid, mailbox) = self.mailbox(folder)?;
-        for &uid in uids {
-            let id = self.rid(fid, uid)?;
-            let mut url = endpoint(&["mailFolders", &mailbox, "messages", &id])?;
-            url.query_pairs_mut().append_pair("$select", "categories");
-            let (_, v) = self
-                .graph
-                .call(Operation::Get, url.as_str(), None, None)
-                .await?;
-            let mut names: Vec<String> = serde_json::from_value(v["categories"].clone())?;
-            names.retain(|n| !rem.contains(n));
-            for n in add {
-                if !names.contains(n) {
-                    names.push(n.clone());
-                }
-            }
-            self.graph
-                .call(
-                    Operation::Patch,
-                    endpoint(&["mailFolders", &mailbox, "messages", &id])?.as_str(),
-                    Some(&json!({"categories":names})),
-                    v["@odata.etag"].as_str(),
-                )
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn move_msg(&mut self, folder: &str, uid: u32, to: &str) -> Result<()> {
-        let (fid, mailbox) = self.mailbox(folder)?;
+    async fn move_msg(&mut self, t: &CapturedTarget, to: &str, _: bool) -> Result<()> {
+        let (_, mailbox) = self.mailbox(&t.name)?;
         self.change(
             Operation::Post,
             &[
                 "mailFolders",
                 &mailbox,
                 "messages",
-                &self.rid(fid, uid)?,
+                t.rid()?,
                 "move",
             ],
             Some(&json!({"destinationId":self.mailbox(to)?.1})),
@@ -306,10 +293,10 @@ impl Remote for GraphRemote {
         Ok(())
     }
 
-    async fn delete_msg(&mut self, folder: &str, uid: u32) -> Result<()> {
-        let (fid, mailbox) = self.mailbox(folder)?;
-        let id = self.rid(fid, uid)?;
-        let mut url = endpoint(&["mailFolders", &mailbox, "messages", &id])?;
+    async fn delete_msg(&mut self, t: &CapturedTarget) -> Result<()> {
+        let (_, mailbox) = self.mailbox(&t.name)?;
+        let id = t.rid()?;
+        let mut url = endpoint(&["mailFolders", &mailbox, "messages", id])?;
         url.query_pairs_mut()
             .append_pair("$select", "parentFolderId");
         let current = match self.graph.call(Operation::Get, url.as_str(), None, None).await {
@@ -325,7 +312,7 @@ impl Remote for GraphRemote {
             .graph
             .call(
                 Operation::Post,
-                endpoint(&["messages", &id, "permanentDelete"])?.as_str(),
+                endpoint(&["messages", id, "permanentDelete"])?.as_str(),
                 None,
                 current["@odata.etag"].as_str(),
             )
@@ -336,9 +323,9 @@ impl Remote for GraphRemote {
         }
     }
 
-    async fn delete_msgs(&mut self, folder: &str, uids: &[u32]) -> Result<()> {
-        for &uid in uids {
-            self.delete_msg(folder, uid).await?;
+    async fn delete_msgs(&mut self, targets: &[CapturedTarget]) -> Result<()> {
+        for t in targets {
+            self.delete_msg(t).await?;
         }
         Ok(())
     }
@@ -737,13 +724,13 @@ async fn sync_folder(
             tags.push((uid, h.keywords.clone()));
             if existing.is_some() && h.flags & store::DRAFT != 0 {
                 // Draft contents can change on another device with the same immutable ID.
-                if store
-                    .ids_for_uids(fid, &[uid])?
-                    .first()
-                    .is_some_and(|id| store.file_path(*id).ok().flatten().is_some())
+                if let Some(&row) = store.ids_for_uids(fid, &[uid])?.first()
+                    && store.file_path(row)?.is_some()
+                    && let Some(t) = store.capture(row, IdentityKind::Graph)?
+                    && t.rid()? == id
                 {
-                    let bytes = remote.fetch_full(fid, uid).await?;
-                    store.store_body(fid, uid, &bytes)?;
+                    let bytes = remote.fetch_message(&t).await?;
+                    store.store_body_for(&t, &bytes, false)?;
                 }
             }
             added.push(h);
@@ -754,8 +741,8 @@ async fn sync_folder(
         }
         // Apply local edits after the final page, since a later page can remove the message.
         if !entries.is_empty() {
-            store.merge_flags(fid, &flags)?;
-            store.merge_keywords(fid, &tags)?;
+            store.merge_flags(fid, &flags, IdentityKind::Graph)?;
+            store.merge_keywords(fid, &tags, IdentityKind::Graph, |_| true)?;
             changes_checked += entries.len();
         }
         if fresh {
@@ -788,7 +775,7 @@ async fn sync_folder(
         store.relink(fid)?;
     }
     if changed || !inbox_only {
-        push_pending(remote, store, fid, &folder.name).await?;
+        push_pending(remote, store, fid).await?;
     }
     if !changed {
         tracked.idle_cursor = cursor.map(|saved| (saved, final_cursor));
@@ -807,20 +794,19 @@ async fn sync_folder(
     Ok(true)
 }
 
-async fn push_pending(remote: &mut GraphRemote, store: &mut Store, fid: i64, name: &str) -> Result<()> {
-    let flags = store.merge_flags(fid, &[])?;
-    sync::push_flags(remote, store, fid, name, &flags).await?;
-    let tags = store.merge_keywords(fid, &[])?;
-    sync::push_keywords(remote, store, fid, name, &tags).await
+async fn push_pending(remote: &mut GraphRemote, store: &mut Store, fid: i64) -> Result<()> {
+    let flags = store.merge_flags(fid, &[], IdentityKind::Graph)?;
+    let tags = store.merge_keywords(fid, &[], IdentityKind::Graph, |_| true)?;
+    sync::push(remote, store, flags, tags).await
 }
 
 /// Local deliveries also wake the watcher. Only external edits need a server write.
 async fn reconcile_maildir(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Store) -> Result<()> {
     let touched = sync::push_local(ctx, remote, store).await?;
     if touched.is_empty() { return Ok(()); }
-    for (fid, name, _) in store.remote_folders(&ctx.acct.name)? {
+    for (fid, _, _) in store.remote_folders(&ctx.acct.name)? {
         if touched.contains(&fid) {
-            push_pending(remote, store, fid, &name).await?;
+            push_pending(remote, store, fid).await?;
             ctx.send(Event::Changed(fid));
         }
     }
@@ -1028,7 +1014,7 @@ async fn sync_once(
             let selected = if f.folder.role == Some("inbox") { inbox } else { others };
             if !selected {
                 // A local scan on the slower timer may have found Inbox edits.
-                if others { push_pending(remote, store, f.fid, &f.folder.name).await?; }
+                if others { push_pending(remote, store, f.fid).await?; }
                 continue;
             }
         }
@@ -1074,11 +1060,15 @@ async fn sync_once(
                 }
                 progress.begin(ctx, store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
                 let mut ready = BodyBatch::default();
+                let mut requested = false;
                 for (uid, message) in missing {
+                    let Some(target) = store.capture(message, IdentityKind::Graph)? else { continue };
+                    if target.folder != fid || target.uid != uid { continue; }
+                    requested = true;
                     let request = ctx.network.read(async {
                         if let Attachments::UpTo(limit) = policy.attachments {
-                            let id = remote.rid(fid, uid)?;
-                            let mut url = endpoint(&["messages", &id, "attachments"])?;
+                            let id = target.rid()?;
+                            let mut url = endpoint(&["messages", id, "attachments"])?;
                             url.query_pairs_mut().append_pair("$select", "id,size");
                             if remote
                                 .graph
@@ -1090,7 +1080,7 @@ async fn sync_once(
                                 return Ok(None);
                             }
                         }
-                        remote.mime(fid, uid, policy.max_body_size).await.context("Graph download message body")
+                        remote.mime(target.rid()?, policy.max_body_size).await.context("Graph download message body")
                     });
                     let result = ready.wait(request, ctx, store, fid, &folder.name, progress).await?;
                     let raw = match result {
@@ -1101,11 +1091,12 @@ async fn sync_once(
                             return Err(e);
                         }
                     };
-                    if ready.add(Body { message, uid, raw, blob: None }) {
+                    if ready.add(Body { target, raw, blob: None }) {
                         ready.commit(ctx, store, fid, &folder.name, progress)?;
                     }
                     if !once && Instant::now() >= schedule.deadline() { break; }
                 }
+                if !requested { break; } // No current remote IDs left on this page.
                 ready.commit(ctx, store, fid, &folder.name, progress)?;
                 store.flush()?;
                 ctx.send(Event::Changed(fid));

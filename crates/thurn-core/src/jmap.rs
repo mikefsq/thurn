@@ -12,7 +12,8 @@ pub use transport::Client;
 use crate::config::{Account, Auth, Window};
 use crate::store::{self, Header, Store};
 use crate::sync::body_batch::{Body, BodyBatch};
-use crate::sync::{Cmd, Ctx, Event, Kick, OfflineProgress, Remote, backoff, push_flags, push_local};
+use crate::store::{CapturedTarget, EditDelta, IdentityKind};
+use crate::sync::{Cmd, Ctx, Event, Kick, OfflineProgress, Remote, backoff, push, push_local};
 use crate::{Paths, oauth};
 use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
@@ -592,14 +593,9 @@ async fn sync_emails<R: Remote>(
                 list_mailbox(ctx, client, store, *fid, name, mbid, ctx.acct.sync.headers.since()).await?;
             }
         }
-        let pushes = store.merge_flags(*fid, &[])?;
-        if !pushes.is_empty() {
-            push_flags(remote, store, *fid, name, &pushes).await?;
-        }
-        let pushes = store.merge_keywords(*fid, &[])?;
-        if !pushes.is_empty() {
-            crate::sync::push_keywords(remote, store, *fid, name, &pushes).await?;
-        }
+        let flags = store.merge_flags(*fid, &[], IdentityKind::Remote)?;
+        let tags = store.merge_keywords(*fid, &[], IdentityKind::Remote, |_| true)?;
+        push(remote, store, flags, tags).await?;
     }
     store.flush()?;
     Ok(())
@@ -749,15 +745,15 @@ impl EmailUpdates {
 
     async fn merge<R: Remote>(mut self, ctx: &Ctx, remote: &mut R, store: &mut Store,
                               folders: &[(i64, String, String)]) -> Result<()> {
-        for (fid, name, _) in folders {
+        for (fid, _, _) in folders {
             ctx.network.check()?;
             if let Some(tags) = self.tags.remove(fid) {
-                let pushes = store.merge_keywords(*fid, &tags)?;
-                crate::sync::push_keywords(remote, store, *fid, name, &pushes).await?;
+                let pushes = store.merge_keywords(*fid, &tags, IdentityKind::Remote, |_| true)?;
+                push(remote, store, vec![], pushes).await?;
             }
             if let Some(flags) = self.flags.remove(fid) {
-                let pushes = store.merge_flags(*fid, &flags)?;
-                push_flags(remote, store, *fid, name, &pushes).await?;
+                let pushes = store.merge_flags(*fid, &flags, IdentityKind::Remote)?;
+                push(remote, store, pushes, vec![]).await?;
                 ctx.send(Event::Changed(*fid));
             }
         }
@@ -1025,8 +1021,7 @@ async fn without_attachments(
 }
 
 struct DownloadedBody {
-    message: i64,
-    uid: u32,
+    target: CapturedTarget,
     blob: String,
     result: Result<Vec<u8>>,
 }
@@ -1044,32 +1039,32 @@ struct Backfill {
 }
 
 impl Backfill {
-    fn start(&mut self, dl: &Downloader, message: i64, uid: u32, blob: String) {
+    fn start(&mut self, dl: &Downloader, target: CapturedTarget, blob: String) {
         let dl = dl.clone();
-        self.active.insert(message);
+        self.active.insert(target.id);
         self.downloads.spawn(async move {
             let result = dl.get(&blob).await;
-            DownloadedBody { message, uid, blob, result }
+            DownloadedBody { target, blob, result }
         });
     }
 
     async fn finish_one(&mut self, ctx: &Ctx, store: &mut Store, fid: i64, name: &str) -> Result<()> {
         let body = self.ready.wait(self.downloads.join_next(), ctx, store, fid, name, &mut self.progress)
             .await?.context("No active JMAP download")??;
-        self.active.remove(&body.message);
+        self.active.remove(&body.target.id);
         // Keep successful in-flight transfers across token renewal. A 401 from
         // an old request leaves its row pending for the new session to fetch.
-        if self.previous_session.remove(&body.message) && body.result.as_ref().is_err_and(unauthorized) {
+        if self.previous_session.remove(&body.target.id) && body.result.as_ref().is_err_and(unauthorized) {
             return Ok(());
         }
         self.save(ctx, store, fid, name, body, false)
     }
 
     fn save(&mut self, ctx: &Ctx, store: &mut Store, folder: i64, name: &str, body: DownloadedBody, partial: bool) -> Result<()> {
-        let DownloadedBody { message, uid, blob, result } = body;
+        let DownloadedBody { target, blob, result } = body;
         ctx.network.check()?;
         if !partial && let Ok(raw) = result {
-            if self.ready.add(Body { message, uid, raw: Some(raw), blob: Some(blob) }) {
+            if self.ready.add(Body { target, raw: Some(raw), blob: Some(blob) }) {
                 self.ready.commit(ctx, store, folder, name, &mut self.progress)?;
             }
             return Ok(());
@@ -1082,7 +1077,9 @@ impl Backfill {
             other => other,
         };
         let attempts = store.transaction(|s| {
-            let Some(attempts) = s.pending_body_attempts(message, folder, uid)? else { return Ok(None) };
+            if target.folder != folder || !s.still_current(&target)? { return Ok(None); }
+            let uid = target.uid;
+            let Some(attempts) = s.pending_body_attempts(target.id, folder, uid)? else { return Ok(None) };
             match &result {
                 Ok(raw) => s.store_partial(folder, uid, raw)?,
                 Err(_) => s.defer_jmap_body(folder, uid)?,
@@ -1138,21 +1135,23 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
     queue.progress.begin(ctx, store, fid, name, count, BODY_BATCH)?;
     let mut rids = Vec::new();
     let mut uid_of = HashMap::new();
-    for &(uid, _) in &missing {
-        if let Some(rid) = store.rid_for(fid, uid)? {
-            uid_of.insert(rid.clone(), uid);
-            rids.push(rid);
-        }
-    }
     let more = missing.len() == BODY_BATCH && policy.attachments == crate::config::Attachments::All;
-    let mut by_uid: HashMap<_, _> = missing.into_iter().collect();
+    let mut by_uid = HashMap::new();
+    for (uid, id) in missing {
+        let Some(t) = store.capture(id, IdentityKind::Remote)? else { continue };
+        if t.folder != fid || t.uid != uid { continue; }
+        uid_of.insert(t.rid()?.to_owned(), uid);
+        rids.push(t.rid()?.to_owned());
+        by_uid.insert(uid, t);
+    }
+    if rids.is_empty() && queue.active.is_empty() { return Ok(0); }
     let wanted = match policy.attachments {
         crate::config::Attachments::All => get_emails(client, &rids, &[Property::Id, Property::BlobId])
             .await?.iter().filter_map(|e| Some((*uid_of.get(e.id()?)?, e.blob_id()?.to_string()))).collect(),
         crate::config::Attachments::UpTo(limit) => without_attachments(client, dl, &rids, &uid_of, limit,
             |uid, blob, result| {
-                let message = by_uid.remove(&uid).context("Unexpected JMAP body ID")?;
-                let body = DownloadedBody { message, uid, blob: blob.to_owned(), result };
+                let target = by_uid.remove(&uid).context("Unexpected JMAP body ID")?;
+                let body = DownloadedBody { target, blob: blob.to_owned(), result };
                 queue.save(ctx, store, fid, name, body, true)
             }).await?,
     };
@@ -1162,14 +1161,14 @@ async fn fetch_bodies(ctx: &Ctx, client: &Client, dl: &Downloader, store: &mut S
     loop {
         while queue.downloads.len() < parallel {
             let Some((uid, blob)) = wanted.next() else { break };
-            let message = by_uid.remove(&uid).context("Unexpected JMAP body ID")?;
-            queue.start(dl, message, uid, blob);
+            let target = by_uid.remove(&uid).context("Unexpected JMAP body ID")?;
+            queue.start(dl, target, blob);
         }
         if queue.downloads.is_empty() || (more && queue.downloads.len() < parallel) { break; }
         queue.finish_one(ctx, store, fid, name).await?;
     }
-    for (uid, message) in by_uid {
-        if queue.ready.add(Body { message, uid, raw: None, blob: None }) {
+    for target in by_uid.into_values() {
+        if queue.ready.add(Body { target, raw: None, blob: None }) {
             queue.ready.commit(ctx, store, fid, name, &mut queue.progress)?;
         }
     }
@@ -1189,13 +1188,6 @@ pub(crate) struct JmapRemote {
 }
 
 impl JmapRemote {
-    /// The whole message, exactly as the server has it.
-    pub(crate) async fn fetch_full(&mut self, fid: i64, uid: u32) -> Result<Vec<u8>> {
-        let rid = self.rid(fid, uid)?;
-        let e = email_one(&self.client, &rid, &[Property::Id, Property::BlobId]).await?.context("message is gone on the server")?;
-        Downloader::new(&self.client)?.get(e.blob_id().context("no blob id")?).await
-    }
-
     pub(crate) async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
         let client = connect(acct, paths).await?;
         let api = collections::CollectionApi::from_session(acct, &client, "urn:ietf:params:jmap:mail")?;
@@ -1229,12 +1221,6 @@ impl JmapRemote {
         Ok(())
     }
 
-    async fn patch_keywords(&mut self, folder: &str, uids: &[u32], patch: Value) -> Result<()> {
-        let (fid, _) = self.mailbox(folder)?;
-        let ids = uids.iter().map(|uid| self.rid(fid, *uid)).collect::<Result<Vec<_>>>()?;
-        self.patch_emails(&ids, patch).await
-    }
-
     fn mailbox(&self, folder: &str) -> Result<(i64, String)> {
         self.store
             .remote_folders(&self.account)?
@@ -1242,10 +1228,6 @@ impl JmapRemote {
             .find(|(_, n, _)| n == folder)
             .map(|(f, _, m)| (f, m))
             .with_context(|| format!("unknown mailbox {folder}"))
-    }
-
-    fn rid(&self, fid: i64, uid: u32) -> Result<String> {
-        self.store.rid_for(fid, uid)?.with_context(|| format!("no JMAP id for message {uid}"))
     }
 }
 
@@ -1264,25 +1246,48 @@ impl crate::sync::IndexedRemote for JmapRemote {
 }
 
 impl Remote for JmapRemote {
-    async fn fetch_message(&mut self, _folder: &str, fid: i64, uid: u32) -> Result<Vec<u8>> {
-        self.fetch_full(fid, uid).await
+    const KIND: IdentityKind = IdentityKind::Remote;
+
+    async fn fetch_message(&mut self, t: &CapturedTarget) -> Result<Vec<u8>> {
+        let e = email_one(&self.client, t.rid()?, &[Property::Id, Property::BlobId]).await?.context("message is gone on the server")?;
+        Downloader::new(&self.client)?.get(e.blob_id().context("no blob id")?).await
     }
 
-    async fn store_flags(&mut self, folder: &str, uids: &[u32], add: u8, rem: u8) -> Result<()> {
-        self.patch_keywords(folder, uids, membership_patch("keywords", keywords_of(add), keywords_of(rem))).await
+    async fn edit(&mut self, store: &mut Store, targets: &[CapturedTarget], delta: &EditDelta) -> Result<()> {
+        let patch = match delta {
+            EditDelta::Flags(add, rem) => membership_patch("keywords", keywords_of(*add), keywords_of(*rem)),
+            EditDelta::Keywords(add, rem) => membership_patch("keywords", add.iter().map(String::as_str), rem.iter().map(String::as_str)),
+        };
+        let limit = self.client.current().await?.core_capabilities().context("Missing JMAP core capabilities")?.max_objects_in_set().max(1);
+        for batch in targets.chunks(limit) {
+            let updates = batch.iter().map(|t| Ok((t.rid()?.to_owned(), patch.clone()))).collect::<Result<serde_json::Map<_, _>>>()?;
+            let reply = self.api.call("Email/set", json!({"update":updates})).await?;
+            let mut response: EmailSetResponse = serde_json::from_value(reply)?;
+            let mut confirmed = vec![];
+            let mut refused = None;
+            for t in batch {
+                match response.updated(t.rid()?) {
+                    Ok(_) => confirmed.push(t.clone()),
+                    Err(e) => { refused.get_or_insert(e); }
+                }
+            }
+            store.ack(&confirmed, delta)?;
+            if let Some(e) = refused { anyhow::bail!("server refused message change: {e}"); }
+        }
+        Ok(())
     }
 
-    async fn move_msg(&mut self, from: &str, uid: u32, to: &str) -> Result<()> {
-        let (fid, from_mb) = self.mailbox(from)?;
+    async fn move_msg(&mut self, t: &CapturedTarget, to: &str, _: bool) -> Result<()> {
+        let (_, from_mb) = self.mailbox(&t.name)?;
         let (_, to_mb) = self.mailbox(to)?;
-        let rid = self.rid(fid, uid)?;
+        let rid = t.rid()?.to_owned();
         if from_mb == to_mb { return Ok(()); }
         self.patch_emails(&[rid], membership_patch("mailboxIds", [to_mb.as_str()], [from_mb.as_str()])).await
     }
 
-    async fn delete_msg(&mut self, folder: &str, uid: u32) -> Result<()> {
-        let (fid, mb) = self.mailbox(folder)?;
-        let rid = self.rid(fid, uid)?;
+    async fn delete_msg(&mut self, t: &CapturedTarget) -> Result<()> {
+        let (_, mb) = self.mailbox(&t.name)?;
+        let rid = t.rid()?.to_owned();
         let result = self.api.call("Email/get", json!({"ids":[rid], "properties":["id","mailboxIds"]})).await?;
         let Some(email) = collections::array(&result, "list")?.first() else {
             anyhow::ensure!(collections::array(&result, "notFound")?.contains(&json!(rid)), "Incomplete Email/get response");
@@ -1301,13 +1306,9 @@ impl Remote for JmapRemote {
         Ok(())
     }
 
-    async fn store_keywords(&mut self, folder: &str, uids: &[u32], add: &[String], rem: &[String]) -> Result<()> {
-        self.patch_keywords(folder, uids, membership_patch("keywords", add.iter().map(String::as_str), rem.iter().map(String::as_str))).await
-    }
-
-    async fn delete_msgs(&mut self, folder: &str, uids: &[u32]) -> Result<()> {
-        for u in uids {
-            self.delete_msg(folder, *u).await?;
+    async fn delete_msgs(&mut self, targets: &[CapturedTarget]) -> Result<()> {
+        for t in targets {
+            self.delete_msg(t).await?;
         }
         Ok(())
     }
@@ -1609,7 +1610,7 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
                         remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
                     }
                     anyhow::ensure!(store.folder_of(id)? == Some(source), "Message changed folders before move");
-                    crate::actions::apply(remote.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target).await
+                    crate::actions::apply(remote.as_mut().unwrap(), &mut store, &ctx.acct.name, id, &target, true).await
                 }
                 .await;
                 if let Some(f) = fid {
@@ -1641,7 +1642,8 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
                     _ => unreachable!(),
                 };
                 let result = async {
-                    let first = handle(&ctx, &mut store, &mut remote, &cmd).await;
+                    let Some(t) = crate::sync::prepare::<R>(&ctx, &store, &cmd)? else { return Ok(()) };
+                    let first = crate::sync::handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
                     if let Err(e) = &first && unauthorized(e) && ctx.acct.is_jmap()
                         && let Some(session) = remote.take()
                     {
@@ -1649,7 +1651,7 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
                         if matches!(ctx.acct.auth, Auth::Oauth2 { .. }) {
                             oauth::access_token_except(&ctx.acct, &ctx.paths, session.bearer()).await?;
                         }
-                        return handle(&ctx, &mut store, &mut remote, &cmd).await.map_err(sign_in_error);
+                        return crate::sync::handle(&ctx, &mut store, &mut remote, &cmd, &t).await.map_err(sign_in_error);
                     }
                     first
                 }.await.with_context(|| format!("{}: {operation}", if ctx.acct.receives_graph() { "Graph" } else { "JMAP" }));
@@ -1668,55 +1670,6 @@ pub(crate) async fn interactive<R: crate::sync::IndexedRemote>(ctx: Ctx, mut rx:
             ctx.error(format!("{e:#}"));
         }
     }
-}
-
-async fn handle<R: crate::sync::IndexedRemote>(ctx: &Ctx, store: &mut Store, remote: &mut Option<R>, cmd: &Cmd) -> Result<()> {
-    let id = match cmd {
-        Cmd::FetchBody(id) | Cmd::Complete(id) | Cmd::SetFlag { id, .. } | Cmd::SetKeyword { id, .. } => *id,
-        _ => return Ok(()),
-    };
-    let Some(loc) = store.location(id)? else { return Ok(()) };
-    let fid = store.folder_of(id)?.unwrap_or_default();
-    if let Cmd::SetFlag { flag, on, .. } = cmd {
-        store.set_flag(id, *flag, *on)?;
-        ctx.send(Event::Changed(fid));
-    }
-    if let Cmd::SetKeyword { keyword, on, .. } = cmd {
-        store.set_keyword(id, keyword, *on)?;
-        ctx.send(Event::Changed(fid));
-    }
-    if let Cmd::FetchBody(_) = cmd
-        && store.load_body(id)?.is_some()
-    {
-        ctx.send(Event::Body(id));
-        return Ok(());
-    }
-    if !ctx.network.online() { return Ok(()); }
-    if remote.is_none() {
-        *remote = Some(R::connect(&ctx.acct, &ctx.paths).await?);
-    }
-    let r = remote.as_mut().unwrap();
-    match cmd {
-        Cmd::FetchBody(_) | Cmd::Complete(_) => {
-            let raw = ctx.network.read(r.fetch_message(&loc.folder, fid, loc.uid)).await?;
-            store.store_body(fid, loc.uid, &raw)?;
-            store.flush()?;
-            ctx.send(Event::Body(id));
-        }
-        Cmd::SetFlag { flag, on, .. } => {
-            let (add, rem) = if *on { (*flag, 0) } else { (0, *flag) };
-            r.store_flags(&loc.folder, &[loc.uid], add, rem).await?;
-            store.mark_synced(fid, &[loc.uid])?;
-        }
-        Cmd::SetKeyword { keyword, on, .. } => {
-            let k = std::slice::from_ref(keyword);
-            let (add, rem): (&[String], &[String]) = if *on { (k, &[]) } else { (&[], k) };
-            r.store_keywords(&loc.folder, &[loc.uid], add, rem).await?;
-            store.mark_keywords_synced(fid, &[loc.uid])?;
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Email ids whose text contains all the words (Email/query, server-side).
@@ -2351,7 +2304,7 @@ mod submission_tests {
         let mut queue = Backfill::default();
         queue.progress.begin(&ctx, &store, inbox, "INBOX", 3, BODY_BATCH)?;
         let body = |uid, result| DownloadedBody {
-            message: store.ids_for_uids(inbox, &[uid]).unwrap()[0], uid, blob: uid.to_string(), result
+            target: store.capture(store.ids_for_uids(inbox, &[uid]).unwrap()[0], IdentityKind::Imap).unwrap().unwrap(), blob: uid.to_string(), result
         };
         let first = body(1, Ok(b"first".to_vec()));
         let second = body(2, Ok(b"second".to_vec()));
@@ -2360,7 +2313,7 @@ mod submission_tests {
         queue.save(&ctx, &mut store, inbox, "INBOX", first, false)?;
         queue.ready.commit(&ctx, &store, inbox, "INBOX", &mut queue.progress)?;
         for download in [second, rejected] {
-            queue.active.insert(download.message);
+            queue.active.insert(download.target.id);
             queue.downloads.spawn(async move { download });
         }
         remote.renew(&ctx, &mut queue).await?;
@@ -2553,7 +2506,8 @@ mod submission_tests {
         let header = || store::parse_header(1, b"Subject: test\r\n\r\n", None, 8, 0);
         store.insert_headers(inbox, &[header()])?;
         let message = store.ids_for_uids(inbox, &[1])?[0];
-        let late = || DownloadedBody { message, uid: 1, blob: "old".into(), result: Ok(b"old".to_vec()) };
+        let target = store.capture(message, IdentityKind::Imap)?.unwrap();
+        let late = || DownloadedBody { target: target.clone(), blob: "old".into(), result: Ok(b"old".to_vec()) };
         let mut queue = Backfill::default();
         store.store_body(inbox, 1, b"complete")?;
         queue.save(&ctx, &mut store, inbox, "INBOX", late(), true)?;
@@ -2655,7 +2609,7 @@ mod submission_tests {
         );
         let raw = JmapRemote::connect(&ctx.acct, &ctx.paths)
             .await?
-            .fetch_full(inbox, bad)
+            .fetch_message(&store.capture(store.ids_for_uids(inbox, &[bad])?[0], IdentityKind::Remote)?.unwrap())
             .await?;
         store.store_body(inbox, bad, &raw)?;
         let db = rusqlite::Connection::open(ctx.paths.db())?;
@@ -2726,8 +2680,38 @@ mod submission_tests {
     }
 
     #[tokio::test]
+    async fn partial_set_acks_only_confirmed_ids() -> Result<()> {
+        let (_dir, ctx, mut db, folder, _, _) = crate::sync::maildir_tests::fixture();
+        for rid in ["first", "second"] {
+            let uid = db.uid_for(folder, rid)?;
+            db.insert_headers(folder, &[store::parse_header(uid, b"Subject: test\r\n\r\n", None, 20, 0)])?;
+            db.set_flag(db.max_message_id()?, store::SEEN, true)?;
+        }
+        let mut refused = false;
+        let port = fake_jmap(move |method, args| {
+            assert_eq!(method, "Email/set");
+            if !refused {
+                refused = true;
+                assert_eq!(args["update"].as_object().unwrap().len(), 2);
+                Ok(json!({"accountId":"a","oldState":"s","newState":"t","updated":{"second":null},"notUpdated":{"first":{"type":"forbidden"}}}))
+            } else {
+                assert_eq!(args["update"], json!({"first":{"keywords/$seen":true}}));
+                Ok(json!({"accountId":"a","oldState":"t","newState":"u","updated":{"first":null}}))
+            }
+        }).await;
+        let mut remote = JmapRemote::connect(&account(port), &ctx.paths).await?;
+        for refused in [true, false] {
+            let pending = db.merge_flags(folder, &[], IdentityKind::Remote)?;
+            assert_eq!(pending.len(), if refused { 2 } else { 1 });
+            assert_eq!(crate::sync::push(&mut remote, &mut db, pending, vec![]).await.is_err(), refused);
+        }
+        assert!(db.merge_flags(folder, &[], IdentityKind::Remote)?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn mailbox_moves_and_keyword_removals_send_membership_patches() {
-        let (_dir, ctx, store, inbox, _, _events) = crate::sync::maildir_tests::fixture();
+        let (_dir, ctx, mut store, inbox, _, _events) = crate::sync::maildir_tests::fixture();
         let spam = store.upsert_folder("a", "Spam", None, Some("junk"), true).unwrap();
         store.set_folder_remote(spam, "P4-").unwrap();
         store.set_folder_remote(inbox, "P-F").unwrap();
@@ -2744,10 +2728,12 @@ mod submission_tests {
             }
         }).await;
         let mut remote = JmapRemote::connect(&account(port), &ctx.paths).await.unwrap();
-        remote.move_msg("Spam", uid, "INBOX").await.unwrap();
-        remote.store_flags("Spam", &[uid], store::FLAGGED, store::SEEN).await.unwrap();
-        remote.store_keywords("Spam", &[uid], &[], &["a/b~c".into()]).await.unwrap();
-        remote.delete_msg("Spam", uid).await.unwrap();
+        store.insert_headers(spam, &[store::parse_header(uid, b"Subject: spam\r\n\r\n", None, 10, 0)]).unwrap();
+        let batch = [store.capture(store.max_message_id().unwrap(), IdentityKind::Remote).unwrap().unwrap()];
+        remote.move_msg(&batch[0], "INBOX", true).await.unwrap();
+        remote.edit(&mut store, &batch, &EditDelta::Flags(store::FLAGGED, store::SEEN)).await.unwrap();
+        remote.edit(&mut store, &batch, &EditDelta::Keywords(vec![], vec!["a/b~c".into()])).await.unwrap();
+        remote.delete_msg(&batch[0]).await.unwrap();
         for patch in [
             json!({"mailboxIds/P4-":null,"mailboxIds/P-F":true}),
             json!({"keywords/$flagged":true,"keywords/$seen":null}),
