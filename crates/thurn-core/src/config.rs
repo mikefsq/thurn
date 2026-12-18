@@ -1266,21 +1266,15 @@ impl Config {
             }
         }
         let text = std::fs::read_to_string(path)?;
-        #[cfg(unix)]
-        {
-            let mode = crate::platform::permissions::mode(&std::fs::metadata(path)?);
-            let has_secret = text.lines().any(|l| {
-                let l = l.trim_start();
-                !l.starts_with('#') && (l.starts_with("password ") || l.starts_with("password=") || l.starts_with("token ") || l.starts_with("token="))
-            });
-            if has_secret && mode & 0o077 != 0 {
-                let path = path.to_string_lossy();
-                let path = crate::terminal_text(&path, false);
-                eprintln!("warning: {path} contains passwords and is readable by other users; run: chmod 600 {path}");
-            }
-        }
         let cfg: Config =
             toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        #[cfg(unix)]
+        if cfg.readable_secrets(crate::platform::permissions::mode(&std::fs::metadata(path)?)) {
+            let path = path.to_string_lossy();
+            let path = crate::terminal_text(&path, false);
+            eprintln!("warning: {path} contains credentials accessible to other users. Set its permissions to 600.");
+            log::warn!("The configuration file contains credentials and has group or other permissions");
+        }
         // Keep offline mail and Settings available for older profiles. Each
         // transport also validates its destination before connecting.
         Self::validate_structure(&cfg)?;
@@ -1298,6 +1292,7 @@ impl Config {
     pub(crate) fn validate_transports(&self, previous: Option<&Config>) -> Result<()> {
         for a in &self.accounts {
             if previous.is_some_and(|old| old.accounts.contains(a)) { continue; }
+            anyhow::ensure!(crate::oauth::store_key::safe(&a.name), "Invalid account storage key");
             if let Some(im) = &a.imap {
                 im.security.connect_host(&im.host, "IMAP").with_context(|| a.label().to_owned())?;
             }
@@ -1316,6 +1311,7 @@ impl Config {
         }
         for d in &self.dav {
             if previous.is_some_and(|old| old.dav.contains(d)) { continue; }
+            anyhow::ensure!(crate::oauth::store_key::safe(&d.name), "Invalid account storage key");
             validate_dav(Some(&d.url), &d.allowed_origins).with_context(|| format!("DAV account {}", d.name))?;
         }
         for s in &self.subscriptions {
@@ -1494,6 +1490,11 @@ impl Config {
             maildir_name: None,
             graph: None,
         })
+    }
+
+    #[cfg(unix)]
+    fn readable_secrets(&self, mode: u32) -> bool {
+        mode & 0o077 != 0 && !self.plain_passwords().is_empty()
     }
 
     /// List credentials stored unencrypted in config.toml, identified by account and service.
@@ -1715,5 +1716,31 @@ mod tests {
         assert_eq!(a.from_for(["shop-42@me.anonaddy.me"]), (None, "shop-42@me.anonaddy.me"));
         assert_eq!(a.from_for(["bob@y.com"]), (Some("Me"), "me@x.com"));
         assert!(a.is_me("x@me.anonaddy.me") && !a.is_me("x@anonaddy.me") && !a.is_me("me@x.com.evil"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn insecure_mode_warning_covers_client_secret_and_dav() {
+    for text in [
+        r#"[[account]]
+name="demo"
+identity=[{address="demo@example.org"}]
+auth={method="oauth2", provider="google", client_secret="fixture"}"#,
+        r#"[[account]]
+name="demo"
+identity=[{address="demo@example.org"}]
+auth={method="password"}
+dav={password="fixture"}"#,
+        r#"[[dav]]
+name="demo"
+kind="caldav"
+url="https://test.invalid"
+user="demo"
+password="fixture""#,
+    ] {
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert!(cfg.readable_secrets(0o644));
+        assert!(!cfg.readable_secrets(0o600));
     }
 }

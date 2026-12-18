@@ -30,6 +30,9 @@ rpassword = "7.5.5"
 base64 = "0.23.1"
 toml = "1.2.3"
 
+[dev-dependencies]
+tempfile = "3.27.0"
+
 [package.metadata.deb]
 name = "thurn-cli"
 maintainer = "Thurn contributors <thurn@users.invalid>"

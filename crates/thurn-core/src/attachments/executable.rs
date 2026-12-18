@@ -1,27 +1,48 @@
-//! Linux desktop handlers can interpret a file even if it has no execute bits.
+//! Desktop handlers can interpret a file even if it has no execute bits.
 //! Check metadata for the UI and the actual decoded file before handing it off.
 use std::io::Read;
 
-pub fn save_only(name: &str, content_type: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restriction { LaunchFormat, LaunchType, LaunchContent, NameMismatch }
+
+impl Restriction {
+    pub const fn explain(self) -> &'static str {
+        "This attachment could run code. You can save it, but Thurn won't open it."
+    }
+}
+
+// Use the same policy on shared volumes. Macro-enabled Office formats
+// are save-only regardless of the local Office macro settings.
+#[rustfmt::skip]
+const EXTENSIONS: &[&str] = &[
+    // Windows programs, installers, shortcuts, scripts and disk images
+    "exe", "com", "scr", "pif", "cpl", "dll", "ocx", "sys", "msi", "msp", "mst",
+    "msix", "msixbundle", "appx", "appxbundle", "appinstaller", "application", "appref-ms", "gadget",
+    "lnk", "url", "scf", "inf", "reg", "msc", "diagcab", "settingcontent-ms", "library-ms",
+    "search-ms", "searchconnector-ms", "chm", "hlp", "hta",
+    "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "ps2", "ps2xml", "psc1", "psc2",
+    "js", "jse", "vb", "vbs", "vbe", "ws", "wsf", "wsh", "wsc", "sct", "xll",
+    "iso", "img", "vhd", "vhdx",
+    // macOS
+    "app", "command", "tool", "terminal", "workflow", "action", "scpt", "scptd", "applescript",
+    "pkg", "mpkg", "dmg", "webloc", "inetloc", "fileloc", "prefpane", "saver", "kext",
+    // Unix
+    "desktop", "kdelnk", "appimage", "run", "elf", "so", "flatpak", "flatpakref", "flatpakrepo",
+    "deb", "rpm", "snap", "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "nu",
+    // Interpreted files and Office macros
+    "jar", "jnlp", "class", "py", "pyw", "pyc", "pyz", "pl", "perl", "rb", "php", "lua", "tcl", "mjs", "cjs",
+    "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "sldm", "ppsm", "xlsb",
+];
+
+fn restricted_name(name: &str) -> bool {
     let name = name
         .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .to_ascii_lowercase();
     let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    #[rustfmt::skip]
-    const EXTENSIONS: &[&str] = &[
-        "desktop", "kdelnk", "lnk", "url", "webloc", "application", "jnlp",
-        "appimage", "run", "elf", "so", "flatpak", "flatpakref", "flatpakrepo",
-        "exe", "com", "scr", "msi", "msp", "dll", "cpl", "pif", "hta",
-        "jar", "class", "app", "command", "scpt", "applescript",
-        "sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "nu",
-        "py", "pyw", "pyc", "pyz", "pl", "perl", "rb", "php", "lua", "tcl",
-        "js", "mjs", "cjs", "jse", "vbs", "vbe", "wsf", "wsh",
-        "bat", "cmd", "ps1", "psm1", "psd1",
-    ];
-    if EXTENSIONS.contains(&ext) {
-        return true;
-    }
+    EXTENSIONS.contains(&ext)
+}
 
+fn restricted_type(content_type: &str) -> bool {
     let mime = content_type
         .split(';')
         .next()
@@ -37,12 +58,14 @@ pub fn save_only(name: &str, content_type: &str) -> bool {
         "executable", "sharedlib", "dosexec", "msdownload", "msdos-program", "msi",
         "appimage", "vnd.appimage", "iso9660-appimage", "vnd.flatpak", "vnd.flatpak.ref", "vnd.flatpak.repo",
         "desktop", "kdelnk", "ms-shortcut", "internet-shortcut", "vnd.microsoft.windows.shortcut",
+        "ms-installer", "vnd.microsoft.portable-executable", "apple-diskimage", "iso9660-image",
+        "vnd.ms-htmlhelp", "hta", "apple-installer+xml", "registry", "ms-application",
         "java", "java-archive", "java-jnlp-file", "sh", "bash", "csh", "zsh", "ksh",
         "shell", "shellscript", "fishscript", "nuscript", "script",
         "python", "python2", "python3", "python-bytecode", "perl", "ruby", "php", "httpd-php",
         "lua", "tcl", "javascript", "ecmascript", "jscript", "vbscript", "powershell", "bat", "msdos-batch",
     ];
-    kind.ends_with("-executable") || kind.starts_with("script.") || TYPES.contains(&kind)
+    kind.contains(".macroenabled.") || kind.ends_with("-executable") || kind.starts_with("script.") || TYPES.contains(&kind)
 }
 
 fn looks_executable(bytes: &[u8]) -> bool {
@@ -58,11 +81,16 @@ fn looks_executable(bytes: &[u8]) -> bool {
     ) {
         return true;
     }
-    let bytes = bytes
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(bytes)
-        .trim_ascii_start();
-    if bytes.starts_with(b"#!") {
+    if bytes.get(0x8001..0x8006) == Some(b"CD001")
+        || [b"ITSF".as_slice(), b"xar!", b"vhdxfile", b"conectix"].iter().any(|m| bytes.starts_with(m))
+    {
+        return true;
+    }
+    let mut wide = bytes.strip_prefix(b"\xff\xfe").unwrap_or(bytes);
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+    while matches!(wide, [9..=13 | 32, 0, ..]) { wide = &wide[2..]; }
+    if bytes.starts_with(b"#!") || ["REGEDIT4", "Windows Registry Editor"].iter().any(|s|
+        bytes.starts_with(s.as_bytes()) || wide.iter().copied().take(s.len()*2).eq(s.bytes().flat_map(|b| [b, 0]))) {
         return true;
     }
     // A desktop entry may start with comments and blank lines.
@@ -77,27 +105,55 @@ fn looks_executable(bytes: &[u8]) -> bool {
         })
 }
 
-/// Inspect the decoded mail part or the downloaded calendar file at handoff.
-pub(crate) fn check(
-    original: &str,
-    name: &str,
-    content_type: &str,
-    data: impl Read,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !save_only(original, content_type) && !save_only(name, ""),
-        "{}",
-        super::SAVE_ONLY
-    );
+const PREFIX_LEN: usize = 0x8006;
+
+pub fn save_only(name: &str, content_type: &str) -> bool {
+    restricted_name(name) || restricted_type(content_type)
+}
+
+pub fn open_restriction(original: &str, name: &str, content_type: &str, data: &[u8]) -> Option<Restriction> {
+    use Restriction::*;
+    match (restricted_name(original), restricted_name(name)) {
+        (true, true) => Some(LaunchFormat),
+        (false, false) if restricted_type(content_type) => Some(LaunchType),
+        (false, false) => looks_executable(&data[..data.len().min(PREFIX_LEN)]).then_some(LaunchContent),
+        _ => Some(NameMismatch),
+    }
+}
+
+pub(crate) fn check(original: &str, name: &str, content_type: &str, data: impl Read) -> anyhow::Result<()> {
     let mut prefix = Vec::new();
-    data.take(8192).read_to_end(&mut prefix)?;
-    anyhow::ensure!(!looks_executable(&prefix), "{}", super::SAVE_ONLY);
+    data.take(PREFIX_LEN as u64).read_to_end(&mut prefix)?;
+    if let Some(reason) = open_restriction(original, name, content_type, &prefix) {
+        anyhow::bail!("{}", reason.explain());
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_policy() {
+        for ext in EXTENSIONS {
+            let name = format!("a.{}. ", ext.to_ascii_uppercase());
+            assert!(save_only(&name, "application/octet-stream"), "{name}");
+        }
+        for ext in ["pdf","png","jpg","txt","docx","xlsx","zip","mp4","tar.gz","html"] {
+            assert!(!save_only(&format!("a.{ext}"), "application/octet-stream"));
+        }
+        let mut iso = vec![0; PREFIX_LEN];
+        iso[0x8001..].copy_from_slice(b"CD001");
+        let wide: Vec<_> = "\u{feff} Windows Registry Editor".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for data in [b"ITSF".as_slice(), b"xar!", b"vhdxfile", b"conectix", b" REGEDIT4", &wide, &iso] {
+            assert_eq!(open_restriction("a.pdf", "a.pdf", "application/pdf", data), Some(Restriction::LaunchContent));
+        }
+        for (a,b) in [("x.exe","x"), ("x","x.exe")] {
+            assert_eq!(open_restriction(a,b,"application/pdf",b""), Some(Restriction::NameMismatch));
+        }
+        assert!(save_only("x.txt","application/vnd.ms-word.document.macroEnabled.12"));
+    }
 
     #[test]
     fn check_name_and_mime_independently() {

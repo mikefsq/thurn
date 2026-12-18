@@ -36,6 +36,9 @@ pub(crate) fn lookup_entry(kind: &str, name: &str) -> Result<Option<(String, boo
     apart(move || {
         let ss = SecretService::connect(EncryptionType::Dh)?;
         let found = ss.search_items(HashMap::from([("application", APP), ("kind", kind.as_str()), ("name", name.as_str())]))?;
+        if matches!(kind.as_str(), "oauth" | "oauth-v2") {
+            anyhow::ensure!(found.unlocked.len() + found.locked.len() <= 1, "Multiple keyring entries match this sign-in");
+        }
         let Some(item) = found.unlocked.into_iter().next().or_else(|| found.locked.into_iter().next()) else {
             return Ok(None);
         };
@@ -97,7 +100,7 @@ fn metadata(item: &secret_service::blocking::Item<'_>) -> Result<Option<Entry>> 
         return Ok(None);
     };
     if attrs.get("application").map(String::as_str) != Some(APP)
-        || !matches!(kind.as_str(), "password" | "dav" | "cal" | "oauth" | "client_secret")
+        || !matches!(kind.as_str(), "password" | "dav" | "cal" | "oauth" | "oauth-v2" | "client_secret")
         || name.is_empty()
     {
         return Ok(None);

@@ -2358,7 +2358,8 @@ impl CalendarWin {
             thurn_core::send::block_on(graph_calendar::fetch_file(&acct, &cfg, &paths, &event, &file, destination.as_deref(), confirmed_unscanned))
         }).await;
         match result {
-            Ok(Ok(())) => self.status.set_text(&format!("{} {name}", if save { "Saved" } else { "Opened" })),
+            Ok(Ok(Some(warning))) => self.status.set_text(warning),
+            Ok(Ok(None)) => self.status.set_text(&format!("{} {name}", if save { "Saved" } else { "Opened" })),
             Ok(Err(e)) => {
                 self.status.set_text(&format!("{name}: {e:#}"));
                 gtk::AlertDialog::builder().message("Could not access the attachment").detail(format!("{e:#}")).build().show(Some(&self.window));

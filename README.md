@@ -6,9 +6,9 @@ The calendar integration works on all protocols. So CalDAV, Google Calendar, Mic
 
 Thurn is privacy focused. It renders HTML mail without remote images and scripts in text format. It displays URLs for inspection before allowing copying or opening in a browser. It can optionally use ClamAV to scan attachments, and can filter mail locally with Bogofilter. It also allows more control over the automated messaging that happen with ical events.
 
-On Linux, Thurn marks recognized executables, scripts and launchers **Save only**.
+Thurn marks recognized executables, scripts, launchers, disk images and macro-enabled Office files **Save only**.
 Right-click the attachment and choose **Save As** to keep a copy. Thurn also
-checks for disguised executables before opening or dragging a file. Documents
+checks filenames, declared types and file signatures before opening or dragging a file, even after a clean virus scan. Ordinary documents
 and images open in your usual viewers.
 
 [View desktop screenshots](screenshots.md)
@@ -92,8 +92,18 @@ passwords, API tokens, and custom OAuth client secrets from older configurations
 to the active store. Thurn verifies each saved credential before removing it
 from `config.toml`. In Account Settings, leave the client secret blank to keep
 the saved value. Changing the Google client ID requires a new secret.
-Thurn migrates old Unix OAuth token files on use and verifies the saved token
-before removing the file. Previous backups may still contain credentials.
+
+Quit older versions of Thurn and thurn-cli before upgrading. Thurn now stores
+OAuth sign-ins by account ID and purpose. It verifies each migrated sign-in
+before removing the old copy. If several accounts could own a sign-in, Thurn
+leaves it in place and asks you to sign in again. If a current sign-in and
+an older copy both exist, Thurn uses the current one and keeps the other
+for recovery. It reports the conflict again if the older copy changes.
+
+Use the current version to restore new backups. Previous backups may still
+contain credentials. Thurn refuses to restore a backup with an unsafe
+account key, such as one containing a slash. Your current settings stay
+intact. Add the affected account again in Account Settings.
 
 The vault protects saved sign-ins. Public OAuth client IDs and tenant names
 stay in the configuration file. The Google registration supplied at build time

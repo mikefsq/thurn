@@ -24,6 +24,9 @@ fn show(report: &Report) {
         println!("Some token files could not be checked. Check permissions and retry.");
     }
     println!("Orphaned saved sign-ins: {}", auth.len());
+    for name in &auth.shared {
+        println!("  {} kept because ownership is shared or uncertain", thurn_core::terminal_text(name, false));
+    }
     for name in auth.files() {
         println!("  Token file {name}");
     }

@@ -16,16 +16,20 @@ impl Entry {
 }
 thread_local! {
     static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DATA:RefCell<BTreeMap<Entry,(String,bool)>>=const{RefCell::new(BTreeMap::new())};
 }
 pub(crate) fn fail_next_write() { FAIL.set(true); }
+pub(crate) fn credentials_read() -> bool { READ.get() }
 pub fn available() -> bool {
     true
 }
 pub fn contains(kind: &str, name: &str) -> bool {
+    READ.set(true);
     DATA.with_borrow(|db| db.contains_key(&Entry::new(kind, name)))
 }
 pub(crate) fn lookup_entry(kind: &str, name: &str) -> Result<Option<(String, bool)>> {
+    READ.set(true);
     Ok(DATA.with_borrow(|db| db.get(&Entry::new(kind, name)).cloned()))
 }
 pub(crate) fn set_entry(kind: &str, name: &str, secret: &str, legacy: bool) -> Result<()> {
@@ -38,6 +42,7 @@ pub fn delete(kind: &str, name: &str) -> Result<()> {
     Ok(())
 }
 pub(crate) fn entries() -> Result<Vec<Entry>> {
+    READ.set(true);
     Ok(DATA.with_borrow(|db| db.keys().cloned().collect()))
 }
 pub(crate) fn delete_entries(items: &[Entry]) -> Result<()> {

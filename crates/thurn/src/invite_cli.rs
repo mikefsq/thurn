@@ -138,6 +138,53 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     }
 }
 
+#[test]
+fn apply_uses_the_selected_account_and_cancels_only_one_occurrence() -> Result<()> {
+    use thurn_core::{config::LOCAL_PIM, store::parse_header};
+    let home = tempfile::tempdir()?;
+    let paths = Paths { config_file: home.path().join("config.toml"), data_dir: home.path().join("data") };
+    let cfg: Config = toml::from_str(&["one", "two"].map(|name| format!(r#"
+        [[account]]
+        name = "{name}"
+        trusted_auth = "test.example"
+        identity = [{{address = "{name}@example.org"}}]
+        imap = {{host = "localhost", user = "{name}"}}
+        auth = {{method = "password"}}
+    "#)).concat())?;
+    let mut store = Store::open(&paths)?;
+    let cal = store.upsert_calendar(LOCAL_PIM, "/local", "Local", "", false, false)?;
+    let series = concat!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:weekly\r\nSUMMARY:Weekly\r\n",
+        "ORGANIZER:mailto:alice@example.org\r\nDTSTART:20270101T120000Z\r\nDTEND:20270101T130000Z\r\n",
+        "RRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    store.put_event(cal, "weekly.ics", "original", series)?;
+    let cancel = series.replace("VERSION:2.0", "VERSION:2.0\r\nMETHOD:CANCEL")
+        .replace("RRULE:FREQ=WEEKLY;COUNT=3", "RECURRENCE-ID:20270108T120000Z").replace("20270101T", "20270108T");
+    let raw = format!("From: alice@example.org\r\nMessage-ID: <cancel@example.org>\r\nMIME-Version: 1.0\r\nContent-Type: text/calendar; method=CANCEL\r\n\r\n{cancel}");
+    let pass = "Authentication-Results: mx.test.example; dmarc=pass header.from=example.org\r\n";
+    let fail = "Authentication-Results: mx.test.example; dmarc=fail header.from=example.org\r\n";
+    for (account, prefix) in [("one", fail), ("two", "")] {
+        let mail = format!("{prefix}{pass}{raw}");
+        let folder = store.upsert_folder(account, "INBOX", None, Some("inbox"), true)?;
+        store.insert_headers(folder, &[parse_header(1, mail.as_bytes(), Some(1), mail.len() as u32, 0)])?;
+        store.store_body(folder, 1, mail.as_bytes())?;
+    }
+    let mut args = vec!["apply".into(), "cancel@example.org".into()];
+    assert!(run(&cfg, &paths, &args).unwrap_err().to_string().contains("--account"));
+    args.extend(["--account".into(), "one".into()]);
+    assert!(run(&cfg, &paths, &args).unwrap_err().to_string().contains("didn't confirm"));
+    assert_eq!(store.events(Some(cal))?[0].data, series);
+    *args.last_mut().unwrap() = "two".into();
+    run(&cfg, &paths, &args)?;
+    let events = store.events(Some(cal))?;
+    assert_eq!(events.len(), 1);
+    let updated = events[0].data.replace("EXDATE:20270108T120000Z\r\n", "");
+    assert_ne!(updated, events[0].data);
+    assert_eq!(updated, series);
+    Ok(())
+}
+
 /// The event called `title`, and its calendar.
 pub(crate) fn event(cfg: &Config, paths: &Paths, title: &str) -> Result<(calendar::Object, calendar::Calendar)> {
     let store = Store::open(paths)?;

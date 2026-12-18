@@ -1795,6 +1795,39 @@ mod tests {
     }
 
     #[test]
+    fn manual_reply_changes_only_the_verified_attendee() -> Result<()> {
+        let (cfg, paths, mut store) = two_accounts("manual-reply");
+        let cal = store.upsert_calendar(crate::config::LOCAL_PIM, "/local", "Local", "", false, false)?;
+        let saved = REQ.replace("alice@example.com", "me@a.example");
+        store.put_event(cal, "event", "1", &saved)?;
+        let reply = saved.replace("METHOD:REQUEST", "METHOD:REPLY")
+            .replace("PARTSTAT=ACCEPTED", "PARTSTAT=DECLINED")
+            .replace("PARTSTAT=NEEDS-ACTION", "PARTSTAT=DECLINED");
+        for (uid, trusted) in [(1, false), (2, true)] {
+            let raw = invitation_mail(&format!("reply{uid}@x"), "bob@example.com", trusted, &[&reply]);
+            let folder = receive(&mut store, "a", "INBOX", None, uid, &raw);
+            let mut inv = find(&raw, "a").unwrap();
+            inv.check_message(&cfg, &store, store.ids_for_uids(folder, &[uid])?[0]);
+            let original = selected_event(&cfg, &store, &inv, cal)?.0;
+            let result = crate::send::block_on(apply_change(&cfg, &paths, &inv, cal, Some(&original)));
+            if !trusted {
+                assert!(result.unwrap_err().to_string().contains("didn't confirm"));
+                assert_eq!(store.events(Some(cal))?[0].data, saved);
+                assert_eq!(selected_event(&cfg, &store, &inv, cal)?.0, original);
+            } else {
+                result?;
+                let updated = selected_event(&cfg, &store, &inv, cal)?.0;
+                let event = updated.ical.children_named("VEVENT").next().unwrap();
+                assert_eq!(my_partstat(event, "bob@example.com").as_deref(), Some("DECLINED"));
+                assert_eq!(my_partstat(event, "me@gmail.example").as_deref(), Some("NEEDS-ACTION"));
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(paths.data_dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn manual_changes_require_the_original_verified_message_and_eligible_target() -> Result<()> {
         let (mut cfg, paths, mut store) = two_accounts("manual");
         let local = store.upsert_calendar(crate::config::LOCAL_PIM, "/local", "Local", "", false, false)?;

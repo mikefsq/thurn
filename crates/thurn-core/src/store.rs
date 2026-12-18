@@ -719,7 +719,7 @@ fn checkpoint(step: &str) {
     }
 }
 
-fn sha_hex(raw: &[u8]) -> String {
+pub(crate) fn sha_hex(raw: &[u8]) -> String {
     hash_string(&Sha256::digest(raw))
 }
 

@@ -68,7 +68,7 @@ pub async fn event_attachments(acct: &Account, paths: &Paths, event: &str) -> Re
 }
 
 /// Stage the download privately. Only expose the finished file after the configured scan.
-pub async fn fetch_file(acct: &Account, cfg: &Config, paths: &Paths, event: &str, attachment: &EventAttachment, destination: Option<&std::path::Path>, confirmed_unscanned: bool) -> Result<()> {
+pub async fn fetch_file(acct: &Account, cfg: &Config, paths: &Paths, event: &str, attachment: &EventAttachment, destination: Option<&std::path::Path>, confirmed_unscanned: bool) -> Result<Option<&'static str>> {
     anyhow::ensure!(uses_graph(acct) && attachment.is_file(), "This is not a downloadable Exchange file");
     let tmp = paths.tmp();
     std::fs::create_dir_all(&tmp)?;
@@ -79,17 +79,36 @@ pub async fn fetch_file(acct: &Account, cfg: &Config, paths: &Paths, event: &str
     graph(acct, paths).await?.download(attachment_url(event, Some(&attachment.id))?.as_str(), &mut file).await?;
     drop(file);
     crate::filters::Filters::check_download(cfg, paths, &path, confirmed_unscanned)?;
+    let _ = crate::platform::quarantine::mark_from_mail(&path);
     if let Some(dest) = destination {
         let mut output = tempfile::NamedTempFile::new_in(dest.parent().context("No destination directory")?)?;
         std::io::copy(&mut std::fs::File::open(&path)?, &mut output)?;
         output.persist(dest)?;
+        Ok(crate::platform::quarantine::mark_from_mail(dest))
     } else {
-        #[cfg(target_os = "linux")]
-        crate::attachments::executable::check(&attachment.name, &name, attachment.content_type.as_deref().unwrap_or(""),
-            crate::platform::permissions::open_regular(&path)?)?;
-        crate::attachments::open_path(&path)?;
+        open_downloaded(attachment, &path, crate::attachments::open_path)?;
         let _ = dir.keep(); // The desktop application may open the file after we return.
+        Ok(None)
     }
+}
+
+fn open_downloaded(file: &EventAttachment, path: &std::path::Path, launch: impl FnOnce(&std::path::Path) -> Result<()>) -> Result<()> {
+    crate::attachments::executable::check(&file.name, &file.filename(), file.content_type.as_deref().unwrap_or(""),
+        crate::platform::permissions::open_regular(path)?)?;
+    launch(path)
+}
+
+#[test]
+fn exchange_attachment_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut calls = 0;
+    for (name, data, allowed) in [("a.command","x",false),("x.pdf","MZ",false),("p.png","image",true),("y.pdf","%PDF",true)] {
+        let file = EventAttachment { name: name.into(), id: "test".into(), kind: String::new(), content_type: None, size: None };
+        let path = dir.path().join(name);
+        std::fs::write(&path, data)?;
+        assert_eq!(open_downloaded(&file, &path, |_| { calls += 1; Ok(()) }).is_ok(), allowed);
+    }
+    assert_eq!(calls,2);
     Ok(())
 }
 

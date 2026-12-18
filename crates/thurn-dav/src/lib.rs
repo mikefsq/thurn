@@ -160,8 +160,8 @@ pub fn server_url(base: &str) -> Result<Url> {
     Ok(base)
 }
 
-/// Keep plaintext loopback traffic on this machine even with HTTP_PROXY
-/// configured. Remote connections retain the system's HTTPS proxy settings.
+/// Bypass proxies for both HTTP and HTTPS loopback traffic.
+/// Remote connections retain the system's HTTPS proxy settings.
 pub fn service_http(base: &Url) -> Result<reqwest::ClientBuilder> {
     require_https(base)?;
     let builder = reqwest::Client::builder();

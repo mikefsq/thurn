@@ -8,13 +8,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read};
-use std::path::{Path, PathBuf};
+use store_key::Key;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Instant;
 
 mod callback;
+pub(crate) mod store_key;
+pub use store_key::migrate;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Token {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<String>,
@@ -154,83 +156,24 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
     }
 }
 
-fn token_path(acct: &Account, paths: &Paths) -> PathBuf {
-    paths.tokens().join(format!("{}.json", acct.name))
-}
-
-/// Use the token filename as its keyring identifier.
-fn key(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
-}
-
 pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
-    let path = token_path(acct, paths);
-    path.exists() || (cfg!(unix) && crate::secrets::contains("oauth", &key(&path)))
-}
-
-#[cfg(windows)]
-fn save(path: &Path, tok: &Token) -> Result<()> { save_file(path, tok) }
-
-#[cfg(unix)]
-fn save(path: &Path, tok: &Token) -> Result<()> {
-    let name = key(path);
-    let value = serde_json::to_string(tok)?;
-    crate::secrets::set("oauth", &name, &value)?;
-    anyhow::ensure!(crate::secrets::lookup("oauth", &name)?.as_ref() == Some(&value), "Cannot verify the saved sign-in");
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e).with_context(|| format!("Could not remove the previous token at {}", path.display()));
-    }
-    Ok(())
+    store_key::read(paths, &Key::primary(&acct.name)).is_ok_and(|t| t.is_some())
 }
 
 pub fn kept_where(acct: &Account, paths: &Paths) -> String {
-    let path = token_path(acct, paths);
-    if path.exists() {
-        #[cfg(windows)]
-        return format!("{} (encrypted with Windows DPAPI)", path.display());
-        #[cfg(unix)]
-        format!("{} (private, unencrypted file)", path.display())
-    } else if crate::secrets::contains("oauth", &key(&path)) {
-        if crate::secrets::using_vault() { "the encrypted vault".into() } else { "the keyring".into() }
-    } else {
-        "nowhere".into()
-    }
-}
-
-/// Read the stored token, migrating a file-backed token to the keyring when available.
-fn load(path: &Path) -> Result<Token> {
-    // A restored file or a refresh while the keyring was unavailable supersedes its old entry.
-    let mut data = Vec::new();
-    match crate::platform::permissions::open_regular(path) {
-        Ok(mut file) => { file.read_to_end(&mut data)?; }
-        #[cfg(unix)]
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let Some(text) = crate::secrets::lookup("oauth", &key(path))? else { return Err(e.into()) };
-            return serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("Invalid saved OAuth credentials"));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let tok: Token = serde_json::from_slice(&decode_token(&data)?)
-        .map_err(|_| anyhow::anyhow!("Invalid saved OAuth credentials"))?;
+    if !signed_in(acct, paths) { return "nowhere".into(); }
+    #[cfg(windows)]
+    return format!("{} (encrypted with Windows DPAPI)", paths.credentials().display());
     #[cfg(unix)]
-    save(path, &tok)?;
-    Ok(tok)
+    if crate::secrets::using_vault() { "the encrypted vault".into() } else { "the keyring".into() }
 }
 
 #[cfg(windows)]
 pub(crate) use crate::platform::dpapi::{encode as encode_token, decode as decode_token};
 #[cfg(unix)]
-pub(crate) fn decode_token(bytes: &[u8]) -> std::io::Result<&[u8]> { Ok(bytes) }
+pub(crate) fn decode_token(bytes: &[u8]) -> std::io::Result<impl AsRef<[u8]>> { Ok(bytes) }
 #[cfg(all(unix, test))]
 pub(crate) use decode_token as encode_token;
-
-#[cfg(any(windows, test))]
-fn save_file(path: &Path, tok: &Token) -> Result<()> {
-    crate::platform::filesystem::replace_private(path, &encode_token(&serde_json::to_vec_pretty(tok)?)?)?;
-    Ok(())
-}
 
 fn random_b64(n: usize) -> Result<String> {
     let mut buf = vec![0u8; n];
@@ -272,14 +215,20 @@ fn oauth_response(response: reqwest::blocking::Response) -> Result<serde_json::V
     Ok(json?)
 }
 
+#[cfg(test)]
+static ROTATION_TEST: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
 fn post_token(cfg: &OAuthCfg, mut form: Vec<(&str, String)>) -> Result<Token> {
     form.push(("client_id", cfg.client_id.to_string()));
     if let Some(s) = &cfg.client_secret {
         form.push(("client_secret", s.to_string()));
     }
     let body = form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+    let endpoint = &cfg.ep.token;
+    #[cfg(test)]
+    let endpoint = ROTATION_TEST.get().map(|port| format!("http://127.0.0.1:{port}/rotate")).unwrap_or_else(|| endpoint.clone());
     let response = oauth_client()?
-        .post(&cfg.ep.token)
+        .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(body)
         .send()
@@ -429,7 +378,7 @@ pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) ->
 
 impl Token {
     pub fn store(&self, acct: &Account, paths: &Paths) -> Result<()> {
-        save(&token_path(acct, paths), self)
+        store_key::lock(paths)?.sign_in(acct, self.clone())
     }
 
     pub(crate) fn bearer(&self) -> &str { &self.access_token }
@@ -572,8 +521,8 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
     let acct = acct.clone();
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
-        let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-        let main = token_path(&acct, &paths);
+        let held = store_key::lock(&paths)?;
+        let main = Key::primary(&acct.name);
         let tag: String = scopes
             .iter()
             .map(|s| match *s {
@@ -584,13 +533,13 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
                 _ => 'c',
             })
             .collect();
-        let cache = paths.tokens().join(format!("{}.graph-{tag}.json", acct.name));
-        if let Ok(t) = load(&cache)
+        let cache = main.graph(&tag)?;
+        if let Some(store_key::Entry { token: t, .. }) = store_key::read(&paths, &cache)?
             && t.expires_at > jiff::Timestamp::now().as_second() + 120
         {
             return Ok(t.access_token);
         }
-        let mut tok = load(&main).with_context(|| format!("no OAuth token for {}: sign in first", acct.name))?;
+        let mut tok = held.load(&acct.name, &main).with_context(|| format!("no OAuth token for {}: sign in first", acct.name))?;
         let cfg = oauth_cfg(&acct)?;
         let new = post_token(
             &cfg,
@@ -617,9 +566,9 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
         // A rotated refresh token must also be saved for subsequent mail requests.
         if !new.refresh_token.is_empty() && new.refresh_token != tok.refresh_token {
             tok.refresh_token = new.refresh_token.clone();
-            save(&main, &tok)?;
+            held.save(&main, tok)?;
         }
-        save(&cache, &Token { client_id: None, access_token: new.access_token.clone(), refresh_token: String::new(), expires_at: new.expires_at })?;
+        held.save(&cache, Token { client_id: None, access_token: new.access_token.clone(), refresh_token: String::new(), expires_at: new.expires_at })?;
         Ok(new.access_token)
     })
     .await?
@@ -639,9 +588,9 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
     tokio::task::spawn_blocking(move || {
         // A provider may rotate a refresh token on use. Concurrent mail and DAV
         // workers must re-read it after any in-flight refresh completes.
-        let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-        let path = token_path(&acct, &paths);
-        let tok = load(&path).with_context(|| format!("no OAuth token for {}: sign in (Account Settings, or `thurn-cli auth {}`)", acct.name, acct.name))?;
+        let held = store_key::lock(&paths)?;
+        let key = Key::primary(&acct.name);
+        let tok = held.load(&acct.name, &key).with_context(|| format!("no OAuth token for {}: sign in (Account Settings, or `thurn-cli auth {}`)", acct.name, acct.name))?;
         let fastmail = matches!(acct.auth, Auth::Oauth2 { provider: Provider::Fastmail, .. });
         anyhow::ensure!(fastmail == tok.client_id.is_some(), "sign in again with the configured provider");
         if tok.expires_at > jiff::Timestamp::now().as_second() + 120 && rejected.as_ref() != Some(&tok.access_token) {
@@ -663,7 +612,7 @@ pub(crate) async fn access_token_except(acct: &Account, paths: &Paths, rejected:
             new.refresh_token = tok.refresh_token;
         }
         new.client_id = tok.client_id;
-        save(&path, &new)?;
+        held.save(&key, new.clone())?;
         Ok(new.access_token)
     })
     .await?
@@ -679,9 +628,22 @@ mod http_tests {
         // Each case needs a fresh process for the immutable endpoint. Poll with no Tokio
         // runtime: entering the blocking token loader (file/keyring/vault/refresh) would panic.
         const CASE: &str = "THURN_TEST_GRAPH_CASE";
+        const CONFIG: &str = r#"
+            [[account]]
+            name = "test"
+            [[account.identity]]
+            address = "me@example.test"
+            [account.graph]
+            receive = true
+            [account.auth]
+            method = "oauth2"
+            provider = "microsoft"
+            client_id = "test-client"
+        "#;
         let Ok(case) = std::env::var(CASE) else {
             let home = tempfile::tempdir()?;
             std::fs::write(home.path().join(".thurn-fixture-profile"), [])?;
+            std::fs::write(home.path().join("config.toml"), CONFIG)?;
             for case in ["url", "token", "both"] {
                 let mut cmd = std::process::Command::new(std::env::current_exe()?);
                 cmd.args(["--exact", "oauth::http_tests::graph_overrides_precede_credential_io"])
@@ -694,18 +656,7 @@ mod http_tests {
             }
             return Ok(());
         };
-        let cfg: crate::config::Config = toml::from_str(r#"
-            [[account]]
-            name = "test"
-            [[account.identity]]
-            address = "me@example.test"
-            [account.graph]
-            receive = true
-            [account.auth]
-            method = "oauth2"
-            provider = "microsoft"
-            client_id = "test-client"
-        "#)?;
+        let cfg: crate::config::Config = toml::from_str(CONFIG)?;
         let acct = &cfg.accounts[0];
         let paths = Paths::discover()?;
         fn immediate<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
@@ -721,6 +672,10 @@ mod http_tests {
         }
         assert_eq!(crate::graph_contacts::Graph::new("unused".into()).is_ok(), valid);
         assert_eq!(immediate(crate::graph_contacts::Graph::for_mail(acct, &paths)).is_ok(), valid);
+        // A synchronous lookup can complete on the first poll, even without Tokio.
+        assert_eq!(migrate(&paths).is_ok(), valid);
+        assert!(!crate::secrets::credentials_read());
+        assert!(!paths.data_dir.join("credentials.lock").try_exists()?);
         Ok(())
     }
 
@@ -887,39 +842,6 @@ client_secret="test-secret"
         assert_eq!(request["token_endpoint_auth_method"], "none");
         assert_eq!(request["redirect_uris"][0], "http://127.0.0.1/oauth/fastmail");
     }
-}
-
-#[test]
-fn token_refresh_replaces_private_file_without_following_links() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("tokens.json");
-    let other = dir.path().join("other");
-    std::fs::write(&other, b"keep")?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&other, &path)?;
-    assert!(load(&path).is_err());
-    let token = Token {
-        client_id: None, access_token: "fixture".into(), refresh_token: "test".into(), expires_at: 0,
-    };
-    save_file(&path, &token)?;
-    #[cfg(unix)]
-    assert_eq!(crate::platform::permissions::mode(&std::fs::metadata(&path)?) & 0o077, 0);
-    #[cfg(unix)]
-    {
-        crate::secrets::fail_next_write();
-        assert!(load(&path).is_err());
-        assert!(path.exists());
-    }
-    assert_eq!(load(&path)?.bearer(), "fixture");
-    #[cfg(unix)]
-    {
-        assert!(!path.exists());
-        crate::secrets::fail_next_write();
-        assert!(save(&path, &token).is_err());
-        assert!(!path.exists());
-    }
-    assert_eq!(std::fs::read(other)?, b"keep");
-    Ok(())
 }
 
 #[test]

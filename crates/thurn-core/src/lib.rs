@@ -177,7 +177,7 @@ fn prepare_profile(root: &std::path::Path) -> std::io::Result<PathBuf> {
     use platform::permissions::{profile, check_path};
     profile(root)?;
     profile(&root.join("data"))?;
-    for suffix in ["config.toml", "data/thurn.db", "data/thurn.db-wal", "data/thurn.db-shm", "data/tokens"] {
+    for suffix in ["config.toml", "data/thurn.db", "data/thurn.db-wal", "data/thurn.db-shm", "data/tokens", "data/credentials-v2"] {
         check_path(&root.join(suffix))?;
     }
     Ok(root.to_owned())
@@ -291,6 +291,9 @@ impl Paths {
             return run.join("thurn");
         }
         self.data_dir.join("tmp")
+    }
+    pub(crate) fn credentials(&self) -> PathBuf {
+        self.data_dir.join("credentials-v2")
     }
     pub fn tokens(&self) -> PathBuf {
         self.data_dir.join("tokens")

@@ -24,14 +24,11 @@ pub fn list(raw: &[u8]) -> Vec<Attachment> {
 mod preview;
 pub use preview::PreviewMime;
 
-#[cfg(target_os = "linux")]
 pub(crate) mod executable;
-#[cfg(target_os = "linux")]
-pub use executable::save_only;
-#[cfg(not(target_os = "linux"))]
-pub fn save_only(_name: &str, _content_type: &str) -> bool { false }
+pub use executable::{Restriction, open_restriction, save_only};
+use crate::platform::quarantine::mark_from_mail;
 
-pub const SAVE_ONLY: &str = "This attachment could run code. You can save it, but Thurn won't open it.";
+pub const SAVE_ONLY: &str = Restriction::LaunchFormat.explain();
 
 pub(crate) fn list_parsed(msg: &mail_parser::Message, raw: &[u8]) -> Vec<Attachment> {
     let mut out: Vec<Attachment> = msg
@@ -113,12 +110,9 @@ fn write_copy(raw: &[u8], index: usize, dir: &Path, for_desktop: bool) -> Result
     let part = msg.attachments().nth(index).filter(|p| !p.is_content_type("message", "external-body")).context("attachment unavailable")?;
     let content_type = part_type(part);
     let name = file_name(part.attachment_name(), &content_type);
-    #[cfg(target_os = "linux")]
-    if for_desktop {
-        executable::check(part.attachment_name().unwrap_or(""), &name, &content_type, part.contents())?;
+    if for_desktop && let Some(reason) = open_restriction(part.attachment_name().unwrap_or(""), &name, &content_type, part.contents()) {
+        anyhow::bail!("{}", reason.explain());
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = for_desktop;
     std::fs::create_dir_all(dir)?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -132,6 +126,8 @@ fn write_copy(raw: &[u8], index: usize, dir: &Path, for_desktop: bool) -> Result
     }
     let mut f = crate::platform::permissions::private_file().create_new(true).open(&path)?;
     std::io::Write::write_all(&mut f, part.contents())?;
+    drop(f);
+    let _ = mark_from_mail(&path);
     Ok(path)
 }
 
@@ -142,14 +138,10 @@ pub fn bytes(raw: &[u8], index: usize) -> Option<Vec<u8>> {
 }
 
 /// Write to the exact destination chosen in Save As.
-pub fn save_as(raw: &[u8], index: usize, path: &Path) -> Result<()> {
+pub fn save_as(raw: &[u8], index: usize, path: &Path) -> Result<Option<&'static str>> {
     let data = bytes(raw, index).context("no such attachment")?;
-    // Replacing an existing executable must not preserve its execute bits.
-    #[cfg(target_os = "linux")]
-    let result = crate::platform::filesystem::replace_private(path, &data);
-    #[cfg(not(target_os = "linux"))]
-    let result = std::fs::write(path, data);
-    result.with_context(|| format!("writing {}", path.display()))
+    crate::platform::filesystem::replace_private(path, &data).with_context(|| format!("writing {}", path.display()))?;
+    Ok(mark_from_mail(path))
 }
 
 pub fn download_dir() -> PathBuf {
@@ -160,19 +152,21 @@ pub fn download_dir() -> PathBuf {
 
 /// Open a private temporary copy in the desktop’s default application.
 pub fn open(raw: &[u8], index: usize, tmp_root: &Path) -> Result<PathBuf> {
-    desktop_copy(raw, index, tmp_root, true)
+    desktop_copy(raw, index, tmp_root, Some(&open_path))
 }
 
 /// Drag targets can launch files just like the desktop opener.
 pub fn drag(raw: &[u8], index: usize, tmp_root: &Path) -> Result<PathBuf> {
-    desktop_copy(raw, index, tmp_root, false)
+    desktop_copy(raw, index, tmp_root, None)
 }
 
-fn desktop_copy(raw: &[u8], index: usize, tmp_root: &Path, launch: bool) -> Result<PathBuf> {
+type Launcher<'a> = &'a dyn Fn(&Path) -> Result<()>;
+
+fn desktop_copy(raw: &[u8], index: usize, tmp_root: &Path, launch: Option<Launcher<'_>>) -> Result<PathBuf> {
     std::fs::create_dir_all(tmp_root)?;
-    let dir = crate::platform::permissions::temp_dir(tmp_root, if launch { "open-" } else { "drag-" })?;
+    let dir = crate::platform::permissions::temp_dir(tmp_root, if launch.is_some() { "open-" } else { "drag-" })?;
     let path = write_copy(raw, index, dir.path(), true)?;
-    if launch { open_path(&path)?; }
+    if let Some(launch) = launch { launch(&path)?; }
     // The desktop handler may still be starting when the launcher exits.
     let _ = dir.keep();
     Ok(path)
@@ -217,8 +211,30 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    fn desktop_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let launched = std::cell::RefCell::new(Vec::new());
+        let launch = |p: &Path| { launched.borrow_mut().push(p.to_owned()); Ok(()) };
+        let msg = String::from_utf8_lossy(MSG);
+        for raw in [msg.replace(".pdf", ".hta"), msg.replace("application/pdf","application/x-msdownload"),
+                    msg.replace("PDFDATA", "MZ"), msg.replace(".pdf", ".command"), msg.replace(".pdf", ".lnk")] {
+            assert!(desktop_copy(raw.as_bytes(), 0, dir.path(), Some(&launch)).is_err());
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+        assert!(launched.borrow().is_empty());
+        for (i,ext) in ["pdf","png"].iter().enumerate() {
+            let raw = msg.replace("report.pdf", &format!("report.{ext}"));
+            let path = desktop_copy(raw.as_bytes(),0,dir.path(),Some(&launch)).unwrap();
+            assert_eq!(path.extension().unwrap(), *ext);
+            assert_eq!(launched.borrow()[i],path);
+        }
+        assert_eq!(launched.borrow().len(),2);
+        save_as(msg.replace(".pdf",".exe").as_bytes(),0,&dir.path().join("a.exe")).unwrap();
+    }
+
+    #[test]
     fn disguised_script_is_save_only_and_never_inherits_execute_bits() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let raw = String::from_utf8_lossy(MSG).replace("PDFDATA", "#!/bin/sh");
         let dir = tempfile::tempdir().unwrap();
@@ -228,12 +244,31 @@ mod tests {
 
         let path = dir.path().join("existing");
         std::fs::write(&path, "old").unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         save_as(raw.as_bytes(), 0, &path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh");
+        #[cfg(unix)]
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o111, 0);
         let pdf = drag(MSG, 0, dir.path()).unwrap();
         assert_eq!(std::fs::read(pdf).unwrap(), b"PDFDATA");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn save_as_drops_old_streams() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("existing.pdf");
+        let zone = dir.path().join("existing.pdf:Zone.Identifier");
+        let extra = dir.path().join("existing.pdf:old");
+        std::fs::write(&path, "old")?;
+        std::fs::write(&zone, b"[ZoneTransfer]\r\nZoneId=0\r\n")?;
+        std::fs::write(&extra, b"old data")?;
+        assert_eq!(save_as(MSG, 0, &path).unwrap(), None);
+        assert_eq!(std::fs::read(&path)?, b"PDFDATA");
+        assert_eq!(std::fs::read(&zone)?, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(std::fs::read(&extra).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        Ok(())
     }
 
     #[test]

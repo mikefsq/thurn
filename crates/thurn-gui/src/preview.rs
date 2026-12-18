@@ -757,7 +757,7 @@ pub fn attachment_tile(
     let label = gtk::Label::builder().label(format!("{name}\n{size}{}", if on_server { " · on the server" } else { "" })).xalign(0.0).build();
     tile.append(&label);
     tile.set_tooltip_text(Some(if save_only {
-        "This file could run code. Right-click to save it."
+        "This file could run code. Choose Save As from the attachment menu."
     } else {
         "Double-click to open, right-click to save, or drag to a folder"
     }));

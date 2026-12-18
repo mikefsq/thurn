@@ -8,3 +8,4 @@ pub(crate) mod windows;
 
 #[cfg(windows)]
 pub(crate) mod dpapi;
+pub(crate) mod quarantine;

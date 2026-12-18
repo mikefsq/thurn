@@ -85,14 +85,13 @@ fn security(s: &str) -> Result<Security> {
 }
 
 pub fn passphrase(confirm: bool) -> Result<String> {
-    if let Ok(p) = std::env::var("THURN_PASSPHRASE") {
-        return Ok(p);
-    }
-    let p = rpassword::prompt_password("Passphrase: ")?;
-    if p.len() < 8 {
-        bail!("use a passphrase of at least 8 characters");
-    }
-    if confirm && rpassword::prompt_password("Again: ")? != p {
+    let (p, prompt_again) = match std::env::var("THURN_PASSPHRASE") {
+        Ok(p) => (p, false),
+        Err(std::env::VarError::NotPresent) => (rpassword::prompt_password("Passphrase: ")?, confirm),
+        Err(_) => bail!("THURN_PASSPHRASE must be valid Unicode"),
+    };
+    anyhow::ensure!(p.chars().count() >= 8, "use a passphrase of at least 8 characters");
+    if prompt_again && rpassword::prompt_password("Again: ")? != p {
         bail!("passphrases differ");
     }
     Ok(p)
@@ -412,6 +411,9 @@ pub fn cli(cfg: Option<&Config>, paths: &Paths, rest: &[String]) -> Result<()> {
         "test" => parse_args(tail, &[], &[], 1)?,
         _ => parse_args(tail, &[], &[], 0)?,
     };
+    if args.flags.contains_key("password") || args.flags.contains_key("client-secret") {
+        eprintln!("warning: --password and --client-secret can expose credentials in process lists and shell history. Prefer the prompt or --password-cmd for passwords.");
+    }
     match sub {
         "list" => list(cfg, paths),
         "add" => add(paths, &args).map(|_| ()),

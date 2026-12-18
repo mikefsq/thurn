@@ -1780,8 +1780,10 @@ impl Gui {
                     let Ok(file) = dialog.save_future(Some(&parent)).await else { return Ok(()) };
                     let path = file.path().ok_or_else(|| anyhow::anyhow!("Choose a local destination for this file."))?;
                     let Some(raw) = gui.confirm_attachment_access(raw, &parent, &name, "Save").await else { return Ok(()) };
-                    thurn_core::attachments::save_as(&raw, index, &path)?;
-                    gui.set_status(&format!("saved {}", path.display()), false);
+                    match thurn_core::attachments::save_as(&raw, index, &path)? {
+                        Some(warning) => gui.set_status(warning, true),
+                        None => gui.set_status(&format!("saved {}", path.display()), false),
+                    }
                 } else {
                     let Some(raw) = gui.confirm_attachment_access(raw, &parent, &name, "Open").await else { return Ok(()) };
                     let path = thurn_core::attachments::open(&raw, index, &gui.paths.tmp())?;
@@ -2523,6 +2525,8 @@ fn build_ui(
 ) -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     let cfg = Config::load_for_setup(&paths.config_file)?;
+    let sign_in_notices = thurn_core::oauth::migrate(&paths)
+        .unwrap_or_else(|e| vec![format!("Could not check saved sign-ins ({e})")]);
     let provider = application_style();
     let account_style = gtk::CssProvider::new();
     account_style.load_from_string(&folders::account_css(&cfg));
@@ -3439,6 +3443,10 @@ fn build_ui(
             settings::Settings::open(&g);
             if let Some(settings) = g.settings.borrow().as_ref() { settings.add_dialog(); }
         });
+    }
+    for notice in sign_in_notices {
+        gui.set_status(&notice, true);
+        gui.record_activity(&notice, true);
     }
     if let Some(notice) = thurn_core::filters::Filters::detect(&gui.cfg(), &gui.paths).startup_notice(&gui.cfg()) {
         gui.set_status(&notice, true);

@@ -15,6 +15,13 @@ mod backend;
 
 mod vault;
 
+#[cfg(test)]
+pub(crate) fn test_vault(paths: &crate::Paths, create: bool) -> Result<Option<String>> {
+    let records = vault::Vault::open(vault_path(paths), "fixture password", create)?.records()?;
+    assert_eq!(records.len(), usize::from(!create));
+    Ok(records.first().map(|r| r.value.clone()))
+}
+
 pub type MasterPassword = zeroize::Zeroizing<String>;
 static VAULT: OnceLock<vault::Vault> = OnceLock::new();
 
@@ -193,4 +200,4 @@ pub fn set(kind: &str, name: &str, secret: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) use backend::fail_next_write;
+pub(crate) use backend::{credentials_read, fail_next_write};

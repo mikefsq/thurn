@@ -71,6 +71,7 @@ pub fn prepare(paths: &Paths) -> Result<()> {
         paths.mail(),
         paths.invites(),
         paths.tokens(),
+        paths.credentials(),
         paths.data_dir.join("outbox"),
         paths.data_dir.join("bogofilter"),
         paths.data_dir.join("maildir-sync"),

@@ -4,6 +4,7 @@
 pub mod credentials;
 
 use crate::Paths;
+use crate::oauth::store_key::{self, Key, Entry, Inventory};
 use crate::platform::filesystem::{stage, replace_private as write_private};
 use crate::config::{Account, Config, Security};
 use anyhow::{Context, Result, bail};
@@ -274,6 +275,15 @@ fn validate_edit(path: &Path, text: &str) -> Result<Config> {
 pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
     write_private(path, text.as_bytes())?;
     Ok(())
+}
+
+// Removal and archive recovery hold the profile lock. Keep the old
+// ownership map until any shared sign-ins have been recorded durably.
+pub(crate) fn publish_removal(paths: &Paths, original: &str, updated: &str) -> Result<()> {
+    let held = store_key::lock(paths)?;
+    anyhow::ensure!(std::fs::read_to_string(&paths.config_file)? == original, "Settings changed during account removal");
+    Inventory::profile(paths, store_key::owners(&validate_text(original)?))?.preserve(&held)?;
+    write_config(&paths.config_file, updated)
 }
 
 /// Edit a private working copy and validate it before replacing the active file.
@@ -1375,26 +1385,6 @@ pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config,
     Ok((remaining, dir, warning))
 }
 
-fn token_stems(account: &str) -> [String; 8] {
-    ["", ".graph-", ".graph-c", ".graph-k", ".graph-kc", ".graph-s", ".graph-m", ".graph-t"].map(|suffix| format!("{account}{suffix}"))
-}
-
-/// A Graph token filename can also be the name of another account's primary token.
-fn token_owners(cfg: &Config) -> Result<BTreeMap<String, Option<&str>>> {
-    let mut owners = BTreeMap::new();
-    for name in cfg.accounts.iter().map(|a| &a.name).chain(cfg.dav.iter().map(|d| &d.name)) {
-        anyhow::ensure!(
-            !name.is_empty() && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
-                && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name)),
-            "Invalid account name for a token file: {name:?}"
-        );
-        for stem in token_stems(name) {
-            owners.entry(stem).and_modify(|owner| *owner = None).or_insert(Some(name.as_str()));
-        }
-    }
-    Ok(owners)
-}
-
 #[derive(Serialize, Deserialize)]
 struct Bundle {
     version: u32,
@@ -1409,21 +1399,10 @@ struct Bundle {
 
 /// Bundle the config and OAuth tokens in one passphrase-encrypted age file.
 pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
+    let held = store_key::lock(paths)?;
     let config = std::fs::read_to_string(&paths.config_file).context("no config to export")?;
     let cfg = validate_text(&config)?;
-    let mut tokens = BTreeMap::new();
-    for (stem, owner) in token_owners(&cfg)? {
-        let filename = format!("{stem}.json");
-        let token = match std::fs::read(paths.tokens().join(&filename)) {
-            Ok(data) => Some(std::str::from_utf8(&crate::oauth::decode_token(&data)?)?.to_owned()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::secrets::lookup("oauth", &filename)?,
-            Err(e) => return Err(e.into()),
-        };
-        if let Some(token) = token {
-            anyhow::ensure!(owner.is_some(), "Two configured accounts share the token name {stem:?}");
-            tokens.insert(stem, token);
-        }
-    }
+    let tokens = held.backup(&cfg)?;
     // Include credentials stored outside the config file.
     let mut secrets = BTreeMap::new();
     let mut scoped_contacts = Vec::new();
@@ -1440,7 +1419,8 @@ pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
         secrets.insert(format!("client_secret:{}", acct.name), crate::oauth::encode_client_secret(acct, &secret)?);
     }
     let n = tokens.len() + secrets.len();
-    let plain = serde_json::to_vec(&Bundle { version: 1, config, tokens, secrets, scoped_contacts })?;
+    drop(held);
+    let plain = serde_json::to_vec(&Bundle { version: 2, config, tokens, secrets, scoped_contacts })?;
     let mut recipient = age::scrypt::Recipient::new(passphrase.to_owned().into());
     if cfg!(test) {
         recipient.set_work_factor(10);
@@ -1461,8 +1441,12 @@ pub fn import(paths: &Paths, file: &Path, passphrase: &str, force: bool) -> Resu
 }
 
 fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, Vec<String>)> {
-    anyhow::ensure!(b.version == 1, "Unsupported backup version {}", b.version);
-    let cfg = validate_text(&b.config).context("Invalid backup configuration")?;
+    anyhow::ensure!(matches!(b.version, 1 | 2), "Unsupported backup version {}", b.version);
+    let cfg: Config = toml::from_str(&b.config).context("Invalid backup configuration")?;
+    if let Some(owner) = store_key::owners(&cfg).find(|name| !store_key::safe(name)) {
+        bail!("Cannot restore an unsafe account key ({owner:?}). Add the account again in Settings.");
+    }
+    Config::validate_structure(&cfg).context("Invalid backup configuration")?;
     cfg.validate_transports(None).context("Insecure backup configuration")?;
     // Older backups may contain inline credentials. Extract them before
     // writing even the staged configuration.
@@ -1488,19 +1472,26 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
         b.config = doc.to_string();
         validate_text(&b.config)?
     };
-    let owners = token_owners(&cfg)?;
-    // Earlier versions exported every file in the tokens folder, including
-    // ones left behind by removed accounts. Those are skipped, never written.
+    let legacy = Inventory::new(store_key::owners(&cfg));
     let mut skipped = Vec::new();
-    b.tokens.retain(|name, _| {
-        let known = owners.contains_key(name);
-        if !known {
+    let mut grants = Vec::new();
+    for (name, value) in b.tokens {
+        let key = if b.version == 1 {
+            match legacy.ring.get(&name) {
+                Some(None) => bail!("Ambiguous token name {name:?}"),
+                Some(key) => key.clone(),
+                None => None,
+            }
+        } else {
+            Key::parse(&name).filter(|k| store_key::owners(&cfg).any(|a| crate::config::account_id(a).to_string() == k.account))
+        };
+        let Some(key) = key else {
             skipped.push(format!("Skipped the sign-in token {name:?}: the backup has no account for it."));
-        }
-        known
-    });
-    for name in b.tokens.keys() {
-        anyhow::ensure!(matches!(owners.get(name), Some(Some(_))), "Ambiguous token name {name:?}");
+            continue;
+        };
+        let token = if b.version == 1 { serde_json::from_str(&value)? }
+            else { Entry::decode(&key, value.as_bytes())?.token };
+        grants.push((key.clone(), serde_json::to_string(&Entry::fresh(&key,token))?));
     }
     for acct in cfg.accounts.iter().filter(|a| a.has_stored_client_secret()) {
         let secret = b.secrets.get(&format!("client_secret:{}", acct.name)).context("Missing OAuth client secret in backup")?;
@@ -1515,6 +1506,8 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
         );
     }
     let config = stage(&paths.config_file, b.config.as_bytes())?.into_temp_path();
+    let profile = crate::store::verify::profile_lock(paths)?;
+    profile.try_lock().context("Stop syncing before restoring accounts")?;
     // Serialize restores that share this configuration and token store.
     let _lock = {
         let dir = crate::platform::filesystem::directory_lock(paths.config_file.parent().context("Missing configuration directory")?, "restore.lock")?;
@@ -1527,34 +1520,29 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let old_cfg = old.as_deref().and_then(|v| std::str::from_utf8(v).ok()).and_then(|s| toml::from_str::<Config>(s).ok());
-    let old_owners = old_cfg.as_ref().map(token_owners).transpose()?.unwrap_or_default();
-    for name in b.tokens.keys() {
-        anyhow::ensure!(!old_owners.get(name).is_some_and(|old| *old != owners[name]), "Token {name:?} also belongs to another existing account");
+    let held = store_key::lock(paths)?;
+    if let Some(previous) = old.as_deref().and_then(|data| std::str::from_utf8(data).ok()).and_then(|s| validate_text(s).ok()) {
+        let owners = store_key::owners(&previous).chain(store_key::owners(&cfg)).collect::<std::collections::BTreeSet<_>>();
+        Inventory::profile(paths, owners)?.preserve(&held)?;
     }
-    let dir = paths.tokens();
     let mut tokens = Vec::new();
-    for (stem, token) in &b.tokens {
-        let filename = format!("{stem}.json");
-        let path = dir.join(&filename);
-        let exists = match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() => true,
-            Ok(_) => bail!("Token destination is not a regular file: {}", path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
+    for (key, value) in grants {
+        let previous = store_key::read(paths, &key)?;
         #[cfg(windows)]
         {
-            let incoming = stage(&path, &crate::oauth::encode_token(token.as_bytes())?)?;
-            let backup = if exists { Some(stage(&path, &std::fs::read(&path)?)?.into_temp_path()) } else { None };
+            let path = paths.credentials().join(format!("{}.json", key.name()));
+            let incoming = stage(&path, &crate::oauth::encode_token(value.as_bytes())?)?;
+            let backup = if previous.is_some() { Some(stage(&path, &std::fs::read(&path)?)?.into_temp_path()) } else { None };
             tokens.push((path, incoming, backup));
         }
         #[cfg(unix)]
-        tokens.push((path, filename, token, exists));
+        {
+            drop(previous);
+            tokens.push((key.name(),value));
+        }
     }
-    // Check for archive conflicts and initialize fresh named roots before
-    // installing credentials or publishing the new configuration.
     crate::store::rename::restore_maildirs(paths, &cfg)?;
+    #[cfg(windows)]
     let mut installed = Vec::new();
     let mut keyring = Vec::new();
     let install = || -> Result<(Config, Vec<String>)> {
@@ -1569,15 +1557,8 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
             installed.push((path, backup));
         }
         #[cfg(unix)]
-        for (path, filename, token, exists) in tokens {
-            restore_secret("oauth", &filename, token, false, &mut keyring)?;
-            // A legacy token would shadow the restored one. Move it aside
-            // for rollback without writing another plaintext copy.
-            if exists {
-                let backup = tempfile::NamedTempFile::new_in(&dir)?.into_temp_path();
-                std::fs::rename(&path, &backup)?;
-                installed.push((path, Some(backup)));
-            }
+        for (name, token) in tokens {
+            restore_secret(store_key::KIND, &name, &token, false, &mut keyring)?;
         }
         if let Some(old) = old {
             let backup = paths.config_file.with_extension("toml.bak");
@@ -1603,6 +1584,7 @@ fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, 
                     recovery.push(format!("keyring entry {kind}:{name}: {e:#}"));
                 }
             }
+            #[cfg(windows)]
             for (path, previous) in installed.into_iter().rev() {
                 if let Some(file) = previous {
                     if let Err(e) = file.persist(&path) {
@@ -2259,6 +2241,8 @@ auth = {method="password", password="synthetic-secret"}
         doc.to_string()
     }
 
+    const TEST_TOKEN: &str = r#"{"access_token":"replacement","refresh_token":"test","expires_at":0}"#;
+
     #[test]
     fn restore_skips_tokens_the_backup_has_no_account_for() {
         let p = tmp("restore-stale-token");
@@ -2269,19 +2253,14 @@ auth = {method="password", password="synthetic-secret"}
         let bundle = Bundle {
             version: 1,
             config,
-            tokens: BTreeMap::from([("home".into(), "replacement".into()), ("old".into(), "stale".into()), ("../escape".into(), "x".into())]),
+            tokens: BTreeMap::from([("home".into(), TEST_TOKEN.into()), ("old".into(), "stale".into()), ("../escape".into(), "x".into())]),
             secrets: BTreeMap::new(),
             scoped_contacts: Vec::new(),
         };
         let (_, warnings) = restore_bundle(&p, bundle, true).unwrap();
         assert_eq!(warnings.iter().filter(|w| w.starts_with("Skipped the sign-in token")).count(), 2, "{warnings:?}");
-        #[cfg(unix)]
-        {
-            assert!(!p.tokens().join("home.json").exists());
-            assert_eq!(crate::secrets::get("oauth", "home.json").as_deref(), Some("replacement"));
-        }
-        #[cfg(windows)]
-        assert_eq!(&crate::oauth::decode_token(&std::fs::read(p.tokens().join("home.json")).unwrap()).unwrap()[..], b"replacement");
+        assert!(!p.tokens().join("home.json").exists());
+        assert_eq!(store_key::read(&p,&Key::primary("home")).unwrap().unwrap().token.bearer(), "replacement");
         assert!(!p.tokens().join("old.json").exists());
         assert!(!p.tokens().join("../escape.json").exists());
         {
@@ -2300,24 +2279,38 @@ auth = {method="password", password="synthetic-secret"}
         let bundle = || Bundle {
             version: 1,
             config: format!("# restored\n{original}"),
-            tokens: BTreeMap::from([("home".into(), "replacement".into())]),
+            tokens: BTreeMap::from([("home".into(), TEST_TOKEN.into())]),
             secrets: BTreeMap::new(),
             scoped_contacts: Vec::new(),
         };
         let mut invalid = bundle();
-        invalid.version = 2;
+        invalid.version = 3;
         assert!(restore_bundle(&p, invalid, true).is_err());
         let mut invalid = bundle();
         invalid.config = "account = 'invalid'".into();
         assert!(restore_bundle(&p, invalid, true).is_err());
+        let mut unsafe_backup = bundle();
+        unsafe_backup.config = original.replace("home", "older/account");
+        let error = restore_bundle(&p, unsafe_backup, true).err().unwrap();
+        assert!(error.to_string().contains("unsafe account key"));
+        assert_eq!(std::fs::read_to_string(&p.config_file).unwrap(), original);
+        assert_eq!(std::fs::read(p.tokens().join("home.json")).unwrap(), b"existing");
         let mut ambiguous = bundle();
         ambiguous.config += &legacy_account(&Spec { name: "home.graph-s".into(), ..spec });
         ambiguous.tokens.insert("home.graph-s".into(), String::new());
         assert!(restore_bundle(&p, ambiguous, true).is_err());
         let mut blocked = bundle();
-        blocked.tokens.insert("home.graph-s".into(), "later".into());
-        std::fs::create_dir(p.tokens().join("home.graph-s.json")).unwrap();
-        assert!(restore_bundle(&p, blocked, true).is_err());
+        blocked.tokens.insert("home.graph-s".into(), TEST_TOKEN.into());
+        let destination = Key::primary("home").graph("s").unwrap().name();
+        let foreign = Entry::fresh(&Key::primary("other"), serde_json::from_str(TEST_TOKEN).unwrap());
+        let data = serde_json::to_string(&foreign).unwrap();
+        #[cfg(unix)]
+        crate::secrets::set(store_key::KIND, &destination, &data).unwrap();
+        #[cfg(windows)]
+        write_private(&p.credentials().join(format!("{destination}.json")), &crate::oauth::encode_token(data.as_bytes()).unwrap()).unwrap();
+        let error = restore_bundle(&p, blocked, true).err().unwrap();
+        assert!(error.to_string().contains("another account or purpose"));
+        assert!(store_key::read(&p, &Key::primary("home")).unwrap().is_none());
         assert_eq!(std::fs::read_to_string(&p.config_file).unwrap(), original);
         assert_eq!(std::fs::read(p.tokens().join("home.json")).unwrap(), b"existing");
     }
@@ -2329,7 +2322,7 @@ auth = {method="password", password="synthetic-secret"}
         let secret = "plaintext-password-must-not-appear-0f3a9c";
         let s = Spec { name: "a".into(), email: "a@x.example".into(), imap_host: "h".into(), password: Some(secret.into()), ..Default::default() };
         let key = add(&p.config_file, &s).unwrap().accounts[0].name.clone();
-        write_private(&p.tokens().join(format!("{key}.json")), &crate::oauth::encode_token(b"{\"t\":1}").unwrap()).unwrap();
+        write_private(&p.tokens().join(format!("{key}.json")), crate::oauth::encode_token(TEST_TOKEN.as_bytes()).unwrap().as_ref()).unwrap();
         let file = p.data_dir.join("bundle.age");
         assert_eq!(export(&p, &file, "correct horse").unwrap(), 2);
         assert!(!std::fs::read(&file).unwrap().windows(secret.len()).any(|w| w == secret.as_bytes()), "encrypted");
@@ -2339,13 +2332,8 @@ auth = {method="password", password="synthetic-secret"}
         let (cfg, _) = import(&q, &file, "correct horse", false).unwrap();
         assert_eq!(cfg.accounts[0].name, key);
         assert_eq!(cfg.accounts[0].label(), "a");
-        #[cfg(unix)]
-        {
-            assert!(!q.tokens().join(format!("{key}.json")).exists());
-            assert_eq!(crate::secrets::get("oauth", &format!("{key}.json")).as_deref(), Some(r#"{"t":1}"#));
-        }
-        #[cfg(windows)]
-        assert_eq!(&crate::oauth::decode_token(&std::fs::read(q.tokens().join(format!("{key}.json"))).unwrap()).unwrap()[..], b"{\"t\":1}");
+        assert!(!q.tokens().join(format!("{key}.json")).exists());
+        assert_eq!(store_key::read(&q,&Key::primary(&key)).unwrap().unwrap().token.bearer(), "replacement");
         assert!(import(&q, &file, "correct horse", false).is_err(), "no silent overwrite");
         import(&q, &file, "correct horse", true).unwrap();
         assert!(q.config_file.with_extension("toml.bak").exists());

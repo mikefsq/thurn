@@ -186,7 +186,7 @@ impl Pending {
                 "Settings changed during archive recovery."
             );
             if text != updated {
-                accounts::write_config(&paths.config_file, &updated)?;
+                accounts::publish_removal(paths, &text, &updated)?;
                 text = updated;
             }
             filesystem::sync_dir(paths.config_file.parent().context("Missing configuration directory")?)?;

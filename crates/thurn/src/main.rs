@@ -90,6 +90,7 @@ Accounts and keys
     --client-id ID  --client-secret SECRET  --password-cmd COMMAND | --password PASSWORD  --no-test
     Google and Microsoft use the build’s OAuth registration when available.
     Override Microsoft with --client-id. For Google, supply both --client-id and --client-secret.
+    Avoid --password and --client-secret. Command lines can appear in process lists and shell history.
     A Google app password supports mail only.
     Fastmail OAuth uses Thurn’s registration. Override it with --client-id ID.
   thurn-cli account add-local NAME PATH [--create]  Attach a Maildir or create one in a new or empty directory
@@ -103,6 +104,7 @@ Accounts and keys
   thurn-cli account test [NAME]            Test the configured mail, contact, and calendar services
   thurn-cli export FILE                    Encrypt configuration and sign-in tokens with a passphrase
   thurn-cli import FILE [--force]          Restore an encrypted export
+    Export and import prompt or use THURN_PASSPHRASE (at least 8 characters).
   thurn-cli auth ACCOUNT [--paste]         Sign in to an OAuth mail account
   thurn-cli key fetch ADDRESS|FINGERPRINT...  Find OpenPGP keys via WKD, then the keyserver
   thurn-cli key list | import FILE... | export FPR | delete FPR [--smime]
@@ -228,6 +230,14 @@ fn run() -> Result<()> {
         && let Some(message) = thurn_core::store::verify::recover(&paths)?
     {
         eprintln!("{message}");
+    }
+    // Leave diagnostics, account inventory and export strictly read-only.
+    if matches!(args.first().map(String::as_str), None | Some("sync" | "auth" | "send" | "calendar" | "contacts"))
+        && paths.config_file.is_file() {
+        match thurn_core::oauth::migrate(&paths) {
+            Ok(warnings) => for warning in warnings { eprintln!("{warning}"); },
+            Err(e) => eprintln!("Could not check saved sign-ins ({e})"),
+        }
     }
     // Warn about plaintext passwords unless warnings are disabled in the account configuration.
     if !matches!(args.first().map(String::as_str), Some("paths" | "help" | "--help" | "-h"))

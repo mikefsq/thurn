@@ -1,6 +1,6 @@
 //! Remove only Thurn's local sign-ins. A single filename can be both a Graph
 //! token for one legacy key and the primary token for another account.
-use super::token_stems;
+use crate::oauth::store_key::{self, Key, Inventory};
 use crate::{Paths, config::Config, secrets};
 use anyhow::{Result, ensure};
 use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
@@ -16,6 +16,7 @@ use crate::platform::filesystem::inspect as identity;
 pub struct Cleanup {
     files: Vec<(String, FileId)>,
     items: Vec<secrets::Entry>,
+    pub shared: Vec<String>,
     pub keyring_unavailable: bool,
     pub files_unavailable: bool,
 }
@@ -41,10 +42,22 @@ impl Cleanup {
     fn scan_files(
         &mut self,
         paths: &Paths,
-        keep: &HashSet<String>,
-        known: &HashSet<String>,
+        inv: &Inventory,
+        removed: &HashSet<String>,
         sweep: bool,
     ) -> Result<()> {
+        #[cfg(windows)]
+        if paths.credentials().try_exists()? {
+            ensure!(fs::symlink_metadata(paths.credentials())?.is_dir(), "Invalid credential directory");
+            for file in fs::read_dir(paths.credentials())? {
+                let file = file?;
+                let Some(name) = file.file_name().to_str().map(str::to_owned) else { continue };
+                if let Some(key) = name.strip_suffix(".json").and_then(Key::parse)
+                    && removed.contains(&key.account) && store_key::read(paths, &key)?.is_some() {
+                    self.files.push((format!("credentials-v2/{name}"), identity(&file.path(), &file.metadata()?)?));
+                }
+            }
+        }
         let dir = paths.tokens();
         match fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -61,16 +74,19 @@ impl Cleanup {
             else {
                 continue;
             };
-            if keep.contains(stem) || (!sweep && !known.contains(stem)) {
-                continue;
-            }
+            let known = match inv.files.get(&Inventory::fold(stem)) {
+                Some(None) => { self.shared.push(name); continue; }
+                Some(Some(key)) if removed.contains(&key.account) => true,
+                None if sweep && store_key::safe(stem) => false,
+                _ => continue,
+            };
             let meta = item.metadata()?;
             if !meta.is_file() {
                 continue;
             }
             // For sign-ins whose index has already been removed, verify the
             // token format instead of treating arbitrary JSON as disposable.
-            if !known.contains(stem) && !is_token(&item.path(), &meta)? {
+            if !known && !is_token(&item.path(), &meta)? {
                 continue;
             }
             self.files.push((name, identity(&item.path(), &meta)?));
@@ -80,19 +96,31 @@ impl Cleanup {
     }
 
     pub(crate) fn remove(&self, paths: &Paths, expected_config: &str) -> Result<()> {
+        let _held = store_key::lock(paths)?;
         ensure!(
             fs::read_to_string(&paths.config_file)? == expected_config,
             "Settings changed before credential cleanup"
         );
         let mut failed = self.keyring_unavailable || self.files_unavailable;
         for (name, expected) in &self.files {
-            let path = paths.tokens().join(name);
+            let path = if let Some(file) = name.strip_prefix("credentials-v2/") {
+                let Some(key) = file.strip_suffix(".json").and_then(Key::parse) else { failed=true; continue };
+                ensure!(store_key::read(paths,&key)?.is_some(), "Saved sign-in changed");
+                paths.credentials().join(file)
+            } else { paths.tokens().join(name) };
+            ensure!(fs::symlink_metadata(path.parent().unwrap())?.is_dir(), "Invalid token directory");
             match fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
                 Ok(meta) if meta.is_file() && identity(&path, &meta)? == *expected => {
                     failed |= fs::remove_file(path).is_err();
                 }
                 _ => failed = true,
+            }
+        }
+        for item in &self.items {
+            let (kind,name) = item.key();
+            if kind == store_key::KIND {
+                ensure!(Key::parse(name).is_some_and(|k| store_key::read(paths,&k).is_ok_and(|e| e.is_some())), "Saved sign-in changed");
             }
         }
         failed |= secrets::delete_entries(&self.items).is_err();
@@ -113,7 +141,7 @@ fn is_token(path: &Path, meta: &fs::Metadata) -> Result<bool> {
     use std::io::Read;
     let mut bytes = Vec::new();
     file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    Ok(crate::oauth::decode_token(&bytes).is_ok_and(|raw| serde_json::from_slice::<crate::oauth::Token>(&raw).is_ok()))
+    Ok(crate::oauth::decode_token(&bytes).is_ok_and(|raw| serde_json::from_slice::<crate::oauth::Token>(raw.as_ref()).is_ok()))
 }
 
 /// For direct removal, limit cleanup to one exact key. For maintenance,
@@ -124,18 +152,17 @@ pub(crate) fn plan<'a>(
     removed: impl IntoIterator<Item = &'a str>,
     sweep: bool,
 ) -> Cleanup {
-    let active: HashSet<&str> = cfg
-        .accounts
-        .iter()
-        .map(|a| a.name.as_str())
-        .chain(cfg.dav.iter().map(|a| a.name.as_str()))
+    let active: HashSet<&str> = store_key::owners(cfg)
         .chain(cfg.local.iter().map(|a| a.name.as_str()))
         .collect();
-    let keep: HashSet<_> = active.iter().flat_map(|key| token_stems(key)).collect();
-    let removed: HashSet<_> = removed.into_iter().collect();
-    let known: HashSet<_> = removed.iter().flat_map(|key| token_stems(key)).collect();
+    let removed: HashSet<_> = removed.into_iter().filter(|key| !active.contains(key)).collect();
+    let mut ids: HashSet<_> = removed.iter().map(|name| crate::config::account_id(name).to_string()).collect();
+    for owner in &active { ids.remove(&crate::config::account_id(owner).to_string()); }
     let mut cleanup = Cleanup::default();
-    cleanup.files_unavailable = cleanup.scan_files(paths, &keep, &known, sweep).is_err();
+    let Ok(inv) = Inventory::profile(paths, active.iter().chain(&removed).copied()) else {
+        return Cleanup { files_unavailable: true, ..cleanup };
+    };
+    cleanup.files_unavailable = cleanup.scan_files(paths, &inv, &ids, sweep).is_err();
 
     // An isolated profile can opt in to a shared desktop keyring. Its config
     // cannot establish which unrelated desktop items have been orphaned.
@@ -146,9 +173,14 @@ pub(crate) fn plan<'a>(
                 .into_iter()
                 .filter(|item| {
                     let (kind, name) = item.key();
-                    if kind == "oauth" {
-                        name.strip_suffix(".json").is_some_and(|stem| {
-                            !keep.contains(stem) && (sweep_keyring || known.contains(stem))
+                    if kind == store_key::KIND {
+                        Key::parse(name).is_some_and(|k| ids.contains(&k.account)
+                            && store_key::read(paths,&k).is_ok_and(|e| e.is_some()))
+                    } else if kind == "oauth" {
+                        name.strip_suffix(".json").is_some_and(|stem| match inv.ring.get(stem) {
+                            Some(None) => { cleanup.shared.push(name.into()); false }
+                            Some(Some(key)) => ids.contains(&key.account),
+                            None => sweep_keyring && store_key::safe(stem),
                         })
                     } else if kind == "client_secret" {
                         (sweep_keyring || removed.contains(name))
@@ -162,6 +194,8 @@ pub(crate) fn plan<'a>(
         }
         Err(_) => cleanup.keyring_unavailable = true,
     }
+    cleanup.shared.sort();
+    cleanup.shared.dedup();
     cleanup
 }
 

@@ -488,6 +488,7 @@ mod tests {
             r#"
 [[account]]
 name="test"
+trusted_auth="test.example"
 [[account.identity]]
 address="test@example.org"
 [account.imap]
@@ -634,13 +635,13 @@ virus="auto"
             wait(|| g.manual_scan.borrow().is_none());
             assert!(g.activity.borrow().iter().any(|e| e.text.contains("rescan finished") && e.text.contains("2 of 2")));
         }
-        check_invitation_switching(&g);
+        check_invitation_switching(&g, &mut db, folder)?;
         check_inline_images(&g, &paths, &db)?;
         g.window.close();
         Ok(())
     }
 
-    fn check_invitation_switching(g: &std::rc::Rc<Gui>) {
+    fn check_invitation_switching(g: &std::rc::Rc<Gui>, db: &mut Store, folder: i64) -> anyhow::Result<()> {
         let p = &g.preview;
         let mut event = invite::parse(concat!(
             "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:test\r\n",
@@ -693,6 +694,45 @@ virus="auto"
             assert!(note.text().contains("Saved title") && note.text().contains("original message"));
             assert!(!action.get_visible() && !row.get_visible());
         }
+        // Pass stored mail through the reader. Switching to an unverified copy
+        // must clear the action from the preceding verified message.
+        for (uid, method, organizer, label) in [
+            (601, "CANCEL", "alice@example.net", "Remove from Calendar"),
+            (603, "REPLY", "test@example.org", "Update Event"),
+        ] {
+            let sender = if method == "CANCEL" { organizer } else { "bob@example.net" };
+            let saved = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:test\r\nSUMMARY:Saved title\r\n\
+                DTSTART:20270101T120000Z\r\nDTEND:20270101T130000Z\r\nORGANIZER:mailto:{organizer}\r\n\
+                ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.net\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+            db.put_event(id, "saved", method, &saved)?;
+            let change = saved.replace("VERSION:2.0", &format!("VERSION:2.0\r\nMETHOD:{method}"))
+                .replace("NEEDS-ACTION", "ACCEPTED");
+            for (uid, verdict) in [(uid, "pass"), (uid + 1, "fail")] {
+                let raw = format!("Authentication-Results: mx.test.example; dmarc={verdict} header.from=example.net\r\n\
+                    From: {sender}\r\nMessage-ID: <{uid}@example.net>\r\nMIME-Version: 1.0\r\n\
+                    Content-Type: text/calendar; method={method}\r\n\r\n{change}");
+                db.insert_headers(folder, &[store::parse_header(uid, raw.as_bytes(), Some(1), raw.len() as u32, store::SEEN)])?;
+                db.store_body(folder, uid, raw.as_bytes())?;
+                let req = Request {
+                    paths: g.paths.clone(), cfg: g.cfg(), history: g.contacts.history(), file: None,
+                    row: db.row(db.ids_for_uids(folder, &[uid])?[0])?.unwrap(), account: "test".into(),
+                    choice: Choice::Text, cancelled: Arc::default(),
+                    #[cfg(has_html_view)]
+                    original: true,
+                };
+                let ready = std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap();
+                g.set_invite(p, Some("test".into()), ready.invite);
+                let note = row.next_sibling().and_downcast::<gtk::Label>().unwrap();
+                if verdict == "pass" {
+                    assert!(row.get_visible() && action.get_visible(), "{}", note.text());
+                    assert_eq!(action.label().as_deref(), Some(label));
+                } else {
+                    assert!(note.text().contains("didn't confirm"), "{}", note.text());
+                    assert!(!action.get_visible() && !row.get_visible());
+                }
+            }
+            assert_eq!(db.events(Some(id))?[0].data, saved);
+        }
         event.summary = "Second".into();
         g.set_invite(p, Some("test".into()), Some((invite::InvitationPreview::Incomplete(event), vec![])));
         g.refresh_invitations();
@@ -700,6 +740,7 @@ virus="auto"
         assert!(head.text().contains("Second") && !choices.get_visible());
         g.set_invite(p, None, None);
         assert!(!p.invite.get_visible());
+        Ok(())
     }
 
     fn check_inline_images(g: &Gui, paths: &Paths, db: &Store) -> anyhow::Result<()> {

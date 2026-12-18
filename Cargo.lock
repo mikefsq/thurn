@@ -4952,6 +4952,7 @@ dependencies = [
  "ratatui",
  "ratatui-textarea",
  "rpassword",
+ "tempfile",
  "thurn-core",
  "thurn-dav",
  "thurn-render",

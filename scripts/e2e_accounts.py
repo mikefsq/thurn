@@ -50,6 +50,7 @@ try:
     check(run(home, "account", "test", "missing")[0] != 0, "unknown account cannot pass its connection test")
     before = config.read_bytes()
     code, out = run(home, "account", "add", "test@example.com", "--name", "t", "--password", "cannot-save", "--no-test", *TEST_SERVER)
+    check("process lists" in out and "cannot-save" not in out, "warn about command-line secrets without echoing them")
     check(code != 0 and config.read_bytes() == before, "no plaintext fallback with secure storage disabled")
     code, out = run(home, "account", "add", "test@example.com", "--name", "t", "--password-cmd", PASSWORD_COMMAND, *TEST_SERVER)
     check(code == 0 and "ok    IMAP" in out and "ok    SMTP" in out, "added; IMAP and SMTP logins tested")
@@ -76,6 +77,9 @@ try:
 
     print("3. export / import")
     bundle = os.path.join(home, "thurn-export.age")
+    for short in ("short", "é" * 7):
+        code, out = run(home, "export", bundle, THURN_PASSPHRASE=short)
+        check(code != 0 and "at least 8" in out and not os.path.exists(bundle), "reject short passphrases before export")
     code, out = run(home, "export", bundle, THURN_PASSPHRASE="correct horse battery")
     check(code == 0 and os.path.getsize(bundle) > 0, "exported")
     check(b"pass" not in open(bundle, "rb").read(), "export is encrypted")

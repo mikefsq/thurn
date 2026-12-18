@@ -259,7 +259,6 @@ pub fn rename(dir: &Path, from: &Entry, to: &Entry) -> std::io::Result<()> {
 }
 
 /// Escape reserved Maildir names and leading dots so clients recognize the path as a folder.
-#[cfg(any(windows, test))]
 pub(crate) fn windows_reserved(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")

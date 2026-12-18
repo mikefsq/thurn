@@ -133,6 +133,7 @@ fi
 if [ "$run_e2e" = yes ]; then
     # The container's /target link cannot host the separate fixture build on the host.
     if [ -L "$SRC/target" ]; then unlink "$SRC/target"; fi
+    unset THURN_TEST_CLI THURN_FIXTURE_CLI
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" "$SRC/scripts/e2e.sh" --release
 fi
 cp "$WORK/packages/"*.deb "$OUT/"
