@@ -85,6 +85,15 @@ jobs:
           grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends \
             weston dbus-daemon bubblewrap xdg-dbus-proxy \
             python3-dbus python3-gi gir1.2-glib-2.0 fonts-dejavu-core
+      - name: Check WebKit sandbox support
+        run: |
+          # Ubuntu 24.04 can deny the UID mapping needed by WebKit's D-Bus proxy.
+          # Load Ubuntu's restricted bubblewrap profile only on affected runners.
+          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
+            sudo apt-get install -y --no-install-recommends apparmor-profiles
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            bwrap --unshare-user --ro-bind / / /usr/bin/true
+          fi
       - name: Test security controls without release credentials
         shell: bash
         run: |

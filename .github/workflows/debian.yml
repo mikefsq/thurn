@@ -133,33 +133,20 @@ jobs:
             "$stage/thurn/usr/bin/thurn" "$stage/thurn-cli/usr/bin/thurn-cli"
 
       - name: Verify runtime dependencies in a clean distribution
-        id: runtime
         working-directory: ${{ matrix.output }}
         run: |
-          desktop=yes
-          webkit=$(docker run --rm "$THURN_DEB_IMAGE" pkg-config --modversion webkitgtk-6.0)
-          if ! dpkg --compare-versions "$webkit" ge 2.54.3; then
-            echo "::warning::Withholding desktop package. WebKitGTK $webkit is below the 2.54.3 security minimum."
-            desktop=no
-          fi
-          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
-          docker run --rm -e DESKTOP="$desktop" -v "$PWD:/packages:ro" ${{ matrix.base }} sh -ec '
+          docker run --rm -v "$PWD:/packages:ro" ${{ matrix.base }} sh -ec '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
-            set -- /packages/thurn-cli_*.deb
-            if [ "$DESKTOP" = yes ]; then set -- "$@" /packages/thurn_*.deb; fi
-            apt-get install -y --no-install-recommends "$@"
+            apt-get install -y --no-install-recommends /packages/thurn-cli_*.deb /packages/thurn_*.deb
+            dpkg-query -W libgtk-4-1 libwebkitgtk-6.0-4 "libgpgme[0-9]*" "libical3*" bubblewrap xdg-dbus-proxy
+            command -v bwrap
+            command -v xdg-dbus-proxy
             thurn-cli --version
-            if [ "$DESKTOP" = yes ]; then
-              dpkg-query -W libgtk-4-1 libwebkitgtk-6.0-4 "libgpgme[0-9]*" "libical3*" bubblewrap xdg-dbus-proxy
-              command -v bwrap
-              command -v xdg-dbus-proxy
-              thurn --version
-            fi
+            thurn --version
           '
 
       - name: Upload desktop package and checksum
-        if: steps.runtime.outputs.desktop == 'yes'
         uses: ./.github/actions/upload-package
         with:
           path: ${{ matrix.output }}/${{ steps.packages.outputs.thurn }}

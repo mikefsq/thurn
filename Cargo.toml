@@ -3,9 +3,9 @@ resolver = "2"
 members = ["crates/thurn-core", "crates/thurn-render", "crates/thurn", "crates/thurn-gui", "crates/thurn-dav"]
 
 [workspace.dependencies]
-thurn-core = { path = "crates/thurn-core" }
-thurn-dav = { path = "crates/thurn-dav" }
-thurn-render = { path = "crates/thurn-render" }
+thurn-core = { version = "0.1.0", path = "crates/thurn-core" }
+thurn-dav = { version = "0.1.0", path = "crates/thurn-dav" }
+thurn-render = { version = "0.1.0", path = "crates/thurn-render" }
 
 anyhow = "1.0.105"
 base64 = "0.23.1"
