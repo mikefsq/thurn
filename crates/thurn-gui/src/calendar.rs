@@ -2212,9 +2212,20 @@ impl CalendarWin {
 
     /// Runs a server call on a thread, then reloads from the cache.
     fn run(self: &Rc<Self>, what: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        self.run_job(what, None, job);
+    }
+
+    // Only dismiss the editor which submitted this operation, and only on success.
+    fn run_edit(self: &Rc<Self>, what: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        let Some(form) = self.editor.child().filter(|w| w.is_sensitive()) else { return };
+        form.set_sensitive(false);
+        self.run_job(what, Some(form), job);
+    }
+
+    fn run_job(self: &Rc<Self>, what: &str, form: Option<gtk::Widget>, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         if self.busy.replace(true) {
             let what = what.to_owned();
-            self.jobs.borrow_mut().push_back(Box::new(move |me| me.run(&what, job)));
+            self.jobs.borrow_mut().push_back(Box::new(move |me| me.run_job(&what, form, job)));
             return;
         }
         self.status.set_text(&format!("{what}…"));
@@ -2227,6 +2238,12 @@ impl CalendarWin {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                 r => {
+                    if let Some(form) = &form {
+                        form.set_sensitive(true);
+                        if matches!(r, Ok(Ok(_))) && me.editor.child().as_ref() == Some(form) {
+                            dismiss_editor(&me.editor);
+                        }
+                    }
                     me.reload();
                     if let Some(g) = me.gui() { g.refresh_invitations(); }
                     match r {
@@ -2431,13 +2448,13 @@ impl CalendarWin {
                 } else {
                     "This deletes the imported appointment from Microsoft 365 on all devices. The original meeting and your response stay unchanged."
                 };
+                let detail = format!("{detail} Exchange may delete newer changes to the copy.");
                 let ask = gtk::AlertDialog::builder().message(format!("Remove the imported copy of “{title}”?"))
                     .detail(detail).buttons(["Cancel", "Remove Imported Copy"]).cancel_button(0).default_button(0).build();
                 let (weak, paths, cal, native, copy) = (weak.clone(), g.paths.clone(), cal.clone(), native.clone(), copy.clone());
                 ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
                     let (Ok(1), Some(me)) = (r, weak.upgrade()) else { return };
-                    dismiss_editor(&me.editor);
-                    me.run("Removing imported copy", move || {
+                    me.run_edit("Removing imported copy", move || {
                         thurn_core::send::block_on(graph_calendar::remove_imported_copy(&acct, &paths, &cal, &native, &copy))
                             .map(|_| "Removed imported copy".to_owned()).map_err(|e| format!("{e:#}"))
                     });
@@ -2857,6 +2874,10 @@ impl CalendarWin {
             glib::Propagation::Proceed
         });
         b.add_controller(keys);
+        let overwrite = gtk::CheckButton::with_label("Overwrite the server version even if it has changed");
+        overwrite.set_visible(!readonly && existing.as_ref().is_some_and(|(o, _)|
+            self.calendar(o.calendar).as_ref().is_some_and(graph_calendar::is_graph)));
+        b.append(&overwrite);
         b.append(&buttons);
         if readonly {
             for w in [title.upcast_ref::<gtk::Widget>(), location.upcast_ref(), grid.upcast_ref(), notes.upcast_ref(), people_box.upcast_ref()] {
@@ -2913,7 +2934,7 @@ impl CalendarWin {
                 })
             }
         };
-        let (w, p2, ex, paths) = (Rc::downgrade(self), panel.clone(), existing.clone(), g.paths.clone());
+        let (w, ex, paths) = (Rc::downgrade(self), existing.clone(), g.paths.clone());
         let cfg = g.cfg().as_ref().clone();
         let (inv_e, from_e, ids2) = (invitees.clone(), from_dd.clone(), ids.clone());
         let save_it = Rc::new(move || {
@@ -2933,8 +2954,10 @@ impl CalendarWin {
             };
             let asks = people.as_ref().is_some_and(|(_, _, l)| !l.is_empty());
             let go = {
-                let (me, edit, people, picker, ex, cfg, paths, p2) = (me.clone(), edit.clone(), people.clone(), picker.clone(), ex.clone(), cfg.clone(), paths.clone(), p2.clone());
-                move |send: bool| save_event(&me, edit, people, send, &picker, ex, &cfg, &paths, &p2)
+                let (me, edit, people, picker, ex, cfg, paths) = (me.clone(), edit.clone(), people.clone(), picker.clone(), ex.clone(), cfg.clone(), paths.clone());
+                let mut ex = ex;
+                if let Some((obj, _)) = &mut ex { obj.graph.overwrite = overwrite.is_active(); }
+                move |send: bool| save_event(&me, edit, people, send, &picker, ex, &cfg, &paths)
             };
             if !asks {
                 return go(false);
@@ -2957,13 +2980,13 @@ impl CalendarWin {
         save.connect_clicked(move |_| s2());
         let s2 = save_it.clone();
         title.connect_activate(move |_| s2());
-        let (w, p2, ex) = (Rc::downgrade(self), panel.clone(), existing);
+        let (w, ex) = (Rc::downgrade(self), existing);
         let (cfg, paths) = (g.pim_config(), g.paths.clone());
         delete.connect_clicked(move |_| {
-            let (Some(me), Some((obj, occ))) = (w.upgrade(), ex.clone()) else { return };
+            let (Some(me), Some((mut obj, occ))) = (w.upgrade(), ex.clone()) else { return };
             let Some(calendar) = me.calendar(obj.calendar) else { return };
             let Ok(acct) = cfg.pim_account(&calendar.account) else { return };
-            dismiss_editor(&p2);
+            let exchange = graph_calendar::is_graph(&calendar);
             let notify = !invited_me && had_people && !occ.recurring;
             let buttons: Vec<&str> = if occ.recurring {
                 vec!["Cancel", "Only This Event", "This and Following", "All Events"]
@@ -2974,7 +2997,9 @@ impl CalendarWin {
             };
             let ask = gtk::AlertDialog::builder()
                 .message(format!("Delete {}?", occ.summary))
-                .detail(if occ.recurring {
+                .detail(if exchange {
+                    "Exchange may delete a newer version, including any changes made since you opened this event."
+                } else if occ.recurring {
                     "It repeats: delete only this time, this and the following times, or every time?"
                 } else if notify {
                     "It is deleted from the calendar. Notify sends the invitees a cancellation."
@@ -2993,8 +3018,9 @@ impl CalendarWin {
                 let (one, tell) = match (r, occ.recurring) {
                     (Ok(1), true) => (true, false),
                     (Ok(2), true) => {
+                        obj.graph.overwrite = exchange;
                         let name = occ.summary.clone();
-                        me.run("Deleting", move || {
+                        me.run_edit("Deleting", move || {
                             thurn_core::send::block_on(cal::end_series(&acct, &paths, &calendar, &obj, &occ)).map(|_| format!("Deleted {name} from this time on")).map_err(|e| format!("{e:#}"))
                         });
                         return;
@@ -3003,11 +3029,13 @@ impl CalendarWin {
                     (Ok(2), false) if notify => (false, true),
                     _ => return,
                 };
+                obj.graph.overwrite = exchange;
                 let name = occ.summary.clone();
                 let cfg2 = cfg.clone();
-                me.run("Deleting", move || {
+                me.run_edit("Deleting", move || {
                     if tell {
                         thurn_core::send::block_on(invite::send_invitations(&cfg2, &paths, &calendar, &obj, &obj.ical, &occ.uid, "CANCEL", &[])).map_err(|e| format!("Not deleted: {e:#}"))?;
+                        if exchange { return Ok(format!("Canceled {name}")); }
                     }
                     let r = if one {
                         thurn_core::send::block_on(cal::delete_one(&acct, &paths, &calendar, &obj, &occ))
@@ -3056,7 +3084,6 @@ fn save_event(
     ex: Option<(Object, Occurrence)>,
     cfg: &Config,
     paths: &thurn_core::Paths,
-    p2: &gtk::ScrolledWindow,
 ) {
     let chosen = picker.selected().and_then(|id| me.calendar(id));
     let calendar = match &ex {
@@ -3065,11 +3092,10 @@ fn save_event(
     };
     let Some(calendar) = calendar else { return };
     let Ok(acct) = cfg.pim_account(&calendar.account) else { return };
-    dismiss_editor(p2);
     let (paths, name) = (paths.clone(), edit.summary.clone());
     let cfg2 = cfg.clone();
     // Moving a recurring event transfers the entire series.
-    if let (Some((obj, occ)), Some(to)) = (ex.clone(), chosen)
+    if let (Some((mut obj, occ)), Some(to)) = (ex.clone(), chosen)
         && to.id != obj.calendar
     {
         let Ok(to_acct) = cfg.pim_account(&to.account) else { return };
@@ -3078,10 +3104,12 @@ fn save_event(
             cal::anchor_series_edit(&obj, &occ, &mut series);
         }
         let to_name = to.name.clone();
-        let warn = occ.meeting && (thurn_core::graph_calendar::is_graph(&calendar) || thurn_core::graph_calendar::is_graph(&to));
+        let exchange = graph_calendar::is_graph(&calendar);
+        let warn = exchange || occ.meeting && graph_calendar::is_graph(&to);
+        obj.graph.overwrite = exchange;
         let go = {
             let me = me.clone();
-            move || me.run("Moving", move || {
+            move || me.run_edit("Moving", move || {
                 let url = thurn_core::send::block_on(cal::move_to(&acct, &to_acct, &paths, &calendar, &to, &obj, &occ.uid, Some(&series))).map_err(|e| format!("{e:#}"))?;
                 then_people(&cfg2, &paths, &to, &url, &people, send, format!("Moved {name} to {to_name}"))
             })
@@ -3089,8 +3117,12 @@ fn save_event(
         if warn {
             // Recreate the event in the target calendar because Graph cannot move it directly.
             let ask = gtk::AlertDialog::builder()
-                .message("Move this meeting?")
-                .detail("Moving this Microsoft 365 meeting creates a copy and deletes the original. The copy will no longer receive updates from the organizer.")
+                .message("Move this event?")
+                .detail(if exchange {
+                    "Exchange may delete newer changes to the original. The copy will no longer receive updates from the organizer."
+                } else {
+                    "The meeting will be copied and the original deleted. The copy will no longer receive updates from the organizer."
+                })
                 .buttons(["Cancel", "Move Anyway"])
                 .cancel_button(0)
                 .default_button(0)
@@ -3106,11 +3138,14 @@ fn save_event(
         return;
     }
     match ex.clone() {
-        None => me.run("Saving", move || {
-            let url = thurn_core::send::block_on(cal::create(&acct, &paths, &calendar, &edit)).map_err(|e| format!("{e:#}"))?;
-            then_people(&cfg2, &paths, &calendar, &url, &people, send, format!("Added {name}"))
-        }),
-        Some((obj, occ)) if !occ.recurring => me.run("Saving", move || {
+        None => {
+            dismiss_editor(&me.editor);
+            me.run("Saving", move || {
+                let url = thurn_core::send::block_on(cal::create(&acct, &paths, &calendar, &edit)).map_err(|e| format!("{e:#}"))?;
+                then_people(&cfg2, &paths, &calendar, &url, &people, send, format!("Added {name}"))
+            })
+        }
+        Some((obj, occ)) if !occ.recurring => me.run_edit("Saving", move || {
             thurn_core::send::block_on(cal::update(&acct, &paths, &calendar, &obj, &occ.uid, &edit)).map_err(|e| format!("{e:#}"))?;
             then_people(&cfg2, &paths, &calendar, &obj.url, &people, send, format!("Saved {name}"))
         }),
@@ -3126,11 +3161,11 @@ fn save_event(
             ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
                 let Some(me) = w.upgrade() else { return };
                 match r {
-                    Ok(1) => me.run("Saving", move || {
+                    Ok(1) => me.run_edit("Saving", move || {
                         thurn_core::send::block_on(cal::update_one(&acct, &paths, &calendar, &obj, &occ, &edit)).map_err(|e| format!("{e:#}"))?;
                         then_people(&cfg2, &paths, &calendar, &obj.url, &people, send, format!("Saved {name} (this time)"))
                     }),
-                    Ok(2) => me.run("Saving", move || {
+                    Ok(2) => me.run_edit("Saving", move || {
                         thurn_core::send::block_on(cal::update_following(&acct, &paths, &calendar, &obj, &occ, &edit)).map_err(|e| format!("{e:#}"))?;
                         Ok(format!("Saved {name} (from this time on)"))
                     }),
@@ -3139,7 +3174,7 @@ fn save_event(
                         let mut series = edit.clone();
                         cal::anchor_series_edit(&obj, &occ, &mut series);
                         let uid = occ.uid.clone();
-                        me.run("Saving", move || {
+                        me.run_edit("Saving", move || {
                             thurn_core::send::block_on(cal::update(&acct, &paths, &calendar, &obj, &uid, &series)).map_err(|e| format!("{e:#}"))?;
                             then_people(&cfg2, &paths, &calendar, &obj.url, &people, send, format!("Saved {name} (every time)"))
                         })
@@ -3160,9 +3195,7 @@ fn then_people(cfg: &Config, paths: &thurn_core::Paths, c: &Calendar, url: &str,
         let store = thurn_core::store::Store::open(paths)?;
         let o = cal::lookup(&store, std::slice::from_ref(c), cal::Lookup::Url(url))?.into_iter().next().context("Saved event not found")?;
         let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
-        let root = thurn_core::send::block_on(invite::organize(cfg, paths, &c, &o, &uid, acct, from, list))?;
-        if send && !list.is_empty() {
-            let sent = thurn_core::send::block_on(invite::send_invitations(cfg, paths, c, &o, &root, &uid, "REQUEST", &[]))?;
+        if let Some(sent) = thurn_core::send::block_on(invite::organize(cfg, paths, c, &o, &uid, acct, from, list, send && !list.is_empty()))? {
             return Ok(format!("{done}; {sent}"));
         }
         Ok(done)
@@ -3872,4 +3905,25 @@ mod time_tests {
             assert_eq!(parse_time(s), want, "{s}");
         }
     }
+}
+
+#[test]
+#[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+fn stale_edit_stays_open_until_saved() -> anyhow::Result<()> {
+    use crate::live::tests::{click_dialog, test_mailboxes, wait};
+    let (_app, g, _db, _, _) = test_mailboxes()?;
+    let calendar = g.calendar_window();
+    wait(|| !calendar.busy.get());
+    let edit = gtk::Entry::builder().text("Unsaved edit").build();
+    calendar.editor.set_child(Some(&edit));
+    calendar.editor.set_visible(true);
+    calendar.run_edit("Saving", || Err(graph_calendar::Conflict::Changed.to_string()));
+    wait(|| !calendar.busy.get());
+    click_dialog("Close");
+    assert!(calendar.editor.is_visible() && edit.is_sensitive());
+    assert_eq!(edit.text(), "Unsaved edit");
+    calendar.run_edit("Saving", || Ok("Saved".into()));
+    wait(|| !calendar.busy.get());
+    assert!(!calendar.editor.is_visible());
+    Ok(())
 }

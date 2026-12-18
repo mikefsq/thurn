@@ -297,11 +297,11 @@ impl Gui {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[track_caller]
-    fn wait(ready: impl Fn() -> bool) {
+    pub(crate) fn wait(ready: impl Fn() -> bool) {
         let start = Instant::now();
         while !ready() {
             assert!(start.elapsed() < Duration::from_secs(10), "GTK update timed out");
@@ -310,7 +310,7 @@ mod tests {
         }
     }
 
-    fn test_mailboxes() -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
+    pub(crate) fn test_mailboxes() -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
         let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
         assert!(home.is_absolute() && home.read_dir()?.next().is_none());
         let paths = Paths::discover()?;
@@ -369,6 +369,17 @@ password="unused"
         g.window.set_focusable(false);
         g.window.set_opacity(0.0);
         Ok((app, g, db, first, second))
+    }
+
+    #[track_caller]
+    pub(crate) fn click_dialog(label: &str) {
+        let button = || gtk::Window::list_toplevels().iter().find_map(|w| {
+            let win = w.downcast_ref::<gtk::Window>()?;
+            if !win.is_visible() || win.transient_for().is_none() || !win.is_modal() { return None; }
+            crate::local_pim_test::find(w, &|b: &gtk::Button| b.label().is_some_and(|l| l.trim_start_matches('_') == label))
+        });
+        wait(|| button().is_some());
+        button().unwrap().emit_clicked();
     }
 
     #[test]

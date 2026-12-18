@@ -191,6 +191,16 @@ impl Gui {
             );
             return;
         }
+        let book = self.abook.borrow().clone();
+        if let Some(book) = book.filter(|b| b.dirty()) {
+            book.window.present();
+            let gui = book.gui();
+            book.leave_form(move |book| {
+                book.window.close();
+                if let Some(g) = gui { g.request_quit(); }
+            });
+            return;
+        }
         self.flush_sends(true);
         if self.composers.borrow().iter().any(|c| c.busy()) {
             self.quit_after_compose.set(true);

@@ -9,7 +9,8 @@ use crate::{
     sync::{self, Ctx, Event, Kick, Remote},
 };
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Method, Url};
+use crate::graph_contacts::Operation;
+use reqwest::Url;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -51,7 +52,7 @@ pub(crate) async fn test(acct: &Account, paths: &Paths) -> Result<()> {
     Graph::for_mail(acct, paths)
         .await?
         .call(
-            Method::GET,
+            Operation::Get,
             endpoint(&["mailFolders", "inbox"])?.as_str(),
             None,
             None,
@@ -71,7 +72,7 @@ async fn discover(g: &Graph) -> Result<Vec<Folder>> {
     for &(well_known, role) in ROLES {
         let mut url = endpoint(&["mailFolders", well_known])?;
         url.query_pairs_mut().append_pair("$select", "id");
-        match g.call(Method::GET, url.as_str(), None, None).await {
+        match g.call(Operation::Get, url.as_str(), None, None).await {
             Ok((_, f)) => {
                 roles.insert(required(&f, "id")?.to_owned(), role);
             }
@@ -169,7 +170,7 @@ impl GraphRemote {
         let mut response = self
             .graph
             .request(
-                Method::GET,
+                Operation::Get,
                 endpoint(&["messages", &id, "$value"])?.as_str(),
                 None,
                 None,
@@ -196,7 +197,7 @@ impl GraphRemote {
 
     async fn change(
         &mut self,
-        method: Method,
+        method: Operation,
         parts: &[&str],
         payload: Option<&Value>,
     ) -> Result<Value> {
@@ -244,7 +245,7 @@ impl Remote for GraphRemote {
         let (fid, mailbox) = self.mailbox(folder)?;
         for &uid in uids {
             self.change(
-                Method::PATCH,
+                Operation::Patch,
                 &["mailFolders", &mailbox, "messages", &self.rid(fid, uid)?],
                 Some(&patch),
             )
@@ -267,7 +268,7 @@ impl Remote for GraphRemote {
             url.query_pairs_mut().append_pair("$select", "categories");
             let (_, v) = self
                 .graph
-                .call(Method::GET, url.as_str(), None, None)
+                .call(Operation::Get, url.as_str(), None, None)
                 .await?;
             let mut names: Vec<String> = serde_json::from_value(v["categories"].clone())?;
             names.retain(|n| !rem.contains(n));
@@ -278,7 +279,7 @@ impl Remote for GraphRemote {
             }
             self.graph
                 .call(
-                    Method::PATCH,
+                    Operation::Patch,
                     endpoint(&["mailFolders", &mailbox, "messages", &id])?.as_str(),
                     Some(&json!({"categories":names})),
                     v["@odata.etag"].as_str(),
@@ -291,7 +292,7 @@ impl Remote for GraphRemote {
     async fn move_msg(&mut self, folder: &str, uid: u32, to: &str) -> Result<()> {
         let (fid, mailbox) = self.mailbox(folder)?;
         self.change(
-            Method::POST,
+            Operation::Post,
             &[
                 "mailFolders",
                 &mailbox,
@@ -311,7 +312,7 @@ impl Remote for GraphRemote {
         let mut url = endpoint(&["mailFolders", &mailbox, "messages", &id])?;
         url.query_pairs_mut()
             .append_pair("$select", "parentFolderId");
-        let current = match self.graph.call(Method::GET, url.as_str(), None, None).await {
+        let current = match self.graph.call(Operation::Get, url.as_str(), None, None).await {
             Ok((_, m)) => m,
             Err(e) if is_not_found(&e) => return Ok(()),
             Err(e) => return Err(e),
@@ -323,7 +324,7 @@ impl Remote for GraphRemote {
         match self
             .graph
             .call(
-                Method::POST,
+                Operation::Post,
                 endpoint(&["messages", &id, "permanentDelete"])?.as_str(),
                 None,
                 current["@odata.etag"].as_str(),
@@ -350,7 +351,7 @@ impl Remote for GraphRemote {
         };
         self.graph
             .call(
-                Method::POST,
+                Operation::Post,
                 url.as_str(),
                 Some(&json!({"displayName":name})),
                 None,
@@ -360,7 +361,7 @@ impl Remote for GraphRemote {
     }
     async fn rename_folder(&mut self, folder: &str, name: &str, _: &str) -> Result<()> {
         self.change(
-            Method::PATCH,
+            Operation::Patch,
             &["mailFolders", &self.mailbox(folder)?.1],
             Some(&json!({"displayName":name})),
         )
@@ -369,7 +370,7 @@ impl Remote for GraphRemote {
     }
     async fn delete_folder(&mut self, folder: &str) -> Result<()> {
         self.change(
-            Method::DELETE,
+            Operation::Delete,
             &["mailFolders", &self.mailbox(folder)?.1],
             None,
         )
@@ -384,7 +385,7 @@ impl Remote for GraphRemote {
         let mime = base64::engine::general_purpose::STANDARD.encode(raw);
         self.graph
             .call_raw(
-                Method::POST,
+                Operation::Post,
                 url.as_str(),
                 Some(("text/plain", mime.into_bytes())),
                 None,
@@ -547,7 +548,7 @@ async fn add_extended(graph: &Graph, entries: &mut [Value]) -> Result<()> {
         }
         let batch = format!("{}/$batch", root.trim_end_matches('/'));
         let (_, reply) = graph
-            .call(Method::POST, &batch, Some(&json!({ "requests": requests })), None)
+            .call(Operation::ReadPost, &batch, Some(&json!({ "requests": requests })), None)
             .await?;
         for r in reply["responses"].as_array().into_iter().flatten() {
             let Some(i) = r["id"].as_str().and_then(|s| s.parse::<usize>().ok()) else { continue };
@@ -564,7 +565,7 @@ async fn add_extended(graph: &Graph, entries: &mut [Value]) -> Result<()> {
         }
         // Retry throttled or missing sub-requests individually, which honors Retry-After.
         for (i, url) in urls {
-            match graph.call(Method::GET, url.as_str(), None, None).await {
+            match graph.call(Operation::Get, url.as_str(), None, None).await {
                 Ok((_, v)) => entries[i]["singleValueExtendedProperties"] = v["singleValueExtendedProperties"].clone(),
                 Err(e) if is_not_found(&e) => {}
                 Err(e) => return Err(e),
@@ -705,7 +706,7 @@ async fn sync_folder(
                     .append_pair("$expand", EXTENDED);
                 match remote
                     .graph
-                    .call(Method::GET, url.as_str(), None, None)
+                    .call(Operation::Get, url.as_str(), None, None)
                     .await
                 {
                     Ok((_, m)) => {

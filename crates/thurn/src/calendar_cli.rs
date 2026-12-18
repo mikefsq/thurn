@@ -54,9 +54,9 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         Some("new-calendar") => parse_args(tail, &["color"], &[], 2)?,
         Some("agenda") => parse_args(tail, &["tz"], &["alerts"], 2)?,
         Some("add") => parse_args(tail, &["alert", "calendar", "location", "repeat", "tz"], &["all-day"], 3)?,
-        Some("edit") => parse_args(tail, &["title", "location", "alert", "following"], &[], 1)?,
-        Some("move") => parse_args(tail, &["to"], &[], 1)?,
-        Some("delete") => parse_args(tail, &["on", "following"], &[], 1)?,
+        Some("edit") => parse_args(tail, &["title", "location", "alert", "on", "following"], &["overwrite"], 1)?,
+        Some("move") => parse_args(tail, &["to"], &["overwrite"], 1)?,
+        Some("delete") => parse_args(tail, &["on", "following"], &["overwrite"], 1)?,
         _ => parse_args(tail, &[], &[], 0)?,
     };
     anyhow::ensure!(!(opts.flags.contains_key("on") && opts.flags.contains_key("following")), "choose either --on or --following");
@@ -306,12 +306,13 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         Some("edit") => {
             // Calendar edits target the series unless an occurrence is explicitly selected.
             let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
-            let (object, calendar) = crate::invite_cli::event(cfg, paths, title)?;
+            let (mut object, calendar) = crate::invite_cli::event(cfg, paths, title)?;
+            object.graph.overwrite = opts.has("overwrite");
             let (o, cal) = (&object, &calendar);
             let uid = o.ical.children_named("VEVENT").find(|ev| ev.text("SUMMARY").eq_ignore_ascii_case(title))
                 .context("event not found")?.text("UID");
             let master = calendar::series_master(o, &uid, Tz::LOCAL).context("event has no start")?;
-            let occ = if let Some(day) = opts.get("following") {
+            let occ = if let Some(day) = opts.get("following").or_else(|| opts.get("on")) {
                 let (start, end) = calendar::day_bounds(Tz::LOCAL, parse_time(&day)?.date())?;
                 calendar::occurrences(std::slice::from_ref(o), start, end).into_iter()
                     .find(|x| x.recurring && x.uid == uid).ok_or_else(|| anyhow!("{title:?} doesn't repeat on {day}"))?
@@ -336,6 +337,11 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
                 },
                 ..Default::default()
             };
+            if let Some(day) = opts.get("on") {
+                block_on(calendar::update_one(&cfg.pim_account(&cal.account)?, paths, cal, o, &occ, &e))?;
+                println!("saved {} on {day}", e.summary);
+                return Ok(());
+            }
             if let Some(day) = opts.get("following") {
                 block_on(calendar::update_following(&cfg.pim_account(&cal.account)?, paths, cal, o, &occ, &e))?;
                 println!("saved {} from {day} on", e.summary);
@@ -348,7 +354,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         Some("move") => {
             let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
             let to = pick(cfg, paths, Some(&opts.get("to").ok_or_else(|| anyhow!("--to CALENDAR"))?))?;
-            let (o, from) = crate::invite_cli::event(cfg, paths, title)?;
+            let (mut o, from) = crate::invite_cli::event(cfg, paths, title)?;
+            o.graph.overwrite = opts.has("overwrite");
             let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
             block_on(calendar::move_to(&cfg.pim_account(&from.account)?, &cfg.pim_account(&to.account)?, paths, &from, &to, &o, &uid, None))?;
             println!("moved {title} to {}", to.name);
@@ -356,7 +363,8 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
         }
         Some("delete") => {
             let title = p.first().ok_or_else(|| anyhow!("{}", crate::USAGE))?;
-            let (o, cal) = crate::invite_cli::event(cfg, paths, title)?;
+            let (mut o, cal) = crate::invite_cli::event(cfg, paths, title)?;
+            o.graph.overwrite = opts.has("overwrite");
             if cal.readonly {
                 bail!("{} is read only", cal.name);
             }

@@ -10,6 +10,15 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendState { Editing, Confirming, Unlocking, Queued, Submitting }
+
+#[cfg(test)]
+thread_local! {
+    static UNLOCK: RefCell<Option<std::sync::mpsc::Receiver<Result<(), String>>>> = const { RefCell::new(None) };
+    static SUBMIT: RefCell<Option<std::sync::mpsc::Receiver<Result<String, String>>>> = const { RefCell::new(None) };
+}
+
 pub struct Compose {
     window: gtk::Window,
     send_button: gtk::Button,
@@ -39,8 +48,7 @@ pub struct Compose {
     message: gtk::Label,
     toggle: gtk::Button,
     pristine: RefCell<String>,
-    submitting: Cell<bool>,
-    confirming_close: Cell<bool>,
+    state: Cell<SendState>,
     /// Address suggestions for To, Cc and Bcc.
     completion: Rc<crate::complete::AddressCompletion>,
 }
@@ -256,7 +264,7 @@ impl Compose {
             message,
             toggle,
             pristine: RefCell::new(String::new()),
-            submitting: Cell::new(false), confirming_close: Cell::new(false),
+            state: Cell::new(SendState::Editing),
             completion,
         });
         c.richen_signature();
@@ -401,12 +409,17 @@ impl Compose {
         let w = Rc::downgrade(&c);
         c.window.connect_close_request(move |win| {
             let Some(c) = w.upgrade() else { return glib::Propagation::Proceed };
-            if c.busy() { return glib::Propagation::Stop; }
+            if c.state.get() != SendState::Editing {
+                if c.state.get() == SendState::Unlocking {
+                    c.say("Waiting for GnuPG. Cancel in the passphrase window to keep editing.", false);
+                }
+                return glib::Propagation::Stop;
+            }
             if c.pristine.borrow().is_empty() || !c.modified() {
                 c.forget();
                 return glib::Propagation::Proceed;
             }
-            if c.confirming_close.replace(true) { return glib::Propagation::Stop; }
+            c.state.set(SendState::Confirming);
             let ask = gtk::AlertDialog::builder()
                 .message("Discard this message?")
                 .detail("This draft is unsaved.")
@@ -417,7 +430,7 @@ impl Compose {
             let w2 = Rc::downgrade(&c);
             ask.choose(Some(win), gio::Cancellable::NONE, move |res| {
                 let Some(c) = w2.upgrade() else { return };
-                c.confirming_close.set(false);
+                c.state.set(SendState::Editing);
                 let gui = c.gui.upgrade();
                 match res {
                     Ok(1) => c.postpone(),
@@ -425,11 +438,7 @@ impl Compose {
                         c.done();
                         if let Some(g) = gui && g.quit_after_compose.replace(false) { g.request_quit(); }
                     }
-                    _ => if let Some(g) = gui {
-                        g.quit_after_compose.set(false);
-                        g.restart_requested.set(false);
-                        g.archive_request.take();
-                    }
+                    _ => c.edit_again(),
                 }
             });
             glib::Propagation::Stop
@@ -732,71 +741,75 @@ impl Compose {
 
 
 
-    fn send(self: &Rc<Self>) {
-        self.send_checked(false);
+    fn edit_again(&self) {
+        self.state.set(SendState::Editing);
+        self.window.set_sensitive(true);
+        self.window.present();
+        if let Some(g) = self.gui.upgrade() {
+            g.quit_after_compose.set(false);
+            g.restart_requested.set(false);
+            g.archive_request.take();
+        }
     }
 
-    /// Skip the attachment-reminder prompt only after the user confirms.
-    fn send_checked(self: &Rc<Self>, attach_ok: bool) {
+    fn send(self: &Rc<Self>) {
+        if self.state.get() != SendState::Editing { return; }
         let d = self.collect();
         if let Err(e) = d.check() {
-            self.say(&format!("Cannot send: {e:#}"), true);
-            return;
+            return self.say(&format!("Cannot send: {e:#}"), true);
         }
-        if !attach_ok && let Some(word) = d.forgotten_attachment() {
-            let ask = gtk::AlertDialog::builder()
-                .message("Send without an attachment?")
-                .detail(format!("Your message says “{word}”, but nothing is attached."))
-                .buttons(["Attach…", "Send Anyway"])
-                .cancel_button(0)
-                .default_button(0)
-                .modal(true)
-                .build();
-            let w = Rc::downgrade(self);
-            ask.choose(Some(&self.window), None::<&gio::Cancellable>, move |r| {
-                let Some(c) = w.upgrade() else { return };
-                match r {
-                    Ok(1) => c.send_checked(true),
-                    _ => c.pick_files(),
-                }
-            });
-            return;
-        }
-        let Some(g) = self.gui.upgrade() else { return };
-        if thurn_core::crypto::needs_unlock(&d.security, &d.from.email) {
-            // GnuPG may wait for a passphrase in another window. Keep that wait off the GTK
-            // thread.
-            self.say("Signing: GnuPG is asking for your passphrase…", false);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (sec, from) = (d.security.clone(), d.from.email.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(thurn_core::crypto::unlock(&sec, &from).map_err(|e| format!("{e:#}")));
-            });
-            let w = Rc::downgrade(self);
-            glib::timeout_add_local(std::time::Duration::from_millis(200), move || match rx.try_recv() {
-                Ok(res) => {
-                    if let Some(c) = w.upgrade() {
-                        match res {
-                            Ok(()) => c.finish_send(c.collect()),
-                            Err(e) => c.say(&e, true),
-                        }
-                    }
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(_) => glib::ControlFlow::Break,
-            });
-            return;
-        }
-        let _ = g;
-        self.finish_send(d);
+        let Some(word) = d.forgotten_attachment() else { return self.unlock_then_queue(d) };
+        self.state.set(SendState::Confirming);
+        let ask = gtk::AlertDialog::builder()
+            .message("Send without an attachment?")
+            .detail(format!("Your message says “{word}”, but nothing is attached."))
+            .buttons(["Cancel", "Attach…", "Send Anyway"])
+            .cancel_button(0).default_button(1).modal(true).build();
+        let c = self.clone();
+        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |r| match r {
+            Ok(2) => c.unlock_then_queue(d),
+            Ok(1) => { c.edit_again(); c.pick_files(); }
+            _ => c.edit_again(),
+        });
     }
 
-    fn finish_send(self: &Rc<Self>, d: Draft) {
+    // Keep the validated snapshot through both asynchronous steps. Even a
+    // pending clipboard or file picker callback must not change what is sent.
+    fn unlock_then_queue(self: &Rc<Self>, d: Draft) {
+        self.window.set_sensitive(false);
+        #[cfg(test)]
+        let fake = UNLOCK.take();
+        let unlock = thurn_core::crypto::needs_unlock(&d.security, &d.from.email);
+        #[cfg(test)]
+        let unlock = unlock || fake.is_some();
+        if !unlock {
+            return self.enqueue(d);
+        }
+        self.state.set(SendState::Unlocking);
+        self.say("Signing: GnuPG is asking for your passphrase…", false);
+        let c = self.clone();
+        glib::spawn_future_local(async move {
+            let (sec, from) = (d.security.clone(), d.from.email.clone());
+            let result = gio::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(rx) = fake { return rx.recv().ok(); }
+                Some(thurn_core::crypto::unlock(&sec, &from).map_err(|e| format!("{e:#}")))
+            }).await.ok().flatten();
+            let error = match result {
+                Some(Ok(())) => return c.enqueue(d),
+                Some(Err(e)) => e,
+                None => "Signing stopped before it finished.".to_owned(),
+            };
+            c.edit_again();
+            c.say(&error, true);
+        });
+    }
+
+    fn enqueue(self: &Rc<Self>, d: Draft) {
         let Some(g) = self.gui.upgrade() else { return };
-        // Hide the editor until submission finishes so Undo can restore the original draft.
-        g.queue_send(d, self.clone());
+        self.state.set(SendState::Queued);
         self.window.set_visible(false);
+        if !g.queue_send(d, self.clone()) { log::error!("Composer already has a pending send"); }
     }
 
     /// Tests: put a picture in the text and build the message.
@@ -813,7 +826,7 @@ impl Compose {
 
     /// Restore the hidden editor when a pending send is undone.
     pub fn reopen(&self) {
-        self.window.present();
+        self.edit_again();
         self.say("Not sent. Change what you like and send again.", false);
     }
 
@@ -831,6 +844,7 @@ impl Compose {
 
     /// Send Later…: a few usual times, or a day and time of your own.
     fn send_later_dialog(self: &Rc<Self>) {
+        if self.state.get() != SendState::Editing { return; }
         use jiff::{Timestamp, ToSpan, civil::Weekday};
         use thurn_core::calendar::Tz;
         let dlg = gtk::Window::builder().title("Send Later").transient_for(&self.window).modal(true).resizable(false).build();
@@ -930,6 +944,7 @@ impl Compose {
 
     /// Keep the message in Drafts, to be sent at `at`.
     fn schedule(self: &Rc<Self>, at: i64) {
+        if self.state.get() != SendState::Editing { return; }
         let mut d = self.collect();
         if let Err(e) = d.check() {
             self.say(&format!("Cannot send it later: {e:#}"), true);
@@ -941,6 +956,7 @@ impl Compose {
 
     /// Create Templates if necessary and keep the draft open after saving a template.
     fn save_template(self: &Rc<Self>) {
+        if self.state.get() != SendState::Editing { return; }
         let Some(g) = self.gui.upgrade() else { return };
         let d = self.collect();
         match thurn_core::send::save_template(&g.store, &d) {
@@ -983,23 +999,27 @@ impl Compose {
     }
 
     fn postpone(self: &Rc<Self>) {
+        if self.state.get() != SendState::Editing { return; }
         self.submit(self.collect(), thurn_core::send::ComposeAction::Save);
     }
 
-    pub fn busy(&self) -> bool { self.submitting.get() }
+    pub fn busy(&self) -> bool { matches!(self.state.get(), SendState::Unlocking | SendState::Submitting) }
 
     pub fn submit(self: &Rc<Self>, draft: Draft, action: thurn_core::send::ComposeAction) {
         let Some(g) = self.gui.upgrade() else { return };
-        if matches!(action, thurn_core::send::ComposeAction::Send) && !g.connectivity.network.online() {
-            g.quit_after_compose.set(false);
-            g.restart_requested.set(false);
-            self.window.present();
+        let sending = matches!(action, thurn_core::send::ComposeAction::Send);
+        if self.state.get() != (if sending { SendState::Queued } else { SendState::Editing }) { return; }
+        if sending && !g.connectivity.network.online() {
+            self.edit_again();
             self.say("Offline · Save this draft or use Send Later", false);
             return;
         }
-        if self.submitting.replace(true) { return; }
+        self.state.set(SendState::Submitting);
         self.window.set_sensitive(false);
         self.say("Working…", false);
+        #[cfg(test)]
+        let result = SUBMIT.take().unwrap_or_else(|| g.engine.compose(draft, action));
+        #[cfg(not(test))]
         let result = g.engine.compose(draft, action);
         let editor = self.clone();
         glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
@@ -1008,18 +1028,15 @@ impl Compose {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                 Err(_) => Err("The mail engine stopped before confirming the operation.".into()),
             };
-            editor.submitting.set(false);
-            editor.window.set_sensitive(true);
             match outcome {
                 Ok(message) => {
+                    editor.state.set(SendState::Editing);
                     g.set_status(&message, false);
                     editor.done();
                     if g.quit_after_compose.replace(false) { g.request_quit(); }
                 }
                 Err(error) => {
-                    g.quit_after_compose.set(false);
-                    g.restart_requested.set(false);
-                    editor.window.present();
+                    editor.edit_again();
                     editor.say(&error, true);
                     g.set_status(&error, true);
                 }
@@ -1265,4 +1282,73 @@ pub fn demo_quote(gui: &Rc<Gui>) {
             }
         });
     }
+}
+
+#[test]
+#[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
+    use crate::live::tests::{click_dialog, test_mailboxes, wait};
+    use std::sync::mpsc::channel;
+    let (_app, g, _db, _, _) = test_mailboxes()?;
+    g.open_mailto("mailto:test@example.org?subject=Original");
+    let c = g.composers.borrow().last().unwrap().clone();
+    let (tx, rx) = channel();
+    UNLOCK.set(Some(rx));
+    c.send();
+    assert_eq!(c.state.get(), SendState::Unlocking);
+    c.send_button.emit_clicked();
+    c.send();
+    c.postpone();
+    c.close();
+    assert!(c.busy() && !c.window.is_sensitive());
+    c.to.set_text("other@example.org");
+    tx.send(Ok(()))?;
+    wait(|| c.state.get() == SendState::Queued);
+    assert_eq!(g.pending.borrow()[0].draft.to[0].email, "test@example.org");
+    assert!(!g.queue_send(c.collect(), c.clone()));
+    assert_eq!(g.pending.borrow().len(), 1);
+    g.undo_send();
+    assert!(c.window.is_visible() && c.window.is_sensitive());
+
+    for cancel in [true, false] {
+        let (tx, rx) = channel();
+        UNLOCK.set(Some(rx));
+        c.send();
+        g.request_quit();
+        assert!(g.quit_after_compose.get());
+        if cancel { tx.send(Err("Canceled".into()))?; }
+        drop(tx);
+        wait(|| c.state.get() == SendState::Editing);
+        assert!(c.message.text().contains(if cancel { "Canceled" } else { "stopped" }));
+        assert!(!g.quit_after_compose.get() && g.pending.borrow().is_empty());
+    }
+
+    c.editor.view.buffer().set_text("See the attached file.");
+    c.send();
+    c.send();
+    assert_eq!(c.state.get(), SendState::Confirming);
+    click_dialog("Cancel");
+    wait(|| c.state.get() == SendState::Editing);
+    c.send();
+    click_dialog("Send Anyway");
+    wait(|| c.state.get() == SendState::Queued);
+    g.connectivity.network.set_online(false);
+    g.flush_sends(true);
+    assert_eq!(c.state.get(), SendState::Editing);
+    assert!(c.window.is_visible() && c.window.is_sensitive());
+
+    c.editor.view.buffer().set_text("Hello");
+    g.connectivity.network.set_online(true);
+    for save in [false, true] {
+        let (tx, rx) = channel();
+        SUBMIT.set(Some(rx));
+        if save { c.postpone() } else { c.send(); g.flush_sends(true); }
+        assert_eq!(c.state.get(), SendState::Submitting);
+        c.send();
+        if save { tx.send(Err("Failed".into()))?; }
+        drop(tx);
+        wait(|| c.state.get() == SendState::Editing);
+        assert!(g.pending.borrow().is_empty() && c.window.is_sensitive());
+    }
+    Ok(())
 }

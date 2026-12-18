@@ -139,11 +139,13 @@ Calendars and tasks
   thurn-cli calendar add TITLE START [END] [--all-day] [--alert MIN] [--repeat daily|weekly|monthly|yearly|RULE]
     [--calendar NAME] [--location L] [--tz America/New_York]
     Quote dates with spaces, such as "2026-12-03 14:00". Times default to the local time zone.
-  thurn-cli calendar edit TITLE [--title NEW] [--location L] [--alert MIN|none] [--following DATE]
-    Edit the series or only occurrences from DATE onward.
-  thurn-cli calendar move TITLE --to CALENDAR  Move the event and all its occurrences
-  thurn-cli calendar delete TITLE [--on DATE | --following DATE]
+  thurn-cli calendar edit TITLE [--title NEW] [--location L] [--alert MIN|none] [--on DATE | --following DATE] [--overwrite]
+    Edit the series, one occurrence (--on), or this and future occurrences (--following).
+  thurn-cli calendar move TITLE --to CALENDAR [--overwrite]  Move the event and all its occurrences
+  thurn-cli calendar delete TITLE [--on DATE | --following DATE] [--overwrite]
     Delete the series, one occurrence (--on), or this and future occurrences (--following).
+    Exchange may delete newer changes. Use --overwrite to confirm deletion or moving
+    out of Exchange, or to bypass version checks on an edit.
 
 Invitations
   thurn-cli invites                         List invitations received by email

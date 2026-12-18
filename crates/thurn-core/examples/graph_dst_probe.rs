@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
             // Exchange omits cancelled occurrences from its calendar view.
             let graph: BTreeSet<i64> = view.iter().filter(|x| x["seriesMasterId"] == id).filter_map(|x| utc(&x["start"])).collect();
             let root = series_root(e, &view, lo, hi);
-            let obj = Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
+            let obj = Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
             let ours: BTreeSet<i64> = calendar::occurrences(std::slice::from_ref(&obj), Tz::UTC.display(lo), Tz::UTC.display(hi))
                 .iter()
                 .filter(|o| o.start > Tz::UTC.display(lo))

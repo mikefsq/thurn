@@ -365,6 +365,34 @@ impl ContactForm {
         self.note.buffer().set_text(&card.text("NOTE"));
     }
 
+    pub fn display_name(&self) -> String {
+        self.parts.iter().chain([&self.company, &self.nickname]).map(|e| e.text().to_string())
+            .find(|s| !s.trim().is_empty()).unwrap_or_else(|| "this contact".into())
+    }
+
+    /// Preserve even incomplete fields that cannot yet be serialized as a card.
+    pub fn snapshot(&self) -> Vec<String> {
+        let mut fields: Vec<_> = self.parts.iter().chain([&self.nickname, &self.maiden, &self.phonetic_first,
+            &self.phonetic_last, &self.company, &self.department, &self.job, &self.birthday])
+            .map(|e| e.text().to_string()).collect();
+        fields.push(self.company_card.is_active().to_string());
+        let note = self.note.buffer();
+        fields.push(note.text(&note.start_iter(), &note.end_iter(), true).to_string());
+        fields.push(self.photo_data.borrow().as_ref().map(|(bytes, kind)| {
+            format!("{kind}:{:?}", glib::compute_checksum_for_data(glib::ChecksumType::Sha256, bytes))
+        }).unwrap_or_default());
+        for section in &self.sections {
+            let rows = section.rows.borrow();
+            fields.push(rows.len().to_string());
+            for row in rows.iter() {
+                fields.push(row.label.dd.selected().to_string());
+                fields.push(row.label.own.text().to_string());
+                fields.extend(std::iter::once(&row.value).chain(&row.more).map(|e| e.text().to_string()));
+            }
+        }
+        fields
+    }
+
     /// Update only editable properties, preserving the rest of the vCard.
     pub fn store(&self, card: &mut Card) -> Result<(), String> {
         let parts: [String; 5] = std::array::from_fn(|i| self.parts[i].text().trim().to_string());

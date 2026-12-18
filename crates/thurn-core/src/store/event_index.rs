@@ -132,7 +132,7 @@ impl Store {
             "UNION ALL SELECT p.event_id FROM pending_event_index p CROSS JOIN events e ON e.id=p.event_id WHERE e.calendar=?1"
         };
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT id,calendar,url,etag,data FROM events WHERE id IN ({filter} {pending})"
+            "SELECT id,calendar,url,etag,data,graph_versions FROM events WHERE id IN ({filter} {pending})"
         ))?;
         let mut rows = match lookup {
             Lookup::Uid(key) | Lookup::Title(key) | Lookup::Key(key) | Lookup::Url(key) => {
@@ -174,6 +174,7 @@ impl Store {
             };
             if matches {
                 objects.push(Object {
+                    graph: r.versions(),
                     id: r.id,
                     calendar: r.collection,
                     url: r.url,

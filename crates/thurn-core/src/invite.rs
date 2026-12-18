@@ -155,7 +155,7 @@ pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str,
 pub fn parse(text: &str) -> Option<Invite> {
     let root = calendar::parse_ical(text)?;
     let ev = root.children_named("VEVENT").find(|e| e.get("RECURRENCE-ID").is_none()).or_else(|| root.children_named("VEVENT").next())?;
-    let obj = Object { id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
+    let obj = Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
     // Show the first occurrence in the reader's local time.
     let occ = ev.get("DTSTART").and_then(calendar::when).and_then(|w| {
         let start = calendar::in_tz(w, Tz::LOCAL);
@@ -298,10 +298,14 @@ fn set_partstat(root: &mut Component, me: &str, partstat: &str) {
 /// Update attendee status only on components selected by the predicate.
 fn set_partstat_where(root: &mut Component, me: &str, partstat: &str, which: impl Fn(&Component) -> bool) {
     for ev in root.children.iter_mut().filter(|c| c.name == "VEVENT" && which(c)) {
-        for p in ev.props.iter_mut().filter(|p| p.name == "ATTENDEE" && Person::of(p).email.eq_ignore_ascii_case(me)) {
-            p.params.retain(|(k, _)| !k.eq_ignore_ascii_case("PARTSTAT") && !k.eq_ignore_ascii_case("RSVP"));
-            p.params.push(("PARTSTAT".into(), partstat.into()));
-        }
+        set_answer(ev, me, partstat);
+    }
+}
+
+fn set_answer(ev: &mut Component, me: &str, partstat: &str) {
+    for p in ev.props.iter_mut().filter(|p| p.name == "ATTENDEE" && Person::of(p).email.eq_ignore_ascii_case(me)) {
+        p.params.retain(|(k, _)| !k.eq_ignore_ascii_case("PARTSTAT") && !k.eq_ignore_ascii_case("RSVP"));
+        p.params.push(("PARTSTAT".into(), partstat.into()));
     }
 }
 
@@ -368,14 +372,12 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
         }
         validate_events(inv, object)?;
         anyhow::ensure!(current_revision(inv, object, false)?, "This invitation is older than the stored event");
+        keep_personal(object, &mut root, &inv.uid, &me.email, partstat.is_none())?;
     } else {
         anyhow::ensure!(!inv.uid.is_empty() && root.children_named("VEVENT").all(|e| e.text("UID") == inv.uid), "Invalid invitation UID");
     }
     let what = match matched {
         Some((o, c)) if only_times => {
-            if partstat.is_none() {
-                keep_answers(&o.ical, &mut root, &me.email);
-            }
             let mut merged = o.ical.clone();
             for ex in root.children.iter().filter(|e| e.name == "VEVENT") {
                 let k = instance_of(ex);
@@ -387,9 +389,6 @@ async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, mail_account:
         }
         // Apply updates to the calendar that already owns the event.
         Some((o, c)) => {
-            if partstat.is_none() {
-                keep_answers(&o.ical, &mut root, &me.email);
-            }
             let acct = &cfg.pim_account(&c.account)?;
             calendar::put_back(acct, paths, &c, &o, root.clone()).await?;
             format!("updated in {}", c.name)
@@ -439,22 +438,58 @@ pub(crate) fn my_partstat(ev: &Component, me: &str) -> Option<String> {
     ev.all("ATTENDEE").map(Person::of).find(|p| p.email.eq_ignore_ascii_case(me)).map(|p| p.partstat)
 }
 
-/// Preserve prior answers on updates unless the corresponding occurrence moved.
-fn keep_answers(old: &Component, new: &mut Component, me: &str) {
-    for ev in new.children.iter_mut().filter(|e| e.name == "VEVENT") {
-        let k = instance_of(ev);
-        let Some(before) = old.children_named("VEVENT").find(|e| e.text("UID") == ev.text("UID") && instance_of(e) == k) else { continue };
-        let same = |n: &str| before.get(n).map(|p| (&p.value, &p.params)) == ev.get(n).map(|p| (&p.value, &p.params));
-        if !(same("DTSTART") && same("DTEND") && same("DURATION")) {
-            continue;
+/// Compare an exception with its original slot, excluding personal changes.
+/// An organizer's moved or otherwise superseded exception must not reappear.
+fn organizer_fields(mut ev: Component, me: &str) -> Component {
+    ev.children.retain(|c| c.name != "VALARM");
+    ev.props.retain(|p| !p.name.starts_with("X-THURN-"));
+    for p in &mut ev.props {
+        if p.name == "ATTENDEE" && Person::of(p).email.eq_ignore_ascii_case(me) {
+            p.params.retain(|(name, _)| !name.eq_ignore_ascii_case("PARTSTAT") && !name.eq_ignore_ascii_case("RSVP"));
         }
-        if let Some(ps) = my_partstat(before, me).filter(|ps| ps != "NEEDS-ACTION") {
-            for p in ev.props.iter_mut().filter(|p| p.name == "ATTENDEE" && Person::of(p).email.eq_ignore_ascii_case(me)) {
-                p.params.retain(|(k, _)| !k.eq_ignore_ascii_case("PARTSTAT") && !k.eq_ignore_ascii_case("RSVP"));
-                p.params.push(("PARTSTAT".into(), ps.clone()));
+    }
+    ev.props.sort_by(|a, b| a.name.cmp(&b.name).then(a.value.cmp(&b.value)));
+    ev
+}
+
+fn keep_personal(old: &Object, new: &mut Component, uid: &str, me: &str, keep_answer: bool) -> Result<()> {
+    let stored = |k| old.ical.children_named("VEVENT").find(|e| e.text("UID") == uid && instance_of(e) == k);
+    let master = stored(None);
+    // Rebuild personal exceptions against the new master so they also get
+    // its new location, title and duration. Never restore an excluded slot.
+    if let Some(m) = master && let Some(next) = calendar::master_mut(new, uid).cloned()
+        && (next.get("RRULE").is_some() || next.get("RDATE").is_some())
+    {
+        let mut series = Object { ical: Component::new("VCALENDAR"), ..old.clone() };
+        series.ical.children.push(next.clone());
+        for ex in old.ical.children_named("VEVENT").filter(|e| e.text("UID") == uid) {
+            let Some(k) = instance_of(ex) else { continue };
+            if new.children_named("VEVENT").any(|e| instance_of(e) == Some(k)) { continue; }
+            let (_, len) = calendar::span(m).context("Invalid original series")?;
+            if organizer_fields(ex.clone(), me) != organizer_fields(one_time(m, k, len)?, me) { continue; }
+            let at = Tz::UTC.display(Timestamp::from_second(k)?);
+            let end = at.checked_add(SignedDuration::from_secs(1)).context("Invalid occurrence time")?;
+            if calendar::occurrences(std::slice::from_ref(&series), at, end).iter().any(|e| e.instance == Some(k)) {
+                let (_, len) = calendar::span(&next).context("Invalid updated series")?;
+                new.children.push(one_time(&next, k, len)?);
             }
         }
     }
+    for ev in new.children.iter_mut().filter(|e| e.name == "VEVENT" && e.text("UID") == uid) {
+        let before = stored(instance_of(ev));
+        if let Some(personal) = before.or(master) {
+            ev.children.retain(|c| c.name != "VALARM");
+            ev.children.extend(personal.children_named("VALARM").cloned());
+        }
+        let Some(before) = before.filter(|_| keep_answer) else { continue };
+        let same = |n: &str| before.get(n) == ev.get(n);
+        if same("DTSTART") && same("DTEND") && same("DURATION")
+            && let Some(ps) = my_partstat(before, me).filter(|ps| ps != "NEEDS-ACTION")
+        {
+            set_answer(ev, me, &ps);
+        }
+    }
+    Ok(())
 }
 
 /// Send the changed response to the organizer from the originally invited address.
@@ -706,6 +741,7 @@ fn itip(method: &str, root: &Component, events: Vec<Component>) -> Component {
     out.set_raw("PRODID", &[], "-//thurn//calendar//EN");
     out.set_raw("METHOD", &[], method);
     out.children.extend(root.children_named("VTIMEZONE").cloned());
+    debug_assert!(events.iter().all(|e| e.children_named("VALARM").next().is_none()));
     out.children.extend(events);
     out
 }
@@ -906,7 +942,7 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
             return Ok(format!("cancellation sent by Microsoft 365 ({})", c.account));
         }
         let people: Vec<Addr> = ev.all("ATTENDEE").map(Person::of).filter(|p| !p.email.eq_ignore_ascii_case(&from.email)).map(|p| p.addr()).collect();
-        crate::graph_calendar::set_attendees(&acct, paths, o, &people).await?;
+        crate::graph_calendar::write_event(&acct, paths, c, root, Some(o), Some(&people)).await?;
         log_server(paths, &c.account, "REQUEST", o, None, &people.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", "), "Invitations".into());
         return Ok(format!("invitations sent by Microsoft 365 ({}) to {}", c.account, people.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ")));
     }
@@ -945,9 +981,9 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
 }
 
 /// Sets who's invited to one of your events (and which of your addresses
-/// it comes from), saves it, and returns it as stored (for sending).
+/// it comes from), saves it, and optionally sends invitations.
 #[allow(clippy::too_many_arguments)]
-pub async fn organize(cfg: &Config, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, account: &str, from: &Addr, invitees: &[Addr]) -> Result<Component> {
+pub async fn organize(cfg: &Config, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, account: &str, from: &Addr, invitees: &[Addr], send: bool) -> Result<Option<String>> {
     anyhow::ensure!(cfg.account(account)?.is_me(&from.email), "Choose a sending identity on this account");
     let mut root = o.ical.clone();
     for ev in root.children.iter_mut().filter(|e| e.name == "VEVENT" && e.text("UID") == uid) {
@@ -960,8 +996,11 @@ pub async fn organize(cfg: &Config, paths: &Paths, cal: &Calendar, o: &Object, u
             advance_sequence(ev)?;
         }
     }
-    calendar::put_back(&cfg.pim_account(&cal.account)?, paths, cal, o, root.clone()).await?;
-    Ok(root)
+    if !send || !crate::graph_calendar::is_graph(cal) {
+        calendar::put_back(&cfg.pim_account(&cal.account)?, paths, cal, o, root.clone()).await?;
+    }
+    if !send { return Ok(None) }
+    send_invitations(cfg, paths, cal, o, &root, uid, "REQUEST", &[]).await.map(Some)
 }
 
 /// An event's people: (organizer, attendees).
@@ -1147,7 +1186,9 @@ pub async fn accept_counter(cfg: &Config, paths: &Paths, inv: &Invite, calendar:
     target.props.push(start);
     target.props.push(end);
     advance_sequence(target)?;
-    calendar::put_back(&cfg.pim_account(&c.account)?, paths, &c, &o, root.clone()).await?;
+    if !crate::graph_calendar::is_graph(&c) {
+        calendar::put_back(&cfg.pim_account(&c.account)?, paths, &c, &o, root.clone()).await?;
+    }
     let sent = send_invitations(cfg, paths, &c, &o, &root, &inv.uid, "REQUEST", &[]).await?;
     Ok(format!("moved to the proposed time; {sent}"))
 }
@@ -1785,7 +1826,7 @@ mod tests {
         let root = ical::parse(REQ).unwrap();
         // A reply from Bob cannot also set the recipient's status.
         let reply = parse(&REQ.replace("METHOD:REQUEST", "METHOD:REPLY").replace("PARTSTAT=ACCEPTED:mailto:bob", "PARTSTAT=DECLINED:mailto:bob").replace("PARTSTAT=NEEDS-ACTION:mailto:me", "PARTSTAT=DECLINED:mailto:me")).unwrap();
-        let o = Object { id: 1, calendar: 1, url: "e".into(), etag: "1".into(), ical: root };
+        let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "e".into(), etag: "1".into(), ical: root };
         let (root, changed) = reply_update(&o, &reply, "BOB@example.com").unwrap();
         assert_eq!(changed.len(), 1, "{changed:?}");
         let ev = root.children_named("VEVENT").next().unwrap();
@@ -1971,7 +2012,7 @@ mod tests {
         let inv = parse(&moved).unwrap();
         let mut ical = calendar::parse_ical(&master).unwrap();
         ical.children.push(inv.ical.children_named("VEVENT").next().unwrap().clone());
-        let object = Object { id: 1, calendar: 1, url: String::new(), etag: String::new(), ical };
+        let object = Object { graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(), ical };
         let occ = saved_occurrence(&inv, &object, Tz::UTC).unwrap();
         assert_eq!(occ.summary, "Moved");
         assert_eq!(occ.start, inv.start.unwrap());
@@ -1980,7 +2021,7 @@ mod tests {
     #[test]
     fn reply_creates_only_the_senders_occurrence_exception() -> Result<()> {
         let text = REQ.replace("SUMMARY:Board meeting", "RRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Board meeting");
-        let o = Object { id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&text).unwrap() };
+        let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&text).unwrap() };
         let part = REQ.replace("METHOD:REQUEST", "METHOD:REPLY")
             .replace("SUMMARY:", "RECURRENCE-ID:20261217T220000Z\r\nSUMMARY:")
             .replace("PARTSTAT=ACCEPTED:mailto:bob", "PARTSTAT=DECLINED:mailto:bob")
@@ -2072,7 +2113,7 @@ mod tests {
         ev.set_raw("ORGANIZER", &[], "mailto:me@a.example");
         calendar::advance_if_organizer(&mut ev, cfg.account("a")?, &paths)?;
         assert_eq!(sequence(&ev)?, 8);
-        let o = Object { id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:7")).unwrap() };
+        let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:7")).unwrap() };
         assert!(current_revision(&parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:8")).unwrap(), &o, true)?);
         assert!(!current_revision(&parse(REQ).unwrap(), &o, false)?);
         Ok(())
@@ -2165,16 +2206,98 @@ mod tests {
     }
 
     #[test]
+    fn room_change_keeps_local_reminders_and_reply_omits_them() -> Result<()> {
+        let (cfg, paths, store) = two_accounts("personal-reminders");
+        crate::store::local_pim::create_calendar(&paths, "Home", "")?;
+        let cal = calendar::visible_calendars(&store, &cfg)?.remove(0);
+        let request = REQ.replace("me@gmail.example", "me@a.example")
+            .replace("SUMMARY:", "RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:");
+        let mut old = ical::parse(&request.replace("-PT10M", "-P1D")).unwrap();
+        old.remove("METHOD");
+        let master = &old.children[0];
+        let (start, len) = calendar::span(master).unwrap();
+        let slot = |i: i64| calendar::key(start) + i * 7 * 86400;
+        let mut muted = one_time(master, slot(1), len)?;
+        muted.children.clear();
+        let mut moved = one_time(master, slot(2), len)?;
+        moved.children[0].set_raw("TRIGGER", &[], "-PT5M");
+        moved.set_raw("DTSTART", &[], "20261224T210000Z");
+        old.children.extend([muted, moved]);
+        crate::store::local_pim::save_event(&paths, &cal, None, &old)?;
+        let mut updated = ical::parse(&request.replace("-PT10M", "-PT15M").replace("SEQUENCE:0", "SEQUENCE:1")).unwrap();
+        updated.children[0].set_text("LOCATION", "New room");
+        let mut changed = one_time(&updated.children[0], slot(2), len)?;
+        changed.set_raw("DTSTART", &[], "20261224T200000Z");
+        updated.children.push(changed);
+        let apply = |root: &Component| -> Result<Component> {
+            let mut inv = parse(&root.to_string()).unwrap();
+            inv.receiving_account = "a".into();
+            let me = Addr { email: "me@a.example".into(), name: None };
+            crate::send::block_on(accept_into(&cfg, &paths, &inv, "a", &me, &cal, None, ""))?;
+            Ok(selected_event(&cfg, &store, &inv, cal.id)?.0.ical)
+        };
+        let saved = apply(&updated)?;
+        let alarm = |key| saved.children_named("VEVENT").find(|e| instance_of(e) == key).unwrap()
+            .children_named("VALARM").map(|a| a.text("TRIGGER")).collect::<Vec<_>>();
+        assert_eq!(alarm(None), ["-P1D"]);
+        assert!(alarm(Some(slot(1))).is_empty());
+        assert_eq!(alarm(Some(slot(2))), ["-PT5M"]);
+        assert!(saved.children_named("VEVENT").all(|e| e.text("LOCATION") == "New room"));
+        assert!(saved.to_string().contains("DTSTART:20261224T200000Z"));
+        for method in ["REPLY", "REQUEST"] {
+            let events = saved.children_named("VEVENT").map(itip_event).collect();
+            assert!(!itip(method, &saved, events).to_string().contains("VALARM"));
+        }
+        updated.children = vec![one_time(&updated.children[0], slot(3), len)?];
+        let single = apply(&updated)?;
+        let added = single.children_named("VEVENT").find(|e| instance_of(e) == Some(slot(3))).unwrap();
+        assert_eq!(added.children[0].text("TRIGGER"), "-P1D");
+        Ok(())
+    }
+
+    #[test]
+    fn series_updates_preserve_personal_alarms_and_muted_slots() -> Result<()> {
+        let request = REQ.replace("SUMMARY:", "RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:");
+        let mut old = Object { graph: Default::default(), id: 1, calendar: 1, url: "url".into(), etag: "1".into(),
+            ical: ical::parse(&request.replace("-PT10M", "-P1D")).unwrap() };
+        let m = old.ical.children[0].clone();
+        let (start, len) = calendar::span(&m).unwrap();
+        let slot = |i: i64| calendar::key(start) + i * 7 * 86400;
+        let mut muted = one_time(&m, slot(1), len)?;
+        muted.children.clear();
+        set_answer(&mut muted, "me@gmail.example", "ACCEPTED");
+        let mut moved = one_time(&m, slot(2), len)?;
+        moved.set_text("SUMMARY", "Old organizer exception");
+        old.ical.children.extend([muted, moved, one_time(&m, slot(3), len)?]);
+        let mut full = ical::parse(&request.replace("Board meeting", "Updated").replace("COUNT=4", "COUNT=3")).unwrap();
+        keep_personal(&old, &mut full, "inv1", "me@gmail.example", true)?;
+        assert_eq!(full.children.len(), 2);
+        assert_eq!(full.children[0].children[0].text("TRIGGER"), "-P1D");
+        assert_eq!(full.children[1].text("SUMMARY"), "Updated");
+        assert_eq!(my_partstat(&full.children[1], "me@gmail.example").as_deref(), Some("ACCEPTED"));
+        assert!(full.children[1].children.is_empty());
+        assert!(itip_event(&full.children[0]).children.is_empty());
+        let mut changes = Component::new("VCALENDAR");
+        changes.children = vec![one_time(&m, slot(1), len)?, one_time(&m, slot(0), len)?];
+        changes.children[1].children.clear();
+        keep_personal(&old, &mut changes, "inv1", "me@gmail.example", false)?;
+        assert!(changes.children[0].children.is_empty());
+        assert_eq!(changes.children[1].children[0].text("TRIGGER"), "-P1D");
+        Ok(())
+    }
+
+    #[test]
     fn updates_keep_answers_unless_moved() {
         let mut old = ical::parse(REQ).unwrap();
         set_partstat(&mut old, "me@gmail.example", "ACCEPTED");
+        let old = Object { graph: Default::default(), id: 1, calendar: 1, url: "url".into(), etag: "1".into(), ical: old };
         // Renaming an event alone preserves the recipient's response.
         let mut new = ical::parse(&REQ.replace("Board meeting", "Board meeting (agenda)")).unwrap();
-        keep_answers(&old, &mut new, "me@gmail.example");
+        keep_personal(&old, &mut new, "inv1", "me@gmail.example", true).unwrap();
         assert_eq!(my_partstat(new.children_named("VEVENT").next().unwrap(), "me@gmail.example").as_deref(), Some("ACCEPTED"));
         // A time change calls for a new response.
         let mut moved = ical::parse(&REQ.replace("20261210T220000Z", "20261211T220000Z")).unwrap();
-        keep_answers(&old, &mut moved, "me@gmail.example");
+        keep_personal(&old, &mut moved, "inv1", "me@gmail.example", true).unwrap();
         assert_eq!(my_partstat(moved.children_named("VEVENT").next().unwrap(), "me@gmail.example").as_deref(), Some("NEEDS-ACTION"));
     }
 

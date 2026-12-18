@@ -716,6 +716,27 @@ password="unused"
     }
 
     #[tokio::test]
+    async fn ambiguous_graph_sends_stay_held_after_restart() {
+        use crate::graph_contacts::{Operation, tests::after_accept};
+        for status in [503, 0] {
+            let (_dir, paths, cfg, mut store, folder) = fixture();
+            let raw = fs::read(send::postpone(&store, &draft(&cfg)).unwrap().unwrap()).unwrap();
+            let id = index(&mut store, folder, &raw);
+            let calls = std::cell::Cell::new(0);
+            let submit = async |_: &Account, _: &Paths, _: &Built| {
+                calls.set(calls.get() + 1);
+                after_accept(Operation::Post, status).await?;
+                panic!("Graph submission replayed");
+            };
+            for _ in 0..2 {
+                process_with(&cfg, &cfg.accounts[0], &paths, &submit).await.unwrap();
+            }
+            assert_eq!(calls.get(), 1);
+            assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Uncertain));
+        }
+    }
+
+    #[tokio::test]
     async fn lost_transport_acknowledgement_requires_review_and_preserves_exact_copies() {
         let (_dir, paths, cfg, mut store, folder) = fixture();
         let raw = fs::read(send::postpone(&store, &draft(&cfg)).unwrap().unwrap()).unwrap();

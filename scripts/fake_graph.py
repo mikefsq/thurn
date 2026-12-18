@@ -57,7 +57,8 @@ def instances(ev):
                 "isOrganizer": ev.get("isOrganizer", True)}
         if ex:
             inst.update(ex)
-        out.append((o, inst))
+        inst["changeKey"] = ev.get("_versions", {}).get(key, "1")
+        out.append((o, public(inst)))
     return out
 
 
@@ -72,6 +73,8 @@ def new_event(cal, body):
 
 def public(ev):
     e = {k: v for k, v in ev.items() if not k.startswith("_")}
+    if not ev.get("_untagged"):
+        e["@odata.etag"] = f'W/"{ev["id"]}-{ev["changeKey"]}"'
     return e
 
 
@@ -101,8 +104,14 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {})
         if path == "/_sent":
             return self.send(200, state["sent"])
+        if path == "/_fault":
+            state.update(self.body())
+            return self.send(200, {})
         if path == "/_refuse_send":
             state["refuse_send"] = True
+            return self.send(200, {})
+        if path == "/_untagged":
+            state["events"][self.body()["id"]]["_untagged"] = True
             return self.send(200, {})
         if path == "/_seed":
             data = self.body()
@@ -127,6 +136,12 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 return self.send(400, {"error": {"code": "ErrorMimeContentInvalidBase64String", "message": "Invalid base64 string for MIME content."}})
             state["sent"].append(mime)
+            fault = state.pop("send_fault", None)
+            if fault == "disconnect":
+                self.close_connection = True
+                return
+            if fault == "503":
+                return self.send(503)
             return self.send(202)
         if path == "/v1.0/me/contactFolders" and method == "GET":
             return self.send(200, {"value": [{"id": "f1", "displayName": "Work"}]})
@@ -204,6 +219,25 @@ class H(BaseHTTPRequestHandler):
                     data = dict(data, exceptionOccurrences=[x for _, x in instances(ev) if x["type"] == "exception"],
                                 cancelledOccurrences=[f"OID.{eid}.{datetime.strptime(k.rsplit('_', 1)[1], '%Y%m%d').date()}" for k in ev.get("_deleted", [])])
                 return self.send(200, data)
+            ev = state["events"].get(master or eid)
+            if not ev:
+                return self.send(404)
+            if method in ("PATCH", "DELETE"):
+                versions = ev.setdefault("_versions", {}) if master else ev
+                field = eid if master else "changeKey"
+                if state.get("race") == eid:
+                    del state["race"]
+                    versions[field] = str(int(versions.get(field, "1")) + 1)
+                    target = ev.setdefault("_exceptions", {}).setdefault(eid, {}) if master else ev
+                    target["location"] = {"displayName": "Other client"}
+                current = next((x for _, x in instances(ev) if x["id"] == eid), None) if master else public(ev)
+                if not current:
+                    return self.send(404)
+                tag = self.headers.get("If-Match")
+                if tag is not None and tag != current.get("@odata.etag"):
+                    log.append(["conflict", method, eid, tag])
+                    return self.send(412)
+                versions[field] = str(int(versions.get(field, "1")) + 1)
             if method == "PATCH":
                 b = self.body()
                 log.append(["PATCH", eid, b])
@@ -212,7 +246,6 @@ class H(BaseHTTPRequestHandler):
                     return self.send(200, {})
                 ev = state["events"][eid]
                 ev.update(b)
-                ev["changeKey"] = str(int(ev.get("changeKey", "1")) + 1)
                 if "recurrence" in b:
                     ev["type"] = "seriesMaster" if b["recurrence"] else "singleInstance"
                 return self.send(200, public(ev))

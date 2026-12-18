@@ -30,7 +30,7 @@ enum Mode {
 
 struct Form {
     /// The occurrence selected when the editor opened.
-    editing: Option<Occurrence>,
+    editing: Option<(Occurrence, Object)>,
     fields: [String; 5],
     /// Snapshot used to distinguish edited fields from untouched values.
     orig: [String; 5],
@@ -156,6 +156,7 @@ pub struct CalendarView {
     top: usize,
     detail: bool,
     form: Option<Form>,
+    saving: bool,
     ask: Option<Ask>,
     tasks: Option<Tasks>,
     jobs: Jobs,
@@ -246,6 +247,7 @@ impl CalendarView {
             top: 0,
             detail: false,
             form: None,
+            saving: false,
             ask: None,
             tasks: None,
             jobs: Jobs::new(cfg, paths),
@@ -336,6 +338,7 @@ impl CalendarView {
     /// Collect completed jobs for the next status-line update.
     pub fn tick(&mut self) {
         if let Some((text, error)) = self.jobs.poll() {
+            if std::mem::take(&mut self.saving) && !error { self.form = None; }
             self.say(text, error);
             self.reload();
         }
@@ -347,12 +350,13 @@ impl CalendarView {
     }
 
     pub fn key(&mut self, k: KeyEvent) -> Outcome {
-        if self.form.is_some() {
-            self.form_key(k);
-            return Outcome::Stay;
-        }
+        if self.saving { return Outcome::Stay; }
         if let Some(ask) = self.ask.take() {
             self.ask_key(ask, k);
+            return Outcome::Stay;
+        }
+        if self.form.is_some() {
+            self.form_key(k);
             return Outcome::Stay;
         }
         if self.tasks.is_some() {
@@ -494,13 +498,14 @@ impl CalendarView {
             return self.say("that calendar is read only", true);
         }
         let w = self.writable();
+        let Some(original) = self.object_of(&o).cloned() else { return };
         let cal_at = w.iter().position(|&i| self.cals[i].id == o.calendar).unwrap_or(0);
         let fields = [o.summary.clone(), o.start.strftime("%Y-%m-%d").to_string(), self.hm(&o.start), self.hm(&o.end), o.location.clone()];
         self.form = Some(Form {
             orig: fields.clone(),
             fields,
             all_day: o.all_day,
-            editing: Some(o),
+            editing: Some((o, original)),
             cal: cal_at,
             at: 0,
             fresh: true,
@@ -535,18 +540,20 @@ impl CalendarView {
     }
 
     fn save_form(&mut self) {
+        // Keep the original version and all entered values until this job succeeds.
+        if self.jobs.busy() { return self.say("Wait for the calendar operation to finish before saving.", false); }
         let Some(f) = &self.form else { return };
         let Some(day) = parse_date(&f.fields[1]) else { return self.say(format!("Date: {}: like 2026-12-14, today or tomorrow", f.fields[1]), true) };
         // Default new events to the local zone and preserve the zone of existing events.
         let local_name = || cal::local_zone().map(|z| z.name().to_string());
-        let tz = f.editing.as_ref().and_then(|o| o.tzid.clone()).or_else(local_name);
+        let tz = f.editing.as_ref().and_then(|(o, _)| o.tzid.clone()).or_else(local_name);
         let (start, end) = if f.all_day {
             (day.to_datetime(Time::MIN), day.to_datetime(Time::MIN))
         } else {
             let Some(s) = parse_time(&f.fields[2]) else { return self.say(format!("Starts: {}: like 14:30 or 2:30 pm", f.fields[2]), true) };
             let Some(e) = parse_time(&f.fields[3]) else { return self.say(format!("Ends: {}: like 15:30 or 3:30 pm", f.fields[3]), true) };
             let changed = |i: usize| f.fields[i].trim() != f.orig[i].trim();
-            let was = f.editing.as_ref().filter(|o| !o.all_day).map(|o| (o.start, o.end));
+            let was = f.editing.as_ref().filter(|(o, _)| !o.all_day).map(|(o, _)| (o.start, o.end));
             let ez = tz.as_deref().map(cal::zone).unwrap_or(Tz::LOCAL);
             match timed_span(was, ez, day, s, e, changed(1) || changed(2), changed(3)) {
                 Some(span) => span,
@@ -580,8 +587,7 @@ impl CalendarView {
                     Ok(format!("added {title} to {}", c.name))
                 });
             }
-            Some(occ) => {
-                let Some(o) = self.object_of(&occ).cloned() else { return };
+            Some((occ, o)) => {
                 let Some(c) = self.cals.iter().find(|x| x.id == o.calendar).cloned() else { return };
                 let end = if all_day && occ.all_day {
                     let last = occ.end.date().yesterday().unwrap_or(occ.start.date());
@@ -601,11 +607,11 @@ impl CalendarView {
                     alert: Alert::Keep,
                     ..Default::default()
                 };
-                self.form = None;
                 if occ.recurring {
                     self.ask = Some(Ask::Save(Box::new((occ, o, c, e))));
                     return;
                 }
+                self.saving = true;
                 self.run("Saving the event", move |cfg, paths| {
                     block_on(cal::update(&cfg.pim_account(&c.account)?, &paths, &c, &o, &occ.uid, &e))?;
                     Ok(format!("saved {title}"))
@@ -617,7 +623,7 @@ impl CalendarView {
     fn ask_key(&mut self, ask: Ask, k: KeyEvent) {
         match ask {
             Ask::Delete(occ) => {
-                let Some(o) = self.object_of(&occ).cloned() else { return };
+                let Some(mut o) = self.object_of(&occ).cloned() else { return };
                 let Some(c) = self.calendar_of(&occ).cloned() else { return };
                 let one = match (k.code, occ.recurring) {
                     (KeyCode::Char('o'), true) => true,
@@ -628,6 +634,7 @@ impl CalendarView {
                         return;
                     }
                 };
+                o.graph.overwrite = true;
                 let name = occ.summary.clone();
                 self.run("Deleting", move |cfg, paths| {
                     let acct = cfg.pim_account(&c.account)?;
@@ -651,6 +658,7 @@ impl CalendarView {
                     }
                 };
                 let name = e.summary.clone();
+                self.saving = true;
                 self.run("Saving the event", move |cfg, paths| {
                     let acct = cfg.pim_account(&c.account)?;
                     match which {
@@ -764,6 +772,9 @@ impl CalendarView {
         }
         if let Some(a) = &self.ask {
             let text = match a {
+                Ask::Delete(o) if self.calendar_of(o).is_some_and(thurn_core::graph_calendar::is_graph) =>
+                    format!("Exchange may delete newer changes. Delete “{}”? {}", o.summary,
+                        if o.recurring { "o this time, a all, Esc keep" } else { "y / n" }),
                 Ask::Delete(o) if o.recurring => format!("Delete “{}”: o only this time, a every time, Esc keep", o.summary),
                 Ask::Delete(o) => format!("Delete “{}”? y / n", o.summary),
                 Ask::Save(b) => format!("“{}” repeats. Change o only this time, f this and following, a every time, Esc cancel", b.0.summary),
@@ -1005,6 +1016,41 @@ fn popup(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line>, width: u16, h
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_save_keeps_the_form_and_the_original_version() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let paths = Paths { config_file: home.path().join("config.toml"), data_dir: home.path().join("data") };
+        let store = Store::open(&paths)?;
+        let id = store.upsert_calendar(thurn_core::config::LOCAL_PIM, "/local", "Local", "", false, false)?;
+        let event = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:Original\r\n",
+            "DTSTART:20261210T090000Z\r\nDTEND:20261210T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        store.put_event(id, "one.ics", "v1", event)?;
+        let mut view = CalendarView::new(&toml::from_str("")?, &paths);
+        view.anchor = d(2026, 12, 9);
+        view.reload();
+        view.edit_form();
+        view.form.as_mut().unwrap().fields[0] = "My edit".into();
+        store.put_event(id, "one.ics", "v2", &event.replace("Original", "Other edit"))?;
+        view.reload();
+        view.save_form();
+        assert!(view.saving, "{}", view.status);
+        let start = std::time::Instant::now();
+        while view.jobs.busy() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            view.tick();
+        }
+        assert!(view.error && !view.saving, "{}", view.status);
+        assert!(view.status.contains("Item changed"), "{}", view.status);
+        let form = view.form.as_ref().unwrap();
+        assert_eq!(form.fields[0], "My edit");
+        assert_eq!(form.editing.as_ref().unwrap().1.etag, "v1");
+        assert_eq!(view.occ[0].summary, "Other edit");
+        Ok(())
+    }
 
     #[test]
     fn typed_dates_and_times() {

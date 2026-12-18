@@ -72,7 +72,10 @@ pub struct AddressBook {
     collected: RefCell<Vec<Contact>>,
     shown: RefCell<Vec<Item>>,
     editing: RefCell<Editing>,
-    pristine_card: RefCell<Option<String>>,
+    pristine_form: RefCell<Option<Vec<String>>>,
+    shown_book: Cell<i32>,
+    asking: Cell<bool>,
+    saving: Cell<bool>,
     rebuilding_lists: Cell<bool>,
     busy: Cell<bool>,
     jobs: crate::QueuedJobs<Self>,
@@ -103,7 +106,7 @@ fn text_area(rows: i32) -> (gtk::TextView, gtk::ScrolledWindow) {
 }
 
 impl AddressBook {
-    fn gui(&self) -> Option<Rc<Gui>> {
+    pub(super) fn gui(&self) -> Option<Rc<Gui>> {
         self.gui.upgrade()
     }
 
@@ -148,18 +151,10 @@ impl AddressBook {
                 Pick::Collected => self.books_list.append(&row("Collected Addresses", "people you've written to")),
             }
         }
-        let sel = picks.iter().position(|p| match (&selected, p) {
-            (Pick::Book(a), Pick::Book(b)) => a.id == b.id,
-            (Pick::All, Pick::All) | (Pick::Collected, Pick::Collected) => true,
-            _ => false,
-        }).unwrap_or(0);
         *self.picks.borrow_mut() = picks;
-        if let Some(r) = self.books_list.row_at_index(sel as i32) {
-            self.books_list.select_row(Some(&r));
-        }
-        self.rebuilding_lists.set(false);
+        self.select_book(&selected);
         let lost_target = matches!(&*self.editing.borrow(), Editing::New(book, _) if !self.books.borrow().iter().any(|b| b.id == book.id));
-        if lost_target { self.show(Editing::Nothing); }
+        if lost_target && !self.dirty() { self.show(Editing::Nothing); }
         self.fill_people();
         if g.contacts.get().is_none() {
             self.status.set_text("Collecting addresses from your mail…");
@@ -192,6 +187,8 @@ impl AddressBook {
     }
 
     fn fill_people(self: &Rc<Self>) {
+        let dirty = self.dirty();
+        self.shown_book.set(self.books_list.selected_row().map_or(0, |r| r.index()));
         let q = self.search.text().to_lowercase();
         let pick = self.pick();
         let book = self.book();
@@ -214,7 +211,7 @@ impl AddressBook {
             }
             let name = e.card.name();
             let emails = e.card.emails();
-            if !q.is_empty() && !name.to_lowercase().contains(&q) && !emails.iter().any(|x| x.1.to_lowercase().contains(&q)) && !e.card.org().to_lowercase().contains(&q) {
+            if !(dirty && keep == Some(e.id)) && !q.is_empty() && !name.to_lowercase().contains(&q) && !emails.iter().any(|x| x.1.to_lowercase().contains(&q)) && !e.card.org().to_lowercase().contains(&q) {
                 continue;
             }
             let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -279,7 +276,7 @@ impl AddressBook {
         *self.shown.borrow_mut() = shown;
         drop(entries);
         self.rebuilding_lists.set(false);
-        self.selection_changed();
+        if !dirty { self.selection_changed(); }
         if !self.busy.get() {
             let mut parts = vec![];
             if cards {
@@ -304,7 +301,7 @@ impl AddressBook {
                 let Some(selected) = self.item_editing(*one) else { return };
                 let keep = match (&selected, &*self.editing.borrow()) {
                     (Editing::Old(a), Editing::Old(b)) if a.id == b.id => {
-                        a.etag == b.etag || self.card_from_form().ok().map(|(_, _, card)| card.to_string()) != *self.pristine_card.borrow()
+                        a.etag == b.etag
                     }
                     (Editing::Collected(a), Editing::Collected(b)) => a.email == b.email,
                     _ => false,
@@ -380,11 +377,90 @@ impl AddressBook {
         self.group_box.set_visible(group);
         self.name_row.set_visible(group);
         *self.editing.borrow_mut() = what;
-        *self.pristine_card.borrow_mut() = if matches!(*self.editing.borrow(), Editing::Old(_)) {
-            self.card_from_form().ok().map(|(_, _, card)| card.to_string())
-        } else {
-            None
+        *self.pristine_form.borrow_mut() = matches!(*self.editing.borrow(), Editing::Old(_) | Editing::New(..))
+            .then(|| self.form_snapshot());
+    }
+
+    fn form_snapshot(&self) -> Vec<String> {
+        let mut fields = self.contact.snapshot();
+        fields.extend([self.name.text().to_string(), text_of(&self.members)]);
+        fields
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.pristine_form.borrow().as_ref().is_some_and(|p| *p != self.form_snapshot())
+    }
+
+    pub(super) fn leave_form(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
+        if self.saving.get() || self.asking.get() { return; }
+        if !self.dirty() { return then(self); }
+        self.asking.set(true);
+        let name = if self.group_box.is_visible() { self.name.text().to_string() } else { self.contact.display_name() };
+        let ask = gtk::AlertDialog::builder().message(format!("Save changes to {name}?"))
+            .buttons(["Cancel", "Discard", "Save"]).cancel_button(0).default_button(2).build();
+        let me = self.clone();
+        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |answer| {
+            me.asking.set(false);
+            match answer {
+                Ok(2) => me.save_and(then),
+                Ok(1) => { me.show(Editing::Nothing); then(&me); }
+                _ => me.cancel_leave(),
+            }
+        });
+    }
+
+    fn cancel_leave(&self) {
+        if let Some(g) = self.gui() {
+            g.quit_after_compose.set(false);
+            g.restart_requested.set(false);
+            g.archive_request.take();
+        }
+    }
+
+    // Restore the old selection before prompting. A save or a sync can
+    // reorder both lists, so remember destinations by identity, never index.
+    fn select_book(&self, pick: &Pick) {
+        let index = self.picks.borrow().iter().position(|p| match (p, pick) {
+            (Pick::Book(a), Pick::Book(b)) => a.id == b.id,
+            (Pick::All, Pick::All) | (Pick::Collected, Pick::Collected) => true,
+            _ => false,
+        }).unwrap_or(0);
+        self.rebuilding_lists.set(true);
+        self.books_list.select_row(self.books_list.row_at_index(index as i32).as_ref());
+        self.rebuilding_lists.set(false);
+    }
+
+    fn person_key(&self, item: Item) -> (i64, String) {
+        match item {
+            Item::Card(i) => (self.entries.borrow()[i].id, String::new()),
+            Item::Collected(i) => (0, self.collected.borrow()[i].email.clone()),
+        }
+    }
+
+    fn change_person(self: &Rc<Self>) {
+        if !self.dirty() { return self.selection_changed(); }
+        let target: Vec<_> = self.selected_items().into_iter().map(|i| self.person_key(i)).collect();
+        let current = match &*self.editing.borrow() {
+            Editing::Old(e) => vec![(e.id, String::new())],
+            _ => vec![],
         };
+        if current == target { return; }
+        self.select_people(&current);
+        self.leave_form(move |me| {
+            me.select_people(&target);
+            me.selection_changed();
+        });
+    }
+
+    fn select_people(&self, keys: &[(i64, String)]) {
+        self.rebuilding_lists.set(true);
+        self.people.unselect_all();
+        for (i, item) in self.shown.borrow().iter().enumerate() {
+            if keys.contains(&self.person_key(*item)) {
+                self.people.select_row(self.people.row_at_index(i as i32).as_ref());
+            }
+        }
+        self.rebuilding_lists.set(false);
     }
 
     /// Apply form edits to the loaded card so undisplayed properties survive.
@@ -395,7 +471,7 @@ impl AddressBook {
                 let b = self.books.borrow().iter().find(|b| b.id == e.book).cloned().ok_or("its address book is gone")?;
                 (b, Some(e.clone()), e.card.clone())
             }
-            Editing::New(b, c) => (b.clone(), None, c.clone()),
+            Editing::New(b, c) => (self.books.borrow().iter().find(|v| v.id == b.id).cloned().ok_or("its address book is gone")?, None, c.clone()),
         };
         if card.is_group() {
             let name = self.name.text().trim().to_string();
@@ -417,9 +493,13 @@ impl AddressBook {
 
     /// Run server I/O off the GTK thread and refresh from the local cache after completion.
     fn run(self: &Rc<Self>, what: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static, after: impl FnOnce(&Rc<Self>, &str) + 'static) {
+        self.run_job(what, false, job, after);
+    }
+
+    fn run_job(self: &Rc<Self>, what: &str, saving: bool, job: impl FnOnce() -> Result<String, String> + Send + 'static, after: impl FnOnce(&Rc<Self>, &str) + 'static) {
         if self.busy.replace(true) {
             let what = what.to_owned();
-            self.jobs.borrow_mut().push_back(Box::new(move |me| me.run(&what, job, after)));
+            self.jobs.borrow_mut().push_back(Box::new(move |me| me.run_job(&what, saving, job, after)));
             return;
         }
         self.status.set_text(&format!("{what}…"));
@@ -435,10 +515,15 @@ impl AddressBook {
                 Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                 r => {
                     me.window.set_cursor_from_name(None);
-                    me.reload();
+                    if saving {
+                        me.saving.set(false);
+                        me.window.set_sensitive(true);
+                        if !matches!(r, Ok(Ok(_))) { me.cancel_leave(); }
+                    }
                     match r {
                         Ok(Ok(msg)) => {
-                            me.status.set_text(&msg);
+                            me.reload();
+                            me.status.set_text(if saving { "Saved" } else { &msg });
                             if let Some(f) = after.take() {
                                 f(&me, &msg);
                             }
@@ -587,42 +672,50 @@ impl AddressBook {
         });
     }
 
-    fn save(self: &Rc<Self>) {
+    fn save(self: &Rc<Self>) { self.save_and(|_| {}); }
+
+    fn save_and(self: &Rc<Self>, after: impl FnOnce(&Rc<Self>) + 'static) {
+        if self.asking.get() || self.saving.get() { return; }
         let (book, entry, card) = match self.card_from_form() {
             Ok(x) => x,
             Err(e) => {
+                self.cancel_leave();
                 gtk::AlertDialog::builder().message("Not saved").detail(&e).build().show(Some(&self.window));
                 return;
             }
         };
         if entry.as_ref().is_some_and(|e| e.card == card) {
             self.status.set_text("No changes");
+            *self.pristine_form.borrow_mut() = Some(self.form_snapshot());
+            after(self);
             return;
         }
         let Some(g) = self.gui() else { return };
         let Ok(acct) = g.cfg().pim_account(&book.account) else { return };
         let paths = g.paths.clone();
-        let name = card.name();
         let book_id = book.id;
-        self.run(
-            "Saving",
-            move || {
-                thurn_core::send::block_on(ab::save(&acct, &paths, &book, entry.as_ref(), &card)).map(|url| format!("Saved {name}\n{url}")).map_err(|e| format!("{e:#}"))
-            },
-            move |me, msg| {
-                // Select the persisted card so subsequent edits update it.
-                let url = msg.lines().nth(1).unwrap_or("").to_string();
-                me.status.set_text(msg.lines().next().unwrap_or(""));
-                let found = me.entries.borrow().iter().find(|e| e.book == book_id && e.url == url).cloned();
-                if let Some(e) = found {
-                    me.show(Editing::Old(e));
-                    me.fill_people();
-                }
-            },
-        );
+        self.saving.set(true);
+        self.window.set_sensitive(false);
+        self.run_job("Saving", true, move || {
+            thurn_core::send::block_on(ab::save(&acct, &paths, &book, entry.as_ref(), &card)).map_err(|e| format!("{e:#}"))
+        }, move |me, url| {
+            let found = me.entries.borrow().iter().find(|e| e.book == book_id && e.url == url).cloned();
+            if let Some(e) = found {
+                me.show(Editing::Old(e));
+                me.fill_people();
+                after(me);
+            } else {
+                me.cancel_leave();
+                me.status.set_text("Saved, but the contact could not be reloaded.");
+            }
+        });
     }
 
     fn delete(self: &Rc<Self>) {
+        if self.dirty() {
+            self.status.set_text("Save or revert the contact before deleting it.");
+            return;
+        }
         let items = self.selected_items();
         let collected: Vec<Contact> = items
             .iter()
@@ -675,7 +768,7 @@ impl AddressBook {
             me.run(
                 "Deleting",
                 move || thurn_core::send::block_on(ab::delete(&acct, &paths, &e)).map(|_| format!("Deleted {name}")).map_err(|e| format!("{e:#}")),
-                |me, _| me.show(Editing::Nothing),
+                |_, _| {},
             );
         });
     }
@@ -763,6 +856,10 @@ impl AddressBook {
     }
 
     fn delete_local_book(self: &Rc<Self>) {
+        if self.dirty() {
+            self.status.set_text("Save or revert the contact before deleting the address book.");
+            return;
+        }
         let Some(book) = self.book().filter(|b| b.account == LOCAL_PIM) else { return };
         let ask = gtk::AlertDialog::builder().message(format!("Delete the local address book {}?", book.name))
             .detail("This permanently deletes all its contacts and lists from this computer. Export the address book first to keep a copy.")
@@ -814,9 +911,11 @@ impl AddressBook {
         if !email.is_empty() {
             card.set_list("EMAIL", &[(vec![], email.to_string())]);
         }
-        self.people.unselect_all();
-        self.show(Editing::New(book, card));
-        self.name.grab_focus();
+        self.leave_form(move |me| {
+            me.select_people(&[]);
+            me.show(Editing::New(book, card));
+            me.name.grab_focus();
+        });
     }
 
     /// Wait for sync before selecting the first contact for a screenshot.
@@ -985,7 +1084,10 @@ impl Gui {
             collected: Default::default(),
             shown: Default::default(),
             editing: RefCell::new(Editing::Nothing),
-            pristine_card: RefCell::default(),
+            pristine_form: RefCell::default(),
+            shown_book: Cell::new(0),
+            asking: Cell::new(false),
+            saving: Cell::new(false),
             rebuilding_lists: Cell::new(false),
             busy: Cell::new(false),
             jobs: RefCell::default(),
@@ -1008,13 +1110,20 @@ impl Gui {
         books_list.connect_row_selected(move |_, _| {
             actions.set_visible(w.upgrade().and_then(|me| me.book()).is_some_and(|b| b.account == LOCAL_PIM));
             if let Some(me) = w.upgrade() && !me.rebuilding_lists.get() {
-                me.fill_people();
+                let target = me.pick();
+                let previous = me.picks.borrow().get(me.shown_book.get() as usize).cloned().unwrap_or(Pick::All);
+                if me.dirty() { me.select_book(&previous); }
+                me.leave_form(move |me| {
+                    me.select_book(&target);
+                    me.show(Editing::Nothing);
+                    me.fill_people();
+                });
             }
         });
         let w = Rc::downgrade(&me);
         people.connect_selected_rows_changed(move |_| {
             if let Some(me) = w.upgrade() && !me.rebuilding_lists.get() {
-                me.selection_changed();
+                me.change_person();
             }
         });
         // Write has its own button. Clicking the selected row or the space below it clears the
@@ -1068,7 +1177,8 @@ impl Gui {
         on(&sync, |me| me.sync());
         on(&save, |me| me.save());
         on(&add, |me| {
-            if let Editing::Collected(c) = me.editing.borrow().clone() {
+            let current = me.editing.borrow().clone();
+            if let Editing::Collected(c) = current {
                 me.new_card(false, c.name.as_deref().unwrap_or(""), &c.email, None);
             }
         });
@@ -1101,11 +1211,15 @@ impl Gui {
             glib::Propagation::Stop
         });
         window.add_controller(keys);
-        let g = Rc::downgrade(self);
+        let w = Rc::downgrade(&me);
         window.connect_close_request(move |_| {
-            if let Some(g) = g.upgrade() {
-                *g.abook.borrow_mut() = None;
+            let Some(me) = w.upgrade() else { return glib::Propagation::Proceed };
+            if me.saving.get() || me.asking.get() { return glib::Propagation::Stop; }
+            if me.dirty() {
+                me.leave_form(|me| me.window.close());
+                return glib::Propagation::Stop;
             }
+            if let Some(g) = me.gui() { g.abook.take(); }
             glib::Propagation::Proceed
         });
         *self.abook.borrow_mut() = Some(me.clone());
@@ -1133,12 +1247,14 @@ impl Gui {
         let w = self.address_book();
         let found = w.entries.borrow().iter().find(|e| e.card.emails().iter().any(|x| x.1.eq_ignore_ascii_case(&email))).cloned();
         match found {
-            Some(e) => {
+            Some(e) => w.leave_form(move |w| {
+                let Some(e) = w.entries.borrow().iter().find(|entry| entry.id == e.id).cloned() else { return };
+                w.select_book(&Pick::All);
                 w.search.set_text(&email);
                 w.show(Editing::Old(e));
                 w.fill_people();
                 w.status.set_text(&format!("{email} is already in the address book"));
-            }
+            }),
             None => {
                 let n = if name.is_empty() { email.split('@').next().unwrap_or("").to_string() } else { name };
                 w.new_card(false, &n, &email, account.as_deref());
@@ -1242,4 +1358,81 @@ mod group_tests {
         assert_eq!(kept, ["missing-b"]);
         assert!(group_member_ids("unknown", &original, &book, &[]).is_err());
     }
+}
+
+#[test]
+#[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+fn contact_edits_survive_navigation_refresh_and_failed_save() -> anyhow::Result<()> {
+    use crate::live::tests::{click_dialog, test_mailboxes, wait};
+    use crate::local_pim_test::find;
+    let (_app, g, _db, _, _) = test_mailboxes()?;
+    local_pim::create_book(&g.paths, "Friends")?;
+    let a = g.address_book();
+    let book = a.books.borrow()[0].clone();
+    let acct = g.cfg().pim_account(&book.account)?;
+    for name in ["Alice", "Bob"] {
+        let mut card = Card::new(&ab::new_uid(), name);
+        card.set_list("TEL", &[(vec![], "12345".into())]);
+        thurn_core::send::block_on(ab::save(&acct, &g.paths, &book, None, &card))?;
+    }
+    a.reload();
+    let select = |index| a.people.select_row(a.people.row_at_index(index).as_ref());
+    let phone = || find(a.contact.widget.upcast_ref(), &|e: &gtk::Entry| e.text() == "12345").unwrap();
+    select(0);
+    let field = phone();
+    field.set_text("67890");
+    assert!(a.dirty());
+    a.search.set_text("Bob");
+    a.fill_people();
+    a.reload();
+    assert_eq!(a.shown.borrow().len(), 2);
+    assert_eq!(a.people.selected_rows()[0].index(), 0);
+    select(1);
+    click_dialog("Cancel");
+    wait(|| !a.asking.get());
+    assert_eq!(a.people.selected_rows()[0].index(), 0);
+    assert_eq!(field.text(), "67890");
+    select(1);
+    click_dialog("Save");
+    wait(|| !a.saving.get() && !a.asking.get());
+    assert!(a.entries.borrow().iter().any(|e| e.card.to_string().contains("67890")));
+    assert!(matches!(&*a.editing.borrow(), Editing::Old(e) if e.card.name() == "Bob"));
+
+    // Force a real optimistic concurrency failure while editing the same card.
+    let field = phone();
+    field.set_text("98765");
+    let bob = a.entries.borrow()[1].clone();
+    thurn_core::send::block_on(ab::save(&acct, &g.paths, &book, Some(&bob), &bob.card))?;
+    a.search.set_text("");
+    a.reload();
+    select(0);
+    click_dialog("Save");
+    wait(|| !a.saving.get() && !a.asking.get());
+    assert!(a.dirty());
+    assert_eq!(field.text(), "98765");
+    assert_eq!(a.people.selected_rows()[0].index(), 1);
+    click_dialog("Close");
+
+    a.books_list.select_row(a.books_list.row_at_index(1).as_ref());
+    click_dialog("Cancel");
+    wait(|| !a.asking.get());
+    assert!(matches!(a.pick(), Pick::All));
+    a.new_card(true, "Group", "", None);
+    click_dialog("Discard");
+    wait(|| matches!(*a.editing.borrow(), Editing::New(..)));
+    a.name.set_text("");
+    assert!(a.dirty() && a.card_from_form().is_err());
+    a.window.close();
+    click_dialog("Save");
+    wait(|| !a.asking.get());
+    click_dialog("Close");
+    assert!(a.window.is_visible() && a.dirty());
+    g.request_quit();
+    click_dialog("Cancel");
+    wait(|| !a.asking.get());
+    assert!(!g.quitting.get() && a.dirty());
+    g.request_quit();
+    click_dialog("Discard");
+    wait(|| g.quitting.get());
+    Ok(())
 }

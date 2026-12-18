@@ -349,11 +349,9 @@ pub fn organize(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     let acct = cfg.accounts.iter().find(|a| a.is_me(&from_addr)).ok_or_else(|| anyhow!("{from_addr} isn't one of your addresses"))?;
     let from = Addr { name: acct.identity(&from_addr).and_then(|i| i.name.clone()), email: from_addr.clone() };
     let to: Vec<Addr> = opts.get("to").map(|t| thurn_core::compose::parse_addrs(&t)).unwrap_or_default();
-    let root = block_on(invite::organize(cfg, paths, cal, &o, &uid, &acct.name, &from, &to))?;
+    let sent = block_on(invite::organize(cfg, paths, cal, &o, &uid, &acct.name, &from, &to, opts.has("send")))?;
     println!("invited {} from {from_addr}", to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", "));
-    if opts.has("send") {
-        println!("{}", block_on(invite::send_invitations(cfg, paths, cal, &o, &root, &uid, "REQUEST", &[]))?);
-    }
+    if let Some(sent) = sent { println!("{sent}"); }
     Ok(())
 }
 
@@ -367,7 +365,7 @@ pub fn cancel(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     let acct = cfg.pim_account(&cal.account)?;
     let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
     println!("{}", block_on(invite::send_invitations(cfg, paths, cal, &o, &o.ical, &uid, "CANCEL", &[]))?);
-    block_on(calendar::delete(&acct, paths, cal, &o))?;
+    if !thurn_core::graph_calendar::is_graph(cal) { block_on(calendar::delete(&acct, paths, cal, &o))?; }
     println!("deleted {title}");
     Ok(())
 }

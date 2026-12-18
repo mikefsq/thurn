@@ -58,7 +58,7 @@ pub async fn send(acct: &Account, paths: &Paths, built: &Built) -> Result<()> {
     let (mime, g) = prepared.await.map_err(|e| e.context(crate::send::NotSent))?;
     let body = base64::engine::general_purpose::STANDARD.encode(&mime).into_bytes();
     let url = format!("{}/me/sendMail", base());
-    g.call_raw(reqwest::Method::POST, &url, Some(("text/plain", body)), None)
+    g.call_raw(crate::graph_contacts::Operation::Post, &url, Some(("text/plain", body)), None)
         .await
         .map_err(|e| e.context(format!("sending through Microsoft Graph for {}", acct.name)))?;
     Ok(())

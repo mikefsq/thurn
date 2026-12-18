@@ -1287,7 +1287,7 @@ impl Step {
                 }
                 let g = crate::graph_contacts::Graph::new(crate::oauth::graph_token(acct, paths).await?)?;
                 let path = if *check == GraphCheck::Calendars { "me/calendars?$select=name" } else { "me/contactFolders?$select=displayName" };
-                let (_, v) = g.call(reqwest::Method::GET, &format!("{}/{path}", crate::graph_contacts::base()), None, None).await?;
+                let (_, v) = g.call(crate::graph_contacts::Operation::Get, &format!("{}/{path}", crate::graph_contacts::base()), None, None).await?;
                 let names: Vec<String> = v["value"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().or(x["displayName"].as_str()).map(String::from)).collect();
                 Ok::<_, anyhow::Error>(match check {
                     GraphCheck::Calendars => format!("{} found: {}", names.len(), names.join(", ")),

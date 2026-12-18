@@ -167,7 +167,7 @@ pub async fn remove_imported_copy(
             "Invalid event address"
         );
         let url = format!("{}?$expand=singleValueExtendedProperties($filter=id eq '{EXT}')", o.url);
-        let (_, event) = g.call(Method::GET, &url, None, None).await?;
+        let (_, event) = g.call(Operation::Get, &url, None, None).await?;
         anyhow::ensure!(
             s(&event, "id") == id && !o.etag.is_empty() && s(&event, "@odata.etag") == o.etag,
             "The event changed. Sync the calendar and review it again."
@@ -177,7 +177,7 @@ pub async fn remove_imported_copy(
     let appointment = load(copy).await?;
     let meeting = load(native).await?;
     verify_pair(&meeting, &appointment, &key)?;
-    g.call(Method::DELETE, &copy.url, None, Some(&copy.etag)).await?;
+    g.call(Operation::Delete, &copy.url, None, Some(&copy.etag)).await?;
     store.delete_event(cal.id, &copy.url)?;
     Ok(())
 }

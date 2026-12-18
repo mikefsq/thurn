@@ -382,6 +382,9 @@ def gtk_tests(home, address, profile):
         "live::tests::cached_html_keeps_previous_frame_and_header_until_ready",
         "live::tests::closing_message_window_releases_webview",
         "live::tests::quit_confirms_each_unsaved_draft",
+        "calendar::stale_edit_stays_open_until_saved",
+        "compose::unlock_queues_one_validated_draft",
+        "addressbook::contact_edits_survive_navigation_refresh_and_failed_save",
         "live::tests::delivery_preserves_mailbox_and_notification_opens_destination",
         "calendar::reminders::tests::local_calendar_replaces_and_cancels_queued_alerts",
     ]

@@ -50,6 +50,7 @@ impl Calendar {
 /// One stored calendar object (an event series with its exceptions).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
+    pub graph: crate::graph_calendar::Versions,
     pub id: i64,
     pub calendar: i64,
     pub url: String,
@@ -189,7 +190,7 @@ pub fn visit_calendar_objects(store: &Store, cal: &Calendar, mut visit: impl FnM
 pub fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Object)) -> Result<()> {
     store.visit_events(calendar, |r| {
         if let Some(ical) = parse_ical(&r.data) {
-            visit(Object { id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical });
+            visit(Object { graph: r.versions(), id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical });
         }
     })
 }
@@ -1497,6 +1498,7 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
     }) {
         bail!("Microsoft 365 cannot preserve this series’ exceptions during a move");
     }
+    if crate::graph_calendar::is_graph(from) { crate::graph_calendar::allow_delete(o)?; }
     let mut root = o.ical.clone();
     if let Some(e) = edit {
         apply_series(&mut root, uid, e, Some((from_acct, paths)))?;
@@ -1595,7 +1597,8 @@ fn split_rules(master: &Component, instance: i64, edit: &Repeat, graph: bool) ->
     };
     let rule = &rule.value;
     anyhow::ensure!(master.all("RRULE").count() == 1, "cannot split a series with multiple repeat rules");
-    let start = master.get("DTSTART").and_then(when).context("invalid series start")?;
+    let prop = master.get("DTSTART").context("missing series start")?;
+    let start = when(prop).context("invalid series start")?;
     let zone = start.zone();
     let boundary = Timestamp::from_second(instance).context("invalid split time")?;
     let local = zone.rules().to_datetime(boundary);
@@ -1603,7 +1606,7 @@ fn split_rules(master: &Component, instance: i64, edit: &Repeat, graph: bool) ->
         local.date().yesterday().context("invalid split date")?.strftime("%Y%m%d").to_string()
     } else {
         let prev = boundary.checked_sub(SignedDuration::from_secs(1)).context("invalid split time")?;
-        if zone.is_local() { zone.rules().to_datetime(prev).strftime("%Y%m%dT%H%M%S").to_string() }
+        if Component::param(prop, "TZID").is_none() && !prop.value.trim().ends_with('Z') { zone.rules().to_datetime(prev).strftime("%Y%m%dT%H%M%S").to_string() }
         else { prev.strftime("%Y%m%dT%H%M%SZ").to_string() }
     };
     let mut successor = if *edit == Repeat::Keep { Repeat::of(Some(rule)) } else { edit.clone() };
@@ -2143,7 +2146,7 @@ mod tests {
     use super::*;
 
     fn obj(ics: &str) -> Object {
-        Object { id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: ical::parse(ics).unwrap() }
+        Object { graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: ical::parse(ics).unwrap() }
     }
 
     fn day(y: i16, m: i8, d: i8) -> CalendarTime {
@@ -2393,6 +2396,17 @@ method = "password"
     }
 
     #[test]
+    fn split_with_unknown_tzid_uses_utc_until() {
+        for (tzid, suffix, utc) in [(";TZID=Vendor/Unknown", "", true), ("", "", false), ("", "Z", true)] {
+            let o = obj(&format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:s\nDTSTART{tzid}:20260105T090000{suffix}\nRRULE:FREQ=DAILY\nEND:VEVENT\nEND:VCALENDAR"));
+            let m = &o.ical.children[0];
+            let instance = key(when(m.get("DTSTART").unwrap()).unwrap()) + 2 * 86400;
+            let rules = split_rules(m, instance, &Repeat::Keep, false).unwrap();
+            assert_eq!(rules.prefix.ends_with('Z'), utc, "{}", rules.prefix);
+        }
+    }
+
+    #[test]
     fn split_on_an_additional_date_keeps_the_regular_weekday() {
         let o = obj("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:s\nDTSTART:20261207T110000Z\nRRULE:FREQ=WEEKLY;COUNT=3\nRDATE:20261209T110000Z\nEND:VEVENT\nEND:VCALENDAR");
         let start = day(2026, 12, 9) + SignedDuration::from_hours(11);
@@ -2425,7 +2439,7 @@ method = "password"
         apply(ev, &e, true, None).unwrap();
         assert!(ev.children.iter().any(|a| a.name == "VALARM" && a.text("TRIGGER") == "-PT10M"));
         assert_eq!((ev.text("TRANSP").as_str(), ev.text("CLASS").as_str(), ev.text("URL").as_str()), ("TRANSPARENT", "PRIVATE", "https://example.org/m"));
-        let o = Object { id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: { let mut r = Component::new("VCALENDAR"); r.children.push(ev.clone()); r } };
+        let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: { let mut r = Component::new("VCALENDAR"); r.children.push(ev.clone()); r } };
         let occ = occurrences(std::slice::from_ref(&o), day(2026, 12, 2), day(2026, 12, 3));
         assert_eq!(occ[0].alert, Some(10));
         assert_eq!(occ[0].start - occ[0].alerts[0], SignedDuration::from_mins(10));
@@ -2464,7 +2478,7 @@ method = "password"
         let ev = root.children_named("VEVENT").next().unwrap();
         let z = Component::param(ev.get("DTSTART").unwrap(), "TZID").unwrap().to_string();
         assert!(z.starts_with("America/"), "an Eastern-rules zone: {z}");
-        let o = vec![Object { id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: root }];
+        let o = vec![Object { graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: root }];
         let occ = occurrences(&o, day(2026, 12, 10), day(2026, 12, 11));
         assert_eq!(occ[0].start.strftime("%H:%M").to_string(), "19:00", "14:00 Eastern is 19:00 UTC");
         let ist = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:My Zone\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";

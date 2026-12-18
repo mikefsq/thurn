@@ -359,6 +359,7 @@ pub struct CalendarRow {
 }
 
 pub struct ObjectRow {
+    pub(crate) graph_versions: Option<String>,
     pub id: i64,
     pub collection: i64,
     pub url: String,
@@ -367,8 +368,12 @@ pub struct ObjectRow {
 }
 
 impl ObjectRow {
+    pub(crate) fn versions(&self) -> crate::graph_calendar::Versions {
+        self.graph_versions.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
+    }
+
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self { id: row.get(0)?, collection: row.get(1)?, url: row.get(2)?, etag: row.get(3)?, data: row.get(4)? })
+        Ok(Self { graph_versions: row.get(5)?, id: row.get(0)?, collection: row.get(1)?, url: row.get(2)?, etag: row.get(3)?, data: row.get(4)? })
     }
 }
 /// The message an invitation came in: id, account, folder, its special use, date.
@@ -3128,7 +3133,7 @@ impl Store {
 
     /// Cached cards, optionally filtered by address book.
     pub fn cards(&self, book: Option<i64>) -> Result<Vec<ObjectRow>> {
-        let mut stmt = self.db.prepare("SELECT id, book, url, etag, data FROM cards WHERE ?1 IS NULL OR book = ?1")?;
+        let mut stmt = self.db.prepare("SELECT id, book, url, etag, data, NULL FROM cards WHERE ?1 IS NULL OR book = ?1")?;
         let rows = stmt.query_map([book], ObjectRow::read)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -3191,9 +3196,9 @@ impl Store {
 
     pub(crate) fn visit_events(&self, calendar: Option<i64>, mut visit: impl FnMut(ObjectRow)) -> Result<()> {
         let sql = if calendar.is_some() {
-            "SELECT id, calendar, url, etag, data FROM events WHERE calendar = ?1"
+            "SELECT id, calendar, url, etag, data, graph_versions FROM events WHERE calendar = ?1"
         } else {
-            "SELECT id, calendar, url, etag, data FROM events"
+            "SELECT id, calendar, url, etag, data, graph_versions FROM events"
         };
         let mut stmt = self.db.prepare(sql)?;
         for row in stmt.query_map(rusqlite::params_from_iter(calendar), ObjectRow::read)? {
@@ -3203,13 +3208,17 @@ impl Store {
     }
 
     pub fn put_event(&self, calendar: i64, url: &str, etag: &str, data: &str) -> Result<()> {
+        self.put_versioned_event(calendar, url, etag, data, None)
+    }
+
+    pub(crate) fn put_versioned_event(&self, calendar: i64, url: &str, etag: &str, data: &str, versions: Option<&str>) -> Result<()> {
         if self.db.is_autocommit() {
-            return self.transaction(|s| s.put_event(calendar, url, etag, data));
+            return self.transaction(|s| s.put_versioned_event(calendar, url, etag, data, versions));
         }
         self.db.execute(
-            "INSERT INTO events (calendar, url, etag, data) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (calendar, url) DO UPDATE SET etag = excluded.etag, data = excluded.data",
-            params![calendar, url, etag, data],
+            "INSERT INTO events (calendar, url, etag, data, graph_versions) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, graph_versions=excluded.graph_versions",
+            params![calendar, url, etag, data, versions],
         )?;
         self.events_changed();
         Ok(())
@@ -3692,6 +3701,9 @@ fn update_schema(db: &Connection) -> Result<()> {
          UPDATE books SET ctag = '', token = '';
          UPDATE calendars SET ctag = '', token = '';",
     )?;
+    if !has("events", "graph_versions")? {
+        db.execute_batch("ALTER TABLE events ADD COLUMN graph_versions TEXT")?;
+    }
     if !has("events", "jmap_json")? {
         db.execute_batch("ALTER TABLE events ADD COLUMN jmap_json TEXT")?;
     }

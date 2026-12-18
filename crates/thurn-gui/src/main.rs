@@ -1899,11 +1899,13 @@ impl Gui {
     }
 
     /// Send after a few seconds, so it can still be undone.
-    fn queue_send(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) {
+    fn queue_send(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) -> bool {
+        if self.pending.borrow().iter().any(|p| Rc::ptr_eq(&p.window, &window)) { return false; }
         self.pending.borrow_mut().push(Pending { due: Instant::now() + UNDO_SEND, draft, window });
         self.wake_at(Instant::now() + Duration::from_secs(1));
         self.undo.set_visible(true);
         self.show_pending();
+        true
     }
 
     fn show_pending(&self) {

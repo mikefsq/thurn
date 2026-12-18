@@ -60,7 +60,27 @@ pub fn base() -> String {
 
 const SELECT: &str = "id,displayName,givenName,middleName,surname,emailAddresses,businessPhones,homePhones,mobilePhone,companyName,department,jobTitle,personalNotes,homeAddress,businessAddress,otherAddress,title,generation,nickName,birthday,businessHomePage,spouseName,children,manager,assistantName,imAddresses,yomiGivenName,yomiSurname";
 
+/// POST is a mutation unless the caller declares a read-only operation
+/// (an all-GET batch or an availability query).
+#[derive(Clone, Copy)]
+pub enum Operation { Get, ReadPost, Post, Patch, Delete }
+
+impl Operation {
+    fn method(self) -> reqwest::Method {
+        use reqwest::Method;
+        match self {
+            Self::Get => Method::GET,
+            Self::ReadPost | Self::Post => Method::POST,
+            Self::Patch => Method::PATCH,
+            Self::Delete => Method::DELETE,
+        }
+    }
+
+    fn replayable(self) -> bool { matches!(self, Self::Get | Self::ReadPost | Self::Delete) }
+}
+
 pub struct Graph {
+    origin: String,
     http: reqwest::Client,
     token: std::sync::RwLock<String>,
     mail_account: Option<(Box<crate::config::Account>, crate::Paths)>,
@@ -68,7 +88,7 @@ pub struct Graph {
 
 fn http_error(method: &reqwest::Method, url: &str, status: reqwest::StatusCode, detail: &str) -> anyhow::Error {
     let message = match status {
-        reqwest::StatusCode::PRECONDITION_FAILED => "The item changed on the server. Sync and try again.".to_string(),
+        reqwest::StatusCode::PRECONDITION_FAILED => return anyhow::Error::msg(status).context(crate::graph_calendar::Conflict::Changed),
         reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
             format!("Microsoft 365 refused access ({status}). Sign in again in Account Settings → Servers.")
         }
@@ -123,6 +143,7 @@ pub struct Stored {
 /// Reject redirects because HTTP 307 and 308 can forward private request bodies to another host.
 fn client(base: &str) -> Result<reqwest::Client> {
     Ok(thurn_dav::service_http(&reqwest::Url::parse(base)?)?
+        .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(60))
         .user_agent(concat!("thurn/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
@@ -144,8 +165,10 @@ fn folder_entries(items: &[Value], base: &str) -> Vec<(String, Option<String>)> 
 impl Graph {
     pub fn new(token: String) -> Result<Graph> {
         let token = fixture_token()?.unwrap_or(token);
+        let origin = base();
         Ok(Graph {
-            http: client(&base())?,
+            http: client(&origin)?,
+            origin,
             token: token.into(),
             mail_account: None,
         })
@@ -157,43 +180,45 @@ impl Graph {
         Ok(client)
     }
 
-    /// Honor Retry-After on 429 and 503 responses.
-    pub async fn call(&self, method: reqwest::Method, url: &str, body: Option<&Value>, if_match: Option<&str>) -> Result<(reqwest::StatusCode, Value)> {
+    /// Retry refused requests. An ambiguous failure must never replay a mutation.
+    pub async fn call(&self, op: Operation, url: &str, body: Option<&Value>, if_match: Option<&str>) -> Result<(reqwest::StatusCode, Value)> {
         let body = match body {
             Some(b) => Some(("application/json", serde_json::to_vec(b)?)),
             None => None,
         };
-        self.call_raw(method, url, body, if_match).await
+        self.call_raw(op, url, body, if_match).await
     }
 
     /// Accept an explicit content type for non-JSON requests.
-    pub async fn call_raw(&self, method: reqwest::Method, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>) -> Result<(reqwest::StatusCode, Value)> {
-        let resp = self.request(method.clone(), url, body, if_match).await?;
+    pub async fn call_raw(&self, op: Operation, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>) -> Result<(reqwest::StatusCode, Value)> {
+        let resp = self.request(op, url, body, if_match).await?;
+        let method = op.method();
         let status = resp.status();
         let text = resp.text().await.with_context(|| format!("{method} {url}"))?;
         Ok((status, reply_body(&text).with_context(|| format!("{method} {url}"))?))
     }
 
     pub(crate) async fn download(&self, url: &str, file: &mut std::fs::File) -> Result<()> {
-        let mut response = self.request(reqwest::Method::GET, url, None, None).await?;
+        let mut response = self.request(Operation::Get, url, None, None).await?;
         while let Some(chunk) = response.chunk().await? {
             std::io::Write::write_all(file, &chunk)?;
         }
         Ok(())
     }
 
-    pub(crate) async fn request(&self, method: reqwest::Method, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>) -> Result<reqwest::Response> {
-        self.request_with_prefer(method, url, body, if_match, None).await
+    pub(crate) async fn request(&self, op: Operation, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>) -> Result<reqwest::Response> {
+        self.request_with_prefer(op, url, body, if_match, None).await
     }
 
     pub(crate) async fn mail_delta_page(&self, url: &str) -> Result<Value> {
-        let response = self.request_with_prefer(reqwest::Method::GET, url, None, None, Some("odata.maxpagesize=100")).await?;
+        let response = self.request_with_prefer(Operation::Get, url, None, None, Some("odata.maxpagesize=100")).await?;
         let bytes = response.bytes().await.with_context(|| format!("GET {url}"))?;
         serde_json::from_slice(&bytes).with_context(|| format!("GET {url}"))
     }
 
-    async fn request_with_prefer(&self, method: reqwest::Method, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>, prefer: Option<&str>) -> Result<reqwest::Response> {
-        anyhow::ensure!(on_graph(url, &base()), "{url} isn't a Microsoft Graph address; the sign-in isn't sent there");
+    async fn request_with_prefer(&self, op: Operation, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>, prefer: Option<&str>) -> Result<reqwest::Response> {
+        anyhow::ensure!(on_graph(url, &self.origin), "{url} isn't a Microsoft Graph address; the sign-in isn't sent there");
+        let method = op.method();
         let mut renewed = false;
         for attempt in 0..6 {
             let token = self.token.read().unwrap().clone();
@@ -206,7 +231,13 @@ impl Graph {
             if let Some(e) = if_match {
                 req = req.header("If-Match", e);
             }
-            let resp = req.send().await.with_context(|| format!("{method} {url}"))?;
+            let resp = match req.send().await {
+                Err(e) if attempt < 5 && (e.is_connect() || op.replayable() && (e.is_timeout() || e.is_request())) => {
+                    tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                    continue;
+                }
+                result => result.with_context(|| format!("{method} {url}"))?,
+            };
             let status = resp.status();
             // A baseline of a large mailbox can outlive its access token.
             if status == reqwest::StatusCode::UNAUTHORIZED && !renewed && attempt < 5
@@ -219,7 +250,7 @@ impl Graph {
                     continue;
                 }
             }
-            if (status.as_u16() == 429 || status.as_u16() == 503) && attempt < 5 {
+            if (status.as_u16() == 429 || op.replayable() && status.as_u16() == 503) && attempt < 5 {
                 let wait = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(2u64 << attempt);
                 tokio::time::sleep(Duration::from_secs(wait.min(60))).await;
                 continue;
@@ -253,7 +284,7 @@ impl Graph {
         let mut next = Some(first);
         while let Some(url) = next {
             anyhow::ensure!(visited.insert(url.clone()), "Graph listing repeated a page");
-            let (_, v) = self.call(reqwest::Method::GET, &url, None, None).await?;
+            let (_, v) = self.call(Operation::Get, &url, None, None).await?;
             let (items, more) = page(v).with_context(|| format!("GET {url}"))?;
             if matched(items)? { return Ok(true); }
             next = more;
@@ -274,17 +305,17 @@ impl Graph {
     }
 
     pub async fn create(&self, folder: &str, card: &Card) -> Result<Stored> {
-        let (_, v) = self.call(reqwest::Method::POST, folder, Some(&from_card(card)?), None).await?;
+        let (_, v) = self.call(Operation::Post, folder, Some(&from_card(card)?), None).await?;
         stored(&v).context("the server's reply had no contact")
     }
 
     pub async fn update(&self, url: &str, etag: &str, card: &Card) -> Result<Stored> {
-        let (_, v) = self.call(reqwest::Method::PATCH, url, Some(&from_card(card)?), Some(etag)).await?;
+        let (_, v) = self.call(Operation::Patch, url, Some(&from_card(card)?), Some(etag)).await?;
         stored(&v).context("the server's reply had no contact")
     }
 
     pub async fn delete(&self, url: &str, etag: &str) -> Result<()> {
-        match self.call(reqwest::Method::DELETE, url, None, Some(etag)).await {
+        match self.call(Operation::Delete, url, None, Some(etag)).await {
             Err(e) if is_not_found(&e) => Ok(()),
             r => r.map(|_| ()),
         }
@@ -467,8 +498,53 @@ pub fn from_card(card: &Card) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // First consume the entire request. A replay gets a success response so
+    // the assertion distinguishes lost acknowledgements from safe retries.
+    pub(crate) async fn after_accept(op: Operation, first: u16) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}/v1.0", listener.local_addr()?);
+        let graph = Graph { http: client(&origin)?, origin: origin.clone(), token: String::from("test").into(), mail_account: None };
+        let body = !matches!(op, Operation::Get | Operation::Delete);
+        let server = tokio::spawn(async move {
+            for status in [first, 200] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                if body {
+                    let mut data = [0; 4];
+                    socket.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"data");
+                }
+                if status != 0 {
+                    let reply = format!("HTTP/1.1 {status} test\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let result = graph.request(op, &format!("{origin}/me/sendMail"),
+            body.then(|| ("text/plain", b"data".to_vec())), None).await;
+        server.abort();
+        result.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn retry_only_safe_operations_after_acceptance() {
+        use Operation::*;
+        for status in [503, 0] {
+            for op in [Get, ReadPost, Delete] { after_accept(op, status).await.unwrap(); }
+            for op in [Post, Patch] {
+                let err = after_accept(op, status).await.unwrap_err();
+                assert!(!crate::send::not_sent(&err));
+            }
+        }
+        after_accept(Post, 429).await.unwrap();
+    }
 
     #[test]
     fn fixture_resolution() {
