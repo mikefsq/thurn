@@ -6,6 +6,7 @@ Only the disposable Thurn process sees the simulated desktop and power events.
 """
 import argparse
 import json
+import mmap
 import os
 from pathlib import Path
 import signal
@@ -157,6 +158,12 @@ def run(args, home, server, address, cli):
                XDG_CONFIG_HOME=str(home/"config"), XDG_DATA_HOME=str(home/"share"),
                DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
                GIO_USE_NETWORK_MONITOR="networkmanager", GIO_USE_NOTIFICATION_BACKEND="fdo")
+
+    # A normal build must refuse the development driver before GTK starts.
+    with gui.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        assert image.find(b"THURN_SHOT") == -1
+    refused = subprocess.run([gui, "--screenshot", os.devnull], env=env, capture_output=True, timeout=10)
+    assert refused.returncode != 0 and b"built without the dev-shots feature" in refused.stderr
 
     def command(*argv):
         subprocess.run(argv, env=env, check=True, timeout=10, stdin=subprocess.DEVNULL)
@@ -400,6 +407,8 @@ def gtk_tests(home, address, profile):
         "overlay::half_scrolled_view_clips_the_native_child",
         "context_menus_enable_expected_actions",
         "registered_actions_match_the_menu_contract",
+        "menus::every_menu_action_is_registered",
+        "calendar::new_subscription_updates_cfg",
         "addressbook::search_refresh_keeps_selection_state",
         "live::tests::quit_confirms_each_unsaved_draft",
         "calendar::stale_edit_stays_open_until_saved",

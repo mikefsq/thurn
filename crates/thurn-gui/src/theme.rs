@@ -1,4 +1,6 @@
 //! Follow GTK settings and Plasma's live Breeze palette.
+#[cfg(has_html_view)]
+use crate::html_api::HtmlApi as _;
 use super::*;
 
 pub(super) const MIN_PT: i32 = 9;
@@ -114,7 +116,7 @@ impl Gui {
                 gui.pane_bg.set(gui.measure_pane_color());
                 let bg = gui.pane_color(&gui.preview);
                 gui.html.refresh_theme(bg);
-                for window in gui.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+                for window in gui.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade) {
                     window.pane().html.refresh_theme(bg);
                 }
             });

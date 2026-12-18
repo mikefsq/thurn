@@ -235,7 +235,7 @@ impl Gui {
     pub(super) fn refresh_scan_views(&self) {
         self.show_selected_again();
         for w in self
-            .message_windows
+            .windows.messages
             .borrow()
             .iter()
             .filter_map(std::rc::Weak::upgrade)

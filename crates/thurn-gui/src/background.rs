@@ -1,5 +1,7 @@
 //! Window lifetime is separate from the mail engine. The main window stays
 //! registered while hidden, keeping the GtkApplication and its actions alive.
+#[cfg(has_html_view)]
+use crate::html_api::HtmlApi as _;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,10 +87,10 @@ impl Gui {
                 self.address_book();
             }
             Action::Compose => {
-                let before = self.composers.borrow().len();
+                let before = self.send_queue.composers.borrow().len();
                 self.start_compose("compose");
                 // Show the status message if no sending account is available.
-                if self.composers.borrow().len() == before {
+                if self.send_queue.composers.borrow().len() == before {
                     self.window.present();
                 }
             }
@@ -147,7 +149,7 @@ impl Gui {
                 }
                 g.preview.show_status("");
                 window.set_visible(false);
-                #[cfg(has_webkit)]
+                #[cfg(has_html_view)]
                 g.html.release();
             } else {
                 g.request_quit();
@@ -191,7 +193,7 @@ impl Gui {
             );
             return;
         }
-        let book = self.abook.borrow().clone();
+        let book = self.windows.address_book.borrow().clone();
         if let Some(book) = book.filter(|b| b.dirty()) {
             book.window.present();
             let gui = book.gui();
@@ -202,8 +204,8 @@ impl Gui {
             return;
         }
         self.flush_sends(true);
-        if self.composers.borrow().iter().any(|c| c.busy()) {
-            self.quit_after_compose.set(true);
+        if self.send_queue.composers.borrow().iter().any(|c| c.busy()) {
+            self.send_queue.quit_after_compose.set(true);
             self.set_status("Waiting for the compose operation to finish…", false);
             return;
         }
@@ -211,16 +213,16 @@ impl Gui {
             self.save_state();
         }
         // One draft prompt at a time. A Save or Discard resumes this check.
-        let open = self.composers.borrow().clone();
+        let open = self.send_queue.composers.borrow().clone();
         for c in open {
             c.close();
             if self
-                .composers
+                .send_queue.composers
                 .borrow()
                 .iter()
                 .any(|other| Rc::ptr_eq(&c, other))
             {
-                self.quit_after_compose.set(true);
+                self.send_queue.quit_after_compose.set(true);
                 return;
             }
         }
@@ -233,7 +235,7 @@ impl Gui {
         }
         self.quitting.set(true);
         self.cancel_scan();
-        let settings = self.settings.borrow().clone();
+        let settings = self.windows.settings.borrow().clone();
         if let Some(s) = settings {
             s.close();
         }

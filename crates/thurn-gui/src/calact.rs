@@ -48,7 +48,7 @@ impl Refresh {
 
 impl Gui {
     pub(crate) fn calendar_activity(self: &Rc<Self>) {
-        if let Some(w) = self.calact_win.borrow().as_ref() {
+        if let Some(w) = self.windows.cal_activity.borrow().as_ref() {
             w.window.present();
             w.refresh();
             return;
@@ -96,11 +96,11 @@ impl Gui {
         let g = Rc::downgrade(self);
         window.connect_close_request(move |_| {
             if let Some(g) = g.upgrade() {
-                g.calact_win.borrow_mut().take();
+                g.windows.cal_activity.borrow_mut().take();
             }
             glib::Propagation::Proceed
         });
-        *self.calact_win.borrow_mut() = Some(me.clone());
+        *self.windows.cal_activity.borrow_mut() = Some(me.clone());
         me.refresh();
         window.present();
     }
@@ -112,7 +112,7 @@ impl CalActivity {
     /// Read invitation files in the background before populating the activity list.
     pub fn refresh(self: &Rc<Self>) {
         let Some(g) = self.gui.upgrade() else { return };
-        let (cfg, paths) = (g.pim_config(), g.paths.clone());
+        let (cfg, paths) = (g.cfg(), g.paths.clone());
         self.load(move || (
             act::pending(&cfg, &paths).map_err(|e| format!("{e:#}")),
             act::history(&paths, 2000).unwrap_or_default()
@@ -192,7 +192,7 @@ impl CalActivity {
     }
 
     fn clear_detail(&self) {
-        crate::extra::clear_box(&self.detail);
+        crate::dialogs::clear_box(&self.detail);
     }
 
     fn show(self: &Rc<Self>, item: &Item) {
@@ -317,7 +317,7 @@ impl CalActivity {
         let d = &self.detail;
         let head = gtk::Label::builder().label("In your calendar").xalign(0.0).css_classes(["heading"]).margin_top(10).build();
         d.append(&head);
-        let matches = invite::existing(&g.pim_config(), &g.store, account, uid).unwrap_or_default();
+        let matches = invite::existing(&g.cfg(), &g.store, account, uid).unwrap_or_default();
         match matches.as_slice() {
             [(o, c)] => {
                 let Some(inv) = invite::parse(&o.ical.to_string()) else { return };
@@ -403,7 +403,7 @@ fn refresh_after_interruption() -> anyhow::Result<()> {
     use crate::live::tests::{test_mailboxes, wait};
     let (_app, gui, ..) = test_mailboxes()?;
     gui.calendar_activity();
-    let activity = gui.calact_win.borrow().clone().unwrap();
+    let activity = gui.windows.cal_activity.borrow().clone().unwrap();
     activity.refresh();
     activity.refresh();
     assert!(activity.refresh_state.get() == Refresh::Again);
@@ -427,7 +427,7 @@ fn refresh_after_interruption() -> anyhow::Result<()> {
     let weak = Rc::downgrade(&activity);
     drop(activity);
     gui.calendar_activity();
-    let other = gui.calact_win.borrow().clone().unwrap();
+    let other = gui.windows.cal_activity.borrow().clone().unwrap();
     wait(|| other.refresh_state.get() == Refresh::Idle);
     release.send(())?;
     wait(|| done.try_recv().is_ok()); // test-only receiver

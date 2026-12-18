@@ -135,7 +135,7 @@ impl Gui {
             self.show_selected_again();
         }
         for window in self
-            .message_windows
+            .windows.messages
             .borrow()
             .iter()
             .filter_map(std::rc::Weak::upgrade)

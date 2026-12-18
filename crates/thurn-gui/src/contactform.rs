@@ -339,7 +339,7 @@ impl ContactForm {
         self.job.set_text(&card.text("TITLE"));
         self.company_card.set_active(card.is_company());
         for s in &self.sections {
-            crate::extra::clear_box(&s.rows_box);
+            crate::dialogs::clear_box(&s.rows_box);
             s.rows.borrow_mut().clear();
             match s.kind {
                 "ADR" => {

@@ -83,12 +83,10 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 "$exe" db check
 objdump -p "$exe" | grep 'DLL Name'
 
-# Exercise the reader against the same offline Maildir. The screenshot
-# command closes the window once GTK has rendered the selected message.
+# Exercise the reader against the same offline Maildir. Check that GTK renders into a texture.
 desktop=target/windows/release/thurn.exe
 objdump -p "$desktop" | grep 'DLL Name'
-GSK_RENDERER=cairo timeout 60s "$desktop" --screenshot "$(cygpath -aw "$profile/reader.png")"
-test -s "$profile/reader.png"
+GSK_RENDERER=cairo timeout 60s "$desktop" --check-render
 
 # Some Windows GnuPG distributions use a home beside the binaries even
 # when GNUPGHOME is set. Keep both locations inside this test run.

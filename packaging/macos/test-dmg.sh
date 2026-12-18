@@ -50,5 +50,4 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 run "$cli" sync --once
 run "$cli" search --ids Portabilitycheck | grep -F Portabilitycheck
 run "$cli" db check
-run "$gui" --screenshot "$work/reader.png"
-test -s "$work/reader.png"
+run "$gui" --check-render

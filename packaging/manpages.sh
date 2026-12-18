@@ -152,9 +152,6 @@ thurn \\- mail, calendars, and contacts for the desktop
 .br
 .B thurn
 .RB { \-\-register " | " \-\-version }
-.br
-.B thurn \-\-screenshot
-.I FILE.png
 .SH DESCRIPTION
 Read mail through IMAP, JMAP, or Microsoft Graph. Create or attach a local
 Maildir to archive messages and their attachments. Moving a message to a local
@@ -196,9 +193,6 @@ On macOS, print instructions for registering Thurn.app.
 .TP
 .BR \-V ", " \-\-version
 Print the version and build information, then exit.
-.TP
-.BI "\-\-screenshot " FILE.png
-Save a screenshot of the desktop app to the given path and exit.
 MAN
 {
     files_and_environment

@@ -1,0 +1,67 @@
+# thurn configuration. One [[account]] block per mailbox.
+# Sync windows use m or mo for 30 days. Poll intervals and relative Send-At use m for minutes.
+
+# [[account]]
+# Use Add Account or thurn-cli account add to generate a fresh ID.
+# Keep the id (or legacy name) unchanged. It identifies local mail and credentials.
+# To rename an account, edit display_name. The sender's name is under account.identity.
+# name = "home"                       # Legacy storage key
+# display_name = "Home"
+# mail_dir = "/mnt/data/mail"          # Maildir location (default: mail/ in the data directory)
+#
+# [[account.identity]]                # One block per address. The first is the default sender.
+# address = "me@example.com"
+# name = "My Name"
+#
+# [[account.identity]]
+# address = "*@me.anonaddy.me"        # Replies preserve the exact matching alias
+#
+# [account.imap]
+# host = "imap.example.com"
+# user = "me@example.com"
+# # port = 993
+# # security = "tls"                 # tls | starttls | plain (loopback only)
+#
+# [account.smtp]
+# host = "smtp.example.com"
+# # security = "tls"                 # tls (465) | starttls (587)
+# # save_sent = "auto"               # auto | client | server (Choose where sent messages are filed)
+#
+# [account.auth]
+# method = "password"
+# password_cmd = "pass show mail/home"
+#
+# [account.dav]                       # CardDAV contacts. Use [account.cal] for CalDAV.
+# url = "https://dav.example.org/"
+# # allowed_origins = ["https://storage.example.org:8443"]  # Additional servers trusted with this service's credentials
+#
+# [account.sync]
+# headers = "all"                     # all | none | 30d | 12w | 6m | 2y
+# bodies = "1y"                       # Download full messages within this age limit
+# max_body_size = "25M"               # Fetch larger messages when opened
+# attachments = "all"                 # all | none | size limit (e.g. 1M)
+#                                     # Fetch deferred parts with thurn-cli complete
+# watch = ["INBOX"]                   # Folders monitored with IMAP IDLE
+# poll_interval = "5m"                # Other Graph folders or folders outside the watch list
+# graph_inbox_interval = "30s"        # Graph Inbox only. Folder discovery runs every 30 minutes.
+# exclude = []
+# local_delete = "trash"              # Action when another client deletes a Maildir message: trash | expunge | ignore
+
+# Microsoft 365 with IMAP and SMTP:
+# [[account]]
+# name = "work"                       # Legacy storage key
+# display_name = "Work"
+# [[account.identity]]
+# address = "me@company.com"
+# [account.imap]
+# host = "outlook.office365.com"
+# user = "me@company.com"
+# [account.smtp]
+# host = "smtp.office365.com"
+# security = "starttls"
+# [account.auth]
+# method = "oauth2"
+# provider = "microsoft"
+# # client_id = "<your Azure app id>"  # default: build-time registration, if set
+# # tenant = "common"
+# Then run: thurn-cli auth work

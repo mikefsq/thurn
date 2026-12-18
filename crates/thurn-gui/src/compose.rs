@@ -96,6 +96,23 @@ fn optional_header(gui: &Rc<Gui>, menu: &gtk::Box, label: &gtk::Label, field: &i
     check
 }
 
+struct Headers {
+    grid: gtk::Grid,
+    identities: Vec<(String, Addr)>,
+    from: gtk::DropDown,
+    /// A custom From address still uses the previously selected sending account.
+    from_other: gtk::Entry,
+    to: gtk::Entry,
+    reply_to: gtk::Entry,
+    priority: gtk::DropDown,
+    cc: gtk::Entry,
+    bcc: gtk::Entry,
+    subject: gtk::Entry,
+    security: gtk::DropDown,
+    sec_row: gtk::Box,
+    protocol: gtk::DropDown,
+}
+
 impl Compose {
     /// Route menu actions to the frontmost composer.
     pub(crate) fn window(&self) -> &gtk::Window {
@@ -124,40 +141,8 @@ impl Compose {
         });
     }
 
-    pub fn open(gui: &Rc<Gui>, draft: Draft, original: Option<OriginalMessage>, kind: Option<ReplyKind>) -> Rc<Compose> {
-        let title = match (kind, &original) {
-            (Some(ReplyKind::All), _) => "Reply All",
-            (Some(ReplyKind::List), _) => "Reply to List",
-            (Some(ReplyKind::Sender), _) => "Reply",
-            (None, Some(_)) => "Forward",
-            (None, None) => "New Message",
-        };
-        let window = gtk::Window::builder().title(format!("{title} — thurn")).default_width(900).default_height(720).build();
-        // Keep the application alive while a compose window remains open.
-        window.set_application(gui.window.application().as_ref());
-
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        bar.add_css_class("toolbar");
-        let send = gtk::Button::with_label("Send");
-        send.add_css_class("suggested-action");
-        send.set_tooltip_text(Some("Send (Ctrl+Enter). Undo is available briefly."));
-        let later = gtk::Button::with_label("Send Later…");
-        later.set_tooltip_text(Some("Save in Drafts until the scheduled send time"));
-        let save = gtk::Button::with_label("Save Draft");
-        let template = gtk::Button::with_label("Save as Template");
-        template.set_tooltip_text(Some("Save in Templates for reuse"));
-        let cancel = gtk::Button::with_label("Cancel");
-        let attach = gtk::Button::with_label("Attach…");
-        let toggle = gtk::Button::new();
-        toggle.set_visible(kind.is_some());
-        for b in [&send, &later, &save, &template, &cancel] {
-            bar.append(b);
-        }
-        bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        bar.append(&attach);
-        bar.append(&toggle);
-
-        let identities = identities(&gui.cfg(), &draft);
+    fn build_headers(gui: &Rc<Gui>, draft: &Draft) -> Headers {
+        let identities = identities(&gui.cfg(), draft);
         let mut names: Vec<String> = identities.iter().map(|(acct, a)| format!("{a}   ({})", gui.account_label(acct))).collect();
         names.push("Other address…".into());
         let from = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
@@ -202,14 +187,16 @@ impl Compose {
         let label = labelled(&grid, 7, "Priority", &priority);
         let check = optional_header(gui, &headers, &label, &priority, priority.selected() != 0);
         priority.connect_selected_notify(move |priority| header_populated(&check, priority.selected() != 0));
+        Headers { grid, identities, from, from_other, to, cc, bcc, subject, reply_to, priority, security, protocol, sec_row }
+    }
 
-        let attach_box = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).max_children_per_line(6).css_classes(["attachments"]).build();
+    fn build_editor(gui: &Rc<Gui>, draft: &Draft, new_message: bool) -> (Rc<crate::richtext::RichEditor>, gtk::DropDown) {
         // Replies start in plain text because their quoted body is plain text.
         let editor = crate::richtext::RichEditor::new();
         crate::spell::attach(&editor.view, &gui.paths.data_dir, gui.cfg().compose.spell.as_deref());
         // Reopened HTML drafts retain inline images and rich formatting.
         let rich = draft.html.is_some()
-            || if kind.is_some() || original.is_some() { false } else { gui.cfg().compose.format == thurn_core::config::Format::Rich };
+            || (new_message && gui.cfg().compose.format == thurn_core::config::Format::Rich);
         editor.bar.set_visible(false);
         editor.view.add_css_class("body");
         editor.set_rich(rich);
@@ -220,6 +207,47 @@ impl Compose {
         let format = gtk::DropDown::from_strings(&["Plain Text", "Rich Text"]);
         format.set_selected(if rich { 1 } else { 0 });
         format.set_tooltip_text(Some("Rich text is sent as HTML with a plain-text version"));
+        (editor, format)
+    }
+
+    fn weak(self: &Rc<Self>) -> Weak<Self> { Rc::downgrade(self) }
+
+    pub fn open(gui: &Rc<Gui>, draft: Draft, original: Option<OriginalMessage>, kind: Option<ReplyKind>) -> Rc<Compose> {
+        let title = match (kind, &original) {
+            (Some(ReplyKind::All), _) => "Reply All",
+            (Some(ReplyKind::List), _) => "Reply to List",
+            (Some(ReplyKind::Sender), _) => "Reply",
+            (None, Some(_)) => "Forward",
+            (None, None) => "New Message",
+        };
+        let window = gtk::Window::builder().title(format!("{title} — thurn")).default_width(900).default_height(720).build();
+        // Keep the application alive while a compose window remains open.
+        window.set_application(gui.window.application().as_ref());
+
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        bar.add_css_class("toolbar");
+        let send = gtk::Button::with_label("Send");
+        send.add_css_class("suggested-action");
+        send.set_tooltip_text(Some("Send (Ctrl+Enter). Undo is available briefly."));
+        let later = gtk::Button::with_label("Send Later…");
+        later.set_tooltip_text(Some("Save in Drafts until the scheduled send time"));
+        let save = gtk::Button::with_label("Save Draft");
+        let template = gtk::Button::with_label("Save as Template");
+        template.set_tooltip_text(Some("Save in Templates for reuse"));
+        let cancel = gtk::Button::with_label("Cancel");
+        let attach = gtk::Button::with_label("Attach…");
+        let toggle = gtk::Button::new();
+        toggle.set_visible(kind.is_some());
+        for b in [&send, &later, &save, &template, &cancel] {
+            bar.append(b);
+        }
+        bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        bar.append(&attach);
+        bar.append(&toggle);
+
+        let Headers { grid, identities, from, from_other, to, cc, bcc, subject, reply_to, priority, security, protocol, sec_row } = Self::build_headers(gui, &draft);
+        let (editor, format) = Self::build_editor(gui, &draft, kind.is_none() && original.is_none());
+        let attach_box = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).max_children_per_line(6).css_classes(["attachments"]).build();
         bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         bar.append(&format);
         let message = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["statusbar"]).build();
@@ -267,6 +295,41 @@ impl Compose {
             state: Cell::new(SendState::Editing),
             completion,
         });
+        c.init_sender();
+        for (button, action) in [
+            (send, Self::send as fn(&Rc<Self>)), (template, Self::save_template),
+            (later, Self::send_later_dialog), (save, Self::postpone),
+            (cancel, |c| c.window.close()), (attach, Self::pick_files), (c.toggle.clone(), |c| c.toggle_reply_all()),
+        ] {
+            let w = c.weak();
+            button.connect_clicked(move |_| {
+                if let Some(c) = w.upgrade() { action(&c); }
+            });
+        }
+        c.update_schedule_buttons();
+        if let Some(at) = c.draft.borrow().send_at {
+            c.say(&format!("Scheduled for {}", fmt_when(at)), false);
+        }
+        c.wire_headers();
+        c.wire_attachments();
+        c.wire_shortcuts();
+        c.wire_close();
+
+        // Focus the body for replies and the recipient for new messages.
+        if kind.is_some() {
+            c.editor.view.grab_focus();
+            let buf = c.editor.view.buffer();
+            buf.place_cursor(&buf.start_iter());
+        } else {
+            c.to.grab_focus();
+        }
+        gui.send_queue.composers.borrow_mut().push(c.clone());
+        c.window.present();
+        c
+    }
+
+    fn init_sender(self: &Rc<Self>) {
+        let c = self;
         c.richen_signature();
         {
             let d = c.draft.borrow();
@@ -274,7 +337,7 @@ impl Compose {
             c.from.set_selected(index as u32);
         }
         c.load_security();
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         glib::spawn_future_local(async move {
             let keys = gio::spawn_blocking(thurn_core::crypto::personal_key_addresses).await;
             if let (Some(c), Ok(keys)) = (w.upgrade(), keys) {
@@ -285,75 +348,32 @@ impl Compose {
         c.update_toggle();
         c.show_attachments();
         *c.pristine.borrow_mut() = c.snapshot();
+    }
 
-        let w = Rc::downgrade(&c);
-        send.connect_clicked(move |_| {
-            if let Some(c) = w.upgrade() {
-                c.send();
-            }
-        });
-        let w = Rc::downgrade(&c);
-        template.connect_clicked(move |_| {
-            if let Some(c) = w.upgrade() {
-                c.save_template();
-            }
-        });
-        let w = Rc::downgrade(&c);
-        later.connect_clicked(move |_| {
-            if let Some(c) = w.upgrade() {
-                c.send_later_dialog();
-            }
-        });
-        c.update_schedule_buttons();
-        if let Some(at) = c.draft.borrow().send_at {
-            c.say(&format!("Scheduled for {}", fmt_when(at)), false);
-        }
-        let w = Rc::downgrade(&c);
-        save.connect_clicked(move |_| {
-            if let Some(c) = w.upgrade() {
-                c.postpone();
-            }
-        });
-        let w = Rc::downgrade(&c);
-        cancel.connect_clicked(move |_| {
-            if let Some(c) = w.upgrade() {
-                c.window.close();
-            }
-        });
-        let w = Rc::downgrade(&c);
-        attach.connect_clicked(move |_| {
-            if let Some(c) = w.upgrade() {
-                c.pick_files();
-            }
-        });
-        let w = Rc::downgrade(&c);
-        c.toggle.connect_clicked(move |_| {
-            if let Some(c) = w.upgrade() {
-                c.toggle_reply_all();
-            }
-        });
-        let w = Rc::downgrade(&c);
+    fn wire_headers(self: &Rc<Self>) {
+        let c = self;
+        let w = self.weak();
         c.format.connect_selected_notify(move |d| {
             if let Some(c) = w.upgrade() {
                 c.editor.set_rich(d.selected() == 1);
                 c.richen_signature();
             }
         });
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         c.from.connect_selected_notify(move |_| {
             if let Some(c) = w.upgrade() {
                 c.on_from_changed();
             }
         });
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         c.from_other.connect_changed(move |_| {
             if let Some(c) = w.upgrade() { c.apply_sender_security(); }
         });
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         c.security.connect_selected_notify(move |_| {
             if let Some(c) = w.upgrade() { c.security_changed(); }
         });
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         c.protocol.connect_selected_notify(move |_| {
             if let Some(c) = w.upgrade() {
                 c.security_changed();
@@ -362,9 +382,12 @@ impl Compose {
         for e in [&c.to, &c.cc, &c.bcc] {
             c.completion.attach(e);
         }
+    }
 
+    fn wire_attachments(self: &Rc<Self>) {
+        let c = self;
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         drop.connect_drop(move |_, value, _, _| {
             let (Some(c), Ok(files)) = (w.upgrade(), value.get::<gdk::FileList>()) else { return false };
             let paths: Vec<PathBuf> = files.files().iter().filter_map(|f| f.path()).collect();
@@ -373,7 +396,7 @@ impl Compose {
         });
         c.window.add_controller(drop);
 
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         *c.editor.on_attach.borrow_mut() = Some(Box::new(move |p| {
             let Some(c) = w.upgrade() else { return };
             match p {
@@ -392,9 +415,12 @@ impl Compose {
                 }
             }
         }));
+    }
 
+    fn wire_shortcuts(self: &Rc<Self>) {
+        let c = self;
         let keys = gtk::EventControllerKey::new();
-        let w = Rc::downgrade(&c);
+        let w = self.weak();
         keys.connect_key_pressed(move |_, key, _, mods| {
             if mods.intersects(crate::SHORTCUT) && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
                 if let Some(c) = w.upgrade() {
@@ -405,8 +431,11 @@ impl Compose {
             glib::Propagation::Proceed
         });
         c.window.add_controller(keys);
+    }
 
-        let w = Rc::downgrade(&c);
+    fn wire_close(self: &Rc<Self>) {
+        let c = self;
+        let w = self.weak();
         c.window.connect_close_request(move |win| {
             let Some(c) = w.upgrade() else { return glib::Propagation::Proceed };
             if c.state.get() != SendState::Editing {
@@ -436,25 +465,13 @@ impl Compose {
                     Ok(1) => c.postpone(),
                     Ok(2) => {
                         c.done();
-                        if let Some(g) = gui && g.quit_after_compose.replace(false) { g.request_quit(); }
+                        if let Some(g) = gui && g.send_queue.quit_after_compose.replace(false) { g.request_quit(); }
                     }
                     _ => c.edit_again(),
                 }
             });
             glib::Propagation::Stop
         });
-
-        // Focus the body for replies and the recipient for new messages.
-        if kind.is_some() {
-            c.editor.view.grab_focus();
-            let buf = c.editor.view.buffer();
-            buf.place_cursor(&buf.start_iter());
-        } else {
-            c.to.grab_focus();
-        }
-        gui.composers.borrow_mut().push(c.clone());
-        c.window.present();
-        c
     }
 
     pub fn close(&self) {
@@ -463,7 +480,7 @@ impl Compose {
 
     fn forget(&self) {
         if let Some(g) = self.gui.upgrade() {
-            g.composers.borrow_mut().retain(|x| !std::ptr::eq(x.as_ref(), self));
+            g.send_queue.composers.borrow_mut().retain(|x| !std::ptr::eq(x.as_ref(), self));
         }
     }
 
@@ -646,7 +663,7 @@ impl Compose {
         }
     }
 
-    pub(crate) fn say(&self, text: &str, error: bool) { crate::extra::show_status(&self.message, text, error); }
+    pub(crate) fn say(&self, text: &str, error: bool) { crate::dialogs::show_status(&self.message, text, error); }
 
 
     fn pick_files(self: &Rc<Self>) {
@@ -737,7 +754,7 @@ impl Compose {
         self.window.set_sensitive(true);
         self.window.present();
         if let Some(g) = self.gui.upgrade() {
-            g.quit_after_compose.set(false);
+            g.send_queue.quit_after_compose.set(false);
             g.restart_requested.set(false);
             g.archive_request.take();
         }
@@ -804,6 +821,7 @@ impl Compose {
     }
 
     /// Tests: put a picture in the text and build the message.
+    #[cfg(feature = "dev-shots")]
     pub fn demo_inline(&self, png: &std::path::Path) -> Option<Vec<u8>> {
         let f = gio::File::for_path(png);
         let t = gdk::Texture::from_file(&f).ok()?;
@@ -1021,7 +1039,7 @@ impl Compose {
                     editor.state.set(SendState::Editing);
                     g.set_status(&message, false);
                     editor.done();
-                    if g.quit_after_compose.replace(false) { g.request_quit(); }
+                    if g.send_queue.quit_after_compose.replace(false) { g.request_quit(); }
                 }
                 Err(error) => {
                     editor.edit_again();
@@ -1034,6 +1052,7 @@ impl Compose {
 }
 
 /// A button by its label anywhere inside a widget (tests and demos).
+#[cfg(any(test, feature = "dev-shots"))]
 pub fn find_button(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
     if let Some(b) = w.downcast_ref::<gtk::Button>()
         && b.label().as_deref() == Some(label)
@@ -1092,184 +1111,10 @@ fn identities(cfg: &thurn_core::config::Config, draft: &Draft) -> Vec<(String, A
     v
 }
 
-/// Render a window to a PNG (development screenshots).
-pub fn snapshot(w: &impl IsA<gtk::Widget>, path: &std::path::Path) {
-    let w = w.as_ref();
-    let paintable = gtk::WidgetPaintable::new(Some(w));
-    let snap = gtk::Snapshot::new();
-    paintable.snapshot(&snap, w.width() as f64, w.height() as f64);
-    let saved = snap.to_node().and_then(|node| w.native().and_then(|n| n.renderer()).map(|r| r.render_texture(&node, None))).map(|t| t.save_to_png(path));
-    eprintln!("{} {}", if matches!(saved, Some(Ok(()))) { "screenshot:" } else { "screenshot failed:" }, path.display());
-}
-
-/// Exercise a real SMTP reply and capture screenshots. Run with a test account.
-pub fn demo(gui: &Rc<Gui>, dir: std::path::PathBuf) {
-    use std::time::Duration;
-    let steps: Vec<crate::DemoStep> = vec![
-        (1500, Box::new(|g, _| {
-            if g.list.selected().is_none() {
-                g.list.selection.select_item(0, true);
-            }
-            g.start_compose("reply");
-        })),
-        (1200, Box::new(|g, d| {
-            let c = g.composers.borrow().last().cloned().unwrap();
-            snapshot(&c.window, &d.join("compose-1-reply.png"));
-            c.cc.grab_focus();
-            c.cc.set_text("ali");
-            let n = g.contacts.get().map(|v| v.len());
-            let m: Vec<String> = g.contacts.get().map(|v| thurn_core::contacts::complete(&v, "ali", 8).iter().map(|x| x.email.clone()).collect()).unwrap_or_default();
-            eprintln!("demo: contacts {n:?}, 'ali' -> {m:?}, suggestions shown {}", c.completion.is_visible());
-        })),
-        (900, Box::new(|g, d| {
-            let c = g.composers.borrow().last().cloned().unwrap();
-            snapshot(&c.window, &d.join("compose-2-suggest.png"));
-            c.completion.accept(0);
-            let file = d.join("notes.txt");
-            let _ = std::fs::write(&file, "attached from the demo\n");
-            c.add_files(vec![file]);
-            let buf = c.editor.view.buffer();
-            buf.insert(&mut buf.start_iter(), "Thanks — written in the GUI demo.\n");
-            c.security.set_selected(0);
-        })),
-        (900, Box::new(|g, d| {
-            let c = g.composers.borrow().last().cloned().unwrap();
-            snapshot(&c.window, &d.join("compose-3-filled.png"));
-            c.send();
-        })),
-        (1200, Box::new(|g, d| snapshot(&g.window, &d.join("main-4-undo.png")))),
-        (11000, Box::new(|g, d| snapshot(&g.window, &d.join("main-5-sent.png")))),
-        // Exercise Undo with a separate submission.
-        (500, Box::new(|g, _| g.start_compose("compose"))),
-        (800, Box::new(|g, _| {
-            let c = g.composers.borrow().last().cloned().unwrap();
-            c.to.set_text("undo-test@example.com");
-            c.subject.set_text("must not be sent");
-            c.send();
-        })),
-        (1500, Box::new(|g, _| g.undo_send())),
-        (800, Box::new(|g, d| {
-            let open = g.composers.borrow().len();
-            let subject = g.composers.borrow().last().map(|c| c.subject.text().to_string()).unwrap_or_default();
-            eprintln!("demo: after undo {open} compose window open ({subject:?}), {} waiting", g.pending.borrow().len());
-            let last = g.composers.borrow().last().cloned();  // Release the borrow before closing invokes window callbacks.
-            if let Some(c) = last {
-                snapshot(&c.window, &d.join("compose-6-undone.png"));
-                *c.pristine.borrow_mut() = String::new();
-                c.window.close();
-            }
-        })),
-        (11000, Box::new(|g, _| g.window.close())),
-    ];
-    let mut at = 0;
-    for (delay, step) in steps {
-        at += delay;
-        let (g, d) = (Rc::downgrade(gui), dir.clone());
-        glib::timeout_add_local_once(Duration::from_millis(at), move || {
-            if let Some(g) = g.upgrade() {
-                step(&g, &d);
-            }
-        });
-    }
-}
-
-/// --demo-rich DIR: a rich-text message (bold, italic, list, link, quote) sent
-/// through the real code, with a screenshot (development; use a test home).
-pub fn demo_rich(gui: &Rc<Gui>, dir: std::path::PathBuf) {
-    use std::time::Duration;
-    let steps: Vec<crate::DemoStep> = vec![
-        (1500, Box::new(|g, _| g.start_compose("compose"))),
-        (1000, Box::new(|g, _| {
-            let c = g.composers.borrow().last().cloned().unwrap();
-            c.to.set_text("rich@example.com");
-            c.subject.set_text("rich text test");
-            c.format.set_selected(1);
-            let e = &c.editor;
-            let buf = e.view.buffer();
-            buf.set_text("");
-            let mut end = buf.end_iter();
-            buf.insert(&mut end, "Hello ");
-            buf.insert_with_tags_by_name(&mut end, "bold", &["b"]);
-            buf.insert(&mut end, " and ");
-            buf.insert_with_tags_by_name(&mut end, "italic", &["i"]);
-            buf.insert(&mut end, " text.\nFirst point\nSecond point\nquoted line\nsee the site");
-            buf.select_range(&buf.iter_at_line(1).unwrap(), &buf.iter_at_line(2).unwrap());
-            e.list(false);
-            buf.place_cursor(&buf.iter_at_line(3).unwrap());
-            e.toggle_quote();
-            let mut a = buf.iter_at_line(4).unwrap();
-            a.forward_chars(8);
-            let mut b = a;
-            b.forward_chars(4);
-            let tag = gtk::TextTag::builder().name("link:https://example.org/").build();
-            buf.tag_table().add(&tag);
-            buf.apply_tag(&tag, &a, &b);
-        })),
-        (800, Box::new(|g, d| {
-            let c = g.composers.borrow().last().cloned().unwrap();
-            snapshot(&c.window, &d.join("rich-1.png"));
-            eprintln!("demo: html = {}", c.editor.to_html());
-            eprintln!("demo: plain = {:?}", c.editor.to_plain());
-            c.send();
-        })),
-        (11500, Box::new(|g, _| g.window.close())),
-    ];
-    let mut at = 0;
-    for (delay, step) in steps {
-        at += delay;
-        let (g, d) = (Rc::downgrade(gui), dir.clone());
-        glib::timeout_add_local_once(Duration::from_millis(at), move || {
-            if let Some(g) = g.upgrade() {
-                step(&g, &d);
-            }
-        });
-    }
-}
-
-/// --demo-quote: reply with a selection, then quote levels (development).
-pub fn demo_quote(gui: &Rc<Gui>) {
-    use std::time::Duration;
-    let steps: Vec<(u64, crate::GuiAction)> = vec![
-        (1500, Box::new(|g| {
-            g.list.selection.select_item(0, true);
-        })),
-        (700, Box::new(|g| {
-            let buf = g.preview.text.buffer();
-            let text = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
-            if let Some(at) = text.find("invited") {
-                let a = buf.iter_at_offset(text[..at].chars().count() as i32);
-                let b = buf.iter_at_offset((text[..at].chars().count() + 7) as i32);
-                buf.select_range(&a, &b);
-            }
-            g.start_compose("reply");
-        })),
-        (900, Box::new(|g| {
-            let c = g.composers.borrow().last().cloned().unwrap();
-            eprintln!("demo: rich = {}, reply body = {:?}", c.editor.is_rich(), c.editor.to_plain());
-            let buf = c.editor.view.buffer();
-            buf.insert(&mut buf.start_iter(), "My answer");
-            buf.place_cursor(&buf.start_iter());
-            c.editor.quote_level(true);
-            c.editor.quote_level(true);
-            c.editor.quote_level(false);
-            let first = c.editor.to_plain().lines().next().unwrap_or_default().to_string();
-            eprintln!("demo: after up, up, down: {first:?}");
-            *c.pristine.borrow_mut() = String::new();
-            c.window.close();
-        })),
-        (500, Box::new(|g| g.window.close())),
-    ];
-    let mut at = 0;
-    for (delay, step) in steps {
-        at += delay;
-        let g = Rc::downgrade(gui);
-        glib::timeout_add_local_once(Duration::from_millis(at), move || {
-            if let Some(g) = g.upgrade() {
-                step(&g);
-            }
-        });
-    }
-}
+#[cfg(feature = "dev-shots")]
+mod demo;
+#[cfg(feature = "dev-shots")]
+pub use demo::{demo, demo_quote, demo_rich, snapshot};
 
 #[test]
 #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
@@ -1278,7 +1123,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
     use std::sync::mpsc::channel;
     let (_app, g, _db, _, _) = test_mailboxes()?;
     g.open_mailto("mailto:test@example.org?subject=Original");
-    let c = g.composers.borrow().last().unwrap().clone();
+    let c = g.send_queue.composers.borrow().last().unwrap().clone();
     let (tx, rx) = channel();
     UNLOCK.set(Some(rx));
     c.send();
@@ -1291,9 +1136,9 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
     c.to.set_text("other@example.org");
     tx.send(Ok(()))?;
     wait(|| c.state.get() == SendState::Queued);
-    assert_eq!(g.pending.borrow()[0].draft.to[0].email, "test@example.org");
+    assert_eq!(g.send_queue.pending.borrow()[0].draft.to[0].email, "test@example.org");
     assert!(!g.queue_send(c.collect(), c.clone()));
-    assert_eq!(g.pending.borrow().len(), 1);
+    assert_eq!(g.send_queue.pending.borrow().len(), 1);
     g.undo_send();
     assert!(c.window.is_visible() && c.window.is_sensitive());
 
@@ -1302,12 +1147,12 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
         UNLOCK.set(Some(rx));
         c.send();
         g.request_quit();
-        assert!(g.quit_after_compose.get());
+        assert!(g.send_queue.quit_after_compose.get());
         if cancel { tx.send(Err("Canceled".into()))?; }
         drop(tx);
         wait(|| c.state.get() == SendState::Editing);
         assert!(c.message.text().contains(if cancel { "Canceled" } else { "stopped" }));
-        assert!(!g.quit_after_compose.get() && g.pending.borrow().is_empty());
+        assert!(!g.send_queue.quit_after_compose.get() && g.send_queue.pending.borrow().is_empty());
     }
 
     c.editor.view.buffer().set_text("See the attached file.");
@@ -1335,7 +1180,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
         if save { tx.send(Err("Failed".into()))?; }
         drop(tx);
         wait(|| c.state.get() == SendState::Editing);
-        assert!(g.pending.borrow().is_empty() && c.window.is_sensitive());
+        assert!(g.send_queue.pending.borrow().is_empty() && c.window.is_sensitive());
     }
     Ok(())
 }

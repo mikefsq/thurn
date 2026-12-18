@@ -86,7 +86,7 @@ impl Controls {
         self.row.set_visible(false);
         self.note.set_text("");
         self.note.set_visible(false);
-        crate::extra::clear_box(&self.choices);
+        crate::dialogs::clear_box(&self.choices);
         self.choices.set_visible(false);
     }
 }
@@ -161,7 +161,7 @@ impl Gui {
             self.show_request(controls, request);
             return;
         }
-        let matches = match invite::existing(&self.pim_config(), &self.store, account, &inv.uid) {
+        let matches = match invite::existing(&self.cfg(), &self.store, account, &inv.uid) {
             Ok(list) => list,
             Err(e) => { head.set_text(&format!("Calendar lookup failed: {e}")); return; }
         };
@@ -282,7 +282,7 @@ impl Gui {
             }
         };
         refresh(&self.preview);
-        for w in self.message_windows.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+        for w in self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade) {
             refresh(w.pane().p);
         }
     }
@@ -296,7 +296,7 @@ impl Gui {
         let what = glib::markup_escape_text(&inv.summary);
         let place = if inv.location.is_empty() { String::new() } else { format!(" · {}", glib::markup_escape_text(&inv.location)) };
         bar.head.set_markup(&format!("{kind}{from}: <b>{what}</b> — {}{place}{}", when(inv), if inv.recurring { " (repeats)" } else { "" }));
-        let targets = match invite::destinations(&self.pim_config(), &self.store, &request.account, &inv.uid) {
+        let targets = match invite::destinations(&self.cfg(), &self.store, &request.account, &inv.uid) {
             Ok(list) if list.is_empty() => {
                 bar.note.set_text("Turn on calendars (Account Settings → Calendar) to add it.");
                 bar.note.set_visible(true);
@@ -382,9 +382,9 @@ impl Gui {
     }
 
     /// Run network work off the GTK thread and refresh the preview on completion.
-    pub(crate) fn invite_job(self: &Rc<Self>, what: &str, job: impl FnOnce(thurn_core::config::Config, thurn_core::Paths) -> anyhow::Result<String> + Send + 'static) {
+    pub(crate) fn invite_job(self: &Rc<Self>, what: &str, job: impl FnOnce(std::sync::Arc<thurn_core::config::Config>, thurn_core::Paths) -> anyhow::Result<String> + Send + 'static) {
         self.set_status(&format!("{what}…"), false);
-        let (cfg, paths) = (self.pim_config(), self.paths.clone());
+        let (cfg, paths) = (self.cfg(), self.paths.clone());
         let g = Rc::downgrade(self);
         crate::jobs::run("invitation", move || job(cfg, paths).map_err(|e| format!("{e:#}")), move |r| {
             let Some(g) = g.upgrade() else { return };
@@ -399,11 +399,11 @@ impl Gui {
             if g.preview.invite.get_visible() && g.preview.invite_controls.get().is_some_and(|bar| bar.request.borrow().is_none()) {
                 g.show_selected_again();
             }
-            let w = g.calwin.borrow().clone();
+            let w = g.windows.calendar.borrow().clone();
             if let Some(w) = w {
                 w.reload();
             }
-            let a = g.calact_win.borrow().clone();
+            let a = g.windows.cal_activity.borrow().clone();
             if let Some(a) = a {
                 a.refresh();
             }

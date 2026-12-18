@@ -1,0 +1,201 @@
+use super::*;
+
+/// Test the account's configured connections and return one result per check.
+pub async fn test(acct: &Account, paths: &Paths) -> Vec<(String, Result<()>)> {
+    if !acct.mail_enabled { return vec![]; }
+    let mut out = Vec::new();
+    let receive = async {
+        if acct.receives_graph() {
+            crate::graph_inbox::test(acct, paths).await
+        } else if acct.is_jmap() {
+            crate::jmap::connect(acct, paths).await.map(|_| ())
+        } else {
+            let mut c = crate::imap::connect(acct, paths).await?;
+            let _ = c.session.logout().await;
+            Ok(())
+        }
+    }
+    .await;
+    let label = match (&acct.imap, &acct.jmap) {
+        (Some(i), _) => format!("IMAP {}:{}", i.host, i.port()),
+        (_, Some(j)) => format!("JMAP {}", j.url),
+        _ => acct.server(),
+    };
+    out.push((label, receive));
+    if acct.sends_through_graph() {
+        let result = crate::oauth::graph_send_token(acct, paths).await.map(|_| ());
+        out.push(("sending via Microsoft Graph".into(), result));
+    } else if acct.is_jmap() && acct.smtp.is_none() {
+        let result = crate::jmap::connect(acct, paths).await.and_then(|c| crate::jmap::require_capability(&c, "urn:ietf:params:jmap:submission"));
+        out.push(("sending via JMAP submission".into(), result));
+    } else if let Some(smtp) = &acct.smtp {
+        let r = async {
+            crate::send::test_smtp(acct, paths).await?;
+            Ok(())
+        }
+        .await;
+        out.push((format!("SMTP {}:{}", smtp.host, smtp.port()), r));
+    } else {
+        out.push(("SMTP".into(), Err(anyhow::anyhow!("not configured (receiving only)"))));
+    }
+    out
+}
+
+/// One connection check with its account, duration and diagnostic result.
+pub struct Check {
+    pub account: String,
+    pub what: String,
+    pub millis: u128,
+    pub result: std::result::Result<String, String>,
+}
+
+/// One check the Connection Doctor will make (listed before it runs).
+pub struct Step {
+    pub account: String,
+    pub what: String,
+    pub(super) kind: StepKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum GraphCheck {
+    Contacts,
+    Calendars,
+    Send,
+}
+
+pub(super) enum StepKind {
+    JmapContacts(Box<Account>),
+    JmapCalendars(Box<Account>),
+    Receive(Box<Account>),
+    Send(Box<Account>),
+    Dav(Box<Account>, crate::config::Dav, thurn_dav::Kind),
+    /// Microsoft 365 through Graph: contacts, calendars, or permission to send
+    Graph(Box<Account>, GraphCheck),
+    /// Report this result without opening a connection.
+    Known(std::result::Result<String, String>),
+}
+
+/// Test mail accounts first, then standalone DAV services.
+pub fn doctor_plan(cfg: &Config) -> Vec<Step> {
+    let mut out = vec![];
+    let mut mail: Vec<&Account> = cfg.accounts.iter().collect();
+    mail.sort_by_key(|a| a.name.to_lowercase());
+    for acct in mail {
+        if acct.mail_enabled {
+            let receive = match (&acct.imap, &acct.jmap) {
+                (Some(i), _) => format!("IMAP {}:{}", i.host, i.port()),
+                (_, Some(j)) => format!("JMAP {}", j.url),
+                _ => acct.server(),
+            };
+            out.push(Step { account: acct.name.clone(), what: receive, kind: StepKind::Receive(Box::new(acct.clone())) });
+            let send = match &acct.smtp {
+                _ if acct.sends_through_graph() => Step { account: acct.name.clone(), what: "Sending (Microsoft Graph) https://graph.microsoft.com".into(), kind: StepKind::Graph(Box::new(acct.clone()), GraphCheck::Send) },
+                Some(smtp) => Step { account: acct.name.clone(), what: format!("SMTP {}:{}", smtp.host, smtp.port()), kind: StepKind::Send(Box::new(acct.clone())) },
+                None if acct.is_jmap() => Step { account: acct.name.clone(), what: "sending via JMAP submission".into(), kind: StepKind::Send(Box::new(acct.clone())) },
+                None => Step { account: acct.name.clone(), what: "SMTP".into(), kind: StepKind::Known(Ok("not set up (this account only receives)".into())) },
+            };
+            out.push(send);
+        }
+        dav_steps(acct, &mut out);
+    }
+    for d in cfg.dav.iter().filter(|d| d.enabled != Some(false)) {
+        let kind = if d.kind == crate::config::DavKind::Caldav { thurn_dav::Kind::Calendars } else { thurn_dav::Kind::Contacts };
+        out.push(match cfg.pim_account(&d.name) {
+            Ok(acct) => match acct.dav.clone().or(acct.cal.clone()) {
+                Some(c) => Step { account: d.name.clone(), what: dav_label(&c, kind), kind: StepKind::Dav(Box::new(acct), c, kind) },
+                None => Step { account: d.name.clone(), what: "server".into(), kind: StepKind::Known(Err("no server set".into())) },
+            },
+            Err(e) => Step { account: d.name.clone(), what: "settings".into(), kind: StepKind::Known(Err(format!("{e:#}"))) },
+        });
+    }
+    out
+}
+
+fn dav_steps(acct: &Account, out: &mut Vec<Step>) {
+    for (dav, kind) in [(&acct.dav, thurn_dav::Kind::Contacts), (&acct.cal, thurn_dav::Kind::Calendars)] {
+        if let Some(d) = dav.as_ref().filter(|d| d.enabled != Some(false)) {
+            if kind == thurn_dav::Kind::Calendars && acct.jmap_calendars() {
+                out.push(Step { account: acct.name.clone(), what: "Calendars (JMAP)".into(), kind: StepKind::JmapCalendars(Box::new(acct.clone())) });
+                continue;
+            }
+            if kind == thurn_dav::Kind::Contacts && acct.jmap_contacts() {
+                out.push(Step { account: acct.name.clone(), what: "Contacts (JMAP)".into(), kind: StepKind::JmapContacts(Box::new(acct.clone())) });
+                continue;
+            }
+            if acct.is_microsoft() && d.url.is_none() {
+                let (what, check) = if kind == thurn_dav::Kind::Calendars { ("Calendars", GraphCheck::Calendars) } else { ("Contacts", GraphCheck::Contacts) };
+                out.push(Step { account: acct.name.clone(), what: format!("{what} (Microsoft Graph) https://graph.microsoft.com"), kind: StepKind::Graph(Box::new(acct.clone()), check) });
+                continue;
+            }
+            out.push(Step { account: acct.name.clone(), what: dav_label(d, kind), kind: StepKind::Dav(Box::new(acct.clone()), d.clone(), kind) });
+        }
+    }
+}
+
+fn dav_label(d: &crate::config::Dav, kind: thurn_dav::Kind) -> String {
+    format!("{} {}", if kind == thurn_dav::Kind::Calendars { "Calendars (CalDAV)" } else { "Contacts (CardDAV)" }, d.url.as_deref().unwrap_or("(found from the account)"))
+}
+
+impl Step {
+    /// Verify authentication without modifying server data.
+    pub async fn run(&self, paths: &Paths) -> Check {
+        let t = std::time::Instant::now();
+        let result: std::result::Result<String, String> = match &self.kind {
+            StepKind::Known(r) => r.clone(),
+            StepKind::JmapCalendars(acct) => crate::jmap_calendar::test(acct, paths).await
+                .map(|n| format!("{n} calendars")).map_err(|e| format!("{e:#}")),
+            StepKind::JmapContacts(acct) => crate::jmap_contacts::test(acct, paths).await
+                .map(|n| format!("{n} address books")).map_err(|e| format!("{e:#}")),
+            StepKind::Receive(acct) => async {
+                if acct.receives_graph() {
+                    crate::graph_inbox::test(acct, paths).await
+                } else if acct.is_jmap() {
+                    crate::jmap::connect(acct, paths).await.map(|_| ())
+                } else {
+                    let mut c = crate::imap::connect(acct, paths).await?;
+                    let _ = c.session.logout().await;
+                    Ok(())
+                }
+            }
+            .await
+            .map(|_| "connected".to_string())
+            .map_err(|e| format!("{e:#}")),
+            StepKind::Send(acct) if acct.is_jmap() && acct.smtp.is_none() => crate::jmap::connect(acct, paths).await
+                .and_then(|c| crate::jmap::require_capability(&c, "urn:ietf:params:jmap:submission"))
+                .map(|_| "JMAP submission available".to_owned()).map_err(|e| format!("{e:#}")),
+            StepKind::Send(acct) => async {
+                crate::send::test_smtp(acct, paths).await?;
+                Ok(())
+            }
+            .await
+            .map(|_| "connected".to_string())
+            .map_err(|e: anyhow::Error| format!("{e:#}")),
+            StepKind::Graph(acct, check) => async {
+                if *check == GraphCheck::Send {
+                    // Checking permission avoids sending a test message.
+                    crate::oauth::graph_send_token(acct, paths).await?;
+                    return Ok("allowed (nothing sent)".to_string());
+                }
+                let g = crate::graph::client::Graph::new(crate::oauth::graph_token(acct, paths).await?)?;
+                let path = if *check == GraphCheck::Calendars { "me/calendars?$select=name" } else { "me/contactFolders?$select=displayName" };
+                let (_, v) = g.call(crate::graph::client::Operation::Get, &format!("{}/{path}", crate::graph::client::base()), None, None).await?;
+                let names: Vec<String> = v["value"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().or(x["displayName"].as_str()).map(String::from)).collect();
+                Ok::<_, anyhow::Error>(match check {
+                    GraphCheck::Calendars => format!("{} found: {}", names.len(), names.join(", ")),
+                    // Graph lists the default Contacts folder separately.
+                    _ => format!("connected; {} more folders besides Contacts", names.len()),
+                })
+            }
+            .await
+            .map_err(|e| format!("{e:#}")),
+            StepKind::Dav(acct, d, kind) => async {
+                let c = crate::dav_client::client_for(acct, paths, d, *kind).await?;
+                let cols = c.collections(*kind).await?;
+                Ok::<_, anyhow::Error>(format!("{} found: {}", cols.len(), cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")))
+            }
+            .await
+            .map_err(|e| format!("{e:#}")),
+        };
+        Check { account: self.account.clone(), what: self.what.clone(), millis: t.elapsed().as_millis(), result }
+    }
+}

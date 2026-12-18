@@ -162,45 +162,45 @@ impl Gui {
 
     pub(super) fn plan_folder_warmup(&self) {
         let sort = self.list.sort_order();
-        self.folder_cache.borrow_mut().remove_if(|k| k.sort != sort || k.threaded != self.threaded.get());
+        self.rows.cache.borrow_mut().remove_if(|k| k.sort != sort || k.threaded != self.threaded.get());
         let Some(ascending) = date_order(sort) else {
-            self.warm_queue.take();
+            self.rows.warm_queue.take();
             return;
         };
         let cfg = self.cfg();
         let enabled: HashSet<_> = cfg.mailbox_names().collect();
-        let inboxes = self.folder_list.borrow().iter()
+        let inboxes = self.folder_state.list.borrow().iter()
             .filter(|f| f.special.as_deref() == Some("inbox") && f.selectable && f.total > 0 && enabled.contains(f.account.as_str()))
             .map(|f| f.id).collect();
-        self.warm_queue.borrow_mut().plan(ascending, inboxes);
+        self.rows.warm_queue.borrow_mut().plan(ascending, inboxes);
         self.warm_next();
     }
 
     pub(super) fn prefetch_folder(&self, id: i64) {
         if date_order(self.list.sort_order()).is_none() || self.view_folders().contains(&id) { return; }
         let cfg = self.cfg();
-        if self.folder_list.borrow().iter().any(|f| f.id == id && f.selectable && f.total > 0
+        if self.folder_state.list.borrow().iter().any(|f| f.id == id && f.selectable && f.total > 0
             && cfg.mailbox_names().any(|name| name == f.account)) {
-            self.warm_queue.borrow_mut().hovered = Some(id);
+            self.rows.warm_queue.borrow_mut().hovered = Some(id);
             self.warm_next();
         }
     }
 
     pub(super) fn warm_next(&self) {
-        if self.warm_load.get() || self.row_load.borrow().is_some() { return; }
+        if self.rows.warm_load.get() || self.rows.load.borrow().is_some() { return; }
         let Some(ascending) = date_order(self.list.sort_order()) else { return };
         // A foreground opening already read these folders into the same cache.
         let active = self.view_folders();
         let folders = loop {
-            let mut queued = self.warm_queue.borrow_mut().next();
+            let mut queued = self.rows.warm_queue.borrow_mut().next();
             if queued.is_empty() { return; }
             queued.retain(|id| !active.contains(id));
             if !queued.is_empty() { break queued; }
         };
-        let cache = self.opening_cache.clone();
+        let cache = self.rows.opening_cache.clone();
         let paths = self.paths.clone();
         let weak = self.weak.clone();
-        self.warm_load.set(true);
+        self.rows.warm_load.set(true);
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
                 let store = Store::open_reader(&paths)?;
@@ -214,7 +214,7 @@ impl Gui {
             })
             .await;
             if let Some(g) = weak.upgrade() {
-                g.warm_load.set(false);
+                g.rows.warm_load.set(false);
                 if let Ok(Err(e)) = result {
                     log::debug!("Folder header prefetch: {e:#}");
                 }
@@ -234,7 +234,7 @@ impl Gui {
         // private positions for that refresh and republish on a later open.
         let publish = !self.list.uses_shared_order();
         let names = self.list.mailboxes.borrow().clone();
-        let cache = self.opening_cache.clone();
+        let cache = self.rows.opening_cache.clone();
         glib::spawn_future_local(async move {
             let mut seed = None;
             let date_order = date_order(spec.sort);
@@ -268,8 +268,7 @@ impl Gui {
                     }
                     let prepared = PreparedRows::build(rows, complete && spec.threaded, spec.sort, &names);
                     if complete {
-                        g.row_load.take();
-                        if g.dirty_rows.get() { crate::dispatch::wake(); }
+                        if !g.rows.finish_load(&token) { return; }
                         g.install_loaded(
                             Loaded {
                                 rows: prepared,
@@ -281,10 +280,10 @@ impl Gui {
                         g.warm_next();
                         return;
                     }
-                    g.refilling.set(true);
+                    g.rows.refilling.set(true);
                     g.list.install(prepared, &[]).discard();
-                    g.refilling.set(false);
-                    g.opening_visible.set(true);
+                    g.rows.refilling.set(false);
+                    g.rows.opening_visible.set(true);
                     timer.record("folder_opening",count);
                     g.count.set_text(&format!("Showing {count} messages · loading full list…"));
                     log::debug!("Opening headers displayed for {} folders", spec.folders.len());
@@ -299,8 +298,7 @@ impl Gui {
             if token.load(Ordering::Relaxed) {
                 return;
             }
-            g.row_load.take();
-            if g.dirty_rows.get() { crate::dispatch::wake(); }
+            if !g.rows.finish_load(&token) { return; }
             match result {
                 Ok(data) => {
                     let count = data.stamp.count;
@@ -308,9 +306,9 @@ impl Gui {
                     timer.record("folder_complete", count);
                 }
                 Err(e) => {
-                    g.select_after_load.set(None);
+                    g.rows.select_after_load.set(None);
                     g.list_spinner.stop();
-                    g.count.set_text(if g.opening_visible.get() { "Full list unavailable" } else { "" });
+                    g.count.set_text(if g.rows.opening_visible.get() { "Full list unavailable" } else { "" });
                     g.set_status(&format!("Message list: {e:#}"), true);
                 }
             }
@@ -323,36 +321,36 @@ impl Gui {
         let timer = crate::profile::Timer::start();
         let Loaded { rows, stamp } = data;
         let Stamp { count, seq, .. } = stamp;
-        self.last_reload.set(Instant::now());
+        self.rows.last_reload.set(Instant::now());
         let keep = self.list.selection_ids(false).unwrap_or_default();
-        self.refilling.set(true);
-        if self.opening_visible.get() {
+        self.rows.refilling.set(true);
+        if self.rows.opening_visible.get() {
             self.list.finish_opening(rows, &keep).discard();
         } else {
             self.list.install(rows, &keep).discard();
         }
-        if let Some(id) = self.select_after_load.take() {
+        if let Some(id) = self.rows.select_after_load.take() {
             self.list.go_to(id);
         }
-        self.refilling.set(false);
+        self.rows.refilling.set(false);
         if let Some(k) = &key
             && self.store.folder_revision(&k.folders).ok() != Some(stamp.revision)
         {
-            self.dirty_rows.set(true);
+            self.rows.dirty.set(true);
             crate::dispatch::wake();
         }
-        *self.active_folder.borrow_mut() = key.map(|k| (k, stamp));
-        let was_opening = self.opening_visible.replace(false);
+        *self.rows.active.borrow_mut() = key.map(|k| (k, stamp));
+        let was_opening = self.rows.opening_visible.replace(false);
         self.show_selected(was_opening);
         if was_opening {
-            for window in self.message_windows.borrow().iter().filter_map(|w| w.upgrade()) {
+            for window in self.windows.messages.borrow().iter().filter_map(|w| w.upgrade()) {
                 if self.list.contains_id(window.id()) {
                     window.body_ready(self, window.id());
                 }
             }
         }
         timer.record("list_install",count);
-        self.seq.set(seq);
+        self.rows.seq.set(seq);
         self.list_spinner.stop();
         self.count.set_text(&format!("{count} messages"));
     }

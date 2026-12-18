@@ -191,10 +191,10 @@ pub struct Settings {
 impl Settings {
     /// Open the rule editor. A supplied rule starts disabled pending review.
     pub fn open_rules(gui: &Rc<Gui>, new: Option<thurn_core::config::Rule>) {
-        if gui.settings.borrow().is_none() {
+        if gui.windows.settings.borrow().is_none() {
             Settings::open(gui);
         }
-        let Some(s) = gui.settings.borrow().clone() else { return };
+        let Some(s) = gui.windows.settings.borrow().clone() else { return };
         s.window.present();
         s.rule_draft.replace(new);
         s.fill_list(Some(""));
@@ -206,7 +206,7 @@ impl Settings {
     }
 
     pub fn open(gui: &Rc<Gui>) {
-        if let Some(existing) = gui.settings.borrow().as_ref() {
+        if let Some(existing) = gui.windows.settings.borrow().as_ref() {
             existing.window.present();
             return;
         }
@@ -339,12 +339,12 @@ impl Settings {
             }
         });
         // Hold the dialog state until the window closes.
-        gui.settings.replace(Some(s.clone()));
+        gui.windows.settings.replace(Some(s.clone()));
         if gui.engine.applying.get() { s.applying(); } else { s.retry_state(!gui.engine.available()); }
         let g = Rc::downgrade(gui);
         window.connect_close_request(move |_| {
             if let Some(g) = g.upgrade() {
-                g.settings.replace(None);
+                g.windows.settings.replace(None);
             }
             glib::Propagation::Proceed
         });
@@ -359,15 +359,15 @@ impl Settings {
         self.gui.upgrade().map(|g| g.paths.config_file.clone()).unwrap_or_default()
     }
 
-    fn config(&self) -> Option<Config> {
+    fn on_disk_config(&self) -> Option<Config> {
         Config::load_for_setup(&self.config_file()).ok()
     }
 
-    fn say(&self, text: &str, error: bool) { crate::extra::show_status(&self.status, text, error); }
+    fn say(&self, text: &str, error: bool) { crate::dialogs::show_status(&self.status, text, error); }
 
     fn fill_list(&self, select: Option<&str>) {
         self.list.remove_all();
-        let Some(cfg) = self.config() else { return };
+        let Some(cfg) = self.on_disk_config() else { return };
         {
             let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
             row.append(&gtk::Label::builder().label("General").xalign(0.0).css_classes(["account"]).build());
@@ -549,7 +549,7 @@ impl Settings {
             }
             Kind::OAuthAccount => {
                 let mut labels = vec!["None".to_string()];
-                if let Some(cfg) = self.config() {
+                if let Some(cfg) = self.on_disk_config() {
                     for a in &cfg.accounts {
                         labels.push(a.label().to_owned());
                         options.push(a.name.clone());
@@ -717,7 +717,7 @@ impl Settings {
         self.sync_form.borrow_mut().take();
         *self.sig_edit.borrow_mut() = None;
         *self.account.borrow_mut() = Some(name.to_string());
-        let Some(cfg) = self.config() else { return };
+        let Some(cfg) = self.on_disk_config() else { return };
         let values = match accounts::AccountSettings::read(&self.config_file(), name) {
             Ok(values) => values,
             Err(e) => return self.say(&format!("Could not read settings: {e:#}"), true),
@@ -971,7 +971,7 @@ impl Settings {
                             return s.say("Save the OAuth registration changes before signing in again.", true);
                         }
                         // Include the route selected on this page when requesting consent.
-                        let mut a = s.config().and_then(|c| c.accounts.into_iter().find(|x| x.name == a2.name)).unwrap_or_else(|| a2.clone());
+                        let mut a = s.on_disk_config().and_then(|c| c.accounts.into_iter().find(|x| x.name == a2.name)).unwrap_or_else(|| a2.clone());
                         if let Some(d) = s.fields.borrow().iter().find(|f| matches!(f.kind, Kind::GraphSend(_)))
                             .and_then(|f| f.widget.downcast_ref::<gtk::DropDown>())
                         {
@@ -1872,7 +1872,7 @@ impl Settings {
     fn saved(&self) {
         self.archives.clear();
         self.say("Settings applied.", false);
-        if let (Some(g), Some(cfg)) = (self.gui.upgrade(), self.config()) {
+        if let (Some(g), Some(cfg)) = (self.gui.upgrade(), self.on_disk_config()) {
             g.apply_settings(cfg, false);
         }
     }
@@ -1884,7 +1884,7 @@ impl Settings {
                 thurn_core::store::verify::recover(paths)?;
                 Ok(None)
             });
-        } else if let Some(cfg) = self.config() {
+        } else if let Some(cfg) = self.on_disk_config() {
             g.apply_settings(cfg, true);
         }
     }
@@ -1957,7 +1957,7 @@ impl Settings {
     }
 
     fn test(self: &Rc<Self>) {
-        let (Some(name), Some(cfg), Some(g)) = (self.account.borrow().clone(), self.config(), self.gui.upgrade()) else { return };
+        let (Some(name), Some(cfg), Some(g)) = (self.account.borrow().clone(), self.on_disk_config(), self.gui.upgrade()) else { return };
         if cfg.dav.iter().any(|d| d.name == name) {
             let Ok(acct) = cfg.pim_account(&name) else { return };
             self.say("testing… (saved settings)", false);
@@ -2028,7 +2028,7 @@ impl Settings {
     fn sign_in(self: &Rc<Self>, acct: &Account) {
         let Some(g) = self.gui.upgrade() else { return };
         if thurn_core::oauth::requires_sign_out(acct, &g.paths) { return self.sign_out(acct, true); }
-        let s = match thurn_core::oauth::begin(acct, false, self.config().as_ref().unwrap_or(&g.cfg())) {
+        let s = match thurn_core::oauth::begin(acct, false, self.on_disk_config().as_ref().unwrap_or(&g.cfg())) {
             Ok(s) => s,
             Err(e) => return self.say(&format!("{e:#}"), true),
         };
@@ -2277,7 +2277,7 @@ impl Settings {
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
         let clam = gtk::CheckButton::with_label("Scan incoming attachments with the ClamAV daemon");
         clam.set_sensitive(false);
-        if self.config().is_some_and(|c| c.accounts.is_empty() && c.dav.is_empty() && c.local.is_empty()) {
+        if self.on_disk_config().is_some_and(|c| c.accounts.is_empty() && c.dav.is_empty() && c.local.is_empty()) {
             let notice = gtk::Label::builder().label("Checking for the ClamAV daemon…").xalign(0.0).css_classes(["dim"]).build();
             let group = gtk::Box::new(gtk::Orientation::Vertical, 2);
             group.append(&clam);
@@ -2680,7 +2680,7 @@ impl Settings {
 
     fn invitation_sources(&self) -> (gtk::MenuButton, Vec<gtk::CheckButton>) {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let checks: Vec<_> = self.config().into_iter().flat_map(|cfg| cfg.accounts).map(|account| {
+        let checks: Vec<_> = self.on_disk_config().into_iter().flat_map(|cfg| cfg.accounts).map(|account| {
             let check = gtk::CheckButton::with_label(account.label());
             check.set_widget_name(&account.name);
             list.append(&check);
@@ -2768,7 +2768,7 @@ impl Settings {
         let Some(name) = self.account.borrow().clone().filter(|n| !n.is_empty()) else {
             return self.say("choose an account to remove", false);
         };
-        let Some(cfg) = self.config() else { return };
+        let Some(cfg) = self.on_disk_config() else { return };
         let local = cfg.local.iter().any(|l| l.name == name);
         let mail = cfg.account(&name).ok().filter(|a| !a.mail_archived);
         let mut detail = if local {
@@ -2812,176 +2812,10 @@ impl Settings {
     }
 }
 
-/// --demo-settings DIR: open the dialog, change two settings, save, test,
-/// with screenshots (development; use a copy of a test home).
-pub fn demo(gui: &Rc<Gui>, dir: std::path::PathBuf) {
-    use std::time::Duration;
-    if std::env::var_os("THURN_SHOT_RULES").is_some() {
-        let g = gui.clone();
-        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
-            Settings::open(&g);
-            let s = g.settings.borrow().clone().unwrap();
-            s.fill_list(Some(""));
-            for i in 0..s.page.n_pages() {
-                if s.page.nth_page(Some(i)).and_then(|p| s.page.tab_label_text(&p)).is_some_and(|t| std::env::var("THURN_SHOT_RULES").is_ok_and(|w| w == t)) {
-                    s.page.set_current_page(Some(i));
-                }
-            }
-            let s2 = s.clone();
-            glib::timeout_add_local_once(Duration::from_millis(1200), move || crate::compose::snapshot(&s2.window, &dir.join("settings-rules.png")));
-        });
-        return;
-    }
-    if let Ok(name) = std::env::var("THURN_SHOT_DAVPAGE") {
-        let g = gui.clone();
-        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
-            Settings::open(&g);
-            let s = g.settings.borrow().clone().unwrap();
-            s.fill_list(Some(&name));
-            let (d, s2) = (dir.clone(), s.clone());
-            glib::timeout_add_local_once(Duration::from_millis(1200), move || {
-                crate::compose::snapshot(&s2.window, &d.join("settings-dav.png"));
-                s2.add_dialog();
-                glib::timeout_add_local_once(Duration::from_millis(800), move || {
-                    for w in gtk::Window::list_toplevels() {
-                        if let Ok(w) = w.downcast::<gtk::Window>()
-                            && w.title().is_some_and(|t| t.starts_with("Add Account"))
-                        {
-                            fn find(w: &gtk::Widget) -> Option<gtk::DropDown> {
-                                if let Some(d) = w.downcast_ref::<gtk::DropDown>() {
-                                    return Some(d.clone());
-                                }
-                                let mut c = w.first_child();
-                                while let Some(x) = c {
-                                    if let Some(d) = find(&x) {
-                                        return Some(d);
-                                    }
-                                    c = x.next_sibling();
-                                }
-                                None
-                            }
-                            if let Some(k) = find(w.upcast_ref())
-                                && let Some(i) = ACCOUNT_TYPES.iter().position(|(_, ty)| *ty == SetupType::Dav(thurn_dav::Kind::Calendars))
-                            {
-                                k.set_selected(i as u32);
-                            }
-                            let w2 = w.clone();
-                            let d2 = d.clone();
-                            glib::timeout_add_local_once(Duration::from_millis(500), move || crate::compose::snapshot(&w2, &d2.join("settings-add-dav.png")));
-                        }
-                    }
-                });
-            });
-        });
-        return;
-    }
-    let steps: Vec<crate::DemoStep> = vec![
-        (1500, Box::new(|g, _| Settings::open(g))),
-        (1200, Box::new(|g, d| {
-            let s = g.settings.borrow().clone().unwrap();
-            crate::compose::snapshot(&s.window, &d.join("settings-0-account.png"));
-            s.page.set_current_page(Some(2));
-        })),
-        (500, Box::new(|g, _| {
-            let s = g.settings.borrow().clone().unwrap();
-            fn button(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
-                if let Some(b) = w.downcast_ref::<gtk::Button>()
-                    && b.label().as_deref() == Some(label)
-                {
-                    return Some(b.clone());
-                }
-                let mut c = w.first_child();
-                while let Some(x) = c {
-                    if let Some(b) = button(&x, label) {
-                        return Some(b);
-                    }
-                    c = x.next_sibling();
-                }
-                None
-            }
-            if let Some(p) = s.page.nth_page(Some(2))
-                && let Some(b) = button(&p, "Edit")
-            {
-                b.emit_clicked();
-            }
-        })),
-        (800, Box::new(|g, d| {
-            let s = g.settings.borrow().clone().unwrap();
-            crate::compose::snapshot(&s.window, &d.join("settings-0-identities.png"));
-            s.page.set_current_page(Some(3));
-        })),
-        (800, Box::new(|g, d| {
-            let s = g.settings.borrow().clone().unwrap();
-            crate::compose::snapshot(&s.window, &d.join("settings-0-folders.png"));
-            s.page.set_current_page(Some(0));
-        })),
-        (600, Box::new(|g, _| {
-            let s = g.settings.borrow().clone().unwrap();
-            if let Some(r) = s.list.row_at_index(0) {
-                s.list.select_row(Some(&r));
-            }
-        })),
-        (800, Box::new(|g, d| {
-            let s = g.settings.borrow().clone().unwrap();
-            crate::compose::snapshot(&s.window, &d.join("settings-0-general.png"));
-            s.page.set_current_page(Some(1));
-        })),
-        (800, Box::new(|g, d| {
-            let s = g.settings.borrow().clone().unwrap();
-            crate::compose::snapshot(&s.window, &d.join("settings-0-signatures.png"));
-            s.page.set_current_page(Some(0));
-            if let Some(r) = s.list.row_at_index(1) {
-                s.list.select_row(Some(&r));
-            }
-        })),
-        (1200, Box::new(|g, d| {
-            let s = g.settings.borrow().clone().unwrap();
-            crate::compose::snapshot(&s.window, &d.join("settings-1.png"));
-            for f in s.fields.borrow().iter() {
-                match f.path.join(".").as_str() {
-                    "color" => f.widget.first_child().and_downcast::<gtk::ColorDialogButton>().unwrap().set_rgba(&gtk::gdk::RGBA::parse("#2ac3a2").unwrap()),
-                    "identity.0.sign" => f.widget.downcast_ref::<gtk::CheckButton>().unwrap().set_active(true),
-                    "folders.sent" => f.widget.downcast_ref::<gtk::DropDown>().unwrap().set_selected(1),
-
-                    _ => {}
-                }
-            }
-            s.save();
-            let file = s.config_file();
-            eprintln!(
-                "demo: color = {:?}, sign = {:?}, folders.sent = {:?}, signature = {:?}, status: {}",
-                accounts::get(&file, "checks", &["color"]),
-                accounts::get(&file, "checks", &["identity", "0", "sign"]),
-                accounts::get(&file, "checks", &["folders", "sent"]),
-                accounts::get(&file, "checks", &["identity", "0", "use_signature"]),
-                s.status.text()
-            );
-            s.test();
-        })),
-        (3000, Box::new(|g, d| {
-            let s = g.settings.borrow().clone().unwrap();
-            eprintln!("demo: test: {}", s.status.text());
-            crate::compose::snapshot(&s.window, &d.join("settings-2-saved.png"));
-        })),
-        (500, Box::new(|g, _| {
-            let s = g.settings.borrow().clone();
-            if let Some(s) = s {
-                s.close();
-            }
-            g.window.close();
-        })),
-    ];
-    let mut at = 0;
-    for (delay, step) in steps {
-        at += delay;
-        let (g, d) = (Rc::downgrade(gui), dir.clone());
-        glib::timeout_add_local_once(Duration::from_millis(at), move || {
-            if let Some(g) = g.upgrade() {
-                step(&g, &d);
-            }
-        });
-    }
-}
+#[cfg(feature = "dev-shots")]
+mod demo;
+#[cfg(feature = "dev-shots")]
+pub use demo::{demo};
 
 #[test]
 #[ignore = "requires GTK and an empty temporary THURN_HOME"]
@@ -3092,10 +2926,10 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     use thurn_core::store;
 
     let (_app, gui, db, first_folder, second) = test_mailboxes()?;
-    wait(|| gui.row_load.borrow().is_none() && gui.list.total() == 400);
+    wait(|| gui.rows.load.borrow().is_none() && gui.list.total() == 400);
     gui.list.selection.unselect_all();
     Settings::open_rules(&gui, None);
-    let s = gui.settings.borrow().clone().unwrap();
+    let s = gui.windows.settings.borrow().clone().unwrap();
     let button = |label| crate::compose::find_button(s.window.upcast_ref(), label).unwrap();
     let matching = || find(s.window.upcast_ref(), &|e: &gtk::Entry| {
         e.placeholder_text().is_some_and(|p| p.contains("subject:"))
@@ -3105,10 +2939,10 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     button("New Rule").emit_clicked();
     assert!(matching().is_sensitive() && matching().text().is_empty());
     button("Save Rule").emit_clicked();
-    assert!(s.config().unwrap().rules.is_empty());
+    assert!(s.on_disk_config().unwrap().rules.is_empty());
     matching().set_text("subject:report");
     button("Save Rule").emit_clicked();
-    let first = s.config().unwrap().rules;
+    let first = s.on_disk_config().unwrap().rules;
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].when, "subject:report");
     assert!(!first[0].enabled());
@@ -3116,7 +2950,7 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     assert!(matching().text().is_empty());
     matching().set_text("is:invalid");
     button("Save Rule").emit_clicked();
-    assert_eq!(s.config().unwrap().rules, first);
+    assert_eq!(s.on_disk_config().unwrap().rules, first);
     s.window.close();
 
     let other = b"From: Other <other@example.org>\r\nSubject: Another message\r\n\r\n";
@@ -3133,12 +2967,12 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     let pop = find(gui.list.view.upcast_ref(), &|p: &gtk::PopoverMenu| p.is_visible()).unwrap();
     pop.activate_action("clicked.rule-from-message", None)?;
     pop.popdown();
-    let s = gui.settings.borrow().clone().unwrap();
-    assert_eq!(s.config().unwrap().rules, first);
+    let s = gui.windows.settings.borrow().clone().unwrap();
+    assert_eq!(s.on_disk_config().unwrap().rules, first);
     let save = crate::compose::find_button(s.window.upcast_ref(), "Save Rule").unwrap();
     wait(|| save.is_mapped());
     save.emit_clicked();
-    let saved = s.config().unwrap().rules;
+    let saved = s.on_disk_config().unwrap().rules;
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0], first[0]);
     assert_eq!(saved[1].account.as_deref(), Some("second"));
@@ -3146,10 +2980,10 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     assert!(!saved[1].enabled());
     let examples = || crate::compose::find_button(s.window.upcast_ref(), "Add Examples").unwrap().emit_clicked();
     examples();
-    let all = s.config().unwrap().rules;
+    let all = s.on_disk_config().unwrap().rules;
     assert!(all.starts_with(&saved) && all.len() > saved.len());
     examples();
-    assert_eq!(s.config().unwrap().rules, all);
+    assert_eq!(s.on_disk_config().unwrap().rules, all);
     s.window.close();
     gui.window.close();
     Ok(())

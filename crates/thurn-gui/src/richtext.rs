@@ -527,7 +527,7 @@ impl RichEditor {
         b.append(&entry);
         b.append(&ok);
         let pop = gtk::Popover::builder().child(&b).build();
-        crate::extra::attach_popover(&pop, anchor, None);
+        crate::dialogs::attach_popover(&pop, anchor, None);
         let (w, p2, e2) = (Rc::downgrade(self), pop.clone(), entry.clone());
         let apply = Rc::new(move || {
             let Some(ed) = w.upgrade() else { return };

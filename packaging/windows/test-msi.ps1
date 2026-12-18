@@ -84,9 +84,9 @@ try {
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     & $cli --version
     if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
-    $reader = Start-Process $exe -PassThru -ArgumentList '--screenshot reader.png'
+    $reader = Start-Process $exe -PassThru -ArgumentList '--check-render'
     if (!$reader.WaitForExit(60000)) { $reader.Kill(); $reader.WaitForExit(); throw 'Installed desktop timed out' }
-    if ($reader.ExitCode -ne 0 -or (Get-Item reader.png).Length -lt 1024) { throw 'Installed desktop failed' }
+    if ($reader.ExitCode -ne 0) { throw 'Installed desktop failed' }
     Write-Host 'Upgrade, registration and installed binaries passed.'
 } finally {
     Pop-Location

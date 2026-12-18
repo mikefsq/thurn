@@ -118,7 +118,7 @@ impl Rule {
     }
 }
 
-use super::{DAY_CODES, NTH, Date};
+use super::Date;
 /// A repeat rule in words: "Every 2 weeks on Mon, Wed, 10 times".
 pub fn describe_rule(rule: &str) -> String {
     let mut freq = "";
@@ -182,3 +182,6 @@ fn conversion_stays_at_parser_boundaries() {
     }
     check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
 }
+
+pub const DAY_CODES: [(&str, &str); 7] = [("MO", "Mon"), ("TU", "Tue"), ("WE", "Wed"), ("TH", "Thu"), ("FR", "Fri"), ("SA", "Sat"), ("SU", "Sun")];
+pub const NTH: [(i32, &str); 5] = [(1, "first"), (2, "second"), (3, "third"), (4, "fourth"), (-1, "last")];

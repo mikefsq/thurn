@@ -1,5 +1,7 @@
 //! Worker-side preparation for the main preview and standalone message windows.
 //! Only data and immutable GDK textures cross the GTK boundary. Each pane owns one cancellable job.
+#[cfg(has_html_view)]
+use crate::html_api::HtmlApi as _;
 use crate::{Config, Gui, Pane, Paths, Row, Store, msgwin};
 use gtk::{gio, glib};
 use mail_parser::{MessageParser, MimeHeaders};
@@ -710,7 +712,7 @@ virus="auto"
         which.set_selected(saved);
         assert_eq!(action.label().as_deref(), Some("Show in Calendar"));
         action.emit_clicked();
-        let window = g.calwin.borrow().as_ref().unwrap().window.clone();
+        let window = g.windows.calendar.borrow().as_ref().unwrap().window.clone();
         fn shows_saved_title(w: &gtk::Widget) -> bool {
             if w.downcast_ref::<gtk::Entry>().is_some_and(|e| e.text() == "Saved title") {
                 return true;
@@ -781,7 +783,7 @@ virus="auto"
         Ok(())
     }
 
-    fn check_inline_images(g: &Gui, paths: &Paths, db: &Store) -> anyhow::Result<()> {
+    fn check_inline_images(g: &std::rc::Rc<Gui>, paths: &Paths, db: &Store) -> anyhow::Result<()> {
         // Exercise the same immutable texture handoff used by the async reader.
         let image = Arc::new(concat!(
             "Subject: Image\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
@@ -808,8 +810,13 @@ virus="auto"
         assert_eq!(prepare(Choice::Text)?.images.len(), 1);
         #[cfg(has_html_view)]
         {
-            let html = prepare(Choice::Html)?;
-            assert!(html.page.unwrap().contains("data:image/png") && html.images.is_empty());
+            let mut html = prepare(Choice::Html)?;
+            assert!(html.page.take().unwrap().contains("data:image/png") && html.images.is_empty());
+            // A failed prepare discards the page before handing it to the pane.
+            g.display_ready(&g.main_pane(), &db.row(200)?.unwrap(), html);
+            assert!(!g.preview.original_btn.get_visible());
+            let text = g.preview.text.buffer();
+            assert!(text.text(&text.start_iter(), &text.end_iter(), false).contains("HTML preview unavailable"));
         }
         Ok(())
     }

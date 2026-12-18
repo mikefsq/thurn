@@ -38,7 +38,7 @@ impl Gui {
     /// Keep activity entries even when the Activity window is closed.
     pub(crate) fn record_activity(&self, text: &str, error: bool) {
         let e = Entry { at: jiff::Zoned::now(), text: text.to_string(), error };
-        if let Some(w) = self.activity_win.borrow().as_ref() {
+        if let Some(w) = self.windows.activity.borrow().as_ref() {
             w.list.prepend(&activity_row(&e));
         }
         let mut a = self.activity.borrow_mut();
@@ -50,7 +50,7 @@ impl Gui {
 
     /// Show newest entries first and append updates while the window is open.
     pub(crate) fn activity_window(self: &Rc<Self>) {
-        if let Some(w) = self.activity_win.borrow().as_ref() {
+        if let Some(w) = self.windows.activity.borrow().as_ref() {
             w.window.present();
             return;
         }
@@ -87,12 +87,12 @@ impl Gui {
         let g = Rc::downgrade(self);
         window.connect_close_request(move |_| {
             if let Some(g) = g.upgrade() {
-                g.activity_win.borrow_mut().take();
+                g.windows.activity.borrow_mut().take();
             }
             glib::Propagation::Proceed
         });
         window.present();
-        *self.activity_win.borrow_mut() = Some(ActivityWindow { window, list });
+        *self.windows.activity.borrow_mut() = Some(ActivityWindow { window, list });
     }
 
     pub(crate) fn keys_window(self: &Rc<Self>) {
@@ -196,7 +196,7 @@ impl KeyPage {
             }
             let p2 = p.clone();
             let who = k.uids.first().cloned().unwrap_or_else(|| k.fingerprint.clone());
-            crate::extra::confirm(&w, &format!("Delete the key for {who}?"), "Import the key again to encrypt mail to this recipient or verify their signatures.", "Delete Key", move || {
+            crate::dialogs::confirm(&w, &format!("Delete the key for {who}?"), "Import the key again to encrypt mail to this recipient or verify their signatures.", "Delete Key", move || {
                 match crypto::delete_key(p2.protocol, &k.fingerprint) {
                     Ok(()) => p2.say("deleted", false),
                     Err(e) => p2.say(&format!("{e:#}"), true),
@@ -208,7 +208,7 @@ impl KeyPage {
         lookup.connect_clicked(move |_| {
             let Some(g) = g.upgrade() else { return };
             let (p2, server) = (p.clone(), g.cfg().keyserver().to_string());
-            crate::extra::ask_text(&w, "Look Up a Key", "An address (or a fingerprint):", "", "Look Up", move |what| {
+            crate::dialogs::ask_text(&w, "Look Up a Key", "An address (or a fingerprint):", "", "Look Up", move |what| {
                 p2.say(&format!("asking for {what}…"), false);
                 let s = server.clone();
                 let p3 = Rc::downgrade(&p2);
@@ -228,7 +228,7 @@ impl KeyPage {
         page
     }
 
-    fn say(&self, text: &str, error: bool) { crate::extra::show_status(&self.status, text, error); }
+    fn say(&self, text: &str, error: bool) { crate::dialogs::show_status(&self.status, text, error); }
 
     fn selected(&self) -> Option<KeyInfo> {
         let i = self.list.selected_row()?.index();

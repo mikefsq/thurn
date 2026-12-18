@@ -1,0 +1,975 @@
+use super::*;
+
+pub(super) struct EditorCalendars {
+    pub(super) which: gtk::DropDown,
+    pub(super) original: Option<i64>,
+    pub(super) ids: RefCell<Vec<i64>>,
+}
+
+impl EditorCalendars {
+    pub(super) fn selected(&self) -> Option<i64> {
+        self.ids.borrow().get(self.which.selected() as usize).copied()
+    }
+
+    pub(super) fn update(&self, g: &Gui, calendars: &[Calendar], preferred: Option<i64>) {
+        let choices: Vec<_> = calendars.iter().filter(|c| Some(c.id) == self.original || (!c.readonly && c.has_events())).collect();
+        let ids: Vec<_> = choices.iter().map(|c| c.id).collect();
+        if ids == *self.ids.borrow() { return; }
+        let selected = preferred.and_then(|id| ids.iter().position(|i| *i == id)).unwrap_or(0);
+        let names: Vec<_> = choices.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.name, g.account_label(&c.account)) }).collect();
+        self.which.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
+        self.which.set_selected(selected as u32);
+        *self.ids.borrow_mut() = ids;
+    }
+}
+
+/// The alert choices: (label, minutes before the start).
+pub(super) const ALERTS: [(&str, Option<i64>); 10] = [
+    ("None", None),
+    ("At time of event", Some(0)),
+    ("5 minutes before", Some(5)),
+    ("10 minutes before", Some(10)),
+    ("15 minutes before", Some(15)),
+    ("30 minutes before", Some(30)),
+    ("1 hour before", Some(60)),
+    ("2 hours before", Some(120)),
+    ("1 day before", Some(1440)),
+    ("2 days before", Some(2880)),
+];
+
+use cal::describe_rule;
+
+/// A time field: type a time, or pick one (every 15 minutes) from its menu.
+pub(super) fn time_field(t: Time) -> gtk::Entry {
+    let e = gtk::Entry::builder().text(t.strftime(hm()).to_string()).width_chars(8).max_width_chars(8).build();
+    e.set_icon_from_icon_name(gtk::EntryIconPosition::Secondary, Some("pan-down-symbolic"));
+    e.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Select a time"));
+    // Normalize typed times when focus leaves the field.
+    let focus = gtk::EventControllerFocus::new();
+    focus.connect_leave(|c| {
+        if let Some(e2) = c.widget().and_downcast::<gtk::Entry>() && let Some(v) = parse_time(&e2.text()) {
+            e2.set_text(&v.strftime(hm()).to_string());
+        }
+    });
+    e.add_controller(focus);
+    e.connect_icon_press(|e, _| {
+        let list = gtk::ListBox::new();
+        list.set_selection_mode(gtk::SelectionMode::Single);
+        let now = parse_time(&e.text());
+        let mut current = None;
+        for q in 0..96 {
+            let v = Time::new(q / 4, (q % 4) * 15, 0, 0).unwrap();
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&gtk::Label::builder().label(v.strftime(hm()).to_string()).xalign(0.0).margin_start(8).margin_end(8).build()));
+            row.set_widget_name(&v.strftime(hm()).to_string());
+            list.append(&row);
+            if now.is_some_and(|n| n >= v) {
+                current = Some(row);
+            }
+        }
+        let scroll = gtk::ScrolledWindow::builder().child(&list).min_content_height(240).hscrollbar_policy(gtk::PolicyType::Never).build();
+        let pop = gtk::Popover::builder().child(&scroll).build();
+        let (at, rect) = anchor(e.upcast_ref(), gtk::gdk::Rectangle::new(0, 0, e.width(), e.height()));
+        crate::dialogs::attach_popover(&pop, &at, Some(&rect));
+        let (e2, p2) = (e.downgrade(), pop.downgrade());
+        list.connect_row_activated(move |_, row| {
+            // Use the same clock format as the visible row.
+            if let (Some(e2), Some(v)) = (e2.upgrade(), parse_time(&row.widget_name())) {
+                e2.set_text(&v.strftime(hm()).to_string());
+            }
+            if let Some(p) = p2.upgrade() { p.popdown(); }
+        });
+        pop.popup();
+        if let Some(r) = current {
+            list.select_row(Some(&r));
+            let r2 = r.clone();
+            glib::idle_add_local_once(move || {
+                r2.grab_focus();
+            });
+        }
+    });
+    e
+}
+
+/// Anchor the popover to a plain container so clicks inside it cannot reactivate a button or
+/// focus a field.
+pub(super) fn anchor(at: &gtk::Widget, rect: gtk::gdk::Rectangle) -> (gtk::Widget, gtk::gdk::Rectangle) {
+    let (mut at, mut rect) = (at.clone(), rect);
+    while (at.is::<gtk::Button>() || at.is::<gtk::Entry>() || at.is::<gtk::Text>() || at.is::<gtk::MenuButton>())
+        && let Some(p) = at.parent()
+    {
+        if let Some(pt) = at.compute_point(&p, &gtk::graphene::Point::new(rect.x() as f32, rect.y() as f32)) {
+            rect = gtk::gdk::Rectangle::new(pt.x() as i32, pt.y() as i32, rect.width(), rect.height());
+        }
+        at = p;
+    }
+    (at, rect)
+}
+
+/// Disable focus scrolling so opening a popover preserves the day view's position.
+pub(super) fn no_scroll_to_focus(scroll: &gtk::ScrolledWindow) {
+    if let Some(v) = scroll.child().and_downcast::<gtk::Viewport>() {
+        v.set_scroll_to_focus(false);
+    }
+}
+
+/// A drop-down of every time zone, searchable by typing.
+pub(super) fn zone_menu(first: Option<&str>) -> (gtk::DropDown, Vec<String>) {
+    let mut names: Vec<String> = vec![];
+    if let Some(f) = first {
+        names.push(f.to_string());
+    }
+    names.extend(cal::zone_names().into_iter().map(str::to_string));
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let model = gtk::StringList::new(&refs);
+    let expr = gtk::PropertyExpression::new(gtk::StringObject::static_type(), None::<gtk::Expression>, "string");
+    let d = gtk::DropDown::new(Some(model), Some(expr));
+    d.set_enable_search(true);
+    d.set_search_match_mode(gtk::StringFilterMatchMode::Substring);
+    (d, names)
+}
+
+impl CalendarWin {
+    pub(super) fn new_event(self: &Rc<Self>, start: DateTime, end: DateTime, all_day: bool, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
+        if !self.cals.borrow().iter().any(|c| !c.readonly && c.has_events()) {
+            gtk::AlertDialog::builder().message("No calendar to add to").detail("Choose + Calendar and select On this computer, or enable a calendar account.").build().show(Some(&self.window));
+            return;
+        }
+        let alert = self.prefs.borrow().default_alert.map(Alert::Before).unwrap_or(Alert::None);
+        let e = Edit { summary: String::new(), location: String::new(), description: String::new(), all_day, start, end, repeat: Repeat::Never, tz: self.tz_name(), alert, busy: Some(true), private: Some(false), url: Some(String::new()), ..Default::default() };
+        self.inspector(None, e, at, rect);
+    }
+
+    pub(super) fn open(self: &Rc<Self>, o: &Occurrence, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
+        let Some(obj) = self.objects.borrow().iter().find(|x| x.calendar == o.calendar && x.url == o.url).cloned() else { return };
+        // Show the event's own local time alongside the editor's zone selector.
+        let tzv = o.tzid.as_deref().map(cal::zone).unwrap_or(self.tz.get());
+        let (s, e) = (o.start.in_zone(tzv), o.end.in_zone(tzv));
+        let end = if o.all_day { last_day(e).to_datetime(Time::MIN) } else { e.datetime() };
+        let edit = Edit {
+            summary: o.summary.clone(),
+            location: o.location.clone(),
+            description: o.description.clone(),
+            all_day: o.all_day,
+            start: s.datetime(),
+            end,
+            repeat: if o.recurring && o.rrule.is_none() { Repeat::Keep } else { Repeat::of(o.rrule.as_deref()) },
+            tz: o.tzid.clone().or_else(|| self.tz_name()),
+            alert: o.alert.map(Alert::Before).unwrap_or(Alert::None),
+            url: Some(o.link.clone()),
+            busy: Some(o.busy),
+            private: Some(o.private),
+            ..Default::default()
+        };
+        self.inspector(Some((obj, o.clone())), edit, at, rect);
+    }
+}
+
+struct Participants {
+    invitees: gtk::Entry,
+    from: gtk::DropDown,
+    identities: Vec<(String, Addr)>,
+    invited_me: bool,
+    had_people: bool,
+}
+
+struct EditorActions<'a> {
+    calendar: &'a Rc<CalendarWin>,
+    gui: &'a Rc<Gui>,
+    existing: Option<(Object, Occurrence)>,
+    people: Participants,
+}
+
+impl CalendarWin {
+    /// An absent event opens the editor in creation mode.
+    pub(super) fn inspector(self: &Rc<Self>, existing: Option<(Object, Occurrence)>, e: Edit, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
+        let Some(g) = self.gui() else { return };
+        let readonly = existing.as_ref().is_some_and(|(_, o)| self.readonly(o.calendar));
+        let is_new = existing.is_none();
+        let panel = &self.editor;
+        dismiss_editor(panel);
+        let x = at.compute_point(&self.window, &gtk::graphene::Point::new(rect.x() as f32, rect.y() as f32))
+            .map(|point| point.x()).unwrap_or_default();
+        panel.set_halign(if x < self.window.width() as f32 / 2.0 { gtk::Align::End } else { gtk::Align::Start });
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        b.set_margin_start(10);
+        b.set_margin_end(10);
+        b.set_margin_top(8);
+        b.set_margin_bottom(8);
+        b.set_width_request(360);
+        let title = gtk::Entry::builder().text(&e.summary).placeholder_text("New Event").css_classes(["title"]).build();
+        let location = gtk::Entry::builder().text(&e.location).placeholder_text("Add Location").build();
+        b.append(&title);
+        b.append(&location);
+        b.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        if let Some((obj, _)) = &existing {
+            self.duplicate_notice(&g, &b, obj);
+        }
+        if let Some((_, occurrence)) = &existing {
+            links_section(&b, &g, occurrence);
+        }
+        let grid = gtk::Grid::builder().row_spacing(6).column_spacing(8).build();
+        let all_day = gtk::CheckButton::new();
+        all_day.set_active(e.all_day);
+        let (sd, st) = date_time(e.start);
+        let (ed, et) = date_time(e.end);
+        let start_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        start_row.append(&sd.0);
+        start_row.append(&st);
+        let end_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        end_row.append(&ed.0);
+        end_row.append(&et);
+        let (zone_dd, zone_names) = zone_menu(None);
+        if let Some(z) = &e.tz
+            && let Some(i) = zone_names.iter().position(|n| n == z)
+        {
+            zone_dd.set_selected(i as u32);
+        }
+        let repeat = gtk::DropDown::from_strings(&["None", "Every Day", "Every Week", "Every Month", "Every Year", "Custom…"]);
+        let rule: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(match &e.repeat {
+            Repeat::Custom(r) => Some(r.clone()),
+            _ => None,
+        }));
+        repeat.set_selected(match &e.repeat {
+            Repeat::Never => 0,
+            Repeat::Daily => 1,
+            Repeat::Weekly => 2,
+            Repeat::Monthly => 3,
+            Repeat::Yearly => 4,
+            Repeat::Keep | Repeat::Custom(_) => 5,
+        });
+        // Use a fixed-height summary so a custom rule cannot resize the popover.
+        let rule_l = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(36).css_classes(["dim", "caption"]).build();
+        rule_l.set_text(&rule.borrow().as_deref().map(describe_rule).unwrap_or_default());
+        {
+            let (w, r2, l2, prev, sdc) = (Rc::downgrade(self), rule.clone(), rule_l.clone(), Rc::new(Cell::new(repeat.selected())), sd.1.clone());
+            repeat.connect_selected_notify(move |dd| {
+                let Some(me) = w.upgrade() else { return };
+                if dd.selected() != 5 {
+                    prev.set(dd.selected());
+                    l2.set_text("");
+                    return;
+                }
+                let d = sdc.date();
+                let start = selected_date(&d).unwrap_or_else(|| me.today());
+                let (r3, l3, dd2, prev2) = (r2.clone(), l2.clone(), dd.clone(), prev.clone());
+                let current = r2.borrow().clone();
+                me.repeat_dialog(start, current.as_deref(), move |chosen| match chosen {
+                    Some(r) => {
+                        l3.set_text(&describe_rule(&r));
+                        *r3.borrow_mut() = Some(r);
+                        prev2.set(5);
+                    }
+                    None => {
+                        if r3.borrow().is_none() {
+                            dd2.set_selected(prev2.get());
+                        }
+                    }
+                });
+            });
+        }
+        let mut alert_opts: Vec<(String, Option<i64>)> = ALERTS.iter().map(|(l, m)| (l.to_string(), *m)).collect();
+        if let Alert::Before(m) = e.alert
+            && !alert_opts.iter().any(|(_, x)| *x == Some(m))
+        {
+            alert_opts.push((format!("{m} minutes before"), Some(m)));
+        }
+        let alert_refs: Vec<&str> = alert_opts.iter().map(|(l, _)| l.as_str()).collect();
+        let alert_dd = gtk::DropDown::from_strings(&alert_refs);
+        let want = match e.alert {
+            Alert::Before(m) => Some(m),
+            _ => None,
+        };
+        alert_dd.set_selected(alert_opts.iter().position(|(_, m)| *m == want).unwrap_or(0) as u32);
+        let initial_alert = existing.as_ref().map(|_| alert_dd.selected());
+        let show_as = gtk::DropDown::from_strings(&["Busy", "Free"]);
+        show_as.set_selected(if e.busy == Some(false) { 1 } else { 0 });
+        let private = gtk::CheckButton::with_label("Private");
+        private.set_active(e.private == Some(true));
+        let flags = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        flags.append(&show_as);
+        flags.append(&private);
+        let url = gtk::Entry::builder().text(e.url.as_deref().unwrap_or("")).placeholder_text("Add URL").build();
+        url.set_tooltip_text(Some("Copy the event URL"));
+        let existing_files: Vec<(String, String)> = existing.as_ref().map(|(_, o)| o.attachments.clone()).unwrap_or_default();
+        let pending: Rc<RefCell<Vec<NewFile>>> = Rc::default();
+        #[cfg(test)]
+        LIVE_PENDING.replace(Rc::downgrade(&pending));
+        let dropped: Rc<RefCell<Vec<String>>> = Rc::default();
+        let files_l = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(24).css_classes(["dim"]).build();
+        let show_files = {
+            let (l, ex, pe, dr) = (files_l.clone(), existing_files.clone(), pending.clone(), dropped.clone());
+            move || {
+                let names: Vec<String> = ex.iter().map(|(n, _)| n.clone()).filter(|n| !dr.borrow().contains(n)).chain(pe.borrow().iter().map(|(n, _, _)| n.clone())).collect();
+                l.set_text(&if names.is_empty() { "None".to_string() } else { names.join(", ") });
+                let links: Vec<String> = ex.iter().filter(|(_, u)| u != "inline").map(|(n, u)| format!("{n}: {u}")).collect();
+                l.set_tooltip_text(Some(&if links.is_empty() { names.join("\n") } else { links.join("\n") }));
+            }
+        };
+        show_files();
+        let attach_b = gtk::Button::with_label("Attach…");
+        let clear_b = gtk::Button::from_icon_name("edit-clear-symbolic");
+        clear_b.set_tooltip_text(Some("Remove all attachments"));
+        let files_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        files_row.append(&files_l);
+        files_row.append(&attach_b);
+        files_row.append(&clear_b);
+        {
+            let (w, pe, sf) = (Rc::downgrade(self), pending.clone(), Rc::new(show_files.clone()));
+            attach_b.connect_clicked(move |_| {
+                let Some(me) = w.upgrade() else { return };
+                let (pe2, sf2) = (pe.clone(), sf.clone());
+                gtk::FileDialog::builder().title("Attach to the Event").modal(true).build().open_multiple(Some(&me.window), gio::Cancellable::NONE, move |r| {
+                    let Ok(files) = r else { return };
+                    for i in 0..files.n_items() {
+                        let Some(f) = files.item(i).and_downcast::<gio::File>() else { continue };
+                        let Some(path) = f.path() else { continue };
+                        let Ok(data) = std::fs::read(&path) else { continue };
+                        if data.len() > 5 << 20 {
+                            continue;  // Limit attachment size before submitting to calendar servers.
+                        }
+                        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+                        let (ctype, _) = gio::content_type_guess(Some(&path), Some(&data[..]));
+                        let ctype = gio::content_type_get_mime_type(&ctype).map(|m| m.to_string()).unwrap_or_else(|| "application/octet-stream".into());
+                        pe2.borrow_mut().push((name, ctype, data));
+                    }
+                    sf2();
+                });
+            });
+            let (pe, dr, ex, sf) = (pending.clone(), dropped.clone(), existing_files.clone(), Rc::new(show_files));
+            clear_b.connect_clicked(move |_| {
+                pe.borrow_mut().clear();
+                *dr.borrow_mut() = ex.iter().map(|(n, _)| n.clone()).collect();
+                sf();
+            });
+        }
+        let which = gtk::DropDown::from_strings(&[]);
+        let original = existing.as_ref().map(|(_, o)| o.calendar);
+        let picker = Rc::new(EditorCalendars { which: which.clone(), original, ids: RefCell::default() });
+        let cals = self.cals.borrow();
+        let preferred = original.or_else(|| self.prefs.borrow().default_calendar.as_ref().and_then(|d| cals.iter().find(|c| c.name.eq_ignore_ascii_case(d)).map(|c| c.id)));
+        picker.update(&g, &cals, preferred);
+        drop(cals);
+        *self.editor_calendars.borrow_mut() = Some(picker.clone());
+        which.set_tooltip_text(Some("Move the event to another calendar, including all occurrences"));
+        let mut rows: Vec<(&str, gtk::Widget)> = vec![("all-day", all_day.clone().upcast()), ("starts", start_row.upcast()), ("ends", end_row.upcast())];
+        zone_dd.set_tooltip_text(Some("Time zone for this event"));
+        rows.push(("time zone", zone_dd.clone().upcast()));
+        rows.push(("repeat", repeat.clone().upcast()));
+        rows.push(("", rule_l.clone().upcast()));
+        rows.push(("alert", alert_dd.clone().upcast()));
+        rows.push(("show as", flags.upcast()));
+        rows.push(("calendar", which.clone().upcast()));
+        rows.push(("url", url.clone().upcast()));
+        if let Some((_, o)) = &existing && !o.exchange_files.is_empty() {
+            let files = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            files.append(&list);
+            if let Some(cal) = self.calendar(o.calendar).filter(graph_calendar::is_graph)
+                && !o.exchange_event_id.is_empty() {
+                self.exchange_attachment_list(&list, cal.account, o);
+            } else {
+                list.append(&gtk::Label::builder().label(&o.exchange_files).wrap(true).selectable(true).xalign(0.0).build());
+            }
+            if o.outlook_url.starts_with("https://") {
+                files.append(&link_button(&g, "View attachments in Outlook", &o.outlook_url));
+            }
+            b.append(&gtk::Label::builder().label("Event attachments").xalign(0.0).build());
+            b.append(&files);
+        } else {
+            rows.push(("files", files_row.upcast()));
+        }
+        for (i, (l, w)) in rows.iter().enumerate() {
+            grid.attach(&gtk::Label::builder().label(*l).xalign(1.0).css_classes(["dim"]).build(), 0, i as i32, 1, 1);
+            grid.attach(w, 1, i as i32, 1, 1);
+        }
+        b.append(&grid);
+        let master = existing.as_ref().and_then(|(o, occ)| o.ical.children_named("VEVENT").find(|v| v.text("UID") == occ.uid && v.get("RECURRENCE-ID").is_none()).cloned());
+        // A modified occurrence can have responses independent of its series.
+        let this_time = existing.as_ref().and_then(|(o, occ)| {
+            let k = occ.instance?;
+            o.ical.children_named("VEVENT").find(|v| v.text("UID") == occ.uid && v.get("RECURRENCE-ID").and_then(cal::when_of).is_some_and(|w| w == k)).cloned()
+        });
+        let (organizer, attendees) = this_time.as_ref().or(master.as_ref()).map(invite::people).unwrap_or((None, vec![]));
+        let organizer = organizer.or_else(|| master.as_ref().and_then(|m| invite::people(m).0));
+        let invited_me = organizer.as_ref().is_some_and(|o| !g.cfg().accounts.iter().any(|a| a.is_me(&o.email)));
+        let ids = identities(&g.cfg());
+        let people_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let invitees = gtk::Entry::builder().placeholder_text("Add Invitees (addresses, comma separated)").build();
+        // Show suggestions in a separate popup to keep the editor's dimensions stable.
+        let completion = crate::complete::AddressCompletion::new(&g);
+        completion.attach(&invitees);
+        let id_labels: Vec<String> = ids.iter().map(|(a, x)| format!("{x} ({})", g.account_label(a))).collect();
+        let id_refs: Vec<&str> = id_labels.iter().map(String::as_str).collect();
+        let from_dd = gtk::DropDown::from_strings(&id_refs);
+        let people = Participants { invitees, from: from_dd, identities: ids, invited_me, had_people: !attendees.is_empty() };
+        if invited_me && !is_new {
+            self.rsvp_section(&people_box, &existing, master.as_ref(), organizer.as_ref().unwrap(), &attendees);
+        } else {
+            let org_email = organizer.as_ref().map(|o| o.email.as_str()).unwrap_or_default();
+            self.invitees_section(&people_box, &existing, org_email, &attendees, &people);
+        }
+        b.append(&people_box);
+        let notes = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).top_margin(4).left_margin(6).right_margin(6).build();
+        notes.buffer().set_text(&e.description);
+        b.append(&gtk::ScrolledWindow::builder().child(&notes).min_content_height(70).has_frame(true).build());
+        if let Some((_, o)) = &existing {
+            let mut lines = vec![];
+            if readonly {
+                lines.push("This calendar is read-only.".to_string());
+            }
+            if o.meeting && !invited_me {
+                lines.push("Saving asks before sending anything to the invitees.".to_string());
+            }
+            if !lines.is_empty() {
+                b.append(&gtk::Label::builder().label(lines.join("\n")).xalign(0.0).wrap(true).max_width_chars(44).css_classes(["dim", "caption"]).build());
+            }
+        }
+        let times = {
+            let (a, z, zd) = (st.clone(), et.clone(), zone_dd.clone());
+            // Disable the control in place to avoid dismissing the popover during layout.
+            move |on: bool| {
+                a.set_sensitive(!on);
+                z.set_sensitive(!on);
+                zd.set_sensitive(!on);
+            }
+        };
+        times(e.all_day);
+        all_day.connect_toggled(move |c| times(c.is_active()));
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let delete = gtk::Button::with_label("Delete");
+        delete.add_css_class("destructive-action");
+        delete.set_visible(!is_new && !readonly);
+        let spacer = gtk::Label::builder().hexpand(true).build();
+        let save = gtk::Button::with_label(if is_new { "Add" } else { "Save" });
+        save.add_css_class("suggested-action");
+        save.set_visible(!readonly);
+        let cancel = gtk::Button::with_label(if readonly { "Close" } else { "Cancel" });
+        cancel.set_tooltip_text(Some("Close without saving (Escape)"));
+        let p3 = panel.clone();
+        cancel.connect_clicked(move |_| dismiss_editor(&p3));
+        buttons.append(&delete);
+        buttons.append(&cancel);
+        buttons.append(&spacer);
+        buttons.append(&save);
+        let keys = gtk::EventControllerKey::new();
+        let p3 = panel.clone();
+        keys.connect_key_pressed(move |_, k, _, _| {
+            if k == gtk::gdk::Key::Escape {
+                dismiss_editor(&p3);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        b.add_controller(keys);
+        let overwrite = gtk::CheckButton::with_label("Overwrite the server version even if it has changed");
+        overwrite.set_visible(!readonly && existing.as_ref().is_some_and(|(o, _)|
+            self.calendar(o.calendar).as_ref().is_some_and(graph_calendar::is_graph)));
+        b.append(&overwrite);
+        b.append(&buttons);
+        if readonly {
+            for w in [title.upcast_ref::<gtk::Widget>(), location.upcast_ref(), grid.upcast_ref(), notes.upcast_ref(), people_box.upcast_ref()] {
+                w.set_sensitive(false);
+            }
+        }
+        panel.set_child(Some(&b));
+
+        let read = {
+            let (title, all_day, sdc, st, edc, et, repeat, location, notes, zone_dd, tz0) =
+                (title.clone(), all_day.clone(), sd.1.clone(), st.clone(), ed.1.clone(), et.clone(), repeat.clone(), location.clone(), notes.clone(), zone_dd.clone(), e.tz.clone());
+            let (rule, alert_dd, alert_opts, show_as, private, url, pending, dropped) =
+                (rule.clone(), alert_dd.clone(), alert_opts.clone(), show_as.clone(), private.clone(), url.clone(), pending.clone(), dropped.clone());
+            move || -> Result<Edit, String> {
+                let day = |c: &gtk::Calendar| {
+                    let d = c.date();
+                    selected_date(&d).ok_or("bad date".to_string())
+                };
+                let time = |t: &gtk::Entry| parse_time(&t.text()).ok_or_else(|| format!("{}: give a time like {}", t.text(), Time::new(14, 30, 0, 0).unwrap().strftime(hm())));
+                let ad = all_day.is_active();
+                let s = day(&sdc)?.to_datetime(if ad { Time::MIN } else { time(&st)? });
+                let en = day(&edc)?.to_datetime(if ad { Time::MIN } else { time(&et)? });
+                if en < s {
+                    return Err("it ends before it starts".into());
+                }
+                let b = notes.buffer();
+                let tz = zone_dd.selected_item().and_downcast::<gtk::StringObject>().map(|o| o.string().to_string()).or_else(|| tz0.clone());
+                Ok(Edit {
+                    summary: Some(title.text().trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "New Event".into()),
+                    location: location.text().trim().to_string(),
+                    description: b.text(&b.start_iter(), &b.end_iter(), false).to_string(),
+                    all_day: ad,
+                    start: s,
+                    end: en,
+                    repeat: match repeat.selected() {
+                        1 => Repeat::Daily,
+                        2 => Repeat::Weekly,
+                        3 => Repeat::Monthly,
+                        4 => Repeat::Yearly,
+                        5 => rule.borrow().clone().map(Repeat::Custom).unwrap_or(Repeat::Keep),
+                        _ => Repeat::Never,
+                    },
+                    tz,
+                    alert: if initial_alert == Some(alert_dd.selected()) {
+                        Alert::Keep
+                    } else {
+                        alert_opts.get(alert_dd.selected() as usize).and_then(|(_, m)| *m).map(Alert::Before).unwrap_or(Alert::None)
+                    },
+                    url: Some(url.text().trim().to_string()),
+                    busy: Some(show_as.selected() == 0),
+                    private: Some(private.is_active()),
+                    attach: pending.borrow().clone(),
+                    detach: dropped.borrow().clone(),
+                })
+            }
+        };
+        #[cfg(feature = "dev-shots")]
+        super::shots::editor_opened(&people.invitees, &completion, panel);
+        let actions = EditorActions {
+            calendar: self, gui: &g, existing,
+            people,
+        };
+        actions.connect_save(&save, &title, read, picker, overwrite);
+        actions.connect_delete(&delete);
+        panel.set_visible(true);
+        if is_new {
+            title.grab_focus();
+        }
+    }
+
+    fn rsvp_section(self: &Rc<Self>, people_box: &gtk::Box, existing: &Option<(Object, Occurrence)>,
+        master: Option<&thurn_dav::ical::Component>, o: &invite::Person, attendees: &[invite::Person]) {
+        let Some(g) = self.gui() else { return };
+        let panel = &self.editor;
+        let mine = master.and_then(|v| invite::attendee_identity(&g.cfg(), v, &self.calendar(existing.as_ref()?.0.calendar)?.account));
+        let my_status = mine.as_ref().and_then(|(_, m)| attendees.iter().find(|p| p.email.eq_ignore_ascii_case(&m.email))).map(|p| p.status()).unwrap_or("no answer yet");
+        people_box.append(&gtk::Label::builder().label(format!("Invitation from {}. Your answer: {my_status}.", o.addr())).xalign(0.0).wrap(true).build());
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let say = gtk::Entry::builder().placeholder_text("Comment to the organizer (optional)").build();
+        let notify = gtk::CheckButton::with_label("Send a response email to the organizer");
+        notify.set_active(true);
+        notify.bind_property("active", &say, "sensitive").sync_create().build();
+        for (label, ps) in [("Accept", "ACCEPTED"), ("Maybe", "TENTATIVE"), ("Decline", "DECLINED")] {
+            let btn = gtk::Button::with_label(label);
+            let (w, ex, p3, say2, notify) = (Rc::downgrade(self), existing.clone(), panel.clone(), say.clone(), notify.clone());
+            btn.connect_clicked(move |_| {
+                let (Some(me), Some((obj, occ))) = (w.upgrade(), ex.clone()) else { return };
+                let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
+                let (cfg, paths) = (g.cfg(), g.paths.clone());
+                let text = notify.is_active().then(|| say2.text().to_string());
+                dismiss_editor(&p3);
+                let (Some(k), true) = (occ.instance, occ.recurring) else {
+                    me.run("Answering", move || thurn_core::send::block_on(invite::respond(&cfg, &paths, &obj, &c, ps, text.as_deref())).map_err(|e| format!("{e:#}")));
+                    return;
+                };
+                let ask = gtk::AlertDialog::builder()
+                    .message(format!("{} repeats.", occ.summary))
+                    .detail("Answer for this time only, or for every time?")
+                    .buttons(["Cancel", "Only This Event", "All Events"])
+                    .cancel_button(0)
+                    .default_button(2)
+                    .build();
+                let w = Rc::downgrade(&me);
+                ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
+                    let Some(me) = w.upgrade() else { return };
+                    match r {
+                        Ok(1) => {
+                            let len = occ.end - occ.start;
+                            me.run("Answering", move || {
+                                thurn_core::send::block_on(invite::respond_one(&cfg, &paths, &obj, &c, &occ.uid, k, len, ps, text.as_deref())).map_err(|e| format!("{e:#}"))
+                            })
+                        }
+                        Ok(2) => me.run("Answering", move || thurn_core::send::block_on(invite::respond(&cfg, &paths, &obj, &c, ps, text.as_deref())).map_err(|e| format!("{e:#}"))),
+                        _ => {}
+                    }
+                });
+            });
+            row.append(&btn);
+        }
+        let graph_reply = existing.as_ref().is_some_and(|(obj, _)| self.calendar(obj.calendar).is_some_and(|c|
+            thurn_core::graph_calendar::is_graph(&c) && thurn_core::graph_calendar::exchange_meeting(obj)));
+        row.set_sensitive(mine.is_some() || graph_reply);
+        notify.set_sensitive(row.is_sensitive());
+        people_box.append(&row);
+        people_box.append(&notify);
+        people_box.append(&say);
+        let more = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let new_time = gtk::Button::with_label("Propose New Time…");
+        let pass_on = gtk::Button::with_label("Delegate…");
+        pass_on.set_tooltip_text(Some("Delegate the invitation and notify the organizer"));
+        more.set_sensitive(mine.is_some() || graph_reply);
+        more.append(&new_time);
+        more.append(&pass_on);
+        people_box.append(&more);
+        let (w, ex, p3) = (Rc::downgrade(self), existing.clone(), panel.clone());
+        new_time.connect_clicked(move |_| {
+            let (Some(me), Some((obj, occ))) = (w.upgrade(), ex.clone()) else { return };
+            dismiss_editor(&p3);
+            me.propose_dialog(obj, occ);
+        });
+        let (w, ex, p3) = (Rc::downgrade(self), existing.clone(), panel.clone());
+        pass_on.connect_clicked(move |_| {
+            let (Some(me), Some((obj, _))) = (w.upgrade(), ex.clone()) else { return };
+            dismiss_editor(&p3);
+            me.delegate_dialog(obj);
+        });
+        let from = if graph_reply { "Replies are sent through Microsoft 365.".into() } else { mine.map(|(a, m)| format!("Replies use the invitation address {} ({}).", m.email, g.account_label(&a))).unwrap_or_else(|| "Configure a matching mail identity to reply to this invitation.".into()) };
+        people_box.append(&gtk::Label::builder().label(from).xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build());
+    }
+
+    fn invitees_section(&self, people_box: &gtk::Box, existing: &Option<(Object, Occurrence)>,
+        org_email: &str, attendees: &[invite::Person], people: &Participants) {
+        let Participants { invitees, from: from_dd, identities: ids, .. } = people;
+        let others: Vec<&invite::Person> = attendees.iter().filter(|p| !p.email.eq_ignore_ascii_case(org_email)).collect();
+        invitees.set_text(&others.iter().map(|p| p.addr().to_string()).collect::<Vec<_>>().join(", "));
+        invitees.set_sensitive(!ids.is_empty());
+        people_box.append(invitees);
+        if !others.is_empty() {
+            let st = others.iter().map(|p| format!("{}: {}", p.name.clone().unwrap_or(p.email.clone()), p.status())).collect::<Vec<_>>().join(" · ");
+            people_box.append(&gtk::Label::builder().label(st).xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build());
+        }
+        // Prefer the organizer identity for outgoing invitations, then the calendar account.
+        let cal_account = existing.as_ref().and_then(|(o, _)| self.calendar(o.calendar)).map(|c| c.account).or_else(|| self.cals.borrow().iter().find(|c| !c.readonly).map(|c| c.account.clone()));
+        let pick = ids
+            .iter()
+            .position(|(_, x)| x.email.eq_ignore_ascii_case(org_email))
+            .or_else(|| ids.iter().position(|(a, _)| Some(a) == cal_account.as_ref()))
+            .unwrap_or(0);
+        from_dd.set_selected(pick as u32);
+        from_dd.set_tooltip_text(Some("Invitations and updates are sent from this address"));
+        let fr = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        fr.append(&gtk::Label::builder().label("from").css_classes(["dim"]).build());
+        from_dd.set_hexpand(true);
+        fr.append(from_dd);
+        fr.set_sensitive(!ids.is_empty());
+        people_box.append(&fr);
+    }
+}
+
+fn link_button(g: &Rc<Gui>, label: &str, uri: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.add_css_class("flat");
+    button.add_css_class("link");
+    button.set_halign(gtk::Align::Start);
+    let (gui, url, caption) = (Rc::downgrade(g), uri.to_owned(), label.to_owned());
+    button.connect_clicked(move |b| {
+        if let Some(g) = gui.upgrade() {
+            g.show_link(b.upcast_ref(), &url, &caption, 0.0, f64::from(b.height()));
+        }
+    });
+    button
+}
+
+fn links_section(b: &gtk::Box, g: &Rc<Gui>, occurrence: &Occurrence) {
+    let extra = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    if !occurrence.call_details.is_empty() {
+        extra.append(&gtk::Label::builder().label(&occurrence.call_details).selectable(true).wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(55).xalign(0.0).build());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for uri in &occurrence.conference_links {
+        let link = thurn_render::links::inspect(0, "", uri);
+        if seen.insert(link.target) {
+            if seen.len() == 1 { b.append(&link_button(g, "Join meeting", uri)); }
+            else { extra.append(&link_button(g, "Alternate meeting link", uri)); }
+        }
+    }
+    for l in &occurrence.body_links {
+        if !seen.insert(l.target.clone()) { continue; }
+        let text = l.text.trim();
+        let label = if text.is_empty() || text.contains("://") { l.host.as_str() } else { text };
+        extra.append(&link_button(g, if label.is_empty() { "Link" } else { label }, &l.url));
+    }
+    if extra.first_child().is_some() {
+        b.append(&gtk::Expander::builder().label("Call details and links").child(&extra).build());
+    }
+}
+
+impl EditorActions<'_> {
+    fn connect_save(&self, save: &gtk::Button, title: &gtk::Entry, read: impl Fn() -> Result<Edit, String> + 'static,
+        picker: Rc<EditorCalendars>, overwrite: gtk::CheckButton) {
+        let Self { calendar, existing, people, gui: g } = self;
+        let (invited_me, had_people) = (people.invited_me, people.had_people);
+        let (w, ex, paths) = (Rc::downgrade(calendar), existing.clone(), g.paths.clone());
+        let cfg = g.cfg();
+        let (inv_e, from_e, ids2) = (people.invitees.clone(), people.from.clone(), people.identities.clone());
+        let save_it = Rc::new(move || {
+            let Some(me) = w.upgrade() else { return };
+            let edit = match read() {
+                Ok(e) => e,
+                Err(e) => return gtk::AlertDialog::builder().message("Not saved").detail(&e).build().show(Some(&me.window)),
+            };
+            let people: Option<(String, Addr, Vec<Addr>)> = if invited_me {
+                None
+            } else {
+                let list = thurn_core::compose::parse_addrs(inv_e.text().trim());
+                match ids2.get(from_e.selected() as usize) {
+                    Some((a, f)) if !list.is_empty() || had_people => Some((a.clone(), f.clone(), list)),
+                    _ => None,
+                }
+            };
+            let asks = people.as_ref().is_some_and(|(_, _, l)| !l.is_empty());
+            let go = {
+                let (me, edit, people, picker, ex, cfg, paths) = (me.clone(), edit.clone(), people.clone(), picker.clone(), ex.clone(), cfg.clone(), paths.clone());
+                let mut ex = ex;
+                if let Some((obj, _)) = &mut ex { obj.graph.overwrite = overwrite.is_active(); }
+                move |send: bool| save_event(&me, edit, people, send, &picker, ex, &cfg, &paths)
+            };
+            if !asks {
+                return go(false);
+            }
+            let (_, from, list) = people.clone().unwrap();
+            let ask = gtk::AlertDialog::builder()
+                .message("Send invitations?")
+                .detail(format!("To {} from {}. Without sending, only your calendar changes.", list.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", "), from.email))
+                .buttons(["Cancel", "Save Only", "Save and Send"])
+                .cancel_button(0)
+                .default_button(2)
+                .build();
+            ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| match r {
+                Ok(1) => go(false),
+                Ok(2) => go(true),
+                _ => {}
+            });
+        });
+        let s2 = save_it.clone();
+        save.connect_clicked(move |_| s2());
+        let s2 = Rc::downgrade(&save_it);
+        title.connect_activate(move |_| if let Some(save) = s2.upgrade() { save() });
+    }
+
+    fn connect_delete(self, delete: &gtk::Button) {
+        let (invited_me, had_people) = (self.people.invited_me, self.people.had_people);
+        let (w, ex) = (Rc::downgrade(self.calendar), self.existing);
+        let (cfg, paths) = (self.gui.cfg(), self.gui.paths.clone());
+        delete.connect_clicked(move |_| {
+            let (Some(me), Some((mut obj, occ))) = (w.upgrade(), ex.clone()) else { return };
+            let Some(calendar) = me.calendar(obj.calendar) else { return };
+            let Ok(acct) = cfg.pim_account(&calendar.account) else { return };
+            let exchange = graph_calendar::is_graph(&calendar);
+            let notify = !invited_me && had_people && !occ.recurring;
+            let buttons: Vec<&str> = if occ.recurring {
+                vec!["Cancel", "Only This Event", "This and Following", "All Events"]
+            } else if notify {
+                vec!["Cancel", "Delete Only", "Delete and Notify"]
+            } else {
+                vec!["Cancel", "Delete"]
+            };
+            let ask = gtk::AlertDialog::builder()
+                .message(format!("Delete {}?", occ.summary))
+                .detail(if exchange {
+                    "Exchange may delete a newer version, including any changes made since you opened this event."
+                } else if occ.recurring {
+                    "It repeats: delete only this time, this and the following times, or every time?"
+                } else if notify {
+                    "It is deleted from the calendar. Notify sends the invitees a cancellation."
+                } else if calendar.is_local() {
+                    "This deletes the event from this computer."
+                } else {
+                    "It is deleted from the calendar on the server."
+                })
+                .buttons(buttons)
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            let (w, paths, cfg) = (Rc::downgrade(&me), paths.clone(), cfg.clone());
+            ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
+                let Some(me) = w.upgrade() else { return };
+                let (one, tell) = match (r, occ.recurring) {
+                    (Ok(1), true) => (true, false),
+                    (Ok(2), true) => {
+                        obj.graph.overwrite = exchange;
+                        let name = occ.summary.clone();
+                        me.run_edit("Deleting", move || {
+                            thurn_core::send::block_on(cal::end_series(&acct, &paths, &calendar, &obj, &occ)).map(|_| format!("Deleted {name} from this time on")).map_err(|e| format!("{e:#}"))
+                        });
+                        return;
+                    }
+                    (Ok(3), true) | (Ok(1), false) => (false, false),
+                    (Ok(2), false) if notify => (false, true),
+                    _ => return,
+                };
+                obj.graph.overwrite = exchange;
+                let name = occ.summary.clone();
+                let cfg2 = cfg.clone();
+                me.run_edit("Deleting", move || {
+                    if tell {
+                        thurn_core::send::block_on(invite::send_invitations(&cfg2, &paths, &calendar, &obj, &obj.ical, &occ.uid, "CANCEL", &[])).map_err(|e| format!("Not deleted: {e:#}"))?;
+                        if exchange { return Ok(format!("Canceled {name}")); }
+                    }
+                    let r = if one {
+                        thurn_core::send::block_on(cal::delete_one(&acct, &paths, &calendar, &obj, &occ))
+                    } else {
+                        thurn_core::send::block_on(cal::delete(&acct, &paths, &calendar, &obj))
+                    };
+                    r.map(|_| format!("Deleted {name}")).map_err(|e| format!("{e:#}"))
+                });
+            });
+        });
+    }
+}
+
+pub(super) fn dismiss_editor(panel: &gtk::ScrolledWindow) {
+    panel.set_visible(false);
+    panel.set_child(gtk::Widget::NONE);
+}
+
+/// Save the event edit before updating invitees or sending invitations.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_event(
+    me: &Rc<CalendarWin>,
+    edit: Edit,
+    people: Option<(String, Addr, Vec<Addr>)>,
+    send: bool,
+    picker: &EditorCalendars,
+    ex: Option<(Object, Occurrence)>,
+    cfg: &Config,
+    paths: &thurn_core::Paths,
+) {
+    let chosen = picker.selected().and_then(|id| me.calendar(id));
+    let calendar = match &ex {
+        Some((o, _)) => me.calendar(o.calendar),
+        None => chosen.clone(),
+    };
+    let Some(calendar) = calendar else { return };
+    let Ok(acct) = cfg.pim_account(&calendar.account) else { return };
+    let (paths, name) = (paths.clone(), edit.summary.clone());
+    let cfg2 = cfg.clone();
+    // Moving a recurring event transfers the entire series.
+    if let (Some((mut obj, occ)), Some(to)) = (ex.clone(), chosen)
+        && to.id != obj.calendar
+    {
+        let Ok(to_acct) = cfg.pim_account(&to.account) else { return };
+        let mut series = edit.clone();
+        if occ.recurring {
+            cal::anchor_series_edit(&obj, &occ, &mut series);
+        }
+        let to_name = to.name.clone();
+        let exchange = graph_calendar::is_graph(&calendar);
+        let warn = exchange || occ.meeting && graph_calendar::is_graph(&to);
+        obj.graph.overwrite = exchange;
+        let go = {
+            let me = me.clone();
+            move || me.run_edit("Moving", move || {
+                let url = thurn_core::send::block_on(cal::move_to(&acct, &to_acct, &paths, &calendar, &to, &obj, &occ.uid, Some(&series))).map_err(|e| format!("{e:#}"))?;
+                then_people(&cfg2, &paths, &to, &url, &people, send, format!("Moved {name} to {to_name}"))
+            })
+        };
+        if warn {
+            // Recreate the event in the target calendar because Graph cannot move it directly.
+            let ask = gtk::AlertDialog::builder()
+                .message("Move this event?")
+                .detail(if exchange {
+                    "Exchange may delete newer changes to the original. The copy will no longer receive updates from the organizer."
+                } else {
+                    "The meeting will be copied and the original deleted. The copy will no longer receive updates from the organizer."
+                })
+                .buttons(["Cancel", "Move Anyway"])
+                .cancel_button(0)
+                .default_button(0)
+                .build();
+            ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
+                if r == Ok(1) {
+                    go();
+                }
+            });
+            return;
+        }
+        go();
+        return;
+    }
+    match ex.clone() {
+        None => {
+            dismiss_editor(&me.editor);
+            me.run("Saving", move || {
+                let url = thurn_core::send::block_on(cal::create(&acct, &paths, &calendar, &edit)).map_err(|e| format!("{e:#}"))?;
+                then_people(&cfg2, &paths, &calendar, &url, &people, send, format!("Added {name}"))
+            })
+        }
+        Some((obj, occ)) if !occ.recurring => me.run_edit("Saving", move || {
+            thurn_core::send::block_on(cal::update(&acct, &paths, &calendar, &obj, &occ.uid, &edit)).map_err(|e| format!("{e:#}"))?;
+            then_people(&cfg2, &paths, &calendar, &obj.url, &people, send, format!("Saved {name}"))
+        }),
+        Some((obj, occ)) => {
+            let ask = gtk::AlertDialog::builder()
+                .message(format!("{} repeats.", occ.summary))
+                .detail("Change only this time, this and the following times, or every time?")
+                .buttons(["Cancel", "Only This Event", "This and Following", "All Events"])
+                .cancel_button(0)
+                .default_button(1)
+                .build();
+            let w = Rc::downgrade(me);
+            ask.choose(Some(&me.window), gio::Cancellable::NONE, move |r| {
+                let Some(me) = w.upgrade() else { return };
+                match r {
+                    Ok(1) => me.run_edit("Saving", move || {
+                        thurn_core::send::block_on(cal::update_one(&acct, &paths, &calendar, &obj, &occ, &edit)).map_err(|e| format!("{e:#}"))?;
+                        then_people(&cfg2, &paths, &calendar, &obj.url, &people, send, format!("Saved {name} (this time)"))
+                    }),
+                    Ok(2) => me.run_edit("Saving", move || {
+                        thurn_core::send::block_on(cal::update_following(&acct, &paths, &calendar, &obj, &occ, &edit)).map_err(|e| format!("{e:#}"))?;
+                        Ok(format!("Saved {name} (from this time on)"))
+                    }),
+                    Ok(3) => {
+                        // Preserve the series start date when editing from a later occurrence.
+                        let mut series = edit.clone();
+                        cal::anchor_series_edit(&obj, &occ, &mut series);
+                        let uid = occ.uid.clone();
+                        me.run_edit("Saving", move || {
+                            thurn_core::send::block_on(cal::update(&acct, &paths, &calendar, &obj, &uid, &series)).map_err(|e| format!("{e:#}"))?;
+                            then_people(&cfg2, &paths, &calendar, &obj.url, &people, send, format!("Saved {name} (every time)"))
+                        })
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+}
+
+/// After saving: the invitees set (from your chosen address), and the
+/// invitations sent if asked. `done`: what the save said.
+pub(super) fn then_people(cfg: &Config, paths: &thurn_core::Paths, c: &Calendar, url: &str, people: &Option<(String, Addr, Vec<Addr>)>, send: bool, done: String) -> Result<String, String> {
+    let Some((acct, from, list)) = people else { return Ok(done) };
+    let r = (|| -> anyhow::Result<String> {
+        use anyhow::Context;
+        let store = thurn_core::store::Store::open(paths)?;
+        let o = cal::lookup(&store, std::slice::from_ref(c), cal::Lookup::Url(url))?.into_iter().next().context("Saved event not found")?;
+        let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
+        if let Some(sent) = thurn_core::send::block_on(invite::organize(cfg, paths, c, &o, &uid, acct, from, list, send && !list.is_empty()))? {
+            return Ok(format!("{done}; {sent}"));
+        }
+        Ok(done)
+    })();
+    r.map_err(|e| format!("Saved, but: {e:#}"))
+}
+
+/// Your identities to send from: (account, address); patterns left out.
+pub(super) fn identities(cfg: &Config) -> Vec<(String, Addr)> {
+    cfg.mail_accounts()
+        .flat_map(|a| a.identities.iter().filter(|i| !i.address.contains('*')).map(move |i| (a.name.clone(), Addr { name: i.name.clone(), email: i.address.clone() })))
+        .collect()
+}
+
+pub(crate) fn selected_date(d: &glib::DateTime) -> Option<Date> {
+    Date::new(d.year().try_into().ok()?, d.month().try_into().ok()?, d.day_of_month().try_into().ok()?).ok()
+}
+
+/// A date button (with a calendar to pick from) and a time entry.
+pub(super) fn date_time(t: DateTime) -> ((gtk::MenuButton, gtk::Calendar), gtk::Entry) {
+    let c = gtk::Calendar::new();
+    if let Ok(dt) = glib::DateTime::from_local(t.year().into(), t.month() as i32, t.day() as i32, 0, 0, 0.0) {
+        c.select_day(&dt);
+    }
+    let pop = gtk::Popover::new();
+    pop.set_child(Some(&c));
+    let b = gtk::MenuButton::builder().label(t.strftime("%a %-d %b %Y").to_string()).popover(&pop).build();
+    let (b2, p2) = (b.clone(), pop.clone());
+    c.connect_day_selected(move |c| {
+        let d = c.date();
+        if let Some(n) = selected_date(&d) {
+            b2.set_label(&n.strftime("%a %-d %b %Y").to_string());
+        }
+        p2.popdown();
+    });
+    ((b, c), time_field(t.time()))
+}

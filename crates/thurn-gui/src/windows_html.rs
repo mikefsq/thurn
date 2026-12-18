@@ -20,8 +20,8 @@ use windows::{
     core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result, w},
 };
 
-pub type OnLink = Rc<dyn Fn(&str, &str, f64, f64)>;
-pub type OnHover = Rc<dyn Fn(Option<&str>, &str)>;
+pub(crate) use crate::html_api::{OnLink, OnHover};
+use crate::html_api::HtmlApi;
 type Prepared = Box<dyn FnOnce(bool) -> bool>;
 
 unsafe extern "C" {
@@ -717,11 +717,22 @@ impl HtmlView {
         Self { widget, reader }
     }
 
-    pub fn available(&self) -> bool {
+    fn script(&self, js: &str, done: impl FnOnce(String) + 'static) {
+        let web = self.reader.front.borrow().as_ref().map(|v| v.web.clone());
+        if let Some(web) = web {
+            execute(&web, js, done);
+        } else {
+            done(String::new());
+        }
+    }
+}
+
+impl HtmlApi for HtmlView {
+    fn available(&self) -> bool {
         !self.reader.unavailable.get()
     }
 
-    pub fn prepare(&self, page: &str, bg: Option<gdk::RGBA>, done: impl FnOnce(bool) -> bool + 'static) {
+    fn prepare(&self, page: &str, bg: Option<gdk::RGBA>, done: impl FnOnce(bool) -> bool + 'static) {
         let r = &self.reader;
         if let Some(prev) = r.pending.take() {
             prev.timer.remove();
@@ -765,11 +776,11 @@ impl HtmlView {
         }
     }
 
-    pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
+    fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
         self.reader.fallback.replace(Some(crate::html_api::show_text(p, body)));
     }
 
-    pub fn refresh_theme(&self, bg: gdk::RGBA) {
+    fn refresh_theme(&self, bg: gdk::RGBA) {
         let css = serde_json::json!(crate::theme::theme_css(&self.widget, bg));
         for slot in [&self.reader.front, &self.reader.back] {
             if let Some(v) = slot.borrow().as_ref().filter(|v| v.clean.get()) {
@@ -782,7 +793,7 @@ impl HtmlView {
         }
     }
 
-    pub fn set_zoom(&self, zoom: f64) {
+    fn set_zoom(&self, zoom: f64) {
         self.reader.zoom.set(zoom);
         for slot in [&self.reader.front, &self.reader.back] {
             if let Some(v) = slot.borrow().as_ref() {
@@ -793,29 +804,25 @@ impl HtmlView {
         }
     }
 
-    fn script(&self, js: &str, done: impl FnOnce(String) + 'static) {
-        let web = self.reader.front.borrow().as_ref().map(|v| v.web.clone());
-        if let Some(web) = web {
-            execute(&web, js, done);
-        } else {
-            done(String::new());
-        }
-    }
-    pub fn scroll_lines(&self, n: f64) {
+    #[cfg(any(test, feature = "dev-shots"))]
+    fn scroll_lines(&self, n: f64) {
         self.script(&crate::html_api::scroll_js(n), |_| {});
     }
-    pub fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
+
+    fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
         self.script("window.getSelection().toString()", move |s| {
             done(serde_json::from_str::<String>(&s).ok().filter(|s| !s.trim().is_empty()))
         });
     }
-    pub fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
+
+    fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
         self.reader.query.replace(text.to_owned());
         let q = serde_json::json!(text);
         self.script(&format!("(() => {{window.getSelection().removeAllRanges();const q={q};if(!q)return 0;window.find(q,false,false,true);return document.body.innerText.toLowerCase().split(q.toLowerCase()).length-1;}})()"),
             move |s| done(s.parse().unwrap_or(0)));
     }
-    pub fn find_again(&self, forward: bool) {
+
+    fn find_again(&self, forward: bool) {
         let q = serde_json::json!(&*self.reader.query.borrow());
         self.script(&format!("window.find({q},false,{},true)", !forward), |_| {});
     }

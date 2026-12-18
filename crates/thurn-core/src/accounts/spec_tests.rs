@@ -1,0 +1,231 @@
+use super::*;
+use super::test_support::*;
+
+#[test]
+fn google_auth_switch_keeps_mail_and_disables_dav_until_reenabled() {
+    let paths = tmp("google-auth");
+    let path = &paths.config_file;
+    let mut spec = Spec {
+        name: "google".into(), email: "me@example.org".into(),
+        preset_services: Some(PresetServices { contacts: true, calendars: true }),
+        client_secret: Some("original-secret".into()),
+        ..Default::default()
+    };
+    spec.apply_preset(Preset::Google, Some("original-id".into())).unwrap();
+    let cfg = add(path, &spec).unwrap();
+    let key = &cfg.accounts[0].name;
+    let leaf = cfg.accounts[0].maildir_leaf();
+    assert_eq!(crate::oauth::stored_client_secret(&cfg.accounts[0]).unwrap(), "original-secret");
+    assert!(!std::fs::read_to_string(path).unwrap().contains("original-secret"));
+    let cfg = change_mail_auth(path, key, "password", "test-password", None).unwrap();
+    let mail = cfg.account(key).unwrap();
+    assert!(mail.mail_enabled && mail.google_server());
+    assert!(!crate::secrets::contains("client_secret", key));
+    assert!(matches!(mail.auth, crate::config::Auth::Password { .. }));
+    assert!(crate::addressbook::accounts(&cfg).is_empty());
+    assert!(crate::calendar::accounts(&cfg).is_empty());
+    let before = std::fs::read_to_string(path).unwrap();
+    assert!(!before.contains("original-secret"));
+    assert!(change_mail_auth(path, key, "oauth2", "id", None).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+    let cfg = change_mail_auth(path, key, "oauth2", "id", Some("secret")).unwrap();
+    let mail = cfg.account(key).unwrap();
+    assert_eq!(mail.maildir_leaf(), leaf);
+    assert!(matches!(&mail.auth, crate::config::Auth::Oauth2 { client_id: Some(id), client_secret: None, .. }
+        if id == "id"));
+    assert_eq!(crate::oauth::stored_client_secret(mail).unwrap(), "secret");
+    assert_eq!(mail.cal.as_ref().unwrap().enabled, Some(false));
+    assert_eq!(mail.dav.as_ref().unwrap().enabled, Some(false));
+    assert!(!std::fs::read_to_string(path).unwrap().contains("test-password"));
+    let result = change_mail_auth(path, key, "oauth2", "", None);
+    assert_eq!(result.is_ok(), crate::oauth::default_client_id(crate::config::Provider::Google).is_some());
+    if let Ok(cfg) = result {
+        assert!(matches!(cfg.account(key).unwrap().auth, crate::config::Auth::Oauth2 {
+            client_id: None, client_secret: None, ..
+        }));
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn google_calendar_only_uses_calendar_consent_without_a_mail_worker() {
+    let paths = tmp("google-calendar-only");
+    let mut spec = Spec {
+        name: "work".into(), email: "me@company.example".into(),
+        mail_disabled: true,
+        preset_services: Some(PresetServices { contacts: false, calendars: true }),
+        ..Default::default()
+    };
+    spec.apply_preset(Preset::Google, Some("test-client".into())).unwrap();
+    spec.client_secret = Some("test-secret".into());
+    let cfg = add(&paths.config_file, &spec).unwrap();
+    assert_eq!(cfg.mail_accounts().count(), 0);
+    assert!(crate::addressbook::accounts(&cfg).is_empty());
+    assert_eq!(crate::calendar::accounts(&cfg).len(), 1);
+    let signup = crate::oauth::begin(&cfg.accounts[0], false, &cfg).unwrap();
+    let url = reqwest::Url::parse(&signup.url).unwrap();
+    assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == "test-client"));
+    assert!(!signup.url.contains("test-secret"));
+    let (_, scope) = url.query_pairs().find(|(k, _)| k == "scope").unwrap();
+    assert_eq!(scope, "https://www.googleapis.com/auth/calendar");
+    assert_eq!(doctor_plan(&cfg).len(), 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _engine = crate::sync::Engine::start(&cfg, &paths, tx, true).unwrap();
+    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    assert!(crate::compose::Draft::new(&cfg, "work").is_err());
+    let _ = std::fs::remove_dir_all(paths.config_file.parent().unwrap());
+}
+
+#[test]
+fn microsoft_setup_enables_only_the_selected_services() {
+    for mail in [false, true] {
+        for contacts in [false, true] {
+            for calendars in [false, true] {
+                let mut spec = Spec {
+                    name: "work".into(), email: "user@example.org".into(),
+                    mail_disabled: !mail, graph_send: true, graph_receive: true,
+                    preset_services: Some(PresetServices { contacts, calendars }),
+                    ..Default::default()
+                };
+                spec.apply_preset(Preset::Microsoft, Some("test-client".into())).unwrap();
+                if !(mail || contacts || calendars) {
+                    assert!(spec.to_toml().unwrap_err().to_string().contains("Choose Mail, Contacts, or Calendars"));
+                    continue;
+                }
+                let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+                assert_eq!(cfg.mail_accounts().count(), usize::from(mail));
+                assert_eq!(crate::addressbook::accounts(&cfg).len(), usize::from(contacts));
+                assert_eq!(crate::calendar::accounts(&cfg).len(), usize::from(calendars));
+                let signup = crate::oauth::begin(&cfg.accounts[0], true, &cfg).unwrap();
+                let url = reqwest::Url::parse(&signup.url).unwrap();
+                let (_, scope) = url.query_pairs().find(|(k, _)| k == "scope").unwrap();
+                for (permission, enabled) in [("Mail.ReadWrite", mail), ("Mail.Send", mail), ("Contacts.ReadWrite", contacts), ("Calendars.ReadWrite", calendars)] {
+                    assert_eq!(scope.contains(permission), enabled, "{scope}");
+                }
+                assert!(scope.contains("offline_access") && !scope.contains("outlook.office.com"));
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_jmap_service_choices_survive_account_creation() {
+    let mut spec = Spec { name: "work".into(), email: "user@example.org".into(),
+        jmap_url: Some("https://mail.example.org".into()), password_cmd: Some("example-command".into()),
+        ..Default::default() };
+    assert!(spec.set_jmap_services(false, true, false).is_err());
+    assert!(spec.set_jmap_services(true, true, true).is_err());
+
+    for (native, contacts, calendars) in [(true, true, true), (false, true, true), (false, true, false), (true, false, false)] {
+        let paths = tmp(&format!("generic-jmap-{native}-{contacts}-{calendars}"));
+        spec.carddav_url = Some("https://contacts.example.org/".into());
+        spec.caldav_url = calendars.then(|| "https://calendar.example.org/".into());
+        spec.calendar_mail_accounts = vec!["work".into()];
+        spec.mail_disabled = calendars;
+        spec.set_jmap_services(native, contacts, calendars).unwrap();
+        add(&paths.config_file, &spec).unwrap();
+        let cfg = Config::load(&paths.config_file).unwrap();
+        let account = cfg.account(cfg.account_key("work").unwrap()).unwrap();
+        assert_eq!(cfg.mail_accounts().count(), usize::from(!spec.mail_disabled));
+        assert_eq!(account.jmap_base(), Some("https://mail.example.org"));
+        assert_eq!(account.jmap_contacts(), native);
+        assert_eq!(account.dav.as_ref().unwrap().url.as_deref(), (!native).then_some("https://contacts.example.org/"));
+        assert_eq!(!crate::addressbook::accounts(&cfg).is_empty(), contacts);
+        assert_eq!(!crate::calendar::accounts(&cfg).is_empty(), calendars);
+        assert_eq!(account.cal.as_ref().and_then(|c| c.url.as_deref()), calendars.then_some("https://calendar.example.org/"));
+        assert_eq!(account.cal.as_ref().is_some_and(|c| c.mail_accounts == [account.name.as_str()]), calendars);
+        std::fs::remove_dir_all(paths.config_file.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn fastmail_jmap_service_defaults_and_consent() {
+    let mut spec = Spec { name: "fm".into(), email: "test@example.org".into(),
+        jmap_url: Some("https://api.fastmail.com".into()), ..Default::default() };
+    spec.apply_preset(Preset::Fastmail, Some("test-client".into())).unwrap();
+    let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+    let account = &cfg.accounts[0];
+    assert!(account.jmap_contacts());
+    assert_eq!(account.cal.as_ref().unwrap().url, thurn_dav::preset("fastmail.com", thurn_dav::Kind::Calendars));
+    let signin = crate::oauth::begin(account, false, &cfg).unwrap();
+    let url = reqwest::Url::parse(&signin.url).unwrap();
+    let scope = url.query_pairs().find(|(k, _)| k == "scope").unwrap().1;
+    assert!(scope.contains("scope:contacts") && scope.contains("scope:calendars"));
+    let resources: Vec<_> = url.query_pairs().filter(|(k, _)| k == "resource").map(|(_, v)| v).collect();
+    assert_eq!(resources, ["https://api.fastmail.com/jmap/session", "https://caldav.fastmail.com"]);
+
+    spec.contacts_disabled = true;
+    spec.caldav_url = None;
+    let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+    assert!(crate::addressbook::accounts(&cfg).is_empty() && crate::calendar::accounts(&cfg).is_empty());
+    assert!(cfg.accounts[0].jmap_contacts());
+}
+
+#[test]
+fn fastmail_native_calendar_uses_jmap_resource_for_either_mail_protocol() {
+    for jmap_mail in [true, false] {
+        let mut spec = Spec {
+            name: "fastmail".into(), email: "me@example.org".into(), jmap_calendars: true,
+            jmap_url: jmap_mail.then(|| "https://api.fastmail.com".into()), ..Default::default()
+        };
+        spec.apply_preset(Preset::Fastmail, Some("fixture".into())).unwrap();
+        spec.set_fastmail_services(false, false, true).unwrap();
+        let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+        let a = &cfg.accounts[0];
+        assert!(a.jmap_calendars() && a.cal.as_ref().unwrap().url.is_none());
+        assert_eq!(a.jmap_base(), Some("https://api.fastmail.com"));
+        let signin = crate::oauth::begin(a, false, &cfg).unwrap();
+        let url = reqwest::Url::parse(&signin.url).unwrap();
+        let resources: Vec<_> = url.query_pairs().filter(|(k, _)| k == "resource").map(|(_, v)| v).collect();
+        assert!(resources.iter().any(|r| r == "https://api.fastmail.com/jmap/session"));
+        assert!(!resources.iter().any(|r| r == "https://caldav.fastmail.com"));
+        assert!(doctor_plan(&cfg).iter().any(|step| matches!(step.kind, StepKind::JmapCalendars(_))));
+    }
+}
+
+#[test]
+fn fastmail_contact_protocol_is_independent_of_incoming_mail() {
+    for jmap_mail in [false, true] {
+        for jmap_contacts in [false, true] {
+            let mut spec = Spec { name: "fm".into(), email: "test@example.org".into(),
+                jmap_url: jmap_mail.then(|| "https://api.fastmail.com".into()), ..Default::default() };
+            spec.apply_preset(Preset::Fastmail, Some("fixture".into())).unwrap();
+            spec.set_fastmail_services(jmap_contacts, true, true).unwrap();
+            let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+            let a = &cfg.accounts[0];
+            assert_eq!(a.is_jmap(), jmap_mail);
+            assert_eq!(a.jmap_contacts(), jmap_contacts);
+            let signin = crate::oauth::begin(a, false, &cfg).unwrap();
+            let url = reqwest::Url::parse(&signin.url).unwrap();
+            let has = |resource: &str| url.query_pairs().any(|(k, v)| k == "resource" && v == resource);
+            assert_eq!(has("imap.fastmail.com"), !jmap_mail);
+            assert_eq!(has("https://api.fastmail.com/jmap/session"), jmap_mail || jmap_contacts);
+            assert_eq!(has("https://carddav.fastmail.com"), !jmap_contacts);
+            assert!(has("https://caldav.fastmail.com"));
+            if jmap_contacts { assert_eq!(a.jmap_base(), Some("https://api.fastmail.com")); }
+
+            spec.set_fastmail_services(jmap_contacts, false, false).unwrap();
+            let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
+            assert_eq!(cfg.accounts[0].jmap_contacts(), jmap_contacts);
+            assert!(crate::addressbook::accounts(&cfg).is_empty() && crate::calendar::accounts(&cfg).is_empty());
+        }
+    }
+}
+
+#[test]
+fn fastmail_jmap_credentials_and_dav_choices() {
+    let mut s = Spec { name: "fm".into(), email: "person@custom.example".into(),
+        jmap_url: Some("https://api.fastmail.com".into()),
+        carddav_url: Some("https://carddav.fastmail.com".into()), ..Default::default() };
+    s.apply_preset(Preset::Fastmail, None).unwrap();
+    let cfg = validate_text(&s.to_toml().unwrap()).unwrap();
+    let a = cfg.account(cfg.account_key("fm").unwrap()).unwrap();
+    assert!(a.fastmail_server() && a.is_jmap() && a.smtp.is_none());
+    assert!(a.cal.is_some() && a.dav.is_some() && !a.jmap_contacts());
+    assert!(matches!(a.auth, crate::config::Auth::Oauth2 { provider: crate::config::Provider::Fastmail, .. }));
+    s.api_token = true;
+    s.oauth = None;
+    s.password_cmd = Some("get-token".into());
+    let cfg = validate_text(&s.to_toml().unwrap()).unwrap();
+    assert!(matches!(&cfg.accounts[0].auth, crate::config::Auth::Token { token_cmd: Some(cmd), .. } if cmd == "get-token"));
+}

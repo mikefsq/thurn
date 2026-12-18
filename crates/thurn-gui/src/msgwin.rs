@@ -2,6 +2,8 @@
 //! that message.
 
 use crate::{Gui, Pane, preview};
+#[cfg(has_html_view)]
+use crate::html_api::HtmlApi as _;
 use gtk::prelude::*;
 use gtk::glib;
 use thurn_core::store::Row;
@@ -110,7 +112,7 @@ impl MessageWindow {
             glib::Propagation::Proceed
         });
         window.add_controller(keys);
-        let mut windows = gui.message_windows.borrow_mut();
+        let mut windows = gui.windows.messages.borrow_mut();
         windows.retain(|w| w.strong_count() > 0);
         windows.push(Rc::downgrade(&w));
         drop(windows);
@@ -120,7 +122,7 @@ impl MessageWindow {
         let owner = Rc::downgrade(gui);
         w.window.connect_close_request(move |_| {
             if let Some(closed) = keep.take() && closed.id() < 0 && let Some(g) = owner.upgrade() {
-                let mut windows = g.message_windows.borrow_mut();
+                let mut windows = g.windows.messages.borrow_mut();
                 windows.retain(|w| w.upgrade().is_some_and(|w| !Rc::ptr_eq(&w, &closed)));
                 if !windows.iter().filter_map(std::rc::Weak::upgrade).any(|w| w.id() == closed.id()) {
                     g.files.borrow_mut().remove(&closed.id());

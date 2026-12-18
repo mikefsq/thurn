@@ -221,7 +221,7 @@ impl Gui {
                             Change::Tag(_) => g.apply_tags(rows, &tags),
                             Change::Move(target) => {
                                 for w in g
-                                    .message_windows
+                                    .windows.messages
                                     .borrow()
                                     .iter()
                                     .filter_map(std::rc::Weak::upgrade)
@@ -277,7 +277,7 @@ impl Gui {
             });
         };
         if forever > 0 {
-            extra::confirm(
+            dialogs::confirm(
                 self.window.upcast_ref(),
                 &format!("Permanently delete {forever} messages?"),
                 "Messages already in Trash will be permanently deleted. Other selected messages will move to Trash.",
@@ -334,7 +334,7 @@ fn bulk_local_maildir() -> anyhow::Result<()> {
         }
     };
     wait("opening", &|| {
-        g.list.total() == n && g.row_load.borrow().is_none()
+        g.list.total() == n && g.rows.load.borrow().is_none()
     });
     g.list.selection.select_all();
     let ids = g.list.selection_ids(false)?;
@@ -351,12 +351,12 @@ fn bulk_local_maildir() -> anyhow::Result<()> {
                 .all(|m| m.flags & store::FLAGGED != 0)
         );
     }
-    wait("refresh", &|| g.row_load.borrow().is_none());
+    wait("refresh", &|| g.rows.load.borrow().is_none());
     for (action, value) in [("flag-color", "Purple"), ("set-priority", "high")] {
         g.list.selection.select_all();
         g.set_status("Testing selection", false);
         g.window.lookup_action(action).unwrap().activate(Some(&value.to_variant()));
-        wait(action, &|| g.status.text() == format!("Processed {n} messages") && g.row_load.borrow().is_none());
+        wait(action, &|| g.status.text() == format!("Processed {n} messages") && g.rows.load.borrow().is_none());
     }
     for batch in ids.chunks(BATCH) {
         assert!(g.store.selected_rows(batch)?.iter().all(|row|

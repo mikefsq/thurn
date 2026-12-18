@@ -1,0 +1,387 @@
+use super::*;
+use cal::{DAY_CODES, NTH};
+
+impl CalendarWin {
+    /// Return None to the callback if the recurrence dialog is cancelled.
+    pub(super) fn repeat_dialog(&self, start: Date, current: Option<&str>, done: impl Fn(Option<String>) + 'static) {
+        let done = Rc::new(done);
+        let dlg = gtk::Window::builder().title("Custom Repeat").transient_for(&self.window).modal(true).default_width(380).build();
+        let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).margin_start(14).margin_end(14).margin_top(14).margin_bottom(14).build();
+        let label = |t: &str| gtk::Label::builder().label(t).xalign(1.0).css_classes(["dim"]).build();
+        let mut freq = "WEEKLY".to_string();
+        let (mut interval, mut count, mut until, mut byday, mut bymonthday) = (1.0, None, None, vec![], None);
+        let fields = current.and_then(thurn_dav::ical::RRule::parse).unwrap_or_default();
+        for (k, v) in fields.fields() {
+            match k.to_ascii_uppercase().as_str() {
+                "FREQ" => freq = v.to_ascii_uppercase(),
+                "INTERVAL" => interval = v.parse().unwrap_or(1.0),
+                "COUNT" => count = v.parse::<f64>().ok(),
+                "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
+                "BYDAY" => byday = v.split(',').map(str::to_string).collect(),
+                "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
+                _ => {}
+            }
+        }
+        let freq_dd = gtk::DropDown::from_strings(&["Daily", "Weekly", "Monthly", "Yearly"]);
+        freq_dd.set_selected(["DAILY", "WEEKLY", "MONTHLY", "YEARLY"].iter().position(|f| *f == freq).unwrap_or(1) as u32);
+        let every = gtk::SpinButton::with_range(1.0, 99.0, 1.0);
+        every.set_value(interval);
+        let unit = gtk::Label::new(None);
+        let every_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        every_row.append(&every);
+        every_row.append(&unit);
+        let start_code = DAY_CODES[start.weekday().to_monday_zero_offset() as usize].0;
+        let days_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        days_row.add_css_class("linked");
+        let mut day_btns = vec![];
+        for (code, name) in DAY_CODES {
+            let b = gtk::ToggleButton::with_label(&name[..2]);
+            b.set_active(if byday.is_empty() { code == start_code } else { byday.iter().any(|d| d.ends_with(code) && d.len() == 2) });
+            days_row.append(&b);
+            day_btns.push((code, b));
+        }
+        let nth = ((start.day() - 1) / 7 + 1) as i32;
+        let last_week = start.day() + 7 > start.days_in_month();
+        let by_nth_text = format!("on the {} {}", NTH.iter().find(|(n, _)| *n == if last_week && nth >= 4 { -1 } else { nth }).map(|(_, t)| *t).unwrap_or("first"), DAY_CODES[start.weekday().to_monday_zero_offset() as usize].1);
+        let on_day = gtk::CheckButton::with_label(&format!("on day {}", bymonthday.unwrap_or(start.day() as i64)));
+        let on_nth = gtk::CheckButton::with_label(&by_nth_text);
+        on_nth.set_group(Some(&on_day));
+        if byday.iter().any(|d| d.len() > 2) {
+            on_nth.set_active(true);
+        } else {
+            on_day.set_active(true);
+        }
+        let month_row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        month_row.append(&on_day);
+        month_row.append(&on_nth);
+        let end_dd = gtk::DropDown::from_strings(&["Never", "After", "On date"]);
+        let times = gtk::SpinButton::with_range(1.0, 999.0, 1.0);
+        times.set_value(count.unwrap_or(10.0));
+        let (until_btn, until_cal) = date_time(until.unwrap_or(start + 90.days()).to_datetime(Time::MIN)).0;
+        end_dd.set_selected(if count.is_some() { 1 } else if until.is_some() { 2 } else { 0 });
+        let end_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        end_row.append(&end_dd);
+        end_row.append(&times);
+        end_row.append(&gtk::Label::builder().label("times").css_classes(["dim"]).build());
+        end_row.append(&until_btn);
+        let show = {
+            let (f, u, d, m, e, t, ub) = (freq_dd.clone(), unit.clone(), days_row.clone(), month_row.clone(), end_dd.clone(), times.clone(), until_btn.clone());
+            move || {
+                let i = f.selected();
+                u.set_text(["day(s)", "week(s)", "month(s)", "year(s)"][i as usize]);
+                d.set_sensitive(i == 1);
+                m.set_sensitive(i >= 2);
+                t.set_sensitive(e.selected() == 1);
+                ub.set_sensitive(e.selected() == 2);
+            }
+        };
+        show();
+        let s1 = show.clone();
+        freq_dd.connect_selected_notify(move |_| s1());
+        let s2 = show.clone();
+        end_dd.connect_selected_notify(move |_| s2());
+        let rows: [(&str, gtk::Widget); 6] = [
+            ("Repeat", freq_dd.clone().upcast()),
+            ("Every", every_row.upcast()),
+            ("On", days_row.upcast()),
+            ("", month_row.upcast()),
+            ("Ends", end_row.upcast()),
+            ("", gtk::Label::new(None).upcast()),
+        ];
+        for (i, (l, w)) in rows.iter().enumerate() {
+            grid.attach(&label(l), 0, i as i32, 1, 1);
+            grid.attach(w, 1, i as i32, 1, 1);
+        }
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bar.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_label("Cancel");
+        let ok = gtk::Button::with_label("OK");
+        ok.add_css_class("suggested-action");
+        bar.append(&cancel);
+        bar.append(&ok);
+        grid.attach(&bar, 0, rows.len() as i32, 2, 1);
+        dlg.set_child(Some(&grid));
+        let (d2, dn) = (dlg.clone(), done.clone());
+        cancel.connect_clicked(move |_| {
+            dn(None);
+            d2.close();
+        });
+        let (d2, dn) = (dlg.clone(), done.clone());
+        ok.connect_clicked(move |_| {
+            let f = freq_dd.selected();
+            let mut parts = thurn_dav::ical::RRule::default();
+            parts.set("FREQ", ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"][f as usize]);
+            let n = every.value() as i64;
+            if n > 1 {
+                parts.set("INTERVAL", n);
+            }
+            match f {
+                1 => {
+                    let picked: Vec<&str> = day_btns.iter().filter(|(_, b)| b.is_active()).map(|(c, _)| *c).collect();
+                    if !picked.is_empty() {
+                        parts.set("BYDAY", picked.join(","));
+                    }
+                }
+                2 | 3 => {
+                    if f == 3 {
+                        parts.set("BYMONTH", start.month());
+                    }
+                    if on_nth.is_active() {
+                        let n = if last_week && nth >= 4 { -1 } else { nth };
+                        parts.set("BYDAY", format!("{n}{}", DAY_CODES[start.weekday().to_monday_zero_offset() as usize].0));
+                    } else {
+                        parts.set("BYMONTHDAY", bymonthday.unwrap_or(start.day() as i64));
+                    }
+                }
+                _ => {}
+            }
+            match end_dd.selected() {
+                1 => parts.set("COUNT", times.value() as i64),
+                2 => {
+                    let d = until_cal.date();
+                    if let Some(u) = selected_date(&d) {
+                        parts.set("UNTIL", format!("{}T235959Z", u.strftime("%Y%m%d")));
+                    }
+                }
+                _ => {}
+            }
+            dn(Some(parts.to_string()));
+            d2.close();
+        });
+        let dn = done.clone();
+        dlg.connect_close_request(move |_| {
+            let _ = &dn;
+            glib::Propagation::Proceed
+        });
+        dlg.present();
+    }
+}
+
+impl CalendarWin {
+    pub(super) fn dialog(&self, title: &str, rows: &[(&str, gtk::Widget)], ok: &str) -> (gtk::Window, gtk::Button) {
+        let dlg = gtk::Window::builder().title(title).transient_for(&self.window).modal(true).default_width(440).build();
+        let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).margin_start(14).margin_end(14).margin_top(14).margin_bottom(14).build();
+        for (i, (l, w)) in rows.iter().enumerate() {
+            grid.attach(&gtk::Label::builder().label(*l).xalign(1.0).css_classes(["dim"]).build(), 0, i as i32, 1, 1);
+            w.set_hexpand(true);
+            grid.attach(w, 1, i as i32, 1, 1);
+        }
+        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        bar.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_label("Cancel");
+        let okb = gtk::Button::with_label(ok);
+        okb.add_css_class("suggested-action");
+        bar.append(&cancel);
+        bar.append(&okb);
+        grid.attach(&bar, 0, rows.len() as i32, 2, 1);
+        dlg.set_child(Some(&grid));
+        let d2 = dlg.clone();
+        cancel.connect_clicked(move |_| d2.close());
+        (dlg, okb)
+    }
+
+    /// Ask the organizer for another time (this time of a repeating one).
+    pub(super) fn propose_dialog(self: &Rc<Self>, obj: cal::Object, occ: cal::Occurrence) {
+        let fmt = |t: CalendarTime| t.strftime("%Y-%m-%d %H:%M").to_string();
+        let start = gtk::Entry::builder().text(fmt(occ.start.in_zone(Tz::LOCAL))).build();
+        let end = gtk::Entry::builder().text(fmt(occ.end.in_zone(Tz::LOCAL))).build();
+        let say = gtk::Entry::builder().placeholder_text("optional").build();
+        let mut rows: Vec<(&str, gtk::Widget)> = vec![("Starts", start.clone().upcast()), ("Ends", end.clone().upcast()), ("Comment", say.clone().upcast())];
+        let note = if occ.recurring { "For this time only. Your local time." } else { "Your local time." };
+        rows.push(("", gtk::Label::builder().label(note).xalign(0.0).css_classes(["dim", "caption"]).build().upcast()));
+        let (dlg, ok) = self.dialog(&format!("{} — Propose New Time", occ.summary), &rows, "Send");
+        let (w, d2) = (Rc::downgrade(self), dlg.clone());
+        ok.connect_clicked(move |_| {
+            let Some(me) = w.upgrade() else { return };
+            let parse = |e: &gtk::Entry| {
+                DateTime::strptime("%Y-%m-%d %H:%M", e.text().trim()).ok().and_then(|n| Tz::LOCAL.strict(n))
+            };
+            let (Some(a), Some(b)) = (parse(&start), parse(&end)) else {
+                gtk::AlertDialog::builder().message("Use times like 2026-12-10 15:00").build().show(Some(&d2));
+                return;
+            };
+            let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
+            let (cfg, paths, obj, occ, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), occ.clone(), say.text().to_string());
+            d2.close();
+            let instance = if occ.recurring { occ.instance } else { None };
+            me.run("Proposing", move || {
+                thurn_core::send::block_on(invite::propose(&cfg, &paths, &obj, &c, &occ.uid, instance, occ.end - occ.start, a, b, &text)).map_err(|e| format!("{e:#}"))
+            });
+        });
+        dlg.present();
+    }
+
+    pub(super) fn delegate_dialog(self: &Rc<Self>, obj: cal::Object) {
+        let Some(g) = self.gui() else { return };
+        let to = gtk::Entry::builder().placeholder_text("address").build();
+        let completion = crate::complete::AddressCompletion::new(&g);
+        completion.attach(&to);
+        let say = gtk::Entry::builder().placeholder_text("optional").build();
+        let rows: Vec<(&str, gtk::Widget)> = vec![
+            ("To", to.clone().upcast()),
+            ("Comment", say.clone().upcast()),
+            ("", gtk::Label::builder().label("The delegate receives the invitation. The organizer receives a delegation notice.").xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build().upcast()),
+        ];
+        let (dlg, ok) = self.dialog("Delegate", &rows, "Send");
+        let (w, d2) = (Rc::downgrade(self), dlg.clone());
+        ok.connect_clicked(move |_| {
+            let _keep = &completion;
+            let Some(me) = w.upgrade() else { return };
+            let Some(addr) = thurn_core::compose::parse_addrs(&to.text()).into_iter().next() else {
+                gtk::AlertDialog::builder().message("Who to pass it on to?").build().show(Some(&d2));
+                return;
+            };
+            let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
+            let (cfg, paths, obj, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), say.text().to_string());
+            d2.close();
+            me.run("Delegating", move || thurn_core::send::block_on(invite::delegate(&cfg, &paths, &obj, &c, &addr, &text)).map_err(|e| format!("{e:#}")));
+        });
+        dlg.present();
+    }
+
+    pub(super) fn color_button(initial: &str) -> gtk::ColorDialogButton {
+        let b = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::builder().with_alpha(false).build()));
+        b.set_rgba(&gtk::gdk::RGBA::parse(initial).unwrap_or(gtk::gdk::RGBA::BLUE));
+        b.set_halign(gtk::Align::Start);
+        b
+    }
+
+    pub(super) fn calendar_info(self: &Rc<Self>, c: &Calendar) {
+        let name = gtk::Entry::builder().text(&c.name).build();
+        let color = Self::color_button(&hex(&rgba_of(c)));
+        let mut rows: Vec<(&str, gtk::Widget)> = vec![("Name", name.clone().upcast()), ("Color", color.clone().upcast())];
+        let where_ = gtk::Label::builder().label(if c.is_local() { "On this computer" } else { &c.url }).xalign(0.0).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).css_classes(["dim"]).build();
+        rows.push((if c.is_subscription() { "Subscribed to" } else { "Location" }, where_.upcast()));
+        if c.readonly && !c.is_subscription() {
+            rows.push(("", gtk::Label::builder().label("Read-only calendar.").xalign(0.0).css_classes(["dim"]).build().upcast()));
+        }
+        let (dlg, ok) = self.dialog(&format!("{} — Info", c.name), &rows, "Save");
+        let (w, c2, d2) = (Rc::downgrade(self), c.clone(), dlg.clone());
+        ok.connect_clicked(move |_| {
+            let Some(me) = w.upgrade() else { return };
+            d2.close();
+            let new_name = name.text().trim().to_string();
+            let new_color = hex(&color.rgba());
+            let name_change = if new_name != c2.name { new_name.clone() } else { String::new() };
+            let color_change = if !c2.color.eq_ignore_ascii_case(&new_color) { new_color } else { String::new() };
+            if name_change.is_empty() && color_change.is_empty() {
+                return;
+            }
+            let Some(g) = me.gui() else { return };
+            let (paths, c3) = (g.paths.clone(), c2.clone());
+            if c3.is_subscription() {
+                let cfg = g.cfg();
+                let Some(s) = cal::subscription(&cfg, &c3).cloned() else { return };
+                me.run_config("Saving", move || {
+                    let cfg = thurn_core::accounts::set_subscription(&paths.config_file, &s.name, &name_change, &color_change).map_err(|e| format!("{e:#}"))?;
+                    // Update the cache immediately after a successful rename or color change.
+                    let store = thurn_core::store::Store::open(&paths).map_err(|e| format!("{e:#}"))?;
+                    if let Some(s) = cfg.subscriptions.iter().find(|x| x.url == s.url) {
+                        store.upsert_calendar(cal::SUBSCRIPTIONS, &c3.url, &s.name, s.color.as_deref().unwrap_or(""), true, false).map_err(|e| format!("{e:#}"))?;
+                    }
+                    Ok("Saved".into())
+                });
+            } else {
+                let Ok(acct) = g.cfg().pim_account(&c3.account) else { return };
+                me.run("Saving", move || {
+                    thurn_core::send::block_on(cal::set_calendar(&acct, &paths, &c3, &name_change, &color_change)).map(|_| "Saved".into()).map_err(|e| format!("{e:#}"))
+                });
+            }
+        });
+        dlg.present();
+    }
+
+    pub(super) fn calendar_delete(self: &Rc<Self>, c: &Calendar) {
+        let (msg, detail, button) = if c.is_subscription() {
+            (format!("Unsubscribe from {}?", c.name), "Remove this feed's events from thurn.".to_string(), "Unsubscribe")
+        } else if c.is_local() {
+            (format!("Delete the local calendar {}?", c.name), "This permanently deletes its events and tasks from this computer. Export the calendar first to keep a copy.".to_owned(), "Delete")
+        } else {
+            (format!("Delete the calendar {}?", c.name), format!("It and all its events are deleted from the server ({}), for every device using it.", self.account_label(&c.account)), "Delete")
+        };
+        let ask = gtk::AlertDialog::builder().message(msg).detail(detail).buttons(["Cancel", button]).cancel_button(0).default_button(0).build();
+        let (w, c2) = (Rc::downgrade(self), c.clone());
+        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |r| {
+            let (Some(me), Ok(1)) = (w.upgrade(), r) else { return };
+            let Some(g) = me.gui() else { return };
+            let paths = g.paths.clone();
+            if c2.is_subscription() {
+                let cfg = g.cfg();
+                let Some(s) = cal::subscription(&cfg, &c2).cloned() else { return };
+                me.run_config("Unsubscribing", move || {
+                    let cfg = thurn_core::accounts::remove_subscription(&paths.config_file, &s.name).map_err(|e| format!("{e:#}"))?;
+                    let _ = thurn_core::send::block_on(cal::sync_subscriptions(&cfg, &paths, false));
+                    Ok(format!("Unsubscribed from {}", s.name))
+                });
+            } else {
+                let Ok(acct) = g.cfg().pim_account(&c2.account) else { return };
+                me.run("Deleting", move || {
+                    thurn_core::send::block_on(cal::delete_calendar(&acct, &paths, &c2)).map(|_| format!("Deleted {}", c2.name)).map_err(|e| format!("{e:#}"))
+                });
+            }
+        });
+    }
+
+    pub(super) fn new_calendar(self: &Rc<Self>) {
+        let Some(g) = self.gui() else { return };
+        let cfg = g.cfg();
+        let mut accts: Vec<String> = cal::accounts(&cfg).into_iter().map(|a| a.name).collect();
+        accts.push(thurn_core::config::LOCAL_PIM.to_owned());
+        let labels: Vec<_> = accts.iter().map(|key| g.account_label(key)).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let which = gtk::DropDown::from_strings(&refs);
+        let name = gtk::Entry::builder().placeholder_text("Name").build();
+        let color = Self::color_button(palette(self.cals.borrow().len()));
+        let (dlg, ok) = self.dialog("New Calendar", &[("Location", which.clone().upcast()), ("Name", name.clone().upcast()), ("Color", color.clone().upcast())], "Create Calendar");
+        let (w, d2, paths) = (Rc::downgrade(self), dlg.clone(), g.paths.clone());
+        ok.connect_clicked(move |_| {
+            let Some(me) = w.upgrade() else { return };
+            let n = name.text().trim().to_string();
+            if n.is_empty() {
+                return;
+            }
+            let Ok(acct) = cfg.pim_account(&accts[which.selected() as usize]) else { return };
+            let (paths, c) = (paths.clone(), hex(&color.rgba()));
+            d2.close();
+            me.run("Making the calendar", move || {
+                thurn_core::send::block_on(cal::create_calendar(&acct, &paths, &n, &c)).map(|_| format!("Made {n}")).map_err(|e| format!("{e:#}"))
+            });
+        });
+        dlg.present();
+    }
+
+    pub(super) fn new_subscription(self: &Rc<Self>) {
+        let Some(g) = self.gui() else { return };
+        let url = gtk::Entry::builder().placeholder_text("webcal://… or https://….ics").build();
+        let name = gtk::Entry::builder().placeholder_text("Name").build();
+        let color = Self::color_button(palette(self.cals.borrow().len()));
+        let refresh = gtk::DropDown::from_strings(&["Every hour", "Every day", "Every week"]);
+        let rows = [
+            ("Calendar URL", url.clone().upcast()),
+            ("Name", name.clone().upcast()),
+            ("Color", color.clone().upcast()),
+            ("Refresh", refresh.clone().upcast()),
+            ("", gtk::Label::builder().label("Read only. thurn fetches it from that address on the schedule above.").xalign(0.0).wrap(true).css_classes(["dim"]).build().upcast()),
+        ];
+        let (dlg, ok) = self.dialog("New Calendar Subscription", &rows, "Subscribe");
+        let (w, d2, paths) = (Rc::downgrade(self), dlg.clone(), g.paths.clone());
+        ok.connect_clicked(move |_| {
+            let Some(me) = w.upgrade() else { return };
+            let u = url.text().trim().to_string();
+            if u.is_empty() {
+                return;
+            }
+            let n = Some(name.text().trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| u.rsplit('/').next().unwrap_or("Subscription").trim_end_matches(".ics").to_string());
+            let r = ["1h", "1d", "7d"][refresh.selected() as usize].to_string();
+            let (paths, c) = (paths.clone(), hex(&color.rgba()));
+            d2.close();
+            me.run_config("Subscribing", move || {
+                let cfg = thurn_core::accounts::add_subscription(&paths.config_file, &n, &u, Some(&c), Some(&r)).map_err(|e| format!("{e:#}"))?;
+                thurn_core::send::block_on(cal::sync_subscriptions(&cfg, &paths, true)).map(|_| format!("Subscribed to {n}")).map_err(|e| format!("{e:#}"))
+            });
+        });
+        dlg.present();
+    }
+}

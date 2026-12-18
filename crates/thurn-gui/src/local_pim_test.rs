@@ -99,7 +99,7 @@ fn local_collection_dialogs_without_mail() -> anyhow::Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    assert!(gui.settings.borrow().is_none());
+    assert!(gui.windows.settings.borrow().is_none());
     assert_eq!(gui.store.books()?.len(), 2);
     assert_eq!(gui.store.calendars()?.len(), 1);
     gui.window.close();

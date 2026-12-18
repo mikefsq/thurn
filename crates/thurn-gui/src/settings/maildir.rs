@@ -168,7 +168,7 @@ password="unused"
     let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
     g.connectivity.network.set_online(false);
     Settings::open(&g);
-    let s = g.settings.borrow().clone().unwrap();
+    let s = g.windows.settings.borrow().clone().unwrap();
     let grid = gtk::Grid::new();
     s.maildir_name_row(&grid, "test", paths.mail().join("test"), true);
     let row = grid.child_at(1, 1).unwrap();

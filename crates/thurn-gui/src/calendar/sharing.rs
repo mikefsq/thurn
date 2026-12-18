@@ -103,7 +103,7 @@ fn load<T: Send + 'static>(
         let (Some(dialog), Some(body)) = (dialog.upgrade(), body.upgrade()) else {
             return;
         };
-        crate::extra::clear_box(&body);
+        crate::dialogs::clear_box(&body);
         match result {
             Ok(Ok(value)) => show(&dialog, &body, value),
             Ok(Err(e)) => body.append(&label(&format!("{e:#}"))),
@@ -186,7 +186,7 @@ impl CalendarWin {
 
     fn browse(self: &Rc<Self>, key: &str) {
         let Some(g) = self.gui() else { return };
-        let Ok(acct) = g.pim_config().pim_account(key) else {
+        let Ok(acct) = g.cfg().pim_account(key) else {
             return;
         };
         let (dialog, body) = panel(
@@ -239,7 +239,7 @@ impl CalendarWin {
                     action.connect_clicked(move |_| {
                         let Some(me) = weak.upgrade() else { return };
                         let Some(g) = me.gui() else { return };
-                        let Ok(acct) = g.pim_config().pim_account(&key) else {
+                        let Ok(acct) = g.cfg().pim_account(&key) else {
                             return;
                         };
                         if let Some(d) = d.upgrade() {
@@ -283,7 +283,7 @@ impl CalendarWin {
 
     pub(super) fn sharing(self: &Rc<Self>, calendar: &Calendar) {
         let Some(g) = self.gui() else { return };
-        let Ok(acct) = g.pim_config().pim_account(&calendar.account) else {
+        let Ok(acct) = g.cfg().pim_account(&calendar.account) else {
             return;
         };
         let (dialog, body) = panel(&self.window, &format!("Sharing — {}", calendar.name));
@@ -431,7 +431,7 @@ impl CalendarWin {
         access: Option<cal::Access>,
     ) {
         let Some(g) = self.gui() else { return };
-        let Ok(acct) = g.pim_config().pim_account(&c.account) else {
+        let Ok(acct) = g.cfg().pim_account(&c.account) else {
             return;
         };
         let name = person.as_ref().map_or(email.as_str(), |p| {

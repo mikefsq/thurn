@@ -8,8 +8,8 @@ use std::{
     rc::Rc,
 };
 
-pub type OnLink = Rc<dyn Fn(&str, &str, f64, f64)>;
-pub type OnHover = Rc<dyn Fn(Option<&str>, &str)>;
+pub(crate) use crate::html_api::{OnLink, OnHover};
+use crate::html_api::HtmlApi;
 type Handle = *mut c_void;
 type Event = extern "C" fn(Handle, *const c_char, *const c_char, *const c_char, f64, f64) -> bool;
 type Prepared = Box<dyn FnOnce(bool) -> bool>;
@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn thurn_html_wheel_lines(lines: f64);
     fn thurn_html_select_all(handle: Handle);
     fn thurn_html_selection(handle: Handle, context: Handle, result: ResultFn);
+    #[cfg(feature = "dev-shots")]
     fn thurn_html_snapshot(handle: Handle, context: Handle, result: ResultFn);
     fn thurn_html_find(handle: Handle, text: *const c_char, context: Handle, result: ResultFn);
     fn thurn_html_find_again(handle: Handle, forward: bool);
@@ -227,21 +228,6 @@ impl HtmlView {
         }
     }
 
-    pub fn begin_loading(&self) -> bool {
-        // The native reader may already be detached (text, no selection,
-        // or a collapsed preview). GTK handles loading in those cases.
-        if self.widget.is_mapped() && unsafe { thurn_html_loading(self.reader.handle) } {
-            self.reader.callbacks.prepared.take();
-            self.reader.callbacks.fallback.take();
-            return true;
-        }
-        false
-    }
-
-    pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
-        self.reader.callbacks.fallback.replace(Some(crate::html_api::show_text(p, body)));
-    }
-
     // Keep the CSS alive until the native call has copied the entire style.
     fn with_style(&self, bg: Option<gdk::RGBA>, apply: impl FnOnce(ThurnStyle)) {
         let css = bg.map(|bg| CString::new(crate::theme::theme_css(&self.widget, bg)).unwrap());
@@ -254,7 +240,25 @@ impl HtmlView {
         });
     }
 
-    pub fn prepare(
+}
+
+impl HtmlApi for HtmlView {
+    fn begin_loading(&self) -> bool {
+        // The native reader may already be detached (text, no selection,
+        // or a collapsed preview). GTK handles loading in those cases.
+        if self.widget.is_mapped() && unsafe { thurn_html_loading(self.reader.handle) } {
+            self.reader.callbacks.prepared.take();
+            self.reader.callbacks.fallback.take();
+            return true;
+        }
+        false
+    }
+
+    fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
+        self.reader.callbacks.fallback.replace(Some(crate::html_api::show_text(p, body)));
+    }
+
+    fn prepare(
         &self,
         page: &str,
         bg: Option<gdk::RGBA>,
@@ -269,27 +273,29 @@ impl HtmlView {
         });
     }
 
-    pub fn refresh_theme(&self, bg: gdk::RGBA) {
+    fn refresh_theme(&self, bg: gdk::RGBA) {
         self.with_style(Some(bg), |style| unsafe {
             thurn_html_style(self.reader.handle, style)
         });
     }
 
-    pub fn set_zoom(&self, z: f64) {
+    fn set_zoom(&self, z: f64) {
         self.zoom.set(z);
         unsafe { thurn_html_zoom(self.reader.handle, z) };
     }
 
-    pub fn scroll_lines(&self, n: f64) {
+    #[cfg(feature = "dev-shots")]
+    fn scroll_lines(&self, n: f64) {
         unsafe { thurn_html_scroll(self.reader.handle, n) };
     }
 
-    pub fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
+    fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
         let (ctx, callback) = completion(move |s| done((!s.trim().is_empty()).then_some(s)));
         unsafe { thurn_html_selection(self.reader.handle, ctx, callback) };
     }
 
-    pub fn snapshot(
+    #[cfg(feature = "dev-shots")]
+    fn snapshot(
         &self,
         window: &impl IsA<gtk::Widget>,
         snap: gtk::Snapshot,
@@ -310,7 +316,7 @@ impl HtmlView {
         unsafe { thurn_html_snapshot(self.reader.handle, ctx, callback) };
     }
 
-    pub fn edit(&self, action: &str) -> bool {
+    fn edit(&self, action: &str) -> bool {
         if !self.widget.has_focus() {
             return false;
         }
@@ -322,7 +328,7 @@ impl HtmlView {
         true
     }
 
-    pub fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
+    fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
         let Ok(text) = CString::new(text) else {
             return done(0);
         };
@@ -330,7 +336,7 @@ impl HtmlView {
         unsafe { thurn_html_find(self.reader.handle, text.as_ptr(), ctx, callback) };
     }
 
-    pub fn find_again(&self, forward: bool) {
+    fn find_again(&self, forward: bool) {
         unsafe { thurn_html_find_again(self.reader.handle, forward) };
     }
 }

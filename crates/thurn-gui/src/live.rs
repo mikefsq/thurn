@@ -1,4 +1,6 @@
 //! Apply account settings without replacing the GTK application or its windows.
+#[cfg(all(test, has_webkit))]
+use crate::html_api::HtmlApi as _;
 use super::*;
 use thurn_core::{compose::Draft, send::ComposeAction};
 
@@ -110,6 +112,21 @@ fn mail_changed(old: &Config, new: &Config) -> bool {
 }
 
 impl Gui {
+    pub(super) async fn reload_config(self: &Rc<Self>) {
+        loop {
+            let before = self.cfg();
+            let file = self.paths.config_file.clone();
+            let result = gio::spawn_blocking(move || Config::load_for_setup(&file)).await;
+            if !Arc::ptr_eq(&before, &self.cfg()) { continue; }
+            match result {
+                Ok(Ok(cfg)) => self.apply_settings(cfg, false),
+                Ok(Err(e)) => self.set_status(&format!("Cannot reload settings: {e:#}"), true),
+                Err(_) => self.set_status("Settings loader stopped.", true),
+            }
+            break;
+        }
+    }
+
     pub(super) fn apply_settings(self: &Rc<Self>, cfg: Config, reconnect: bool) {
         let changed = self.refresh_settings(cfg, reconnect);
         if reconnect || changed || self.engine.current.borrow().is_none() {
@@ -171,9 +188,9 @@ impl Gui {
                 .load_from_string(&folders::account_css(&cfg));
             menus::refresh_accounts(self);
             if old.mailbox_names().ne(cfg.mailbox_names()) {
-                self.folder_cache.replace(Default::default());
-                self.active_folder.take();
-                self.row_context.take();
+                self.rows.cache.replace(Default::default());
+                self.rows.active.take();
+                self.rows.context.take();
             }
             self.reload_folders();
         }
@@ -181,10 +198,10 @@ impl Gui {
             self.contact_sync.request();
             self.calendar_sync.request();
             self.reload_contacts();
-            if let Some(w) = self.abook.borrow().as_ref() {
+            if let Some(w) = self.windows.address_book.borrow().as_ref() {
                 w.reload();
             }
-            if let Some(w) = self.calact_win.borrow().as_ref() {
+            if let Some(w) = self.windows.cal_activity.borrow().as_ref() {
                 w.refresh();
             }
         }
@@ -192,7 +209,7 @@ impl Gui {
             self.calendar_sync.request();
             self.start_calendar_sync();
         }
-        if let Some(w) = self.calwin.borrow().as_ref() {
+        if let Some(w) = self.windows.calendar.borrow().as_ref() {
             w.reload();
         }
         if accounts_changed || old.filters.virus != cfg.filters.virus {
@@ -225,7 +242,7 @@ impl Gui {
             self.engine.again.set(true);
             return;
         }
-        if let Some(s) = self.settings.borrow().as_ref() {
+        if let Some(s) = self.windows.settings.borrow().as_ref() {
             s.applying();
         }
         let g = self.clone();
@@ -295,7 +312,7 @@ impl Gui {
             } else if let Err(e) = &edit {
                 g.set_status(&format!("Could not change storage: {e:#}"), true);
             }
-            let settings = g.settings.borrow().clone();
+            let settings = g.windows.settings.borrow().clone();
             if let Some(s) = settings {
                 s.applied(result, edit);
             }
@@ -403,7 +420,7 @@ password="unused"
                 db.store_body(folder, uid, b"Subject: Test\r\n\r\nHello")?;
             }
         }
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 500);
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 500);
         g.list.selection.select_all();
         let start = Instant::now();
         let provider = g.drag_content(0).unwrap();
@@ -440,7 +457,7 @@ password="unused"
             raw.resize(1024 * 1024, b'x');
             g.show_eml(raw);
             let buf = Arc::downgrade(&g.files.borrow()[&-n]);
-            let w = g.message_windows.borrow().last().unwrap().clone();
+            let w = g.windows.messages.borrow().last().unwrap().clone();
             w.upgrade().unwrap().window.close();
             wait(|| {
                 g.files.borrow().is_empty() && buf.upgrade().is_none() && w.upgrade().is_none()
@@ -456,7 +473,7 @@ password="unused"
         let (_app, g, _db, _, _) = test_mailboxes()?;
         for _ in 0..2 {
             g.open_mailto("mailto:test@example.org?subject=Original");
-            let win = g.composers.borrow().last().unwrap().window().clone();
+            let win = g.send_queue.composers.borrow().last().unwrap().window().clone();
             find(&win.upcast(), &|e: &gtk::Entry| e.text() == "Original").unwrap().set_text("Changed");
         }
         let click = |label: &str| {
@@ -469,11 +486,11 @@ password="unused"
         g.request_quit();
         assert!(!g.quitting.get());
         click("Keep Writing");
-        wait(|| !g.quit_after_compose.get());
-        assert_eq!(g.composers.borrow().len(), 2);
+        wait(|| !g.send_queue.quit_after_compose.get());
+        assert_eq!(g.send_queue.composers.borrow().len(), 2);
         g.request_quit();
         click("Discard");
-        wait(|| g.composers.borrow().len() == 1);
+        wait(|| g.send_queue.composers.borrow().len() == 1);
         assert!(!g.quitting.get());
         click("Discard");
         wait(|| g.quitting.get());
@@ -505,13 +522,13 @@ password="unused"
         let junk = db.upsert_folder("first", "Junk", None, Some("junk"), true)?;
         db.store_body(folder, 100, b"Subject: Junk\r\n\r\nspam")?;
         g.reload_folders();
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400 && g.folder_list.borrow().iter().any(|f| f.id == junk));
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400 && g.folder_state.list.borrow().iter().any(|f| f.id == junk));
         let calls = trainer(&g, false)?;
         g.list.go_to(100);
         let mut row = db.row(100)?.unwrap();
         row.message_id = Some("junk@example.org".into());
         msgwin::MessageWindow::open_related(&g, row.clone());
-        let window = g.message_windows.borrow().last().unwrap().clone();
+        let window = g.windows.messages.borrow().last().unwrap().clone();
         let start = Instant::now();
         g.act_on(vec![row.clone()], thurn_core::actions::Target::Junk);
         assert!(start.elapsed() < Duration::from_millis(100));
@@ -536,7 +553,7 @@ password="unused"
         for id in 100..103 {
             db.store_body(folder, id, format!("Subject: Test {id}\r\n\r\nspam").as_bytes())?;
         }
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
         trainer(&g, true)?;
         g.list.select_ids(&[100, 101, 102]);
         g.act(thurn_core::actions::Target::Junk);
@@ -559,9 +576,9 @@ password="unused"
             db.store_body(junk, uid, raw.as_bytes())?;
         }
         g.reload_folders();
-        wait(|| g.folder_list.borrow().iter().any(|f| f.id == junk));
+        wait(|| g.folder_state.list.borrow().iter().any(|f| f.id == junk));
         assert!(g.folders.select_folder(junk));
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 2);
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 2);
         let calls = trainer(&g, false)?;
         g.list.go_to(401);
         wait(|| g.preview.spam.root.get_visible() && g.preview.subject.text() == "Junk 1");
@@ -580,8 +597,8 @@ password="unused"
         use webkit6::prelude::*;
         let (_app, g, ..) = test_mailboxes()?;
         g.open_eml(std::path::Path::new(&std::env::var("THURN_TEST_MESSAGE")?));
-        wait(|| !g.message_windows.borrow().is_empty());
-        let w = g.message_windows.borrow().last().unwrap().upgrade().unwrap();
+        wait(|| !g.windows.messages.borrow().is_empty());
+        let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
         let pane = w.pane();
         if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() {
             wait(|| {
@@ -622,7 +639,7 @@ password="unused"
         settings.set_gtk_application_prefer_dark_theme(false);
         let raw = format!("Subject: Test\r\nContent-Type: text/html\r\n\r\n{}", "<p>Message</p>".repeat(250));
         db.store_body(folder, 100, raw.as_bytes())?;
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
         wait(|| g.pane_bg.get().is_some());
         g.list.go_to(100);
         // Wayland may stop sending frame callbacks to an obscured surface.
@@ -630,7 +647,7 @@ password="unused"
         let ready = |p: &preview::Preview| !p.holding_content() && p.stack.visible_child_name().as_deref() == Some("html");
         wait(|| ready(&g.preview) && !g.html.view().is_loading());
         msgwin::MessageWindow::open_related(&g, db.row(100)?.unwrap());
-        let w = g.message_windows.borrow().last().unwrap().upgrade().unwrap();
+        let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
         let views = [g.html.view(), w.pane().html.view()];
         let js = |view: &webkit6::WebView, script: &str| {
             glib::MainContext::default().block_on(view.evaluate_javascript_future(script, None, None)).unwrap().to_str().to_string()
@@ -700,7 +717,7 @@ password="unused"
             let raw = format!("Subject: {name}\r\nContent-Type: text/html\r\n\r\n<style>body{{background:#ff00ff}}</style><p>{name} body</p>");
             db.store_body(folder, uid, raw.as_bytes())?;
         }
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
         g.list.go_to(100);
         let view = g.html.view();
         let p = &g.preview;
@@ -747,7 +764,7 @@ password="unused"
         db.store_body(folder, 100, &raw)?;
         drop(raw);
         db.store_body(folder, 101, b"Subject: Small\r\n\r\nHi")?;
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
         let source = || gtk::Window::list_toplevels().into_iter().find_map(|w| {
             let win = w.downcast::<gtk::Window>().ok()?;
             win.title()?.starts_with("Source").then_some(win)
@@ -778,7 +795,7 @@ password="unused"
         let row = db.row(1)?.unwrap();
         for _ in 0..3 {
             msgwin::MessageWindow::open_related(&g, row.clone());
-            let w = g.message_windows.borrow().last().unwrap().upgrade().unwrap();
+            let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
             w.window.set_opacity(0.0);
             let window = w.window.downgrade();
             let view = w.pane().html.view().downgrade();
@@ -827,7 +844,7 @@ password="unused"
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn preview_read_delay_tracks_selection_and_live_changes() -> anyhow::Result<()> {
         let (_app, g, db, first, _) = test_mailboxes()?;
-        wait(|| g.row_load.borrow().is_none() && g.list.total() == 400);
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
         for uid in [201, 202] {
             let raw = format!("Subject: Unread {uid}\r\n\r\nBody");
             db.insert_headers(first, &[store::parse_header(uid, raw.as_bytes(), Some(uid as i64), 50, 0)])?;
@@ -863,7 +880,7 @@ password="unused"
             let start = Instant::now();
             wait(|| start.elapsed() > Duration::from_millis(200));
         };
-        let loaded = |n| g.row_load.borrow().is_none() && g.list.total() == n;
+        let loaded = |n| g.rows.load.borrow().is_none() && g.list.total() == n;
         wait(|| loaded(400));
         let scroll = g.list.view.vadjustment().unwrap();
         let visit = |folder, message| {
@@ -887,7 +904,7 @@ password="unused"
             db.max_message_id()
         };
         let arrival = deliver(&mut db, second, 201)?;
-        wait(|| g.folder_list.borrow().iter().any(|f| f.id == second && f.unread == 1) && !g.dirty_rows.get());
+        wait(|| g.folder_state.list.borrow().iter().any(|f| f.id == second && f.unread == 1) && !g.rows.dirty.get());
         assert_eq!(g.folders.selected().unwrap().folder, Some(first));
         assert_eq!(g.view.get(), View::Folder(first));
         assert_eq!(g.list.selection.model().unwrap(), model);
@@ -923,7 +940,7 @@ password="unused"
         g.search.set_text("no-match");
         g.toggles[0].0.set_active(true);
         wait(|| loaded(0));
-        g.folder_cache.take();
+        g.rows.cache.take();
         let other = deliver(&mut db, first, 202)?;
         gio::prelude::ActionGroupExt::activate_action(&app, "show-message", Some(&other.to_variant()));
         wait(|| loaded(202) && g.list.selected().is_some_and(|r| r.id == other));

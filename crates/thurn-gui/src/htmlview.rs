@@ -55,12 +55,10 @@ struct PendingPage {
     done: Box<dyn FnOnce(bool) -> bool>,
 }
 
-/// Receives the destination, visible label, and click coordinates.
-pub type OnLink = Rc<dyn Fn(&str, &str, f64, f64)>;
+pub(crate) use crate::html_api::{OnLink, OnHover};
+use crate::html_api::HtmlApi;
 /// Callback for the asynchronous search result count.
 type CountFn = Rc<RefCell<Option<Box<dyn Fn(u32)>>>>;
-/// Receives the hovered destination and its visible label.
-pub type OnHover = Rc<dyn Fn(Option<&str>, &str)>;
 
 impl HtmlView {
     pub fn new(on_link: OnLink, on_hover: OnHover) -> Self {
@@ -91,22 +89,6 @@ impl HtmlView {
     pub fn view(&self) -> webkit6::WebView {
         let view = self.current.borrow().clone();
         view.unwrap_or_else(|| self.fresh_view())
-    }
-
-    /// Release the page and WebKit process when the Mail window is closed.
-    pub fn release(&self) {
-        self.generation.set(self.generation.get() + 1);
-        self.protected.set(false);
-        self.fallback.take();
-        self.pending.take();
-        self.on_count.take();
-        self.page.take();
-        self.style.take();
-        if let Some(view) = self.current.take() {
-            view.stop_loading();
-            self.widget.remove(&view);
-            view.try_close();
-        }
     }
 
     fn fresh_view(&self) -> webkit6::WebView {
@@ -268,38 +250,6 @@ impl HtmlView {
         view
     }
 
-    /// Measure the scroll distance in body-text lines. Negative values scroll up.
-    pub fn scroll_lines(&self, n: f64) {
-        if let Some(view) = self.current.borrow().as_ref() { scroll_by_lines(view, n); }
-    }
-
-    pub fn set_zoom(&self, z: f64) {
-        self.zoom.set(z);
-        if let Some(v) = self.current.borrow().as_ref() {
-            v.set_zoom_level(z);
-        }
-    }
-
-    /// Report the match count asynchronously through `done`.
-    pub fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
-        let Some(fc) = self.current.borrow().as_ref().and_then(|view| view.find_controller()) else { return done(0) };
-        if text.is_empty() {
-            fc.search_finish();
-            done(0);
-            return;
-        }
-        let opts = (webkit6::FindOptions::CASE_INSENSITIVE | webkit6::FindOptions::WRAP_AROUND).bits();
-        *self.on_count.borrow_mut() = Some(Box::new(done));
-        fc.count_matches(text, opts, 1000);
-        fc.search(text, opts, 1000);
-    }
-
-    pub fn find_again(&self, forward: bool) {
-        if let Some(fc) = self.current.borrow().as_ref().and_then(|view| view.find_controller()) {
-            if forward { fc.search_next() } else { fc.search_previous() }
-        }
-    }
-
     /// Open the print dialog, or write directly to PDF when `to_file` is set.
     pub fn print(page: &str, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
         let view = bare_view();
@@ -361,15 +311,6 @@ impl HtmlView {
         view.load_html(page, Some("about:blank"));
     }
 
-    /// Return the selection for quoting in a reply. A blank selection yields None.
-    pub fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
-        let Some(view) = self.current.borrow().clone() else { return done(None) };
-        view.evaluate_javascript("window.getSelection().toString()", None, None, None::<&gtk::gio::Cancellable>, move |r| {
-            let text = r.ok().filter(|v| v.is_string()).map(|v| v.to_str().to_string()).filter(|s| !s.trim().is_empty());
-            done(text);
-        });
-    }
-
     fn after_render(view: &webkit6::WebView, pending: Rc<RefCell<Option<PendingPage>>>, generation: Rc<Cell<u64>>, id: u64) {
         // Finished means the document loaded. Give WebKit a rendering pass
         // between two animation frames, then let GTK paint it under the cover.
@@ -400,7 +341,83 @@ impl HtmlView {
         });
     }
 
-    pub fn prepare(&self, page: &str, bg: Option<gtk::gdk::RGBA>, done: impl FnOnce(bool) -> bool + 'static) {
+    fn set_style(&self, css: Option<String>) {
+        if *self.style.borrow() == css {
+            return;
+        }
+        let manager = self.view().user_content_manager().expect("message content manager");
+        if self.style.borrow().is_some() {
+            manager.remove_all_style_sheets();
+        }
+        if let Some(source) = &css {
+            manager.add_style_sheet(&webkit6::UserStyleSheet::new(
+                source, webkit6::UserContentInjectedFrames::TopFrame, webkit6::UserStyleLevel::Author, &[], &[],
+            ));
+        }
+        self.style.replace(css);
+    }
+}
+
+impl HtmlApi for HtmlView {
+    /// Release the page and WebKit process when the Mail window is closed.
+    fn release(&self) {
+        self.generation.set(self.generation.get() + 1);
+        self.protected.set(false);
+        self.fallback.take();
+        self.pending.take();
+        self.on_count.take();
+        self.page.take();
+        self.style.take();
+        if let Some(view) = self.current.take() {
+            view.stop_loading();
+            self.widget.remove(&view);
+            view.try_close();
+        }
+    }
+
+    /// Measure the scroll distance in body-text lines. Negative values scroll up.
+    #[cfg(feature = "dev-shots")]
+    fn scroll_lines(&self, n: f64) {
+        if let Some(view) = self.current.borrow().as_ref() { scroll_by_lines(view, n); }
+    }
+
+    fn set_zoom(&self, z: f64) {
+        self.zoom.set(z);
+        if let Some(v) = self.current.borrow().as_ref() {
+            v.set_zoom_level(z);
+        }
+    }
+
+    /// Report the match count asynchronously through `done`.
+    fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
+        let Some(fc) = self.current.borrow().as_ref().and_then(|view| view.find_controller()) else { return done(0) };
+        if text.is_empty() {
+            fc.search_finish();
+            done(0);
+            return;
+        }
+        let opts = (webkit6::FindOptions::CASE_INSENSITIVE | webkit6::FindOptions::WRAP_AROUND).bits();
+        *self.on_count.borrow_mut() = Some(Box::new(done));
+        fc.count_matches(text, opts, 1000);
+        fc.search(text, opts, 1000);
+    }
+
+    fn find_again(&self, forward: bool) {
+        if let Some(fc) = self.current.borrow().as_ref().and_then(|view| view.find_controller()) {
+            if forward { fc.search_next() } else { fc.search_previous() }
+        }
+    }
+
+    /// Return the selection for quoting in a reply. A blank selection yields None.
+    fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
+        let Some(view) = self.current.borrow().clone() else { return done(None) };
+        view.evaluate_javascript("window.getSelection().toString()", None, None, None::<&gtk::gio::Cancellable>, move |r| {
+            let text = r.ok().filter(|v| v.is_string()).map(|v| v.to_str().to_string()).filter(|s| !s.trim().is_empty());
+            done(text);
+        });
+    }
+
+    fn prepare(&self, page: &str, bg: Option<gtk::gdk::RGBA>, done: impl FnOnce(bool) -> bool + 'static) {
         let clean = bg.is_some();
         if let Some(bg) = bg {
             self.bg.set(bg);
@@ -436,33 +453,17 @@ impl HtmlView {
         });
     }
 
-    pub fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
+    fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
         self.fallback.replace(Some(crate::html_api::show_text(p, body)));
     }
 
     /// Update the live document without navigating, losing selection or resetting scroll.
-    pub fn refresh_theme(&self, bg: gtk::gdk::RGBA) {
+    fn refresh_theme(&self, bg: gtk::gdk::RGBA) {
         if self.style.borrow().is_some() {
             self.bg.set(bg);
             self.view().set_background_color(&bg);
             self.set_style(Some(crate::theme::theme_css(&self.widget, bg)));
         }
-    }
-
-    fn set_style(&self, css: Option<String>) {
-        if *self.style.borrow() == css {
-            return;
-        }
-        let manager = self.view().user_content_manager().expect("message content manager");
-        if self.style.borrow().is_some() {
-            manager.remove_all_style_sheets();
-        }
-        if let Some(source) = &css {
-            manager.add_style_sheet(&webkit6::UserStyleSheet::new(
-                source, webkit6::UserContentInjectedFrames::TopFrame, webkit6::UserStyleLevel::Author, &[], &[],
-            ));
-        }
-        self.style.replace(css);
     }
 }
 

@@ -2,18 +2,39 @@ name: macOS desktop and CLI
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/macos.yml'
+      - 'crates/thurn-gui/src/macos_html.*'
+      - 'crates/thurn-gui/src/html_api.rs'
+      - 'crates/thurn-gui/src/overlay.rs'
+      - 'crates/thurn-gui/tests/macos_html.m'
 
 permissions:
   contents: read
 
 jobs:
+  html-reader:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Native HTML reader harness
+        run: |
+          clang -fobjc-arc -Werror -framework WebKit -framework AppKit \
+            crates/thurn-gui/tests/macos_html.m -o "$RUNNER_TEMP/test-html"
+          "$RUNNER_TEMP/test-html"
+
   security:
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/audit.yml
     with:
       targets: aarch64-apple-darwin
 
   native:
-    needs: security
+    needs: [security, html-reader]
     name: Apple Silicon
     runs-on: macos-15
     timeout-minutes: 60

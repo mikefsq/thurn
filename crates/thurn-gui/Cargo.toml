@@ -12,6 +12,7 @@ name = "thurn"
 path = "src/main.rs"
 
 [features]
+dev-shots = []
 graph-fixture = ["thurn-core/graph-fixture"]
 # WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows.
 default = ["webkit", "webview2"]

@@ -44,18 +44,18 @@ try {
     if (-not ((Invoke-ThurnCli search --ids Zipcheck) -match 'Zipcheck')) { throw 'Indexing failed' }
     Invoke-ThurnCli db check
 
-    $reader = Start-Process -FilePath (Join-Path $bin 'thurn.exe') -PassThru -ArgumentList '--screenshot reader.png'
+    $reader = Start-Process -FilePath (Join-Path $bin 'thurn.exe') -PassThru -ArgumentList '--check-render'
     if (-not $reader.WaitForExit(60000)) {
         $reader.Kill()
         $reader.WaitForExit()
         throw 'Packaged desktop timed out'
     }
-    if ($reader.ExitCode -ne 0 -or (Get-Item reader.png).Length -lt 1024) {
+    if ($reader.ExitCode -ne 0) {
         throw "Packaged reader failed with exit code $($reader.ExitCode)"
     }
 } finally {
     Pop-Location
-    # GLib can leave its session bus running after the screenshot window exits.
+    # GLib can leave its session bus running after the reader window exits.
     # Only stop a helper launched from this disposable extraction.
     $helper = Join-Path $work 'Thurn\bin\gdbus.exe'
     Get-Process -Name gdbus -ErrorAction SilentlyContinue |

@@ -543,7 +543,7 @@ impl Preview {
         !self.content.can_target()
     }
 
-    #[cfg(all(target_os = "macos", has_html_view))]
+    #[cfg(has_html_view)]
     pub fn show_html_loading(&self) {
         self.job.cancel();
         // Unmapping the GTK container would take the native loading surface
@@ -755,7 +755,7 @@ impl Preview {
 
     /// Show images embedded in the message without requesting remote resources.
     pub fn set_images(&self, images: &[(String, gdk::Texture)]) {
-        crate::extra::clear_box(&self.images);
+        crate::dialogs::clear_box(&self.images);
         for (name, tex) in images {
             let pic = gtk::Picture::for_paintable(tex);
             pic.set_can_shrink(true);
@@ -883,7 +883,7 @@ impl Preview {
 
     pub fn clear_conversation(&self) {
         self.conversation_bar.reset();
-        crate::extra::clear_box(&self.conversation);
+        crate::dialogs::clear_box(&self.conversation);
     }
 
     /// Expand conversation messages inline with their quoted history collapsed.

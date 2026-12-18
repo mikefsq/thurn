@@ -161,6 +161,124 @@ pub(crate) async fn put_back(acct: &Account, paths: &Paths, cal: &Calendar, o: &
     Backend::of(acct, Some(cal)).replace(acct, paths, cal, o, root).await
 }
 
+/// Return the URL assigned to the created event.
+pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> Result<String> {
+    if cal.readonly {
+        bail!("{} is read only", cal.name);
+    }
+    if Backend::of(acct, Some(cal)) == Backend::Graph {
+        return crate::graph_calendar::create(acct, paths, cal, e).await;
+    }
+    let uid = crate::ids::new_uid();
+    let mut ev = Component::new("VEVENT");
+    ev.set_text("UID", &uid);
+    ev.set_raw("CREATED", &[], &stamp_now());
+    apply(&mut ev, e, true, None)?;
+    let mut root = Component::calendar();
+    root.children.push(ev);
+    backend::insert(acct, paths, cal, root, &uid).await
+}
+
+/// Editing the master affects the whole series.
+pub async fn update(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, e: &Edit) -> Result<()> {
+    if crate::graph_calendar::is_graph(cal) {
+        if cal.readonly {
+            bail!("{} is read only", cal.name);
+        }
+        return crate::graph_calendar::update(acct, paths, o, e).await;
+    }
+    let mut root = o.ical.clone();
+    apply_series(&mut root, uid, e, Some((acct, paths)))?;
+    put_back(acct, paths, cal, o, root).await
+}
+
+/// Apply pending edits and store the whole series at the destination before deleting the source.
+#[allow(clippy::too_many_arguments)]
+pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from: &Calendar, to: &Calendar, o: &Object, uid: &str, edit: Option<&Edit>) -> Result<String> {
+    if from.readonly {
+        bail!("{} is read only", from.name);
+    }
+    if to.readonly {
+        bail!("{} is read only", to.name);
+    }
+    if crate::graph_calendar::is_graph(to) && o.ical.children_named("VEVENT").any(|ev| {
+        ev.get("RECURRENCE-ID").is_some() || ev.get("EXDATE").is_some() || ev.get("RDATE").is_some()
+    }) {
+        bail!("Microsoft 365 cannot preserve this series’ exceptions during a move");
+    }
+    if crate::graph_calendar::is_graph(from) { crate::graph_calendar::allow_delete(o)?; }
+    let mut root = o.ical.clone();
+    if let Some(e) = edit {
+        apply_series(&mut root, uid, e, Some((from_acct, paths)))?;
+    }
+    // A move within one backend can preserve the original remote identity.
+    let dest = Backend::of(to_acct, Some(to));
+    if dest == Backend::Local && from.is_local() { return local_pim::move_event(paths, from, to, o, &root); }
+    if dest == Backend::Jmap && from_acct.jmap_calendars() && from.account == to.account && crate::jmap_calendar::same_source(from, to)? {
+        no_scheduling(&mut root);
+        return crate::jmap_calendar::put(to_acct, paths, to, &root, Some(o), Some(from)).await;
+    }
+    let url = backend::insert(to_acct, paths, to, root, uid).await.with_context(|| format!("adding it to {}", to.name))?;
+    delete(from_acct, paths, from, o).await.with_context(|| format!("it is now in {} too, but removing it from {} failed", to.name, from.name))?;
+    Ok(url)
+}
+
+/// Store an exception for the selected occurrence.
+pub async fn update_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence, e: &Edit) -> Result<()> {
+    if crate::graph_calendar::is_graph(cal) {
+        if cal.readonly {
+            bail!("{} is read only", cal.name);
+        }
+        return crate::graph_calendar::update_one(acct, paths, o, occ, e).await;
+    }
+    let instance = occ.instance.context("not part of a series")?;
+    let mut root = o.ical.clone();
+    let existing = root.children.iter().position(|c| {
+        c.name == "VEVENT" && c.text("UID") == occ.uid && c.get("RECURRENCE-ID").and_then(when).is_some_and(|w| key(w) == instance)
+    });
+    match existing {
+        Some(i) => apply(&mut root.children[i], e, false, Some((acct, paths)))?,
+        None => {
+            let master = master_mut(&mut root, &occ.uid).context("no event in this object")?.clone();
+            let mut ex = master.clone();
+            for p in ["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"] {
+                ex.remove(p);
+            }
+            ex.props.push(instance_prop("RECURRENCE-ID", &master, instance)?);
+            apply(&mut ex, e, false, Some((acct, paths)))?;
+            root.children.push(ex);
+        }
+    }
+    put_back(acct, paths, cal, o, root).await
+}
+
+/// Delete the entire series, including exceptions.
+pub async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
+    if cal.readonly {
+        bail!("{} is read only", cal.name);
+    }
+    Backend::of(acct, Some(cal)).remove(acct, paths, cal, o).await
+}
+
+/// Add an EXDATE for the selected slot.
+pub async fn delete_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence) -> Result<()> {
+    if crate::graph_calendar::is_graph(cal) {
+        if cal.readonly {
+            bail!("{} is read only", cal.name);
+        }
+        return crate::graph_calendar::delete_one(acct, paths, o, occ).await;
+    }
+    let instance = occ.instance.context("not part of a series")?;
+    let mut root = o.ical.clone();
+    let m = master_mut(&mut root, &occ.uid).context("no event in this object")?;
+    let ex = instance_prop("EXDATE", m, instance)?;
+    m.props.push(ex);
+    advance_if_organizer(m, acct, paths)?;
+    // Remove any detached exception so the excluded occurrence cannot still appear.
+    root.children.retain(|c| !(c.name == "VEVENT" && c.text("UID") == occ.uid && c.get("RECURRENCE-ID").and_then(when).is_some_and(|w| key(w) == instance)));
+    put_back(acct, paths, cal, o, root).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
