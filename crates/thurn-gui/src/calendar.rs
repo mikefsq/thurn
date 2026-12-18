@@ -155,7 +155,7 @@ fn palette(i: usize) -> &'static str {
 }
 
 /// A calendar's color: its own, else one from the palette that stays the same.
-fn rgba_of(c: &Calendar, _i: usize) -> gtk::gdk::RGBA {
+fn rgba_of(c: &Calendar) -> gtk::gdk::RGBA {
     gtk::gdk::RGBA::parse(if c.color.len() == 7 { c.color.as_str() } else { palette(c.id as usize) }).unwrap_or(gtk::gdk::RGBA::BLUE)
 }
 
@@ -294,7 +294,7 @@ impl CalendarWin {
 
     fn colour_of(&self, id: i64) -> gtk::gdk::RGBA {
         let cals = self.cals.borrow();
-        cals.iter().position(|c| c.id == id).map(|i| rgba_of(&cals[i], i)).unwrap_or(gtk::gdk::RGBA::BLUE)
+        cals.iter().find(|c| c.id == id).map(rgba_of).unwrap_or(gtk::gdk::RGBA::BLUE)
     }
 
     fn calendar(&self, id: i64) -> Option<Calendar> {
@@ -388,19 +388,7 @@ impl CalendarWin {
         self.redraw();
     }
 
-    pub(crate) fn import_ics(self: &Rc<Self>) {
-        self.import();
-    }
-
-    pub(crate) fn export_ics(self: &Rc<Self>) {
-        self.export();
-    }
-
-    pub fn refresh(self: &Rc<Self>) {
-        self.reload();
-    }
-
-    fn reload(self: &Rc<Self>) {
+    pub(crate) fn reload(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
         let cfg = g.pim_config();
         if *self.prefs.borrow() != cfg.calendar {
@@ -461,11 +449,11 @@ impl CalendarWin {
             let rows = self.account_section(b, &group, &title, account.as_ref());
             let sharing = account.as_ref().is_some_and(|a| a.jmap_calendars());
             // Task-only collections appear in the separate Tasks panel.
-            for (i, c) in cals.iter().enumerate().filter(|(_, c)| c.account == group && c.has_events()) {
+            for c in cals.iter().filter(|c| c.account == group && c.has_events()) {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 let check = gtk::CheckButton::new();
                 check.set_active(!self.hidden.borrow().contains(&c.id));
-                let rgba = rgba_of(c, i);
+                let rgba = rgba_of(c);
                 let dot = gtk::Label::new(None);
                 dot.set_markup(&format!("<span foreground=\"{}\" size=\"large\">●</span>", hex(&rgba)));
                 row.append(&check);
@@ -851,7 +839,7 @@ impl CalendarWin {
     }
 
     /// Import…: an .ics file into a calendar you pick.
-    fn import(self: &Rc<Self>) {
+    pub(crate) fn import(self: &Rc<Self>) {
         let w = Rc::downgrade(self);
         let filter = gtk::FileFilter::new();
         filter.add_mime_type("text/calendar");
@@ -941,7 +929,7 @@ impl CalendarWin {
         });
     }
 
-    fn export(self: &Rc<Self>) {
+    pub(crate) fn export(self: &Rc<Self>) {
         let cals = self.cals.borrow().clone();
         if cals.is_empty() {
             return;
@@ -1101,9 +1089,8 @@ impl CalendarWin {
     }
 
     fn calendar_info(self: &Rc<Self>, c: &Calendar) {
-        let i = self.cals.borrow().iter().position(|x| x.id == c.id).unwrap_or(0);
         let name = gtk::Entry::builder().text(&c.name).build();
-        let color = Self::color_button(&hex(&rgba_of(c, i)));
+        let color = Self::color_button(&hex(&rgba_of(c)));
         let mut rows: Vec<(&str, gtk::Widget)> = vec![("Name", name.clone().upcast()), ("Color", color.clone().upcast())];
         let where_ = gtk::Label::builder().label(if c.is_local() { "On this computer" } else { &c.url }).xalign(0.0).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).css_classes(["dim"]).build();
         rows.push((if c.is_subscription() { "Subscribed to" } else { "Location" }, where_.upcast()));
@@ -2100,7 +2087,7 @@ impl CalendarWin {
             let h = ((gh.end - gh.start) as f64 / 60.0 * HOUR - 2.0).max(10.0);
             let c = match self.drag.borrow().as_ref() {
                 Some(Drag::Move { occ, .. }) | Some(Drag::Resize { occ }) => self.colour_of(occ.calendar),
-                _ => self.cals.borrow().iter().enumerate().find(|(_, c)| !c.readonly).map(|(i, c)| rgba_of(c, i)).unwrap_or(gtk::gdk::RGBA::BLUE),
+                _ => self.cals.borrow().iter().find(|c| !c.readonly).map(rgba_of).unwrap_or(gtk::gdk::RGBA::BLUE),
             };
             rounded(cr, x, y, colw - 3.0, h, 4.0);
             cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 0.45);

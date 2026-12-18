@@ -293,7 +293,7 @@ pub fn activity(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
     }
     for i in &arrived {
         n += 1;
-        println!("{n}. {}: {} — from {} ({})", act::method_name(&i.inv.method, ""), i.inv.summary, act::from_of(&i.inv), when(i.at));
+        println!("{n}. {}: {} — from {} ({})", act::method_name(&i.inv.method), i.inv.summary, act::from_of(&i.inv), when(i.at));
         for c in &i.changes {
             println!("     {c}");
         }

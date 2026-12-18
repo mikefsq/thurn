@@ -2220,11 +2220,6 @@ impl Store {
         ids.iter().map(|id| by_id.remove(id).context("A selected message is no longer available")).collect()
     }
 
-    pub fn unread_in(&self, folder: i64) -> Result<Vec<i64>> {
-        let mut st = self.db.prepare("SELECT id FROM messages WHERE folder_id = ?1 AND flags & 1 = 0")?;
-        Ok(st.query_map([folder], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn folder_of(&self, id: i64) -> Result<Option<i64>> {
         Ok(self.db.query_row("SELECT folder_id FROM messages WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     }
@@ -2297,20 +2292,6 @@ impl Store {
             params![folder, uid],
         )?;
         Ok(())
-    }
-
-    pub fn folder_dir_of(&self, path: &Path) -> Result<Option<(String, String)>> {
-        let mut best: Option<(usize, String, String)> = None;
-        let mut stmt = self.db.prepare_cached("SELECT account, name, dir FROM folders")?;
-        for r in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-            let (account, name, dir) = r?;
-            let Ok(rel) = path.strip_prefix(self.root(&account)) else { continue };
-            let d = Path::new(&dir);
-            if rel.starts_with(d) && best.as_ref().is_none_or(|b| d.as_os_str().len() > b.0) {
-                best = Some((d.as_os_str().len(), account, name));
-            }
-        }
-        Ok(best.map(|(_, a, n)| (a, n)))
     }
 
     /// Write outgoing messages to the local special folder for upload on the next sync.
@@ -4114,7 +4095,8 @@ mod tests {
         let b = store.upsert_folder("test", "b", None, None, true)?;
         store.insert_headers(a, &(1..=301).map(|uid| parse_header(uid, b"Subject: bulk\n\n", None, 1, 0)).collect::<Vec<_>>())?;
         store.insert_headers(b, &[parse_header(1, b"Subject: other\n\n", None, 1, 0)])?;
-        let ids = store.unread_in(a)?;
+        let ids: Vec<_> = store.search("is:unread", Some(&[a]), 500)?.into_iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 301);
         let order = [ids[300],ids[0],ids[150]];
         store.set_keyword(order[1], "work", true)?;
         let meta = store.selection_meta(&order,Some("work"))?;
@@ -4124,7 +4106,7 @@ mod tests {
         assert!(store.selection_meta(&[-1],None).is_err());
         assert_eq!(store.mark_folder_read(a)?,301);
         assert_eq!(store.mark_folder_read(a)?,0);
-        assert_eq!(store.unread_in(b)?.len(),1);
+        assert_eq!(store.search("is:unread", Some(&[a, b]), 500)?.iter().map(|r| r.folder_id).collect::<Vec<_>>(), [b]);
         drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
@@ -4205,7 +4187,7 @@ mod tests {
         store.db.execute("DELETE FROM sent_actions", [])?;
         assert_eq!(store.backfill_sent_headers(sent)?, 3);
         assert_eq!(store.backfill_sent_headers(sent)?, 0);
-        assert_eq!(store.sent_copies(id, SentAction::Reply)?.len(), 2);
+        assert_eq!(store.sent_history(id)?.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [SentAction::Reply; 2]);
         let forward = msg(9,"Fwd: Schedule");
         add(&mut store, work, 1, &forward, SEEN);
         add(&mut store, archive, 1, &forward, SEEN);
@@ -4221,12 +4203,12 @@ mod tests {
             [(SentAction::Reply, 300), (SentAction::Forward, 200), (SentAction::Reply, 100)]);
         store.db.execute("UPDATE messages SET date=400 WHERE message_id='m9@example.com'", [])?;
         assert_eq!(store.row(id)?.unwrap().latest_sent_action, Some(SentAction::Forward));
-        assert_eq!(store.sent_history(id)?[0].0, SentAction::Forward);
-        let copies = store.sent_copies(id, SentAction::Forward)?;
-        assert_eq!(copies.len(), 1);
-        assert_eq!(copies[0].folder_id, work);
-        store.discard(copies[0].id)?;
-        assert_eq!(store.sent_copies(id, SentAction::Forward)?[0].folder_id, archive);
+        let history = store.sent_history(id)?;
+        assert_eq!(history.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [SentAction::Forward, SentAction::Reply, SentAction::Reply]);
+        assert_eq!(history[0].1.folder_id, work);
+        store.discard(history[0].1.id)?;
+        let history = store.sent_history(id)?;
+        assert_eq!((history[0].0, history[0].1.folder_id), (SentAction::Forward, archive));
         add(&mut store, archive, 2, &msg(1, "Another copy"), SEEN);
         let other = store.find_in_folder(archive, original)?.unwrap();
         assert_eq!(store.row(other)?.unwrap().sent_actions, 0);
@@ -4260,10 +4242,11 @@ mod tests {
             add(&mut store, sent, uid, outgoing(mid, subject, headers).as_bytes(), SEEN);
         }
         let verify = |s: &Store| -> Result<()> {
-            assert_eq!(s.sent_copies(id, SentAction::Reply)?.len(), 2);
-            let forwards = s.sent_copies(id, SentAction::Forward)?;
-            assert_eq!(forwards.len(), 1);
-            assert_eq!(forwards[0].message_id.as_deref(), Some("forward@elsewhere"));
+            let history = s.sent_history(id)?;
+            assert_eq!(history.len(), 3);
+            assert_eq!(history.iter().filter(|(a, _)| *a == SentAction::Reply).count(), 2);
+            let (_, forward) = history.iter().find(|(a, _)| *a == SentAction::Forward).unwrap();
+            assert_eq!(forward.message_id.as_deref(), Some("forward@elsewhere"));
             Ok(())
         };
         verify(&store)?;

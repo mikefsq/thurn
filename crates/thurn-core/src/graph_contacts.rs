@@ -7,7 +7,7 @@ use thurn_dav::vcard::{self, Card, Prop};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub const BASE: &str = "https://graph.microsoft.com/v1.0";
+const BASE: &str = "https://graph.microsoft.com/v1.0";
 
 struct Fixture {
     base: String,
@@ -377,7 +377,7 @@ fn typed(name: &str, types: &str, value: &str) -> Prop {
 }
 
 /// Use the Graph contact ID as the vCard UID.
-pub fn to_card(c: &Value) -> Card {
+fn to_card(c: &Value) -> Card {
     let given = s(c, "givenName");
     let family = s(c, "surname");
     let middle = s(c, "middleName");
@@ -454,7 +454,7 @@ pub fn to_card(c: &Value) -> Card {
 }
 
 /// Include empty fields so clearing a vCard value also clears it on Graph.
-pub fn from_card(card: &Card) -> Result<Value> {
+fn from_card(card: &Card) -> Result<Value> {
     if card.is_group() {
         bail!("Microsoft 365 contacts have no lists");
     }

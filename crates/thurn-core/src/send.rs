@@ -188,14 +188,6 @@ fn sign_in_refused(e: &lettre::transport::smtp::Error) -> bool {
     ["535", "534", "530"].contains(&code.as_str()) || e.to_string().contains("5.7.139")
 }
 
-/// Whether thurn files the Sent copy itself (the server doesn't).
-pub fn client_files_sent(acct: &Account) -> bool {
-    if acct.sends_through_graph() {
-        return false;  // Exchange creates its own Sent copy.
-    }
-    client_files_sent_smtp(acct)
-}
-
 /// Use the actual transport to decide whether a Sent copy is needed. Exchange files Graph
 /// submissions even after SMTP fallback.
 pub(crate) fn files_copy(acct: &Account, route: Route) -> bool {
@@ -222,16 +214,9 @@ pub async fn transmit_and_file(acct: &Account, paths: &Paths, built: &Built) -> 
     Ok(())
 }
 
-pub struct Outcome {
-    pub summary: String,
-    /// Answered flag was set locally on this message (push it to the server).
-    pub answered: Option<i64>,
-    pub route: Route,
-}
-
 /// Build and transmit the draft, file the Sent copy and mark the source answered. The caller
 /// handles recovery on failure.
-pub async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Draft) -> Result<Outcome> {
+async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Draft) -> Result<String> {
     acct.require_mail()?;
     anyhow::ensure!(acct.name == draft.account, "draft belongs to account {}", draft.account);
     let built = draft.build()?;
@@ -269,11 +254,11 @@ pub async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft:
     if !notes.is_empty() {
         summary.push_str(&format!(" ({})", notes.join(", ")));
     }
-    Ok(Outcome { summary, answered: draft.answers, route })
+    Ok(summary)
 }
 
 /// Missing file paths survive draft saves and must be resolved before sending.
-pub fn missing_attachments(draft: &Draft) -> Vec<std::path::PathBuf> {
+fn missing_attachments(draft: &Draft) -> Vec<std::path::PathBuf> {
     draft.attachments.iter().filter(|p| !p.is_file()).cloned().collect()
 }
 
@@ -301,7 +286,7 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
     let key = recovery_key(&draft);
     let mut message = match action {
         ComposeAction::Send => match send_draft(acct, paths, store, &draft).await {
-            Ok(outcome) => outcome.summary,
+            Ok(summary) => summary,
             Err(e) if draft.check().is_err() => return Err(e),
             Err(e) => {
                 // Preserve a failed send if the editor closed while waiting. A retry replaces that

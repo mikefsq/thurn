@@ -179,14 +179,6 @@ pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
     store_key::read(paths, &Key::primary(&acct.name)).is_ok_and(|t| t.is_some())
 }
 
-pub fn kept_where(acct: &Account, paths: &Paths) -> String {
-    if !signed_in(acct, paths) { return "nowhere".into(); }
-    #[cfg(windows)]
-    return format!("{} (encrypted with Windows DPAPI)", paths.credentials().display());
-    #[cfg(unix)]
-    if crate::secrets::using_vault() { "the encrypted vault".into() } else { "the keyring".into() }
-}
-
 #[cfg(windows)]
 pub(crate) use crate::platform::dpapi::{encode as encode_token, decode as decode_token};
 #[cfg(unix)]

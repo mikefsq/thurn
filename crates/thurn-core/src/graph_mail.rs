@@ -10,7 +10,7 @@ use base64::Engine;
 use mail_parser::MessageParser;
 
 /// Graph takes at most 4 MB per request; the message goes base64-encoded.
-pub const SEND_LIMIT: usize = 3 * 1024 * 1024 - 64 * 1024;
+const SEND_LIMIT: usize = 3 * 1024 * 1024 - 64 * 1024;
 
 pub fn too_big(built: &Built) -> bool {
     built.message.len() > SEND_LIMIT
@@ -18,7 +18,7 @@ pub fn too_big(built: &Built) -> bool {
 
 /// Graph derives recipients from message headers. Restore Bcc for submission and reject redirects
 /// whose headers disagree with the envelope. Exchange strips Bcc on delivery.
-pub fn mime_for_graph(built: &Built) -> Result<Vec<u8>> {
+fn mime_for_graph(built: &Built) -> Result<Vec<u8>> {
     let lower = |s: &str| s.trim().to_ascii_lowercase();
     let m = MessageParser::default().parse_headers(&built.message[..]).ok_or_else(|| anyhow::anyhow!("the built message can't be read back"))?;
     let mut named: Vec<String> = vec![];

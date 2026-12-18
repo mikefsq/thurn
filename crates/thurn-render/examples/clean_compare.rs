@@ -50,6 +50,3 @@ fn main() {
         println!("{:5.0}%  {c:5}/{o:<5}  {path}", ratio * 100.0);
     }
 }
-
-#[allow(dead_code)]
-fn unused() {}

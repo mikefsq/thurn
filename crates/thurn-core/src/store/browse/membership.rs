@@ -229,6 +229,7 @@ impl Browse {
         self.shared
     }
 
+    /// The GUI checks this before restoring a parked list backed by the shared order.
     pub fn order_available(&self) -> bool {
         !self.shared || self.store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM current_order)", [], |r| r.get(0)

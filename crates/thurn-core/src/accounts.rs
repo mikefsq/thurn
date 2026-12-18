@@ -1221,14 +1221,8 @@ pub(crate) fn without_account_text(text: &str, name: &str) -> Result<String> {
 
 /// Test the account's configured connections and return one result per check.
 pub async fn test(acct: &Account, paths: &Paths) -> Vec<(String, Result<()>)> {
-    test_timed(acct, paths).await.into_iter().map(|(w, r, _)| (w, r)).collect()
-}
-
-/// Include elapsed milliseconds for each connection check.
-pub async fn test_timed(acct: &Account, paths: &Paths) -> Vec<(String, Result<()>, u128)> {
     if !acct.mail_enabled { return vec![]; }
     let mut out = Vec::new();
-    let t = std::time::Instant::now();
     let receive = async {
         if acct.receives_graph() {
             crate::graph_inbox::test(acct, paths).await
@@ -1246,14 +1240,13 @@ pub async fn test_timed(acct: &Account, paths: &Paths) -> Vec<(String, Result<()
         (_, Some(j)) => format!("JMAP {}", j.url),
         _ => acct.server(),
     };
-    out.push((label, receive, t.elapsed().as_millis()));
-    let t = std::time::Instant::now();
+    out.push((label, receive));
     if acct.sends_through_graph() {
         let result = crate::oauth::graph_send_token(acct, paths).await.map(|_| ());
-        out.push(("sending via Microsoft Graph".into(), result, t.elapsed().as_millis()));
+        out.push(("sending via Microsoft Graph".into(), result));
     } else if acct.is_jmap() && acct.smtp.is_none() {
         let result = crate::jmap::connect(acct, paths).await.and_then(|c| crate::jmap::require_capability(&c, "urn:ietf:params:jmap:submission"));
-        out.push(("sending via JMAP submission".into(), result, t.elapsed().as_millis()));
+        out.push(("sending via JMAP submission".into(), result));
     } else if let Some(smtp) = &acct.smtp {
         let r = async {
             let t = crate::send::transport(acct, paths).await?;
@@ -1261,9 +1254,9 @@ pub async fn test_timed(acct: &Account, paths: &Paths) -> Vec<(String, Result<()
             Ok(())
         }
         .await;
-        out.push((format!("SMTP {}:{}", smtp.host, smtp.port()), r, t.elapsed().as_millis()));
+        out.push((format!("SMTP {}:{}", smtp.host, smtp.port()), r));
     } else {
-        out.push(("SMTP".into(), Err(anyhow::anyhow!("not configured (receiving only)")), 0));
+        out.push(("SMTP".into(), Err(anyhow::anyhow!("not configured (receiving only)"))));
     }
     out
 }
@@ -1274,15 +1267,6 @@ pub struct Check {
     pub what: String,
     pub millis: u128,
     pub result: std::result::Result<String, String>,
-}
-
-/// Test configured services sequentially so progress can be reported per server.
-pub async fn doctor(cfg: &Config, paths: &Paths) -> Vec<Check> {
-    let mut out = vec![];
-    for step in doctor_plan(cfg) {
-        out.push(step.run(paths).await);
-    }
-    out
 }
 
 /// One check the Connection Doctor will make (listed before it runs).

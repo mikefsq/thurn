@@ -1482,7 +1482,6 @@ impl Gui {
 
     /// A link clicked in the rendered HTML: its destination, and Copy.
     /// Opening the destination requires an explicit click in the preview.
-    #[allow(dead_code)]
     pub(crate) fn show_link(&self, parent: &gtk::Widget, uri: &str, label: &str, x: f64, y: f64) {
         let l = thurn_render::links::inspect(0, label, uri);
         let b = gtk::Box::new(gtk::Orientation::Vertical, 4);

@@ -156,7 +156,7 @@ impl CalActivity {
             items.push(Item::Answer(e));
         }
         for i in arrived {
-            let sub = format!("{} from {} · {}", act::method_name(&i.inv.method, ""), act::from_of(&i.inv), when(i.at));
+            let sub = format!("{} from {} · {}", act::method_name(&i.inv.method), act::from_of(&i.inv), when(i.at));
             self.list.append(&row(items.len(), "⇣", &i.inv.summary, &sub, !i.warnings.is_empty()));
             items.push(Item::Arrived(Box::new(i)));
         }
@@ -245,7 +245,7 @@ impl CalActivity {
             }
             Item::Arrived(i) => {
                 d.append(&title(&i.inv.summary));
-                d.append(&line("Waiting", &format!("{} from {}", act::method_name(&i.inv.method, ""), act::from_of(&i.inv))));
+                d.append(&line("Waiting", &format!("{} from {}", act::method_name(&i.inv.method), act::from_of(&i.inv))));
                 d.append(&line("Arrived", &when(i.at)));
                 if let Some((_, account, folder)) = &i.message {
                     d.append(&line("Message", &format!("{} · {folder}", g.account_label(&account))));
@@ -283,7 +283,7 @@ impl CalActivity {
             }
             Item::Done(r) => {
                 d.append(&title(&r.summary));
-                d.append(&line("What", &r.what()));
+                d.append(&line("What", r.what()));
                 d.append(&line(if r.direction == "in" { "Arrived" } else { "Mail" }, &format!("{} · {}", if r.direction == "in" { "received" } else { "outgoing" }, r.outcome)));
                 d.append(&line("When", &when(r.at)));
                 if !r.people.is_empty() {

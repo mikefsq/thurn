@@ -166,7 +166,7 @@ pub fn fmt_send_at(t: i64) -> String {
 
 /// Read a send-later time: empty (send now), "2026-12-03 08:00" (local),
 /// or "+30m", "+2h", "+1d" from now.
-pub fn parse_send_at(v: &str, now: jiff::Timestamp) -> Result<Option<i64>> {
+fn parse_send_at(v: &str, now: jiff::Timestamp) -> Result<Option<i64>> {
     let v = v.trim();
     if v.is_empty() {
         return Ok(None);
@@ -192,7 +192,7 @@ pub fn parse_send_at(v: &str, now: jiff::Timestamp) -> Result<Option<i64>> {
     Ok(Some(at))
 }
 
-pub const SEND_AT_HEADER: &str = "X-Thurn-Send-At";
+const SEND_AT_HEADER: &str = "X-Thurn-Send-At";
 const SECURITY_HEADER: &str = "X-Thurn-Security";
 const COMPOSE_ID_HEADER: &str = "X-Thurn-Compose-Id";
 /// One per attachment whose file was gone when the draft was saved
@@ -248,7 +248,7 @@ fn new_compose_id() -> Result<String> {
     random_hex(12)
 }
 
-pub const DRAFT_REVIEW_NOTICE: &str = "Needs review. Check signing and encryption before scheduling this draft again.";
+const DRAFT_REVIEW_NOTICE: &str = "Needs review. Check signing and encryption before scheduling this draft again.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftSchedule {
@@ -282,7 +282,7 @@ pub fn draft_schedule(raw: &[u8]) -> Option<DraftSchedule> {
 }
 
 /// Scheduled delivery time for drafts eligible for automatic submission.
-pub fn send_at_of(raw: &[u8]) -> Option<i64> {
+fn send_at_of(raw: &[u8]) -> Option<i64> {
     match draft_schedule(raw)? {
         DraftSchedule::Scheduled(at) => Some(at),
         _ => None,

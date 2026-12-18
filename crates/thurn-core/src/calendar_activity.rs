@@ -36,9 +36,9 @@ impl Record {
     pub fn new(direction: &str, outcome: &str, method: &str) -> Self {
         Record { at: Timestamp::now().as_second(), direction: direction.into(), outcome: outcome.into(), method: method.into(), ..Default::default() }
     }
-    /// "Answer: Accepted", "Invitation", "Cancellation", …
-    pub fn what(&self) -> String {
-        method_name(&self.method, &self.detail)
+    /// Activity label, independent of the outcome and details.
+    pub fn what(&self) -> &str {
+        method_name(&self.method)
     }
 }
 
@@ -53,7 +53,7 @@ pub fn history(paths: &Paths, limit: usize) -> Result<Vec<Record>> {
     Store::open(paths)?.calendar_log(limit)
 }
 
-pub fn method_name(method: &str, _detail: &str) -> String {
+pub fn method_name(method: &str) -> &str {
     match method {
         "REQUEST" => "Invitation",
         "REPLY" => "Answer",
@@ -65,7 +65,6 @@ pub fn method_name(method: &str, _detail: &str) -> String {
         "PUBLISH" => "Published event",
         other => other,
     }
-    .to_string()
 }
 
 /// Incoming calendar mail awaiting review.

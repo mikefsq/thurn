@@ -277,13 +277,6 @@ impl Card {
             .filter(|a| !a.1.is_empty())
             .collect()
     }
-    pub fn categories(&self) -> Vec<String> {
-        self.all("CATEGORIES")
-            .flat_map(|p| split_unescaped(&p.value, ','))
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .collect()
-    }
 
     /// Recognize both vCard 4 group cards and Apple’s address-book extension.
     pub fn is_group(&self) -> bool {
@@ -354,24 +347,6 @@ fn escape_list_value(name: &str, v: &str) -> String {
     } else {
         escape(v)
     }
-}
-
-fn split_unescaped(s: &str, sep: char) -> Vec<String> {
-    let mut out = vec![String::new()];
-    let mut esc = false;
-    for c in s.chars() {
-        if esc {
-            out.last_mut().unwrap().push(c);
-            esc = false;
-        } else if c == '\\' {
-            esc = true;
-        } else if c == sep {
-            out.push(String::new());
-        } else {
-            out.last_mut().unwrap().push(c);
-        }
-    }
-    out
 }
 
 /// The 75-byte folding limit applies to UTF-8 bytes. Keep characters intact.

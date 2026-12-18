@@ -408,7 +408,7 @@ impl Gui {
                     }
                     let w = g.calwin.borrow().clone();
                     if let Some(w) = w {
-                        w.refresh();
+                        w.reload();
                     }
                     let a = g.calact_win.borrow().clone();
                     if let Some(a) = a {

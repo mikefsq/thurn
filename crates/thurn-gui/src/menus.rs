@@ -402,8 +402,8 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         g.apply_rules(ids, "the selected messages");
     }));
     add("tasks", Box::new(|g| g.calendar_window().show_tasks(false)));
-    add("cal-import", Box::new(|g| g.calendar_window().import_ics()));
-    add("cal-export", Box::new(|g| g.calendar_window().export_ics()));
+    add("cal-import", Box::new(|g| g.calendar_window().import()));
+    add("cal-export", Box::new(|g| g.calendar_window().export()));
     add("rules", Box::new(|g| settings::Settings::open_rules(g, None)));
     add("run-rules-folder", Box::new(|g| {
         if !g.whole_list_ready() { return; }

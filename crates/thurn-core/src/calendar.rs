@@ -1,7 +1,7 @@
 //! Cache CalDAV events and read-only subscribed feeds as iCalendar objects. Expand recurrences in
 //! the display zone. Local edits suppress server scheduling mail.
 
-use crate::config::{Account, Config, Dav, Subscription};
+use crate::config::{Account, Config, Subscription};
 use crate::store::{Store, local_pim};
 use crate::config::LOCAL_PIM;
 use crate::Paths;
@@ -187,7 +187,7 @@ pub fn visit_calendar_objects(store: &Store, cal: &Calendar, mut visit: impl FnM
 }
 
 /// Parse one item at a time so reminder scheduling need not retain a calendar.
-pub fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Object)) -> Result<()> {
+fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Object)) -> Result<()> {
     store.visit_events(calendar, |r| {
         if let Some(ical) = parse_ical(&r.data) {
             visit(Object { graph: r.versions(), id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical });
@@ -660,7 +660,7 @@ fn match_vtimezone(vtz: &Component) -> Option<&'static str> {
 }
 
 /// Replace vendor-defined zone references with IANA names that follow the same rules.
-pub fn normalize_zones(root: &mut Component) {
+fn normalize_zones(root: &mut Component) {
     let mut renames: Vec<(String, &'static str)> = vec![];
     for vtz in root.children_named("VTIMEZONE") {
         let id = vtz.text("TZID");
@@ -1886,7 +1886,7 @@ pub async fn delete_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Objec
     let ex = instance_prop("EXDATE", m, instance)?;
     m.props.push(ex);
     advance_if_organizer(m, acct, paths)?;
-    // Carry the edited occurrence into the destination series.
+    // Remove any detached exception so the excluded occurrence cannot still appear.
     root.children.retain(|c| !(c.name == "VEVENT" && c.text("UID") == occ.uid && c.get("RECURRENCE-ID").and_then(when).is_some_and(|w| key(w) == instance)));
     put_back(acct, paths, cal, o, root).await
 }
@@ -2059,11 +2059,6 @@ pub fn export_ics(store: &Store, cal: &Calendar) -> Result<String> {
 /// The first day of the week holding `d` (Monday).
 pub fn week_start(d: Date) -> Date {
     d - d.weekday().to_monday_zero_offset().days()
-}
-
-/// The settings to use for an account's calendars.
-pub fn settings(acct: &Account) -> Option<&Dav> {
-    acct.cal.as_ref()
 }
 
 pub const DAY_CODES: [(&str, &str); 7] = [("MO", "Mon"), ("TU", "Tue"), ("WE", "Wed"), ("TH", "Thu"), ("FR", "Fri"), ("SA", "Sat"), ("SU", "Sun")];

@@ -71,10 +71,6 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn is_plain(&self) -> bool {
-        self.signatures.is_empty() && self.encrypted.is_none() && self.decrypt_error.is_none() && !self.partial
-    }
-
     /// One line per finding, for display outside the message body.
     pub fn lines(&self) -> Vec<(Tone, String)> {
         let mut out = vec![];

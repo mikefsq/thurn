@@ -93,17 +93,6 @@ pub fn for_clean(html: &str, inline: &[(String, String, Vec<u8>)], css: &str) ->
     )
 }
 
-/// Build a printable message with headers and a black-on-white body.
-pub fn for_print(raw: &[u8]) -> String {
-    for_print_many(&[raw])
-}
-
-/// Start each printed message on a fresh page.
-pub fn for_print_many(raws: &[&[u8]]) -> String {
-    let pages = raws.iter().map(|r| print_page(r)).collect::<String>();
-    print_document(&pages)
-}
-
 /// Wrap pages produced by print_page in one printable document.
 pub fn print_document(pages: &str) -> String {
     format!(
@@ -470,9 +459,9 @@ mod tests {
     }
 
     #[test]
-    fn print_page() {
+    fn printable_document_escapes_headers_and_text() {
         let raw = b"From: A <a@x.example>\r\nTo: b@y.example\r\nSubject: Hi <there>\r\nContent-Type: text/plain\r\n\r\nline <1>\r\n";
-        let out = for_print(raw);
+        let out = print_document(&print_page(raw));
         assert!(out.contains("<th>Subject</th><td>Hi &lt;there&gt;</td>") && out.contains("<pre>line &lt;1&gt;"), "{out}");
     }
 

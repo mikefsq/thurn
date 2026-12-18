@@ -171,16 +171,8 @@ pub async fn run_now(cfg: &Config, acct: &Account, paths: &Paths, only: Option<&
     Ok(out)
 }
 
-/// Runs the account's rules on these messages (Apply Rules, Run Rules on
-/// Folder), wherever they are.
-pub async fn run_on(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    run_batches(cfg, acct, paths, ids, |lines| { out.extend(lines); Ok(()) }).await?;
-    Ok(out)
-}
-
-/// Keep one connection per account and deliver results before starting
-/// another batch. Rules still run in order on every individual message.
+/// Apply Rules and Run Rules on Folder use one connection per account.
+/// Run rules in order on each message and report each batch before starting the next.
 pub async fn run_batches(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>,
     emit: impl FnMut(Vec<String>) -> Result<()>) -> Result<()> {
     run_filtered(cfg, acct, paths, ids, &rules_for(cfg, &acct.name), emit).await

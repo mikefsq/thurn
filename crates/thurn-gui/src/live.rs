@@ -194,7 +194,7 @@ impl Gui {
             self.start_calendar_sync();
         }
         if let Some(w) = self.calwin.borrow().as_ref() {
-            w.refresh();
+            w.reload();
         }
         if accounts_changed || old.filters.virus != cfg.filters.virus {
             self.cancel_scan();

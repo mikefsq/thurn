@@ -238,7 +238,7 @@ pub struct SavedSearch {
 }
 
 /// Thunderbird's tags (the same keywords, so tags set there show here).
-pub fn default_tags() -> Vec<Tag> {
+fn default_tags() -> Vec<Tag> {
     [("Important", "#ff2600", "$label1"), ("Work", "#ff9900", "$label2"), ("Personal", "#009900", "$label3"), ("To Do", "#3333ff", "$label4"), ("Later", "#993399", "$label5")]
         .iter()
         .map(|(n, c, k)| Tag { name: n.to_string(), color: c.to_string(), keyword: Some(k.to_string()) })
@@ -304,7 +304,7 @@ impl Config {
         self.resolve_search_with(query, |_| None)
     }
 
-    pub fn resolve_search_with<'a>(&'a self, query: &str, renamed: impl Fn(&str) -> Option<&'a str>) -> String {
+    fn resolve_search_with<'a>(&'a self, query: &str, renamed: impl Fn(&str) -> Option<&'a str>) -> String {
         let tags = self.tags();
         crate::search::tokens(query).into_iter().map(|word| {
             if let Some((kind, value)) = word.split_once(':') {
@@ -881,18 +881,6 @@ impl Account {
         }
     }
 
-    /// Select the first identity matching a recipient, preserving the exact alias for
-    /// wildcard matches. Fall back to the default identity.
-    pub fn from_for<'a>(&'a self, recipients: impl IntoIterator<Item = &'a str>) -> (Option<&'a str>, &'a str) {
-        for r in recipients {
-            if let Some(id) = self.identities.iter().find(|id| id.matches(r)) {
-                return (id.name.as_deref(), r.trim());
-            }
-        }
-        let d = &self.identities[0];
-        (d.name.as_deref(), d.address.as_str())
-    }
-
     pub fn identity(&self, addr: &str) -> Option<&Identity> {
         self.identities.iter().find(|id| id.matches(addr))
     }
@@ -1108,7 +1096,7 @@ pub enum Attachments {
     UpTo(u64),
 }
 
-pub fn parse_attachments(s: &str) -> Result<Attachments> {
+fn parse_attachments(s: &str) -> Result<Attachments> {
     match s.trim().to_ascii_lowercase().as_str() {
         "all" => Ok(Attachments::All),
         "none" => Ok(Attachments::UpTo(0)),
@@ -1740,9 +1728,15 @@ mod tests {
         assert!(matches!(a.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }));
 
         // Preserve the original alias when selecting a reply identity.
-        assert_eq!(a.from_for(["bob@y.com", "ME@x.com"]), (Some("Me"), "ME@x.com"));
-        assert_eq!(a.from_for(["shop-42@me.anonaddy.me"]), (None, "shop-42@me.anonaddy.me"));
-        assert_eq!(a.from_for(["bob@y.com"]), (Some("Me"), "me@x.com"));
+        for (addresses, name, email) in [
+            (vec!["bob@y.com", "ME@x.com"], Some("Me"), "ME@x.com"),
+            (vec!["shop-42@me.anonaddy.me"], None, "shop-42@me.anonaddy.me"),
+            (vec!["bob@y.com"], Some("Me"), "me@x.com"),
+        ] {
+            let delivered = addresses.into_iter().map(String::from).collect::<Vec<_>>();
+            let (_, from) = crate::compose::choose_identity(&cfg, &a.name, &delivered).unwrap();
+            assert_eq!((from.name.as_deref(), from.email.as_str()), (name, email));
+        }
         assert!(a.is_me("x@me.anonaddy.me") && !a.is_me("x@anonaddy.me") && !a.is_me("me@x.com.evil"));
     }
 }

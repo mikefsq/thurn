@@ -140,10 +140,6 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn sent_copies(&self, original: i64, action: SentAction) -> Result<Vec<Row>> {
-        Ok(self.sent_history(original)?.into_iter().filter_map(|(a, row)| (a == action).then_some(row)).collect())
-    }
-
     pub(super) fn backfill_sent_headers(&self, folder: i64) -> Result<usize> {
         let high = self.max_uid(folder)?;
         let cursor = self

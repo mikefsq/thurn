@@ -1009,7 +1009,7 @@ pub fn people(ev: &Component) -> (Option<Person>, Vec<Person>) {
 }
 
 /// Preserve existing attendee responses when changing the organizer identity or invitee list.
-pub fn set_people(ev: &mut Component, account: &str, from: &Addr, invitees: &[Addr]) {
+fn set_people(ev: &mut Component, account: &str, from: &Addr, invitees: &[Addr]) {
     let old: Vec<Prop> = ev.all("ATTENDEE").cloned().collect();
     ev.remove("ATTENDEE");
     ev.remove("ORGANIZER");
@@ -1302,7 +1302,7 @@ pub async fn availability(cfg: &Config, paths: &Paths, cal: &Calendar, me: &str,
 }
 
 /// The busy periods in a VFREEBUSY reply (None: no data).
-pub fn busy_times(ics: &str) -> Option<Vec<Busy>> {
+fn busy_times(ics: &str) -> Option<Vec<Busy>> {
     let root = calendar::parse_ical(ics)?;
     let fb = root.children_named("VFREEBUSY").next()?;
     let t = |s: &str| jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", s.trim()).ok().and_then(|n| Tz::UTC.resolve(n));

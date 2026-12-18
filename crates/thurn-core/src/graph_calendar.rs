@@ -177,7 +177,7 @@ const DAYS: [(&str, &str); 7] = [("monday", "MO"), ("tuesday", "TU"), ("wednesda
 const INDEX: [(&str, i32); 5] = [("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("last", -1)];
 
 /// A Graph recurrence as an RRULE value.
-pub fn rrule_of(r: &Value) -> Option<String> {
+fn rrule_of(r: &Value) -> Option<String> {
     let p = &r["pattern"];
     let range = &r["range"];
     let interval = p["interval"].as_i64().unwrap_or(1).max(1);
@@ -214,7 +214,7 @@ pub fn rrule_of(r: &Value) -> Option<String> {
 }
 
 /// An RRULE (the simple kinds) as a Graph recurrence, starting on `start`.
-pub fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
+fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
     let mut freq = "";
     let (mut interval, mut count, mut until, mut byday, mut bymonthday, mut bymonth) = (1i64, None, None, vec![], None, None);
     for kv in rrule.split(';') {
