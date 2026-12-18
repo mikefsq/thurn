@@ -2,7 +2,7 @@
 #[cfg(all(test, has_webkit))]
 use crate::html_api::HtmlApi as _;
 use super::*;
-use thurn_core::{compose::Draft, send::ComposeAction};
+use thurn_core::{checks, compose::Draft, config::DavKind, send::ComposeAction};
 
 type StorageChange = Box<dyn FnOnce(&Paths) -> anyhow::Result<Option<&'static str>> + Send>;
 
@@ -115,17 +115,48 @@ fn mail_changed(old: &Config, new: &Config) -> bool {
         })
 }
 
+// Compare the enabled sources for each service separately. Moving a password
+// into secure storage changes neither the source nor its visible collections.
+fn sources(cfg: &Config, kind: DavKind) -> impl Iterator<Item = impl PartialEq> {
+    let linked = cfg.accounts.iter().filter_map(move |a| {
+        let d = match kind { DavKind::Carddav => &a.dav, DavKind::Caldav => &a.cal }.as_ref()?;
+        let url = if d.jmap { a.jmap.as_ref().map(|j| j.url.as_str()) } else { d.url.as_deref() };
+        (d.enabled != Some(false)).then(|| (
+            &a.name, &a.display_name, d.user.as_deref().unwrap_or_else(|| a.user()), url,
+            &d.oauth_account, &d.password_cmd, &d.allowed_origins, Some(&d.mail_accounts), d.jmap,
+        ))
+    });
+    linked.chain(cfg.dav.iter().filter(move |d| d.kind == kind && d.enabled != Some(false))
+        .map(|d| (&d.name, &d.display_name, d.user.as_str(), Some(d.url.as_str()),
+            &d.oauth_account, &d.password_cmd, &d.allowed_origins, d.mail_accounts.as_ref(), false)))
+}
+
+fn addresses(cfg: &Config) -> impl Iterator<Item = (&str, bool, &str)> {
+    cfg.accounts.iter().flat_map(|a| a.identities.iter()
+        .map(|i| (a.name.as_str(), a.mail_enabled, i.address.as_str())))
+}
+
+fn mailbox_styles(cfg: &Config) -> impl Iterator<Item = (&str, &str, String)> {
+    cfg.mailbox_names().map(|key| (key, cfg.account_label(key), cfg.account_color(key)))
+}
+
 impl Gui {
     pub(super) async fn reload_config(self: &Rc<Self>) {
+        self.reload_with(async || {
+            let file = self.paths.config_file.clone();
+            gio::spawn_blocking(move || Config::load_for_setup(&file)).await
+                .map_err(|_| anyhow::anyhow!("Settings loader stopped."))?
+        }).await;
+    }
+
+    async fn reload_with(self: &Rc<Self>, mut load: impl AsyncFnMut() -> anyhow::Result<Config>) {
         loop {
             let before = self.cfg();
-            let file = self.paths.config_file.clone();
-            let result = gio::spawn_blocking(move || Config::load_for_setup(&file)).await;
+            let result = load().await;
             if !Arc::ptr_eq(&before, &self.cfg()) { continue; }
             match result {
-                Ok(Ok(cfg)) => { self.refresh_settings(cfg, false); }
-                Ok(Err(e)) => self.set_status(&format!("Cannot reload settings: {e:#}"), true),
-                Err(_) => self.set_status("Settings loader stopped.", true),
+                Ok(cfg) => { self.refresh_settings(cfg, false); }
+                Err(e) => self.set_status(&format!("Cannot reload settings: {e:#}"), true),
             }
             break;
         }
@@ -173,58 +204,79 @@ impl Gui {
             self.wake_at(at + cfg.view.mark_read_delay());
         }
         if self.default_view() != cfg.view.default {
-            self.apply_default_view(cfg.view.default);
+            self.default_view_action.set_state(&cfg.view.default.as_str().to_variant());
         }
-        self.set_smooth_scrolling(cfg.view.smooth_scrolling);
-        self.scroll_lines
-            .set(cfg.view.list_scroll_lines.unwrap_or(0.0));
-        self.set_message_lines(cfg.view.message_scroll_lines.unwrap_or(0.0));
-        thurn_core::logging::configure(&cfg.logging);
-        *self.list.tags.borrow_mut() = cfg
-            .tags()
-            .iter()
-            .map(|t| (t.keyword(), t.color.clone(), t.name.clone()))
-            .collect();
+        if old.view.smooth_scrolling != cfg.view.smooth_scrolling {
+            self.set_smooth_scrolling(cfg.view.smooth_scrolling);
+        }
+        if old.view.list_scroll_lines != cfg.view.list_scroll_lines {
+            self.scroll_lines.set(cfg.view.list_scroll_lines.unwrap_or(0.0));
+        }
+        if old.view.message_scroll_lines != cfg.view.message_scroll_lines {
+            self.set_message_lines(cfg.view.message_scroll_lines.unwrap_or(0.0));
+        }
+        if old.logging != cfg.logging { thurn_core::logging::configure(&cfg.logging); }
+        if old.tags != cfg.tags {
+            *self.list.tags.borrow_mut() = cfg.tags().iter()
+                .map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
+        }
         if old.searches != cfg.searches { self.fill_saved_searches(); }
-        if accounts_changed {
-            self.account_style
-                .load_from_string(&folders::account_css(&cfg));
+
+        let mailbox_set = accounts_changed && old.mailbox_names().ne(cfg.mailbox_names());
+        if accounts_changed && mailbox_styles(&old).ne(mailbox_styles(&cfg)) {
+            self.account_style.load_from_string(&folders::account_css(&cfg));
             menus::refresh_accounts(self);
-            if old.mailbox_names().ne(cfg.mailbox_names()) {
+            if mailbox_set {
                 self.rows.cache.replace(Default::default());
                 self.rows.active.take();
                 self.rows.context.take();
             }
             self.reload_folders();
         }
-        if accounts_changed || old.dav != cfg.dav || reconnect {
-            self.contact_sync.request();
+
+        let identities = accounts_changed && addresses(&old).ne(addresses(&cfg));
+        let services = accounts_changed || old.dav != cfg.dav;
+        let service_changed = |kind| services && sources(&old, kind).ne(sources(&cfg, kind));
+        let books = service_changed(DavKind::Carddav);
+        let calendars = service_changed(DavKind::Caldav);
+        if books || reconnect { self.contact_sync.request(); }
+        if books || identities { self.reload_contacts(); }
+        if !old.calendar.auto_apply && cfg.calendar.auto_apply {
+            self.invite_check_due.set(true);
             self.calendar_sync.request();
-            self.reload_contacts();
-            if let Some(w) = self.windows.address_book.borrow().as_ref() {
-                w.reload();
-            }
-            if let Some(w) = self.windows.cal_activity.borrow().as_ref() {
-                w.refresh();
-            }
         }
-        if old.calendar != cfg.calendar || old.subscriptions != cfg.subscriptions {
+        if calendars || reconnect {
             self.calendar_sync.request();
-            self.start_calendar_sync();
+            if let Some(w) = self.windows.cal_activity.borrow().as_ref() { w.refresh(); }
         }
-        if let Some(w) = self.windows.calendar.borrow().as_ref() {
-            w.reload();
+        if old.calendar.sync_minutes != cfg.calendar.sync_minutes { self.start_calendar_sync(); }
+        // Subscription jobs already update the cache. A rename needs one
+        // sidebar refresh, without another trip to the server.
+        let collections = calendars || old.subscriptions != cfg.subscriptions;
+        if (collections || old.calendar != cfg.calendar)
+            && let Some(w) = self.windows.calendar.borrow().as_ref()
+        {
+            w.apply_preferences(&cfg.calendar, collections);
         }
-        if accounts_changed || old.filters.virus != cfg.filters.virus {
-            self.cancel_scan();
-        }
-        if old.filters.virus != cfg.filters.virus {
+        let reminders = calendars || identities || old.calendar.reminders != cfg.calendar.reminders
+            || old.calendar.notify_minutes != cfg.calendar.notify_minutes;
+        if reminders { self.refresh_reminders(); }
+        #[cfg(target_os = "linux")]
+        if !reminders && old.view.tray_events != cfg.view.tray_events { self.tray.refresh_events(self); }
+
+        let virus = old.filters.virus != cfg.filters.virus;
+        let authentication = accounts_changed && old.accounts.iter().any(|a| {
+            cfg.account(&a.name).is_ok_and(|b| a.user() != b.user() || checks::trust_for(a) != checks::trust_for(b))
+        });
+        if mailbox_set || virus { self.cancel_scan(); }
+        if virus || authentication || old.tags != cfg.tags {
             self.refresh_scan_views();
-        } else {
-            self.show_selected_again();
+        } else if calendars || identities {
+            self.refresh_invitations();
         }
-        self.refresh_reminders();
-        self.checks.reload();
+        if virus || authentication || mailbox_set || identities || books || old.filters.spam != cfg.filters.spam {
+            self.checks.reload();
+        }
         workers_changed
     }
 
@@ -445,18 +497,25 @@ password="unused"
     #[ignore = "requires isolated GTK"]
     fn reload_config_retries_after_replacement() -> anyhow::Result<()> {
         let (_app, g, ..) = test_mailboxes()?;
-        let mut loading = std::pin::pin!(g.reload_config());
-        // Poll once to capture the old snapshot and dispatch the read. Replace
-        // both the file and the live snapshot before GTK can deliver the result.
+        let file = &g.paths.config_file;
+        let (release, held) = async_channel::bounded(1);
+        let reads = Cell::new(0);
+        let mut loading = std::pin::pin!(g.reload_with(async || {
+            let snapshot = Config::existing(file)?;
+            reads.set(reads.get() + 1);
+            if reads.get() == 1 { held.recv().await?; }
+            Ok(snapshot)
+        }));
+        // Hold an already-read stale result until both the GUI and disk change.
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(loading.as_mut().poll(&mut cx).is_pending());
-        let cfg = thurn_core::accounts::add_search(&g.paths.config_file, "New", "is:read")?;
-        g.update_searches(cfg);
-        let installed = g.cfg();
+        assert_eq!(reads.get(), 1);
+        g.update_searches(thurn_core::accounts::add_search(file, "New", "is:read")?);
+        let latest = thurn_core::accounts::add_search(file, "Later", "is:unread")?;
+        release.try_send(())?;
         glib::MainContext::default().block_on(loading);
-        assert!(!Arc::ptr_eq(&installed, &g.cfg()));
-        assert_eq!(g.cfg().searches, Config::existing(&g.paths.config_file)?.searches);
-        assert_eq!(g.cfg().searches[0].name, "New");
+        assert_eq!(reads.get(), 2);
+        assert_eq!(g.cfg().searches, latest.searches);
         Ok(())
     }
 
@@ -492,19 +551,12 @@ password="unused"
     #[test]
     #[ignore = "requires isolated WebKitGTK"]
     fn prepare_failure_falls_back_to_text() -> anyhow::Result<()> {
-        use webkit6::prelude::*;
         let _shutdown = crate::htmlview::Shutdown;
         let (_app, g, db, folder, _) = test_mailboxes()?;
         db.store_body(folder, 100, b"Subject: Failure\r\nContent-Type: text/html\r\n\r\n<p>Fallback body</p>")?;
         wait(|| g.list.total() == 400 && g.rows.load.borrow().is_none());
         g.window.set_opacity(1.0);
-        let view = g.html.view();
-        view.connect_load_changed(|view, event| {
-            if event == webkit6::LoadEvent::Started {
-                let error = glib::Error::new(gio::IOErrorEnum::Failed, "test load failure");
-                view.emit_by_name::<bool>("load-failed", &[&event, &"about:blank", &error]);
-            }
-        });
+        g.html.fail_test_load();
         g.render_check.set(crate::startup::RenderCheck::Waiting);
         g.list.go_to(100);
         wait(|| g.preview.subject.text() == "Failure");

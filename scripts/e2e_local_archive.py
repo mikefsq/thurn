@@ -1,5 +1,4 @@
 """Exercise CLI archive actions and flag collisions on private, disposable Maildirs."""
-import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -8,6 +7,7 @@ import tempfile
 import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2e_lib import profile_env
 from test_paths import CLI
 
 
@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as tmp:
     archive = home / "Archive"
     for sub in ("cur", "new", "tmp"):
         (source / sub).mkdir(parents=True)
-    env = dict(os.environ, THURN_HOME=tmp)
+    env = profile_env(tmp)
 
     def run(*args, error=None):
         p = subprocess.run([CLI, *args], env=env, capture_output=True, text=True, timeout=30)

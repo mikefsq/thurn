@@ -409,6 +409,8 @@ pub(super) enum RenderCheck {
 }
 
 fn check_package(gui: &Rc<Gui>, success: Rc<Cell<bool>>) {
+    #[cfg(all(has_webkit, feature = "graph-fixture"))]
+    if std::env::var_os("THURN_TEST_FAIL_HTML").is_some() { gui.html.fail_test_load(); }
     gui.render_check.set(RenderCheck::Waiting);
     let weak = gui.weak.clone();
     glib::timeout_add_local(Duration::from_millis(50), move || {

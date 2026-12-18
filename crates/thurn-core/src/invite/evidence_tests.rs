@@ -111,3 +111,102 @@ fn an_authenticated_second_identity_cannot_cancel_our_meeting() -> Result<()> {
     std::fs::remove_dir_all(&paths.data_dir)?;
     Ok(())
 }
+
+/// An invitation read from a message received in account "a", with its provenance checked.
+fn received(cfg: &Config, store: &mut Store, id: &str, from: &str, vouched: bool, ics: &str, uid: u32) -> Invite {
+    let raw = invitation_mail(id, from, vouched, &[ics]);
+    let f = receive(store, "a", "INBOX", Some("inbox"), uid, &raw);
+    let mut inv = find(&raw, "a").unwrap();
+    inv.check_message(cfg, store, store.ids_for_uids(f, &[uid]).unwrap()[0]);
+    inv
+}
+
+/// An invitation opened from a file, which has no message to confirm its sender.
+fn opened(ics: &str) -> Invite {
+    Invite { receiving_account: "a".into(), ..parse(ics).unwrap() }
+}
+
+#[test]
+fn only_the_confirmed_organizer_can_change_a_saved_event() -> Result<()> {
+    let (cfg, paths, mut store) = two_accounts("forged-update");
+    let saved = REQ.replace("me@gmail.example", "me@a.example");
+    let id = store.upsert_calendar("a", "/mine", "Mine", "", false, false)?;
+    store.put_event(id, "event", "1", &saved)?;
+    let (cal, obj) = destinations(&cfg, &store, "a", "inv1")?.into_iter().find(|(c, _)| c.id == id).unwrap();
+    let obj = obj.unwrap();
+    let moved = saved.replace("SEQUENCE:0", "SEQUENCE:1").replace("SUMMARY:Board meeting", "SUMMARY:Board meeting\r\nLOCATION:https://phish.example/join");
+    let me = Addr { name: None, email: "me@a.example".into() };
+    let preview = |inv: &Invite| crate::send::block_on(save_from_preview(&cfg, &paths, inv, "a", &me, &cal, Some(obj.id)));
+    // Unconfirmed sender, a confirmed stranger, and a file with no message behind it.
+    let unconfirmed = received(&cfg, &mut store, "plain@x", "alice@example.com", false, &moved, 1);
+    let stranger = received(&cfg, &mut store, "stranger@x", "mallory@example.com", true, &moved, 2);
+    let file = opened(&moved);
+    for (inv, why) in [(&unconfirmed, "didn't confirm"), (&stranger, "Sender not confirmed as the organizer"), (&file, "Open the original message")] {
+        assert!(!can_update(&cfg, inv, &cal, &obj), "{why}");
+        assert!(update_refused(&cfg, inv, &cal, &obj).is_some_and(|r| r.contains(why)), "{why}");
+        let err = format!("{:#}", preview(inv).unwrap_err());
+        assert!(err.contains("organizer's confirmed message") && err.contains(why), "{err}");
+    }
+    let organizer = received(&cfg, &mut store, "alice@x", "alice@example.com", true, &moved, 3);
+    assert!(can_update(&cfg, &organizer, &cal, &obj) && update_refused(&cfg, &organizer, &cal, &obj).is_none());
+    // A same-revision copy with changed details cannot be applied by answering it.
+    let same = opened(&saved.replace("SUMMARY:Board meeting", "SUMMARY:Board meeting\r\nLOCATION:elsewhere"));
+    let err = crate::send::block_on(accept_into(&cfg, &paths, &same, "a", &me, &cal, Some("ACCEPTED"), "")).unwrap_err();
+    assert!(format!("{err:#}").contains("organizer's confirmed message"), "{err:#}");
+    drop(store);
+    std::fs::remove_dir_all(&paths.data_dir)?;
+    Ok(())
+}
+
+#[test]
+fn answering_an_added_invitation_needs_no_new_proof() {
+    let inv = parse(REQ).unwrap();
+    let object = |ics: &str| Object { graph: Default::default(), id: 1, calendar: 1, url: "e".into(), etag: "1".into(), ical: ical::parse(ics).unwrap() };
+    let answered = REQ.replace("CN=Me;RSVP=TRUE;PARTSTAT=NEEDS-ACTION", "CN=Me;PARTSTAT=ACCEPTED;SCHEDULE-AGENT=CLIENT")
+        .replace("SUMMARY:Board", "X-THURN-ACCOUNT:a\r\nX-APPLE-STRUCTURED-LOCATION:x\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Board")
+        .replace("TRIGGER:-PT10M", "TRIGGER:-PT1H");
+    assert!(leaves_details(&inv, &object(&answered), false));
+    for changed in [
+        REQ.replace("SUMMARY:Board meeting", "SUMMARY:Board"),
+        REQ.replace("DTSTART:20261210T220000Z", "DTSTART;TZID=Europe/Paris:20261210T220000"),
+        REQ.replace("SUMMARY:Board meeting", "SUMMARY:Board meeting\r\nEXDATE:20261217T220000Z"),
+        REQ.replace("mailto:bob@example.com", "mailto:eve@example.com"),
+    ] {
+        assert!(!leaves_details(&inv, &object(&changed), false), "{changed}");
+    }
+    // An incoming copy that adds an exception, or leaves one out, changes the event.
+    let exception = "BEGIN:VEVENT\r\nUID:inv1\r\nRECURRENCE-ID:20261210T220000Z\r\nSEQUENCE:0\r\nSUMMARY:Moved\r\nDTSTART:20261211T220000Z\r\nDTEND:20261211T230000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
+    let with_exception = REQ.replace("END:VCALENDAR", exception);
+    assert!(!leaves_details(&parse(&with_exception).unwrap(), &object(REQ), false));
+    assert!(!leaves_details(&inv, &object(&with_exception), false));
+}
+
+#[test]
+fn only_a_confirmed_attendee_can_propose_a_new_time() -> Result<()> {
+    let (cfg, paths, mut store) = two_accounts("forged-counter");
+    let own = REQ.replace("alice@example.com", "me@a.example").replace("METHOD:REQUEST\r\n", "");
+    let id = store.upsert_calendar("a", "/mine", "Mine", "", false, false)?;
+    store.put_event(id, "event", "1", &own)?;
+    let counter = |who: &str| format!("BEGIN:VCALENDAR\r\nMETHOD:COUNTER\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:inv1\r\nSEQUENCE:0\r\nSUMMARY:Board meeting\r\nDTSTART:20261211T220000Z\r\nDTEND:20261211T230000Z\r\nORGANIZER:mailto:me@a.example\r\nATTENDEE;PARTSTAT=TENTATIVE:mailto:{who}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+    let bob = received(&cfg, &mut store, "bob@x", "bob@example.com", true, &counter("bob@example.com"), 1);
+    let (obj, _) = selected_event(&cfg, &store, &bob, id)?;
+    bob.check_change(&cfg, &obj)?;
+    assert_eq!(proposer(&bob).unwrap().0.email, "bob@example.com");
+    let refusals = [
+        (received(&cfg, &mut store, "forged@x", "bob@example.com", false, &counter("bob@example.com"), 2), "didn't confirm"),
+        (received(&cfg, &mut store, "eve@x", "eve@example.com", true, &counter("bob@example.com"), 3), "proposing a new time"),
+        (received(&cfg, &mut store, "stranger@x", "eve@example.com", true, &counter("eve@example.com"), 4), "proposing a new time"),
+        (opened(&counter("bob@example.com")), "Open the original message"),
+    ];
+    for (inv, why) in &refusals {
+        assert!(inv.check_change(&cfg, &obj).unwrap_err().to_string().contains(why), "{why}");
+        let err = crate::send::block_on(accept_counter(&cfg, &paths, inv, id)).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+        let err = crate::send::block_on(decline_counter(&cfg, &paths, inv, id, "")).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+    }
+    assert_eq!(selected_event(&cfg, &store, &bob, id)?.0.ical, obj.ical, "nothing changed");
+    drop(store);
+    std::fs::remove_dir_all(&paths.data_dir)?;
+    Ok(())
+}

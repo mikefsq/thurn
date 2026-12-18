@@ -1,6 +1,9 @@
 name: Cache Cargo downloads
 description: Reuse the registry across compiler changes and save new crates before compilation.
 inputs:
+  save:
+    description: Allow this job to publish the registry cache
+    default: 'true'
   registry:
     description: Directory backing Cargo's registry on the runner
     default: target/ci-cargo/registry
@@ -17,7 +20,7 @@ runs:
         restore-keys: registry-v1-${{ runner.os }}-${{ runner.arch }}-
 
     - name: Fetch Linux crates with the package builder
-      if: runner.os == 'Linux' && steps.registry.outputs.cache-hit != 'true'
+      if: runner.os == 'Linux' && env.THURN_DEB_IMAGE != '' && steps.registry.outputs.cache-hit != 'true'
       shell: bash
       env:
         REGISTRY: ${{ inputs.registry }}
@@ -26,6 +29,11 @@ runs:
         docker run --rm --user "$(id -u):$(id -g)" \
           -v "$PWD:/src:ro" -v "$PWD/$REGISTRY:/opt/cargo/registry" \
           "$THURN_DEB_IMAGE" cargo fetch --locked --target "$(uname -m)-unknown-linux-gnu"
+
+    - name: Fetch Linux crates with the runner's Cargo
+      if: runner.os == 'Linux' && env.THURN_DEB_IMAGE == '' && steps.registry.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo fetch --locked --target "$(uname -m)-unknown-linux-gnu"
 
     - name: Fetch macOS crates
       if: runner.os == 'macOS' && steps.registry.outputs.cache-hit != 'true'
@@ -38,7 +46,7 @@ runs:
       run: cargo fetch --locked --target x86_64-pc-windows-gnu
 
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      if: steps.registry.outputs.cache-hit != 'true'
+      if: inputs.save == 'true' && steps.registry.outputs.cache-hit != 'true'
       with:
         path: |
           ${{ inputs.registry }}/cache

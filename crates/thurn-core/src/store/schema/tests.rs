@@ -66,18 +66,21 @@ fn schema_revision_tracks_migrations() {
     let source = include_str!("../schema.rs").replace("\r\n", "\n");
     let migration = source.split_once("fn update_schema(").unwrap().1;
     let hash = sha_hex([SCHEMA, migration, browse::THREAD_SCHEMA, outbox::SCHEMA, event_index::SCHEMA,
-        marks::SCHEMA, sent_actions::SCHEMA].join("\n").replace("\r\n", "\n").as_bytes());
-    assert_eq!((SCHEMA_REVISION, hash.as_str()), (1, "cc227504f3f7d4b94c6ca6cc7fa1488fcefb56a7155e6a70c53a8952d186dc3a"), "bump SCHEMA_REVISION and record the schema hash");
+        marks::SCHEMA, sent_actions::SCHEMA, include_str!("../sync_work.sql")].join("\n").replace("\r\n", "\n").as_bytes());
+    assert_eq!((SCHEMA_REVISION, hash.as_str()), (2, "cbda2d170f5e60c82670ea0836fa26e101de76536822d00683a425b64a80df3f"), "bump SCHEMA_REVISION and record the schema hash");
 }
 
 #[test]
 fn open_migrates_when_revision_old() -> Result<()> {
     let (_dir, mut store, _) = followup_store()?;
-    store.db.execute("UPDATE meta SET value='0:'||?1 WHERE key='schema_revision'",
+    store.db.execute_batch("DROP INDEX messages_dirty_flags")?;
+    store.db.execute("UPDATE meta SET value='1:'||?1 WHERE key='schema_revision'",
         [store.db.pragma_query_value(None, "schema_version", |r| r.get::<_,i64>(0))?])?;
     assert!(!schema_current(&store.db)?);
     initialize_schema(&mut store.db)?;
     assert!(schema_current(&store.db)?);
+    // The matching schema cookie alone must not skip sync_work.sql.
+    store.db.prepare("SELECT folder_id FROM messages INDEXED BY messages_dirty_flags WHERE flags != synced_flags")?;
     Ok(())
 }
 

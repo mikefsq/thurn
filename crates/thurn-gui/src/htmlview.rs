@@ -91,6 +91,16 @@ impl HtmlView {
         view.unwrap_or_else(|| self.fresh_view())
     }
 
+    #[cfg(any(test, feature = "graph-fixture"))]
+    pub(crate) fn fail_test_load(&self) {
+        self.view().connect_load_changed(|view, event| {
+            if event == webkit6::LoadEvent::Started {
+                let error = glib::Error::new(gio::IOErrorEnum::Failed, "test load failure");
+                view.emit_by_name::<bool>("load-failed", &[&event, &"about:blank", &error]);
+            }
+        });
+    }
+
     fn fresh_view(&self) -> webkit6::WebView {
         let (settings, session) = self.parts.as_ref().expect("WebKit sandbox required");
         settings.set_enable_smooth_scrolling(SMOOTH.with(Cell::get));

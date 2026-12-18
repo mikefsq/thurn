@@ -1,16 +1,18 @@
 """Check binary selection and actual Graph requests in separate CLI processes."""
 from contextlib import redirect_stdout
 from io import StringIO
+import imaplib
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixture
-from e2e_lib import Checks, QuietHandler, run, serve
+from e2e_lib import Checks, QuietHandler, profile_env, run, search, serve
 
 SCRIPT = Path(fixture.__file__)
 PROD = b"thurn-build-features:;"
@@ -83,6 +85,18 @@ class FixtureTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, b"")
 
+    def test_profile_and_mailbox_isolation(self):
+        env = profile_env("isolated", THURN_HOME="other", THURN_KEYRING="1")
+        self.assertEqual((env["THURN_HOME"], env["THURN_KEYRING"]), ("isolated", "0"))
+        conn = Mock()
+        conn.select.return_value = ("NO", [b"missing"])
+        with self.assertRaisesRegex(imaplib.IMAP4.error, "SELECT.*Drafts"):
+            search(conn, "Drafts", "ALL")
+        conn.uid.assert_not_called()
+        conn.select.return_value = ("OK", [b"0"])
+        conn.uid.return_value = ("OK", [b""])
+        self.assertEqual(search(conn, "Drafts", "ALL"), [])
+
     def test_graph_overrides(self):
         slots = fixture.supplied()
         prod = slots.get("THURN_TEST_CLI") or fixture.build("dev", kind="production")
@@ -111,8 +125,16 @@ class FixtureTests(unittest.TestCase):
             # Plain SMTP is reserved for the loopback refusal stub in e2e_graph.
             config = Path(home) / "config.toml"
             original = config.read_text()
-            def validate(cli, host="127.0.0.1", security="plain", allowed=False):
-                config.write_text(original.replace("smtp.office365.com", host).replace("starttls", security))
+            def validate(cli, host="127.0.0.1", security="plain", allowed=False, graph=True):
+                profile = original
+                if not graph:
+                    self.assertIn("receive = true", profile)
+                    profile = profile.replace("receive = true", "receive = false") + """
+[account.imap]
+host = "outlook.office365.com"
+user = "me@example.test"
+"""
+                config.write_text(profile.replace("smtp.office365.com", host).replace("starttls", security))
                 code, out = run(home, "account", "list", cli=cli, env=env)
                 self.assertEqual(code == 0, allowed, out)
                 if not allowed:
@@ -120,6 +142,7 @@ class FixtureTests(unittest.TestCase):
 
             validate(prod)
             validate(test, allowed=True)
+            validate(test, graph=False)
             validate(test, host="example.invalid")
             validate(test, security="tls")
             marker.unlink()

@@ -1,4 +1,4 @@
-use super::{Item, Paged, PreparedRows, RowObject, paged::{Load, PAGE}};
+use super::{Item, Paged, PreparedRows, RowObject, paged::{ItemsChanged, Load, PAGE}};
 use gtk::glib::subclass::prelude::*;
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -272,7 +272,7 @@ impl RowModel {
 
     // Retain materialized objects outside the changed range. GTK may
     // synchronously ask for the new positions from items_changed.
-    fn splice(&self, (start, removed, added): (u32, u32, u32)) {
+    fn splice(&self, (start, removed, added): ItemsChanged) {
         let old = self.imp().objects.take();
         *self.imp().objects.borrow_mut() = old.into_iter().filter_map(|(pos, obj)| {
             if pos < start { Some((pos, obj)) }

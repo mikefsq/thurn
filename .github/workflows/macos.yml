@@ -112,8 +112,8 @@ jobs:
         run: |
           pkg-config --atleast-version=4.12 gtk4
           pkg-config --atleast-version=1.24.2 gpgme
-          brew list --versions gtk4 libical gpgme >> "$GITHUB_STEP_SUMMARY"
-          versions=$( { rustc -vV; cargo -V; xcodebuild -version; brew list --versions gtk4 glib libical gpgme libgpg-error librsvg; } | shasum -a 256)
+          versions=$( { rustc -vV; cargo -V; xcodebuild -version; brew list --versions gtk4 glib libical gpgme libgpg-error librsvg; } | tee "$RUNNER_TEMP/versions" | shasum -a 256)
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/versions"
           echo "hash=${versions%% *}" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/cargo-downloads
@@ -123,7 +123,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/ci-deps
-          key: deps-v2-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          key: deps-v2-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: deps-v2-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-
 
       - name: Use the restored dependencies, including partial matches

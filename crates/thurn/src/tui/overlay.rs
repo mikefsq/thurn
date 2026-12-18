@@ -287,7 +287,7 @@ impl App {
             Overlay::ConfirmDelete { row, forever } => (
                 if *forever { " Delete permanently? ".into() } else { " Delete? ".into() },
                 vec![
-                    Line::raw(format!(" {}", row.subject)),
+                    Line::raw(format!(" {}", thurn_core::terminal_text(&row.subject, false))),
                     Line::raw(""),
                     Line::raw(if *forever { " It's in Trash: it will be gone from the server." } else { " It goes to Trash." }),
                     Line::raw(""),

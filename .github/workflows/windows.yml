@@ -43,14 +43,15 @@ jobs:
           # Only compiler and native build inputs should invalidate Rust artifacts.
           pkg-config --atleast-version=4.12 gtk4
           pkg-config --atleast-version=1.24.2 gpgme
-          pacman -Q mingw-w64-ucrt-x86_64-{gtk4,gpgme,libical} >> "$(cygpath -u "$GITHUB_STEP_SUMMARY")"
+          report=$(mktemp)
           read -r -a packages <<< "$UCRT64_BUILD_PACKAGES"
           versions=$( {
             rustc -vV
             cargo -V
-            pacman -Q "${packages[@]}"
-            pkg-config --modversion glib-2.0 gio-2.0 cairo pango gdk-pixbuf-2.0 graphene-1.0
-          } | sha256sum)
+            pacman -Q "${packages[@]}" mingw-w64-ucrt-x86_64-glib2
+            pkg-config --modversion gio-2.0 cairo pango gdk-pixbuf-2.0 graphene-1.0
+          } | tee "$report" | sha256sum)
+          tee -a "$(cygpath -u "$GITHUB_STEP_SUMMARY")" < "$report"
           echo "hash=${versions%% *}" >> "$(cygpath -u "$GITHUB_OUTPUT")"
 
       - uses: ./.github/actions/cargo-downloads
@@ -60,7 +61,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/ci-deps
-          key: deps-v2-windows-2025-ucrt64-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          key: deps-v2-windows-2025-ucrt64-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: deps-v2-windows-2025-ucrt64-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-
 
       - name: Use the restored dependencies, including partial matches

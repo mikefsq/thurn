@@ -3,8 +3,8 @@
 
 EAPI=8
 
-# notify 9 requires Rust 1.91.
-RUST_MIN_VER="1.91.0"
+# Keep in sync with workspace.package.rust-version in Cargo.toml.
+RUST_MIN_VER="1.95.0"
 
 inherit cargo desktop git-r3 xdg
 

@@ -254,7 +254,13 @@ up() {
         return
     fi
     docker rm -f $NAME >/dev/null 2>&1 || true
-    docker run -d --name $NAME --restart unless-stopped \
+    # Seeded Maildirs belong to the host user. Map that user to Dovecot's
+    # vmail account so it can create indexes and subscriptions under Podman.
+    set --
+    if [ "$(docker info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
+        set -- --userns=keep-id:uid=1000,gid=1000 --user vmail
+    fi
+    docker run -d --name $NAME --restart unless-stopped "$@" \
         -e USER_PASSWORD=pass \
         -p 127.0.0.1:31143:31143 \
         -v "$DIR/zz-test.conf:/etc/dovecot/conf.d/zz-test.conf:ro" \

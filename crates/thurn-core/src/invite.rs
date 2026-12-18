@@ -144,7 +144,7 @@ mod elsewhere_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.join("data") };
-        let acct = |n: &str, a: &str| format!("[[account]]\nname = \"{n}\"\n[[account.identity]]\naddress = \"{a}\"\n[account.imap]\nhost = \"h\"\nuser = \"u\"\n[account.auth]\nmethod = \"password\"\npassword = \"p\"\n[account.cal]\n");
+        let acct = |n: &str, a: &str| format!("[[account]]\nname = \"{n}\"\n[[account.identity]]\naddress = \"{a}\"\n[account.imap]\nhost = \"h\"\nuser = \"u\"\n[account.auth]\nmethod = \"password\"\npassword = \"p\"\n[account.cal]\nurl = \"https://x/\"\n");
         std::fs::write(&paths.config_file, acct("home", "alex@home.example") + &acct("work", "alex@work.example")).unwrap();
         let cfg = Config::load(&paths.config_file).unwrap();
         let when = (Timestamp::now() + SignedDuration::from_hours(24 * 7)).strftime("%Y%m%dT150000Z").to_string();

@@ -11,10 +11,11 @@ use thurn_core::{
     Paths,
     store::{
         Row, Store,
-        browse::{Browse, FlatSnapshot, Slot, Splice},
+        browse::{Browse, FlatSnapshot, Refresh, Slot, Splice},
     },
 };
 
+pub(super) type ItemsChanged = (u32, u32, u32); // start, removed, added
 pub(super) type Page = Vec<Option<Item>>;
 
 pub(super) const PAGE: usize = 64;
@@ -428,7 +429,7 @@ impl Paged {
 
     // Translate a root splice into visible GTK lines, including any expanded
     // conversations. Pages and prefetches are keyed by the previous positions.
-    fn splice(&mut self, old_roots: usize, span: Splice) -> (u32, u32, u32) {
+    fn splice(&mut self, old_roots: usize, span: Splice) -> ItemsChanged {
         let start = self.root_line(span.prefix);
         let end = self.root_line(old_roots - span.suffix);
         let mut opened = Vec::new();
@@ -462,7 +463,7 @@ impl Paged {
         (start as u32, (end - start) as u32, (new_end - start) as u32)
     }
 
-    pub fn visibility(&mut self, ids: &[i64], hide: bool) -> anyhow::Result<Option<(u32, u32, u32)>> {
+    pub fn visibility(&mut self, ids: &[i64], hide: bool) -> anyhow::Result<Option<ItemsChanged>> {
         let old = self.index.roots;
         let span = if hide { self.index.hide(ids)? } else { self.index.unhide(ids)? };
         Ok(span.map(|s| self.splice(old, s)))
@@ -472,7 +473,7 @@ impl Paged {
         &mut self,
         seq: i64,
         live: impl Iterator<Item = i64>,
-    ) -> anyhow::Result<Option<(i64, Vec<Row>, Option<(u32, u32, u32)>)>> {
+    ) -> anyhow::Result<Option<Refresh<ItemsChanged>>> {
         let cached = self
             .pages
             .iter()

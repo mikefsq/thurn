@@ -191,7 +191,7 @@ impl Gui {
         r.fired
             .borrow_mut()
             .retain(|k| k.4 >= now.as_second() - 86400);
-        while let Some(o) = r.queue.borrow_mut().pop_front_if(|o| o.trigger <= now) {
+        while let Some(o) = r.pop_due(now) {
             let key = &o.key;
             if !r.fired.borrow_mut().insert(key.clone()) {
                 continue;
@@ -239,6 +239,12 @@ impl Gui {
 }
 
 impl Reminders {
+    fn pop_due(&self, now: Timestamp) -> Option<AlertItem> {
+        let mut queue = self.queue.borrow_mut();
+        if queue.front()?.trigger > now { return None; }
+        queue.pop_front()
+    }
+
     fn next(&self) -> Option<Timestamp> {
         self.queue
             .borrow()
@@ -251,6 +257,29 @@ impl Reminders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_due_alerts_leave_the_queue_in_order() {
+        let reminders = Reminders::default();
+        let alert = |second| {
+            let trigger = Timestamp::from_second(second).unwrap();
+            let start = Tz::LOCAL.display(trigger);
+            AlertItem {
+                key: (1, String::new(), String::new(), second, second),
+                trigger, start, end: start, all_day: false,
+                summary: String::new(), location: String::new(),
+            }
+        };
+        reminders.queue.borrow_mut().extend([alert(1), alert(2), alert(3)]);
+        let now = Timestamp::from_second(2).unwrap();
+        assert_eq!(reminders.pop_due(now).unwrap().trigger.as_second(), 1);
+        assert_eq!(reminders.pop_due(now).unwrap().trigger, now);
+        assert!(reminders.pop_due(now).is_none());
+        let later = reminders.next().unwrap();
+        assert_eq!(later.as_second(), 3);
+        assert_eq!(reminders.pop_due(later).unwrap().trigger, later);
+        assert!(reminders.pop_due(later).is_none());
+    }
 
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]

@@ -7,7 +7,7 @@ Usage: python3 -I -u scripts/e2e_crypto.py   (requires running test servers)
 import imaplib, os, shutil, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import Checks, DOVECOT_IMAP, SMTP, compose, imap, mailpit
+from e2e_lib import Checks, DOVECOT_IMAP, SMTP, compose, imap, mailpit, profile_env
 from test_paths import CACHE, ROOT, CLI as THURN
 
 HOME = os.path.join(CACHE, "home-crypt")
@@ -114,7 +114,7 @@ with open(os.path.join(HOME, "config.toml"), "w") as fh:
              f'port = {DOVECOT_IMAP}\nsecurity = "plain"\nuser = "crypt"\n[account.smtp]\nhost = "127.0.0.1"\nport = {SMTP}\nsecurity = "plain"\n'
              'save_sent = "client"\n[account.auth]\nmethod = "password"\npassword = "pass"\n')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
-env = dict(os.environ, THURN_HOME=HOME, GNUPGHOME=GNUPG)
+env = profile_env(HOME, GNUPGHOME=GNUPG)
 subprocess.run([THURN, "sync", "--once"], env=env, capture_output=True, timeout=120)
 
 

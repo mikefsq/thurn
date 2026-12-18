@@ -88,6 +88,10 @@ pub struct Draft {
     pub references: Vec<String>,
     pub body: String,
     pub attachments: Vec<PathBuf>,
+    /// Attachment paths recorded in a saved draft. The header is not authenticated (anyone who
+    /// can write the Drafts folder can add one), so these files are never read: the user attaches
+    /// each again or removes it before sending.
+    pub unresolved: Vec<PathBuf>,
     pub carried: Vec<Carried>,
     /// Local source row to mark Answered after sending.
     pub answers: Option<i64>,
@@ -520,6 +524,7 @@ impl Draft {
             references: vec![],
             body: with_signature(&signature_block(cfg, &acct.name, &id.address), ""),
             attachments: vec![],
+            unresolved: vec![],
             carried: vec![],
             answers: None,
             origin: None,
@@ -609,6 +614,7 @@ impl Draft {
             references,
             body,
             attachments: vec![],
+            unresolved: vec![],
             carried: vec![],
             answers: None,
             origin: MessageOrigin::from_message(msg_account, raw, SentAction::Reply),
@@ -661,6 +667,7 @@ impl Draft {
             references: vec![],
             body: with_signature(&sig, &format!("{}\n\n{}\n", head.trim_start(), original.trim_end())),
             attachments: vec![],
+            unresolved: vec![],
             carried,
             answers: None,
             origin: MessageOrigin::from_message(msg_account, raw, SentAction::Forward),
@@ -697,6 +704,7 @@ impl Draft {
             in_reply_to: None,
             references: vec![],
             attachments: vec![],
+            unresolved: vec![],
             carried: vec![Carried { name: format!("{file}.eml"), content_type: "message/rfc822".into(), data: outgoing_copy(&msg, raw) }],
             answers: None,
             origin: MessageOrigin::from_message(msg_account, raw, SentAction::Forward),
@@ -772,6 +780,7 @@ impl Draft {
             references,
             body: body.replace("\r\n", "\n"),
             attachments: vec![],
+            unresolved: vec![],
             // Keep inline images separate from ordinary attachments.
             carried: carried_of(&msg).into_iter().filter(|c| !inline.iter().any(|p| p.data == c.data)).collect(),
             answers: None,
@@ -794,8 +803,9 @@ impl Draft {
                 .map_or_else(new_compose_id, Ok)?,
         };
         if is_draft {
-            // Restore missing attachment references so the user can resolve them before sending.
-            draft.attachments = msg
+            // Show the recorded paths as unresolved: the files are never read from here, so a
+            // draft placed in the folder by someone else cannot attach local files.
+            draft.unresolved = msg
                 .headers()
                 .iter()
                 .filter(|h| h.name().eq_ignore_ascii_case(MISSING_HEADER))
@@ -847,6 +857,10 @@ impl Draft {
         for a in &self.attachments {
             t.push_str(&format!("Attach: {}\n", single_line(&a.to_string_lossy())));
         }
+        // Change Missing to Attach to attach the file again, or delete the line.
+        for a in &self.unresolved {
+            t.push_str(&format!("Missing: {}\n", single_line(&a.to_string_lossy())));
+        }
         t.push('\n');
         t.push_str(&self.body);
         t
@@ -857,6 +871,7 @@ impl Draft {
     pub fn apply_text(&mut self, cfg: &Config, text: &str) -> Result<()> {
         let (head, body) = text.split_once("\n\n").unwrap_or((text, ""));
         let (mut to, mut cc, mut bcc, mut attach) = (vec![], vec![], vec![], vec![]);
+        let mut unresolved = vec![];
         let mut from = None;
         let mut subject = String::new();
         let mut security = self.security.clone();
@@ -885,6 +900,9 @@ impl Draft {
                 }
                 "attach" if !v.is_empty() => attach.push(crate::expand_home(v)),
                 "attach" => {}
+                // Kept as a record only; Missing lines are never read as files.
+                "missing" if !v.is_empty() => unresolved.push(PathBuf::from(v)),
+                "missing" => {}
                 other => bail!("unknown header {other:?}"),
             }
         }
@@ -907,6 +925,7 @@ impl Draft {
         self.account = acct.name.clone();
         self.from = from;
         (self.to, self.cc, self.bcc, self.subject, self.attachments) = (to, cc, bcc, subject, attach);
+        self.unresolved = unresolved;
         let recipients = self.recipients();
         self.security.resolve(&recipients);
         self.body = body.to_string();
@@ -953,6 +972,9 @@ impl Draft {
             if !a.is_file() {
                 bail!("attachment not found: {}. Attach it again or remove it before sending.", a.display());
             }
+        }
+        if let Some(a) = self.unresolved.first() {
+            bail!("the saved draft lists {} as an attachment. Attach the file again or remove it before sending.", a.display());
         }
         crate::crypto::check_keys(&self.security, &self.from.email, &self.recipients())
     }
@@ -1034,7 +1056,7 @@ impl Draft {
                     m = m.header(SEND_AT_HEADER, mail_builder::headers::raw::Raw::new(at.to_string()));
                 }
                 m = m.header(COMPOSE_ID_HEADER, mail_builder::headers::raw::Raw::new(self.compose_id.clone()));
-                for p in &missing {
+                for p in missing.iter().copied().chain(&self.unresolved) {
                     m = m.header(MISSING_HEADER, mail_builder::headers::raw::Raw::new(encode_path(p)));
                 }
             }
@@ -1141,6 +1163,23 @@ mod tests {
         let mut draft = Draft::new(&cfg, "primary").unwrap();
         draft.apply_text(&cfg, "From: alex@primary.example\nAttach: ~/x.pdf\n\nbody").unwrap();
         assert_eq!(draft.attachments, [directories::BaseDirs::new().unwrap().home_dir().join("x.pdf")]);
+    }
+
+    #[test]
+    fn missing_lines_stay_unresolved_until_attached() {
+        let cfg = cfg();
+        let mut draft = Draft::new(&cfg, "primary").unwrap();
+        draft.unresolved = vec!["/home/u/.ssh/id_ed25519".into()];
+        draft.to = parse_addrs("you@example.org");
+        let text = draft.to_text();
+        assert!(text.contains("\nMissing: /home/u/.ssh/id_ed25519\n"), "{text}");
+        draft.apply_text(&cfg, &text).unwrap();
+        assert!(draft.attachments.is_empty());
+        assert_eq!(draft.unresolved, [PathBuf::from("/home/u/.ssh/id_ed25519")]);
+        assert!(draft.check().unwrap_err().to_string().contains("Attach the file again"));
+        draft.apply_text(&cfg, &text.replace("\nMissing: ", "\nAttach: ")).unwrap();
+        assert_eq!(draft.attachments, [PathBuf::from("/home/u/.ssh/id_ed25519")]);
+        assert!(draft.unresolved.is_empty());
     }
 
     fn cfg() -> Config {

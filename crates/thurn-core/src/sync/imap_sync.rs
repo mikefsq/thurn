@@ -12,6 +12,8 @@ pub(super) const HEADER_RETRY_CHUNK: usize = 50;
 const BODY_BATCH_BYTES: u64 = 20 << 20;
 /// Messages per body FETCH (fewer round trips for small mail).
 const BODY_BATCH_MAX: usize = 1000;
+/// Bytes a body batch may exceed twice its listed size by.
+const BATCH_SLACK: u64 = 16 << 20;
 /// Batches per fetch_bodies call; push wakeups are checked between calls.
 const BODY_BATCHES_PER_CALL: usize = 8;
 /// On push wakeups only this many recent messages get their flags rechecked
@@ -509,7 +511,7 @@ pub(super) fn to_node(b: &async_imap::imap_proto::BodyStructure<'_>) -> crate::p
 /// Download messages, leaving attachments over `limit` bytes on the server
 /// (replaced by markers; see `partial`). Messages with nothing to leave out
 /// are fetched whole.
-async fn fetch_without_attachments(link: &mut Link, batch: &[u32], limit: u64) -> Result<Downloaded> {
+async fn fetch_without_attachments(link: &mut Link, batch: &[u32], limit: u64, allowed: u64) -> Result<Downloaded> {
     use async_imap::imap_proto::{MessageSection, SectionPath};
     let (structures, unreadable) = link.fetch_structures(batch).await?;
     // Recover unreadable BODYSTRUCTURE responses by fetching the complete message.
@@ -524,7 +526,7 @@ async fn fetch_without_attachments(link: &mut Link, batch: &[u32], limit: u64) -
     let mut out: Downloaded = vec![];
     if !whole.is_empty() {
         whole.sort_unstable();
-        let fetches = link.uid_fetch(&uid_set(&whole), "(UID BODY.PEEK[])").await?;
+        let fetches = link.uid_fetch_limited(&uid_set(&whole), "(UID BODY.PEEK[])", allowed).await?;
         out.extend(fetches.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec(), false))));
     }
     for (uid, node, omit) in partial {
@@ -588,17 +590,19 @@ async fn fetch_bodies(ctx: &Ctx, link: &mut Link, store: &mut Store, fid: i64, n
     }
     let mut writer: Option<Writer> = None;
     let mut handled = 0;
-    for (mut batch, _) in batches {
+    for (mut batch, claimed) in batches {
         batch.sort_unstable();
+        // Allow for servers whose listed sizes run somewhat short.
+        let allowed = claimed.saturating_mul(2).saturating_add(BATCH_SLACK);
         let requested = store.capture_uids(fid, &batch, IdentityKind::Imap)?;
         let Some(first) = requested.values().next() else { continue };
         link.check_epoch(name, first.epoch()?).await?;
         let bodies = match policy.attachments {
             crate::config::Attachments::All => {
-                let fetches = ctx.network.read(link.uid_fetch(&uid_set(&batch), "(UID BODY.PEEK[])")).await?;
+                let fetches = ctx.network.read(link.uid_fetch_limited(&uid_set(&batch), "(UID BODY.PEEK[])", allowed)).await?;
                 fetches.iter().filter_map(|f| Some((f.uid?, f.body()?.to_vec(), false))).collect()
             }
-            crate::config::Attachments::UpTo(limit) => ctx.network.read(fetch_without_attachments(link, &batch, limit)).await?,
+            crate::config::Attachments::UpTo(limit) => ctx.network.read(fetch_without_attachments(link, &batch, limit, allowed)).await?,
         };
         if let Some(h) = writer.take() {
             progress.advance(ctx, name, h.await??);

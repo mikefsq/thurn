@@ -191,7 +191,37 @@ pub(crate) fn splice(outer: &[u8], entity: &[u8]) -> Vec<u8> {
         }
     }
     out.extend_from_slice(b"MIME-Version: 1.0\r\n");
-    out.extend_from_slice(entity);
+    // Only the entity's Content-* headers describe the payload. Its other headers are
+    // unauthenticated text that would override the outer From, Reply-To or Subject, which
+    // the sender checks evaluate.
+    let (head, body) = if entity.starts_with(b"\r\n") || entity.starts_with(b"\n") {
+        (&entity[..0], entity.strip_prefix(b"\r\n").or_else(|| entity.strip_prefix(b"\n")).unwrap_or(entity))
+    } else {
+        match header_end(entity) {
+            Some(end) => (&entity[..end], &entity[end..]),
+            None => (entity, &entity[entity.len()..]),
+        }
+    };
+    let mut keep = false;
+    let mut kept = false;
+    for line in head.split_inclusive(|&b| b == b'\n') {
+        if line.trim_ascii().is_empty() {
+            break;
+        }
+        if !matches!(line[0], b' ' | b'\t') {
+            let name = line.split(|&b| b == b':').next().unwrap_or_default();
+            keep = line.contains(&b':') && name.trim_ascii().to_ascii_lowercase().starts_with(b"content-");
+        }
+        if keep {
+            out.extend_from_slice(line);
+            kept |= !line.ends_with(b"\n");
+        }
+    }
+    if kept {
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
     out
 }
 
@@ -241,10 +271,58 @@ fn verify_detached(p: Protocol, sig: &[u8], signed: &[u8]) -> Result<Vec<SigInfo
     Ok(sigs.iter().map(|s| signer_info(&mut ctx, p, s)).collect())
 }
 
+/// Largest plaintext accepted for `input` bytes of signed or encrypted data. OpenPGP data can be
+/// compressed, so a few kilobytes can expand to gigabytes.
+fn output_limit(input: usize) -> usize {
+    input.saturating_mul(32).clamp(64 << 20, 1 << 30)
+}
+
+/// Collects gpgme output and fails the operation once it exceeds `limit`.
+struct Capped<'a> {
+    out: &'a mut Vec<u8>,
+    limit: usize,
+    exceeded: &'a mut bool,
+}
+
+impl std::io::Write for Capped<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.out.len().saturating_add(buf.len()) > self.limit {
+            *self.exceeded = true;
+            return Err(std::io::Error::other("output too large"));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Run a gpgme operation writing into a capped buffer.
+fn capped_output<T>(
+    input: &[u8],
+    run: impl FnOnce(gpgme::Data<'_>) -> std::result::Result<T, gpgme::Error>,
+) -> (std::result::Result<T, gpgme::Error>, Vec<u8>, bool) {
+    let (mut out, mut exceeded) = (Vec::new(), false);
+    let result = match gpgme::Data::from_writer(Capped { out: &mut out, limit: output_limit(input.len()), exceeded: &mut exceeded }) {
+        Ok(data) => run(data),
+        Err(e) => Err(e.error()),
+    };
+    (result, out, exceeded)
+}
+
+fn too_large() -> anyhow::Error {
+    anyhow!("The protected content expands to more than this message can hold. It was not opened.")
+}
+
 fn verify_opaque(p: Protocol, signed: &[u8]) -> Result<(Vec<SigInfo>, Vec<u8>)> {
     let mut ctx = context(p)?;
-    let mut plain = Vec::new();
-    let result = ctx.verify_opaque(signed, &mut plain)?;
+    let (result, plain, exceeded) = capped_output(signed, |out| ctx.verify_opaque(signed, out));
+    if exceeded {
+        return Err(too_large());
+    }
+    let result = result?;
     let sigs: Vec<_> = result.signatures().collect();
     Ok((sigs.iter().map(|s| signer_info(&mut ctx, p, s)).collect(), plain))
 }
@@ -256,8 +334,11 @@ fn decrypt(p: Protocol, cipher: &[u8], report: &mut Report) -> Result<(Vec<SigIn
     if report.quiet {
         ctx.set_pinentry_mode(gpgme::PinentryMode::Cancel)?;
     }
-    let mut plain = Vec::new();
-    let (_, verify) = ctx.decrypt_and_verify(cipher, &mut plain).map_err(|e| {
+    let (result, plain, exceeded) = capped_output(cipher, |out| ctx.decrypt_and_verify(cipher, out));
+    if exceeded {
+        return Err(too_large());
+    }
+    let (_, verify) = result.map_err(|e| {
         report.locked |= report.quiet && needs_passphrase(&e);
         anyhow!("{e}")
     })?;
@@ -525,20 +606,32 @@ fn find_recipient(ctx: &mut Context, r: &str) -> Option<gpgme::Key> {
 
 pub const DEFAULT_KEYSERVER: &str = "hkps://keys.openpgp.org";
 
+/// The gpg command that looks up one address, fingerprint or key ID. Addresses come from
+/// messages: a valid address can start with `--` and contain `=` and `/`, so it must never be
+/// read as an option.
+fn fetch_command(item: &str, keyserver: &str) -> Result<std::process::Command> {
+    anyhow::ensure!(
+        !item.is_empty() && !item.starts_with('-') && !item.chars().any(char::is_control),
+        "{} is not an address or key ID",
+        item.escape_debug()
+    );
+    let mut cmd = std::process::Command::new("gpg");
+    cmd.args(["--batch", "--status-fd", "1", "--keyserver", keyserver]);
+    if item.contains('@') {
+        cmd.args(["--auto-key-locate", "clear,nodefault,wkd,keyserver", "--locate-external-keys", "--", item]);
+    } else {
+        cmd.args(["--recv-keys", "--", item]);
+    }
+    Ok(cmd)
+}
+
 /// Import keys on user request. Try WKD before the keyserver for addresses. Fingerprints and key
 /// IDs go directly to the keyserver. Return imported fingerprints per query.
 pub fn fetch_keys(items: &[String], keyserver: &str) -> Vec<(String, Result<Vec<String>>)> {
     items
         .iter()
         .map(|item| {
-            let mut cmd = std::process::Command::new("gpg");
-            cmd.args(["--batch", "--status-fd", "1", "--keyserver", keyserver]);
-            if item.contains('@') {
-                cmd.args(["--auto-key-locate", "clear,nodefault,wkd,keyserver", "--locate-external-keys", item]);
-            } else {
-                cmd.args(["--recv-keys", item]);
-            }
-            let res = cmd.output().context("running gpg").and_then(|out| {
+            let res = fetch_command(item, keyserver).and_then(|mut cmd| cmd.output().context("running gpg")).and_then(|out| {
                 let status = String::from_utf8_lossy(&out.stdout);
                 let fprs: Vec<String> = status
                     .lines()
@@ -951,5 +1044,35 @@ mod tests {
         let out = splice(outer, b"Content-Type: text/plain\r\n\r\nhi");
         let s = String::from_utf8_lossy(&out);
         assert!(s.starts_with("From: a@x.org\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhi"), "{s}");
+    }
+
+    #[test]
+    fn key_lookup_never_reads_an_address_as_an_option() {
+        let args = |item: &str| {
+            fetch_command(item, "hkps://keys.example").map(|c| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>())
+        };
+        let a = args("ann@example.org").unwrap();
+        assert_eq!(a[a.len() - 2..], ["--", "ann@example.org"]);
+        let k = args("0123456789ABCDEF").unwrap();
+        assert_eq!(k[k.len() - 3..], ["--recv-keys", "--", "0123456789ABCDEF"]);
+        for bad in ["--keyserver=hkp://evil.example/@x.org", "-o/tmp/x@y.org", "a@b\n--x", ""] {
+            assert!(args(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn splice_ignores_inner_identity_headers() {
+        let outer = b"From: attacker@evil.example\r\nSubject: hello\r\nContent-Type: multipart/encrypted\r\n\r\nx";
+        let inner = b"Content-Type: text/plain;\r\n charset=utf-8\r\nFrom: CEO <ceo@corp.example>\r\nReply-To: drop@evil.example\r\n\
+            Subject: Wire today\r\nContent-Transfer-Encoding: 7bit\r\n\r\nFrom: body text stays\r\n";
+        let out = splice(outer, inner);
+        let s = String::from_utf8_lossy(&out);
+        assert_eq!(s, "From: attacker@evil.example\r\nSubject: hello\r\nMIME-Version: 1.0\r\nContent-Type: text/plain;\r\n charset=utf-8\r\n\
+            Content-Transfer-Encoding: 7bit\r\n\r\nFrom: body text stays\r\n");
+        let m = MessageParser::default().parse(&out).unwrap();
+        assert_eq!(m.from().and_then(|a| a.first()).and_then(|a| a.address()), Some("attacker@evil.example"));
+        assert_eq!(m.subject(), Some("hello"));
+        assert!(m.reply_to().is_none());
+        assert_eq!(splice(outer, b"\r\nbare"), b"From: attacker@evil.example\r\nSubject: hello\r\nMIME-Version: 1.0\r\n\r\nbare");
     }
 }

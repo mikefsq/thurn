@@ -55,15 +55,6 @@ impl Gui {
         DefaultView::parse(state.str().expect("default view state is a string"))
     }
 
-    pub(super) fn apply_default_view(&self, view: DefaultView) {
-        self.default_view_action.set_state(&view.as_str().to_variant());
-        if let Some((id, _)) = self.shown.get() {
-            let (choice, original) = view.choice();
-            self.original.set(original);
-            self.shown.set(Some((id, choice)));
-        }
-    }
-
     pub(crate) fn show_selected_again(&self) {
         self.show_selected(true);
     }

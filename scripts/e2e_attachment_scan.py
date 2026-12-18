@@ -14,6 +14,7 @@ import time
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from e2e_lib import profile_env
 from test_paths import CLI
 
 
@@ -42,7 +43,7 @@ while IFS= read -r file; do
 done
 """)
     scanner.chmod(0o755)
-    env = dict(os.environ, THURN_HOME=tmp, PATH=str(tools), THURN_CLAMD_CONFIG=str(home / "missing-clamd.conf"))
+    env = profile_env(tmp, PATH=str(tools), THURN_CLAMD_CONFIG=str(home / "missing-clamd.conf"))
     config = home / "config.toml"
     config.write_text('[[account]]\nname="test"\n[[account.identity]]\naddress="test@example.org"\n'
                       '[account.imap]\nhost="localhost"\nuser="test"\n[account.auth]\nmethod="password"\n'

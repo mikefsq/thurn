@@ -31,8 +31,10 @@ fn answers_and_people() {
 
 #[test]
 fn imip_message() {
+    let mut reply = ical::parse(REQ).unwrap();
+    reply.set_raw("METHOD", &[], "REPLY");
     let make = |cfg: &Config| build(cfg, "primary", &Addr { name: Some("Me".into()), email: "me@gmail.example".into() },
-        &[Addr { name: None, email: "alice@example.com".into() }], "Accepted: Board meeting", "ok", REQ, "REPLY").unwrap();
+        &[Addr { name: None, email: "alice@example.com".into() }], "Accepted: Board meeting", "ok", &reply).unwrap();
     let b = make(&toml::from_str("").unwrap());
     assert!(String::from_utf8_lossy(&b.message).contains("\r\nUser-Agent: Thurn\r\n"));
     let private = make(&toml::from_str("[compose]\nuser_agent = false").unwrap());

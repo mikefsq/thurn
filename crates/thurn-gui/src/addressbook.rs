@@ -1545,7 +1545,7 @@ fn search_refresh_keeps_selection_state() -> anyhow::Result<()> {
     wait(|| !book.loading.get());
     let target = book.books.borrow()[0].clone();
     let account = gui.cfg().pim_account(&target.account)?;
-    for name in ["Alice", "Bob"] {
+    for name in ["Bob Brown", "Bob Smith"] {
         let card = Card::new(&ab::new_uid(), name);
         thurn_core::send::block_on(ab::save(&account, &gui.paths, &target, None, &card))?;
     }
@@ -1553,7 +1553,7 @@ fn search_refresh_keeps_selection_state() -> anyhow::Result<()> {
     wait(|| !book.loading.get() && book.people.visible.n_items() >= 2);
     book.people.selection.select_item(1, true);
     let delete = crate::local_pim_test::find(book.window.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Delete")).unwrap();
-    let selected = || matches!(&*book.editing.borrow(), Editing::Old(e) if e.card.name() == "Bob");
+    let selected = || matches!(&*book.editing.borrow(), Editing::Old(e) if e.card.name() == "Bob Smith");
     wait(selected);
     // Exercise a large book without doing thousands of individual disk writes.
     book.entries.borrow_mut().extend((2..3000).map(|i| Entry {
@@ -1567,16 +1567,34 @@ fn search_refresh_keeps_selection_state() -> anyhow::Result<()> {
     let count = mutations.clone();
     let handler = book.people.rows.connect_items_changed(move |_, _, removed, added|
         count.set(count.get() + removed + added));
+    wait(|| book.people.view.is_mapped() && book.people.view.height() > 0);
     book.people.selection.select_item(0, false);
-    assert_eq!(book.selected_items().len(), 2);
-    book.search.set_text("o");
-    wait(|| book.people.visible.n_items() == 2999);
-    assert_eq!(book.selected_items().len(), 1);
+    let keys = || book.selected_items().into_iter().map(|item| book.person_key(item)).collect::<Vec<_>>();
+    let before = keys();
+    assert_eq!(before.len(), 2);
+    assert!(matches!(*book.editing.borrow(), Editing::Nothing));
+    // Let GTK allocate the initial visible rows and its overscan buffer.
+    let frame = book.people.view.frame_clock().unwrap();
+    let initial = frame.frame_counter();
+    book.people.view.add_tick_callback(move |_, clock| {
+        if clock.frame_counter() > initial + 2 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+    });
+    wait(|| frame.frame_counter() > initial + 2);
+    let setups = Rc::new(std::cell::Cell::new(0));
+    let count = setups.clone();
+    let setup = book.people.factory.connect_setup(move |_, _| count.set(count.get() + 1));
     book.search.set_text("Bob");
+    wait(|| book.people.visible.n_items() == 2);
+    assert_eq!(keys(), before);
+    assert!(matches!(*book.editing.borrow(), Editing::Nothing));
+    assert_eq!(setups.get(), 0);
+    book.search.insert_text(" S", &mut 3);
     wait(|| book.people.visible.n_items() == 1);
     assert_eq!(book.people.visible.item(0), Some(row));
     assert!(book.people.selection.is_selected(0));
     assert_eq!(mutations.get(), 0);
+    assert_eq!(setups.get(), 0);
+    book.people.factory.disconnect(setup);
     book.people.rows.disconnect(handler);
     book.reload();
     wait(|| !book.loading.get());

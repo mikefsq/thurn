@@ -213,11 +213,18 @@ pub fn inspect(n: usize, text: &str, url: &str) -> Link {
 pub fn find_in_text(text: &str) -> Vec<(usize, usize)> {
     let mut out = vec![];
     let lower = text.to_ascii_lowercase();
+    // Keep each prefix's next position, so one long line is scanned once rather than once per link.
+    let prefixes = ["https://", "http://", "www."];
+    // None: not searched yet. Some(None): no further occurrence.
+    let mut next: [Option<Option<usize>>; 3] = [None; 3];
     let mut i = 0;
     while i < text.len() {
-        let rest = &lower[i..];
-        let Some(off) = ["https://", "http://", "www."].iter().filter_map(|p| rest.find(p)).min() else { break };
-        let start = i + off;
+        for (slot, p) in next.iter_mut().zip(prefixes) {
+            if slot.is_none_or(|at| at.is_some_and(|at| at < i)) {
+                *slot = Some(lower[i..].find(p).map(|off| i + off));
+            }
+        }
+        let Some(start) = next.iter().flatten().flatten().min().copied() else { break };
         // Avoid matching www. in the middle of another word.
         if lower[start..].starts_with("www.") && start > 0 && !text[..start].ends_with(|c: char| c.is_whitespace() || "<(\"'".contains(c)) {
             i = start + 4;
@@ -231,8 +238,9 @@ pub fn find_in_text(text: &str) -> Vec<(usize, usize)> {
             end = start + j + c.len_utf8();
         }
         // Exclude sentence punctuation from the copied URL.
+        let parenthesized = text[start..end].contains('(');
         while end > start && text[..end].ends_with(['.', ',', ';', ':', '!', '?', ')', ']']) {
-            if text[..end].ends_with(')') && text[start..end].contains('(') {
+            if parenthesized && text[..end].ends_with(')') {
                 break;
             }
             end -= 1;
@@ -248,6 +256,19 @@ pub fn find_in_text(text: &str) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_lines_are_scanned_once() {
+        let line = "https://a ".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert_eq!(find_in_text(&line).len(), 200_000);
+        let tail = format!("see https://a.example/x({})", ")".repeat(200_000));
+        assert_eq!(find_in_text(&tail), [(4, tail.len())]);
+        let trimmed = format!("see https://a.example/x{}", ".".repeat(200_000));
+        assert_eq!(find_in_text(&trimmed), [(4, 23)]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(find_in_text("a www.x.org and http://y.org, then https://z.org."), [(2, 11), (16, 28), (35, 48)]);
+    }
 
     #[test]
     fn unwraps_safe_links_and_flags_mismatch() {

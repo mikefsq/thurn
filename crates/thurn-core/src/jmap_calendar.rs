@@ -238,7 +238,11 @@ struct Updates {
     full: bool,
 }
 
-async fn delta(api: &CollectionApi, old: &str, current: &str) -> Result<Updates> {
+/// Change pages read before a full listing is cheaper than continuing.
+const MAX_CHANGE_PAGES: usize = 1000;
+
+/// None: too many changes to follow, so list the calendars in full.
+async fn delta(api: &CollectionApi, old: &str, current: &str) -> Result<Option<Updates>> {
     let mut updates = Updates::default();
     let mut ids = HashSet::new();
     let mut since = old.to_string();
@@ -248,6 +252,10 @@ async fn delta(api: &CollectionApi, old: &str, current: &str) -> Result<Updates>
             pages.insert(since.clone()),
             "CalendarEvent/changes repeated a state"
         );
+        if pages.len() > MAX_CHANGE_PAGES {
+            log::info!("JMAP calendars: more than {MAX_CHANGE_PAGES} pages of changes, listing in full");
+            return Ok(None);
+        }
         let page = api
             .call("CalendarEvent/changes", json!({"sinceState":since}))
             .await?;
@@ -280,7 +288,7 @@ async fn delta(api: &CollectionApi, old: &str, current: &str) -> Result<Updates>
         "Calendar events changed during sync; retry"
     );
     fetch_events(api, current, ids, &mut updates).await?;
-    Ok(updates)
+    Ok(Some(updates))
 }
 
 async fn fetch_events(
@@ -464,13 +472,10 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
             changes = Some(Updates::default());
         } else {
             match delta(api, old, state).await {
-                Ok(d) => changes = Some(d),
+                Ok(d) => changes = d,
                 Err(e)
                     if matches!(e.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Method(m))
-                        if *m.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges) =>
-                {
-                    ()
-                }
+                        if *m.error() == jmap_client::core::error::MethodErrorType::CannotCalculateChanges) => {}
                 Err(e) => return Err(e),
             }
         }

@@ -72,7 +72,7 @@ impl Store {
             out.extend(stmt.query_map([f], |r| self.read_row(r))?.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         if folders.len() > 1 {
-            out.sort_by(|a, b| b.date.cmp(&a.date));
+            out.sort_by_key(|a| std::cmp::Reverse(a.date));
         }
         Ok(out)
     }

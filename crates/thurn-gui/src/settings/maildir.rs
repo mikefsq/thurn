@@ -72,7 +72,6 @@ impl Settings {
                 button.clone(),
                 detail.clone(),
             );
-            let account = key.clone();
             name.set_sensitive(false);
             button.set_sensitive(false);
             s.say("Renaming Maildir…", false);
@@ -82,21 +81,10 @@ impl Settings {
                 })
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Maildir rename was interrupted.")));
-                name.set_sensitive(true);
                 match result {
                     Ok(path) => {
                         if let Some(g) = gui.upgrade() {
-                            if let Ok(cfg) =
-                                thurn_core::config::Config::load_for_setup(&g.paths.config_file)
-                                && let Ok(acct) = cfg.account(&account)
-                                && let Some(current) =
-                                    std::sync::Arc::make_mut(&mut g.cfg.borrow_mut())
-                                        .accounts
-                                        .iter_mut()
-                                        .find(|a| a.name == account)
-                            {
-                                current.maildir_name.clone_from(&acct.maildir_name);
-                            }
+                            g.reload_config().await;
                             g.engine.refresh_maildir_watches();
                         }
                         detail.set_text(&path.to_string_lossy());
@@ -113,6 +101,7 @@ impl Settings {
                         }
                     }
                 }
+                name.set_sensitive(true);
             });
         });
     }
@@ -178,6 +167,7 @@ password="unused"
     btn.emit_clicked();
     wait(|| name.is_sensitive());
     assert_eq!(s.status.text(), "Maildir renamed.");
+    assert_eq!(g.cfg().account("test")?.maildir_name.as_deref(), Some("Saved"));
     assert!(g.store.dir(folder)?.starts_with(paths.mail().join("Saved")));
     let field = |key: &str| {
         s.fields

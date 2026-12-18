@@ -29,22 +29,14 @@ fn filtered_occurrences(objects: &[Object], from: CalendarTime, to: CalendarTime
     let tz = from.zone;
     let mut out = vec![];
     for o in objects {
-        let events: Vec<&Component> = o.ical.children_named("VEVENT").collect();
+        let budget = Budget::new();
         // A subscription feed may contain multiple unrelated series in one object.
-        let mut uids: Vec<String> = vec![];
-        for e in &events {
-            let u = e.text("UID");
-            if !uids.contains(&u) {
-                uids.push(u);
-            }
-        }
-        for uid in uids {
-            let mine: Vec<&Component> = events.iter().filter(|e| e.text("UID") == uid).copied().collect();
+        for mine in by_uid(o) {
             let master = mine.iter().find(|e| e.get("RECURRENCE-ID").is_none()).copied();
             let overrides: Vec<(i64, &Component)> =
                 mine.iter().filter_map(|e| Some((key(when(e.get("RECURRENCE-ID")?)?), *e))).collect();
             if let Some(m) = master && include(o.calendar, m, None) {
-                expand(o, m, &overrides, from, to, tz, &mut out);
+                expand(o, m, &overrides, from, to, tz, &budget, &mut out);
             }
             for (k, e) in &overrides {
                 if !include(o.calendar, e, master) { continue; }
@@ -101,8 +93,11 @@ impl Trigger {
     }
 }
 
+/// Alarms honoured per event. Each one may expand the whole series again.
+const MAX_ALARMS: usize = 16;
+
 fn alarms(e: &Component) -> Vec<Trigger> {
-    e.children_named("VALARM").filter_map(|a| {
+    e.children_named("VALARM").take(MAX_ALARMS).filter_map(|a| {
         let t = a.get("TRIGGER")?;
         if Component::param(t, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE-TIME")) {
             return when(t).map(Trigger::Absolute);
@@ -226,46 +221,47 @@ pub(super) fn occurrence(o: &Object, e: &Component, start: When, len: SignedDura
 
 /// Return each alarm whose trigger falls in (since, now], in the display time zone.
 pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i64>, since: CalendarTime, now: CalendarTime) -> Vec<(Occurrence, CalendarTime)> {
-    let events: Vec<_> = o.ical.children_named("VEVENT").collect();
+    let budget = Budget::new();
     let mut due = Vec::new();
-    for &event in &events {
-        let uid = event.text("UID");
-        let instance = event.get("RECURRENCE-ID").and_then(when_of);
-        let master = if instance.is_some() {
-            events.iter().copied().find(|e| e.get("RECURRENCE-ID").is_none() && e.text("UID") == uid)
-        } else { Some(event) };
-        if !attending(cfg, account, event, master) { continue; }
-        let Some((start, len)) = span(event) else { continue };
-        let mut triggers = alarms(event);
-        if triggers.is_empty() && matches!(start, When::At(..))
-            && let Some(offset) = fallback.filter(|m| *m >= 0).and_then(SignedDuration::try_from_mins) {
-            triggers.push(Trigger::Relative { offset: -offset, from_end: false });
-        }
-        if triggers.is_empty() { continue }
-        let overrides: Vec<_> = events.iter().copied().filter(|e| e.text("UID") == uid)
-            .filter_map(|e| Some((when_of(e.get("RECURRENCE-ID")?)?, e))).collect();
-        for trigger in triggers {
-            let mut candidates = Vec::new();
-            let recurring = event.get("RRULE").is_some() || event.get("RDATE").is_some();
-            if instance.is_some() || !recurring || matches!(trigger, Trigger::Absolute(_)) {
-                // An absolute master alarm belongs to the first slot and fires only once.
-                if recurring && instance.is_none() && (overrides.iter().any(|(k, _)| *k == key(start))
-                    || event.all("EXDATE").flat_map(stamps).any(|w| key(w) == key(start))) { continue }
-                if let Some(mut occ) = occurrence(o, event, start, len, now.zone, recurring || instance.is_some()) {
-                    occ.instance = instance.or_else(|| recurring.then(|| key(start)));
-                    candidates.push(occ);
-                }
-            } else if let Trigger::Relative { offset, from_end } = trigger {
-                // Search for starts that produce this trigger, however far away the event is.
-                let Some(lead) = offset.checked_add(if from_end { len } else { SignedDuration::ZERO }) else { continue };
-                let pad = if from_end && matches!(start, When::Date(_)) { SignedDuration::from_hours(48) } else { SignedDuration::ZERO };
-                let Some(lo) = since.checked_sub(lead).and_then(|t| t.checked_sub(pad)) else { continue };
-                let Some(hi) = now.checked_sub(lead).and_then(|t| t.checked_add(pad + SignedDuration::from_secs(1))) else { continue };
-                expand(o, event, &overrides, lo, hi, now.zone, &mut candidates);
+    for mine in by_uid(o) {
+        for &event in &mine {
+            let instance = event.get("RECURRENCE-ID").and_then(when_of);
+            let master = if instance.is_some() {
+                mine.iter().copied().find(|e| e.get("RECURRENCE-ID").is_none())
+            } else { Some(event) };
+            if !attending(cfg, account, event, master) { continue; }
+            let Some((start, len)) = span(event) else { continue };
+            let mut triggers = alarms(event);
+            if triggers.is_empty() && matches!(start, When::At(..))
+                && let Some(offset) = fallback.filter(|m| *m >= 0).and_then(SignedDuration::try_from_mins) {
+                triggers.push(Trigger::Relative { offset: -offset, from_end: false });
             }
-            for occ in candidates {
-                if let Some(at) = trigger.time(occ.start, occ.end) && since < at && at <= now {
-                    due.push((occ, at));
+            if triggers.is_empty() { continue }
+            let overrides: Vec<_> = mine.iter().copied()
+                .filter_map(|e| Some((when_of(e.get("RECURRENCE-ID")?)?, e))).collect();
+            for trigger in triggers {
+                let mut candidates = Vec::new();
+                let recurring = event.get("RRULE").is_some() || event.get("RDATE").is_some();
+                if instance.is_some() || !recurring || matches!(trigger, Trigger::Absolute(_)) {
+                    // An absolute master alarm belongs to the first slot and fires only once.
+                    if recurring && instance.is_none() && (overrides.iter().any(|(k, _)| *k == key(start))
+                        || event.all("EXDATE").flat_map(stamps).any(|w| key(w) == key(start))) { continue }
+                    if let Some(mut occ) = occurrence(o, event, start, len, now.zone, recurring || instance.is_some()) {
+                        occ.instance = instance.or_else(|| recurring.then(|| key(start)));
+                        candidates.push(occ);
+                    }
+                } else if let Trigger::Relative { offset, from_end } = trigger {
+                    // Search for starts that produce this trigger, however far away the event is.
+                    let Some(lead) = offset.checked_add(if from_end { len } else { SignedDuration::ZERO }) else { continue };
+                    let pad = if from_end && matches!(start, When::Date(_)) { SignedDuration::from_hours(48) } else { SignedDuration::ZERO };
+                    let Some(lo) = since.checked_sub(lead).and_then(|t| t.checked_sub(pad)) else { continue };
+                    let Some(hi) = now.checked_sub(lead).and_then(|t| t.checked_add(pad + SignedDuration::from_secs(1))) else { continue };
+                    expand(o, event, &overrides, lo, hi, now.zone, &budget, &mut candidates);
+                }
+                for occ in candidates {
+                    if let Some(at) = trigger.time(occ.start, occ.end) && since < at && at <= now {
+                        due.push((occ, at));
+                    }
                 }
             }
         }
@@ -273,10 +269,48 @@ pub fn due_reminders(o: &Object, account: &str, cfg: &Config, fallback: Option<i
     due
 }
 
-pub(super) fn expand(o: &Object, m: &Component, overrides: &[(i64, &Component)], from: CalendarTime, to: CalendarTime, tz: Tz, out: &mut Vec<Occurrence>) {
+/// The object's events grouped by UID, in order of first appearance.
+fn by_uid(o: &Object) -> Vec<Vec<&Component>> {
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut groups: Vec<Vec<&Component>> = Vec::new();
+    for e in o.ical.children_named("VEVENT") {
+        let i = *index.entry(e.text("UID")).or_insert_with(|| { groups.push(Vec::new()); groups.len() - 1 });
+        groups[i].push(e);
+    }
+    groups
+}
+
+/// Time allowed for expanding the recurring series of one calendar object. Real
+/// objects take milliseconds. A hostile invitation or feed can hold thousands of
+/// series that each start centuries ago. Once it is spent, each remaining series
+/// shows only its first time, and the calendar stays responsive.
+const EXPANSION_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(super) struct Budget { deadline: std::time::Instant, warned: std::cell::Cell<bool> }
+
+impl Budget {
+    pub(super) fn new() -> Self {
+        Self { deadline: std::time::Instant::now() + EXPANSION_TIME, warned: Default::default() }
+    }
+
+    fn spent(&self, o: &Object) -> bool {
+        let spent = std::time::Instant::now() >= self.deadline;
+        if spent && !self.warned.replace(true) {
+            log::warn!("calendar: stopped expanding the repeating events of {} after {:?}", o.url, EXPANSION_TIME);
+        }
+        spent
+    }
+}
+
+/// RDATE values honoured per event.
+const MAX_RDATES: usize = 10_000;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expand(o: &Object, m: &Component, overrides: &[(i64, &Component)], from: CalendarTime, to: CalendarTime, tz: Tz, budget: &Budget, out: &mut Vec<Occurrence>) {
     let Some((start, len)) = span(m) else { return };
-    let rules: Vec<&Prop> = m.all("RRULE").collect();
-    let rdates: Vec<When> = m.all("RDATE").flat_map(stamps).collect();
+    // RFC 5545 deprecates more than one RRULE. Each one would cost a full expansion.
+    let rules: Vec<&Prop> = if budget.spent(o) { vec![] } else { m.all("RRULE").take(1).collect() };
+    let rdates: Vec<When> = m.all("RDATE").flat_map(stamps).take(MAX_RDATES).collect();
     if rules.is_empty() && rdates.is_empty() {
         let Some(occ) = occurrence(o, m, start, len, tz, false) else { return };
         if occ.start < to && (occ.end > from || occ.start >= from) {

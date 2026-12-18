@@ -351,8 +351,33 @@ thread_local! {
     static GUI: RefCell<Option<Rc<Gui>>> = const { RefCell::new(None) };
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Freedesktop notification servers (KDE, XFCE, dunst, mako) read the body as markup, so a
+/// subject such as `<a href=…>` would become a clickable link. Other backends show plain text,
+/// where escaping would show `&lt;`. Replace the markup characters with look-alikes everywhere,
+/// and drop control, bidi and zero-width characters that reorder or hide text.
+fn notification_text(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '<' => Some('\u{2039}'),
+            '>' => Some('\u{203a}'),
+            '&' => Some('\u{ff06}'),
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => None,
+            c if c.is_control() => Some(' '),
+            c => Some(c),
+        })
+        .collect()
+}
+
 fn notify(app: &gtk::Application, key: &str, title: &str, body: &str, message: Option<i64>) {
+    let (title, body) = (notification_text(title), notification_text(body));
+    #[cfg(target_os = "macos")]
+    macos::notify(app, key, &title, &body, message);
+    #[cfg(not(target_os = "macos"))]
+    send_notification(app, key, &title, &body, message);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn send_notification(app: &gtk::Application, key: &str, title: &str, body: &str, message: Option<i64>) {
     let n = gio::Notification::new(title);
     n.set_body(Some(body));
     if let Some(id) = message {
@@ -363,8 +388,15 @@ fn notify(app: &gtk::Application, key: &str, title: &str, body: &str, message: O
     app.send_notification(Some(key), &n);
 }
 
-#[cfg(target_os = "macos")]
-use macos::notify;
+#[cfg(test)]
+mod notification_tests {
+    #[test]
+    fn notification_text_cannot_form_markup() {
+        let s = super::notification_text("<a href=\"https://x\">Q&A</a>\u{202e}fdp.exe\r\nnext\u{200b}");
+        assert_eq!(s, "\u{2039}a href=\"https://x\"\u{203a}Q\u{ff06}A\u{2039}/a\u{203a}fdp.exe  next");
+        assert!(!s.contains(['<', '>', '&', '\u{202e}', '\r', '\n', '\u{200b}']));
+    }
+}
 
 fn menus(app: &gtk::Application) {
     #[cfg(target_os = "macos")]
@@ -382,7 +414,10 @@ fn build(app: &gtk::Application, screenshot: Option<std::path::PathBuf>, demo: O
 fn main() -> glib::ExitCode { startup::run() }
 
 fn demo_plain() -> bool {
-    cfg!(feature = "dev-shots") && std::env::var_os("THURN_SHOT_PLAIN").is_some()
+    #[cfg(feature = "dev-shots")]
+    { std::env::var_os("THURN_SHOT_PLAIN").is_some() }
+    #[cfg(not(feature = "dev-shots"))]
+    { false }
 }
 
 fn html_enabled() -> bool {
@@ -430,6 +465,90 @@ fn registered_actions_match_the_menu_contract() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires isolated GTK"]
 fn context_menus_enable_expected_actions() -> anyhow::Result<()> {
+    fn menu_items(menu: &gio::MenuModel, indent: &str, items: &mut Vec<String>) {
+        for i in 0..menu.n_items() {
+            let attr = |key| menu.item_attribute_value(i, key, None);
+            let label = attr("label").map(|s| s.str().unwrap().to_owned()).unwrap_or_default();
+            let link = |key| menu.item_link(i, key);
+            if let Some(child) = link("section") {
+                items.push(format!("{indent}[{label}]"));
+                menu_items(&child, &format!("{indent}  "), items);
+            } else if let Some(child) = link("submenu") {
+                items.push(format!("{indent}{label} >"));
+                menu_items(&child, &format!("{indent}  "), items);
+            } else {
+                let action = attr("action").unwrap();
+                let name = gio::Action::print_detailed_name(action.str().unwrap(), attr("target").as_ref());
+                items.push(format!("{indent}{label} | {name}"));
+            }
+        }
+    }
+    const MESSAGE_MENU: &str = r#"[]
+  Reply | win.reply
+  Reply All | win.reply-all
+  Reply to List | win.reply-list
+  Forward | win.forward
+[]
+  Forward as Attachment | win.forward-attached
+  Redirect… | win.redirect
+  Edit as New / Edit Draft | win.edit-new
+Tag >
+  []
+    Important   (1) | win.tag-1
+    Work   (2) | win.tag-2
+    Personal   (3) | win.tag-3
+    To Do   (4) | win.tag-4
+    Later   (5) | win.tag-5
+  []
+    Remove All Tags   (0) | win.tag-0
+[]
+  Mark Unread | win.mark-selection-unread
+[]
+[]
+  Flag >
+    ⚑   Orange | win.flag-color::Orange
+    ⚑   Red | win.flag-color::Red
+    ⚑   Purple | win.flag-color::Purple
+    ⚑   Blue | win.flag-color::Blue
+    ⚑   Yellow | win.flag-color::Yellow
+    ⚑   Green | win.flag-color::Green
+    ⚑   Gray | win.flag-color::Gray
+    []
+      Clear Flag | win.flag-color::clear
+      Toggle Flag | win.toggle-flag
+  Set Priority >
+    ↓   Low | win.set-priority::low
+    !    Normal | win.set-priority::normal
+    !!   High | win.set-priority::high
+    []
+      Use Original Priority | win.set-priority::original
+[]
+  Archive | win.archive
+  Move To… | win.move
+  Copy To… | win.copy
+  Move to Spam | win.junk
+  Delete | win.delete
+[]
+  Create Rule from Message… | clicked.rule-from-message
+  Mute Thread | win.mute
+  Block Sender… | win.block
+[]
+  Open in Browser | win.browser
+  Message Source | win.source
+[]
+  Save As… | win.save-messages
+  Print… | win.print"#;
+    const FOLDER_MENU: &str = r#"[]
+  New Folder… | win.folder-new
+  Rename Folder… | win.folder-rename
+  Delete Folder… | win.folder-delete
+[]
+  Mark Folder Read | win.folder-read
+  Empty Trash… | win.empty-trash
+  Empty Spam… | win.empty-junk
+[]
+[]
+  Subscriptions… | win.subscriptions"#;
     use live::tests::wait;
     let (_app, g, ..) = live::tests::test_mailboxes()?;
     g.window.present();
@@ -448,15 +567,14 @@ fn context_menus_enable_expected_actions() -> anyhow::Result<()> {
         find().unwrap().emit_by_name::<()>("pressed", &[&1i32, &2f64, &2f64]);
         let popup = || local_pim_test::find(view, &|p: &gtk::PopoverMenu| p.is_mapped());
         wait(|| popup().is_some());
-        let mut actions = menus::menu_actions(&popup().unwrap().menu_model().unwrap());
         let expected = if commands.contains(&"reply") {
-            "reply reply-all reply-list forward forward-attached redirect edit-new tag-1 tag-2 tag-3 tag-4 tag-5 tag-0 mark-selection-unread flag-color toggle-flag set-priority archive move copy junk delete clicked.rule-from-message mute block browser source save-messages print"
+            MESSAGE_MENU
         } else {
-            "folder-new folder-rename folder-delete folder-read empty-trash empty-junk subscriptions"
+            FOLDER_MENU
         };
-        actions.dedup();
-        let names: Vec<_> = actions.iter().map(|a| a.strip_prefix("win.").unwrap_or(a)).collect();
-        assert_eq!(names.join(" "), expected);
+        let mut items = Vec::new();
+        menu_items(&popup().unwrap().menu_model().unwrap(), "", &mut items);
+        assert_eq!(items.join("\n"), expected.trim_end());
         for name in commands {
             assert!(g.window.is_action_enabled(name), "disabled {name}");
         }

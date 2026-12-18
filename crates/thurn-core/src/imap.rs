@@ -3,6 +3,7 @@
 
 pub(crate) mod object_ids;
 pub(crate) mod activity;
+mod nesting;
 use std::time::Duration;
 
 use crate::config::{Account, Auth, Security};
@@ -56,18 +57,20 @@ pub async fn connect(acct: &Account, paths: &Paths) -> Result<Connected> {
             Security::Tls => wrap_tls(&im.host, tcp).await?,
             Security::Plain => Box::new(tcp),
             Security::Starttls => {
+                let (tcp, _) = nesting::Nesting::new(tcp);
                 let mut c = Client::new(tcp);
                 c.read_response().await?.ok_or_else(|| anyhow!("no greeting"))?;
                 c.run_command_and_check_ok("STARTTLS", None).await?;
-                wrap_tls(&im.host, c.into_inner()).await?
+                wrap_tls(&im.host, c.into_inner().into_inner()).await?
             }
         };
-        let mut client = Client::new(stream);
+        let (stream, guard) = nesting::Nesting::new(stream);
+        let mut client = Client::new(Box::new(stream) as Box<dyn Io>);
         if im.security != Security::Starttls {
             client.read_response().await?.ok_or_else(|| anyhow!("no greeting from {}", im.host))?;
         }
 
-        authenticate(acct, login, client).await
+        authenticate_guarded(acct, login, client, Some(guard)).await
     }).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IMAP connection timed out"))?
 }
 
@@ -79,7 +82,13 @@ pub(crate) async fn credentials(acct: &Account, paths: &Paths) -> Result<String>
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn authenticate(acct: &Account, login: String, client: Client<Box<dyn Io>>) -> Result<Connected> {
+    authenticate_guarded(acct, login, client, None).await
+}
+
+/// `guard` watches the stream below `client`. COMPRESS moves the watch above decompression.
+async fn authenticate_guarded(acct: &Account, login: String, client: Client<Box<dyn Io>>, guard: Option<nesting::Handle>) -> Result<Connected> {
     let im = acct.imap.as_ref().context("Missing IMAP settings")?;
     let mut session = if acct.oauth_provider().is_some() {
         client.authenticate("XOAUTH2", XOauth2 { user: im.user.clone(), token: login })
@@ -91,7 +100,12 @@ pub(crate) async fn authenticate(acct: &Account, login: String, client: Client<B
     let mut caps = session.capabilities().await?;
     // RFC 4978 compression reduces bandwidth for text-heavy mailboxes.
     if caps.has_str("COMPRESS=DEFLATE") && std::env::var_os("THURN_NO_COMPRESS").is_none() {
-        session = session.compress(|s| Box::new(s) as Box<dyn Io>).await.context("COMPRESS DEFLATE")?;
+        session = session.compress(|s| {
+            if let Some(guard) = &guard {
+                guard.release();
+            }
+            Box::new(nesting::Nesting::new(s).0) as Box<dyn Io>
+        }).await.context("COMPRESS DEFLATE")?;
         caps = session.capabilities().await?;
     }
     Ok(Connected {

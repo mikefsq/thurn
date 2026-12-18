@@ -109,7 +109,7 @@ fn removing_a_mail_account_unmaps_it_from_calendars() {
     let path = dir.join("config.toml");
     let acct = |n: &str| format!("[[account]]\nname = \"{n}\"\n[[account.identity]]\naddress = \"me@{n}.example\"\n[account.imap]\nhost = \"h\"\nuser = \"me\"\n[account.auth]\nmethod = \"password\"\npassword = \"x\"\n");
     let dav = |n: &str, m: &str| format!("[[dav]]\nname = \"{n}\"\nkind = \"caldav\"\nurl = \"https://dav.example/\"\nuser = \"me\"\nmail_accounts = {m}\n");
-    std::fs::write(&path, format!("{}{}{}{}", acct("a"), format!("{}[account.cal]\nmail_accounts = [\"a\"]\n", acct("b")), dav("only", "[\"a\"]"), dav("both", "[\"a\", \"b\"]"))).unwrap();
+    std::fs::write(&path, format!("{}{}[account.cal]\nmail_accounts = [\"a\"]\n{}{}", acct("a"), acct("b"), dav("only", "[\"a\"]"), dav("both", "[\"a\", \"b\"]"))).unwrap();
     let cfg = super::remove(&path, "a").unwrap();
     assert!(cfg.account("b").unwrap().cal.as_ref().unwrap().mail_accounts.is_empty());
     let mapped = |n: &str| cfg.dav.iter().find(|d| d.name == n).unwrap().mail_accounts.clone();

@@ -9,7 +9,7 @@ from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e_lib as lib
-from e2e_lib import Checks, STALWART_IMAP, add_flag, compose, files, find, imap, server_flags
+from e2e_lib import Checks, STALWART_IMAP, add_flag, compose, files, find, imap, server_flags, profile_env
 from test_paths import CACHE, CLI as THURN
 
 HOME = os.path.join(CACHE, "home-jmap")
@@ -67,7 +67,7 @@ check("downloading" not in out, "no re-download after rebuild")
 check("#1234" in thurn("search", "unique-token-1234"), "search works after rebuild")
 
 print("5. live: EventSource push and the Maildir watcher")
-env = dict(os.environ, THURN_HOME=HOME)
+env = profile_env(HOME)
 proc = subprocess.Popen([THURN, "sync"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 time.sleep(3)
 m.append("INBOX", None, imaplib.Time2Internaldate(time.time()),

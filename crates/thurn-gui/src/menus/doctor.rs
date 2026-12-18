@@ -21,10 +21,10 @@ impl Gui {
         let lines: Rc<RefCell<Vec<Line>>> = Default::default();
         let fill = {
             let (list, lines, status, w) = (list.clone(), lines.clone(), status.clone(), Rc::downgrade(self));
-            move || -> usize {
-                let Some(g) = w.upgrade() else { return 0 };
+            move || {
+                let Some(g) = w.upgrade() else { return Vec::new() };
                 list.remove_all();
-                let cfg = thurn_core::config::Config::load(&g.paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
+                let cfg = g.cfg();
                 let plan = thurn_core::accounts::doctor_plan(&cfg);
                 let mut v = vec![];
                 for step in &plan {
@@ -46,11 +46,10 @@ impl Gui {
                 }
                 *lines.borrow_mut() = v;
                 status.set_text(&if plan.is_empty() { "no accounts to check".to_string() } else { format!("{} checks ready", plan.len()) });
-                plan.len()
+                plan
             }
         };
-        let n = fill();
-        start.set_sensitive(n > 0);
+        start.set_sensitive(!fill().is_empty());
         enum Ev {
             Start(usize),
             Done(usize, thurn_core::accounts::Check),
@@ -58,18 +57,18 @@ impl Gui {
         let (w, start2, status2, lines2) = (Rc::downgrade(self), start.clone(), status.clone(), lines.clone());
         start.connect_clicked(move |_| {
             let Some(g) = w.upgrade() else { return };
-            if fill() == 0 {
+            let plan = fill();
+            if plan.is_empty() {
                 return;
             }
             start2.set_sensitive(false);
             start2.set_label("Checking…");
             let paths = g.paths.clone();
-            let cfg = thurn_core::config::Config::load(&paths.config_file).unwrap_or_else(|_| g.cfg().as_ref().clone());
             let (start3, status3, lines3) = (start2.clone(), status2.clone(), lines2.clone());
             let label = status3.clone();
             crate::jobs::run_streaming("doctor", 8, move |tx| {
                 let (mut done, mut bad) = (0, 0);
-                for (i, step) in thurn_core::accounts::doctor_plan(&cfg).iter().enumerate() {
+                for (i, step) in plan.iter().enumerate() {
                     if tx.send_blocking(Ev::Start(i)).is_err() { break; }
                     let c = thurn_core::send::block_on(step.run(&paths));
                     done += 1;

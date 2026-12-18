@@ -60,7 +60,7 @@ impl Gui {
 
     /// Warn at startup about credentials stored unencrypted unless the warning is disabled.
     pub(crate) fn warn_plain_passwords(self: &Rc<Self>) {
-        let cfg = thurn_core::config::Config::load(&self.paths.config_file).unwrap_or_else(|_| self.cfg().as_ref().clone());
+        let cfg = self.cfg();
         let plain = cfg.plain_passwords();
         if plain.is_empty() || !cfg.security.warn_plain_passwords() || (!thurn_core::secrets::enabled() && !crate::demo_plain()) {
             return;

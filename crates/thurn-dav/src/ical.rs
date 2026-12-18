@@ -13,12 +13,18 @@ pub struct Component {
     pub children: Vec<Component>,
 }
 
+/// Deepest nesting accepted. RFC 5545 data needs three levels (VCALENDAR, VEVENT, VALARM);
+/// the margin covers extensions. Deeper input is refused because the tree is dropped,
+/// cloned, compared and written recursively.
+pub const MAX_DEPTH: usize = 8;
+
 /// The first top-level component (normally VCALENDAR).
 pub fn parse(s: &str) -> Option<Component> {
     let mut stack: Vec<Component> = vec![];
     for line in unfold(s) {
         let Some(p) = parse_line(&line) else { continue };
         match p.name.as_str() {
+            "BEGIN" if stack.len() >= MAX_DEPTH => return None,
             "BEGIN" => stack.push(Component { name: p.value.trim().to_ascii_uppercase(), ..Default::default() }),
             "END" => {
                 let done = stack.pop()?;
@@ -135,6 +141,15 @@ mod tests {
     use super::*;
 
     const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTART;TZID=Europe/Berlin:20261203T090000\r\nDTEND;TZID=Europe/Berlin:20261203T100000\r\nSUMMARY:Stand-up\\, daily\r\nRRULE:FREQ=DAILY;COUNT=5\r\nDESCRIPTION:a long description that needs folding because it is longer than seventy-f\r\n ive octets\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn nesting_is_limited() {
+        let nested = |n: usize| format!("{}{}", "BEGIN:X\r\n".repeat(n), "END:X\r\n".repeat(n));
+        assert!(parse(&nested(MAX_DEPTH)).is_some());
+        assert!(parse(&nested(MAX_DEPTH + 1)).is_none());
+        // Deep enough to overflow the stack if the tree were built and dropped.
+        assert!(parse(&nested(200_000)).is_none());
+    }
 
     #[test]
     fn tree_round_trip() {

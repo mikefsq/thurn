@@ -90,7 +90,7 @@ Accounts and keys
   thurn-cli account add [EMAIL] [OPTIONS]  Prompt for missing account details in a terminal
     --name ACCOUNT_LABEL  --display-name SENDER_NAME  --user USER  --provider microsoft|google|fastmail|other
     --incoming imap|jmap|graph  --jmap-url HTTPS_BASE_URL  --auth password|token|oauth
-    --carddav-url URL  --caldav-url URL | --jmap-calendars (experimental)
+    --carddav-url BASE_URL  --caldav-url BASE_URL | --jmap-calendars (experimental)
     --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
     --smtp-host HOST|none  --smtp-port PORT  --smtp-security tls|starttls|plain
     Plain IMAP/SMTP and HTTP are allowed only on loopback addresses.
@@ -601,7 +601,7 @@ fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
         let extra: Vec<i64> = ids.into_iter().filter(|i| !known.contains(i)).collect();
         if !extra.is_empty() {
             rows.extend(store.search_in(query, Some(&scope), Some(&extra), 200)?);
-            rows.sort_by(|a, b| b.date.cmp(&a.date));
+            rows.sort_by_key(|a| std::cmp::Reverse(a.date));
         }
     }
     let names: std::collections::HashMap<i64, String> =

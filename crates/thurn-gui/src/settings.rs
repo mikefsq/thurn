@@ -848,6 +848,7 @@ impl Settings {
                     }
                     match accounts::move_passwords_to_keyring(&s.config_file()) {
                         Ok(moved) => {
+                            s.reload_config();
                             b.set_sensitive(false);
                             s.say(&format!("Stored securely: {}", moved.join(", ")), false);
                         }
@@ -874,7 +875,7 @@ impl Settings {
         let google_password = kind == AcctType::Gmail && matches!(acct.auth, thurn_core::config::Auth::Password { .. });
         Self::account_detail(&g, 1, "Type", kind.label());
         self.field(&g, 2, name, "Color", &["color"], Kind::Color, &cfg.account_color(name));
-        self.field(&g, 3, name, "Trusted server", &["trusted_auth"], Kind::Text, "automatic for Fastmail, Microsoft 365, Gmail");
+        self.field(&g, 3, name, "Trusted server", &["trusted_auth"], Kind::Text, "automatic for Fastmail, Microsoft 365, Gmail; others only if the server strips incoming results");
         if acct.mail_archived {
             Self::account_detail(&g, 4, "Mail", "Archived locally. Add a new account to sync mail again.");
         } else {
@@ -1159,7 +1160,7 @@ impl Settings {
                 self.field(&g, 1, name, "Server", &["dav", "url"], Kind::Text, "automatic (Google)");
                 g.attach(&gtk::Label::builder().label("Then sign in again (Servers tab).").xalign(0.0).css_classes(["dim"]).build(), 1, 2, 1, 1);
             } else {
-                self.field(&g, 1, name, "Server", &["dav", "url"], Kind::Text, "automatic");
+                self.field(&g, 1, name, "Server", &["dav", "url"], Kind::Text, "base URL, e.g. https://cloud.example.org/ (off when empty)");
                 self.field(&g, 2, name, "User", &["dav", "user"], Kind::Text, "mail user");
                 self.field(&g, 3, name, "App password", &["dav", "password"], Kind::Secret, "mail password");
                 self.field(&g, 4, name, "Or a command", &["dav", "password_cmd"], Kind::Text, "pass show dav");
@@ -1184,7 +1185,7 @@ impl Settings {
                 self.field(&g, 1, name, "Server", &["cal", "url"], Kind::Text, "automatic (Google)");
                 g.attach(&gtk::Label::builder().label("Then sign in again (Servers tab).").xalign(0.0).css_classes(["dim"]).build(), 1, 2, 1, 1);
             } else {
-                self.field(&g, 1, name, "Server", &["cal", "url"], Kind::Text, "automatic");
+                self.field(&g, 1, name, "Server", &["cal", "url"], Kind::Text, "base URL, e.g. https://cloud.example.org/ (off when empty)");
                 self.field(&g, 2, name, "User", &["cal", "user"], Kind::Text, "mail user");
                 self.field(&g, 3, name, "App password", &["cal", "password"], Kind::Secret, "mail password");
                 self.field(&g, 4, name, "Or a command", &["cal", "password_cmd"], Kind::Text, "pass show dav");
@@ -1481,6 +1482,7 @@ impl Settings {
             let Some(s) = weak.upgrade() else { return };
             match accounts::add_rule_examples(&s.config_file()) {
                 Ok(Some(first)) => {
+                    s.reload_config();
                     s.rule_select.set(first);
                     s.show_account("");
                     s.say("Examples added. Review a rule, turn it on and save it to apply it to new mail.", false);
@@ -1615,6 +1617,7 @@ impl Settings {
             let Some(s) = w.upgrade() else { return };
             match accounts::set_rules(&s.config_file(), updated) {
                 Ok(_) => {
+                    s.reload_config();
                     s.rule_select.set(select);
                     s.show_account("");
                     s.say("Saved. Rules apply to new mail from the next sync.", false);
@@ -1758,8 +1761,10 @@ impl Settings {
         let (w, r2) = (Rc::downgrade(self), right.clone());
         list.connect_row_selected(move |_, row| {
             let Some(s) = w.upgrade() else { return };
-            if let Err(e) = s.save_signature() {
-                s.say(&format!("Not saved: {e:#}"), true);
+            match s.save_signature() {
+                Ok(true) => s.reload_config(),
+                Ok(false) => {}
+                Err(e) => s.say(&format!("Not saved: {e:#}"), true),
             }
             let Some(sig) = row.and_then(|r| sigs.get(r.index() as usize)) else {
                 r2.set_sensitive(false);
@@ -1872,6 +1877,10 @@ impl Settings {
     fn saved(&self) {
         self.archives.clear();
         self.say("Settings applied.", false);
+        self.reload_config();
+    }
+
+    fn reload_config(&self) {
         if let Some(g) = self.gui.upgrade() {
             glib::spawn_future_local(async move { g.reload_config().await });
         }
@@ -2203,8 +2212,8 @@ impl Settings {
         let fast_auth = gtk::DropDown::from_strings(&["Sign in with Fastmail", "API token"]);
         let generic_auth = gtk::DropDown::from_strings(&["Password", "API token"]);
         let jmap_url = gtk::Entry::builder().placeholder_text("https://mail.example.com").build();
-        let carddav = gtk::Entry::builder().placeholder_text("Optional CardDAV URL").build();
-        let caldav = gtk::Entry::builder().placeholder_text("Optional CalDAV URL").build();
+        let carddav = gtk::Entry::builder().placeholder_text("Optional CardDAV base URL").build();
+        let caldav = gtk::Entry::builder().placeholder_text("Optional CalDAV base URL").build();
         let outgoing = gtk::DropDown::from_strings(&["JMAP submission", "SMTP"]);
         let ms_receive = gtk::DropDown::from_strings(&["Graph", "IMAP"]);
         let ms_send = gtk::DropDown::from_strings(&MICROSOFT_SEND_ROUTES);
@@ -2355,8 +2364,8 @@ impl Settings {
                 let generic_imap = selected() == SetupType::Imap;
                 carddav.set_visible(generic_imap || generic_jmap && !native_contacts.is_active() && enable_contacts.is_active());
                 caldav.set_visible(generic_imap || generic_jmap && !native_cal.is_active() && enable_calendars.is_active());
-                carddav.set_placeholder_text(Some(if generic_jmap { "CardDAV server URL" } else { "Optional CardDAV URL" }));
-                caldav.set_placeholder_text(Some(if generic_jmap { "CalDAV server URL" } else { "Optional CalDAV URL" }));
+                carddav.set_placeholder_text(Some(if generic_jmap { "CardDAV base URL" } else { "Optional CardDAV base URL" }));
+                caldav.set_placeholder_text(Some(if generic_jmap { "CalDAV base URL" } else { "Optional CalDAV base URL" }));
                 outgoing_label.set_visible(jmap);
                 outgoing.set_visible(jmap);
                 outgoing.set_sensitive(!token);
@@ -2703,7 +2712,7 @@ impl Settings {
         let caldav = kind == thurn_dav::Kind::Calendars;
         let name = gtk::Entry::builder().placeholder_text(if caldav { "e.g. Home calendars" } else { "e.g. Home contacts" }).hexpand(true).build();
         let provider = gtk::DropDown::from_strings(&["Other (enter the server)", "Fastmail"]);
-        let url = gtk::Entry::builder().placeholder_text("https://dav.example.org/").build();
+        let url = gtk::Entry::builder().placeholder_text("base URL, e.g. https://cloud.example.org/").build();
         let user = gtk::Entry::builder().placeholder_text("you@example.org").build();
         let password = gtk::PasswordEntry::builder().show_peek_icon(true).placeholder_text("app password").build();
         let rows: [(&str, gtk::Widget); 5] = [
@@ -2980,6 +2989,7 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     save.emit_clicked();
     let saved = s.on_disk_config().unwrap().rules;
     assert_eq!(saved.len(), 2);
+    wait(|| gui.cfg().rules == saved);
     assert_eq!(saved[0], first[0]);
     assert_eq!(saved[1].account.as_deref(), Some("second"));
     assert_eq!(saved[1].when, r#"from-address:"sender@example.org""#);
@@ -2988,6 +2998,7 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     examples();
     let all = s.on_disk_config().unwrap().rules;
     assert!(all.starts_with(&saved) && all.len() > saved.len());
+    wait(|| gui.cfg().rules == all);
     examples();
     assert_eq!(s.on_disk_config().unwrap().rules, all);
     s.window.close();

@@ -39,7 +39,7 @@ pub async fn propose(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, ui
     let new = format!("{} – {}", Tz::LOCAL.display(start).strftime("%a %-d %b %Y %H:%M"), Tz::LOCAL.display(end).strftime("%H:%M (%Z)"));
     let what = if instance.is_some() { "one time of this event" } else { "this event" };
     let text = format!("{who} proposes a new time for {what}:\n\n{}\nNow: {}\nProposed: {new}\n{}", inv.summary, when_text(&inv), comment_text(comment));
-    let built = build(cfg, &account, &me, &[organizer.addr()], &format!("New time proposed: {}", inv.summary), &text, &out.to_string(), "COUNTER")?;
+    let built = build(cfg, &account, &me, &[organizer.addr()], &format!("New time proposed: {}", inv.summary), &text, &out)?;
     send_logged(cfg, paths, &account, &built, "COUNTER", &inv, instance.unwrap_or(0), format!("Now: {}\nProposed: {new}{}", when_text(&inv), said(comment))).await?;
     Ok(format!("new time proposed to {} from {}", organizer.email, me.email))
 }
@@ -73,10 +73,15 @@ fn proposed(inv: &Invite) -> Result<(Prop, Prop)> {
     Ok((start, end))
 }
 
-/// Who proposed a COUNTER (its attendee), and their comment.
+/// Who proposed a COUNTER (the attendee who confirmably sent it, else its first attendee),
+/// and their comment.
 pub fn proposer(inv: &Invite) -> Option<(Person, String)> {
     let ev = inv.ical.children_named("VEVENT").next()?;
-    Some((inv.attendees.first()?.clone(), ev.text("COMMENT")))
+    let who = match inv.verified_sender() {
+        Some(sender) => inv.attendees.iter().find(|p| p.email.eq_ignore_ascii_case(sender)),
+        None => inv.attendees.first(),
+    };
+    Some((who?.clone(), ev.text("COMMENT")))
 }
 
 /// Find the event named in the counterproposal and require a local organizer identity.
@@ -85,6 +90,8 @@ fn countered(cfg: &Config, paths: &Paths, inv: &Invite, calendar: i64) -> Result
     if crate::graph_calendar::is_graph(&c) && crate::graph_calendar::exchange_meeting(&o) {
         bail!("Microsoft 365 handles proposals for its meetings (answer it in Outlook on the web)");
     }
+    let (_, source) = inv.evidence()?;
+    agreement(cfg, &o, inv, source)?;
     let master = o.ical.master(None).context("no event")?;
     let (account, me) = identity_of(cfg, master).context("this event doesn't say which of your addresses it's from")?;
     if !master.get("ORGANIZER").is_some_and(|p| Person::of(p).email.eq_ignore_ascii_case(&me.email)) {
@@ -123,7 +130,7 @@ pub async fn accept_counter(cfg: &Config, paths: &Paths, inv: &Invite, calendar:
     if !crate::graph_calendar::is_graph(&c) {
         calendar::put_back(&cfg.pim_account(&c.account)?, paths, &c, &o, root.clone()).await?;
     }
-    let sent = send_invitations(cfg, paths, &c, &o, &root, &inv.uid, "REQUEST", &[]).await?;
+    let sent = send_invitations(cfg, paths, &c, &o, &root, &inv.uid, "REQUEST").await?;
     Ok(format!("moved to the proposed time; {sent}"))
 }
 
@@ -145,7 +152,7 @@ pub async fn decline_counter(cfg: &Config, paths: &Paths, inv: &Invite, calendar
     let out = itip("DECLINECOUNTER", &o.ical, vec![e]);
     let ev = parse(&o.ical.to_string()).context("bad event")?;
     let text = format!("{} keeps the time of this event:\n\n{}\n{}\n{}", me.name.clone().unwrap_or(me.email.clone()), ev.summary, when_text(&ev), comment_text(comment));
-    let built = build(cfg, &account, &me, &[who.addr()], &format!("New time declined: {}", ev.summary), &text, &out.to_string(), "DECLINECOUNTER")?;
+    let built = build(cfg, &account, &me, &[who.addr()], &format!("New time declined: {}", ev.summary), &text, &out)?;
     send_logged(cfg, paths, &account, &built, "DECLINECOUNTER", &ev, k.unwrap_or(0), format!("Kept: {}{}", when_text(&ev), said(comment))).await?;
     Ok(format!("proposal declined; {} told from {}", who.email, me.email))
 }
@@ -195,7 +202,7 @@ pub async fn delegate(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, t
     let inv = parse(&root.to_string()).context("bad event")?;
     let who = me.name.clone().unwrap_or_else(|| me.email.clone());
     let text = format!("{who} has passed this invitation on to you (from {}):\n\n{}\n{}\n{}\n{}", organizer.addr(), inv.summary, when_text(&inv), inv.location, comment_text(comment));
-    let built = build(cfg, &account, &me, std::slice::from_ref(to), &format!("Invitation: {} @ {}", inv.summary, when_text(&inv)), &text, &out.to_string(), "REQUEST")?;
+    let built = build(cfg, &account, &me, std::slice::from_ref(to), &format!("Invitation: {} @ {}", inv.summary, when_text(&inv)), &text, &out)?;
     send_logged(cfg, paths, &account, &built, "REQUEST", &inv, 0, format!("Passed on to {} (from {}){}", to.email, organizer.email, said(comment))).await?;
     Ok(format!("passed on to {}; {} told from {}", to.email, organizer.email, me.email))
 }

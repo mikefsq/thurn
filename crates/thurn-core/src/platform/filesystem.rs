@@ -115,52 +115,6 @@ pub(crate) fn publish_new(dir: &Path, path: &Path, data: &[u8]) -> io::Result<()
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_preserves_volume_and_high_bits() {
-        let id = FileId {
-            volume: 1,
-            node: 2,
-            upper: 3,
-        };
-        assert_ne!(
-            id.windows_bytes(),
-            FileId { upper: 4, ..id }.windows_bytes()
-        );
-        assert_ne!(
-            id.windows_bytes(),
-            FileId { volume: 4, ..id }.windows_bytes()
-        );
-        assert!(RecordedId::capture(id).matches(id));
-        assert!(
-            !RecordedId {
-                inode: 0,
-                identity: None
-            }
-            .matches(id)
-        );
-    }
-
-    #[test]
-    fn exclusive_publication_keeps_existing_data_and_requires_staging() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("file");
-        assert!(publish_new(&dir.path().join("missing"), &path, b"new").is_err());
-        assert!(!path.exists());
-        publish_new(dir.path(), &path, b"original")?;
-        assert_eq!(
-            publish_new(dir.path(), &path, b"other").unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(fs::read(&path)?, b"original");
-        assert_eq!(dir.path().read_dir()?.count(), 1);
-        Ok(())
-    }
-}
-
 #[cfg(all(test, unix))]
 pub(crate) use std::os::unix::fs::symlink as test_link_dir;
 #[cfg(all(test, windows))]
@@ -246,4 +200,50 @@ pub(crate) fn portable_name(s: String) -> String {
         s
     };
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_preserves_volume_and_high_bits() {
+        let id = FileId {
+            volume: 1,
+            node: 2,
+            upper: 3,
+        };
+        assert_ne!(
+            id.windows_bytes(),
+            FileId { upper: 4, ..id }.windows_bytes()
+        );
+        assert_ne!(
+            id.windows_bytes(),
+            FileId { volume: 4, ..id }.windows_bytes()
+        );
+        assert!(RecordedId::capture(id).matches(id));
+        assert!(
+            !RecordedId {
+                inode: 0,
+                identity: None
+            }
+            .matches(id)
+        );
+    }
+
+    #[test]
+    fn exclusive_publication_keeps_existing_data_and_requires_staging() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file");
+        assert!(publish_new(&dir.path().join("missing"), &path, b"new").is_err());
+        assert!(!path.exists());
+        publish_new(dir.path(), &path, b"original")?;
+        assert_eq!(
+            publish_new(dir.path(), &path, b"other").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path)?, b"original");
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        Ok(())
+    }
 }

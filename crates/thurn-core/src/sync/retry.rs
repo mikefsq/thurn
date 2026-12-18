@@ -101,15 +101,15 @@ fn interrupted(error: &anyhow::Error) -> bool {
     if error.is::<super::network::NetworkChanged>() {
         return true;
     }
-    if let Some(jmap_client::Error::Transport(req)) = error.downcast_ref::<jmap_client::Error>() {
-        if req.is_body() || req.is_timeout() {
-            return true;
-        }
+    if matches!(error.downcast_ref::<jmap_client::Error>(),
+        Some(jmap_client::Error::Transport(req)) if req.is_body() || req.is_timeout())
+    {
+        return true;
     }
     error.chain().any(|cause| {
-        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            if matches!(
-                io.kind(),
+        if matches!(
+            cause.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(
                 ErrorKind::TimedOut
                     | ErrorKind::NetworkUnreachable
                     | ErrorKind::HostUnreachable
@@ -118,14 +118,9 @@ fn interrupted(error: &anyhow::Error) -> bool {
                     | ErrorKind::ConnectionAborted
                     | ErrorKind::NotConnected
                     | ErrorKind::BrokenPipe
-            ) {
-                return true;
-            }
-        }
-        if let Some(req) = cause.downcast_ref::<reqwest::Error>() {
-            if req.is_timeout() {
-                return true;
-            }
+            )
+        ) || cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout) {
+            return true;
         }
         let message = cause.to_string().to_ascii_lowercase();
         [

@@ -173,21 +173,18 @@ impl Store {
                 }),
                 None => e.uid().and_then(|u| no_msgid.remove(&u)),
             };
-            match found {
-                Some((id, uid, flags)) => {
-                    let to = e.with_uid(uid).with_flags(flags);
-                    maildir::rename(&dir, &e, &to)?;
-                    // Partial downloads retain placeholders for deferred attachments.
-                    let partial = crate::partial::has_placeholder(&raw);
-                    self.db.execute(
-                        "UPDATE messages SET file = ?2, sha256 = iif(?4, NULL, ?3), partial_sha256 = iif(?4, ?3, NULL), body_state = iif(?4, 3, 1) WHERE id = ?1",
-                        params![id, to.rel(), sha_hex(&raw), partial],
-                    )?;
-                    self.index_body(id, &raw)?;
-                    self.db.execute("DELETE FROM pending WHERE folder_id = ?1 AND file = ?2 AND uploaded = 0 AND moved_from IS NULL", params![folder, e.rel()])?;
-                    linked += 1;
-                }
-                None => {}
+            if let Some((id, uid, flags)) = found {
+                let to = e.with_uid(uid).with_flags(flags);
+                maildir::rename(&dir, &e, &to)?;
+                // Partial downloads retain placeholders for deferred attachments.
+                let partial = crate::partial::has_placeholder(&raw);
+                self.db.execute(
+                    "UPDATE messages SET file = ?2, sha256 = iif(?4, NULL, ?3), partial_sha256 = iif(?4, ?3, NULL), body_state = iif(?4, 3, 1) WHERE id = ?1",
+                    params![id, to.rel(), sha_hex(&raw), partial],
+                )?;
+                self.index_body(id, &raw)?;
+                self.db.execute("DELETE FROM pending WHERE folder_id = ?1 AND file = ?2 AND uploaded = 0 AND moved_from IS NULL", params![folder, e.rel()])?;
+                linked += 1;
             }
         }
         Ok(linked)
@@ -271,14 +268,19 @@ pub fn parse_header(uid: u32, raw: &[u8], internal_date: Option<i64>, size: u32,
     }
 }
 
-#[test]
-fn draft_schedule_reads_bounded_header() -> Result<()> {
-    let (dir, store, _) = test_util::followup_store()?;
-    let path = dir.path().join("draft");
-    std::fs::write(&path, vec![b'x'; 1024*1024])?;
-    assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
-    std::fs::write(&path, b"X-Thurn-Send-At: 100\r\n\r\nBody")?;
-    assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
-    assert_eq!(store.draft_schedule_for_file(&path, Some("new".into())), Some(DraftSchedule::NeedsReview));
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_schedule_reads_bounded_header() -> Result<()> {
+        let (dir, store, _) = test_util::followup_store()?;
+        let path = dir.path().join("draft");
+        std::fs::write(&path, vec![b'x'; 1024 * 1024])?;
+        assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
+        std::fs::write(&path, b"X-Thurn-Send-At: 100\r\n\r\nBody")?;
+        assert_eq!(store.draft_schedule_for_file(&path, Some("bad".into())), None);
+        assert_eq!(store.draft_schedule_for_file(&path, Some("new".into())), Some(DraftSchedule::NeedsReview));
+        Ok(())
+    }
 }

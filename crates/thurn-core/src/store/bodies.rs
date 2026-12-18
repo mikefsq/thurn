@@ -9,7 +9,7 @@ impl Store {
             concat!("SELECT count(*) FROM messages m WHERE ", body_window!(missing))
         };
         let mut stmt = self.db.prepare_cached(sql)?;
-        let values = [folder, since.unwrap_or(i64::MIN), max_size as i64, MAX_BODY_ATTEMPTS as i64];
+        let values = [folder, since.unwrap_or(i64::MIN), max_size as i64, MAX_BODY_ATTEMPTS];
         let count = stmt.parameter_count();
         Ok(stmt.query_row(rusqlite::params_from_iter(&values[..count]), |r| r.get::<_, i64>(0))?.try_into()?)
     }
@@ -24,7 +24,7 @@ impl Store {
                 " AND (r.retry_at IS NULL OR r.retry_at<=unixepoch()) ORDER BY m.received DESC LIMIT ?4")
         };
         let mut stmt = self.db.prepare_cached(sql)?;
-        let values = [folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64, MAX_BODY_ATTEMPTS as i64];
+        let values = [folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64, MAX_BODY_ATTEMPTS];
         let count = stmt.parameter_count();
         Ok(stmt.query_map(rusqlite::params_from_iter(&values[..count]),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)

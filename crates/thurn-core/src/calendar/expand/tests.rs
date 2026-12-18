@@ -167,3 +167,32 @@ method = "password"
         }
         assert_eq!(due(start + SignedDuration::from_hours(24 * 3) + SignedDuration::from_mins(50)).len(), 1);
     }
+
+/// A hostile invitation or feed cannot stall the calendar.
+#[test]
+fn hostile_objects_expand_in_bounded_time() {
+    let event = |uid: &str, extra: &str| format!("BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:00010101T090000Z\r\nDTEND:00010101T100000Z\r\n{extra}END:VEVENT\r\n");
+    let wrap = |events: String| obj(&format!("BEGIN:VCALENDAR\r\n{events}END:VCALENDAR\r\n"));
+    // Thousands of RRULEs on one event count as its first.
+    let many_rules = wrap(event("r", &"RRULE:FREQ=DAILY\r\n".repeat(2000)));
+    let one_rule = wrap(event("r", "RRULE:FREQ=DAILY\r\n"));
+    let started = std::time::Instant::now();
+    let found = occurrences(&[many_rules], day(2026, 12, 1), day(2026, 12, 8));
+    assert_eq!(found.len(), occurrences(&[one_rule], day(2026, 12, 1), day(2026, 12, 8)).len());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    // Grouping 50,000 events by UID is linear.
+    let started = std::time::Instant::now();
+    let flat = wrap((0..50_000).map(|i| format!("BEGIN:VEVENT\r\nUID:e{i}\r\nDTSTART:20261202T090000Z\r\nEND:VEVENT\r\n")).collect());
+    assert_eq!(occurrences(&[flat], day(2026, 12, 1), day(2026, 12, 8)).len(), 50_000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    // Many series that start centuries ago stop expanding once the object's time is spent,
+    // and still show their first time.
+    let started = std::time::Instant::now();
+    let series = wrap((0..400).map(|i| event(&format!("s{i}"), "RRULE:FREQ=DAILY;BYHOUR=1,2,3,4,5,6,7,8,9,10,11,12\r\n")).collect());
+    let found = occurrences(&[series], day(1, 1, 1), day(2026, 12, 8));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!((0..400).all(|i| found.iter().any(|o| o.uid == format!("s{i}"))));
+    // Alarms beyond the limit are ignored, so reminders cannot multiply the work.
+    let alarms = "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\nEND:VALARM\r\n".repeat(5000);
+    assert_eq!(super::alarms(&wrap(event("a", &alarms)).ical.children[0]).len(), super::MAX_ALARMS);
+}

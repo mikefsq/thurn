@@ -126,6 +126,9 @@ fn summary(d: &Draft) {
     for a in &d.attachments {
         println!("  Attach:  {}", a.display());
     }
+    for a in &d.unresolved {
+        println!("  Missing: {} (listed by the saved draft; attach it again or remove it)", a.display());
+    }
     for c in &d.carried {
         println!("  Attach:  {} (from the original, {} KB)", c.name, c.data.len().div_ceil(1024));
     }

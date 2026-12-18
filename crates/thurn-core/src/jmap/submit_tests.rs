@@ -196,7 +196,8 @@ async fn permanent_staging_errors_are_refused_with_an_action() {
     fn list(l: serde_json::Value) -> serde_json::Value {
         serde_json::json!({"accountId": "a", "state": "s", "list": l, "notFound": []})
     }
-    let cases: [(fn(&str) -> std::result::Result<serde_json::Value, &'static str>, Option<&str>); 4] = [
+    type Reply = fn(&str) -> std::result::Result<serde_json::Value, &'static str>;
+    let cases: [(Reply, Option<&str>); 4] = [
         (
             |m| match m {
                 "Identity/set" => Err("forbidden"),

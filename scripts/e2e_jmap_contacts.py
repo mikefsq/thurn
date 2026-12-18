@@ -1,13 +1,12 @@
 """Exercise native contacts through the CLI with a local JMAP server."""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e_lib import QuietHandler, serve
+from e2e_lib import QuietHandler, serve, profile_env
 from test_paths import CLI
 
 CORE = "urn:ietf:params:jmap:core"
@@ -106,7 +105,7 @@ token = "fixture"
 
     def contacts(*args, success=True):
         result = subprocess.run([CLI, 'contacts', *args], capture_output=True, text=True,
-                                env=dict(os.environ, THURN_HOME=home, EDITOR=str(editor), VISUAL=str(editor)),
+                                env=profile_env(home, EDITOR=str(editor), VISUAL=str(editor)),
                                 stdin=subprocess.DEVNULL, timeout=15)
         assert (result.returncode == 0) == success, result.stdout + result.stderr
         return result.stdout + result.stderr

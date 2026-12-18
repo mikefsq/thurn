@@ -106,12 +106,13 @@ fn preview_distinguishes_saved_copies_and_never_overwrites_a_late_arrival() -> R
     let (cal, obj) = targets.iter().find(|(c, _)| c.id == id).unwrap();
     let obj = obj.as_ref().unwrap();
     assert_eq!(saved_occurrence(&inv, obj, Tz::UTC).unwrap().summary, "Saved title");
-    assert!(!can_update(&inv, cal, obj));
+    assert!(!can_update(&cfg, &inv, cal, obj));
     let me = Addr { name: None, email: "me@a.example".into() };
     let err = crate::send::block_on(save_from_preview(&cfg, &paths, &inv, "a", &me, cal, None)).unwrap_err();
     assert!(err.to_string().contains("calendar changed"));
     let newer = parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:1")).unwrap();
-    assert!(can_update(&newer, cal, obj));
+    assert!(!can_update(&cfg, &newer, cal, obj), "newer, but not from a confirmed message");
+    assert!(update_refused(&cfg, &newer, cal, obj).is_some());
     Ok(())
 }
 
@@ -196,6 +197,8 @@ fn room_change_keeps_local_reminders_and_reply_omits_them() -> Result<()> {
     let apply = |root: &Component| -> Result<Component> {
         let mut inv = parse(&root.to_string()).unwrap();
         inv.receiving_account = "a".into();
+        // As if read from the organizer's confirmed message.
+        inv.checked = Some(Ok((0, Source { account: "a".into(), sender: "alice@example.com".into() })));
         let me = Addr { email: "me@a.example".into(), name: None };
         crate::send::block_on(accept_into(&cfg, &paths, &inv, "a", &me, &cal, None, ""))?;
         Ok(selected_event(&cfg, &store, &inv, cal.id)?.0.ical)

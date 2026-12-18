@@ -177,6 +177,20 @@ impl Link {
         Ok(self.c.session.uid_fetch(set, query).await?.try_collect().await?)
     }
 
+    /// Fetch message content, keeping at most `limit` bytes. The server chose the sizes that
+    /// planned the batch, so a server that sends far more is refused. The rest of its reply is
+    /// still read, and discarded, so the connection stays usable.
+    pub(super) async fn uid_fetch_limited(&mut self, set: &str, query: &str, limit: u64) -> Result<Vec<Fetch>> {
+        let mut responses = self.c.session.uid_fetch(set, query).await?;
+        let (mut out, mut total) = (Vec::new(), 0u64);
+        while let Some(f) = responses.try_next().await? {
+            total += [f.header(), f.body(), f.text()].into_iter().flatten().map(|b| b.len() as u64).sum::<u64>();
+            if total <= limit { out.push(f); }
+        }
+        anyhow::ensure!(total <= limit, "The IMAP server sent {} MiB for messages it listed as {} MiB", total >> 20, limit >> 20);
+        Ok(out)
+    }
+
     // The streaming uid_store/uid_expunge adapters discard tagged NO and BAD.
     // A drained stream therefore cannot acknowledge an edit.
     pub(super) async fn store_op(&mut self, set: &str, op: &str, flags: &str) -> Result<()> {

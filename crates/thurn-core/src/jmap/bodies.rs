@@ -1,6 +1,8 @@
 use super::*;
 
 const BLOB_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Largest message downloaded into memory. Providers refuse mail far smaller than this.
+const MAX_BLOB: usize = 512 << 20;
 
 /// Reuse the HTTP client across blob downloads to avoid a TLS handshake per message.
 #[derive(Clone)]
@@ -51,7 +53,8 @@ impl Downloader {
             }
             if resp.status() == reqwest::StatusCode::BAD_REQUEST && attempt < 7 {
                 // Back off when JMAP reports a concurrency or request limit.
-                let body = resp.text().await.context("Reading JMAP download error response")?;
+                let body = thurn_dav::read_limited(resp, 1 << 20).await.context("Reading JMAP download error response")?;
+                let body = String::from_utf8_lossy(&body);
                 if body.contains("error:limit") {
                     sleep(wait).await;
                     wait = (wait * 2).min(Duration::from_secs(60));
@@ -74,6 +77,7 @@ impl Downloader {
             })? {
                 if !chunk.is_empty() {
                     last_progress = Instant::now();
+                    anyhow::ensure!(body.len() + chunk.len() <= MAX_BLOB, "The message is larger than {} MiB", MAX_BLOB >> 20);
                     body.extend_from_slice(&chunk);
                 }
             }

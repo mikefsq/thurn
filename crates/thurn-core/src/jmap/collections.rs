@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+/// Largest listing of contacts or calendar events kept in memory.
+const MAX_OBJECTS: usize = 500_000;
+
 pub(crate) struct CollectionApi {
     capability: &'static str,
     pub(crate) client: super::Client,
@@ -158,6 +161,8 @@ impl CollectionApi {
                 query["position"].as_u64() == Some(objects.len() as u64),
                 "Unexpected query position"
             );
+            ensure!(seen.len() + ids.len() <= MAX_OBJECTS,
+                "The server lists more than {MAX_OBJECTS} {kind} objects; stopped listing them");
             let mut pending = HashSet::new();
             for id in ids {
                 let id = id.as_str().context("Invalid object ID")?;

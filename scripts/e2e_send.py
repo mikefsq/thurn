@@ -7,7 +7,7 @@ import imaplib, os, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import Checks, compose, imap, mailpit, search
+from e2e_lib import Checks, compose, imap, mailpit, search, profile_env
 from test_paths import CACHE, CLI as THURN
 
 HOME = os.path.join(CACHE, "home")
@@ -36,7 +36,7 @@ tmp = Path(HOME, "data", "tmp")
 drafts = set(tmp.glob("draft-*"))
 failed = subprocess.run(
     [THURN, "compose"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
-    env=dict(os.environ, THURN_HOME=HOME, VISUAL="""sh -c 'echo recovery >> "$1"; exit 3' sh"""),
+    env=profile_env(HOME, VISUAL="""sh -c 'echo recovery >> "$1"; exit 3' sh"""),
 )
 saved = set(tmp.glob("draft-*")) - drafts
 # The CLI appends the editor's exit status after the retained path.
@@ -135,7 +135,7 @@ c.append('"Drafts"', "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()),
          (f"From: test@example.com\r\nTo: due@x.example\r\nSubject: foreign-e2e\r\nMessage-ID: <foreign{due}@example.com>\r\n"
           f"X-Thurn-Send-At: {due}\r\nX-Thurn-Security: none\r\n\r\nit is time\r\n").encode())
 sync()
-env = dict(os.environ, THURN_HOME=HOME)
+env = profile_env(HOME)
 workers = [subprocess.Popen([THURN, "sync"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(2)]
 sent = None
 try:

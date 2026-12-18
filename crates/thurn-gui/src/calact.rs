@@ -244,7 +244,7 @@ impl CalActivity {
                 d.append(&line("Waiting", &format!("{} from {}", act::method_name(&i.inv.method), act::from_of(&i.inv))));
                 d.append(&line("Arrived", &when(i.at)));
                 if let Some((_, account, folder)) = &i.message {
-                    d.append(&line("Message", &format!("{} · {folder}", g.account_label(&account))));
+                    d.append(&line("Message", &format!("{} · {folder}", g.account_label(account))));
                 }
                 changes_box(d, &i.changes);
                 if !i.warnings.is_empty() {

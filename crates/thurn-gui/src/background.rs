@@ -226,12 +226,10 @@ impl Gui {
                 return;
             }
         }
-        if self.restart_requested.replace(false) {
-            if let Err(e) = self.launch_replacement() {
-                self.window.present();
-                self.set_status(&format!("Could not restart: {e}"), true);
-                return;
-            }
+        if self.restart_requested.replace(false) && let Err(e) = self.launch_replacement() {
+            self.window.present();
+            self.set_status(&format!("Could not restart: {e}"), true);
+            return;
         }
         self.quitting.set(true);
         self.cancel_scan();

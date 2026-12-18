@@ -54,8 +54,8 @@ pub async fn sync_subscriptions(cfg: &Config, paths: &Paths, force: bool) -> Res
             Ok(r) if r.status() == reqwest::StatusCode::NOT_MODIFIED => store.set_calendar_state(id, &etag, &now.to_string())?,
             Ok(r) if r.status().is_success() => {
                 let tag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                let body = match r.text().await {
-                    Ok(body) => body,
+                let body = match thurn_dav::read_limited(r, thurn_dav::MAX_RESPONSE).await {
+                    Ok(body) => String::from_utf8_lossy(&body).into_owned(),
                     Err(e) => { errors.push(format!("{}: {e}", s.name)); continue; }
                 };
                 if ical::parse(&body).is_none() {

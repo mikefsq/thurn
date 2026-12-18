@@ -9,7 +9,7 @@ impl MessageList {
                 let o = compare(key, a, b, &names);
                 if asc { o } else { o.reverse() }
             }),
-            None => v.sort_by(|a, b| b.date.cmp(&a.date)),
+            None => v.sort_by_key(|a| std::cmp::Reverse(a.date)),
         });
     }
 

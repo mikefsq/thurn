@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(plan.deliveries.len(), 1);
         // This write would fail immediately if comparison held the writer lock.
         other.set_state("a", "test", Some("changed"))?;
-        let err = store.apply_scan("a", plan).err().expect("stale WAL snapshot");
+        let err = store.apply_scan("a", plan).expect_err("stale WAL snapshot");
         assert_eq!(err.downcast_ref::<rusqlite::Error>().unwrap().sqlite_error_code(),
                    Some(rusqlite::ErrorCode::DatabaseBusy));
         tx.rollback()?;
@@ -784,7 +784,7 @@ mod tests {
         let plan = store.prepare_scan("a")?;
         fs::rename(dir.join("cur"), dir.join("old"))?;
         fs::create_dir(dir.join("cur"))?;
-        let err = store.apply_scan("a", plan).err().expect("replacement directory");
+        let err = store.apply_scan("a", plan).expect_err("replacement directory");
         assert!(err.is::<Changed>());
         tx.rollback()?;
         store.scan("a")?;

@@ -15,17 +15,20 @@ pub async fn client(acct: &Account, paths: &Paths, kind: Kind) -> Result<Client>
 
 fn dav_base(acct: &Account, dav: &crate::config::Dav, kind: Kind) -> Result<String> {
     let user = dav.user.clone().unwrap_or_else(|| acct.user().to_string());
-    let email = acct.identities.first().map(|i| i.address.clone()).unwrap_or_else(|| user.clone());
     match &dav.url {
         Some(u) => Ok(u.clone()),
         None if matches!(acct.auth, Auth::Oauth2 { provider: crate::config::Provider::Google, .. }) =>
             Ok(thurn_dav::google_url(&user, kind)),
         None if acct.fastmail_server() => thurn_dav::preset("fastmail.com", kind).context("Fastmail DAV preset missing"),
-        None => thurn_dav::preset(&email, kind)
-            .or_else(|| thurn_dav::preset(&user, kind))
-            .or_else(|| email.rsplit_once('@').map(|(_, d)| format!("https://{d}/")))
-            .with_context(|| format!("account {}: set the server address", acct.name)),
+        // Never guess a server from the address: the credential would go to whatever answers there.
+        None => bail!("{}: enter the {} server address in Account Settings", acct.name,
+            if kind == Kind::Contacts { "CardDAV" } else { "CalDAV" }),
     }
+}
+
+/// A configured service that is switched on.
+fn active(dav: &Option<crate::config::Dav>) -> Option<&crate::config::Dav> {
+    dav.as_ref().filter(|d| d.enabled != Some(false))
 }
 
 fn service_scope(acct: &Account, dav: &crate::config::Dav, kind: Kind) -> Result<thurn_dav::AllowedOrigins> {
@@ -34,14 +37,14 @@ fn service_scope(acct: &Account, dav: &crate::config::Dav, kind: Kind) -> Result
 }
 
 fn shared_dav_origin(acct: &Account) -> Result<bool> {
-    let (Some(contacts), Some(calendar)) = (&acct.dav, &acct.cal) else { return Ok(false) };
+    let (Some(contacts), Some(calendar)) = (active(&acct.dav), active(&acct.cal)) else { return Ok(false) };
     Ok(thurn_dav::server_url(&dav_base(acct, contacts, Kind::Contacts)?)?.origin()
         == thurn_dav::server_url(&dav_base(acct, calendar, Kind::Calendars)?)?.origin())
 }
 
 /// A shared password can become two independent passwords only if neither gains access to another origin.
 pub(crate) fn identical_dav_scopes(acct: &Account) -> Result<bool> {
-    let (Some(contacts), Some(calendar)) = (&acct.dav, &acct.cal) else { return Ok(false) };
+    let (Some(contacts), Some(calendar)) = (active(&acct.dav), active(&acct.cal)) else { return Ok(false) };
     Ok(shared_dav_origin(acct)? && service_scope(acct, contacts, Kind::Contacts)? == service_scope(acct, calendar, Kind::Calendars)?)
 }
 
@@ -54,7 +57,7 @@ pub(crate) fn select_password(acct: &Account, kind: Kind, calendar: Option<Strin
     if !legacy {
         return Ok((kind == Kind::Contacts).then_some((password, None)));
     }
-    if kind == Kind::Contacts && acct.cal.is_none() {
+    if kind == Kind::Contacts && active(&acct.cal).is_none() {
         return Ok(Some((password, None)));
     }
     anyhow::ensure!(shared_dav_origin(acct)?, "{}: set the {} password in Account Settings to replace the shared DAV credential",
@@ -89,7 +92,8 @@ async fn keyring_password(acct: &Account, kind: Kind) -> Result<Option<(String, 
 
 pub(crate) fn validate_oauth(cfg: &crate::config::Config, acct: &Account) -> Result<()> {
     for (settings, kind) in [(&acct.dav, Kind::Contacts), (&acct.cal, Kind::Calendars)] {
-        let Some(dav) = settings else { continue };
+        // A switched-off service without a server address has no destination to check.
+        let Some(dav) = settings.as_ref().filter(|d| d.url.is_some() || d.enabled != Some(false)) else { continue };
         let source = match &dav.oauth_account {
             Some(name) => cfg.account(name)?,
             None if acct.oauth_provider().is_none() || dav.password.is_some() || dav.password_cmd.is_some() => continue,

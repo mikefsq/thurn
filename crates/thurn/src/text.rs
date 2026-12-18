@@ -10,11 +10,7 @@ pub(crate) fn fmt_date(ts: i64) -> String {
 /// Truncate or pad by display columns so wide characters align.
 pub(crate) fn fit(s: &str, w: usize) -> String {
     if w == 0 { return String::new(); }
-    let clean;
-    let s = if s.contains(char::is_control) {
-        clean = s.replace(char::is_control, " ");
-        &clean
-    } else { s };
+    let s = &*thurn_core::terminal_text(s, false);
     let truncate = s.width() > w;
     let mut remaining = w - usize::from(truncate);
     let mut out = String::new();
@@ -31,6 +27,7 @@ pub(crate) fn fit(s: &str, w: usize) -> String {
 #[test]
 fn fit_pads_and_truncates() {
     assert_eq!(fit("abc", 5), "abc  ");
+    assert_eq!(fit("a\u{202E}b\tc", 6), "ab c  ");
     assert_eq!(fit("abcdef", 4), "abc…");
     assert_eq!(fit("日本語テキスト", 6), "日本… ");
     for symbol in ["❤️", "👩‍💻"] {

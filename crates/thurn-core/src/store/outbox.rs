@@ -949,21 +949,33 @@ password="unused"
         let entry = maildir::list(&dir).unwrap().pop().unwrap();
         let raw = fs::read(dir.join(entry.rel())).unwrap();
         let reopened = Draft::edit_as_new(&cfg, "a", &raw, true).unwrap();
-        assert_eq!(reopened.attachments, [gone.clone()]);
+        assert!(reopened.attachments.is_empty());
+        assert_eq!(reopened.unresolved, std::slice::from_ref(&gone));
         let err = send::finish(acct, &paths, &mut store, reopened.clone(), send::ComposeAction::Send).await.unwrap_err();
-        assert!(format!("{err:#}").contains("attachment not found"), "{err:#}");
+        assert!(format!("{err:#}").contains("Attach the file again"), "{err:#}");
         let mut later = reopened.clone();
         later.send_at = Some(jiff::Timestamp::now().as_second() + 3600);
         let err = send::finish(acct, &paths, &mut store, later, send::ComposeAction::Schedule).await.unwrap_err();
-        assert!(format!("{err:#}").contains("attachment not found"), "{err:#}");
+        assert!(format!("{err:#}").contains("Attach the file again"), "{err:#}");
         assert_eq!(maildir::list(&dir).unwrap().len(), 1);
-        fs::write(&gone, b"pdf").unwrap();
-        let built = reopened.build().unwrap();
+        // A recorded path that exists is still not read, by saving or by sending.
+        fs::write(&gone, b"secret pdf").unwrap();
+        assert!(reopened.build().is_err());
+        let saved = reopened.build_unchecked().unwrap();
+        // Neither the bytes nor their base64 form ("c2VjcmV0IHBkZg") appear in the saved draft.
+        let text = String::from_utf8_lossy(&saved.sent_copy);
+        assert!(!text.contains("secret pdf") && !text.contains("c2VjcmV0IHBkZg"), "{text}");
+        let again = Draft::edit_as_new(&cfg, "a", &saved.sent_copy, true).unwrap();
+        assert_eq!(again.unresolved, std::slice::from_ref(&gone));
+        // Attaching the file again is the user's choice.
+        let mut attached = reopened.clone();
+        attached.attachments = std::mem::take(&mut attached.unresolved);
+        let built = attached.build().unwrap();
         assert!(!built.message.windows(8).any(|w| w.eq_ignore_ascii_case(b"X-Thurn-")));
         assert!(String::from_utf8_lossy(&built.message).contains("report"));
         fs::remove_file(&gone).unwrap();
         let mut removed = reopened;
-        removed.attachments.clear();
+        removed.unresolved.clear();
         removed.check().unwrap();
     }
 

@@ -125,13 +125,33 @@ fn suspended_restores_and_reinits() -> Result<()> {
         assert_eq!(outcome, result);
     }
     let mut active = 1;
-    let mut restored = false;
-    let error = with_terminal(&mut active, || restored = true, || (), || anyhow::bail!("init failed")).unwrap_err();
-    assert!(restored && active == 1 && error.to_string() == "init failed");
-    restored = false;
+    let order = std::cell::RefCell::new(String::new());
+    let error = with_terminal(&mut active, || order.borrow_mut().push('r'),
+        || order.borrow_mut().push('f'), || {
+            order.borrow_mut().push('i');
+            anyhow::bail!("init failed")
+        }).unwrap_err();
+    assert_eq!(order.into_inner(), "rfi");
+    assert_eq!(active, 1);
+    assert_eq!(error.to_string(), "init failed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "changes terminal modes and panics deliberately, run in a disposable terminal"]
+fn panic_while_suspended() -> Result<()> {
+    use ratatui::crossterm::terminal::is_raw_mode_enabled;
+    let mut term = term_init()?;
+    assert!(TERM_ACTIVE.get() && is_raw_mode_enabled()?);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_terminal(&mut active, || restored = true, || panic!("editor"), || Ok(2))
+        suspended(&mut term, || {
+            assert!(!TERM_ACTIVE.get() && !is_raw_mode_enabled().unwrap());
+            panic!("editor")
+        })
     }));
-    assert!(panic.is_err() && restored && active == 1);
+    // Reject a panic from the assertion itself. The installed hook must
+    // leave the editor's terminal alone while Thurn is suspended.
+    assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"editor"));
+    assert!(!TERM_ACTIVE.get() && !is_raw_mode_enabled()?);
     Ok(())
 }

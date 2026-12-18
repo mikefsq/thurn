@@ -6,7 +6,7 @@ use super::*;
 /// The first supported database format. Only empty databases start at version zero.
 pub(super) const SCHEMA_VERSION: i64 = 7;
 // Bump for additive changes to the schema or data migrations within this version.
-pub(super) const SCHEMA_REVISION: i64 = 1;
+pub(super) const SCHEMA_REVISION: i64 = 2;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;

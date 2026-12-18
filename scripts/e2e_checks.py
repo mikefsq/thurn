@@ -7,7 +7,7 @@ import imaplib, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e_lib as lib
-from e2e_lib import Checks, DOVECOT_IMAP, imap
+from e2e_lib import Checks, DOVECOT_IMAP, imap, profile_env
 from test_paths import CACHE, CLI as THURN
 from scan_fixture import install_scanner
 
@@ -52,7 +52,7 @@ with open(os.path.join(HOME, "config.toml"), "w") as fh:
              f'[account.imap]\nhost = "127.0.0.1"\nport = {DOVECOT_IMAP}\nsecurity = "plain"\nuser = "checks"\n'
              '[account.auth]\nmethod = "password"\npassword = "pass"\n')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
-env = dict(os.environ, THURN_HOME=HOME)
+env = profile_env(HOME)
 subprocess.run([THURN, "sync", "--once"], env=env, capture_output=True, timeout=120)
 
 

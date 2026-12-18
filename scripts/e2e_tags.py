@@ -9,7 +9,7 @@ from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e_lib as lib
-from e2e_lib import Checks, DOVECOT_IMAP, STALWART_IMAP, imap, search
+from e2e_lib import Checks, DOVECOT_IMAP, STALWART_IMAP, imap, search, profile_env
 from test_paths import CACHE, CLI as THURN
 
 check = Checks()
@@ -45,7 +45,7 @@ def suite(label, home, port, msgid):
     server_store(port, uid, "+FLAGS", "$label1")
     server_store(port, uid, "-FLAGS", "$label5")
     # Allow a full flag check to pick up the other client’s edit.
-    p = subprocess.Popen([THURN, "sync"], env=dict(os.environ, THURN_HOME=home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([THURN, "sync"], env=profile_env(home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     import time
     for _ in range(30):
         time.sleep(1)

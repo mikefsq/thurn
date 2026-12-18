@@ -250,17 +250,26 @@ impl CalendarWin {
         self.redraw();
     }
 
+    pub(super) fn apply_preferences(self: &Rc<Self>, prefs: &thurn_core::config::CalendarPrefs, collections: bool) {
+        let old = self.prefs.replace(prefs.clone());
+        if old.time_format != prefs.time_format { TWELVE.with(|t| t.set(prefs.twelve_hour())); }
+        if old.timezone_support != prefs.timezone_support {
+            self.zone_selector.set_visible(prefs.timezone_support);
+            if !prefs.timezone_support { self.zone_selector.set_selected(0); }
+        }
+        if collections {
+            self.reload();
+        } else if old.week_start != prefs.week_start || old.time_format != prefs.time_format
+            || old.timezone_support != prefs.timezone_support || old.day_start != prefs.day_start
+            || old.day_end != prefs.day_end
+        {
+            self.redraw();
+        }
+    }
+
     pub(crate) fn reload(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
         let cfg = g.cfg();
-        if *self.prefs.borrow() != cfg.calendar {
-            self.prefs.replace(cfg.calendar.clone());
-            TWELVE.with(|t| t.set(cfg.calendar.twelve_hour()));
-            self.zone_selector.set_visible(cfg.calendar.timezone_support);
-            if !cfg.calendar.timezone_support {
-                self.zone_selector.set_selected(0);
-            }
-        }
         let cals = cal::visible_calendars(&g.store, &cfg).unwrap_or_default();
         if self.editor.is_visible() && let Some(picker) = self.editor_calendars.borrow().as_ref() {
             if picker.original.is_some_and(|id| !cals.iter().any(|c| c.id == id)) {
@@ -511,5 +520,62 @@ fn new_subscription_updates_cfg() -> anyhow::Result<()> {
     assert!(g.cfg().searches.iter().any(|s| s.name == "Saved"));
     assert_eq!(g.cfg().subscriptions.len(), 1);
     w.window.close();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn subscription_edit_keeps_preview() -> anyhow::Result<()> {
+    use crate::{live::tests::{test_mailboxes, wait}, local_pim_test::find};
+    let (_app, g, db, first, _) = test_mailboxes()?;
+    db.store_body(first, 200, b"Subject: Test\r\n\r\nHello")?;
+    let id = db.list(&[first])?[0].id;
+    wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
+    g.list.go_to(id);
+    let buf = g.preview.text.buffer();
+    wait(|| buf.text(&buf.start_iter(), &buf.end_iter(), false).contains("Hello"));
+
+    let w = g.calendar_window();
+    let url = "https://example.org/feed.ics";
+    let file = &g.paths.config_file;
+    thurn_core::accounts::add_subscription(file, "Feed", url, Some("#336699"), None)?;
+    db.upsert_calendar(cal::SUBSCRIPTIONS, url, "Feed", "#336699", true, false)?;
+    glib::MainContext::default().block_on(g.reload_config());
+    let feed = w.cals.borrow().iter().find(|c| c.is_subscription()).unwrap().clone();
+    // Every sidebar rebuild replaces its first child. Observe actual GTK
+    // mutations rather than adding instrumentation to the calendar.
+    let children = w.side_cals.observe_children();
+    let rebuilds = Rc::new(Cell::new(0));
+    let count = rebuilds.clone();
+    children.connect_items_changed(move |_, at, _, added| {
+        if at == 0 && added > 0 { count.set(count.get() + 1); }
+    });
+    let preview = g.preview.job.current();
+    let generation = g.contacts_generation.get();
+    // Simulate the file left by a keyring move without touching the system keyring.
+    thurn_core::accounts::add_signature(file)?;
+    let remove = [(vec!["auth", "password"], thurn_core::accounts::Value::Remove)];
+    thurn_core::accounts::update(file, "first", &remove)?;
+    thurn_core::accounts::update(file, "", &[(vec!["calendar", "default_minutes"], thurn_core::accounts::Value::Int(45))])?;
+    glib::MainContext::default().block_on(g.reload_config());
+    assert_eq!(g.cfg().plain_passwords().len(), 1);
+    assert_eq!(g.cfg().signatures.len(), 1);
+    assert_eq!(w.prefs.borrow().default_minutes, Some(45));
+    assert_eq!(rebuilds.get(), 0);
+
+    w.calendar_info(&feed);
+    let dlg = gtk::Window::list_toplevels().into_iter().find(|x|
+        x.downcast_ref::<gtk::Window>().is_some_and(|w| w.title().as_deref() == Some("Feed — Info"))).unwrap();
+    wait(|| dlg.width() > 1);
+    find(&dlg, &|e: &gtk::Entry| e.text() == "Feed").unwrap().set_text("Renamed");
+    find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("Save")).unwrap().emit_clicked();
+    wait(|| !w.jobs.busy());
+    assert_eq!(g.cfg().subscriptions[0].name, "Renamed");
+    assert!(find(w.side_cals.upcast_ref(), &|l: &gtk::Label| l.text() == "Renamed").is_some());
+    assert_eq!(rebuilds.get(), 1);
+    assert_eq!(g.contacts_generation.get(), generation);
+    assert!(!preview.load(std::sync::atomic::Ordering::Acquire));
+    w.window.close();
+    g.window.close();
     Ok(())
 }

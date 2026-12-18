@@ -52,6 +52,12 @@ pub(crate) fn open_browser(url: &str) -> Result<()> {
     launch(OPENER.as_ref(), url.as_ref())
 }
 
+pub fn configured_command(line: &str) -> Result<std::process::Command> {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(line);
+    Ok(cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,10 +82,4 @@ mod tests {
         assert!(open_browser("--help").is_err());
         Ok(())
     }
-}
-
-pub fn configured_command(line: &str) -> Result<std::process::Command> {
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(line);
-    Ok(cmd)
 }

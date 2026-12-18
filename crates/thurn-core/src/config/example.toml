@@ -32,7 +32,7 @@
 # password_cmd = "pass show mail/home"
 #
 # [account.dav]                       # CardDAV contacts. Use [account.cal] for CalDAV.
-# url = "https://dav.example.org/"
+# url = "https://dav.example.org/"    # Base URL, required: without it the service is off
 # # allowed_origins = ["https://storage.example.org:8443"]  # Additional servers trusted with this service's credentials
 #
 # [account.sync]

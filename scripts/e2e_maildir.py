@@ -8,12 +8,12 @@ import os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import Checks, add_flag, files, find, imap, server_flags
+from e2e_lib import Checks, add_flag, files, find, imap, server_flags, profile_env
 from test_paths import CACHE, CLI as THURN
 
 HOME = os.path.join(CACHE, "home")
 MAIL = os.path.join(HOME, "data/mail/test")
-ENV = dict(os.environ, THURN_HOME=HOME)
+ENV = profile_env(HOME)
 check = Checks()
 
 

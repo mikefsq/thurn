@@ -30,6 +30,9 @@ pub enum SortKey {
     Mailbox,
 }
 
+/// Change sequence, updated headers and any change to the displayed positions.
+pub type Refresh<S = Splice> = (i64, Vec<Row>, Option<S>);
+
 pub struct Browse {
     store: Store,
     folders: Vec<i64>,
@@ -414,7 +417,7 @@ impl Browse {
         &mut self,
         seq: i64,
         cached: &HashSet<i64>,
-    ) -> Result<Option<(i64, Vec<Row>, Option<Splice>)>> {
+    ) -> Result<Option<Refresh>> {
         // Any changed header or body can change search membership.
         if self.search { return Ok(None); }
         if self.direct() {

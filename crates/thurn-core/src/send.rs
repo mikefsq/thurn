@@ -251,7 +251,7 @@ async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Dr
 
 /// Missing file paths survive draft saves and must be resolved before sending.
 fn missing_attachments(draft: &Draft) -> Vec<std::path::PathBuf> {
-    draft.attachments.iter().filter(|p| !p.is_file()).cloned().collect()
+    draft.attachments.iter().filter(|p| !p.is_file()).chain(&draft.unresolved).cloned().collect()
 }
 
 /// Preserve missing attachment references when saving to Drafts so they can be resolved after
@@ -262,7 +262,7 @@ pub fn postpone(store: &Store, draft: &Draft) -> Result<Option<std::path::PathBu
     }
     let built = draft.build_unchecked()?;
     if draft.send_at.is_some() {
-        store.save_scheduled(&draft, &built)
+        store.save_scheduled(draft, &built)
     } else {
         store.deliver_local(&draft.account, "drafts", &built.sent_copy, store::DRAFT | store::SEEN)
     }

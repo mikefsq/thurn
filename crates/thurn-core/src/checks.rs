@@ -19,26 +19,32 @@ pub enum Trust {
     Unknown,
 }
 
+/// Microsoft 365 IMAP servers, including the US government and China clouds.
+const MICROSOFT_IMAP: &[&str] = &[
+    "outlook.office365.com", "outlook.office.com", "imap-mail.outlook.com",
+    "outlook.office365.us", "outlook-dod.office365.us", "partner.outlook.cn",
+];
+const GOOGLE_IMAP: &[&str] = &["imap.gmail.com", "imap.googlemail.com"];
+
 /// Configure trusted_auth for the receiving service. Its topmost result is
 /// meaningful only if the service strips incoming headers claiming its ID.
+/// Without it, trust only a provider's own servers, named exactly: a server
+/// that merely resembles one would pass on whatever results the sender wrote.
 pub fn trust_for(acct: &Account) -> Trust {
     if let Some(t) = &acct.trusted_auth {
         return if t.eq_ignore_ascii_case("exchange") { Trust::Exchange } else { Trust::Server(t.to_ascii_lowercase()) };
     }
-    if acct.receives_graph() {
+    if acct.receives_graph() || acct.is_microsoft() {
         return Trust::Exchange;
     }
-    let host = acct
-        .imap
-        .as_ref()
-        .map(|i| i.host.to_ascii_lowercase())
-        .or_else(|| acct.jmap.as_ref().map(|j| j.url.to_ascii_lowercase()))
-        .unwrap_or_default();
-    if host.contains("fastmail") || host.contains("messagingengine") {
-        Trust::Server("messagingengine.com".into())
-    } else if host.contains("office365") || host.contains("outlook.") {
+    if acct.fastmail_server() {
+        return Trust::Server("messagingengine.com".into());
+    }
+    let imap = acct.imap.as_ref().filter(|i| i.security != crate::config::Security::Plain).map_or("", |i| i.host.trim_end_matches('.'));
+    let on = |hosts: &[&str]| hosts.iter().any(|h| imap.eq_ignore_ascii_case(h));
+    if on(MICROSOFT_IMAP) {
         Trust::Exchange
-    } else if host.contains("gmail") || host.contains("google") {
+    } else if on(GOOGLE_IMAP) {
         Trust::Server("mx.google.com".into())
     } else {
         Trust::Unknown
@@ -866,6 +872,34 @@ mod tests {
         // Display checks permit a broader domain match.
         let r = check(&msg("Authentication-Results: mx.test.example; dkim=pass header.d=bank.example\r\nFrom: a@mail.bank.example"), &trust, &History::default(), seen(3));
         assert!(r.findings[0].text.starts_with("Signed by bank.example"), "{r:?}");
+    }
+
+    #[test]
+    fn only_a_providers_own_servers_are_trusted() {
+        let account = |host: &str, extra: &str| -> Account {
+            let cfg: crate::config::Config = toml::from_str(&format!(
+                "[[account]]\nname='a'\n{extra}\n[[account.identity]]\naddress='me@example.org'\n[account.imap]\nhost='{host}'\nuser='me'\n[account.auth]\nmethod='password'\npassword='p'\n")).unwrap();
+            cfg.accounts[0].clone()
+        };
+        let exchange = Trust::Exchange;
+        let (google, fastmail) = (Trust::Server("mx.google.com".into()), Trust::Server("messagingengine.com".into()));
+        for (host, trust) in [
+            ("outlook.office365.com", &exchange), ("OUTLOOK.OFFICE.COM", &exchange), ("imap-mail.outlook.com", &exchange),
+            ("outlook.office365.us", &exchange), ("outlook-dod.office365.us", &exchange), ("partner.outlook.cn", &exchange),
+            ("imap.gmail.com", &google), ("imap.googlemail.com.", &google), ("imap.fastmail.com", &fastmail),
+            ("outlook.company.com", &Trust::Unknown), ("mail.office365.example", &Trust::Unknown),
+            ("gmail.example.org", &Trust::Unknown), ("imap.google.example", &Trust::Unknown),
+            ("fastmail.example.net", &Trust::Unknown), ("messagingengine.example", &Trust::Unknown),
+        ] {
+            assert_eq!(&trust_for(&account(host, "")), trust, "{host}");
+        }
+        // A forged result on a server that only resembles Microsoft 365 verifies nobody.
+        let bytes = msg("Authentication-Results: dmarc=pass header.from=bank.example\r\nFrom: bank@bank.example");
+        let forged = MessageParser::default().parse_headers(&bytes[..]).unwrap();
+        assert!(verified_sender(&forged, &trust_for(&account("outlook.company.com", ""))).is_none());
+        // Naming the server is the way to trust one that strips incoming results.
+        assert_eq!(trust_for(&account("outlook.company.com", "trusted_auth='exchange'")), Trust::Exchange);
+        assert_eq!(trust_for(&account("mail.example.org", "trusted_auth='MX.Example.org'")), Trust::Server("mx.example.org".into()));
     }
 
     #[test]

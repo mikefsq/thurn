@@ -25,7 +25,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e_lib import serve
+from e2e_lib import profile_env, serve
 from e2e_graph_mail import Mailbox, message
 from profile_thurn import sample, TICKS
 import fixture
@@ -374,30 +374,55 @@ END:VCALENDAR
         bus.close()
 
 
+def gtk_env(home, address):
+    env = profile_env(home, GTK_A11Y="none", DBUS_SESSION_BUS_ADDRESS=address,
+                      DBUS_SYSTEM_BUS_ADDRESS=address, XDG_CONFIG_HOME=f"{home}/cfg",
+                      XDG_DATA_HOME=f"{home}/share", XDG_CACHE_HOME=f"{home}/cache",
+                      WEBKIT_DISABLE_DMABUF_RENDERER="1")
+    env.pop("THURN_TEST_FAIL_HTML", None)
+    return env
+
+
 def check_render(root, address, cli):
-    for kind, body in (("plain", "Text body"), ("html", "<p>HTML body</p>")):
+    for case in ("plain", "html", "failed-html", "prompt"):
+        kind = "html" if case in ("html", "failed-html") else "plain"
+        body = "<p>HTML body</p>" if kind == "html" else "Text body"
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             home = Path(tmp)
-            env = dict(os.environ, THURN_HOME=tmp, THURN_KEYRING="0", GTK_A11Y="none",
-                       DBUS_SESSION_BUS_ADDRESS=address, XDG_CONFIG_HOME=str(home/"config"))
-            def check(expected):
-                r = subprocess.run([cli.with_name("thurn"), "--check-render"], env=env, timeout=40)
-                assert r.returncode == expected, (kind, r.returncode)
+            env = gtk_env(tmp, address)
+
+            def check(error=None):
+                r = subprocess.run([cli.with_name("thurn"), "--check-render"], env=env,
+                                   timeout=40, capture_output=True, text=True)
+                assert r.returncode == int(error is not None), (case, r.returncode, r.stderr)
+                if error:
+                    assert error in r.stderr, (case, r.stderr)
 
             mail = home / "archive"
             subprocess.run([cli, "account", "add-local", "Test", mail, "--create"], env=env, check=True)
-            if kind == "plain":
-                check(1)
+            if case == "plain":
+                check("index a test message first")
             (mail / "new" / kind).write_bytes((
                 f"From: test@example.org\r\nSubject: Render {kind}\r\nMessage-ID: <{kind}@example.org>\r\n"
                 f"Content-Type: text/{kind}\r\n\r\n{body}\r\n").encode())
             subprocess.run([cli, "sync", "--once"], env=env, check=True, capture_output=True)
-            check(0)
-            check(1)  # The profile now has saved GUI state.
+            if case == "failed-html":
+                env["THURN_TEST_FAIL_HTML"] = "1"
+                check("first message failed to render")
+            elif case == "prompt":
+                # Existence alone opens the unlock prompt. No password is entered.
+                vault = home / "data/credentials/vault"
+                vault.parent.mkdir(mode=0o700, exist_ok=True)
+                vault.touch(mode=0o600)
+                check("timed out waiting for the first message to render")
+                vault.unlink()
+            else:
+                check()
+                check("use a fresh THURN_HOME")
             unread = subprocess.check_output([cli, "search", "--ids", "is:unread"], env=env, text=True)
             assert f"Render {kind}" in unread, unread
             assert not any("S" in p.name.partition(":2,")[2] for p in (mail / "cur").iterdir())
-    print("Empty mailbox refused and text and HTML rendered without marking mail read")
+    print("Render checks passed for text, HTML, failed load, blocked startup, empty and reused profiles")
 
 
 def gtk_tests(home, address, profile):
@@ -439,6 +464,7 @@ def gtk_tests(home, address, profile):
         "registered_actions_match_the_menu_contract",
         "menus::every_menu_action_is_registered",
         "calendar::new_subscription_updates_cfg",
+        "calendar::subscription_edit_keeps_preview",
         "addressbook::search_refresh_keeps_selection_state",
         "live::tests::quit_confirms_each_unsaved_draft",
         "calendar::stale_edit_stays_open_until_saved",
@@ -450,14 +476,11 @@ def gtk_tests(home, address, profile):
         "calendar::reminders::tests::local_calendar_replaces_and_cancels_queued_alerts",
     ]
     # A renamed test would otherwise silently succeed with zero matches.
-    available = subprocess.check_output([binary, "--list", "--ignored"], text=True).splitlines()
+    available = subprocess.check_output([binary, "--list", "--ignored"], env=gtk_env(home, address), text=True).splitlines()
     for case in tests:
         assert f"{case}: test" in available, case
         with tempfile.TemporaryDirectory(dir=home) as profile:
-            env = dict(os.environ, THURN_HOME=profile, THURN_KEYRING="0", GTK_A11Y="none",
-                       XDG_CONFIG_HOME=profile + "/cfg", XDG_DATA_HOME=profile + "/share",
-                       DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
-                       WEBKIT_DISABLE_DMABUF_RENDERER="1")
+            env = gtk_env(profile, address)
             if case.startswith(("live::tests::junk_", "live::tests::training_", "live::tests::not_spam_")):
                 env["PATH"] = profile + os.pathsep + env["PATH"]
             if case.endswith("editor_and_closed_jobs_release_widgets"):

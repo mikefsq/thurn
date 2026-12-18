@@ -36,12 +36,18 @@ async def pipe(reader, writer):
 
 
 async def handle(cr, cw):
-    sr, sw = await asyncio.open_connection("127.0.0.1", TARGET)
+    try:
+        sr, sw = await asyncio.open_connection("127.0.0.1", TARGET)
+    except OSError as e:
+        print(f"IMAP proxy: {e}", file=sys.stderr)
+        cw.close()
+        return
     await asyncio.gather(pipe(cr, sw), pipe(sr, cw), return_exceptions=True)
 
 
 async def main():
     server = await asyncio.start_server(handle, "127.0.0.1", LISTEN)
+    print(server.sockets[0].getsockname()[1], flush=True)
     async with server:
         await server.serve_forever()
 

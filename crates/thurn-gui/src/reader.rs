@@ -33,6 +33,11 @@ impl Job {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Arc<AtomicBool> {
+        self.current.borrow().as_ref().unwrap().clone()
+    }
+
     pub(crate) fn start(&self) -> Arc<AtomicBool> {
         self.cancel();
         let flag = Arc::new(AtomicBool::new(false));
@@ -198,8 +203,8 @@ impl Request {
             .and_then(|a| a.first())
             .map(|a| {
                 (
-                    a.name().or(a.address()).unwrap_or("").to_owned(),
-                    a.address().unwrap_or("").to_owned(),
+                    thurn_core::visible_text(a.name().or(a.address()).unwrap_or("")).into_owned(),
+                    thurn_core::visible_text(a.address().unwrap_or("")).into_owned(),
                 )
             })
             .unwrap_or_else(|| (self.row.sender.clone(), String::new()));
@@ -209,11 +214,12 @@ impl Request {
         if !cc.is_empty() {
             to.push_str(&format!("   Cc {cc}"));
         }
-        let subject = msg
+        let to = thurn_core::visible_text(&to).into_owned();
+        let subject = thurn_core::visible_text(msg
             .as_ref()
             .and_then(|m| m.subject())
-            .unwrap_or(&self.row.subject)
-            .to_owned();
+            .unwrap_or(&self.row.subject))
+            .into_owned();
         let visible = msg.as_ref().filter(|_| !sealed);
         self.check()?;
         let invite = visible.and_then(|m| {

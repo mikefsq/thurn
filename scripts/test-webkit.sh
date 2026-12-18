@@ -32,10 +32,22 @@ case "${1:-}" in
     *) exit 2 ;;
 esac
 if command -v weston >/dev/null; then
-    dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- sh -ec '
-        weston --backend=headless --socket=thurn-test --idle-time=0 &
+    # Headless Weston has no input seat for popup grabs or the clipboard.
+    # Give Weston a virtual X display for the GTK suite. Thurn stays on Wayland.
+    if [ "${1:-}" = --gtk-tests ]; then
+        set -- xvfb-run -a
+    else
+        set --
+    fi
+    dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- "$@" sh -ec '
+        if [ -n "${DISPLAY:-}" ]; then
+            weston --backend=x11 --renderer=pixman --socket=thurn-test --idle-time=0 &
+        else
+            weston --backend=headless --socket=thurn-test --idle-time=0 &
+        fi
         pid=$!
         trap "kill $pid || true" EXIT
+        unset DISPLAY XAUTHORITY
         export WAYLAND_DISPLAY=thurn-test
         for n in $(seq 100); do
             kill -0 "$pid"

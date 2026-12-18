@@ -302,6 +302,19 @@ impl Config {
         Self::read(path)?.with_context(|| format!("Missing configuration {}", path.display()))
     }
 
+    /// A mail account's calendars or contacts without a server address are off, unless the
+    /// account's provider supplies the server. Thurn never looks for one.
+    pub(crate) fn switch_off_unaddressed_dav(&mut self) {
+        for a in &mut self.accounts {
+            let provider = a.provider_dav();
+            for d in [&mut a.dav, &mut a.cal].into_iter().flatten() {
+                if d.url.as_deref().is_none_or(|u| u.trim().is_empty()) && !d.jmap && !provider {
+                    d.enabled = Some(false);
+                }
+            }
+        }
+    }
+
     /// Read an existing profile without creating files or directories.
     pub fn read(path: &std::path::Path) -> Result<Option<Self>> {
         let text = match std::fs::read_to_string(path) {
@@ -309,7 +322,8 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let cfg: Config = toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        let mut cfg: Config = toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        cfg.switch_off_unaddressed_dav();
         if cfg.readable_secrets(crate::platform::permissions::mode(&std::fs::metadata(path)?)) {
             let path = path.to_string_lossy();
             let path = crate::terminal_text(&path, false);
@@ -442,6 +456,37 @@ mod tests {
             let secure = text.replace("http://", "https://").replace("'plain'", "'starttls'");
             Config::validate(&toml::from_str(&secure)?)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn calendars_and_contacts_need_a_server_address() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let account = |name: &str, host: &str, auth: &str, services: &str| format!(
+            "[[account]]\nname='{name}'\n[[account.identity]]\naddress='me@{name}.example'\n[account.imap]\nhost='{host}'\nuser='me'\n[account.auth]\n{auth}\n{services}\n");
+        let password = "method='password'\npassword='p'";
+        let text = [
+            account("generic", "mail.example.org", password, "[account.cal]\nmail_accounts=['generic']\n[account.dav]\nurl='https://dav.example.org/'"),
+            account("blank", "mail.example.org", password, "[account.cal]\nurl=' '\n[account.dav]\nenabled=true"),
+            account("fastmail", "imap.fastmail.com", password, "[account.cal]\n[account.dav]"),
+        ].concat();
+        std::fs::write(&path, &text)?;
+        let cfg = Config::read(&path)?.unwrap();
+        let on = |name: &str| {
+            let a = cfg.account(name).unwrap();
+            [&a.cal, &a.dav].map(|d| d.as_ref().is_some_and(|d| d.enabled != Some(false)))
+        };
+        assert_eq!(on("generic"), [false, true], "no calendar address: calendars are off");
+        assert_eq!(on("blank"), [false, false]);
+        assert_eq!(on("fastmail"), [true, true], "the provider supplies its servers");
+        assert!(crate::calendar::accounts(&cfg).iter().all(|a| a.name != "generic" && a.name != "blank"));
+        // A connection never derives a server from the address.
+        let mut generic = cfg.account("generic")?.clone();
+        generic.cal.as_mut().unwrap().enabled = None;
+        let paths = crate::Paths { config_file: path.clone(), data_dir: dir.path().join("data") };
+        let err = crate::send::block_on(crate::dav_client::client(&generic, &paths, thurn_dav::Kind::Calendars)).err().unwrap().to_string();
+        assert!(err.contains("enter the CalDAV server address") && !err.contains("generic.example"), "{err}");
         Ok(())
     }
 

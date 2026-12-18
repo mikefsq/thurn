@@ -50,6 +50,11 @@ impl Account {
         Ok(())
     }
 
+    /// The sign-in's provider supplies the calendar and contacts servers.
+    pub fn provider_dav(&self) -> bool {
+        matches!(self.auth, Auth::Oauth2 { provider: Provider::Google | Provider::Microsoft, .. }) || self.fastmail_server()
+    }
+
     pub fn fastmail_server(&self) -> bool {
         self.imap.as_ref().is_some_and(|i| i.host.eq_ignore_ascii_case("imap.fastmail.com") && i.security != Security::Plain)
             || self.jmap.as_ref().is_some_and(|j| j.url.trim_end_matches('/') == "https://api.fastmail.com")

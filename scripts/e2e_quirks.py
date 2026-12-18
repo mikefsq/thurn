@@ -84,7 +84,6 @@ bodies = "all"
 attachments = "none"
 ''')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
-env = dict(os.environ, THURN_HOME=HOME)
 
 
 def run(*args):

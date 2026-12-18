@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: ${{ matrix.check }} (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: pin
+            check: Clippy and tests
+          - compiler: minimum
+            check: Minimum Rust
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_HOME: ${{ github.workspace }}/target/ci-cargo
+      CARGO_TARGET_DIR: target/ci
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: '1'
+      THURN_KEYRING: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends gnupg gpgsm
+
+      - name: Identify the toolchain
+        id: toolchain
+        run: |
+          RUSTUP_TOOLCHAIN=$(scripts/rust-version.sh ${{ matrix.compiler }})
+          export RUSTUP_TOOLCHAIN
+          echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
+          components=()
+          if [[ ${{ matrix.compiler }} == pin ]]; then components=(--component clippy,rustfmt); fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update "${components[@]}"
+          {
+            rustc -vV
+            cargo -V
+            dpkg-query -W libgtk-4-dev libglib2.0-dev libwebkitgtk-6.0-dev libgpgme-dev libical-dev clang mold
+          } | tee "$RUNNER_TEMP/versions"
+          echo "hash=$(sha256sum "$RUNNER_TEMP/versions" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/cargo-downloads
+        with:
+          save: ${{ github.event_name == 'push' && matrix.compiler == 'pin' }}
+
+      - name: Restore compiled dependencies
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ci-deps
+          key: deps-v1-ci-ubuntu-24.04-${{ matrix.compiler }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/debian/build-deps.txt') }}
+          restore-keys: deps-v1-ci-ubuntu-24.04-${{ matrix.compiler }}-${{ steps.toolchain.outputs.hash }}-
+
+      - name: Use the restored dependencies
+        if: steps.cargo-cache.outputs.cache-matched-key != ''
+        run: bash scripts/ci-cargo-cache.sh restore
+
+      - name: Check the minimum Rust release
+        if: matrix.compiler == 'minimum'
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Clippy
+        if: matrix.compiler == 'pin'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests
+        if: matrix.compiler == 'pin'
+        run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Fixture tests
+        if: matrix.compiler == 'pin'
+        run: cargo test --locked -p thurn-core --features graph-fixture --target-dir target/fixture
+
+      - name: Stage compiled dependencies
+        if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: bash scripts/ci-cargo-cache.sh snapshot
+
+      - name: Save compiled dependencies
+        if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ci-deps
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

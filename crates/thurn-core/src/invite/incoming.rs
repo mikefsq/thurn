@@ -16,9 +16,46 @@ pub fn saved_occurrence(inv: &Invite, object: &Object, tz: Tz) -> Option<calenda
         .into_iter().find(|o| o.uid == inv.uid && o.instance == Some(key))
 }
 
-/// Keep explicit updates available for newer revisions on user-managed calendars.
-pub fn can_update(inv: &Invite, cal: &Calendar, object: &Object) -> bool {
+/// Keep explicit updates available for newer revisions from the confirmed organizer on
+/// user-managed calendars.
+pub fn can_update(cfg: &Config, inv: &Invite, cal: &Calendar, object: &Object) -> bool {
+    newer_revision(inv, cal, object) && organizer_confirmed(cfg, inv, object).is_ok()
+}
+
+/// Why a newer revision of a saved event cannot be applied from this message.
+pub fn update_refused(cfg: &Config, inv: &Invite, cal: &Calendar, object: &Object) -> Option<String> {
+    newer_revision(inv, cal, object).then(|| organizer_confirmed(cfg, inv, object).err()).flatten().map(|e| format!("{e:#}"))
+}
+
+fn newer_revision(inv: &Invite, cal: &Calendar, object: &Object) -> bool {
     !cal.readonly && !crate::graph_calendar::is_graph(cal) && current_revision(inv, object, true).unwrap_or(false)
+}
+
+/// Only the organizer's own, server-confirmed message may change a saved event.
+fn organizer_confirmed(cfg: &Config, inv: &Invite, object: &Object) -> Result<()> {
+    inv.evidence().and_then(|(_, source)| agreement(cfg, object, inv, source))
+        .context("Only the organizer's confirmed message can change a saved event")
+}
+
+/// Whether saving the invitation over the stored event leaves the organizer's details as they
+/// are, so that answering an invitation already added needs no further proof of its sender.
+pub(super) fn leaves_details(inv: &Invite, object: &Object, only_times: bool) -> bool {
+    // A changed time, recurrence or status always counts, in either direction.
+    const EXACT: [&str; 8] = ["DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE", "EXRULE", "STATUS"];
+    let details = |e: &Component| -> std::collections::BTreeSet<(String, String, String)> {
+        e.props.iter().filter(|p| !matches!(p.name.as_str(), "DTSTAMP" | "LAST-MODIFIED" | "CREATED") && !p.name.starts_with("X-THURN-"))
+            .map(|p| match p.name.as_str() {
+                "ATTENDEE" | "ORGANIZER" => (p.name.clone(), Person::of(p).email.to_lowercase(), String::new()),
+                _ => (p.name.clone(), p.value.clone(), Component::param(p, "TZID").unwrap_or_default().to_owned()),
+            }).collect()
+    };
+    let stored: Vec<_> = object.ical.children_named("VEVENT").filter(|e| e.text("UID") == inv.uid).collect();
+    let incoming: Vec<_> = inv.ical.children_named("VEVENT").collect();
+    incoming.iter().all(|e| stored.iter().find(|s| instance_of(s) == instance_of(e)).is_some_and(|s| {
+        let (new, old) = (details(e), details(s));
+        let exact = |set: &std::collections::BTreeSet<(String, String, String)>| set.iter().filter(|d| EXACT.contains(&d.0.as_str())).cloned().collect::<Vec<_>>();
+        new.is_subset(&old) && exact(&new) == exact(&old)
+    })) && (only_times || stored.iter().all(|s| incoming.iter().any(|e| instance_of(e) == instance_of(s))))
 }
 
 pub(super) fn selected_event(cfg: &Config, store: &Store, inv: &Invite, calendar: i64) -> Result<(Object, Calendar)> {
@@ -122,8 +159,11 @@ pub(super) async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, ma
     }
     if let Save::Preview(expected) = save {
         anyhow::ensure!(expected == matched.as_ref().map(|(o, _)| o.id)
-            && matched.as_ref().is_none_or(|(o, c)| can_update(inv, c, o)),
+            && matched.as_ref().is_none_or(|(o, c)| newer_revision(inv, c, o)),
             "This calendar changed. Check the invitation again.");
+    }
+    if let (Save::Manual | Save::Preview(_), Some((object, _))) = (save, &matched) && !leaves_details(inv, object, only_times) {
+        organizer_confirmed(cfg, inv, object)?;
     }
     if let Save::Automatic(_, verified) = save {
         anyhow::ensure!(matches.len() == 1 && matched.as_ref().is_some_and(|(o, _)| o == verified),

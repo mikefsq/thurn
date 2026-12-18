@@ -1,7 +1,7 @@
 //! Unthreaded date order is the messages_by_date index. Between GTK refreshes,
 //! undo just the position changes since the displayed snapshot. Keeping a read
 //! transaction open for the lifetime of the view would prevent WAL checkpoints.
-use super::{Browse, Row, Slot, Splice, ids};
+use super::{Browse, Refresh, Slot, Splice, ids};
 use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
 use std::{
@@ -10,12 +10,13 @@ use std::{
 };
 
 type Key = (i64, i64); // date, id
+type PageBounds = (usize, Key, usize, Key); // start, first key, end, last key
 
 #[derive(Default, Clone)]
 pub(super) struct Flat {
     pub(super) hidden: HashSet<i64>,
     // Adjacent pages use a range seek, even deep in a combined inbox.
-    cursor: Arc<Mutex<Option<(usize, Key, usize, Key)>>>,
+    cursor: Arc<Mutex<Option<PageBounds>>>,
 }
 
 #[derive(Default)]
@@ -290,7 +291,7 @@ impl Browse {
         Ok(Some(span))
     }
 
-    pub(super) fn flat_refresh(&mut self, cached: &HashSet<i64>) -> Result<Option<(i64, Vec<Row>, Option<Splice>)>> {
+    pub(super) fn flat_refresh(&mut self, cached: &HashSet<i64>) -> Result<Option<Refresh>> {
         let tx = self.store.snapshot()?;
         let newest = self.store.change_seq()?;
         if newest == self.seq {

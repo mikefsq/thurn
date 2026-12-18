@@ -5,7 +5,7 @@ Usage: python3 -I -u scripts/e2e_render.py   (requires running test servers)
 import imaplib, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import Checks, DOVECOT_IMAP, imap
+from e2e_lib import Checks, DOVECOT_IMAP, imap, profile_env
 from test_paths import CACHE, CLI as THURN
 
 HOME = os.path.join(CACHE, "home-render")
@@ -50,7 +50,7 @@ with open(os.path.join(HOME, "config.toml"), "w") as fh:
     fh.write('[[account]]\nname = "render"\n[[account.identity]]\naddress = "render@example.com"\n[account.imap]\nhost = "127.0.0.1"\n'
              f'port = {DOVECOT_IMAP}\nsecurity = "plain"\nuser = "render"\n[account.auth]\nmethod = "password"\npassword = "pass"\n')
 os.chmod(os.path.join(HOME, "config.toml"), 0o600)
-env = dict(os.environ, THURN_HOME=HOME)
+env = profile_env(HOME)
 subprocess.run([THURN, "sync", "--once"], env=env, capture_output=True, timeout=120)
 
 

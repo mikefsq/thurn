@@ -71,7 +71,7 @@ impl ArchiveTransfer<'_> {
                 return self.deliver(row, raw);
             }
             if acct.receives_graph() {
-                self.from_remote(
+                self.transfer_from_remote(
                     &mut crate::graph_inbox::GraphRemote::connect(acct, self.paths).await?,
                     row,
                     &loc,
@@ -79,7 +79,7 @@ impl ArchiveTransfer<'_> {
                 )
                 .await?;
             } else if acct.is_jmap() {
-                self.from_remote(
+                self.transfer_from_remote(
                     &mut crate::jmap::JmapRemote::connect(acct, self.paths).await?,
                     row,
                     &loc,
@@ -87,7 +87,7 @@ impl ArchiveTransfer<'_> {
                 )
                 .await?;
             } else {
-                self.from_remote(
+                self.transfer_from_remote(
                     &mut crate::sync::Link::connect(acct, self.paths).await?,
                     row,
                     &loc,
@@ -123,7 +123,7 @@ impl ArchiveTransfer<'_> {
         Ok(())
     }
 
-    async fn from_remote<R: Remote>(
+    async fn transfer_from_remote<R: Remote>(
         &self,
         remote: &mut R,
         row: &Row,
@@ -336,7 +336,7 @@ mod tests {
             other.insert_headers(inbox, &[store::parse_header(7, b"Subject: new\r\n\r\n", None, 20, 0)]).unwrap();
             gate.wait().await;
         };
-        let (result, ()) = tokio::join!(transfer.from_remote(&mut server, &row, &loc, None), replace);
+        let (result, ()) = tokio::join!(transfer.transfer_from_remote(&mut server, &row, &loc, None), replace);
         assert!(result.is_err());
         assert!(crate::maildir::list(&transfer.destination_dir()?)?.is_empty());
         Ok(())
@@ -372,7 +372,7 @@ mod tests {
         server.message = b"Content-Type: message/external-body; access-type=x-thurn\r\n\r\nContent-Type: application/pdf\r\n".to_vec();
         assert!(
             transfer
-                .from_remote(&mut server, &row, &loc, None)
+                .transfer_from_remote(&mut server, &row, &loc, None)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -384,7 +384,7 @@ mod tests {
         fs::rename(archive.path.join("tmp"), archive.path.join("offline"))?;
         assert!(
             transfer
-                .from_remote(&mut server, &row, &loc, None)
+                .transfer_from_remote(&mut server, &row, &loc, None)
                 .await
                 .is_err()
         );
@@ -392,7 +392,7 @@ mod tests {
         fs::rename(archive.path.join("offline"), archive.path.join("tmp"))?;
         assert!(
             transfer
-                .from_remote(&mut server, &row, &loc, None)
+                .transfer_from_remote(&mut server, &row, &loc, None)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -413,7 +413,7 @@ mod tests {
                     .replace("2,S", "2,FS"),
             ),
         )?;
-        transfer.from_remote(&mut server, &row, &loc, None).await?;
+        transfer.transfer_from_remote(&mut server, &row, &loc, None).await?;
         assert_eq!(maildir::list(&archive.path)?.len(), 1);
         assert_eq!(server.moves, vec![("INBOX".into(), 7, "Trash".into()); 2]);
         assert!(store.folder_of(row.id)?.is_none());

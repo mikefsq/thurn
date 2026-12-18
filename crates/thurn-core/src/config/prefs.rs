@@ -18,7 +18,8 @@ impl SecurityPrefs {
 #[serde(deny_unknown_fields)]
 pub struct LogPrefs {
     /// error, warn, info (default), debug or trace. `THURN_LOG` overrides it.
-    /// Debug includes library diagnostics. Trace adds Thurn detail only. IMAP wire logs stay off.
+    /// Debug includes library diagnostics. Trace adds Thurn detail only.
+    /// IMAP wire and HTML parser logs are limited to warnings and errors.
     pub level: Option<String>,
     /// Redact addresses, names, and quoted text in logs. Enabled by default.
     pub redact: Option<bool>,

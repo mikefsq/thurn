@@ -469,7 +469,7 @@ mod tests {
         // A concurrent writer has the WAL write lock. The old view must
         // still be usable while GTK waits, with no read transaction pinned.
         writer.transaction(|_| {
-            let err = view.refresh_since(original.0, &HashSet::new()).err().expect("busy writer");
+            let err = view.refresh_since(original.0, &HashSet::new()).expect_err("busy writer");
             assert_eq!(busy_reason(&err), Some("SQLITE_BUSY (5)"));
             assert!(thread_patch_retry(&err, 0).is_some());
             assert!(thread_patch_retry(&err, 3).is_none());

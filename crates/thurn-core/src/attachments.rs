@@ -83,10 +83,11 @@ fn file_name(name: Option<&str>, content_type: &str) -> String {
     }
 }
 
-/// Remove path components and leading dots from sender-supplied names.
+/// Remove path components, leading dots, and characters that reorder or hide text from
+/// sender-supplied names.
 pub fn safe_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = base.chars().map(|c| if c.is_control() || ":*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let cleaned: String = crate::visible_text(base).chars().map(|c| if c.is_control() || ":*?\"<>|".contains(c) { '_' } else { c }).collect();
     let cleaned = cleaned.trim().trim_start_matches('.').to_string();
     let mut s = if cleaned.is_empty() { "attachment".to_string() } else { cleaned };
     while s.len() > 200 {
@@ -288,6 +289,8 @@ mod tests {
         assert_eq!(safe_name(".bashrc"), "bashrc");
         assert_eq!(safe_name("a\x07b?.txt"), "a_b_.txt");
         assert_eq!(safe_name(""), "attachment");
+        assert_eq!(safe_name("invoice\u{202E}fdp.html"), "invoicefdp.html");
+        assert_eq!(safe_name("\u{200B}.\u{2066}bashrc"), "bashrc");
         let l = list(MSG);
         assert_eq!((l.len(), l[0].name.as_str(), l[0].content_type.as_str()), (1, "report.pdf", "application/pdf"));
         let dir = std::env::temp_dir().join(format!("thurn-att-{}", std::process::id()));

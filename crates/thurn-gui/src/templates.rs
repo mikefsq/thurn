@@ -14,7 +14,7 @@ impl Gui {
         if items.is_empty() {
             return self.set_status("no templates yet: write a message and choose Save as Template", false);
         }
-        items.sort_by(|a, b| a.2.to_lowercase().cmp(&b.2.to_lowercase()));
+        items.sort_by_cached_key(|item| item.2.to_lowercase());
         let dlg = gtk::Window::builder().title("New Message from Template").transient_for(&self.window).modal(true).default_width(460).default_height(360).build();
         let list = gtk::ListBox::new();
         for (id, acct, subject) in &items {

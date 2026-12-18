@@ -123,7 +123,7 @@ impl CalendarWin {
                         me.redraw();
                     }
                 });
-                g.attach(&l, (n % 7) as i32, (n / 7) as i32 + 1, 1, 1);
+                g.attach(&l, n % 7, n / 7 + 1, 1, 1);
             }
             b.append(&g);
             grid.attach(&b, (m % 4) as i32, (m / 4) as i32, 1, 1);
@@ -214,7 +214,7 @@ impl CalendarWin {
                 }
             });
             num.add_controller(nclick);
-            grid.attach(&cell, (n % 7) as i32, (n / 7) as i32, 1, 1);
+            grid.attach(&cell, n % 7, n / 7, 1, 1);
         }
         self.body.append(&grid);
     }

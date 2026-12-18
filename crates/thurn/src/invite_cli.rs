@@ -386,7 +386,7 @@ pub fn cancel(profile: crate::Profile, args: &[String]) -> Result<()> {
     anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
     let acct = cfg.pim_account(&cal.account)?;
     let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
-    println!("{}", block_on(invite::send_invitations(cfg, paths, cal, &o, &o.ical, &uid, "CANCEL", &[]))?);
+    println!("{}", block_on(invite::send_invitations(cfg, paths, cal, &o, &o.ical, &uid, "CANCEL"))?);
     if !thurn_core::graph_calendar::is_graph(cal) { block_on(calendar::delete(&acct, paths, cal, &o))?; }
     println!("deleted {title}");
     Ok(())

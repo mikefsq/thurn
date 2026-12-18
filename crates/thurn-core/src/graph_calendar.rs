@@ -459,10 +459,10 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
         .await?;
         // Cache attachment metadata for the inspector. Fetch the file itself only on request.
         for event in events.iter_mut().chain(view.iter_mut().filter(|e| s(e, "type") == "exception")) {
-            if event["hasAttachments"] == true {
-                if let Ok(files) = list_attachments(&g, s(event, "id")).await {
-                    event["attachments"] = serde_json::to_value(files)?;
-                }
+            if event["hasAttachments"] == true
+                && let Ok(files) = list_attachments(&g, s(event, "id")).await
+            {
+                event["attachments"] = serde_json::to_value(files)?;
             }
         }
         let mut remaining: std::collections::HashMap<_, _> = store.events(Some(id))?

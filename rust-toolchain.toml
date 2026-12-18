@@ -1,0 +1,5 @@
+[toolchain]
+# Rustup hosts only. MSYS2 and Gentoo use system Rust and the Cargo.toml minimum.
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

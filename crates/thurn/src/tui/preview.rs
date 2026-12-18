@@ -294,10 +294,12 @@ fn render_message(
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let (body, html, both) = (&shown.rendered, shown.html, shown.both);
     let label = |k: &str| Span::styled(format!("{k:<9}"), Style::new().fg(Color::DarkGray));
+    // Sender-supplied header text cannot move or hide the text around it.
+    let clean = |s: &str| thurn_core::terminal_text(s, false).into_owned();
     let Some(mime) = mime else {
         return (vec![
-            Line::from(vec![label("From:"), Span::raw(row.sender.clone())]),
-            Line::from(vec![label("Subject:"), Span::styled(row.subject.clone(), Style::new().add_modifier(Modifier::BOLD))]),
+            Line::from(vec![label("From:"), Span::raw(clean(&row.sender))]),
+            Line::from(vec![label("Subject:"), Span::styled(clean(&row.subject), Style::new().add_modifier(Modifier::BOLD))]),
             Line::raw(""),
             Line::styled("fetching message…", Style::new().fg(Color::DarkGray)),
         ], None);
@@ -319,24 +321,24 @@ fn render_message(
             Line::styled(format!("{mark}{text}"), Style::new().fg(Color::Black).bg(color))
         })
         .collect();
-    let mut from = vec![label("From:"), Span::raw(addrs(msg.from()))];
+    let mut from = vec![label("From:"), Span::raw(clean(&addrs(msg.from())))];
     if let Some(v) = verified {
         let short = v.split_once(" (").map(|(_, r)| r.trim_end_matches(')')).unwrap_or(v);
         from.push(Span::styled(format!("   ✔ {short}"), Style::new().fg(Color::Green)));
     }
     lines.push(Line::from(from));
-    let to = addrs(msg.to());
+    let to = clean(&addrs(msg.to()));
     if !to.is_empty() {
         lines.push(Line::from(vec![label("To:"), Span::raw(to)]));
     }
-    let cc = addrs(msg.cc());
+    let cc = clean(&addrs(msg.cc()));
     if !cc.is_empty() {
         lines.push(Line::from(vec![label("Cc:"), Span::raw(cc)]));
     }
     lines.push(Line::from(vec![label("Date:"), Span::raw(fmt_date(row.date)), Span::styled(format!("   {mailbox}"), Style::new().fg(Color::DarkGray))]));
     lines.push(Line::from(vec![
         label("Subject:"),
-        Span::styled(msg.subject().unwrap_or("").to_string(), Style::new().add_modifier(Modifier::BOLD)),
+        Span::styled(clean(msg.subject().unwrap_or("")), Style::new().add_modifier(Modifier::BOLD)),
     ]));
     for o in thurn_core::partial::omitted(raw) {
         lines.push(Line::styled(
@@ -346,7 +348,7 @@ fn render_message(
     }
     // Ciphertext cannot supply attachment metadata before decryption.
     for (a, item) in msg.attachments().filter(|a| !locked && !a.is_content_type("message", "external-body")).zip(mime.attachments(&msg)) {
-        let name = a.attachment_name().unwrap_or("(unnamed)");
+        let name = clean(a.attachment_name().unwrap_or("(unnamed)"));
         let is_invite = a.is_content_type("text", "calendar") || name.to_ascii_lowercase().ends_with(".ics");
         let note = if is_invite { "  — calendar invite, queued for your calendar (not answered)" } else { "" };
         lines.push(Line::styled(

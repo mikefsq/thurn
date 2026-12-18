@@ -44,15 +44,17 @@ class Checks:
             raise SystemExit(1)
 
 
+def profile_env(home, **overrides):
+    return {**os.environ, **overrides, "THURN_HOME": str(home), "THURN_KEYRING": "0"}
+
+
 def run(home, *args, timeout=120, env=None, strip=True, stdin=None, editor=None, umask=-1, cli=None):
     # Graph-only scenarios select a classified fixture binary and must work
     # without a production binary. Import test_paths only for production runs.
     if cli is None:
         from test_paths import CLI
         cli = CLI
-    settings = dict(os.environ, THURN_KEYRING="0")
-    settings.update(env or {})
-    settings["THURN_HOME"] = str(home)
+    settings = profile_env(home, **(env or {}))
     if editor:
         settings["EDITOR"] = editor
         settings.pop("VISUAL", None)
@@ -91,9 +93,13 @@ def imap(port=DOVECOT_IMAP, user="test"):
 
 
 def search(conn, folder, criteria):
-    if conn.select(f'"{folder}"')[0] != "OK":
-        return []
-    return conn.uid("SEARCH", None, criteria)[1][0].split()
+    status, reply = conn.select(f'"{folder}"')
+    if status != "OK":
+        raise imaplib.IMAP4.error(f"SELECT {folder!r} failed: {reply!r}")
+    status, reply = conn.uid("SEARCH", None, criteria)
+    if status != "OK":
+        raise imaplib.IMAP4.error(f"SEARCH in {folder!r} failed: {reply!r}")
+    return reply[0].split()
 
 
 def flags(conn, uid):

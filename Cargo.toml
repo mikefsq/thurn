@@ -24,7 +24,7 @@ windows-sys = "0.61"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.95"
 publish = false
 version = "0.1.0"
 license = "GPL-3.0-or-later"

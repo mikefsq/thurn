@@ -61,55 +61,56 @@ impl Cache {
     }
 }
 
+enum LoadMode {
+    Folder { publish: bool },
+    Search { query: String, everywhere: bool },
+}
+
 impl Key {
     fn load(
-        &self,
+        self,
         paths: Paths,
-        q: &str,
-        everywhere: bool,
+        mode: LoadMode,
         hide: &[i64],
         names: &HashMap<i64, (String, String)>,
         cancelled: Arc<AtomicBool>,
         opening: Option<(i64, Vec<thurn_core::store::Row>)>,
-        publish: bool,
     ) -> anyhow::Result<Loaded> {
-        let mut store = if publish && self.threaded && q.is_empty() { Store::open_browser(&paths)? } else { Store::open_reader(&paths)? };
+        let publish = self.threaded && matches!(mode, LoadMode::Folder { publish: true });
+        let mut store = if publish { Store::open_browser(&paths)? } else { Store::open_reader(&paths)? };
         store.cancel_reads_when(cancelled.clone())?;
-        if !q.is_empty() || opening.is_some() || store.folder_count(&self.folders)? > 128 {
-            let index = if q.is_empty() {
-                Browse::new(store, &self.folders, self.threaded, self.sort, hide)?
-            } else {
+        let index = match mode {
+            LoadMode::Search { query, everywhere } => {
                 // Only enabled accounts appear in the mailbox map.
-                let all;
-                let folders = if everywhere {
-                    all = names.keys().copied().collect::<Vec<_>>();
-                    &all
-                } else {
-                    &self.folders
-                };
-                Browse::search(store, folders, q, self.sort, hide)?
-            };
-            let count = index.messages;
-            let (seq,revision) = index.snapshot();
-            let known = match opening {
-                Some((version, rows)) if version == revision => rows,
-                _ => Vec::new(),
-            };
-            return Ok(Loaded {
-                rows: PreparedRows::paged(index, paths, &known)?,
-                stamp: Stamp { count, seq, revision },
-            });
-        }
-        let seq = store.change_seq()?;
-        let revision = store.folder_revision(&self.folders)?;
-        let mut rows = store.list(&self.folders)?;
-        anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "list load cancelled");
-        if !hide.is_empty() {
-            rows.retain(|r| !hide.contains(&r.id));
-        }
-        let count = rows.len();
+                let folders = if everywhere { names.keys().copied().collect() } else { self.folders };
+                Browse::search(store, &folders, &query, self.sort, hide)?
+            }
+            LoadMode::Folder { .. } if opening.is_some() || store.folder_count(&self.folders)? > 128 => {
+                Browse::new(store, &self.folders, self.threaded, self.sort, hide)?
+            }
+            LoadMode::Folder { .. } => {
+                let seq = store.change_seq()?;
+                let revision = store.folder_revision(&self.folders)?;
+                let mut rows = store.list(&self.folders)?;
+                anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "list load cancelled");
+                if !hide.is_empty() {
+                    rows.retain(|r| !hide.contains(&r.id));
+                }
+                let count = rows.len();
+                return Ok(Loaded {
+                    rows: PreparedRows::build(rows, self.threaded, self.sort, names),
+                    stamp: Stamp { count, seq, revision },
+                });
+            }
+        };
+        let count = index.messages;
+        let (seq, revision) = index.snapshot();
+        let known = match opening {
+            Some((version, rows)) if version == revision => rows,
+            _ => Vec::new(),
+        };
         Ok(Loaded {
-            rows: PreparedRows::build(rows, self.threaded && q.is_empty(), self.sort, names),
+            rows: PreparedRows::paged(index, paths, &known)?,
             stamp: Stamp { count, seq, revision },
         })
     }
@@ -232,7 +233,11 @@ impl Gui {
         // A same-folder refresh must leave the displayed order intact until
         // GTK restores selection, open threads and the scroll anchor. Use
         // private positions for that refresh and republish on a later open.
-        let publish = !self.list.uses_shared_order();
+        let mode = if q.is_empty() {
+            LoadMode::Folder { publish: !self.list.uses_shared_order() }
+        } else {
+            LoadMode::Search { query: q, everywhere }
+        };
         let names = self.list.mailboxes.borrow().clone();
         let cache = self.rows.opening_cache.clone();
         glib::spawn_future_local(async move {
@@ -291,7 +296,7 @@ impl Gui {
                 }
             }
             let flag = token.clone();
-            let result = gio::spawn_blocking(move || spec.load(paths, &q, everywhere, &hide, &names, flag, seed, publish))
+            let result = gio::spawn_blocking(move || spec.load(paths, mode, &hide, &names, flag, seed))
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Message loader stopped")));
             let Some(g) = weak.upgrade() else { return };

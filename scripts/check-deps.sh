@@ -38,12 +38,17 @@ if [ "$os" = Darwin ]; then
     tool codesign 'local application signing'
 fi
 
+msrv=$("$(dirname "$0")/rust-version.sh" minimum) || exit 1
 if rust_info=$(rustc -vV 2>/dev/null); then
     rust_version=$(printf '%s\n' "$rust_info" | sed -n 's/^release: //p')
-    if printf '%s\n' "$rust_version" | awk -F. '{exit !($1 > 1 || ($1 == 1 && $2 >= 91))}'; then
+    if printf '%s\n' "$rust_version" | awk -F. -v min="$msrv" '{
+        split(min, req, ".")
+        for (i = 1; i <= 3; i++)
+            if ($i+0 != req[i]+0) exit ($i+0 < req[i]+0)
+    }'; then
         printf 'OK       rustc %s\n' "$rust_version"
     else
-        missing "Rust >= 1.91 (found $rust_version); update your Rust toolchain"
+        missing "Rust >= $msrv (found $rust_version); update your Rust toolchain"
     fi
     case "$rust_info" in
         *'host: x86_64-unknown-linux-gnu'*)
@@ -52,7 +57,7 @@ if rust_info=$(rustc -vV 2>/dev/null); then
             ;;
     esac
 else
-    missing 'working Rust >= 1.91 toolchain (https://rustup.rs)'
+    missing "working Rust >= $msrv toolchain (https://rustup.rs)"
 fi
 if cargo_version=$(cargo --version 2>/dev/null); then
     printf 'OK       %s\n' "$cargo_version"

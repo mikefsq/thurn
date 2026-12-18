@@ -793,7 +793,7 @@ impl EditorActions<'_> {
                 let cfg2 = cfg.clone();
                 me.run_edit("Deleting", move || {
                     if tell {
-                        thurn_core::send::block_on(invite::send_invitations(&cfg2, &paths, &calendar, &obj, &obj.ical, &occ.uid, "CANCEL", &[])).map_err(|e| format!("Not deleted: {e:#}"))?;
+                        thurn_core::send::block_on(invite::send_invitations(&cfg2, &paths, &calendar, &obj, &obj.ical, &occ.uid, "CANCEL")).map_err(|e| format!("Not deleted: {e:#}"))?;
                         if exchange { return Ok(format!("Canceled {name}")); }
                     }
                     let r = if one {

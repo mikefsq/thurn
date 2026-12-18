@@ -95,7 +95,7 @@ async fn people(api: &CollectionApi, ids: &[String]) -> Result<HashMap<String, V
     if ids.is_empty() {
         api.call("Principal/get", json!({"ids":[]})).await?;
     }
-    let mut pending = &ids[..];
+    let mut pending = ids;
     while !pending.is_empty() {
         let chunk = &pending[..pending.len().min(api.page().await?)];
         pending = &pending[chunk.len()..];

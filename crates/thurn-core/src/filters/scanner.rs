@@ -196,7 +196,7 @@ impl FileBatch<'_> {
             .stdin(Stdio::null())
             .output()?;
         anyhow::ensure!(
-            matches!(out.status.code(), Some(0 | 1 | 2)),
+            matches!(out.status.code(), Some(0..=2)),
             "ClamAV scan failed"
         );
         let text = String::from_utf8(out.stdout)?;

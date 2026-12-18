@@ -128,7 +128,7 @@ pub(super) async fn reply(cfg: &Config, paths: &Paths, account: &str, me: &Addr,
     };
     let text = format!("{who} {verb} this invitation:\n\n{}\n{}\n{}\n{}", inv.summary, when_text(&inv), inv.location, comment_text(comment));
     let subject = format!("{}: {}", answer_word(partstat), inv.summary);
-    let built = build(cfg, account, me, &[organizer.addr()], &subject, &text, &out.to_string(), "REPLY")?;
+    let built = build(cfg, account, me, &[organizer.addr()], &subject, &text, &out)?;
     let detail = format!("Your answer: {}{}", answer_word(partstat), said(comment));
     send_logged(cfg, paths, account, &built, "REPLY", &inv, instance.unwrap_or(0), detail).await?;
     Store::open(paths)?.set_answered(&ev.text("UID"), instance.unwrap_or(0), &me.email, partstat)?;
@@ -205,10 +205,10 @@ fn security_of(cfg: &Config, account: &str, from: &Addr) -> Option<crate::crypto
 
 /// Include readable text and HTML alongside text/calendar. Apply the sending identity's security
 /// policy.
-pub(super) fn build(cfg: &Config, account: &str, from: &Addr, to: &[Addr], subject: &str, text: &str, ics: &str, method: &str) -> Result<Built> {
+pub(super) fn build(cfg: &Config, account: &str, from: &Addr, to: &[Addr], subject: &str, text: &str, ics: &Component) -> Result<Built> {
     let domain = from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("localhost");
     let message_id = format!("{}@{domain}", crate::compose::random_hex(16)?);
-    let cal = MimePart::new(ContentType::new("text/calendar").attribute("method", method.to_string()).attribute("charset", "utf-8"), ics.to_string());
+    let cal = MimePart::new(ContentType::new("text/calendar").attribute("method", ics.text("METHOD")).attribute("charset", "utf-8"), ics.to_string());
     let html = MimePart::new(ContentType::new("text/html").attribute("charset", "utf-8"), html_of(text));
     let body = MimePart::new(ContentType::new("multipart/alternative"), vec![MimePart::new(ContentType::new("text/plain").attribute("charset", "utf-8"), text.to_string()), html, cal]);
     let message = crate::compose::message_builder(from, cfg.compose.user_agent())
@@ -247,13 +247,15 @@ pub(super) fn html_of(text: &str) -> String {
     out + "</body></html>"
 }
 
-/// Sends invitations (REQUEST) or a cancellation (CANCEL) for one of your
-/// events to `to` (all invitees if empty), from its identity.
-pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Object, root: &Component, uid: &str, method: &str, to: &[String]) -> Result<String> {
+/// Send a REQUEST or CANCEL from the organizer to all other attendees.
+pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Object, root: &Component, uid: &str, method: &str) -> Result<String> {
     let ev = root.master(Some(uid)).context("No event")?;
     let (account, from) = identity_of(cfg, ev).context("Choose the organizer's sending identity")?;
     anyhow::ensure!(cfg.account(&account)?.is_me(&from.email) && ev.get("ORGANIZER").is_some_and(|p|
         Person::of(p).email.eq_ignore_ascii_case(&from.email)), "Only the organizer can send invitations or cancellations");
+    let to: Vec<Addr> = ev.all("ATTENDEE").map(Person::of)
+        .filter(|p| !p.email.eq_ignore_ascii_case(&from.email)).map(|p| p.addr()).collect();
+    let recipients = to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ");
     // Exchange sends meeting mail on behalf of its calendar account.
     if crate::graph_calendar::is_graph(c) {
         let acct = cfg.pim_account(&c.account)?;
@@ -262,20 +264,11 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
             log_server(paths, &c.account, "CANCEL", o, None, "the invitees", "You canceled the event".into());
             return Ok(format!("cancellation sent by Microsoft 365 ({})", c.account));
         }
-        let people: Vec<Addr> = ev.all("ATTENDEE").map(Person::of).filter(|p| !p.email.eq_ignore_ascii_case(&from.email)).map(|p| p.addr()).collect();
-        crate::graph_calendar::write_event(&acct, paths, c, root, Some(o), Some(&people)).await?;
-        log_server(paths, &c.account, "REQUEST", o, None, &people.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", "), "Invitations".into());
-        return Ok(format!("invitations sent by Microsoft 365 ({}) to {}", c.account, people.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ")));
+        crate::graph_calendar::write_event(&acct, paths, c, root, Some(o), Some(&to)).await?;
+        log_server(paths, &c.account, "REQUEST", o, None, &recipients, "Invitations".into());
+        return Ok(format!("invitations sent by Microsoft 365 ({}) to {recipients}", c.account));
     }
-    let people: Vec<Person> = ev.all("ATTENDEE").map(Person::of).filter(|p| !p.email.eq_ignore_ascii_case(&from.email)).collect();
-    let to: Vec<Addr> = if to.is_empty() {
-        people.iter().map(Person::addr).collect()
-    } else {
-        to.iter().map(|t| people.iter().find(|p| p.email.eq_ignore_ascii_case(t)).map(Person::addr).unwrap_or(Addr { name: None, email: t.clone() })).collect()
-    };
-    if to.is_empty() {
-        bail!("nobody is invited");
-    }
+    anyhow::ensure!(!to.is_empty(), "nobody is invited");
     let mut out = itip(method, root, vec![]);
     for e in root.children_named("VEVENT").filter(|e| e.text("UID") == uid) {
         let mut e = itip_event(e);
@@ -294,11 +287,11 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
         _ => (format!("Invitation: {} @ {}", inv.summary, when_text(&inv)), format!("{who} invites you:")),
     };
     let desc = ev.text("DESCRIPTION");
-    let guests = people.iter().map(|p| p.addr().to_string()).collect::<Vec<_>>().join("\n  ");
+    let guests = to.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n  ");
     let text = format!("{line}\n\n{}\n{}\n{}\n\n{desc}\n\nInvited:\n  {guests}\n", inv.summary, when_text(&inv), inv.location);
-    let built = build(cfg, &account, &from, &to, &subject, &text, &out.to_string(), method)?;
+    let built = build(cfg, &account, &from, &to, &subject, &text, &out)?;
     send_logged(cfg, paths, &account, &built, method, &inv, 0, format!("{line}\n{}", when_text(&inv))).await?;
-    Ok(format!("{} sent to {} from {}", if method == "CANCEL" { "cancellation" } else { "invitation" }, to.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", "), from.email))
+    Ok(format!("{} sent to {} from {}", if method == "CANCEL" { "cancellation" } else { "invitation" }, recipients, from.email))
 }
 
 /// Sets who's invited to one of your events (and which of your addresses
@@ -321,7 +314,7 @@ pub async fn organize(cfg: &Config, paths: &Paths, cal: &Calendar, o: &Object, u
         calendar::put_back(&cfg.pim_account(&cal.account)?, paths, cal, o, root.clone()).await?;
     }
     if !send { return Ok(None) }
-    send_invitations(cfg, paths, cal, o, &root, uid, "REQUEST", &[]).await.map(Some)
+    send_invitations(cfg, paths, cal, o, &root, uid, "REQUEST").await.map(Some)
 }
 
 /// An event's people: (organizer, attendees).

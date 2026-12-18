@@ -56,6 +56,7 @@ impl TextCell {
     }
 
     fn plain(&self, text: &str, style: Style) {
+        let text = &*thurn_core::visible_text(text);
         if self.markup.take().is_some() {
             self.widget.set_attributes(None);
         }
@@ -199,6 +200,9 @@ pub(super) fn status_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
 
 fn show_subject(label: &TextCell, i: &Item, tags: &Tags) {
     let mut subject = i.row.display_subject();
+    if let std::borrow::Cow::Owned(clean) = thurn_core::visible_text(&subject) {
+        subject = clean.into();
+    }
     if i.count > 1 {
         use std::fmt::Write;
         let _ = write!(subject.to_mut(), "  ({})", i.count);

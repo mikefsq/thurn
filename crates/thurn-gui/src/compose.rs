@@ -486,7 +486,7 @@ impl Compose {
 
     fn snapshot(&self) -> String {
         let d = self.collect();
-        format!("{}|{}|{}|{}|{}|{}|{:?}|{:?}", d.from, list(&d.to), list(&d.cc), list(&d.bcc), d.subject, d.body, d.security, (d.attachments, d.send_at, d.reply_to, d.priority))
+        format!("{}|{}|{}|{}|{}|{}|{:?}|{:?}", d.from, list(&d.to), list(&d.cc), list(&d.bcc), d.subject, d.body, d.security, (d.attachments, d.unresolved, d.send_at, d.reply_to, d.priority))
     }
 
     fn modified(&self) -> bool {
@@ -683,7 +683,10 @@ impl Compose {
         let mut added = 0;
         for p in paths {
             if p.is_file() {
-                self.draft.borrow_mut().attachments.push(p);
+                let mut d = self.draft.borrow_mut();
+                // Choosing a file the saved draft listed resolves that entry.
+                d.unresolved.retain(|u| u != &p);
+                d.attachments.push(p);
                 added += 1;
             } else {
                 self.say(&format!("not a file: {}", p.display()), true);
@@ -697,21 +700,24 @@ impl Compose {
     fn show_attachments(self: &Rc<Self>) {
         self.attach_box.remove_all();
         let d = self.draft.borrow();
-        let mut items: Vec<(String, Option<u64>, Option<usize>, Option<usize>)> = d
-            .attachments
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let size = std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
-                (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), size, Some(i), None)
-            })
-            .collect();
-        items.extend(d.carried.iter().enumerate().map(|(i, c)| (c.name.clone(), Some(c.data.len() as u64), None, Some(i))));
-        self.attach_box.set_visible(!items.is_empty());
-        for (name, size, file_i, carried_i) in items {
+        enum Source { File(usize), Unresolved(usize), Carried(usize) }
+        let files = d.attachments.iter().enumerate().map(|(i, p)| {
+            let size = std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
+            (p.file_name().unwrap_or_default().to_string_lossy(), size, Source::File(i))
+        });
+        // Paths listed by a saved draft are never read. Show them as missing until the user
+        // attaches the file again.
+        let unresolved = d.unresolved.iter().enumerate().map(|(i, p)| {
+            (p.file_name().unwrap_or_default().to_string_lossy(), None, Source::Unresolved(i))
+        });
+        let carried = d.carried.iter().enumerate().map(|(i, c)| {
+            (std::borrow::Cow::Borrowed(c.name.as_str()), Some(c.data.len() as u64), Source::Carried(i))
+        });
+        self.attach_box.set_visible(!d.attachments.is_empty() || !d.unresolved.is_empty() || !d.carried.is_empty());
+        for (name, size, source) in files.chain(unresolved).chain(carried) {
             let tile = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             tile.add_css_class("attachment");
-            let ctype = gio::content_type_guess(Some(&name), None).0;
+            let ctype = gio::content_type_guess(Some(name.as_ref()), None).0;
             tile.append(&gtk::Image::from_gicon(&gio::content_type_get_icon(&ctype)));
             let size = match size {
                 Some(size) => {
@@ -720,7 +726,7 @@ impl Compose {
                 }
                 None => {
                     tile.add_css_class("error");
-                    tile.set_tooltip_text(Some("The file is missing. Attach it again or remove it before sending."));
+                    tile.set_tooltip_text(Some("Not attached: the file is missing or was listed by a saved draft. Attach it again or remove it before sending."));
                     "missing".into()
                 }
             };
@@ -733,11 +739,10 @@ impl Compose {
                 let Some(c) = w.upgrade() else { return };
                 {
                     let mut d = c.draft.borrow_mut();
-                    if let Some(i) = file_i {
-                        d.attachments.remove(i);
-                    }
-                    if let Some(i) = carried_i {
-                        d.carried.remove(i);
+                    match source {
+                        Source::File(i) => { d.attachments.remove(i); }
+                        Source::Unresolved(i) => { d.unresolved.remove(i); }
+                        Source::Carried(i) => { d.carried.remove(i); }
                     }
                 }
                 c.show_attachments();

@@ -14,7 +14,7 @@ impl Gui {
             css.load_from_string(CSS);
             gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
-        let prefs = Config::existing(&self.paths.config_file).map(|c| c.calendar).unwrap_or_default();
+        let prefs = self.cfg().calendar.clone();
         let tz_support = prefs.timezone_support;
         TWELVE.with(|t| t.set(prefs.twelve_hour()));
         let window = gtk::Window::builder().title("Calendar — thurn").default_width(1180).default_height(800).build();

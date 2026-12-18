@@ -74,11 +74,11 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
                 let result = async {
                     let Some(t) = prepare::<R>(&ctx, &store, &cmd)? else { return Ok(()) };
                     let first = handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
-                    if let Err(e) = &first && R::KIND == IdentityKind::Imap {
-                        if !network::interrupted(e) && !e.is::<FolderChanged>() {
-                            remote = None;
-                            return handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
-                        }
+                    if let Err(e) = &first && R::KIND == IdentityKind::Imap
+                        && !network::interrupted(e) && !e.is::<FolderChanged>()
+                    {
+                        remote = None;
+                        return handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
                     }
                     if let Err(e) = &first && R::KIND == IdentityKind::Remote && retry::unauthorized(e)
                         && let Some(session) = remote.take()

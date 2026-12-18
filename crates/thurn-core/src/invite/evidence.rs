@@ -3,9 +3,12 @@ use super::*;
 impl Invite {
     /// Called by the reader worker, never for an external file.
     pub fn check_message(&mut self, cfg: &Config, store: &Store, row: i64) {
-        if matches!(self.method.as_str(), "CANCEL" | "REPLY") {
-            self.checked = Some(self.verify_selected(cfg, store, row).map(|source| (row, source)).map_err(|e| e.to_string()));
-        }
+        self.checked = Some(self.verify_selected(cfg, store, row).map(|source| (row, source)).map_err(|e| e.to_string()));
+    }
+
+    /// The server-confirmed sender of the message this invitation came from.
+    pub fn verified_sender(&self) -> Option<&str> {
+        self.evidence().ok().map(|(_, source)| source.sender.as_str())
     }
 
     pub(super) fn verify_selected(&self, cfg: &Config, store: &Store, row: i64) -> Result<Source, SourceError> {
@@ -27,7 +30,8 @@ impl Invite {
         match self.method.as_str() {
             "REPLY" => { reply_update(object, self, &source.sender)?; }
             "CANCEL" => anyhow::ensure!(current_revision(self, object, false)?, "This cancellation is older than the stored event"),
-            _ => bail!("Expected a cancellation or reply"),
+            "COUNTER" => {}
+            _ => bail!("Expected a cancellation, reply or proposed time"),
         }
         Ok(())
     }
@@ -110,10 +114,14 @@ pub(super) fn agreement(cfg: &Config, o: &Object, inv: &Invite, source: &Source)
         organizers.next().is_some_and(|p| p.email.eq_ignore_ascii_case(&organizer)) && organizers.next().is_none()
     }), "The organizer differs from the saved invitation");
     let mine = cfg.mail_accounts().any(|a| a.is_me(&organizer));
+    let one_attendee = |e: &Component| e.all("ATTENDEE").map(Person::of).filter(|p| p.email.eq_ignore_ascii_case(&source.sender)).count() == 1;
     if inv.method == "REPLY" {
-        anyhow::ensure!(mine && inv.ical.children_named("VEVENT").all(|e| e.all("ATTENDEE").map(Person::of)
-            .filter(|p| p.email.eq_ignore_ascii_case(&source.sender)).count() == 1),
+        anyhow::ensure!(mine && inv.ical.children_named("VEVENT").all(one_attendee),
             "The verified sender must be an attendee replying to your event");
+    } else if inv.method == "COUNTER" {
+        anyhow::ensure!(mine && inv.ical.children_named("VEVENT").all(one_attendee)
+            && o.ical.children_named("VEVENT").any(|e| e.text("UID") == inv.uid && one_attendee(e)),
+            "The verified sender must be an attendee of your event proposing a new time");
     } else {
         anyhow::ensure!(!mine && source.sender.eq_ignore_ascii_case(&organizer), "Sender not confirmed as the organizer ({organizer})");
     }

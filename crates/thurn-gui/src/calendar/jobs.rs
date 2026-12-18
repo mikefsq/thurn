@@ -31,23 +31,31 @@ impl CalendarWin {
         let me = Rc::clone(self);
         glib::spawn_future_local(async move {
             let result = crate::jobs::work("calendar", job).await.and_then(|r| r);
+            let mut reload = !config_changed;
             if let Some(g) = me.gui() {
                 // The file write can succeed even when the subsequent feed fetch fails.
-                if config_changed { g.reload_config().await; }
-                g.refresh_invitations();
+                if config_changed {
+                    let before = g.cfg();
+                    g.reload_config().await;
+                    // A concurrent save may have published the subscription before
+                    // its feed arrived. Only then is the cache still due a refresh.
+                    reload = result.is_ok() && before.subscriptions == g.cfg().subscriptions;
+                } else {
+                    g.refresh_invitations();
+                }
                 match &result {
                     Err(e) => { g.record_activity(e, true); g.set_status(e, true); }
                     Ok(text) if !me.current() => g.set_status(text, false),
                     _ => {}
                 }
-                if !me.current() && let Some(win) = g.windows.calendar.borrow().clone() { win.reload(); }
+                if reload && !me.current() && let Some(win) = g.windows.calendar.borrow().clone() { win.reload(); }
             }
             if me.current() {
                 if let Some(form) = form {
                     form.set_sensitive(true);
                     if result.is_ok() && me.editor.child().as_ref() == Some(&form) { dismiss_editor(&me.editor); }
                 }
-                me.reload();
+                if reload { me.reload(); }
                 me.status.set_text(result.as_deref().unwrap_or_default());
                 if let Err(e) = result {
                     gtk::AlertDialog::builder().message("The calendar was not changed").detail(&e).build().show(Some(&me.window));

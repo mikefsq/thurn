@@ -76,6 +76,23 @@ fn probe(listener: &TcpListener, policy: &str, body: &str) -> anyhow::Result<boo
         assert_eq!(text.to_str(), "probe", "the unsanitized fixture must load");
     }
     window.close();
+    // Keep dispatching through teardown. Attribute late connections to
+    // this page and drain the listener before starting the next policy.
+    drop(view);
+    drop(session);
+    let mut quiet = Instant::now();
+    while quiet.elapsed() < Duration::from_millis(300) {
+        glib::MainContext::default().block_on(glib::timeout_future(Duration::from_millis(10)));
+        match listener.accept() {
+            Ok(_) => {
+                connected = true;
+                quiet = Instant::now();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(e) => return Err(e.into()),
+        }
+        anyhow::ensure!(start.elapsed() < Duration::from_secs(20), "proxy did not go quiet");
+    }
     Ok(connected)
 }
 

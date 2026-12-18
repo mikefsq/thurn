@@ -198,6 +198,10 @@ impl Gui {
                 let who = invite::proposer(&inv).map(|(p, _)| p.name.clone().unwrap_or(p.email)).unwrap_or_default();
                 head.set_markup(&format!("<b>{}</b> proposes a new time for <b>{what}</b>: {}{said}", glib::markup_escape_text(&who), when(&inv)));
                 match &existing {
+                    Some((o, c)) if inv.check_change(&self.cfg(), o).is_err() => {
+                        let reason = inv.check_change(&self.cfg(), o).err().map(|e| e.to_string()).unwrap_or_default();
+                        note.set_text(&format!("In {}. {reason}", c.name));
+                    }
                     Some((_, c)) => {
                         let calendar = c.id;
                         let ok = controls.primary.show("Accept Proposal");
@@ -357,8 +361,13 @@ impl Gui {
         }
         let save = match saved {
             None => Some((&bar.primary, "Add to Calendar")),
-            Some(o) if invite::can_update(inv, cal, o) => Some((&bar.secondary, "Update Event")),
-            _ => None,
+            Some(o) if invite::can_update(&self.cfg(), inv, cal, o) => Some((&bar.secondary, "Update Event")),
+            Some(o) => {
+                if let Some(reason) = invite::update_refused(&self.cfg(), inv, cal, o) {
+                    lines.push(format!("This message has a newer version of the event, which is not applied. {reason}."));
+                }
+                None
+            }
         };
         if let Some((action, label)) = save {
             action.show(label).set_tooltip_text(Some("Save to the selected calendar without sending a response"));

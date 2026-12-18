@@ -205,6 +205,10 @@ impl EmailReader for Client {
 
 /// Full listings attempted before giving up on a mailbox that keeps changing.
 const LISTING_ATTEMPTS: usize = 3;
+/// Largest mailbox listing held in memory.
+const MAX_LISTED: usize = 5_000_000;
+/// Change pages followed in one sync. Each page saves its state, so the next sync continues.
+const MAX_CHANGE_PAGES: usize = 1000;
 
 /// Restart pagination when queryState changes. If retries run out, leave memberships intact until
 /// a consistent listing is available.
@@ -213,6 +217,7 @@ async fn consistent_listing<F: Future<Output = Result<QueryResponse>>>(mut page:
         let mut ids = Vec::new();
         let mut query_state: Option<String> = None;
         loop {
+            anyhow::ensure!(ids.len() <= MAX_LISTED, "The server lists more than {MAX_LISTED} messages in one mailbox; stopped listing it");
             let resp = page(ids.len()).await?;
             if *query_state.get_or_insert_with(|| resp.query_state().to_owned()) != resp.query_state() {
                 continue 'attempt;
@@ -361,8 +366,12 @@ pub(super) async fn sync_emails<R: Remote>(
     };
     let fid_of: HashMap<&str, i64> = folders.iter().map(|(f, _, m)| (m.as_str(), *f)).collect();
     let mut state = state;
-    loop {
+    for page in 1.. {
         ctx.network.check()?;
+        if page > MAX_CHANGE_PAGES {
+            log::info!(account = acct; "JMAP: more than {MAX_CHANGE_PAGES} pages of changes, continuing next sync");
+            break;
+        }
         let changes = metadata::read("Email/changes", || client.changes(&state));
         let ch = match ctx.network.read(changes).await {
             Ok(ch) => ch,
@@ -383,6 +392,7 @@ pub(super) async fn sync_emails<R: Remote>(
             updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
         }
         updates.merge(ctx, remote, store, folders).await?;
+        anyhow::ensure!(!ch.has_more_changes() || ch.new_state() != state, "The JMAP server reported more changes without a new state");
         state = ch.new_state().to_string();
         store.set_state(acct, STATE_KEY, Some(&state))?;
         if !ch.has_more_changes() {

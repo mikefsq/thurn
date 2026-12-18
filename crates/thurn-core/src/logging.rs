@@ -252,9 +252,10 @@ fn open(path: &PathBuf) -> std::io::Result<std::fs::File> {
 
 fn limit(target: &str, configured: log::LevelFilter) -> log::LevelFilter {
     use log::LevelFilter::*;
-    // IMAP wire records include bare base64 responses and arbitrary message data.
+    // IMAP wire logs can contain credentials. HTML parser traces include
+    // message text and tag attributes even when personal details are hidden.
     configured.min(match target.split("::").next().unwrap_or_default() {
-        "async_imap" | "imap_proto" => Warn,
+        "async_imap" | "imap_proto" | "html5ever" | "markup5ever" => Warn,
         name if name.starts_with("thurn") => Trace,
         _ => Debug,
     })
@@ -337,12 +338,40 @@ mod tests {
         use log::LevelFilter::*;
         for configured in [Off, Error, Warn, Info, Debug, Trace] {
             for (target, cap) in [("thurn::sync", Trace), ("reqwest::connect", Debug), ("rustls::client", Debug),
-                ("async_imap::imap_stream", Warn), ("imap_proto::parser", Warn)] {
+                ("async_imap::imap_stream", Warn), ("imap_proto::parser", Warn),
+                ("html5ever::tokenizer", Warn), ("html5ever::tree_builder", Warn), ("markup5ever", Warn)] {
                 for record in log::Level::iter() {
                     assert_eq!(record <= super::limit(target, configured), record <= configured && record <= cap);
                 }
             }
         }
+    }
+
+    #[test]
+    fn html_parser_keeps_message_content_out_of_logs() -> anyhow::Result<()> {
+        // Install the process-wide logger only in an isolated test process.
+        if std::env::var_os("THURN_HTML_LOG_CHILD").is_none() {
+            for level in ["debug", "trace"] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "logging::tests::html_parser_keeps_message_content_out_of_logs"])
+                    .env("THURN_HTML_LOG_CHILD", "1").env("THURN_LOG", level).status()?;
+                assert!(status.success(), "{level}");
+            }
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let path = super::init(&crate::Paths { config_file: root.path().join("config.toml"), data_dir: root.path().join("data") })?;
+        for redact in [true, false] {
+            super::configure(&crate::config::LogPrefs { level: None, redact: Some(redact) });
+            let page = thurn_render::html_to_text(r#"<p title="PrivateAttribute">PrivateBody</p>"#, 80);
+            assert!(page.plain_text().contains("PrivateBody"));
+            log::debug!("finished rendering test message");
+        }
+        log::logger().flush();
+        let text = std::fs::read_to_string(path)?;
+        assert_eq!(text.matches("finished rendering test message").count(), 2);
+        assert!(!text.contains("PrivateBody") && !text.contains("PrivateAttribute"));
+        Ok(())
     }
 
     #[test]

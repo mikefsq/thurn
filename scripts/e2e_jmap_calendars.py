@@ -1,6 +1,5 @@
 """Exercise JMAP calendars through account setup and the real calendar CLI."""
 import json
-import os
 import sqlite3
 import subprocess
 import tempfile
@@ -9,7 +8,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e_lib import QuietHandler, serve
+from e2e_lib import QuietHandler, serve, profile_env
 from test_paths import CLI
 
 CORE = "urn:ietf:params:jmap:core"
@@ -143,7 +142,7 @@ class Server(QuietHandler):
 
 with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as server:
     def run(*args, success=True):
-        r = subprocess.run([CLI, *args], env=dict(os.environ, THURN_HOME=home),
+        r = subprocess.run([CLI, *args], env=profile_env(home),
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         out = r.stdout + r.stderr
         assert (r.returncode == 0) == success, out

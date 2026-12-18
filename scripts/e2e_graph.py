@@ -57,7 +57,7 @@ class RefusingSmtp(socketserver.StreamRequestHandler):
             verb = line[:4].upper()
             smtp_commands.append(verb)
             if verb in (b"EHLO", b"HELO"):
-                self.wfile.write(b"250-stub\r\n250 8BITMIME\r\n")
+                self.wfile.write(b"250-stub\r\n250-AUTH PLAIN LOGIN XOAUTH2\r\n250 8BITMIME\r\n")
             elif verb == b"MAIL":
                 self.wfile.write(b"530 5.7.57 Client not authenticated to send mail\r\n")
             elif verb == b"QUIT":

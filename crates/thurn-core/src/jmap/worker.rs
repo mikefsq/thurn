@@ -130,6 +130,8 @@ pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
 
 pub(super) const PING: u64 = 60;
 pub(crate) const PUSH_IDLE: Duration = Duration::from_secs(PING * 5 / 2);
+/// Largest push event held while waiting for its end. Real ones are a few hundred bytes.
+const MAX_PUSH_EVENT: usize = 4 << 20;
 
 pub(crate) async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32, connected: &mut bool, idle: Duration) -> Result<()> {
     let client = connect(&ctx.acct, &ctx.paths).await?;
@@ -141,12 +143,17 @@ pub(crate) async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt:
         if kick.send(Kick::All).is_err() { return Ok(()); }
     }
     let mut parser = jmap_client::event_source::parser::EventParser::default();
+    // The parser holds everything since the last complete event.
+    let mut pending = 0;
     loop {
         let Some(n) = parser.filter_notification() else {
             let Ok(Ok(Some(bytes))) = tokio::time::timeout(idle, stream.chunk()).await else { break };
+            pending += bytes.len();
+            anyhow::ensure!(pending <= MAX_PUSH_EVENT, "JMAP push sent more than {} MiB without a complete event", MAX_PUSH_EVENT >> 20);
             parser.push_bytes(bytes.to_vec());
             continue;
         };
+        pending = 0;
         match n {
             // jmap-client 0.4.5 decodes a comment-only SSE heartbeat as empty JSON.
             Err(jmap_client::Error::Parse(e)) if e.is_eof() && e.line() == 1 && e.column() == 0 => {}

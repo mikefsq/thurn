@@ -219,7 +219,14 @@ async fn load_session(http: &reqwest::Client, base: &Url) -> jmap_client::Result
 
 async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> jmap_client::Result<T> {
     let response = Jmap::handle_error(request.timeout(TIMEOUT).send().await?).await?;
-    Ok(serde_json::from_slice(&response.bytes().await?)?)
+    Ok(serde_json::from_slice(&limited(response).await?)?)
+}
+
+/// Largest JMAP session or method response read into memory.
+const MAX_RESPONSE: usize = 128 << 20;
+
+async fn limited(response: reqwest::Response) -> jmap_client::Result<Vec<u8>> {
+    thurn_dav::read_limited(response, MAX_RESPONSE).await.map_err(|e| Error::Internal(format!("{e:#}")))
 }
 
 fn check_access(
@@ -286,7 +293,7 @@ impl Client {
         )
         .await?;
         let reply: Response<SingleMethodResponse<R>> =
-            serde_json::from_slice(&response.bytes().await?)?;
+            serde_json::from_slice(&limited(response).await?)?;
         self.observe(session, reply.session_state());
         let mut responses = reply.unwrap_method_responses();
         if responses.len() != calls.len() {

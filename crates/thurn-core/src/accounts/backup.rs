@@ -190,9 +190,11 @@ pub(super) fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Resul
     }
 }
 
+type KeyringChange = (String, String, Option<(String, bool)>);
+
 pub(super) fn restore_secret(
     kind: &str, name: &str, secret: &str, legacy: bool,
-    changed: &mut Vec<(String, String, Option<(String, bool)>)>,
+    changed: &mut Vec<KeyringChange>,
 ) -> Result<()> {
     let previous = crate::secrets::lookup_entry(kind, name)?;
     crate::secrets::set_entry(kind, name, secret, legacy)?;

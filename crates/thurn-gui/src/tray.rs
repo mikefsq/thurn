@@ -94,7 +94,7 @@ fn pixmaps() -> Variant {
         && icon.rowstride() == icon.width() * 4
     {
         let mut bytes = icon.read_pixel_bytes().to_vec();
-        for pixel in bytes.chunks_exact_mut(4) {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
             pixel.rotate_right(1);
         }
         images.push((icon.width(), icon.height(), bytes));

@@ -33,12 +33,10 @@ pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str,
         }
         let text = String::from_utf8_lossy(part.contents());
         if let Some(mut inv) = parse(&text) {
-            if matches!(inv.method.as_str(), "REPLY" | "CANCEL") {
-                inv.part = msg.message_id().map(|mid| InviteSource {
-                    account: receiving_account.to_owned(), message_id: mid.into(),
-                    part: index, sha256: crate::store::digest(part.contents()),
-                });
-            }
+            inv.part = msg.message_id().map(|mid| InviteSource {
+                account: receiving_account.to_owned(), message_id: mid.into(),
+                part: index, sha256: crate::store::digest(part.contents()),
+            });
             return Some(InvitationPreview::Complete(identify(inv)));
         }
         if allow_preview && incomplete.is_none() {

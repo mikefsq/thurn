@@ -164,6 +164,25 @@ pub fn server_url(base: &str) -> Result<Url> {
 
 /// Bypass proxies for both HTTP and HTTPS loopback traffic.
 /// Remote connections retain the system's HTTPS proxy settings.
+/// Largest response read into memory from a calendar, contacts or feed server.
+pub const MAX_RESPONSE: usize = 128 << 20;
+
+/// Read a response body, refusing one larger than `limit` bytes before holding it all.
+pub async fn read_limited(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let too_large = || anyhow!("The server's response is larger than {} MiB", limit >> 20);
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 pub fn service_http(base: &Url) -> Result<reqwest::ClientBuilder> {
     require_https(base)?;
     let builder = reqwest::Client::builder();
@@ -240,7 +259,7 @@ impl Client {
                 continue;
             }
             let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            let bytes = resp.bytes().await.context("Reading DAV response body")?;
+            let bytes = read_limited(resp, MAX_RESPONSE).await.context("Reading DAV response body")?;
             let body = if status == StatusCode::MULTI_STATUS {
                 std::str::from_utf8(&bytes).context("Invalid UTF-8 in DAV multistatus")?.to_owned()
             } else {
@@ -762,6 +781,37 @@ mod tests {
         format!("http://{addr}/book/")
     }
 
+    /// A response is refused once it passes the limit, whether or not it declares its length.
+    #[tokio::test]
+    async fn oversized_responses_are_refused() {
+        let respond = |reply: Vec<u8>| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(&reply);
+            });
+            format!("http://{addr}/")
+        };
+        let get = |url: String| async move { reqwest::get(url).await.unwrap() };
+        let declared = respond(b"HTTP/1.1 200 OK\r\nContent-Length: 2000000000\r\n\r\nabc".to_vec());
+        let err = read_limited(get(declared).await, 1 << 20).await.unwrap_err();
+        assert!(err.to_string().contains("larger than 1 MiB"), "{err}");
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for _ in 0..40 {
+            chunked.extend_from_slice(format!("{:x}\r\n", 64 << 10).as_bytes());
+            chunked.extend(std::iter::repeat_n(b'x', 64 << 10));
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        assert!(read_limited(get(respond(chunked)).await, 1 << 20).await.is_err());
+        let small = respond(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc".to_vec());
+        assert_eq!(read_limited(get(small).await, 1 << 20).await.unwrap(), b"abc");
+    }
+
     /// Google can return 404 for current-user-principal even when the configured principal URL
     /// works.
     #[tokio::test]
@@ -814,7 +864,7 @@ mod tests {
         let me = "<response><href>/book/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response>";
         let card = "<response><href>a</href><propstat><prop><getetag>e1</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response>";
         assert_eq!(read(&format!("{me}{card}")).unwrap().changed.len(), 1);
-        assert!(read(&format!("{me}")).unwrap().complete);
+        assert!(read(me).unwrap().complete);
         assert!(read(card).is_err());
         assert!(read(&format!("{me}{card}{card}")).is_err());
         assert!(read(&format!("{me}{}", card.replace("<getetag>e1</getetag>", ""))).is_err());

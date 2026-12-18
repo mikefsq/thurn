@@ -78,6 +78,8 @@ impl Operation {
 use crate::sync::transfer;
 const API_TOTAL: Duration = Duration::from_secs(60);
 const READ_IDLE: Duration = Duration::from_secs(60);
+/// Largest Graph JSON response read into memory.
+const MAX_RESPONSE: u64 = 128 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Transfer { Api, Delta, Download, Upload }
@@ -188,8 +190,9 @@ impl Graph {
         let resp = self.request(op, url, body, if_match).await?;
         let method = op.method();
         let status = resp.status();
-        let bytes = transfer::read_body(resp, READ_IDLE, u64::MAX).await
-            .with_context(|| format!("{method} {url}"))?.unwrap();
+        let bytes = transfer::read_body(resp, READ_IDLE, MAX_RESPONSE).await
+            .with_context(|| format!("{method} {url}"))?
+            .with_context(|| format!("{method} {url}: the response is larger than {} MiB", MAX_RESPONSE >> 20))?;
         let text = String::from_utf8_lossy(&bytes);
         Ok((status, reply_body(&text).with_context(|| format!("{method} {url}"))?))
     }
@@ -213,7 +216,8 @@ impl Graph {
 
     pub(crate) async fn mail_delta_page(&self, url: &str) -> Result<Value> {
         let response = self.request_with_prefer(Operation::Get, url, None, None, Transfer::Delta).await?;
-        let bytes = response.bytes().await.with_context(|| format!("GET {url}"))?;
+        let bytes = transfer::read_body(response, READ_IDLE, MAX_RESPONSE).await.with_context(|| format!("GET {url}"))?
+            .with_context(|| format!("GET {url}: the response is larger than {} MiB", MAX_RESPONSE >> 20))?;
         serde_json::from_slice(&bytes).with_context(|| format!("GET {url}"))
     }
 
