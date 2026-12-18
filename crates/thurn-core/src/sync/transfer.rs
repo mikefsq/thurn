@@ -1,0 +1,178 @@
+//! Separate upload backpressure, response latency and download inactivity.
+//! A consumed chunk indicates local progress only, never confirmed delivery.
+use anyhow::Result;
+use bytes::Bytes;
+use reqwest::{RequestBuilder, Response};
+use std::{io, time::Duration};
+use tokio::time::{Instant, timeout};
+
+pub(crate) const UPLOAD_STALL: Duration = Duration::from_secs(60);
+pub(crate) const RESPONSE_WAIT: Duration = Duration::from_secs(120);
+
+fn stalled(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, reason)
+}
+
+pub(crate) async fn send_upload(
+    req: RequestBuilder,
+    mut body: Bytes,
+    stall: Duration,
+    wait: Duration,
+) -> Result<Response> {
+    let size = body.len();
+    let (tx, mut progress) = tokio::sync::watch::channel((Instant::now(), size == 0));
+    let stream = futures::stream::poll_fn(move |_| {
+        if body.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        let chunk = body.split_to(body.len().min(64 * 1024));
+        tx.send_replace((Instant::now(), body.is_empty()));
+        std::task::Poll::Ready(Some(Ok::<_, io::Error>(chunk)))
+    });
+    let send = req.header("Content-Length", size).body(reqwest::Body::wrap_stream(stream)).send();
+    tokio::pin!(send);
+    loop {
+        let (at, done) = *progress.borrow_and_update();
+        let deadline = at + if done { wait } else { stall };
+        tokio::select! {
+            biased;
+            result = &mut send => return Ok(result?),
+            changed = progress.changed(), if !done => {
+                if changed.is_err() { return Err(io::Error::new(io::ErrorKind::BrokenPipe, "Upload interrupted").into()); }
+            }
+            _ = tokio::time::sleep_until(deadline) => return Err(stalled(if done {
+                "Upload response timed out"
+            } else { "Upload stalled" }).into()),
+        }
+    }
+}
+
+pub(crate) async fn chunk(resp: &mut Response, idle: Duration) -> Result<Option<Bytes>> {
+    Ok(timeout(idle, resp.chunk()).await.map_err(|_| stalled("Response body stalled"))??)
+}
+
+pub(crate) async fn read_body(mut resp: Response, idle: Duration, limit: u64) -> Result<Option<Vec<u8>>> {
+    if resp.content_length().is_some_and(|n| n > limit) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    while let Some(data) = chunk(&mut resp, idle).await? {
+        if bytes.len() as u64 + data.len() as u64 > limit {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&data);
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::sleep,
+    };
+
+    /// Drive the provider's actual upload request, including its choice of deadline.
+    pub(crate) async fn check_upload(send: impl AsyncFn(String, Vec<u8>) -> Result<()>) -> Result<()> {
+        for mode in ["blocked", "silent", "slow"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/v1.0/me/mailFolders/sent/messages", listener.local_addr()?);
+            let size = if mode == "silent" { 65536 } else { 32 << 20 };
+            let server = async {
+                let mut input = BufReader::new(listener.accept().await?.0);
+                let mut line = String::new();
+                while input.read_line(&mut line).await? > 2 { line.clear(); }
+                let mut buf = vec![0; 65536];
+                for i in 1..=size / buf.len() {
+                    input.read_exact(&mut buf).await?;
+                    if mode == "blocked" { break; }
+                    if mode == "slow" && i % 16 == 0 {
+                        tokio::time::advance(Duration::from_secs(6)).await;
+                    }
+                }
+                if mode == "slow" {
+                    let body = format!(r#"{{"accountId":"a","blobId":"blob","type":"message/rfc822","size":{size}}}"#);
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    input.get_mut().write_all(reply.as_bytes()).await?;
+                } else {
+                    sleep(RESPONSE_WAIT * 2).await;
+                }
+                anyhow::Ok(())
+            };
+            let start = Instant::now();
+            let (result, served) = tokio::join!(async {
+                let result = send(url, vec![b'a'; size]).await;
+                (result, start.elapsed())
+            }, server);
+            served?;
+            let (sent, elapsed) = result;
+            if mode == "slow" {
+                sent?;
+                assert!(elapsed > RESPONSE_WAIT);
+            } else {
+                let (reason, limit) = if mode == "blocked" {
+                    ("Upload stalled", UPLOAD_STALL)
+                } else {
+                    ("Upload response timed out", RESPONSE_WAIT)
+                };
+                assert_eq!(sent.unwrap_err().root_cause().to_string(), reason);
+                assert_eq!(elapsed.as_secs(), limit.as_secs());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_backpressure_response_wait_and_read_idle_are_separate() -> Result<()> {
+        let mut listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/upload", listener.local_addr()?);
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let window = Duration::from_millis(600);
+        for mode in ["blocked", "silent", "stalled", "slow"] {
+            let size = if mode == "blocked" || mode == "slow" { 32 * 1024 * 1024 } else { 64 * 1024 };
+            let server = tokio::spawn(async move {
+                let mut input = BufReader::new(listener.accept().await?.0);
+                let mut line = String::new();
+                while input.read_line(&mut line).await? > 2 {
+                    line.clear();
+                }
+                let mut buf = vec![0; 65536];
+                for _ in 0..size / buf.len() {
+                    input.read_exact(&mut buf).await?;
+                    if mode == "blocked" {
+                        break;
+                    }
+                    if mode == "slow" {
+                        sleep(Duration::from_millis(2)).await;
+                    }
+                }
+                if matches!(mode, "stalled" | "slow") {
+                    input.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na").await?;
+                    if mode == "slow" {
+                        for b in b"bcd" {
+                            sleep(window / 2).await;
+                            input.get_mut().write_all(&[*b]).await?;
+                        }
+                    }
+                }
+                if mode != "slow" {
+                    sleep(window * 2).await;
+                }
+                Ok::<_, io::Error>(listener)
+            });
+            let sent = send_upload(client.post(&url), Bytes::from(vec![1; size]), window, window).await;
+            match mode {
+                "blocked" => assert_eq!(sent.unwrap_err().to_string(), "Upload stalled"),
+                "silent" => assert_eq!(sent.unwrap_err().to_string(), "Upload response timed out"),
+                "stalled" => {
+                    assert_eq!(read_body(sent?, window, 10).await.unwrap_err().to_string(), "Response body stalled")
+                }
+                _ => assert_eq!(read_body(sent?, window, 10).await?.unwrap(), b"abcd"),
+            }
+            listener = server.await??;
+        }
+        Ok(())
+    }
+}

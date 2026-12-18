@@ -468,7 +468,7 @@ pub fn convert(paths: &Paths, request: &Request) -> Result<String> {
             }
             if contacts {
                 crate::addressbook::sync(acct, paths)
-                    .await
+                    .await.and_then(crate::SyncOutcome::complete)
                     .context("Final contact sync failed. The online account was kept.")?;
             }
             Ok(())

@@ -1147,14 +1147,14 @@ pub fn parse_window(s: &str) -> Result<Window> {
     }
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u32 = num.parse().with_context(|| format!("bad window {s:?}"))?;
-    let days = match unit {
-        "d" => n,
-        "w" => n * 7,
-        "m" => n * 30,
-        "y" => n * 365,
+    let scale = match unit {
+        "d" => 1,
+        "w" => 7,
+        "m" => 30,
+        "y" => 365,
         _ => bail!("bad window {s:?}: use all, none, or e.g. 30d, 12w, 6m, 2y"),
     };
-    Ok(Window::Days(days))
+    Ok(Window::Days(n.checked_mul(scale).context("sync window too large")?))
 }
 
 pub fn parse_size(s: &str) -> Result<u64> {
@@ -1166,19 +1166,33 @@ pub fn parse_size(s: &str) -> Result<u64> {
         Some('G') => (&s[..s.len() - 1], 1 << 30),
         _ => (s, 1),
     };
-    Ok(num.trim().parse::<u64>().with_context(|| format!("bad size {s:?}"))? * mult)
+    num.trim().parse::<u64>().with_context(|| format!("bad size {s:?}"))?
+        .checked_mul(mult).filter(|&size| size <= i64::MAX as u64).context("size too large")
 }
 
 pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u64 = num.parse().with_context(|| format!("bad duration {s:?}"))?;
-    Ok(Duration::from_secs(match unit {
-        "s" | "" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
+    let scale = match unit {
+        "s" | "" => 1,
+        "m" => 60,
+        "h" => 3600,
         _ => bail!("bad duration {s:?}: use e.g. 30s, 5m, 1h"),
-    }))
+    };
+    let interval = Duration::from_secs(n.checked_mul(scale).context("duration too large")?);
+    std::time::Instant::now().checked_add(interval).context("poll deadline out of range")?;
+    Ok(interval)
+}
+
+#[test]
+fn unit_parsers_reject_overflow() {
+    assert!(parse_window("99999999y").is_err());
+    assert!(parse_size("99999999999G").is_err());
+    assert!(parse_size("9223372036854775808").is_err());
+    assert_eq!(parse_size("9223372036854775807").unwrap(), i64::MAX as u64);
+    assert!(parse_duration("18446744073709551615s").is_err());
+    assert!(parse_duration("9999999999999999h").is_err());
 }
 
 fn de_window<'de, D: Deserializer<'de>>(d: D) -> Result<Window, D::Error> {
@@ -1285,7 +1299,7 @@ impl Config {
         if !path.exists() {
             let dir = path.parent().context("Missing configuration directory")?;
             crate::platform::permissions::private_dir().recursive(true).create(dir)?;
-            match crate::platform::filesystem::publish_new(dir, path, EXAMPLE.as_bytes()) {
+            match crate::platform::filesystem::publish_new(dir, path, crate::accounts::initial_config().as_bytes()) {
                 Ok(()) => {},
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),

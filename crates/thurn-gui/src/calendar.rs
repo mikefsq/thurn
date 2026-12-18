@@ -3747,7 +3747,10 @@ impl Gui {
                 for a in cal::accounts(&cfg) {
                     if !network.online() { retry = true; break; }
                     match thurn_core::send::block_on(network.read(cal::sync(&a, &paths))) {
-                        Ok(n) if n > 0 => out.push((format!("{}: calendar: {n} changes", a.label()), false)),
+                        Ok(sync) if sync.pending_pages > 0 || sync.changes > 0 => {
+                            retry |= sync.pending_pages > 0;
+                            out.push((format!("{}: calendar: {sync}", a.label()), false));
+                        }
                         Ok(_) => {}
                         Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
                         Err(e) => out.push((format!("{}: calendar: {e:#}", a.label()), true)),

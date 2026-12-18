@@ -79,6 +79,19 @@ impl Operation {
     fn replayable(self) -> bool { matches!(self, Self::Get | Self::ReadPost | Self::Delete) }
 }
 
+use crate::sync::transfer;
+const API_TOTAL: Duration = Duration::from_secs(60);
+const READ_IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer { Api, Delta, Download, Upload }
+
+#[derive(Debug)]
+pub(crate) struct RenewalFailed;
+impl std::fmt::Display for RenewalFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Graph token renewal failed") }
+}
+
 pub struct Graph {
     origin: String,
     http: reqwest::Client,
@@ -144,7 +157,8 @@ pub struct Stored {
 fn client(base: &str) -> Result<reqwest::Client> {
     Ok(thurn_dav::service_http(&reqwest::Url::parse(base)?)?
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(60))
         .user_agent(concat!("thurn/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
@@ -194,45 +208,60 @@ impl Graph {
         let resp = self.request(op, url, body, if_match).await?;
         let method = op.method();
         let status = resp.status();
-        let text = resp.text().await.with_context(|| format!("{method} {url}"))?;
+        let bytes = transfer::read_body(resp, READ_IDLE, u64::MAX).await
+            .with_context(|| format!("{method} {url}"))?.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
         Ok((status, reply_body(&text).with_context(|| format!("{method} {url}"))?))
     }
 
+    pub(crate) async fn download_response(&self, url: &str) -> Result<reqwest::Response> {
+        self.request_with_prefer(Operation::Get, url, None, None, Transfer::Download).await
+    }
+
     pub(crate) async fn download(&self, url: &str, file: &mut std::fs::File) -> Result<()> {
-        let mut response = self.request(Operation::Get, url, None, None).await?;
-        while let Some(chunk) = response.chunk().await? {
+        let mut response = self.download_response(url).await?;
+        while let Some(chunk) = transfer::chunk(&mut response, READ_IDLE).await? {
             std::io::Write::write_all(file, &chunk)?;
         }
         Ok(())
     }
 
     pub(crate) async fn request(&self, op: Operation, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>) -> Result<reqwest::Response> {
-        self.request_with_prefer(op, url, body, if_match, None).await
+        let kind = if matches!(body, Some(("text/plain", _))) { Transfer::Upload } else { Transfer::Api };
+        self.request_with_prefer(op, url, body, if_match, kind).await
     }
 
     pub(crate) async fn mail_delta_page(&self, url: &str) -> Result<Value> {
-        let response = self.request_with_prefer(Operation::Get, url, None, None, Some("odata.maxpagesize=100")).await?;
+        let response = self.request_with_prefer(Operation::Get, url, None, None, Transfer::Delta).await?;
         let bytes = response.bytes().await.with_context(|| format!("GET {url}"))?;
         serde_json::from_slice(&bytes).with_context(|| format!("GET {url}"))
     }
 
-    async fn request_with_prefer(&self, op: Operation, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>, prefer: Option<&str>) -> Result<reqwest::Response> {
+    async fn request_with_prefer(&self, op: Operation, url: &str, body: Option<(&str, Vec<u8>)>, if_match: Option<&str>, kind: Transfer) -> Result<reqwest::Response> {
         anyhow::ensure!(on_graph(url, &self.origin), "{url} isn't a Microsoft Graph address; the sign-in isn't sent there");
         let method = op.method();
+        let body = body.map(|(mime, data)| (mime, bytes::Bytes::from(data)));
         let mut renewed = false;
         for attempt in 0..6 {
             let token = self.token.read().unwrap().clone();
             let mut req = self.http.request(method.clone(), url).bearer_auth(&token);
             if self.mail_account.is_some() { req = req.header("Prefer", "IdType=\"ImmutableId\""); }
-            if let Some(value) = prefer { req = req.header("Prefer", value); }
-            if let Some((kind, bytes)) = &body {
-                req = req.header("Content-Type", *kind).body(bytes.clone());
+            if kind == Transfer::Delta { req = req.header("Prefer", "odata.maxpagesize=100"); }
+            if let Some((mime, bytes)) = &body {
+                req = req.header("Content-Type", *mime);
+                if kind != Transfer::Upload { req = req.body(bytes.clone()); }
             }
-            if let Some(e) = if_match {
-                req = req.header("If-Match", e);
-            }
-            let resp = match req.send().await {
-                Err(e) if attempt < 5 && (e.is_connect() || op.replayable() && (e.is_timeout() || e.is_request())) => {
+            if let Some(e) = if_match { req = req.header("If-Match", e); }
+            let result = match kind {
+                Transfer::Upload => transfer::send_upload(req, body.as_ref().unwrap().1.clone(),
+                    transfer::UPLOAD_STALL, transfer::RESPONSE_WAIT).await,
+                Transfer::Download => tokio::time::timeout(API_TOTAL, req.send()).await
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Graph response timed out"))?.map_err(Into::into),
+                _ => req.timeout(API_TOTAL).send().await.map_err(Into::into),
+            };
+            let resp = match result {
+                Err(e) if attempt < 5 && e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_connect() || kind != Transfer::Download && op.replayable() && (e.is_timeout() || e.is_request())) => {
                     tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
                     continue;
                 }
@@ -240,23 +269,27 @@ impl Graph {
             };
             let status = resp.status();
             // A baseline of a large mailbox can outlive its access token.
-            if status == reqwest::StatusCode::UNAUTHORIZED && !renewed && attempt < 5
-                && let Some((acct, paths)) = &self.mail_account
-            {
-                let fresh = crate::oauth::graph_mail_token(acct, paths).await?;
-                if fresh != token {
-                    *self.token.write().unwrap() = fresh;
-                    renewed = true;
-                    continue;
+            if status == reqwest::StatusCode::UNAUTHORIZED && let Some((acct, paths)) = &self.mail_account {
+                if !renewed && attempt < 5 {
+                    let fresh = crate::oauth::graph_mail_token_except(acct, paths, &token).await
+                        .context(RenewalFailed)?;
+                    if fresh != token {
+                        *self.token.write().unwrap() = fresh;
+                        renewed = true;
+                        continue;
+                    }
                 }
+                return Err(anyhow::Error::msg(status).context(format!(
+                    "Microsoft rejected the sign-in for {}. Sign in again in Account Settings → Servers.", acct.label())));
             }
             if (status.as_u16() == 429 || op.replayable() && status.as_u16() == 503) && attempt < 5 {
                 let wait = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(2u64 << attempt);
+                drop(resp);
                 tokio::time::sleep(Duration::from_secs(wait.min(60))).await;
                 continue;
             }
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
+                let text = tokio::time::timeout(READ_IDLE, resp.text()).await.ok().and_then(Result::ok).unwrap_or_default();
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 // Error descriptions and proxy pages can echo private request data.
                 let code = v["error"]["code"].as_str().filter(|s| s.len() <= 80
@@ -501,6 +534,68 @@ pub fn from_card(card: &Card) -> Result<Value> {
 pub(crate) mod tests {
     use super::*;
 
+    pub(crate) async fn second_unauthorized(acct: &crate::config::Account, paths: &crate::Paths) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}/v1.0", listener.local_addr()?);
+        let graph = Graph {
+            http: client(&origin)?,
+            origin: origin.clone(),
+            token: String::from("access").into(),
+            mail_account: Some((Box::new(acct.clone()), paths.clone())),
+        };
+        let server = tokio::spawn(async move {
+            for token in ["access", "fresh"] {
+                let (mut socket, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await?);
+                }
+                assert!(String::from_utf8(request).unwrap().contains(&format!("Bearer {token}")));
+                socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let err = graph.download_response(&format!("{origin}/me")).await.unwrap_err();
+        assert!(err.to_string().contains("Sign in again"), "{err:#}");
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_deadline_includes_reading_the_response() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}/v1.0", listener.local_addr()?);
+        let graph = Graph {
+            http: client(&origin)?,
+            origin: origin.clone(),
+            token: String::from("test").into(),
+            mail_account: None,
+        };
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await?);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{").await?;
+            Ok::<_, std::io::Error>(socket)
+        });
+        let mut response = graph.request(Operation::Get, &format!("{origin}/me"), None, None).await?;
+        let mut socket = server.await??;
+        response.chunk().await?;
+        tokio::time::pause();
+        for _ in 0..2 {
+            tokio::time::advance(API_TOTAL / 3).await;
+            socket.write_all(b" ").await?;
+            assert!(response.chunk().await?.is_some());
+        }
+        tokio::time::advance(API_TOTAL / 2).await;
+        assert!(response.chunk().await.unwrap_err().is_timeout());
+        Ok(())
+    }
+
     // First consume the entire request. A replay gets a success response so
     // the assertion distinguishes lost acknowledgements from safe retries.
     pub(crate) async fn after_accept(op: Operation, first: u16) -> Result<()> {
@@ -531,6 +626,16 @@ pub(crate) mod tests {
             body.then(|| ("text/plain", b"data".to_vec())), None).await;
         server.abort();
         result.map(|_| ())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graph_mime_upload_uses_progress_deadlines() -> Result<()> {
+        transfer::tests::check_upload(async |url, bytes| {
+            let origin = url.split_once("/me/").unwrap().0.to_owned();
+            let graph = Graph { http: client(&origin)?, origin, token: "test".to_owned().into(), mail_account: None };
+            graph.call_raw(Operation::Post, &url, Some(("text/plain", bytes)), None).await?;
+            Ok(())
+        }).await
     }
 
     #[tokio::test]

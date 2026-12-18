@@ -25,6 +25,7 @@ pub mod build {
 }
 pub mod addressbook;
 mod dav_sync;
+pub use dav_sync::SyncOutcome;
 pub mod actions;
 pub mod attachments;
 pub mod calendar;

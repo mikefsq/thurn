@@ -379,6 +379,8 @@ def gtk_tests(home, address, profile):
         "reader::tests::rapid_preview_changes_keep_latest_body_and_scan_gate",
         "background::tests::background_windows_and_settings",
         "live::tests::live_theme_preserves_open_message",
+        "htmlview::reader_text_menu",
+        "settings::rules_with_and_without_message_selection",
         "live::tests::cached_html_keeps_previous_frame_and_header_until_ready",
         "live::tests::closing_message_window_releases_webview",
         "live::tests::quit_confirms_each_unsaved_draft",

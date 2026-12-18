@@ -77,6 +77,8 @@ src_install() {
 	doicon -s scalable packaging/dev.thurn.Mail.svg
 	insinto /usr/share/metainfo
 	doins packaging/dev.thurn.Mail.metainfo.xml
+	insinto /usr/share/thurn
+	doins packaging/rules.toml
 	doman "${T}"/thurn.1 "${T}"/thurn-cli.1
 	dodoc LICENSE
 }

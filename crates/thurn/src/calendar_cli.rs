@@ -109,7 +109,7 @@ pub fn run(cfg: &Config, paths: &Paths, args: &[String]) -> Result<()> {
             }
             for a in accts {
                 match block_on(calendar::sync(&a, paths)) {
-                    Ok(n) => println!("{}: {n} changes", a.label()),
+                    Ok(sync) => println!("{}: {sync}", a.label()),
                     Err(e) => {
                         failed = true;
                         eprintln!("{}: {e:#}", a.label());

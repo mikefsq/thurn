@@ -6,6 +6,44 @@ use std::{cell::RefCell, rc::Rc};
 use thurn_core::crypto::Tone;
 use thurn_render::{Kind, Link, Rendered};
 
+/// HTML readers are read-only. Route commands to this pane even when the
+/// popover has focus. Never expose the browser's navigation or download menu.
+#[cfg(has_html_view)]
+pub fn reader_actions(widget: &gtk::Box, copy: impl Fn() + 'static, select_all: impl Fn() + 'static) {
+    let group = gio::SimpleActionGroup::new();
+    let action = gio::SimpleAction::new("copy", None);
+    action.connect_activate(move |_, _| copy());
+    group.add_action(&action);
+    let action = gio::SimpleAction::new("select-all", None);
+    action.connect_activate(move |_, _| select_all());
+    group.add_action(&action);
+    let disabled = gio::SimpleAction::new("disabled", None);
+    disabled.set_enabled(false);
+    group.add_action(&disabled);
+    widget.insert_action_group("reader", Some(&group));
+}
+
+#[cfg(has_html_view)]
+pub fn reader_menu(widget: &gtk::Box, x: f64, y: f64, selected: bool) {
+    if !widget.is_mapped() { return; }
+    let menu = gio::Menu::new();
+    menu.append(Some("Cut"), Some("reader.disabled"));
+    menu.append(Some("Copy"), Some(if selected { "reader.copy" } else { "reader.disabled" }));
+    menu.append(Some("Paste"), Some("reader.disabled"));
+    menu.append(Some("Select All"), Some("reader.select-all"));
+    let pop = gtk::PopoverMenu::from_model(Some(&menu));
+    pop.set_has_arrow(false);
+    pop.set_parent(widget);
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    pop.connect_closed(|p| {
+        let weak = p.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(p) = weak.upgrade() && p.parent().is_some() { p.unparent(); }
+        });
+    });
+    pop.popup();
+}
+
 /// Reuse the heading. Only the first expansion builds children for this message.
 #[derive(Default)]
 struct Pending(RefCell<Option<Box<dyn FnOnce()>>>);

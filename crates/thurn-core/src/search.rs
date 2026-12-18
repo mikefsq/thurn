@@ -4,6 +4,7 @@
 //! budget report            match every word and allow prefix matches on the last
 //! "quarterly report"       phrase
 //! from:bob  to:carol       match part of a sender or recipient name or address
+//! from-address:alice@example.org  match a whole sender address, ignoring case
 //! subject:invoice          substring of the subject
 //! filename:pdf             substring of an attachment name
 //! body:widgets             word in the message text only
@@ -142,6 +143,7 @@ pub fn parse(q: &str) -> Result<Query> {
                     words.push(format!("{col}:{}*", quote(&val)));
                 }
             }
+            Some("from-address") => q_out.conditions.push(cond("m.sender_addr = ? COLLATE NOCASE", vec![val])),
             Some("body") => words.push(format!("body:{}", quote(&val))),
             Some("is") => q_out.conditions.push(match val.to_ascii_lowercase().as_str() {
                 "unread" | "new" => cond("m.flags & 1 = 0", vec![]),

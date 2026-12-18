@@ -528,7 +528,10 @@ const SMTP_SEND: &str = "https://outlook.office.com/SMTP.Send";
 const GRAPH_MAIL_RW: &str = "https://graph.microsoft.com/Mail.ReadWrite";
 
 pub async fn graph_mail_token(acct: &Account, paths: &Paths) -> Result<String> {
-    graph_token_for(acct, paths, vec![GRAPH_MAIL_RW], "mail sync").await
+    graph_token_for(acct, paths, vec![GRAPH_MAIL_RW], "mail sync", None).await
+}
+pub(crate) async fn graph_mail_token_except(acct: &Account, paths: &Paths, rejected: &str) -> Result<String> {
+    graph_token_for(acct, paths, vec![GRAPH_MAIL_RW], "mail sync", Some(rejected)).await
 }
 const GRAPH_MAIL_SEND: &str = "https://graph.microsoft.com/Mail.Send";
 
@@ -592,19 +595,20 @@ fn contacts_on(acct: &Account) -> bool {
 
 /// Exchange the account refresh token for a Graph token scoped to contacts and calendars.
 pub async fn graph_token(acct: &Account, paths: &Paths) -> Result<String> {
-    graph_token_for(acct, paths, graph_scopes(acct), "contacts/calendar").await
+    graph_token_for(acct, paths, graph_scopes(acct), "contacts/calendar", None).await
 }
 
 /// Keep the sending token separate so older grants without Mail.Send still work for contacts and calendars.
 pub async fn graph_send_token(acct: &Account, paths: &Paths) -> Result<String> {
-    graph_token_for(acct, paths, vec![GRAPH_MAIL_SEND], "sending").await
+    graph_token_for(acct, paths, vec![GRAPH_MAIL_SEND], "sending", None).await
 }
 
-async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str>, what: &'static str) -> Result<String> {
+async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str>, what: &'static str, rejected: Option<&str>) -> Result<String> {
     if let Some(t) = crate::graph_contacts::fixture_token()? {
         return Ok(t);
     }
     anyhow::ensure!(acct.is_microsoft(), "Graph requires Microsoft OAuth");
+    let rejected = rejected.map(str::to_owned);
     let acct = acct.clone();
     let paths = paths.clone();
     tokio::task::spawn_blocking(move || {
@@ -623,6 +627,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
         let cache = main.graph(&tag)?;
         if let Some(store_key::Entry { token: t, .. }) = store_key::read(&paths, &cache)?
             && t.expires_at > jiff::Timestamp::now().as_second() + 120
+            && rejected.as_ref() != Some(&t.access_token)
         {
             return Ok(t.access_token);
         }
@@ -664,7 +669,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
 
 /// Rotate and persist the refresh token when renewing an expired access token.
 pub async fn access_token(acct: &Account, paths: &Paths) -> Result<String> {
-    if acct.receives_graph() { return graph_token_for(acct, paths, vec![SMTP_SEND], "SMTP submission").await; }
+    if acct.receives_graph() { return graph_token_for(acct, paths, vec![SMTP_SEND], "SMTP submission", None).await; }
     access_token_except(acct, paths, None).await
 }
 
@@ -776,7 +781,7 @@ mod http_tests {
             let mut reader = BufReader::new(&socket);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert!(line.starts_with("POST /oauth "));
+            assert!(line.starts_with("POST /oauth ") || line.starts_with("POST /rotate "));
             let mut length = None;
             let mut content_type = String::new();
             loop {

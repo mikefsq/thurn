@@ -56,6 +56,7 @@ impl Client {
         let start = discovery.clone();
         let http = thurn_dav::service_http(&base)?
             .default_headers(headers.clone())
+            .tcp_keepalive(Duration::from_secs(60))
             .connect_timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() <= 5
@@ -136,9 +137,9 @@ impl Client {
     }
 
     #[cfg(test)]
-    pub(super) fn mock_downloads(&self, template: &str, parallel: usize) {
+    pub(super) fn mock_transfer(&self, field: &str, template: &str, parallel: usize) {
         let mut session = serde_json::to_value(&*self.session()).unwrap();
-        session["downloadUrl"] = template.into();
+        session[field] = template.into();
         session["capabilities"][CORE]["maxConcurrentRequests"] = parallel.into();
         self.cache.snapshot.write().unwrap().session =
             Arc::new(serde_json::from_value(session).unwrap());
@@ -156,20 +157,21 @@ impl Client {
         }
     }
 
-    pub(super) async fn upload(&self, raw: Vec<u8>) -> jmap_client::Result<UploadResponse> {
+    pub(super) async fn upload(&self, raw: Vec<u8>) -> Result<UploadResponse> {
         let session = self.current().await?;
         check_access(&session, MAIL, &self.account, "Email/import")?;
         let url = session.upload_url().replace("{accountId}", &self.account);
-        fetch(
-            self.http
-                .post(url)
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .body(raw),
-        )
-        .await
+        use crate::sync::transfer::{self, UPLOAD_STALL, RESPONSE_WAIT};
+        let req = self.http.post(url).header(header::CONTENT_TYPE, "application/octet-stream");
+        let response = transfer::send_upload(req, raw.into(), UPLOAD_STALL, RESPONSE_WAIT).await?;
+        // Error responses can also stall while jmap-client reads their details.
+        let response = tokio::time::timeout(TIMEOUT, Jmap::handle_error(response)).await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Upload error response timed out"))??;
+        let body = transfer::read_body(response, TIMEOUT, 10 << 20).await.context("Reading JMAP upload response")?
+            .context("Upload response too large")?;
+        Ok(serde_json::from_slice(&body)?)
     }
 
-    // Only the initial connection is timed. The push stream can stay open indefinitely.
     pub(super) async fn events(&self) -> jmap_client::Result<reqwest::Response> {
         let session = self.current().await?;
         check_access(&session, MAIL, &self.account, "Email/get")?;
@@ -177,7 +179,7 @@ impl Client {
             .event_source_url()
             .replace("{types}", "Email,Mailbox")
             .replace("{closeafter}", "no")
-            .replace("{ping}", "60");
+            .replace("{ping}", &super::PING.to_string());
         Jmap::handle_error(
             self.http
                 .get(url)

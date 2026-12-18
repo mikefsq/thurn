@@ -154,7 +154,23 @@ impl HtmlView {
             *hovered.borrow_mut() = link.as_ref().map(|uri| (uri.to_string(), label.to_string()));
             on_hover(link.as_deref(), label);
         });
-        view.connect_context_menu(|_, _, _| true);  // Suppress WebKit's default link-opening action.
+        let command = |name: &'static str| {
+            let weak = view.downgrade();
+            move || {
+                if let Some(view) = weak.upgrade() { view.execute_editing_command(name); }
+            }
+        };
+        crate::preview::reader_actions(&self.widget, command(webkit6::EDITING_COMMAND_COPY.as_str()),
+            command(webkit6::EDITING_COMMAND_SELECT_ALL.as_str()));
+        view.connect_context_menu(move |view, menu, hit| {
+            let selected = hit.context_is_selection()
+                || menu.items().iter().any(|item| item.stock_action() == webkit6::ContextMenuAction::Copy);
+            if let Some(widget) = view.parent().and_downcast::<gtk::Box>() {
+                let (x, y) = pointer.get();
+                crate::preview::reader_menu(&widget, x, y, selected);
+            }
+            true
+        });
         if let Some(fc) = view.find_controller() {
             let c = self.on_count.clone();
             fc.connect_counted_matches(move |_, n| {
@@ -446,4 +462,68 @@ fn locked_parts() -> (webkit6::Settings, webkit6::NetworkSession) {
     let dead = webkit6::NetworkProxySettings::new(Some("http://127.0.0.1:9"), &[]);
     session.set_proxy_settings(webkit6::NetworkProxyMode::Custom, Some(&dead));
     (settings, session)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated GTK display and clipboard"]
+fn reader_text_menu() -> anyhow::Result<()> {
+    use crate::live::tests::wait;
+    use gtk::glib;
+    gtk::init()?;
+    let html = HtmlView::new(Rc::new(|_, _, _, _| panic!("unexpected link")), Rc::new(|_, _| {}));
+    let win = gtk::Window::builder().default_width(500).default_height(350).child(&html.widget).build();
+    win.present();
+    let view = html.view();
+    let ready = Rc::new(Cell::new(false));
+    let done = ready.clone();
+    html.prepare("<p>Selected <a href='https://example.org'>text</a></p>", None, move |ok| {
+        done.set(ok);
+        true
+    });
+    wait(|| ready.get() && view.is_mapped());
+    view.grab_focus();
+    let open = |selected| {
+        let context = if selected { webkit6::HitTestResultContext::SELECTION } else { webkit6::HitTestResultContext::LINK };
+        let hit: webkit6::HitTestResult = glib::Object::builder().property("context", context.bits()).build();
+        let menu = webkit6::ContextMenu::new();
+        menu.append(&webkit6::ContextMenuItem::from_stock_action(webkit6::ContextMenuAction::OpenLink));
+        assert!(view.emit_by_name::<bool>("context-menu", &[&menu, &hit]));
+        let popup = html.widget.last_child().and_downcast::<gtk::PopoverMenu>().unwrap();
+        wait(|| popup.is_mapped());
+        let model = popup.menu_model().unwrap();
+        assert_eq!(model.n_items(), 4);
+        let actions = (0..4).map(|i| model.item_attribute_value(i, "action", None).unwrap().get::<String>().unwrap()).collect::<Vec<_>>();
+        let copy = if selected { "reader.copy" } else { "reader.disabled" };
+        assert_eq!(actions, ["reader.disabled", copy, "reader.disabled", "reader.select-all"]);
+        popup
+    };
+    let select = open(false);
+    select.activate_action("reader.select-all", None)?;
+    select.popdown();
+    wait(|| select.parent().is_none());
+    let main = glib::MainContext::default();
+    let text = main.block_on(view.evaluate_javascript_future("getSelection().toString()", None, None))?;
+    assert_eq!(text.to_str().trim(), "Selected text");
+    let copy = open(true);
+    let clipboard = view.clipboard();
+    let changed = Rc::new(Cell::new(false));
+    let copied = changed.clone();
+    clipboard.connect_changed(move |_| copied.set(true));
+    copy.activate_action("reader.copy", None)?;
+    copy.popdown();
+    wait(|| changed.get() && copy.parent().is_none());
+    assert_eq!(main.block_on(clipboard.read_text_future())?.unwrap().trim(), "Selected text");
+
+    let editor = crate::richtext::RichEditor::new();
+    win.set_child(Some(&editor.view));
+    let buf = editor.view.buffer();
+    buf.set_text("Draft");
+    editor.view.activate_action("selection.select-all", None)?;
+    editor.view.activate_action("clipboard.cut", None)?;
+    wait(|| buf.char_count() == 0);
+    editor.view.activate_action("clipboard.paste", None)?;
+    wait(|| buf.char_count() == 5);
+    win.close();
+    Ok(())
 }

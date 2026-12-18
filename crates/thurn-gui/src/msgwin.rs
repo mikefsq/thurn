@@ -168,6 +168,7 @@ impl MessageWindow {
             let (window, gui) = (Rc::downgrade(self), Rc::downgrade(gui));
             action.connect_activate(move |_, arg| {
                 let (Some(w), Some(g)) = (window.upgrade(), gui.upgrade()) else { return };
+                if name == "rule-from-message" { return g.rule_from_message(&w.row); }
                 let row = match g.store.row(w.id()) {
                     Ok(Some(row)) => row,
                     Ok(None) => { w.window.close(); return; }

@@ -42,6 +42,7 @@ Messages
     Combine words, quoted phrases, and filters such as from:, to:, subject:, filename:,
     body:, is:unread, has:attachment, in:, account:, after:, before:, newer:30d,
     older:1y, larger:5M, and smaller:100K.
+    Use from-address:alice@example.org to match the full sender address.
   thurn-cli compose [ACCOUNT]              Write a message in $EDITOR
   thurn-cli reply [--all] MESSAGE-ID       Reply to the sender or to all recipients
   thurn-cli forward [--attached] MESSAGE-ID

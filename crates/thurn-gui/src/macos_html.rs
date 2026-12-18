@@ -78,6 +78,7 @@ extern "C" fn event(
         b"focus" => {
             widget.grab_focus();
         }
+        b"selection" | b"menu" => crate::preview::reader_menu(&widget, x, y, kind == b"selection"),
         b"link" => (c.link)(&href, &label, x, y),
         b"hover" => (c.hover)((!href.is_empty()).then_some(href.as_ref()), &label),
         b"ready" | b"failed" => {
@@ -122,6 +123,15 @@ struct Reader {
 }
 
 impl Reader {
+    fn copy(&self) {
+        let Some(widget) = self.callbacks.widget.upgrade() else { return };
+        let clipboard = widget.clipboard();
+        let (ctx, callback) = completion(move |text| {
+            if !text.is_empty() { clipboard.set_text(&text); }
+        });
+        unsafe { thurn_html_selection(self.handle, ctx, callback) };
+    }
+
     fn hide(&self) {
         unsafe { thurn_html_position(self.handle, ptr::null_mut(), 0., 0., 0., 0.) };
     }
@@ -205,6 +215,12 @@ impl HtmlView {
             handle: unsafe { thurn_html_new(ctx, event) },
             callbacks,
             clock: RefCell::default(),
+        });
+        let (copy, all) = (Rc::downgrade(&reader), Rc::downgrade(&reader));
+        crate::preview::reader_actions(&widget, move || {
+            if let Some(reader) = copy.upgrade() { reader.copy(); }
+        }, move || {
+            if let Some(reader) = all.upgrade() { unsafe { thurn_html_select_all(reader.handle) }; }
         });
         // Listen only to GTK frames already being painted. A permanent tick
         // callback would force the entire mail window to redraw while idle.
@@ -361,14 +377,7 @@ impl HtmlView {
         }
         match action {
             "selection.select-all" => unsafe { thurn_html_select_all(self.reader.handle) },
-            "clipboard.copy" => {
-                let clipboard = self.widget.clipboard();
-                self.selected_text(move |s| {
-                    if let Some(s) = s {
-                        clipboard.set_text(&s);
-                    }
-                });
-            }
+            "clipboard.copy" => self.reader.copy(),
             _ => return false,
         }
         true

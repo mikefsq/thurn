@@ -241,13 +241,13 @@ pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalend
         }).collect())
 }
 
-/// Return the number of changed calendar objects.
-pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
+/// Synchronize one account. Large collections can continue on a later pass.
+pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
     sync_collections(acct, paths, false).await
 }
 
 pub(crate) async fn sync_for_archive(acct: &Account, paths: &Paths) -> Result<usize> {
-    sync_collections(acct, paths, true).await
+    sync_collections(acct, paths, true).await?.complete()
 }
 
 async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collection>, Result<()>)> {
@@ -272,10 +272,10 @@ async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collecti
     Ok((found, delegated.map(|_| ())))
 }
 
-async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Result<usize> {
-    if acct.jmap_calendars() { return crate::jmap_calendar::sync(acct, paths).await; }
+async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Result<crate::SyncOutcome> {
+    if acct.jmap_calendars() { return crate::jmap_calendar::sync(acct, paths).await.map(Into::into); }
     if crate::graph_calendar::uses_graph(acct) {
-        return crate::graph_calendar::sync(acct, paths).await;
+        return crate::graph_calendar::sync(acct, paths).await.map(Into::into);
     }
     let c = client(acct, paths).await?;
     let (mut found, delegated) = discover(&c, acct).await?;
@@ -284,7 +284,7 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Res
     if archiving && !keep.is_empty() {
         anyhow::bail!("Could not refresh shared calendars. Try again when they are available.");
     }
-    let mut changed = 0;
+    let mut outcome = crate::SyncOutcome::default();
     for col in found {
         if !col.components.is_empty() && !col.components.iter().any(|x| x.eq_ignore_ascii_case("VEVENT") || x.eq_ignore_ascii_case("VTODO")) {
             continue;
@@ -293,10 +293,10 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Res
         let id = store.upsert_calendar(&acct.name, &col.url, &col.name, &color, !col.writable, col.delegated)?;
         store.set_calendar_components(id, &col.components.join(","))?;
         keep.push(id);
-        changed += crate::dav_sync::collection(&c, &store, Kind::Calendars, id, &col).await?;
+        crate::dav_sync::collection(&c, &store, Kind::Calendars, id, &col, &mut outcome).await?;
     }
     store.drop_calendars(&acct.name, &keep)?;
-    Ok(changed)
+    Ok(outcome)
 }
 
 /// Keep cached delegation information if discovery fails so a partial listing cannot remove shared

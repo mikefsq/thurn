@@ -360,7 +360,12 @@ const BRIDGE: &str = r#"(() => {
     for (const type of ['click', 'auxclick', 'contextmenu', 'mouseover', 'mouseout']) {
         document.addEventListener(type, e => {
             const a = e.target.closest?.('a[href]');
-            if (!a) return;
+            if (type === 'contextmenu') {
+                e.preventDefault();
+                const selected = !window.getSelection().isCollapsed;
+                if (selected || !a) return send(selected ? 'selection' : 'menu', e, null);
+            }
+            if (!a || (type === 'auxclick' && e.button === 2)) return;
             if (type === 'mouseover') send('hover', e, a);
             else if (type === 'mouseout') send('hover', e, null);
             else { e.preventDefault(); send('link', e, a); }
@@ -406,14 +411,14 @@ impl Reader {
     }
 
     fn link_event(&self, json: &str) {
-        if !self.widget.upgrade().is_some_and(|w| w.is_mapped()) {
-            return;
-        }
+        let Some(widget) = self.widget.upgrade().filter(|w| w.is_mapped()) else { return };
         type Event = (String, String, String, f64, f64);
         let Ok((kind, uri, label, x, y)) = serde_json::from_str::<Event>(json) else {
             return;
         };
         match kind.as_str() {
+            "selection" | "menu" => crate::preview::reader_menu(
+                &widget, x * self.zoom.get(), y * self.zoom.get(), kind == "selection"),
             "hover" => (self.hover)((!uri.is_empty()).then_some(uri.as_str()), &label),
             "link" if !uri.is_empty() => (self.link)(&uri, &label, x * self.zoom.get(), y * self.zoom.get()),
             _ => (),
@@ -659,6 +664,25 @@ impl HtmlView {
             clock: RefCell::default(),
             query: RefCell::default(),
             zoom: Cell::new(1.),
+        });
+        let (copy, all) = (Rc::downgrade(&reader), Rc::downgrade(&reader));
+        crate::preview::reader_actions(&widget, move || {
+            let Some(reader) = copy.upgrade() else { return };
+            if let Some(view) = reader.front.borrow().as_ref() {
+                let widget = reader.widget.clone();
+                execute(&view.web, "window.getSelection().toString()", move |json| {
+                    if let Some(w) = widget.upgrade()
+                        && let Ok(text) = serde_json::from_str::<String>(&json)
+                        && !text.is_empty()
+                    {
+                        w.clipboard().set_text(&text);
+                    }
+                });
+            }
+        }, move || {
+            if let Some(reader) = all.upgrade() && let Some(view) = reader.front.borrow().as_ref() {
+                execute(&view.web, "window.getSelection().selectAllChildren(document.body)", |_| {});
+            }
         });
         let weak = Rc::downgrade(&reader);
         widget.connect_map(move |w| {
@@ -926,6 +950,15 @@ mod tests {
         wait_for(|| !clicked.borrow().is_empty());
         assert_eq!(clicked.take(), "Review https://example.invalid/");
         assert_eq!(evaluate(&view, "location.href"), r#""about:blank""#);
+
+        assert!(view.widget.activate_action("reader.select-all", None).is_ok());
+        assert!(evaluate(&view, "window.getSelection().toString()").contains("Review"));
+        evaluate(&view, "document.querySelector('a').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))");
+        let popup = || view.widget.last_child().and_downcast::<gtk::PopoverMenu>();
+        wait_for(|| popup().is_some_and(|p| p.is_mapped()));
+        assert!(clicked.borrow().is_empty());
+        popup().unwrap().popdown();
+        wait_for(|| popup().is_none());
 
         // Finish a real navigation behind each surface. The new page must
         // be visible already, and Windows must hit the covering surface.

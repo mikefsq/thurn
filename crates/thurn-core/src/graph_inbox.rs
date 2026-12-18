@@ -161,26 +161,8 @@ impl GraphRemote {
     }
 
     async fn mime(&mut self, id: &str, limit: u64) -> Result<Option<Vec<u8>>> {
-        let mut response = self
-            .graph
-            .request(
-                Operation::Get,
-                endpoint(&["messages", id, "$value"])?.as_str(),
-                None,
-                None,
-            )
-            .await?;
-        if response.content_length().is_some_and(|n| n > limit) {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if bytes.len() as u64 + chunk.len() as u64 > limit {
-                return Ok(None);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(Some(bytes))
+        let response = self.graph.download_response(endpoint(&["messages", id, "$value"])?.as_str()).await?;
+        sync::transfer::read_body(response, Duration::from_secs(60), limit).await
     }
 
     async fn change(
@@ -840,6 +822,7 @@ enum Check {
 }
 
 struct Schedule {
+    retry: Option<Instant>,
     folders: Instant,
     inbox: Option<Instant>,
     others: Instant,
@@ -847,11 +830,11 @@ struct Schedule {
 
 impl Schedule {
     fn new(now: Instant) -> Self {
-        Self { folders: now, inbox: None, others: now }
+        Self { retry: None, folders: now, inbox: None, others: now }
     }
 
     fn deadline(&self) -> Instant {
-        self.folders.min(self.others).min(self.inbox.unwrap_or(self.others))
+        self.folders.min(self.others).min(self.inbox.unwrap_or(self.others)).min(self.retry.unwrap_or(self.others))
     }
 
     fn next(&self, now: Instant) -> Check {
@@ -947,6 +930,15 @@ async fn refresh_folders(ctx: &Ctx, remote: &mut GraphRemote, store: &mut Store,
     Ok(())
 }
 
+fn body_failure(e: &anyhow::Error) -> bool {
+    if e.is::<crate::graph_contacts::RenewalFailed>() || e.is::<sync::network::NetworkChanged>() { return false; }
+    if let Some(status) = e.downcast_ref::<reqwest::StatusCode>() {
+        return status.is_server_error() || status.as_u16() == 429;
+    }
+    sync::network::interrupted(e) || e.downcast_ref::<reqwest::Error>()
+        .is_some_and(|r| r.is_body() || r.is_connect() || r.is_decode() || r.is_request())
+}
+
 async fn sync_once(
     ctx: &Ctx,
     kicks: &mut UnboundedReceiver<Kick>,
@@ -982,6 +974,11 @@ async fn sync_once(
     let account = &ctx.acct.name;
     // A separate CLI sync could have renamed or retired folders while we
     // released the account lock. Never apply a delta to a stale mapping.
+    // A body retry can be due independently of either delta timer.
+    if schedule.retry.is_some_and(|t| t <= Instant::now()) {
+        schedule.retry = None;
+        *resume = true;
+    }
     let inbox_poll = Check::Poll { inbox: true, others: false };
     let valid = if check == inbox_poll && !*resume {
         // Discovery orders the Inbox first. Validate just that one row on
@@ -1039,10 +1036,14 @@ async fn sync_once(
     let mut wake = Wakeups::default();
     let mut last_scan = Instant::now();
     if policy.bodies != Window::None {
-        for tracked in active {
+        // Keep Inbox first for delta polls. Rotate only the offline body queue.
+        const CURSOR: &str = "graph.next-body-folder";
+        let mut queue: VecDeque<_> = active.iter().filter(|t| !inbox_only || *resume || t.folder.role == Some("inbox")).collect();
+        let mut cursor = store.state(account, CURSOR)?;
+        if let Some(at) = queue.iter().position(|t| Some(&t.folder.id) == cursor.as_ref()) { queue.rotate_left(at); }
+        while let Some(tracked) = queue.pop_front() {
             let folder = &tracked.folder;
             let fid = tracked.fid;
-            if inbox_only && !*resume && folder.role != Some("inbox") { continue; }
             let key = format!("graph.body-policy.{fid}.{}", folder.id);
             let limits = format!("{:?}/{}", policy.attachments, policy.max_body_size);
             if store.state(account, &key)?.as_deref() != Some(&limits) {
@@ -1051,74 +1052,102 @@ async fn sync_once(
                     s.set_state(account, &key, Some(&limits))
                 })?;
             }
-            loop {
-                const BATCH_SIZE: usize = 64;
-                let missing =
-                    store.pending_downloads(fid, policy.bodies.since(), policy.max_body_size, BATCH_SIZE)?;
-                if missing.is_empty() {
-                    break;
-                }
-                progress.begin(ctx, store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
-                let mut ready = BodyBatch::default();
-                let mut requested = false;
-                for (uid, message) in missing {
-                    let Some(target) = store.capture(message, IdentityKind::Graph)? else { continue };
-                    if target.folder != fid || target.uid != uid { continue; }
-                    requested = true;
-                    let request = ctx.network.read(async {
-                        if let Attachments::UpTo(limit) = policy.attachments {
-                            let id = target.rid()?;
-                            let mut url = endpoint(&["messages", id, "attachments"])?;
-                            url.query_pairs_mut().append_pair("$select", "id,size");
-                            if remote
-                                .graph
-                                .pages(url.into())
-                                .await?
-                                .iter()
-                                .any(|a| a["size"].as_u64().is_none_or(|s| s > limit))
-                            {
-                                return Ok(None);
-                            }
+            const BATCH_SIZE: usize = 50;
+            let missing =
+                store.pending_downloads(fid, policy.bodies.since(), policy.max_body_size, BATCH_SIZE)?;
+            if missing.is_empty() { continue; }
+            let until = Instant::now() + Duration::from_secs(120);
+            let mut more = missing.len() == BATCH_SIZE;
+            progress.begin(ctx, store, fid, &folder.name, missing.len(), BATCH_SIZE)?;
+            let mut ready = BodyBatch::default();
+            let mut requested = false;
+            for (uid, message) in missing {
+                let Some(target) = store.capture(message, IdentityKind::Graph)? else { continue };
+                if target.folder != fid || target.uid != uid { continue; }
+                requested = true;
+                // Attachment metadata and MIME are both part of this message download.
+                let request = ctx.network.read(async {
+                    if let Attachments::UpTo(limit) = policy.attachments {
+                        let id = target.rid()?;
+                        let mut url = endpoint(&["messages", id, "attachments"])?;
+                        url.query_pairs_mut().append_pair("$select", "id,size");
+                        if remote
+                            .graph
+                            .pages(url.into())
+                            .await.context("Graph list message attachments")?
+                            .iter()
+                            .any(|a| a["size"].as_u64().is_none_or(|s| s > limit))
+                        {
+                            return Ok(None);
                         }
-                        remote.mime(target.rid()?, policy.max_body_size).await.context("Graph download message body")
-                    });
-                    let result = ready.wait(request, ctx, store, fid, &folder.name, progress).await?;
-                    let raw = match result {
-                        Ok(raw) => raw,
-                        Err(e) if is_not_found(&e) => None,
-                        Err(e) => {
-                            ready.commit(ctx, store, fid, &folder.name, progress)?;
-                            return Err(e);
-                        }
-                    };
-                    if ready.add(Body { target, raw, blob: None }) {
-                        ready.commit(ctx, store, fid, &folder.name, progress)?;
                     }
-                    if !once && Instant::now() >= schedule.deadline() { break; }
+                    remote.mime(target.rid()?, policy.max_body_size).await.context("Graph download message body")
+                });
+                let result = ready.wait(request, ctx, store, fid, &folder.name, progress).await?;
+                let raw = match result {
+                    Ok(raw) => raw,
+                    Err(e) if is_not_found(&e) => None,
+                    Err(e) => {
+                        ready.commit(ctx, store, fid, &folder.name, progress)?;
+                        if !body_failure(&e) { return Err(e); }
+                        // A failed probe is an account failure. Leave this row eligible.
+                        let mut url = endpoint(&["mailFolders", &folder.id])?;
+                        url.query_pairs_mut().append_pair("$select", "id");
+                        let (_, probe) = ctx.network.read(remote.graph.call(Operation::Get, url.as_str(), None, None)).await?;
+                        anyhow::ensure!(probe["id"].as_str() == Some(folder.id.as_str()), "Graph folder changed during download");
+                        if let Some(stopped) = sync::body_batch::record_failure(store, &target)? {
+                            progress.skipped(ctx, &folder.name);
+                            let action = if stopped { "paused until opened" } else { "deferred" };
+                            ctx.status(format!("Graph body download {action}: {e:#}"));
+                        }
+                        if Instant::now() >= until || !once && Instant::now() >= schedule.deadline() {
+                            more = true;
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if ready.add(Body { target, raw, blob: None }) {
+                    ready.commit(ctx, store, fid, &folder.name, progress)?;
                 }
-                if !requested { break; } // No current remote IDs left on this page.
-                ready.commit(ctx, store, fid, &folder.name, progress)?;
-                store.flush()?;
-                ctx.send(Event::Changed(fid));
-                wake.drain(kicks);
-                // Yield between transfers. The next pass continues pending
-                // downloads even if the intervening Inbox check was empty.
-                if !once && (wake.check || Instant::now() >= schedule.deadline()) {
-                    if wake.local { reconcile_maildir(ctx, remote, store).await?; }
-                    *resume = true;
-                    return Ok(Some(if wake.check { Check::Discover } else { schedule.next(Instant::now()) }));
-                }
-                if wake.local && last_scan.elapsed() >= Duration::from_secs(30) {
-                    reconcile_maildir(ctx, remote, store).await?;
-                    wake.local = false;
-                    last_scan = Instant::now();
-                }
+                if Instant::now() >= until || !once && Instant::now() >= schedule.deadline() { more = true; break; }
+            }
+            if !requested { continue; } // No current remote IDs left on this page.
+            ready.commit(ctx, store, fid, &folder.name, progress)?;
+            store.flush()?;
+            ctx.send(Event::Changed(fid));
+            if more { queue.push_back(tracked); }
+            let next = queue.front().map(|t| t.folder.id.as_str());
+            if cursor.as_deref() != next {
+                store.set_state(account, CURSOR, next)?;
+                cursor = next.map(str::to_owned);
+            }
+            wake.drain(kicks);
+            // Yield between transfers. The next pass continues pending
+            // downloads even if the intervening Inbox check was empty.
+            if !once && (wake.check || Instant::now() >= schedule.deadline()) {
+                if wake.local { reconcile_maildir(ctx, remote, store).await?; }
+                *resume = true;
+                return Ok(Some(if wake.check { Check::Discover } else { schedule.next(Instant::now()) }));
+            }
+            if wake.local && last_scan.elapsed() >= Duration::from_secs(30) {
+                reconcile_maildir(ctx, remote, store).await?;
+                wake.local = false;
+                last_scan = Instant::now();
             }
         }
     }
     if wake.local { reconcile_maildir(ctx, remote, store).await?; }
     *resume = false;
-    ctx.status("up to date");
+    if policy.bodies != Window::None
+        && let Some(at) = store.graph_body_retry(account, policy.bodies.since(), policy.max_body_size)? {
+        let wait = at.saturating_sub(jiff::Timestamp::now().as_second()).clamp(1, 3600) as u64;
+        schedule.retry = Some(Instant::now() + Duration::from_secs(wait));
+        ctx.status("Mail checked. Offline downloads waiting to retry");
+    } else {
+        schedule.retry = None;
+        ctx.status("up to date");
+    }
     Ok(None)
 }
 
@@ -1217,6 +1246,16 @@ mod tests {
             }
             schedule.advance(check, &policy, true, due + Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_deferred_body_wakes_before_the_next_folder_poll() {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.advance(Check::Discover, &SyncPolicy::default(), false, start);
+        schedule.retry = Some(start + Duration::from_secs(60));
+        assert_eq!(schedule.deadline(), start + Duration::from_secs(60));
+        assert_eq!(schedule.next(schedule.deadline()), Check::Poll { inbox: false, others: false });
     }
 
     #[test]

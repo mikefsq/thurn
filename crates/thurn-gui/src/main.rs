@@ -3235,11 +3235,24 @@ fn build_ui(
     menu.append_section(None, &message_scans);
     menu.append_section(None, &marks::menu());
     menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
-    menu.append_section(None, &section(&[("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
+    menu.append_section(None, &section(&[("Create Rule from Message…", "clicked.rule-from-message"), ("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
     menu.append_section(None, &section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]));
     menu.append_section(None, &section(&[("Save As…", "win.save-messages"), ("Print…", "win.print")]));
     let popover = gtk::PopoverMenu::from_model_full(&menu, gtk::PopoverMenuFlags::NESTED);
     marks::color_flags(popover.upcast_ref());
+    // Right-clicking one of several selected messages preserves the selection.
+    // Only the clicked row supplies the sender and account for a new rule.
+    let clicked = gio::SimpleActionGroup::new();
+    let rule = gio::SimpleAction::new("rule-from-message", None);
+    let target = Rc::new(RefCell::new(None));
+    let (row, weak) = (target.clone(), Rc::downgrade(&gui));
+    rule.connect_activate(move |_, _| {
+        if let (Some(g), Some(row)) = (weak.upgrade(), row.borrow().as_ref()) {
+            g.rule_from_message(row);
+        }
+    });
+    clicked.add_action(&rule);
+    popover.insert_action_group("clicked", Some(&clicked));
     popover.set_parent(&gui.list.view);
     let p2 = popover.clone();
     gui.list.view.connect_destroy(move |_| p2.unparent());
@@ -3250,6 +3263,9 @@ fn build_ui(
         if !g.list.selection.is_selected(pos) {
             g.list.selection.select_item(pos, true);
         }
+        let row = g.list.row_at(pos);
+        rule.set_enabled(row.is_some());
+        target.replace(row);
         g.scan_menu(&message_scans, true);
         flags.remove_all();
         if g.large_selection() {

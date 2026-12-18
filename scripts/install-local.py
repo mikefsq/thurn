@@ -91,6 +91,7 @@ def mac_app(stage, binary, destination, identity):
     resources = contents / 'Resources'
     resources.mkdir(parents=True)
     install_file(binary, contents / 'MacOS/thurn', 0o755)
+    install_file(ROOT / 'packaging/rules.toml', resources / 'share/thurn/rules.toml', 0o644)
     iconset = stage / 'Thurn.iconset'
     iconset.mkdir()
     for size in (16, 32, 128, 256, 512):
@@ -153,6 +154,7 @@ def install(prefix, binaries, app_dir=None):
                         str(binaries['thurn-cli'].parent), str(stage)],
                        cwd=ROOT, check=True, env={**os.environ, 'NO_GZIP': ''})
         files = [
+            (ROOT / 'packaging/rules.toml', 'share/thurn/rules.toml', 0o644),
             (stage / 'thurn.1.gz', 'share/man/man1/thurn.1.gz', 0o644),
             (stage / 'thurn-cli.1.gz', 'share/man/man1/thurn-cli.1.gz', 0o644),
         ]

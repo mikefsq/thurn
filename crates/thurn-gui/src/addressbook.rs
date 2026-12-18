@@ -1317,7 +1317,10 @@ impl Gui {
             for a in accounts {
                 if !network.online() { retry = true; break; }
                 match thurn_core::send::block_on(network.read(ab::sync(&a, &paths))) {
-                    Ok(n) if n > 0 => lines.push((format!("{}: address book: {n} changes", a.label()), false)),
+                    Ok(sync) if sync.pending_pages > 0 || sync.changes > 0 => {
+                        retry |= sync.pending_pages > 0;
+                        lines.push((format!("{}: address book: {sync}", a.label()), false));
+                    }
                     Ok(_) => {}
                     Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
                     Err(e) => lines.push((format!("{}: address book: {e:#}", a.label()), true)),

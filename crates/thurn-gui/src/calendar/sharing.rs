@@ -262,7 +262,7 @@ impl CalendarWin {
                                 if !c.subscribed {
                                     cal::subscribe(&acct, &paths, &c).await?;
                                 }
-                                cal::sync(&acct, &paths).await?;
+                                let outcome = cal::sync(&acct, &paths).await?;
                                 let store = thurn_core::store::Store::open(&paths)?;
                                 anyhow::ensure!(
                                     store
@@ -271,7 +271,7 @@ impl CalendarWin {
                                         .any(|r| r.account == acct.name && r.url == c.url),
                                     "The server did not return this calendar during sync."
                                 );
-                                Ok::<_, anyhow::Error>(format!("Added {}", c.name))
+                                Ok::<_, anyhow::Error>(format!("Added {} ({outcome})", c.name))
                             })
                             .map_err(|e| format!("{e:#}"))
                         });

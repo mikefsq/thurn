@@ -123,11 +123,11 @@ impl Jobs {
 }
 
 /// Continue after per-account failures and report changes alongside named errors.
-pub fn sync_each<T>(items: impl IntoIterator<Item = T>, name: impl Fn(&T) -> String, mut sync: impl FnMut(&T) -> anyhow::Result<usize>) -> (usize, Vec<String>) {
-    let (mut n, mut failed) = (0, vec![]);
+pub fn sync_each<T>(items: impl IntoIterator<Item = T>, name: impl Fn(&T) -> String, mut sync: impl FnMut(&T) -> anyhow::Result<thurn_core::SyncOutcome>) -> (thurn_core::SyncOutcome, Vec<String>) {
+    let (mut n, mut failed) = (thurn_core::SyncOutcome::default(), vec![]);
     for it in items {
         match sync(&it) {
-            Ok(k) => n += k,
+            Ok(k) => { n.changes += k.changes; n.pending_pages += k.pending_pages; }
             Err(e) => failed.push(format!("{}: {e:#}", name(&it))),
         }
     }
@@ -135,12 +135,25 @@ pub fn sync_each<T>(items: impl IntoIterator<Item = T>, name: impl Fn(&T) -> Str
 }
 
 /// The status line after syncing: the changes, or every failure.
-pub fn sync_result(what: &str, n: usize, failed: Vec<String>) -> anyhow::Result<String> {
+pub fn sync_result(what: &str, n: thurn_core::SyncOutcome, failed: Vec<String>) -> anyhow::Result<String> {
     if failed.is_empty() {
-        Ok(format!("{what} synced ({n} changes)"))
+        Ok(format!("{what} synced ({n})"))
     } else {
-        Err(anyhow::anyhow!("{what}: {n} changes; failed: {}", failed.join("; ")))
+        Err(anyhow::anyhow!("{what}: {n}; failed: {}", failed.join("; ")))
     }
+}
+
+#[test]
+fn paged_sync_reports_progress_without_hiding_real_errors() {
+    let run = |fail: bool| sync_each([1, 2, 3], |i| i.to_string(), |i| {
+        anyhow::ensure!(!fail || *i != 3, "offline");
+        Ok(thurn_core::SyncOutcome { changes: *i, pending_pages: if *i == 1 { 200 } else { 0 } })
+    });
+    let (outcome, failed) = run(false);
+    assert_eq!(sync_result("calendars", outcome, failed).unwrap(), "calendars synced (6 changes, continuing at next sync)");
+    let (outcome, failed) = run(true);
+    let error = sync_result("contacts", outcome, failed).unwrap_err().to_string();
+    assert!(error.contains("3 changes") && error.contains("3: offline"));
 }
 
 pub struct CalendarView {
@@ -458,7 +471,7 @@ impl CalendarView {
             // Continue refreshing other accounts after one fails.
             let (mut n, mut failed) = sync_each(cal::accounts(&cfg), |a| a.label().to_owned(), |a| block_on(cal::sync(a, &paths)));
             match block_on(cal::sync_subscriptions(&cfg, &paths, false)) {
-                Ok(k) => n += k,
+                Ok(k) => n.changes += k,
                 Err(e) => failed.push(format!("subscriptions: {e:#}")),
             }
             sync_result("calendars", n, failed)

@@ -422,7 +422,7 @@ mod tests {
             });
             crate::send::block_on(async {
                 let stream: Box<dyn imap::Io> = Box::new(tokio::net::TcpStream::connect(addr).await?);
-                imap::authenticate(&cfg.accounts[0], &paths, async_imap::Client::new(stream)).await?;
+                imap::authenticate(&cfg.accounts[0], imap::credentials(&cfg.accounts[0], &paths).await?, async_imap::Client::new(stream)).await?;
                 anyhow::Ok(())
             })?;
             server.join().unwrap();

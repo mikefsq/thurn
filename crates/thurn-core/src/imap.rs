@@ -2,6 +2,8 @@
 //! authentication.
 
 pub(crate) mod object_ids;
+pub(crate) mod activity;
+use std::time::Duration;
 
 use crate::config::{Account, Auth, Security};
 use crate::{Paths, oauth};
@@ -34,7 +36,7 @@ fn tls() -> TlsConnector {
     TlsConnector::from(Arc::new(crate::webpki_tls_config()))
 }
 
-async fn wrap_tls(host: &str, tcp: TcpStream) -> Result<Box<dyn Io>> {
+async fn wrap_tls(host: &str, tcp: activity::Watched<TcpStream>) -> Result<Box<dyn Io>> {
     let name = ServerName::try_from(host.to_string())?;
     Ok(Box::new(tls().connect(name, tcp).await?))
 }
@@ -44,43 +46,46 @@ pub async fn connect(acct: &Account, paths: &Paths) -> Result<Connected> {
     let im = acct.imap.as_ref().with_context(|| format!("account {} is not an IMAP account", acct.name))?;
     acct.check_oauth_mail()?;
     let host = im.security.connect_host(&im.host, "IMAP")?;
-    let tcp = TcpStream::connect((host, im.port()))
-        .await
-        .with_context(|| format!("connecting to {}:{}", im.host, im.port()))?;
-    let stream: Box<dyn Io> = match im.security {
-        Security::Tls => wrap_tls(&im.host, tcp).await?,
-        Security::Plain => Box::new(tcp),
-        Security::Starttls => {
-            let mut c = Client::new(tcp);
-            c.read_response().await?.ok_or_else(|| anyhow!("no greeting"))?;
-            c.run_command_and_check_ok("STARTTLS", None).await?;
-            wrap_tls(&im.host, c.into_inner()).await?
+    let login = credentials(acct, paths).await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tcp = activity::connect_socket(host, im.port())
+            .await
+            .with_context(|| format!("connecting to {}:{}", im.host, im.port()))?;
+        let tcp = activity::Watched::new(tcp);
+        let stream: Box<dyn Io> = match im.security {
+            Security::Tls => wrap_tls(&im.host, tcp).await?,
+            Security::Plain => Box::new(tcp),
+            Security::Starttls => {
+                let mut c = Client::new(tcp);
+                c.read_response().await?.ok_or_else(|| anyhow!("no greeting"))?;
+                c.run_command_and_check_ok("STARTTLS", None).await?;
+                wrap_tls(&im.host, c.into_inner()).await?
+            }
+        };
+        let mut client = Client::new(stream);
+        if im.security != Security::Starttls {
+            client.read_response().await?.ok_or_else(|| anyhow!("no greeting from {}", im.host))?;
         }
-    };
-    let mut client = Client::new(stream);
-    if im.security != Security::Starttls {
-        client.read_response().await?.ok_or_else(|| anyhow!("no greeting from {}", im.host))?;
-    }
 
-    authenticate(acct, paths, client).await
+        authenticate(acct, login, client).await
+    }).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "IMAP connection timed out"))?
 }
 
-pub(crate) async fn authenticate(acct: &Account, paths: &Paths, client: Client<Box<dyn Io>>) -> Result<Connected> {
-    let im = acct.imap.as_ref().context("Missing IMAP settings")?;
-    let mut session = match &acct.auth {
-        Auth::Password { .. } => {
-            let pw = password(acct).await?;
-            client.login(&im.user, pw).await.map_err(|(e, _)| e).context("login failed")?
-        }
+pub(crate) async fn credentials(acct: &Account, paths: &Paths) -> Result<String> {
+    match &acct.auth {
+        Auth::Password { .. } => password(acct).await,
         Auth::Token { .. } => bail!("account {}: token sign-in is for JMAP accounts", acct.name),
-        Auth::Oauth2 { .. } => {
-            let token = oauth::access_token(acct, paths).await?;
-            client
-                .authenticate("XOAUTH2", XOauth2 { user: im.user.clone(), token })
-                .await
-                .map_err(|(e, _)| e)
-                .context("XOAUTH2 login failed (run `thurn-cli auth` again?)")?
-        }
+        Auth::Oauth2 { .. } => oauth::access_token(acct, paths).await,
+    }
+}
+
+pub(crate) async fn authenticate(acct: &Account, login: String, client: Client<Box<dyn Io>>) -> Result<Connected> {
+    let im = acct.imap.as_ref().context("Missing IMAP settings")?;
+    let mut session = if acct.oauth_provider().is_some() {
+        client.authenticate("XOAUTH2", XOauth2 { user: im.user.clone(), token: login })
+            .await.map_err(|(e, _)| e).context("XOAUTH2 login failed (run `thurn-cli auth` again?)")?
+    } else {
+        client.login(&im.user, login).await.map_err(|(e, _)| e).context("login failed")?
     };
     log::trace!("IMAP sign-in succeeded ({})", if acct.oauth_provider().is_some() { "XOAUTH2" } else { "password" });
     let mut caps = session.capabilities().await?;

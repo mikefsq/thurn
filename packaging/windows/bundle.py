@@ -133,6 +133,8 @@ def stage(args, app):
     icons = app / 'share/icons/hicolor/scalable/apps'
     icons.mkdir(parents=True)
     shutil.copy2(ROOT / 'packaging/dev.thurn.Mail.svg', icons)
+    (app / 'share/thurn').mkdir()
+    shutil.copy2(ROOT / 'packaging/rules.toml', app / 'share/thurn')
     shutil.copy2(ROOT / 'LICENSE', app)
     shutil.copy2(HERE / 'README.txt', app)
 

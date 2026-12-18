@@ -6,7 +6,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 
-static int links, failures, completions;
+static int links, failures, completions, selectionMenus;
 static bool acceptPage = true;
 static NSString *response;
 static bool event(void *ctx, const char *kind, const char *href, const char *label, double x, double y) {
@@ -20,6 +20,7 @@ static bool event(void *ctx, const char *kind, const char *href, const char *lab
         assert(!strcmp(label, "Link label"));
         links++;
     }
+    if (!strcmp(kind, "selection")) selectionMenus++;
     if (!strcmp(kind, "failed"))
         failures++;
     return true;
@@ -111,6 +112,9 @@ int main(void) {
             return response != nil;
         });
         assert([response containsString:@"Link label"]);
+        evaluate(reader, @"document.querySelector('a').dispatchEvent(new MouseEvent('contextmenu', {bubbles:true}))");
+        waitUntil(^BOOL { return selectionMenus == 1; });
+        assert(links == 0);
         ThurnStyle changed = {"body{background:rgb(90, 80, 70)}", 90/255.f, 80/255.f, 70/255.f};
         thurn_html_style(handle, changed);
         assert([evaluate(reader, @"getComputedStyle(document.body).backgroundColor")

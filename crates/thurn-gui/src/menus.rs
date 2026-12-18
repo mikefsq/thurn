@@ -407,7 +407,10 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
             None => g.set_status("nothing moved yet (Move To… first)", false),
         }
     }));
-    add("rule-from-message", Box::new(|g| g.rule_from_message()));
+    add("rule-from-message", Box::new(|g| {
+        if let Some(row) = g.list.selected() { g.rule_from_message(&row); }
+        else { g.set_status("Select one message to create a rule.", false); }
+    }));
     add("apply-rules", Box::new(|g| {
         let ids = g.selected_ids(false);
         g.apply_rules(ids, "the selected messages");
@@ -901,21 +904,27 @@ impl Gui {
     }
 
     /// Open a disabled sender rule in Settings for review.
-    fn rule_from_message(self: &Rc<Self>) {
-        let Some(row) = self.list.selected() else { return };
-        let raw = self.store.load_body(row.id).ok().flatten().or_else(|| self.files.borrow().get(&row.id).map(|bytes|bytes.as_ref().clone()));
-        let from = raw
-            .as_deref()
-            .and_then(|r| mail_parser::MessageParser::default().parse_headers(r))
-            .and_then(|m| m.from().and_then(|a| a.first()).and_then(|a| a.address()).map(str::to_string))
-            .unwrap_or_default();
-        let account = self.account_of(row.folder_id);
-        let rule = thurn_core::config::Rule {
-            name: if from.is_empty() { "New rule".into() } else { format!("From {from}") },
-            when: if from.is_empty() { format!("subject:\"{}\"", row.subject.replace('"', "")) } else { format!("from:{from}") },
-            account,
+    pub(super) fn rule_from_message(self: &Rc<Self>, row: &store::Row) {
+        // The indexed address is available before the message body is downloaded.
+        let from = if row.id < 0 {
+            self.files.borrow().get(&row.id)
+                .and_then(|raw| mail_parser::MessageParser::default().parse_headers(raw.as_slice()))
+                .and_then(|m| m.from()?.first()?.address().map(str::to_owned))
+        } else {
+            self.store.sender_addr(row.id).ok().flatten()
+        };
+        let mut rule = thurn_core::config::Rule {
+            account: self.account_of(row.folder_id).filter(|a| self.cfg().accounts.iter().any(|x| x.name == *a)),
             ..Default::default()
         };
+        if let Some(addr) = from.filter(|a| !a.is_empty() && !a.contains('"')) {
+            rule.name = format!("From {addr}");
+            rule.when = format!(r#"from-address:"{addr}""#);
+        } else {
+            rule.name = "New rule".into();
+            let subject = row.subject.replace('"', "");
+            if !subject.is_empty() { rule.when = format!(r#"subject:"{subject}""#); }
+        }
         settings::Settings::open_rules(self, Some(rule));
     }
 

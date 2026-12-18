@@ -4,6 +4,7 @@
 //! between polls.
 
 pub(crate) mod body_batch;
+pub(crate) mod transfer;
 mod local;
 mod moves;
 #[cfg(target_os = "macos")]
@@ -416,6 +417,10 @@ impl OfflineProgress {
             if policy.attachments == crate::config::Attachments::All {
                 remaining += store.partial_body_count(fid, policy.bodies.since(), policy.max_body_size)?;
             }
+            if ctx.acct.receives_graph() {
+                let (_, deferred) = store.body_retry_status(fid, policy.bodies.since(), policy.max_body_size)?;
+                remaining = remaining.saturating_sub(deferred as usize);
+            }
             self.remaining = remaining.max(batch);
             if new_pass {
                 self.processed = 0;
@@ -426,6 +431,11 @@ impl OfflineProgress {
         }
         self.report(ctx, name);
         Ok(())
+    }
+
+    pub(crate) fn skipped(&mut self, ctx: &Ctx, name: &str) {
+        self.remaining = self.remaining.saturating_sub(1);
+        self.report(ctx, name);
     }
 
     pub(crate) fn advance(&mut self, ctx: &Ctx, name: &str, n: usize) {
@@ -493,6 +503,7 @@ impl Link {
         };
         let first = match self.uid_fetch(&uid_set(batch), "(UID BODYSTRUCTURE)").await {
             Ok(f) => return Ok((read(f), vec![])),
+            Err(e) if network::interrupted(&e) => return Err(e),
             Err(e) => e,
         };
         log::warn!(account = self.acct.name.as_str(); "structure of {} messages failed ({}); narrowing down", batch.len(), brief(&first));
@@ -501,6 +512,7 @@ impl Link {
             self.reconnect().await?;
             match self.uid_fetch(&uid_set(piece), "(UID BODYSTRUCTURE)").await {
                 Ok(f) => ok.extend(read(f)),
+                Err(e) if network::interrupted(&e) => return Err(e),
                 Err(_) => {
                     // Fall back to a full download only for the individual messages that fail to
                     // parse.
@@ -508,6 +520,7 @@ impl Link {
                     for &uid in piece {
                         match self.uid_fetch(&uid.to_string(), "(UID BODYSTRUCTURE)").await {
                             Ok(f) => ok.extend(read(f)),
+                            Err(e) if network::interrupted(&e) => return Err(e),
                             Err(e) => {
                                 log::warn!(account = self.acct.name.as_str(); "UID {uid}: structure unreadable ({}); downloading it whole", brief(&e));
                                 bad.push(uid);
@@ -526,6 +539,7 @@ impl Link {
     async fn fetch_headers(&mut self, name: &str, chunk: &[u32]) -> Result<Vec<Fetch>> {
         let first = match self.uid_fetch(&uid_set(chunk), HEADER_QUERY).await {
             Ok(f) => return Ok(f),
+            Err(e) if network::interrupted(&e) => return Err(e),
             Err(e) => e,
         };
         log::warn!(
@@ -539,6 +553,7 @@ impl Link {
             self.reconnect().await?;
             match self.uid_fetch(&uid_set(piece), HEADER_QUERY).await {
                 Ok(f) => out.extend(f),
+                Err(e) if network::interrupted(&e) => return Err(e),
                 Err(e) => {
                     log::warn!(
                         account = self.acct.name.as_str(); "{name}: UIDs {}-{} again ({}); fetching them without their structure",
@@ -1466,7 +1481,7 @@ fn store_batch(paths: &Paths, mut requested: HashMap<u32, CapturedTarget>, bodie
         }
         for (uid, t) in requested {
             if !s.still_current(&t)? || s.pending_body_attempts(t.id, t.folder, uid)?.is_none() { continue; }
-            if upgrading { s.defer_jmap_body(t.folder, uid)?; }
+            if upgrading { s.defer_body(t.folder, uid)?; }
             else { s.mark_body_unavailable(t.folder, &[uid])?; }
         }
         Ok(())
@@ -2028,7 +2043,7 @@ async fn run_idle(ctx: &Ctx, folder: &str, kick: &UnboundedSender<Kick>, attempt
         h.init().await?;
         let res = {
             let (fut, stop) = h.wait_with_timeout(Duration::from_secs(25 * 60));
-            let r = fut.await;
+            let r = imap::activity::QUIET_IDLE.scope((), fut).await;
             drop(stop);
             r?
         };

@@ -815,6 +815,7 @@ impl Downloader {
         Ok(thurn_dav::service_http(&reqwest::Url::parse(base)?)?
             .default_headers(headers)
             .redirect(crate::secure_redirects())
+            .tcp_keepalive(Duration::from_secs(60))
             .connect_timeout(idle)
             .read_timeout(idle)
             .build()?)
@@ -1073,37 +1074,34 @@ impl Backfill {
         // Partial assembly is sequential. Commit it and individual failures
         // immediately, including when credentials must be refreshed.
         self.ready.commit(ctx, store, folder, name, &mut self.progress)?;
-        let result = match result {
+        if target.folder != folder { return Ok(()); }
+        let raw = match result {
+            Ok(raw) => raw,
             Err(e) if unauthorized(&e) => return Err(e.context("JMAP body download")),
-            other => other,
+            Err(error) => {
+                if let Some(stopped) = crate::sync::body_batch::record_failure(store, &target)? {
+                    let reference = crate::logging::request_ref(&blob);
+                    let action = if stopped { "paused until opened" } else { "deferred" };
+                    let message = format!("JMAP body download {reference} {action}: {error:#}");
+                    if crate::sync::network::interrupted(&error) { ctx.status(message); }
+                    else { ctx.error(message); }
+                }
+                return Ok(());
+            }
         };
         let attempts = store.transaction(|s| {
-            if target.folder != folder || !s.still_current(&target)? { return Ok(None); }
-            let uid = target.uid;
-            let Some(attempts) = s.pending_body_attempts(target.id, folder, uid)? else { return Ok(None) };
-            match &result {
-                Ok(raw) => s.store_partial(folder, uid, raw)?,
-                Err(_) => s.defer_jmap_body(folder, uid)?,
-            }
-            Ok(Some(attempts))
+            if !s.still_current(&target)? { return Ok(None); }
+            let Some(n) = s.pending_body_attempts(target.id, folder, target.uid)? else { return Ok(None) };
+            s.store_partial(folder, target.uid, &raw)?;
+            Ok(Some(n))
         })?;
         let Some(attempts) = attempts else { return Ok(()) };
-        match result {
-            Ok(raw) => {
-                if attempts > 0 {
-                    let reference = crate::logging::request_ref(&blob);
-                    log::info!(account = ctx.acct.name.as_str(); "JMAP body download {reference} recovered after {attempts} failures ({} bytes)", raw.len());
-                }
-                ctx.downloaded(1, raw.len());
-                self.progress.advance(ctx, name, 1);
-            }
-            Err(error) => {
-                let reference = crate::logging::request_ref(&blob);
-                let message = format!("JMAP body download {reference} deferred: {error:#}");
-                if crate::sync::network::interrupted(&error) { ctx.status(message); }
-                else { ctx.error(message); }
-            }
+        if attempts > 0 {
+            let reference = crate::logging::request_ref(&blob);
+            log::info!(account = ctx.acct.name.as_str(); "JMAP body download {reference} recovered after {attempts} failures ({} bytes)", raw.len());
         }
+        ctx.downloaded(1, raw.len());
+        self.progress.advance(ctx, name, 1);
         Ok(())
     }
 }
@@ -1471,7 +1469,7 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
                     Err(error) => return Err(sign_in_error(error).context("JMAP download message bodies")),
                 }
             }
-            if let (Some(t), count) = store.jmap_body_retry_status(*fid, ctx.acct.sync.bodies.since(), ctx.acct.sync.max_body_size)? {
+            if let (Some(t), count) = store.body_retry_status(*fid, ctx.acct.sync.bodies.since(), ctx.acct.sync.max_body_size)? {
                 waiting += count;
                 retry_at = Some(retry_at.map_or(t, |previous: i64| previous.min(t)));
             }
@@ -1498,6 +1496,7 @@ async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, 
 /// EventSource covers all folders. A replacement stream cannot tell us which
 /// changes were missed while disconnected, so catch up from the durable cursor.
 pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
+    let mut connected = false;
     let mut attempt: u32 = 0;
     loop {
         let mut connection = ctx.network.connected().await;
@@ -1505,7 +1504,7 @@ pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
             biased;
             _ = connection.changed() => { attempt = 0; continue; }
             _ = kick.closed() => return,
-            result = run_pusher(&ctx, &kick, &mut attempt) => result,
+            result = run_pusher(&ctx, &kick, &mut attempt, &mut connected, PUSH_IDLE) => result,
         };
         if kick.is_closed() {
             return;
@@ -1529,19 +1528,22 @@ pub(crate) async fn pusher(ctx: Ctx, kick: UnboundedSender<Kick>) {
     }
 }
 
-async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32) -> Result<()> {
+const PING: u64 = 60;
+const PUSH_IDLE: Duration = Duration::from_secs(PING * 5 / 2);
+
+async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32, connected: &mut bool, idle: Duration) -> Result<()> {
     let client = connect(&ctx.acct, &ctx.paths).await?;
     let mut stream = tokio::time::timeout(transport::TIMEOUT, client.events())
         .await.context("JMAP push connection timed out")??;
     let started = Instant::now();
-    if *attempt > 0 {
+    if std::mem::replace(connected, true) {
         log::info!(account = ctx.acct.name.as_str(); "JMAP push reconnected, checking for missed mail");
         if kick.send(Kick::All).is_err() { return Ok(()); }
     }
     let mut parser = jmap_client::event_source::parser::EventParser::default();
     loop {
         let Some(n) = parser.filter_notification() else {
-            let Ok(Some(bytes)) = stream.chunk().await else { break };
+            let Ok(Ok(Some(bytes))) = tokio::time::timeout(idle, stream.chunk()).await else { break };
             parser.push_bytes(bytes.to_vec());
             continue;
         };
@@ -2012,7 +2014,26 @@ mod submission_tests {
                     continue;
                 }
                 if head.starts_with("GET /e ") {
-                    let bytes = answer("EventSource", &Value::Null).unwrap();
+                    let bytes = match answer("EventSource", &Value::Null) {
+                        Ok(bytes) => bytes,
+                        Err(status) => {
+                            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            let _ = sock.get_mut().write_all(reply.as_bytes()).await;
+                            continue;
+                        }
+                    };
+                    if let Some(count) = bytes.as_u64() {
+                        tokio::spawn(async move {
+                            let s = sock.get_mut();
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await;
+                            for _ in 0..count {
+                                tokio::time::sleep(Duration::from_secs(PING)).await;
+                                if s.write_all(b": ping\n\n").await.is_err() { return; }
+                            }
+                            std::future::pending::<()>().await;
+                        });
+                        continue;
+                    }
                     // Intentionally terminate the stream before the declared length.
                     let http = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n{}", bytes.as_str().unwrap());
                     let _ = sock.get_mut().write_all(http.as_bytes()).await;
@@ -2026,7 +2047,14 @@ mod submission_tests {
                     ).await;
                     continue;
                 }
-                let mut reply = if head.starts_with("GET /jmap/session ") {
+                let mut reply = if head.starts_with("POST /u ") {
+                    assert!(head.to_ascii_lowercase().contains("content-type: application/octet-stream"));
+                    match answer("Upload", &json!(body.len())) {
+                        Ok(value) => value,
+                        Err("drop connection") => continue,
+                        Err(error) => panic!("{error}"),
+                    }
+                } else if head.starts_with("GET /jmap/session ") {
                     assert!(head.lines().any(|line| line.to_ascii_lowercase().starts_with("authorization: ")));
                     let core = serde_json::json!({"maxSizeUpload": 50_000_000, "maxConcurrentUpload": 4, "maxSizeRequest": 10_000_000,
                         "maxConcurrentRequests": 4, "maxCallsInRequest": 16, "maxObjectsInGet": 500, "maxObjectsInSet": 500, "collationAlgorithms": []});
@@ -2064,6 +2092,68 @@ mod submission_tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn lost_submission_response_never_replays_the_upload_or_send() -> Result<()> {
+        let (_dir, ctx, _, _, _, _) = crate::sync::maildir_tests::fixture();
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let port = fake_jmap(move |method, args| {
+            tx.send(method.to_owned()).unwrap();
+            let list = |item: Value| json!({"accountId":"a","state":"s","list":[item],"notFound":[]});
+            match method {
+                "Identity/get" => Ok(list(json!({"id":"me","email":"me@example.org"}))),
+                "Mailbox/get" => Ok(list(json!({"id":"d","name":"Drafts","role":"drafts"}))),
+                "Upload" => Ok(json!({"accountId":"a","blobId":"blob","type":"message/rfc822","size":args})),
+                "Email/import" => {
+                    let id = args["emails"].as_object().unwrap().keys().next().unwrap();
+                    Ok(json!({"accountId":"a","newState":"n","created":{(id):{"id":"draft"}}}))
+                }
+                "EmailSubmission/set" => Err("drop connection"),
+                "Email/set" => Ok(json!({"accountId":"a","newState":"s","destroyed":["draft"]})),
+                _ => panic!("unexpected {method}"),
+            }
+        }).await;
+        let mut cfg: crate::config::Config = toml::from_str("")?;
+        cfg.accounts.push(account(port));
+        let mut draft = crate::compose::Draft::new(&cfg, "a")?;
+        draft.to = crate::compose::parse_addrs("you@example.org");
+        let err = submit(&cfg.accounts[0], &ctx.paths, &draft.build()?).await.unwrap_err();
+        assert!(!crate::send::not_sent(&err), "{err:#}");
+        let methods = std::iter::from_fn(|| calls.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(methods, ["Identity/get", "Mailbox/get", "Upload", "Email/import", "EmailSubmission/set", "Email/set"]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jmap_upload_uses_progress_deadlines() -> Result<()> {
+        let port = fake_jmap(|method, _| panic!("unexpected {method}")).await;
+        let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
+        crate::sync::transfer::tests::check_upload(async |url, bytes| {
+            client.mock_transfer("uploadUrl", &url, 1);
+            assert_eq!(client.upload(bytes).await?.take_blob_id(), "blob");
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn interrupted_upload_is_retried_only_by_the_caller() -> Result<()> {
+        let (tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let mut disconnect = true;
+        let port = fake_jmap(move |method, length| {
+            assert_eq!(method, "Upload");
+            tx.send(length.as_u64().unwrap()).unwrap();
+            if std::mem::take(&mut disconnect) { return Err("drop connection"); }
+            Ok(json!({"accountId":"a","blobId":"blob","type":"message/rfc822","size":length}))
+        }).await;
+        let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
+        let raw = vec![b'x'; 256 * 1024 + 3];
+        assert!(client.upload(raw.clone()).await.is_err());
+        assert_eq!(calls.try_recv()?, raw.len() as u64);
+        assert!(calls.try_recv().is_err());
+        assert_eq!(client.upload(raw.clone()).await?.take_blob_id(), "blob");
+        assert_eq!(calls.try_recv()?, raw.len() as u64);
+        Ok(())
     }
 
     #[tokio::test]
@@ -2338,11 +2428,64 @@ mod submission_tests {
             Ok(json!("event: close\ndata: {}\n\n"))
         }).await);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        run_pusher(&ctx, &tx, &mut 0).await?;
+        let mut connected = false;
+        run_pusher(&ctx, &tx, &mut 0, &mut connected, PUSH_IDLE).await?;
         assert!(rx.try_recv().is_err());
-        let error = run_pusher(&ctx, &tx, &mut 1).await.unwrap_err();
+        let error = run_pusher(&ctx, &tx, &mut 1, &mut connected, PUSH_IDLE).await.unwrap_err();
         assert!(matches!(error.downcast_ref::<E>(), Some(E::Parse(_))));
         assert_eq!(rx.try_recv()?, Kick::All);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn push_reconnects_are_bounded_during_delayed_recovery() -> Result<()> {
+        let (_dir, mut ctx, _store, _, _, _events) = crate::sync::maildir_tests::fixture();
+        let (seen, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let start = Instant::now();
+        let port = fake_jmap(move |method, _| {
+            assert_eq!(method, "EventSource");
+            let elapsed = start.elapsed().as_secs();
+            seen.send(elapsed).unwrap();
+            match elapsed {
+                0 => Ok(json!(": heartbeat\n\n")), // break a previously working stream
+                1..600 => Err("503 Unavailable"),
+                _ => Ok(json!(0)),
+            }
+        }).await;
+        ctx.acct = account(port);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(pusher(ctx, tx));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1000), rx.recv()).await?, Some(Kick::All));
+        for expected in [0, 2, 32, 92, 212, 452, 932] {
+            assert_eq!(attempts.try_recv()?, expected);
+        }
+        assert!(attempts.try_recv().is_err() && rx.try_recv().is_err());
+        drop(rx);
+        worker.await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeats_extend_push_deadline_and_silence_forces_catchup() -> Result<()> {
+        let (_dir, mut ctx, _store, _, _, _events) = crate::sync::maildir_tests::fixture();
+        ctx.acct = account(
+            fake_jmap(|method, _| {
+                assert_eq!(method, "EventSource");
+                Ok(json!(10))
+            })
+            .await,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut connected = false;
+        let start = Instant::now();
+        tokio::time::timeout(PUSH_IDLE * 6, run_pusher(&ctx, &tx, &mut 0, &mut connected, PUSH_IDLE)).await??;
+        assert_eq!(start.elapsed().as_secs(), 10 * PING + PUSH_IDLE.as_secs());
+        assert!(rx.try_recv().is_err());
+        // Reconnect after backoff was reset, without any new state event.
+        ctx.acct = account(fake_jmap(|_, _| Ok(json!(0))).await);
+        tokio::time::timeout(PUSH_IDLE * 2, run_pusher(&ctx, &tx, &mut 0, &mut connected, PUSH_IDLE)).await??;
+        assert_eq!(rx.try_recv()?, Kick::All);
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 
@@ -2371,7 +2514,7 @@ mod submission_tests {
         let port = listener.local_addr()?.port();
         let mock = fake_jmap(|_, _| unreachable!()).await;
         let client = session_with_credentials(&account(mock), Credentials::bearer("test")).await?;
-        client.mock_downloads(&format!("http://127.0.0.1:{port}/{{blobId}}"), 1);
+        client.mock_transfer("downloadUrl", &format!("http://127.0.0.1:{port}/{{blobId}}"), 1);
         let dl = Downloader {
             http: Downloader::http_client("http://127.0.0.1", Default::default(), idle)?,
             client: Arc::new(client),
@@ -2445,7 +2588,7 @@ mod submission_tests {
         ctx.acct.sync.bodies = Window::All;
         let client = connect(&ctx.acct, &ctx.paths).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        client.mock_downloads(&format!("http://{}/{{blobId}}", listener.local_addr()?), 2);
+        client.mock_transfer("downloadUrl", &format!("http://{}/{{blobId}}", listener.local_addr()?), 2);
         let dl = Downloader::new(&client)?;
         let (kick, mut kicks) = tokio::sync::mpsc::unbounded_channel();
         let (release, released) = tokio::sync::oneshot::channel();
@@ -2515,6 +2658,7 @@ mod submission_tests {
         assert_eq!(store.load_body(message)?.unwrap(), b"complete");
         store.delete_uids(inbox, &[1])?;
         store.insert_headers(inbox, &[header()])?;
+        assert_eq!(crate::sync::body_batch::record_failure(&store, &target)?, None);
         queue.save(&ctx, &mut store, inbox, "INBOX", late(), false)?;
         queue.ready.commit(&ctx, &store, inbox, "INBOX", &mut queue.progress)?;
         assert_eq!(store.missing_bodies(inbox, None, 8, 1)?, [(1, 8)]);
@@ -2597,7 +2741,7 @@ mod submission_tests {
         drop(store);
         let mut store = Store::open(&ctx.paths)?;
         assert_eq!(store.missing_bodies(inbox, None, i64::MAX as u64, 20)?.len(), 2);
-        assert_eq!(store.jmap_body_retry_status(inbox, None, 42)?.1, 2);
+        assert_eq!(store.body_retry_status(inbox, None, 42)?.1, 2);
         assert_eq!(
             fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
             0
@@ -2622,7 +2766,7 @@ mod submission_tests {
             fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
             1
         );
-        assert_eq!(store.jmap_body_retry_status(inbox, None, i64::MAX as u64)?, (None, 0));
+        assert_eq!(store.body_retry_status(inbox, None, i64::MAX as u64)?, (None, 0));
         let requests = requests.lock().unwrap();
         assert_eq!(requests.iter().filter(|v| *v == "good").count(), 1);
         assert_eq!(requests.iter().filter(|v| *v == "bad").count(), 2);

@@ -178,7 +178,7 @@ pub fn sync(cfg: &Config, paths: &Paths) -> Result<()> {
     let mut failed = false;
     for a in accts {
         match block_on(addressbook::sync(&a, paths)) {
-            Ok(n) => println!("{}: {n} changes", a.label()),
+            Ok(sync) => println!("{}: {sync}", a.label()),
             Err(e) => {
                 failed = true;
                 eprintln!("{}: {e:#}", a.label());

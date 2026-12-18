@@ -56,6 +56,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+pub(crate) const MAX_BODY_ATTEMPTS: i64 = 6;
+
 pub const SEEN: u8 = 1;
 pub const ANSWERED: u8 = 2;
 pub const FLAGGED: u8 = 4;
@@ -189,6 +191,10 @@ CREATE TABLE IF NOT EXISTS jmap_body_retries (
 );
 CREATE TRIGGER IF NOT EXISTS jmap_body_received AFTER UPDATE OF body_state ON messages
 WHEN OLD.body_state = 0 AND NEW.body_state != 0 BEGIN
+    DELETE FROM jmap_body_retries WHERE message = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS partial_body_replaced AFTER UPDATE OF body_state ON messages
+WHEN OLD.body_state = 3 AND NEW.body_state != 3 BEGIN
     DELETE FROM jmap_body_retries WHERE message = NEW.id;
 END;
 CREATE TABLE IF NOT EXISTS malware_scans (
@@ -339,6 +345,9 @@ pub type FilterRow = (Option<String>, Option<f64>, Option<String>);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DavState {
+    pub listing_gen: i64,
+    pub listing: bool,
+    pub cont: String,
     pub ctag: String,
     pub token: String,
 }
@@ -1642,9 +1651,9 @@ impl Store {
         let mut stmt = self.db.prepare_cached(
             "SELECT m.uid, m.id, m.size FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
              WHERE m.folder_id=?1 AND m.body_state=3 AND m.received>=?2 AND m.size<=?3
-               AND (r.retry_at IS NULL OR r.retry_at<=unixepoch())
+               AND (r.retry_at IS NULL OR (r.retry_at<=unixepoch() AND r.attempts<?5))
              ORDER BY m.received DESC LIMIT ?4")?;
-        Ok(stmt.query_map(params![folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64],
+        Ok(stmt.query_map(params![folder, since.unwrap_or(i64::MIN), max_size as i64, limit as i64, MAX_BODY_ATTEMPTS],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1659,8 +1668,9 @@ impl Store {
 
     pub(crate) fn partial_body_count(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<usize> {
         let count: i64 = self.db.query_row(
-            "SELECT count(*) FROM messages WHERE folder_id=?1 AND body_state=3 AND received>=?2 AND size<=?3",
-            params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| row.get(0))?;
+            "SELECT count(*) FROM messages m LEFT JOIN jmap_body_retries r ON r.message=m.id
+             WHERE m.folder_id=?1 AND m.body_state=3 AND m.received>=?2 AND m.size<=?3 AND coalesce(r.attempts,0)<?4",
+            params![folder, since.unwrap_or(i64::MIN), max_size as i64, MAX_BODY_ATTEMPTS], |row| row.get(0))?;
         Ok(count.try_into()?)
     }
 
@@ -1684,7 +1694,7 @@ impl Store {
         Ok(query.query_row(params![id, folder, uid], |row| row.get(0)).optional()?)
     }
 
-    pub(crate) fn defer_jmap_body(&self, folder: i64, uid: u32) -> Result<()> {
+    pub(crate) fn defer_body(&self, folder: i64, uid: u32) -> Result<()> {
         self.db.execute("INSERT INTO jmap_body_retries(message, attempts, retry_at)
             SELECT id, 1, unixepoch()+60 FROM messages WHERE folder_id=?1 AND uid=?2 AND body_state IN (0,3)
             ON CONFLICT(message) DO UPDATE SET retry_at=unixepoch()+min(3600, 60 << min(attempts, 6)), attempts=attempts+1",
@@ -1692,12 +1702,19 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn jmap_body_retry_status(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<(Option<i64>, i64)> {
+    pub(crate) fn body_retry_status(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<(Option<i64>, i64)> {
         // Start from the few deferred messages even for a very large folder.
-        Ok(self.db.query_row("SELECT min(r.retry_at), count(*) FROM jmap_body_retries r
+        Ok(self.db.query_row("SELECT min(r.retry_at), count(*) FILTER (WHERE r.retry_at>unixepoch()) FROM jmap_body_retries r
             CROSS JOIN messages m ON m.id=r.message
-            WHERE m.folder_id=?1 AND m.body_state IN (0,3) AND m.received>=?2 AND m.size<=?3",
-            params![folder, since.unwrap_or(i64::MIN), max_size as i64], |row| Ok((row.get(0)?, row.get(1)?)))?)
+            WHERE m.folder_id=?1 AND m.body_state IN (0,3) AND m.received>=?2 AND m.size<=?3 AND r.attempts<?4",
+            params![folder, since.unwrap_or(i64::MIN), max_size as i64, MAX_BODY_ATTEMPTS], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }
+
+    pub(crate) fn graph_body_retry(&self, account: &str, since: Option<i64>, max_size: u64) -> Result<Option<i64>> {
+        Ok(self.db.query_row("SELECT min(r.retry_at) FROM jmap_body_retries r
+            CROSS JOIN messages m ON m.id=r.message CROSS JOIN folders f ON f.id=m.folder_id
+            WHERE f.account=?1 AND m.body_state=0 AND m.received>=?2 AND m.size<=?3",
+            params![account, since.unwrap_or(i64::MIN), max_size as i64], |r| r.get(0))?)
     }
 
     pub(crate) fn retry_deferred_bodies(&self, folder: i64) -> Result<()> {
@@ -1707,13 +1724,13 @@ impl Store {
 
     /// Backfill gives up on these (body_state = 2); opening them still retries.
     pub fn mark_body_unavailable(&self, folder: i64, uids: &[u32]) -> Result<()> {
-        for uid in uids {
-            self.db.execute(
-                "UPDATE messages SET body_state = 2 WHERE folder_id = ?1 AND uid = ?2 AND body_state = 0",
-                params![folder, uid],
-            )?;
-        }
+        for &uid in uids { self.mark_missing_unavailable(folder, uid)?; }
         Ok(())
+    }
+
+    pub(crate) fn mark_missing_unavailable(&self, folder: i64, uid: u32) -> Result<bool> {
+        Ok(self.db.execute("UPDATE messages SET body_state = 2 WHERE folder_id = ?1 AND uid = ?2 AND body_state = 0",
+            params![folder, uid])? > 0)
     }
 
     /// Save a downloaded message into the Maildir (hard-linking an identical
@@ -3112,12 +3129,37 @@ impl Store {
         Ok(self.db.prepare(sql)?.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn dav_tables(kind: thurn_dav::Kind) -> (&'static str, &'static str, &'static str) {
+        match kind {
+            thurn_dav::Kind::Contacts => ("books", "cards", "book"),
+            thurn_dav::Kind::Calendars => ("calendars", "events", "calendar"),
+        }
+    }
+
     pub(crate) fn dav_state(&self, kind: thurn_dav::Kind, id: i64) -> Result<DavState> {
-        let sql = match kind {
-            thurn_dav::Kind::Contacts => "SELECT ctag, token FROM books WHERE id = ?1",
-            thurn_dav::Kind::Calendars => "SELECT ctag, token FROM calendars WHERE id = ?1",
-        };
-        Ok(self.db.query_row(sql, [id], |r| Ok(DavState { ctag: r.get(0)?, token: r.get(1)? }))?)
+        let (table, _, _) = Self::dav_tables(kind);
+        let sql = format!("SELECT ctag, token, listing_gen, listing, cont FROM {table} WHERE id = ?1");
+        Ok(self.db.query_row(&sql, [id], |r| Ok(DavState {
+            ctag: r.get(0)?, token: r.get(1)?, listing_gen: r.get(2)?, listing: r.get(3)?, cont: r.get(4)?,
+        }))?)
+    }
+
+    pub(crate) fn set_dav_progress(&self, kind: thurn_dav::Kind, id: i64, state: &DavState) -> Result<()> {
+        let (table, _, _) = Self::dav_tables(kind);
+        self.db.execute(&format!("UPDATE {table} SET ctag=?2, token=?3, listing_gen=?4, listing=?5, cont=?6 WHERE id=?1"),
+            params![id, state.ctag, state.token, state.listing_gen, state.listing, state.cont])?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_listing(&self, kind: thurn_dav::Kind, id: i64, generation: i64,
+        listed: &[(String, String)], prune: bool) -> Result<usize> {
+        let (_, table, parent) = Self::dav_tables(kind);
+        let mut stmt = self.db.prepare(&format!("UPDATE {table} SET seen=?1 WHERE {parent}=?2 AND url=?3 AND seen<?1"))?;
+        for (url, _) in listed { stmt.execute(params![generation, id, url])?; }
+        if !prune { return Ok(0); }
+        let n = self.db.execute(&format!("DELETE FROM {table} WHERE {parent}=?1 AND seen<?2"), params![id, generation])?;
+        if n > 0 && kind == thurn_dav::Kind::Calendars { self.events_changed(); }
+        Ok(n)
     }
 
     pub fn books(&self) -> Result<Vec<BookRow>> {
@@ -3158,8 +3200,8 @@ impl Store {
 
     pub fn put_card(&self, book: i64, url: &str, etag: &str, data: &str) -> Result<()> {
         self.db.execute(
-            "INSERT INTO cards (book, url, etag, data) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (book, url) DO UPDATE SET etag = excluded.etag, data = excluded.data",
+            "INSERT INTO cards (book, url, etag, data, seen) VALUES (?1, ?2, ?3, ?4, (SELECT listing_gen FROM books WHERE id=?1))
+             ON CONFLICT (book, url) DO UPDATE SET seen=excluded.seen, etag = excluded.etag, data = excluded.data",
             params![book, url, etag, data],
         )?;
         Ok(())
@@ -3234,8 +3276,8 @@ impl Store {
             return self.transaction(|s| s.put_versioned_event(calendar, url, etag, data, versions));
         }
         self.db.execute(
-            "INSERT INTO events (calendar, url, etag, data, graph_versions) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, graph_versions=excluded.graph_versions",
+            "INSERT INTO events (calendar, url, etag, data, graph_versions, seen) VALUES (?1, ?2, ?3, ?4, ?5, (SELECT listing_gen FROM calendars WHERE id=?1))
+             ON CONFLICT (calendar, url) DO UPDATE SET etag=excluded.etag, data=excluded.data, graph_versions=excluded.graph_versions, seen=excluded.seen",
             params![calendar, url, etag, data, versions],
         )?;
         self.events_changed();
@@ -3719,6 +3761,18 @@ fn update_schema(db: &Connection) -> Result<()> {
          UPDATE books SET ctag = '', token = '';
          UPDATE calendars SET ctag = '', token = '';",
     )?;
+    for table in ["books", "calendars"] {
+        if !has(table, "listing_gen")? {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN listing_gen INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE {table} ADD COLUMN listing INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE {table} ADD COLUMN cont TEXT NOT NULL DEFAULT '';"))?;
+        }
+    }
+    for table in ["cards", "events"] {
+        if !has(table, "seen")? {
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN seen INTEGER NOT NULL DEFAULT 0"))?;
+        }
+    }
     if !has("events", "graph_versions")? {
         db.execute_batch("ALTER TABLE events ADD COLUMN graph_versions TEXT")?;
     }

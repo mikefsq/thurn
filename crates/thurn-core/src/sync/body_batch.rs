@@ -1,6 +1,7 @@
 //! Small local commits for Graph and JMAP backfill. No SQLite transaction
 //! spans a network wait. Interactive fetches bypass this buffer.
 use super::{Ctx, OfflineProgress, Store};
+use crate::store::MAX_BODY_ATTEMPTS;
 use anyhow::Result;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
@@ -13,6 +14,20 @@ pub(crate) struct Body {
     pub target: crate::store::CapturedTarget,
     pub raw: Option<Vec<u8>>, // None: skipped by policy or no longer available
     pub blob: Option<String>, // JMAP retry diagnostics
+}
+
+/// Only a still-pending row with the original remote identity can be deferred.
+pub(crate) fn record_failure(store: &Store, t: &crate::store::CapturedTarget) -> Result<Option<bool>> {
+    store.transaction(|s| {
+        if !s.still_current(t)? { return Ok(None); }
+        let Some(n) = s.pending_body_attempts(t.id, t.folder, t.uid)? else { return Ok(None) };
+        if n + 1 >= MAX_BODY_ATTEMPTS && s.mark_missing_unavailable(t.folder, t.uid)? {
+            return Ok(Some(true));
+        }
+        // Never discard an existing partial copy while upgrading it.
+        s.defer_body(t.folder, t.uid)?;
+        Ok(Some(n + 1 >= MAX_BODY_ATTEMPTS))
+    })
 }
 
 #[derive(Default)]
@@ -161,6 +176,57 @@ mod tests {
             raw: Some(vec![0; MAX_BYTES]),
             ..body(last, last_id)
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_partial_keeps_local_copy_until_manual_download() -> Result<()> {
+        let (_dir, ctx, mut store, f, _, _) = fixture();
+        let uid = store.uid_for(f, "part")?;
+        store.insert_headers(f, &[parse_header(uid, RAW, None, 100, 0)])?;
+        let t = store.capture(store.max_message_id()?, crate::store::IdentityKind::Remote)?.unwrap();
+        store.store_partial(f, uid, RAW)?;
+        for attempt in 1..=MAX_BODY_ATTEMPTS {
+            assert_eq!(record_failure(&store, &t)?, Some(attempt == MAX_BODY_ATTEMPTS));
+        }
+        let db = rusqlite::Connection::open(ctx.paths.db())?;
+        db.execute("UPDATE jmap_body_retries SET retry_at=0", [])?;
+        assert_eq!(store.body_retry_status(f, None, 100)?, (None, 0));
+        assert_eq!(store.partial_body_count(f, None, 100)?, 0);
+        assert!(store.partial_downloads(f, None, 100, 10)?.is_empty());
+        assert_eq!(store.load_body(t.id)?.as_deref(), Some(RAW));
+        assert!(store.store_body_for(&t, b"Subject: complete\r\n\r\nbody", false)?);
+        assert_eq!(db.query_row("SELECT count(*) FROM jmap_body_retries", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn graph_replaced_row_and_local_storage_error_do_not_charge_retries() -> Result<()> {
+        use crate::store::IdentityKind::Graph;
+        let (_dir, ctx, mut store, folder, _, _) = fixture();
+        let uid = store.uid_for(folder, "original")?;
+        let header = || parse_header(uid, RAW, None, 100, 0);
+        store.insert_headers(folder, &[header()])?;
+        let target = store.capture(store.max_message_id()?, Graph)?.unwrap();
+        let mut batch = BodyBatch::default();
+        batch.add(Body { target: target.clone(), raw: Some(RAW.into()), blob: None });
+        store.delete_uids(folder, &[uid])?;
+        store.drop_rid(folder, uid)?;
+        assert_eq!(store.uid_for(folder, "replacement")?, uid);
+        store.insert_headers(folder, &[header()])?;
+        let new = store.capture(store.max_message_id()?, Graph)?.unwrap();
+        let mut progress = OfflineProgress::default();
+        batch.commit(&ctx, &store, folder, "INBOX", &mut progress)?;
+        assert_eq!(record_failure(&store, &target)?, None);
+        assert!(store.load_body(new.id)?.is_none());
+        let db = rusqlite::Connection::open(ctx.paths.db())?;
+        db.execute_batch("CREATE TRIGGER reject_body BEFORE UPDATE OF body_state ON messages
+                          BEGIN SELECT RAISE(ABORT, 'storage failure'); END;")?;
+        batch.add(Body { target: new.clone(), raw: Some(RAW.into()), blob: None });
+        let err = batch.commit(&ctx, &store, folder, "INBOX", &mut progress).unwrap_err();
+        assert!(format!("{err:#}").contains("storage failure"), "{err:#}");
+        assert_eq!(store.pending_body_attempts(new.id, folder, uid)?, Some(0));
+        assert_eq!(progress.processed, 0);
         Ok(())
     }
 

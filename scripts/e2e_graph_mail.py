@@ -45,6 +45,8 @@ class Mailbox(BaseHTTPRequestHandler):
     def reply(self, status, payload):
         data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.send_response(status)
+        if status in (429, 503):
+            self.send_header("Retry-After", "0")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -77,7 +79,7 @@ class Mailbox(BaseHTTPRequestHandler):
         path = unquote(split.path.removeprefix("/v1.0/me/"))
         preferences = {p.strip() for h in self.headers.get_all("Prefer", []) for p in h.split(",")}
         expected = {'IdType="ImmutableId"'}
-        if path.endswith("/messages/delta") or path.startswith("idle-") or path in {"second-page", "saved-cursor", "child-cursor"}:
+        if path.endswith("/messages/delta") or path.startswith("idle-") or path in {"second-page", "saved-cursor", "child-cursor", "recovered"}:
             expected.add("odata.maxpagesize=100")
         assert preferences == expected, (path, preferences)
         query = parse_qs(split.query)
@@ -87,6 +89,38 @@ class Mailbox(BaseHTTPRequestHandler):
         folder = lambda rid, name, count: dict(id=rid, displayName=name, childFolderCount=count)
         if path == "mailFolders/F/messages/one" and query.get("$select") == ["categories"]:
             return self.reply(200, {"categories": ["Outlook category"], "@odata.etag": "etag"})
+        if self.mode == "recovery":
+            if path in ("mailFolders/F", "mailFolders/C"):
+                assert query == {"$select": ["id"]}
+                return self.reply(500 if self.server.outage else 200, {"id": path[-1]})
+            if path in ("mailFolders/F/messages/delta", "mailFolders/C/messages/delta"):
+                ids = ["bad1", "bad2", *BULK_IDS] if "/F/" in path else ["child"]
+                return self.reply(200, {"value": [message(rid, rid) for rid in ids],
+                                        "@odata.deltaLink": link+"recovered"})
+            if path == "recovered":
+                return self.reply(200, {"value": [], "@odata.deltaLink": link+"recovered"})
+            if path.endswith("/attachments"):
+                if path == "messages/child/attachments" and "child" in self.server.broken:
+                    return self.reply(500, {})
+                return self.reply(200, {"value": []})
+            if path.endswith("/$value"):
+                rid = path.split("/")[1]
+                if self.server.outage or self.server.refusal:
+                    return self.reply(self.server.refusal or 500, {})
+                if rid == "bulk-0" and self.server.throttle:
+                    return self.reply(self.server.throttle.pop(0), {})
+                if rid in self.server.broken:
+                    if rid == "bad1":
+                        # Abort in the middle of a literal. No partial file may be indexed.
+                        self.send_response(200)
+                        self.send_header("Content-Length", "100000")
+                        self.end_headers()
+                        self.wfile.write(b"incomplete")
+                        if self.server.stall:
+                            time.sleep(65)
+                        self.close_connection = True
+                        return
+                    return self.reply(500, {})
         if path == "mailFolders":
             return self.reply(200, {"value": [folder("F", "Boîte de réception", 1)]})
         if path == "mailFolders/F/childFolders":
@@ -157,8 +191,72 @@ class Mailbox(BaseHTTPRequestHandler):
         return self.reply(404, {"error": {"message": path}})
 
 
+def recovery(cli_path):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Mailbox) as server, fixture.fixture_profile() as home:
+        Mailbox.mode = "recovery"
+        env = fixture.environment(home, server.server_port, TOKIO_WORKER_THREADS="2")
+        Thread(target=server.serve_forever, daemon=True).start()
+        def cli(*args, ok=True):
+            Mailbox.requests.clear()
+            run = subprocess.run([cli_path, *args], env=env, capture_output=True, text=True,
+                                 stdin=subprocess.DEVNULL, timeout=100 if getattr(server, "stall", False) else 30)
+            assert (run.returncode == 0) == ok, (run.stdout, run.stderr)
+            return [p for p, _ in Mailbox.requests]
+
+        cli("account","add","me@example.test","--name","exchange","--provider","microsoft","--client-id","test-app","--no-test")
+        with (Path(home)/"config.toml").open("a") as f:
+            f.write('\n[account.sync]\nbodies = "all"\nattachments = "1M"\n')
+        server.broken = {"bad1", "bad2", "child"}
+        server.throttle = [429, 503]
+        server.stall = os.environ.get("THURN_TEST_GRAPH_STALL") == "1"
+        server.refusal, server.outage = 0, True
+        assert "mailFolders/F" in cli("sync", "--once", ok=False)
+        db = sqlite3.connect(Path(home)/"data/thurn.db")
+        retries = lambda: dict(db.execute("SELECT subject,attempts FROM messages JOIN jmap_body_retries ON message=id"))
+        states = lambda: dict(db.execute("SELECT subject,body_state FROM messages"))
+        assert not retries()
+        server.outage = False
+        for server.refusal in (401, 403):
+            assert "mailFolders/F" not in cli("sync", "--once", ok=False)
+            assert not retries()
+        server.refusal = 0
+        started = time.monotonic()
+        paths = cli("sync", "--once")
+        if server.stall:
+            assert time.monotonic() - started >= 60
+        listings = [p for p in paths if p.endswith("/attachments")]
+        assert listings.index("messages/child/attachments") <= 50, listings
+        assert "messages/child/$value" not in paths and "mailFolders/C" in paths
+        assert paths.count("messages/bulk-0/$value") == 3 and not server.throttle
+        assert retries() == dict.fromkeys(server.broken, 1), retries()
+        assert states() == {**dict.fromkeys(BULK_IDS, 1), **dict.fromkeys(server.broken, 0)}
+        assert not any(p.endswith("/$value") for p in cli("sync", "--once"))
+        server.broken.remove("bad1")
+        cli("complete", "bad1@example.test")
+        assert states()["bad1"] == 1 and "bad1" not in retries()
+        server.broken.remove("child")
+        for attempt in range(2, 7):
+            db.execute("UPDATE jmap_body_retries SET retry_at=0")
+            db.commit()
+            paths = cli("sync", "--once")
+            assert paths.count("messages/bad2/$value") == 1
+            assert states()["child"] == 1
+            assert retries() == ({"bad2": attempt} if attempt < 6 else {}), retries()
+        assert states()["bad2"] == 2
+        assert "messages/bad2/$value" not in cli("sync", "--once")
+        server.broken.clear()
+        cli("complete", "bad2@example.test")
+        assert states()["bad2"] == 1
+        db.close()
+        server.shutdown()
+        Mailbox.requests.clear()
+        Mailbox.batches.clear()
+        Mailbox.clients.clear()
+
+
 def main():
     CLI = fixture.fixture_cli()
+    recovery(CLI)
     with ThreadingHTTPServer(("127.0.0.1", 0), Mailbox) as server, fixture.fixture_profile() as home:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -248,7 +346,7 @@ def main():
         assert ("messages/new/$value", {}) in Mailbox.requests
         cli("move", "new@example.test", "INBOX/Renamed project")
         assert ("POST", "mailFolders/F/messages/new/move", {"destinationId": "C"}) in Mailbox.writes
-        # A backfill spanning two 64-message batches writes to the watched Maildir.
+        # A backfill spanning two 50-message batches writes to the watched Maildir.
         # The timer must interrupt it without losing work, and a subsequent
         # external flag rename must reach Graph without a full mailbox refresh.
         config.write_text(config.read_text().replace('attachments = "1K"', 'attachments = "all"')

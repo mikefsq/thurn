@@ -199,7 +199,7 @@ pub(crate) fn refresh_status(lines: &[(String, bool)], retry: bool, online: bool
         return "Offline · Sync will resume on reconnect";
     }
     if retry {
-        return "Waiting for a connection · Sync will retry";
+        return "Sync will resume shortly";
     }
     "Up to date"
 }

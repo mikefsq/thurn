@@ -182,6 +182,7 @@ pub struct Settings {
     sig_select: RefCell<Option<String>>,
     /// Restore the selected rule after rebuilding the tab.
     rule_select: std::cell::Cell<usize>,
+    rule_draft: RefCell<Option<thurn_core::config::Rule>>,
     account: RefCell<Option<String>>,
     after_sign_out: RefCell<Option<Account>>,
     archives: archive::Verifications,
@@ -195,23 +196,7 @@ impl Settings {
         }
         let Some(s) = gui.settings.borrow().clone() else { return };
         s.window.present();
-        if let Some(mut r) = new {
-            let Some(cfg) = s.config() else { return };
-            let mut rules = cfg.rules.clone();
-            let base = r.name.clone();
-            let mut n = 1;
-            while rules.iter().any(|x| x.name == r.name) {
-                n += 1;
-                r.name = format!("{base} {n}");
-            }
-            r.enabled = Some(false);
-            rules.push(r);
-            if let Err(e) = accounts::set_rules(&s.config_file(), &rules) {
-                return s.say(&format!("{e:#}"), true);
-            }
-            s.rule_select.set(rules.len() - 1);
-            s.say("New rules start disabled.", false);
-        }
+        s.rule_draft.replace(new);
         s.fill_list(Some(""));
         for i in 0..s.page.n_pages() {
             if s.page.nth_page(Some(i)).and_then(|p| s.page.tab_label_text(&p)).is_some_and(|t| t == "Rules") {
@@ -254,6 +239,11 @@ impl Settings {
         page.set_hexpand(true);
         let save = gtk::Button::with_label("Save");
         save.add_css_class("suggested-action");
+        // The Rules tab has its own Save Rule button and validation.
+        let general_save = save.clone();
+        page.connect_switch_page(move |page, child, _| {
+            general_save.set_visible(page.tab_label_text(child).as_deref() != Some("Rules"));
+        });
         let revert = gtk::Button::with_label("Revert");
         let test = gtk::Button::with_label("Test Connection");
         let retry = gtk::Button::with_label("Retry Sync");
@@ -291,6 +281,7 @@ impl Settings {
             sig_edit: RefCell::new(None),
             sig_select: RefCell::new(None),
             rule_select: std::cell::Cell::new(0),
+            rule_draft: RefCell::default(),
             account: RefCell::new(None),
             after_sign_out: RefCell::new(None),
             archives: Default::default(),
@@ -1460,7 +1451,7 @@ impl Settings {
     fn rules_tab(self: &Rc<Self>, cfg: &Config) {
         use thurn_core::config::Rule;
         let t = self.tab("Rules");
-        let rules = Rc::new(RefCell::new(cfg.rules.clone()));
+        let rules = Rc::new(cfg.rules.clone());
         let pane = gtk::Box::new(gtk::Orientation::Vertical, 10);
         let list = gtk::ListBox::new();
         list.add_css_class("frame");
@@ -1487,10 +1478,27 @@ impl Settings {
             bar.append(&b);
             b
         };
-        let plus = button("list-add-symbolic", "New rule");
+        let plus = gtk::Button::with_label("New Rule");
+        bar.append(&plus);
         let minus = button("list-remove-symbolic", "Delete the selected rule");
         let up = button("go-up-symbolic", "Earlier (rules run in order)");
         let down = button("go-down-symbolic", "Later");
+        let examples = gtk::Button::with_label("Add Examples");
+        examples.set_tooltip_text(Some("Add missing example rules, all turned off. Existing rules stay unchanged."));
+        let weak = Rc::downgrade(self);
+        examples.connect_clicked(move |_| {
+            let Some(s) = weak.upgrade() else { return };
+            match accounts::add_rule_examples(&s.config_file()) {
+                Ok(Some(first)) => {
+                    s.rule_select.set(first);
+                    s.show_account("");
+                    s.say("Examples added. Review a rule, turn it on and save it to apply it to new mail.", false);
+                }
+                Ok(None) => s.say("All examples are already in the list.", false),
+                Err(e) => s.say(&format!("Could not add examples: {e:#}"), true),
+            }
+        });
+        bar.append(&examples);
         let run = gtk::Button::with_label("Run Now on Inboxes");
         run.set_tooltip_text(Some("Apply the selected rule to all inbox messages"));
         run.set_margin_start(12);
@@ -1561,12 +1569,8 @@ impl Settings {
                 stop: stop.is_active(),
             }
         };
-        let (rs, g2, tried2) = (rules.clone(), g.clone(), tried.clone());
-        list.connect_row_selected(move |_, r| {
-            let Some(r) = r.and_then(|r| rs.borrow().get(r.index() as usize).cloned()) else {
-                g2.set_sensitive(false);
-                return;
-            };
+        let (g2, tried2, focus) = (g.clone(), tried.clone(), name.clone());
+        let fill = move |r: &Rule| {
             g2.set_sensitive(true);
             name.set_text(&r.name);
             enabled.set_active(r.enabled());
@@ -1579,60 +1583,83 @@ impl Settings {
             trash.set_active(r.trash);
             stop.set_active(r.stop);
             tried2.set_text("");
+        };
+        let (rs, show) = (rules.clone(), fill.clone());
+        let controls = [minus.clone(), up.clone(), down.clone(), run.clone()];
+        for b in &controls { b.set_sensitive(false); }
+        list.connect_row_selected(move |_, row| {
+            for b in &controls { b.set_sensitive(row.is_some()); }
+            if let Some(row) = row {
+                show(&rs[row.index() as usize]);
+            } else {
+                g.set_sensitive(false);
+            }
         });
-        if let Some(r) = list.row_at_index(self.rule_select.get() as i32) {
+
+        // Drafts have no list row until saved. Never put a placeholder search
+        // into the config or let a failed edit leak into a later reorder.
+        let (rs, l2) = (rules.clone(), list.clone());
+        let start = move |mut r: Rule| {
+            l2.unselect_all();
+            let base = r.name.clone();
+            let mut n = 1;
+            while rs.iter().any(|x| x.name == r.name) {
+                n += 1;
+                r.name = format!("{base} {n}");
+            }
+            r.enabled = Some(false);
+            fill(&r);
+            focus.grab_focus();
+            focus.select_region(0, -1);
+        };
+        if let Some(draft) = self.rule_draft.take() {
+            start(draft);
+        } else if let Some(r) = list.row_at_index(self.rule_select.get() as i32) {
             list.select_row(Some(&r));
         }
-        // Keep the selected rule after rebuilding the list.
-        let write = {
-            let (w, rs) = (Rc::downgrade(self), rules.clone());
-            move |select: usize| {
-                let Some(s) = w.upgrade() else { return };
-                match accounts::set_rules(&s.config_file(), &rs.borrow()) {
-                    Ok(_) => {
-                        s.rule_select.set(select);
-                        s.show_account("");
-                        s.say("Saved. Rules apply to new mail from the next sync.", false);
-                    }
-                    Err(e) => s.say(&format!("Not saved: {e:#}"), true),
+        plus.connect_clicked(move |_| start(Rule { name: "New rule".into(), ..Default::default() }));
+
+        let w = Rc::downgrade(self);
+        let write = move |updated: &[Rule], select: usize| {
+            let Some(s) = w.upgrade() else { return };
+            match accounts::set_rules(&s.config_file(), updated) {
+                Ok(_) => {
+                    s.rule_select.set(select);
+                    s.show_account("");
+                    s.say("Saved. Rules apply to new mail from the next sync.", false);
                 }
+                Err(e) => s.say(&format!("Not saved: {e:#}"), true),
             }
         };
-        let (rs, l2, wr, rd) = (rules.clone(), list.clone(), write.clone(), read.clone());
+        let (rs, l2, wr, rd, weak) = (rules.clone(), list.downgrade(), write.clone(), read.clone(), Rc::downgrade(self));
         save.connect_clicked(move |_| {
-            let Some(i) = l2.selected_row().map(|r| r.index() as usize) else { return };
+            let (Some(s), Some(list)) = (weak.upgrade(), l2.upgrade()) else { return };
             let r = rd();
-            if r.name.is_empty() {
-                return;
-            }
-            rs.borrow_mut()[i] = r;
-            wr(i);
+            if r.name.is_empty() { return s.say("Enter a rule name.", true); }
+            if r.when.is_empty() { return s.say("Enter a search in Matching.", true); }
+            let mut updated = rs.as_ref().clone();
+            let i = list.selected_row().map_or(updated.len(), |row| row.index() as usize);
+            if i == updated.len() { updated.push(r); } else { updated[i] = r; }
+            wr(&updated, i);
         });
-        let (rs, wr) = (rules.clone(), write.clone());
-        plus.connect_clicked(move |_| {
-            let n = (1..).map(|n| format!("Rule {n}")).find(|n| !rs.borrow().iter().any(|r| &r.name == n)).unwrap();
-            rs.borrow_mut().push(Rule { name: n, when: "from:".into(), ..Default::default() });
-            // New rules start disabled until their conditions are configured.
-            let i = rs.borrow().len() - 1;
-            rs.borrow_mut()[i].enabled = Some(false);
-            wr(i);
-        });
-        let (rs, l2, wr) = (rules.clone(), list.clone(), write.clone());
+        let (rs, l2, wr) = (rules.clone(), list.downgrade(), write.clone());
         minus.connect_clicked(move |_| {
-            let Some(i) = l2.selected_row().map(|r| r.index() as usize) else { return };
-            rs.borrow_mut().remove(i);
-            wr(i.saturating_sub(1));
+            let Some(row) = l2.upgrade().and_then(|l| l.selected_row()) else { return };
+            let i = row.index() as usize;
+            let mut updated = rs.as_ref().clone();
+            updated.remove(i);
+            wr(&updated, i.saturating_sub(1));
         });
         for (b, delta) in [(up, -1i32), (down, 1)] {
-            let (rs, l2, wr) = (rules.clone(), list.clone(), write.clone());
+            let (rs, l2, wr) = (rules.clone(), list.downgrade(), write.clone());
             b.connect_clicked(move |_| {
-                let Some(i) = l2.selected_row().map(|r| r.index()) else { return };
+                let Some(row) = l2.upgrade().and_then(|l| l.selected_row()) else { return };
+                let i = row.index();
                 let j = i + delta;
-                if j < 0 || j as usize >= rs.borrow().len() {
-                    return;
-                }
-                rs.borrow_mut().swap(i as usize, j as usize);
-                wr(j as usize);
+                if j < 0 || j as usize >= rs.len() { return; }
+                let mut updated = rs.as_ref().clone();
+                updated.swap(i as usize, j as usize);
+                wr(&updated, j as usize);
             });
         }
         let (w, rd, tried2) = (Rc::downgrade(self), read.clone(), tried.clone());
@@ -1654,13 +1681,16 @@ impl Settings {
             }
             tried2.set_text(&format!("In the inbox now: {}", parts.join(", ")));
         });
-        let (w, l2, rs) = (Rc::downgrade(self), list.clone(), rules.clone());
+        let (w, l2, rs) = (Rc::downgrade(self), list.downgrade(), rules);
         run.connect_clicked(move |_| {
             let Some(s) = w.upgrade() else { return };
             let Some(gui) = s.gui.upgrade() else { return };
-            let Some(r) = l2.selected_row().and_then(|x| rs.borrow().get(x.index() as usize).cloned()) else {
+            let Some(r) = l2.upgrade().and_then(|l| l.selected_row()).and_then(|x| rs.get(x.index() as usize).cloned()) else {
                 return s.say("select the rule to run", false);
             };
+            if !r.enabled() {
+                return s.say("Turn the rule on and save it before running it. Use Try to count matches.", false);
+            }
             let (paths, name) = (gui.paths.clone(), r.name.clone());
             s.say(&format!("Running {name}…"), false);
             let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
@@ -3103,5 +3133,77 @@ auth={method="oauth2",provider="microsoft",client_id="desktop"}
     assert!(!secrets::contains("oauth-v2", &key));
     assert_eq!(std::fs::read_to_string(paths.config_file)?, text);
     for w in app.windows() { w.close(); }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
+    use crate::live::tests::{test_mailboxes, wait};
+    use crate::local_pim_test::find;
+    use thurn_core::store;
+
+    let (_app, gui, mut db, first_folder, second) = test_mailboxes()?;
+    wait(|| gui.row_load.borrow().is_none() && gui.list.total() == 400);
+    gui.list.selection.unselect_all();
+    Settings::open_rules(&gui, None);
+    let s = gui.settings.borrow().clone().unwrap();
+    let button = |label| crate::compose::find_button(s.window.upcast_ref(), label).unwrap();
+    let matching = || find(s.window.upcast_ref(), &|e: &gtk::Entry| {
+        e.placeholder_text().is_some_and(|p| p.contains("subject:"))
+    }).unwrap();
+    wait(|| button("New Rule").is_mapped());
+    assert!(!button("Save").is_visible());
+    button("New Rule").emit_clicked();
+    assert!(matching().is_sensitive() && matching().text().is_empty());
+    button("Save Rule").emit_clicked();
+    assert!(s.config().unwrap().rules.is_empty());
+    matching().set_text("subject:report");
+    button("Save Rule").emit_clicked();
+    let first = s.config().unwrap().rules;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].when, "subject:report");
+    assert!(!first[0].enabled());
+    button("New Rule").emit_clicked();
+    assert!(matching().text().is_empty());
+    matching().set_text("is:invalid");
+    button("Save Rule").emit_clicked();
+    assert_eq!(s.config().unwrap().rules, first);
+    s.window.close();
+
+    let other = b"From: Other <other@example.org>\r\nSubject: Another message\r\n\r\n";
+    db.insert_headers(first_folder, &[store::parse_header(201, other, Some(301), 50, store::SEEN)])?;
+    let raw = b"From: Sender <sender@example.org>\r\nSubject: Just headers\r\n\r\n";
+    db.insert_headers(second, &[store::parse_header(201, raw, Some(300), 50, store::SEEN)])?;
+    gui.reload_rows();
+    wait(|| gui.list.total() == 402 && gui.list.row_at(1).is_some_and(|r| r.subject == "Just headers"));
+    assert!(!gui.list.row_at(1).unwrap().has_body);
+    gui.list.selection.select_range(0, 2, true);
+    let context = gui.list.context.borrow().clone().unwrap();
+    context(1, gui.list.view.upcast_ref(), 20., 20.);
+    assert_eq!(gui.list.selection.selection().size(), 2);
+    let pop = find(gui.list.view.upcast_ref(), &|p: &gtk::PopoverMenu| p.is_visible()).unwrap();
+    pop.activate_action("clicked.rule-from-message", None)?;
+    pop.popdown();
+    let s = gui.settings.borrow().clone().unwrap();
+    assert_eq!(s.config().unwrap().rules, first);
+    let save = crate::compose::find_button(s.window.upcast_ref(), "Save Rule").unwrap();
+    wait(|| save.is_mapped());
+    save.emit_clicked();
+    let saved = s.config().unwrap().rules;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0], first[0]);
+    assert_eq!(saved[1].account.as_deref(), Some("second"));
+    assert_eq!(saved[1].when, r#"from-address:"sender@example.org""#);
+    assert!(!saved[1].enabled());
+    let examples = || crate::compose::find_button(s.window.upcast_ref(), "Add Examples").unwrap().emit_clicked();
+    examples();
+    let all = s.config().unwrap().rules;
+    assert!(all.starts_with(&saved) && all.len() > saved.len());
+    examples();
+    assert_eq!(s.config().unwrap().rules, all);
+    s.window.close();
+    gui.window.close();
     Ok(())
 }

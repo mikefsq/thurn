@@ -251,7 +251,7 @@ impl Spec {
 fn read_config_text(path: &Path) -> Result<String> {
     match std::fs::read_to_string(path) {
         Ok(t) => Ok(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(crate::config::EXAMPLE.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(initial_config()),
         Err(e) => Err(e.into()),
     }
 }
@@ -870,37 +870,92 @@ pub fn add_search(config_file: &Path, name: &str, query: &str) -> Result<Config>
     file.save(&doc.to_string())
 }
 
+/// Only take disabled rules from the package, never general settings or accounts.
+fn example_rules() -> Result<Vec<crate::config::Rule>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Examples { rule: Vec<crate::config::Rule> }
+
+    let exe = std::env::current_exe()?;
+    let prefix = exe.parent().and_then(Path::parent).context("Missing installation directory")?;
+    let path = ["Resources/share/thurn/rules.toml", "share/thurn/rules.toml", "share/thurn-cli/rules.toml"]
+        .iter().map(|p| prefix.join(p)).find(|p| p.is_file())
+        .or_else(|| {
+            // Cargo places development and test binaries under target/.
+            let root = prefix.ancestors().find(|p| p.ends_with("target")).and_then(Path::parent)?;
+            Some(root.join("packaging/rules.toml")).filter(|p| p.is_file())
+        });
+    // CI can run the test suite with a target directory outside the checkout.
+    #[cfg(test)]
+    let path = path.or_else(|| Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/rules.toml")));
+    let path = path.context("Example rules are not installed")?;
+    let examples: Examples = toml::from_str(&std::fs::read_to_string(path)?)?;
+    for r in &examples.rule {
+        anyhow::ensure!(!r.enabled() && r.account.is_none() && !(r.trash && r.move_to.is_some())
+            && !crate::search::parse(&r.when)?.is_empty(), "Invalid example rule");
+    }
+    Ok(examples.rule)
+}
+
+pub(crate) fn initial_config() -> String {
+    let mut text = crate::config::EXAMPLE.to_string();
+    if let Ok(rules) = example_rules() {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc.insert("rule", toml_edit::Item::ArrayOfTables(rules.iter().map(rule_table).collect()));
+        text.push('\n');
+        text.push_str(&doc.to_string());
+    }
+    text
+}
+
+/// Append only missing examples on request. Preserve existing edits and rule order.
+pub fn add_rule_examples(config_file: &Path) -> Result<Option<usize>> {
+    let examples = example_rules()?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
+    let rules = doc.entry("rule").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()))
+        .as_array_of_tables_mut().context("Expected [[rule]] sections")?;
+    let first = rules.len();
+    for rule in examples {
+        if !rules.iter().any(|t| t.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(&rule.name))) {
+            rules.push(rule_table(&rule));
+        }
+    }
+    if first == rules.len() { return Ok(None); }
+    file.save(&doc.to_string())?;
+    Ok(Some(first))
+}
+
+fn rule_table(r: &crate::config::Rule) -> toml_edit::Table {
+    let mut t = toml_edit::Table::new();
+    t["name"] = toml_edit::value(r.name.trim());
+    t["when"] = toml_edit::value(r.when.trim());
+    if let Some(x) = r.account.as_ref().filter(|x| !x.is_empty()) {
+        t["account"] = toml_edit::value(x.as_str());
+    }
+    if !r.enabled() {
+        t["enabled"] = toml_edit::value(false);
+    }
+    if let Some(x) = r.move_to.as_ref().filter(|x| !x.trim().is_empty()) {
+        t["move"] = toml_edit::value(x.trim());
+    }
+    if let Some(x) = r.tag.as_ref().filter(|x| !x.trim().is_empty()) {
+        t["tag"] = toml_edit::value(x.trim());
+    }
+    for (k, on) in [("mark_read", r.mark_read), ("flag", r.flag), ("trash", r.trash), ("stop", r.stop)] {
+        if on {
+            t[k] = toml_edit::value(true);
+        }
+    }
+    t
+}
+
 /// Preserve rule order because it controls evaluation.
 pub fn set_rules(config_file: &Path, rules: &[crate::config::Rule]) -> Result<Config> {
     let (file, mut doc) = ConfigEdit::open(config_file)?;
-    let mut a = toml_edit::ArrayOfTables::new();
-    for r in rules {
-        let mut t = toml_edit::Table::new();
-        t["name"] = toml_edit::value(r.name.trim());
-        t["when"] = toml_edit::value(r.when.trim());
-        if let Some(x) = r.account.as_ref().filter(|x| !x.is_empty()) {
-            t["account"] = toml_edit::value(x.as_str());
-        }
-        if !r.enabled() {
-            t["enabled"] = toml_edit::value(false);
-        }
-        if let Some(x) = r.move_to.as_ref().filter(|x| !x.trim().is_empty()) {
-            t["move"] = toml_edit::value(x.trim());
-        }
-        if let Some(x) = r.tag.as_ref().filter(|x| !x.trim().is_empty()) {
-            t["tag"] = toml_edit::value(x.trim());
-        }
-        for (k, on) in [("mark_read", r.mark_read), ("flag", r.flag), ("trash", r.trash), ("stop", r.stop)] {
-            if on {
-                t[k] = toml_edit::value(true);
-            }
-        }
-        a.push(t);
-    }
-    if a.is_empty() {
+    if rules.is_empty() {
         doc.remove("rule");
     } else {
-        doc.insert("rule", toml_edit::Item::ArrayOfTables(a));
+        doc.insert("rule", toml_edit::Item::ArrayOfTables(rules.iter().map(rule_table).collect()));
     }
     file.save(&doc.to_string())
 }

@@ -232,3 +232,44 @@ async fn rule_ack_leaves_unrelated_edit_pending() -> Result<()> {
     assert_eq!(edits[0].1, ["$pending"]);
     Ok(())
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn installed_rules_are_optional_and_match_exact_senders() -> Result<()> {
+    use crate::accounts::{add_rule_examples, set_rules};
+    use crate::sync::maildir_tests::{Server, fixture};
+    let (_dir, ctx, mut db, inbox, _, _) = fixture();
+    let path = &ctx.paths.config_file;
+    let mut cfg = Config::load_for_setup(path)?;
+    assert!(cfg.rules.len() >= 3);
+    assert!(rules_for(&cfg, "a").is_empty());
+    assert_eq!(add_rule_examples(path)?, None);
+    let mut cloud = cfg.rules.remove(0);
+    set_rules(path, &[])?;
+    assert!(Config::load_for_setup(path)?.rules.is_empty());
+    cloud.enabled = None;
+    cloud.stop = true;
+    set_rules(path, &[cloud.clone()])?;
+    assert_eq!(add_rule_examples(path)?, Some(1));
+    let mut cfg = Config::load_for_setup(path)?;
+    cfg.accounts.push(ctx.acct);
+    let enabled = rules_for(&cfg, "a");
+    assert_eq!(enabled, [cloud]);
+    for (uid, from, subject) in [
+        (1, "Google <cloudplatform-NOREPLY@google.com>", "Re: [Act Now] Security update"),
+        (2, "CloudPlatform-noreply@google.com", "Act Now"),
+        (3, "CloudPlatform-noreply@google.com.example.org", "[Act Now]"),
+        (4, "\"CloudPlatform-noreply@google.com\" <other@example.org>", "[Act Now]"),
+    ] {
+        let raw = format!("From: {from}\r\nSubject: {subject}\r\n\r\n");
+        db.insert_headers(inbox, &[crate::store::parse_header(uid, raw.as_bytes(), None, 100, 0)])?;
+    }
+    let ids = db.inbox_ids_after("a", 0)?;
+    assert_eq!(ids.len(), 4);
+    assert_eq!(try_rule(&db, "a", &enabled[0].when)?, 1);
+    run(&mut Server::default(), &mut db, &cfg, "a", &enabled, ids.clone()).await;
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(db.row(id)?.unwrap().flags, if i == 0 { FLAGGED } else { 0 });
+    }
+    Ok(())
+}

@@ -264,6 +264,7 @@ async fn script(ctx: &Ctx, uidplus: bool, move_cmd: bool, mut reply: impl FnMut(
             let text = if cmd.starts_with("LOGIN ") { "OK login".to_owned() } else {
                 commands.push(cmd.to_owned());
                 let Some(text) = reply(cmd) else { break };
+                if text.is_empty() { continue; } // Accept without replying.
                 text
             };
             let (data, status) = text.rsplit_once("\r\n").map_or(("", text.as_str()), |(a,b)| (&text[..a.len()+2], b));
@@ -271,7 +272,7 @@ async fn script(ctx: &Ctx, uidplus: bool, move_cmd: bool, mut reply: impl FnMut(
         }
         commands
     });
-    let client = async_imap::Client::new(Box::new(client) as Box<dyn imap::Io>);
+    let client = async_imap::Client::new(Box::new(imap::activity::Watched::new(client)) as Box<dyn imap::Io>);
     let session = client.login("u", "p").await.map_err(|(e, _)| e)?;
     let c = Connected { session, condstore: false, objectid: false, idle: false, move_cmd, uidplus };
     Ok((Link { c, selected: None, epoch: None, object_mailbox: None, acct: ctx.acct.clone(), paths: ctx.paths.clone() }, transcript))
@@ -546,5 +547,186 @@ fn backfill_skips_reused_uids_for_arrivals_and_missing_bodies() -> Result<()> {
         assert_eq!(db.pending_body_attempts(t.id, fid, t.uid)?, Some(0));
     }
     assert_eq!(db.load_body(db.ids_for_uids(fid, &[3])?[0])?.unwrap(), raw);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_store_releases_the_compose_queue() -> Result<()> {
+    let (_dir, ctx, mut store, fid, _, events) = fixture();
+    store.upsert_folder("a", "Drafts", None, Some("drafts"), true)?;
+    let t = target(&mut store, fid, 7)?;
+    let (link, transcript) = script(&ctx, true, true, |cmd| {
+        if cmd.starts_with("SELECT ") {
+            Some(selected(1))
+        } else if cmd.starts_with("UID STORE ") {
+            Some(String::new())
+        } else {
+            panic!("unexpected {cmd}")
+        }
+    })
+    .await?;
+    let mut cfg: Config = toml::from_str("")?;
+    cfg.accounts.push(ctx.acct.clone());
+    let draft = crate::compose::Draft::new(&cfg, "a")?;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (kick, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (reply, saved) = mpsc::channel();
+    tx.send(Cmd::SetFlag { id: t.id, flag: store::SEEN, on: true }).unwrap();
+    tx.send(Cmd::Compose { draft: Box::new(draft), action: crate::send::ComposeAction::Save, reply }).unwrap();
+    drop(tx);
+    let start = Instant::now();
+    tokio::time::timeout(Duration::from_secs(130), interactive(ctx, rx, kick, Some(link))).await?;
+    assert!(start.elapsed() >= Duration::from_secs(120));
+    assert!(saved.try_recv()?.unwrap().contains("Drafts"));
+    assert!(events.try_iter().any(|e| matches!(e,Event::Status(s) if s.contains("interrupted"))));
+    assert_eq!(transcript.await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn once_reports_done_after_a_half_open_connection() -> Result<()> {
+    let (_dir, mut ctx, _store, _, _, events) = fixture();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let im = ctx.acct.imap.as_mut().unwrap();
+    im.host = "127.0.0.1".into();
+    im.port = Some(listener.local_addr()?.port());
+    im.security = crate::config::Security::Plain;
+    let (_kick, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (result, _) =
+        tokio::join!(tokio::time::timeout(Duration::from_secs(35), syncer(ctx, rx, true)), listener.accept());
+    result?;
+    assert!(events.try_iter().any(|e| matches!(e, Event::Done(_))));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_fetch_never_narrows_or_falls_back_to_full_messages() -> Result<()> {
+    let (_dir, ctx, _, _, _, _) = fixture();
+    for structures in [true, false] {
+        let (mut link, transcript) = script(&ctx, false, false, |_| Some(String::new())).await?;
+        let batch = (1..=101).collect::<Vec<_>>();
+        let err = if structures {
+            link.fetch_structures(&batch).await.err().unwrap()
+        } else {
+            link.fetch_headers("INBOX", &batch).await.err().unwrap()
+        };
+        assert!(network::interrupted(&err) && format!("{err:#}").contains("timed out"), "{err:#}");
+        drop(link);
+        assert_eq!(transcript.await?.len(), 1);
+    }
+    Ok(())
+}
+
+// Exercise the real connection, sync supervisor and IDLE loop. Only pause the
+// clock once the peer has received the command that is supposed to wait.
+#[tokio::test]
+async fn once_stalled_fetch_and_quiet_idle_use_different_deadlines() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for idle in [false, true] {
+        let (_dir, mut ctx, _, _, _, events) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let im = ctx.acct.imap.as_mut().unwrap();
+        im.host = "127.0.0.1".into();
+        im.port = Some(listener.local_addr()?.port());
+        im.security = crate::config::Security::Plain;
+        let (tx, rx) = unbounded_channel();
+        let client = async {
+            if idle {
+                let e = run_idle(&ctx, "INBOX", &tx, &mut 0).await.unwrap_err();
+                assert!(network::interrupted(&e), "{e:#}");
+            } else {
+                syncer(ctx, rx, true).await;
+                assert!(events.try_iter().any(|e| matches!(e, Event::Done(_))));
+            }
+        };
+        let server = async {
+            let mut peer = BufReader::new(listener.accept().await?.0);
+            peer.get_mut().write_all(b"* OK hello\r\n").await?;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                peer.read_line(&mut line).await?;
+                let (tag, cmd) = line.trim_end().split_once(' ').expect("client disconnected early");
+                let data = match cmd.split_whitespace().next().unwrap() {
+                    "LOGIN" => "",
+                    "CAPABILITY" => "* CAPABILITY IMAP4rev1 IDLE\r\n",
+                    "LIST" => "* LIST () \"/\" INBOX\r\n",
+                    "LSUB" => "* LSUB () \"/\" INBOX\r\n",
+                    "SELECT" => "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n",
+                    "UID" if cmd.starts_with("UID SEARCH") => "* SEARCH 1\r\n",
+                    "UID" if cmd.starts_with("UID FETCH") && !idle => break,
+                    "IDLE" if idle => break,
+                    _ => panic!("unexpected {cmd}"),
+                };
+                peer.get_mut().write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await?;
+            }
+            tokio::time::pause();
+            let start = Instant::now();
+            if idle {
+                peer.get_mut().write_all(b"+ accepted\r\n").await?;
+                line.clear();
+                peer.read_line(&mut line).await?;
+                assert_eq!(line.trim(), "DONE");
+                assert!(start.elapsed() >= Duration::from_secs(1500));
+            }
+            line.clear();
+            assert_eq!(peer.read_line(&mut line).await?, 0);
+            let elapsed = start.elapsed().as_secs();
+            // The FETCH timer starts before the peer sees the command and pauses time.
+            let expected = if idle { 1620 } else { 120 };
+            assert!(elapsed.abs_diff(expected) <= 2, "{elapsed}");
+            tokio::time::resume();
+            anyhow::Ok(())
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(1700), async { tokio::join!(client, server) }).await?;
+        result?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_network_recovery_reconnects_with_bounded_attempts() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (_dir, mut ctx, _store, _, _, events) = fixture();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let im = ctx.acct.imap.as_mut().unwrap();
+    im.host = "127.0.0.1".into();
+    im.port = Some(listener.local_addr()?.port());
+    im.security = crate::config::Security::Plain;
+    let (_tx, rx) = unbounded_channel();
+    let start = Instant::now();
+    let worker = tokio::spawn(syncer(ctx, rx, false));
+    // Drop connections for the first ten minutes. Only the seventh attempt can succeed.
+    for second in [0, 15, 45, 105, 225, 465] {
+        drop(tokio::time::timeout(Duration::from_secs(250), listener.accept()).await??);
+        assert_eq!(start.elapsed().as_secs(), second);
+    }
+    let mut peer = BufReader::new(tokio::time::timeout(Duration::from_secs(490), listener.accept()).await??.0);
+    assert_eq!(start.elapsed().as_secs(), 945);
+    tokio::time::resume();
+    peer.get_mut().write_all(b"* OK recovered\r\n").await?;
+    let server = async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            peer.read_line(&mut line).await.unwrap();
+            let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+            let data = match cmd.split_whitespace().next().unwrap() {
+                "LOGIN" | "LIST" | "LSUB" => "",
+                "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
+                _ => panic!("unexpected {cmd}"),
+            };
+            peer.get_mut().write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await.unwrap();
+        }
+    };
+    tokio::select! {
+        _ = server => unreachable!(),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no folder refresh after recovery"),
+        _ = async {
+            while !events.try_iter().any(|e| matches!(e, Event::Folders)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => worker.abort(),
+    }
     Ok(())
 }

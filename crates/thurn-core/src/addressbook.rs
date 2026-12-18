@@ -278,24 +278,24 @@ fn google_dav(base: &str) -> bool {
     })
 }
 
-/// Synchronize one account and return the number of changed cards.
-pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
-    if acct.jmap_contacts() { return crate::jmap_contacts::sync(acct, paths).await; }
+/// Synchronize one account. Large collections can continue on a later pass.
+pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
+    if acct.jmap_contacts() { return crate::jmap_contacts::sync(acct, paths).await.map(Into::into); }
     if uses_graph(acct) {
-        return sync_graph(acct, paths).await;
+        return sync_graph(acct, paths).await.map(Into::into);
     }
     let c = client(acct, paths, Kind::Contacts).await?;
     let found = c.collections(Kind::Contacts).await.map_err(|e| hint(acct, e))?;
     let store = Store::open(paths)?;
     let mut keep = vec![];
-    let mut changed = 0;
+    let mut outcome = crate::SyncOutcome::default();
     for col in found {
         let id = store.upsert_book(&acct.name, &col.url, &col.name)?;
         keep.push(id);
-        changed += crate::dav_sync::collection(&c, &store, Kind::Contacts, id, &col).await?;
+        crate::dav_sync::collection(&c, &store, Kind::Contacts, id, &col, &mut outcome).await?;
     }
     store.drop_books(&acct.name, &keep)?;
-    Ok(changed)
+    Ok(outcome)
 }
 
 fn hint(acct: &Account, e: anyhow::Error) -> anyhow::Error {

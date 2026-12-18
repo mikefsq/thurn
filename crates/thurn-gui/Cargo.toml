@@ -61,6 +61,7 @@ depends = "$auto, ca-certificates"
 recommends = "gnupg, gpgsm, hunspell-en-us | hunspell-dictionary"
 suggests = "thurn-cli"
 assets = [
+    ["../../packaging/rules.toml", "usr/share/thurn/", "644"],
     ["target/release/thurn", "usr/bin/", "755"],
     ["../../packaging/dev.thurn.Mail.desktop", "usr/share/applications/", "644"],
     ["../../packaging/dev.thurn.Mail.metainfo.xml", "usr/share/metainfo/", "644"],

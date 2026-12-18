@@ -1455,11 +1455,15 @@ impl MessageList {
         Some(item.row.clone())
     }
 
+    pub(super) fn row_at(&self, pos: u32) -> Option<Row> {
+        self.lines().line(pos as usize).map(|i| i.row)
+    }
+
     /// Return a message only for a single-row selection.
     pub fn selected(&self) -> Option<Row> {
         let set = self.selection.selection();
         if set.size() == 1 {
-            return self.lines().line(set.minimum() as usize).map(|i| i.row);
+            return self.row_at(set.minimum());
         }
         if set.size() != 2 {
             return None;

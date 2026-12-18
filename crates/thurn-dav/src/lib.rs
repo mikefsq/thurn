@@ -130,6 +130,8 @@ pub struct Delta {
     pub token: Option<String>,
     /// A complete listing authorizes removal of cached resources absent from the response.
     pub complete: bool,
+    /// Continue from token before treating this collection as synchronized.
+    pub truncated: bool,
 }
 
 pub struct Client {
@@ -395,13 +397,13 @@ impl Client {
 
     /// Use the sync token for incremental changes. Without server support, fall back to a full
     /// ETag listing.
-    pub async fn changes(&self, collection: &str, token: Option<&str>) -> Result<Delta> {
+    pub async fn sync_step(&self, collection: &str, token: Option<&str>) -> Result<Delta> {
         let url = self.url(collection)?;
         let body = format!(
             r#"<?xml version="1.0" encoding="utf-8"?><d:sync-collection xmlns:d="DAV:"><d:sync-token>{}</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>"#,
             xml::escape(token.unwrap_or(""))
         );
-        let r = self.send("REPORT", url.clone(), Some("1"), Some(body), &[]).await?;
+        let r = self.send("REPORT", url.clone(), Some("0"), Some(body), &[]).await?;
         if r.status.as_u16() == 207 {
             return self.sync_report(&r, token.is_none());
         }
@@ -412,8 +414,11 @@ impl Client {
         if token.is_some() && matches!(r.status.as_u16(), 403 | 409 | 412) {
             log::info!("DAV: sync token for {collection} expired; listing it again");
         }
-        // Only prune after a successful collection listing.
-        let (rs, at) = self.propfind(url.clone(), "1", "<d:getetag/><d:resourcetype/>").await?;
+        self.listing(collection).await
+    }
+
+    pub async fn listing(&self, collection: &str) -> Result<Delta> {
+        let (rs, at) = self.propfind(self.url(collection)?, "1", "<d:getetag/><d:resourcetype/>").await?;
         self.etag_listing(rs, &at)
     }
 
@@ -444,7 +449,7 @@ impl Client {
 
     fn sync_report(&self, r: &Reply, complete: bool) -> Result<Delta> {
         let (rs, tok) = xml::multistatus(&r.body)?;
-        anyhow::ensure!(tok.as_deref().is_some_and(|t| !t.is_empty()), "Missing DAV sync token");
+        anyhow::ensure!(tok.as_deref().is_some_and(|t| !t.trim().is_empty()), "Missing DAV sync token");
         let mut seen = std::collections::HashSet::new();
         let mut d = Delta { token: tok, complete, ..Default::default() };
         for x in rs {
@@ -453,6 +458,11 @@ impl Client {
             anyhow::ensure!(seen.insert(u.clone()), "Duplicate DAV sync record for {u}");
             if let Some((prop, status)) = x.failed_props.iter().find(|(_, status)| **status != 404) {
                 bail!("DAV property {prop} failed for {u} ({status})");
+            }
+            if x.status == Some(507) && same_resource(&u, &r.url) {
+                d.truncated = true;
+                d.complete = false;
+                continue;
             }
             if let Some(status) = x.status.filter(|s| *s != 404 && !(200..300).contains(s)) { bail!("DAV sync failed for {u} ({status})"); }
             if same_resource(&u, &r.url) {
@@ -702,7 +712,16 @@ mod tests {
         let token = "<sync-token>next</sync-token>";
         assert!(read(token).unwrap().complete);
         assert!(read("").is_err());
-        assert!(read(&format!("<response><href>/book/</href><status>HTTP/1.1 507 Partial</status></response>{token}")).is_err());
+        let partial = "<response><href>/book/</href><status>HTTP/1.1 507 Partial</status></response>";
+        let page = read(&format!("{partial}{token}")).unwrap();
+        assert!(page.truncated && !page.complete);
+        assert_eq!(page.token.as_deref(), Some("next"));
+        assert!(read(partial).is_err());
+        assert!(read(&format!("{partial}<sync-token> </sync-token>")).is_err());
+        assert!(read(&format!("{}{token}", partial.replace("/book/", "/book/a"))).is_err());
+        assert!(read(&format!("{}{token}", partial.replace("507", "404"))).is_err());
+        assert!(read(&format!("{}{token}", partial.replace("/book/", "/book/a").replace("507", "500"))).is_err());
+        assert!(read(&format!("{}{token}", partial.replace("/book/", "https://elsewhere.test/").replace("507", "404"))).is_err());
         assert!(read(&format!("<response><href>a</href><propstat><prop><getetag/></prop><status>HTTP/1.1 404 Missing</status></propstat></response>{token}")).is_err());
         let gone = "<response><href>a</href><status>HTTP/1.1 404 Gone</status></response>";
         assert!(read(&format!("{gone}{gone}{token}")).is_err());
@@ -720,13 +739,22 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let (mut first, mut line, mut length) = (String::new(), String::new(), 0);
                 reader.read_line(&mut first).unwrap();
+                let mut depth = String::new();
                 while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("depth:") { depth = v.trim().into(); }
                     if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         length = v.trim().parse().unwrap();
                     }
                     line.clear();
                 }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                let mut request = vec![0; length];
+                reader.read_exact(&mut request).unwrap();
+                if first.starts_with("REPORT") {
+                    assert_eq!(depth, "0");
+                    assert!(String::from_utf8_lossy(&request).contains("<d:sync-level>1</d:sync-level>"));
+                } else if String::from_utf8_lossy(&request).contains("getetag") {
+                    assert_eq!(depth, "1");
+                }
                 let (status, body) = if first.starts_with("REPORT") { (report, "") } else { propfind };
                 let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
@@ -759,7 +787,7 @@ mod tests {
         for report in [400, 403, 404, 405, 409, 412, 415, 422, 501] {
             let url = serve(report, (207, listing));
             let c = Client::new(&url, Auth::Basic("u".into(), "p".into())).unwrap();
-            let d = c.changes(&url, Some("old")).await.unwrap();
+            let d = c.sync_step(&url, Some("old")).await.unwrap();
             assert!(d.complete && d.token.is_none(), "{report}");
             assert_eq!(d.changed, [(format!("{url}a.vcf"), "e1".to_string())], "{report}");
         }
@@ -767,12 +795,12 @@ mod tests {
         for report in [401, 408, 429, 500, 502, 503] {
             let url = serve(report, (207, listing));
             let c = Client::new(&url, Auth::Basic("u".into(), "p".into())).unwrap();
-            assert!(c.changes(&url, None).await.is_err(), "{report}");
+            assert!(c.sync_step(&url, None).await.is_err(), "{report}");
         }
         for propfind in [(404, ""), (401, ""), (503, ""), (207, "<multistatus xmlns='DAV:'/>")] {
             let url = serve(404, propfind);
             let c = Client::new(&url, Auth::Basic("u".into(), "p".into())).unwrap();
-            assert!(c.changes(&url, None).await.is_err(), "{propfind:?}");
+            assert!(c.sync_step(&url, None).await.is_err(), "{propfind:?}");
         }
     }
 

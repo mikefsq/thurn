@@ -47,7 +47,10 @@ static NSString *const events =
      "if(type==='mouseover'||type==='mouseout'){"
        "if(a)send('hover',type==='mouseover'?a:null,e);return;}"
      "e.preventDefault();"
-     "if(a && type!=='dragstart')send('link',a,e);"
+     "if(type==='contextmenu'){"
+       "const selected=!window.getSelection().isCollapsed;"
+       "if(selected||!a)return send(selected?'selection':'menu',null,e);}"
+     "if(a && type!=='dragstart' && !(type==='auxclick' && e.button===2))send('link',a,e);"
      "},true);";
 
 @implementation ThurnReader

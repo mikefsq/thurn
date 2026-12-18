@@ -1,0 +1,26 @@
+# Thurn copies these examples into new profiles once. Review them in Settings → Rules.
+# Enable only the rules you want. Change folder names to match your mailbox.
+
+[[rule]]
+name = "Flag Google Cloud [Act Now] notices"
+when = 'from-address:CloudPlatform-noreply@google.com subject:"[Act Now]"'
+enabled = false
+flag = true
+
+[[rule]]
+name = "Tag invoices as Work"
+when = "subject:invoice"
+enabled = false
+tag = "$label2"
+
+[[rule]]
+name = "File newsletters"
+when = "subject:newsletter"
+enabled = false
+move = "Newsletters"
+
+[[rule]]
+name = "Mark automated build successes as read"
+when = 'from-address:builds@example.org subject:"Build succeeded"'
+enabled = false
+mark_read = true

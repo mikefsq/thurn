@@ -213,3 +213,63 @@ async fn foreign_host_refused_before_token_read() -> Result<()> {
     assert!(!paths.data_dir.join("credentials.lock").exists());
     Ok(())
 }
+
+#[test]
+fn rejected_graph_cache_renews_once_under_contention() -> Result<()> {
+    graph_renewal(false)
+}
+
+#[test]
+fn revoked_grant_keeps_the_sign_in_message() -> Result<()> {
+    graph_renewal(true)
+}
+
+fn graph_renewal(revoked: bool) -> Result<()> {
+    // The vault and test token endpoint are process globals.
+    const CHILD: &str = "THURN_TEST_GRAPH_RENEW";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let (_dir, paths, cfg) = profile(
+        &GOOGLE
+            .replace("google", "microsoft")
+            .replace("imap.gmail.com", "outlook.office365.com")
+            .replace("smtp.gmail.com", "smtp.office365.com"),
+    )?;
+    let acct = &cfg.accounts[0];
+    crate::secrets::open_vault(&paths, "fixture password".to_owned().into(), true)?;
+    let main = Key::primary(&acct.name);
+    store_key::lock(&paths)?.save(&main, token())?;
+    store_key::lock(&paths)?.save(&main.graph("m")?, Token { expires_at: i64::MAX, ..token() })?;
+    if revoked {
+        let (url, server) = http_tests::endpoint("400 Bad Request", r#"{"error":"invalid_grant","error_description":"AADSTS70000"}"#);
+        ROTATION_TEST.set(reqwest::Url::parse(&url)?.port().unwrap()).unwrap();
+        let err = crate::send::block_on(graph_mail_token_except(acct, &paths, "access")).unwrap_err();
+        assert!(format!("{err:#}").contains("AADSTS70000") && err.to_string().contains("sign in again"), "{err:#}");
+        assert!(server.join().unwrap().1.contains("refresh_token="));
+        return Ok(());
+    }
+    let (url, server) =
+        http_tests::endpoint("200 OK", r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#);
+    ROTATION_TEST.set(reqwest::Url::parse(&url)?.port().unwrap()).unwrap();
+    crate::send::block_on(async {
+        assert_eq!(graph_mail_token(acct, &paths).await?, "access");
+        let (a, b) = tokio::join!(
+            graph_mail_token_except(acct, &paths, "access"),
+            graph_mail_token_except(acct, &paths, "access")
+        );
+        assert_eq!(a?, "fresh");
+        assert_eq!(b?, "fresh");
+        crate::graph_contacts::tests::second_unauthorized(acct, &paths).await
+    })?;
+    assert!(server.join().unwrap().1.contains("refresh_token=r+%2B%26"));
+    assert_eq!(store_key::read(&paths, &main)?.unwrap().token.refresh_token, "rotated");
+    Ok(())
+}

@@ -48,6 +48,7 @@ depends = "$auto, ca-certificates"
 recommends = "gnupg, gpgsm"
 suggests = "thurn"
 assets = [
+    ["../../packaging/rules.toml", "usr/share/thurn-cli/", "644"],
     ["target/release/thurn-cli", "usr/bin/", "755"],
     ["../../target/man/thurn-cli.1.gz", "usr/share/man/man1/", "644"],
 ]
