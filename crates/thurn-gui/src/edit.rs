@@ -1,4 +1,4 @@
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -10,30 +10,15 @@ impl Gui {
         gtk::prelude::GtkWindowExt::focus(&win)
     }
 
-    /// Run a text command on the focused text (`action`, e.g. "clipboard.copy"),
-    /// or a WebKit editing command on a focused message page. False if
-    /// nothing focused can do it.
-    pub(crate) fn edit_focused(&self, action: &str, web: Option<&str>) -> bool {
-        #[cfg(has_html_view)]
+    /// Run a text command on the focused text (`action`, e.g. "clipboard.copy").
+    pub(crate) fn edit_focused(&self, action: &str) -> bool {
+        #[cfg(feature = "blitz")]
         if self.html.edit(action) || self.windows.messages.borrow().iter()
             .filter_map(std::rc::Weak::upgrade).any(|window| window.pane().html.edit(action))
         {
             return true;
         }
         let Some(w) = self.focus_widget() else { return false };
-        #[cfg(has_webkit)]
-        if let Some(cmd) = web {
-            let mut x = Some(w.clone());
-            while let Some(c) = x {
-                if let Some(v) = c.downcast_ref::<webkit6::WebView>() {
-                    webkit6::prelude::WebViewExt::execute_editing_command(v, cmd);
-                    return true;
-                }
-                x = c.parent();
-            }
-        }
-        #[cfg(not(has_webkit))]
-        let _ = web;
         let text = w.is::<gtk::Text>() || w.is::<gtk::TextView>();
         text && w.activate_action(action, None).is_ok()
     }

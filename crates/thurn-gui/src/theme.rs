@@ -1,5 +1,5 @@
 //! Follow GTK settings and Plasma's live Breeze palette.
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -63,7 +63,7 @@ impl Gui {
             }
         });
         self.watch_palette(&glib::user_config_dir().join("gtk-4.0"));
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         {
             let weak = self.weak.clone();
             self.preview.root.connect_map(move |_| {
@@ -101,7 +101,7 @@ impl Gui {
     }
 
     fn theme_changed(&self) {
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         {
             // A settings notification precedes GTK's redraw. Sample after the
             // transition, falling back to named colors for hidden panes.
@@ -125,7 +125,7 @@ impl Gui {
     }
 }
 
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 impl Gui {
     /// Fall back to theme colors until the pane has been measured.
     pub(super) fn pane_color(&self, p: &preview::Preview) -> gdk::RGBA {
@@ -162,7 +162,7 @@ impl Gui {
     }
 }
 
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 pub(super) fn link_color(widget: &impl IsA<gtk::Widget>, _bg: gtk::gdk::RGBA) -> gtk::gdk::RGBA {
     #[allow(deprecated)]
     let link = widget.style_context().lookup_color("theme_selected_bg_color").unwrap_or(gtk::gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
@@ -173,7 +173,7 @@ pub(super) fn link_color(widget: &impl IsA<gtk::Widget>, _bg: gtk::gdk::RGBA) ->
     link
 }
 
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 /// Translate the GTK theme into CSS for Clean view.
 pub(super) fn theme_css(widget: &impl IsA<gtk::Widget>, bg: gtk::gdk::RGBA) -> String {
     let fg = widget.color();

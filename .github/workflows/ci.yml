@@ -59,7 +59,7 @@ jobs:
           {
             rustc -vV
             cargo -V
-            dpkg-query -W libgtk-4-dev libglib2.0-dev libwebkitgtk-6.0-dev libgpgme-dev libical-dev clang mold
+            dpkg-query -W libgtk-4-dev libglib2.0-dev libgpgme-dev libical-dev clang mold
           } | tee "$RUNNER_TEMP/versions"
           echo "hash=$(sha256sum "$RUNNER_TEMP/versions" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 

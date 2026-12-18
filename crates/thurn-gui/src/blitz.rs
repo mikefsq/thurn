@@ -1,10 +1,11 @@
-//! Linux HTML reader. The sandbox returns pixels, a bounded text fallback,
+//! HTML reader. The sandbox returns pixels, a bounded text fallback,
 //! link metadata and interaction results. Only this path accepts unfiltered HTML.
 mod clean;
 mod colors;
 mod engine;
 mod pane;
 mod protocol;
+mod sandbox;
 mod sanitize;
 mod tiles;
 
@@ -13,8 +14,8 @@ use gtk::{gdk, glib, prelude::*};
 use pane::Pane;
 pub(crate) use protocol::Input;
 use protocol::Mode;
-use std::{cell::Cell, rc::Rc};
-use thurn_core::config::{HtmlRenderer, ViewPrefs};
+use std::rc::Rc;
+use thurn_core::config::ViewPrefs;
 
 impl Input {
     pub(crate) fn html(source: String, original: bool, inline: Vec<(String, String, Vec<u8>)>) -> Self {
@@ -60,17 +61,9 @@ pub fn worker() -> glib::ExitCode {
     }
 }
 
-pub fn enabled(prefs: &ViewPrefs) -> bool {
-    !cfg!(has_webkit) || prefs.html_renderer == HtmlRenderer::Blitz
-}
-
 pub struct Reader {
     pub widget: gtk::Box,
     pane: Rc<Pane>,
-    zoom: Cell<f64>,
-    #[cfg(has_webkit)]
-    system: std::cell::OnceCell<crate::htmlview::HtmlView>,
-    active: Cell<bool>,
 }
 
 impl Reader {
@@ -89,14 +82,7 @@ impl Reader {
             }
         };
         crate::preview::reader_actions(&widget, command("clipboard.copy"), command("selection.select-all"));
-        Self {
-            widget,
-            pane,
-            zoom: Cell::new(1.0),
-            active: Cell::new(true),
-            #[cfg(has_webkit)]
-            system: Default::default(),
-        }
+        Self { widget, pane }
     }
 
     pub fn prepare_blitz(
@@ -106,107 +92,39 @@ impl Reader {
         bg: gdk::RGBA,
         done: impl FnOnce(bool, Option<thurn_render::Rendered>) -> bool + 'static,
     ) {
-        if self.active.get() {
-            self.pane.prepare(message, input, bg, Box::new(done));
-        } else {
-            done(false, None);
-        }
+        self.pane.prepare(message, input, bg, Box::new(done));
     }
 
-    pub fn configure(&self, prefs: &ViewPrefs) -> bool {
+    pub fn configure(&self, prefs: &ViewPrefs) {
         self.pane.scroll.set_kinetic_scrolling(prefs.smooth_scrolling);
         self.pane.wheel.set(prefs.message_scroll_lines.unwrap_or_default());
-        let active = enabled(prefs);
-        if self.active.get() == active {
-            return false;
-        }
-        self.release();
-        self.active.set(active);
-        if active && self.pane.scroll.parent().is_none() {
-            self.widget.append(&self.pane.scroll);
-        }
-        self.pane.scroll.set_visible(active);
-        #[cfg(has_webkit)]
-        {
-            if !active {
-                let system = self.system.get_or_init(|| {
-                    let h = crate::htmlview::HtmlView::new(self.pane.link.clone(), self.pane.hover.clone());
-                    if crate::html_enabled() {
-                        self.widget.append(&h.widget);
-                    } else {
-                        self.widget.remove(&self.pane.scroll);
-                    }
-                    h
-                });
-                system.set_zoom(self.zoom.get());
-            }
-            if let Some(h) = self.system.get() {
-                h.widget.set_visible(!active);
-            }
-        }
-        true
-    }
-
-    #[cfg(all(has_webkit, test))]
-    pub fn view(&self) -> webkit6::WebView {
-        self.system.get().unwrap().view()
-    }
-
-    #[cfg(all(has_webkit, any(test, feature = "graph-fixture")))]
-    pub fn fail_test_load(&self) {
-        self.system.get().unwrap().fail_test_load();
-    }
-}
-
-macro_rules! system {
-    ($self:ident,$method:ident($($arg:expr),*))=>{
-        #[cfg(has_webkit)]
-        if !$self.active.get() {
-            return $self.system.get().unwrap().$method($($arg),*);
-        }
     }
 }
 
 impl HtmlApi for Reader {
-    fn prepare(&self, page: &str, bg: Option<gdk::RGBA>, done: impl FnOnce(bool) -> bool + 'static) {
-        system!(self, prepare(page, bg, done));
-        // A system-renderer request that lost a race with a renderer change.
-        #[cfg(not(has_webkit))]
-        let _ = (page, bg);
-        done(false);
-    }
     fn release(&self) {
-        system!(self, release());
         self.pane.release();
     }
     fn set_zoom(&self, z: f64) {
-        self.zoom.set(z);
         self.pane.zoom.set(z as f32);
-        system!(self, set_zoom(z));
         self.pane.draw();
     }
     fn refresh_theme(&self, bg: gdk::RGBA) {
-        system!(self, refresh_theme(bg));
         self.pane.refresh_theme(bg);
     }
     fn selected_text(&self, done: impl FnOnce(Option<String>) + 'static) {
-        system!(self, selected_text(done));
         done(self.pane.selection.borrow().clone());
     }
     fn find(&self, text: &str, done: impl Fn(u32) + 'static) {
-        system!(self, find(text, done));
         self.pane.find(text, Box::new(done));
     }
     fn find_again(&self, forward: bool) {
-        system!(self, find_again(forward));
         self.pane.enqueue(protocol::Event::Next(forward));
     }
     fn edit(&self, action: &str) -> bool {
-        system!(self, edit(action));
         self.pane.scroll.has_focus() && self.pane.edit(action)
     }
     fn fallback(&self, p: &crate::preview::Preview, body: &thurn_render::Rendered) {
-        system!(self, fallback(p, body));
         self.pane.bind_colors(&p.colors);
         let button = p.colors.button.downgrade();
         let fallback = crate::html_api::show_text(p, body);
@@ -219,7 +137,6 @@ impl HtmlApi for Reader {
     }
     #[cfg(feature = "dev-shots")]
     fn scroll_lines(&self, n: f64) {
-        system!(self, scroll_lines(n));
         self.pane.scroll_by(n * 20.);
     }
 }

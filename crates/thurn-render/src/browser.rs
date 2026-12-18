@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 
 pub const VIEWER_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'";
 pub const CLEAN_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
-pub const PRINT_POLICY: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
 
 pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -35,9 +34,6 @@ pub fn sanitize(html: &str, title: &str, inline: &[(String, String, Vec<u8>)]) -
 /// Build the Original view. Keep link destinations available for inspection in the app.
 pub fn for_viewer(html: &str, inline: &[(String, String, Vec<u8>)]) -> String {
     let styles = style_sheets(html);
-    // Email templates often set the surrounding cell's font size to zero.
-    #[cfg(target_os = "macos")]
-    let styles = format!("{styles}\nimg[alt]:not([src]){{font:13px -apple-system,sans-serif!important}}");
     format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"{VIEWER_POLICY}\">\
@@ -95,45 +91,6 @@ pub fn for_clean(html: &str, inline: &[(String, String, Vec<u8>)], css: &str) ->
          <meta name=\"referrer\" content=\"no-referrer\"><style>{CLEAN_CSS}{css}</style></head><body>\n{}\n</body></html>\n",
         simplify(html, inline)
     )
-}
-
-/// Wrap pages produced by print_page in one printable document.
-pub fn print_document(pages: &str) -> String {
-    format!(
-        "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\
-         <meta http-equiv=\"Content-Security-Policy\" content=\"{PRINT_POLICY}\">\
-         <style>{CLEAN_CSS}body{{color:#000;background:#fff;font:11pt sans-serif;margin:0}}a{{color:#000}}\
-         table.head{{margin-bottom:12px;border-bottom:1px solid #999;width:100%}}table.head th{{text-align:right;color:#555;font-weight:normal;width:5em;padding-right:8px}}\
-         pre{{font:10pt monospace}}.page+.page{{break-before:page}}</style></head><body>{}</body></html>\n",
-        pages
-    )
-}
-
-/// Headers and body alternatives for one printed message.
-pub fn print_page(raw: &[u8]) -> String {
-    let msg = mail_parser::MessageParser::default().parse_headers(raw);
-    use crate::address_list as addr;
-    let m = msg.as_ref();
-    let date = m.and_then(|m| m.date()).map(|d| d.to_rfc822()).unwrap_or_default();
-    let mut head = String::new();
-    for (k, v) in [
-        ("From", addr(m.and_then(|m| m.from()))),
-        ("To", addr(m.and_then(|m| m.to()))),
-        ("Cc", addr(m.and_then(|m| m.cc()))),
-        ("Date", date),
-        ("Subject", m.and_then(|m| m.subject()).unwrap_or("").to_string()),
-    ] {
-        if !v.is_empty() {
-            head.push_str(&format!("<tr><th>{k}</th><td>{}</td></tr>", escape(&v)));
-        }
-    }
-    let b = crate::bodies(raw);
-    let body = match (b.html, b.text) {
-        (Some(h), _) => simplify(&h, &crate::inline_parts(raw)),
-        (None, Some(t)) => format!("<pre>{}</pre>", escape(&crate::plain::clean(&t))),
-        _ => String::new(),
-    };
-    format!("<div class=\"page\"><table class=\"head\">{head}</table>\n{body}\n</div>")
 }
 
 /// Flatten layout tables while preserving grids for tabular data.
@@ -304,10 +261,9 @@ fn rewrite(html: &str, cids: &HashMap<String, String>, disable_links: bool, keep
                         if !low.is_empty() {
                             let host = url::Url::parse(src.trim()).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
                             let note = format!("[image from {host} not loaded]");
-                            #[cfg(target_os = "macos")]
                             if !disable_links && let Some(alt) = el.get_attribute("alt").filter(|a| !a.trim().is_empty()) {
                                 if keep_layout {
-                                    // WKWebView paints the original alt in the image box only
+                                    // Browsers paint the original alt in the image box only
                                     // when there is no replacement image. Keep the full label
                                     // in the tooltip too, in case the box is too small.
                                     el.set_attribute("title", &format!("{alt} — {note}"))?;
@@ -422,7 +378,6 @@ mod tests {
         assert!(out.contains("width='600'") && out.contains("height='200'"), "{out}");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn blocked_images_show_sender_alt_without_a_request() {
         let html = r#"<a href="https://account.example/"><img alt="Google" width="74" height="24"
@@ -440,7 +395,6 @@ mod tests {
         assert!(!for_clean(decorative, &[], "").contains("<img"));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn blocked_image_alt_is_text_and_entities_decode_once() {
         let html = r#"<img src="https://images.example/a" alt='Tea &amp; coffee &lt;3 <b>label</b> &quot;一&quot;'>"#;
@@ -449,13 +403,6 @@ mod tests {
         let original = for_viewer(html, &[]);
         assert!(original.contains("Tea &amp; coffee") && !original.contains("&amp;amp;"));
         assert!(!original.contains("src=\"https://"));
-    }
-
-    #[test]
-    fn printable_document_escapes_headers_and_text() {
-        let raw = b"From: A <a@x.example>\r\nTo: b@y.example\r\nSubject: Hi <there>\r\nContent-Type: text/plain\r\n\r\n<script>hidden()</script><b>line</b> <1>\r\n";
-        let out = print_document(&print_page(raw));
-        assert!(out.contains("<th>Subject</th><td>Hi &lt;there&gt;</td>") && out.contains("<pre>line &lt;1&gt;"), "{out}");
     }
 
     #[test]

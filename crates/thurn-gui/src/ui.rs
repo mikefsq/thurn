@@ -1,4 +1,4 @@
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -320,9 +320,9 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         default_view_action,
         scroll_lines: Cell::new(0.0),
         message_lines: Cell::new(0.0),
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         pane_bg: Cell::new(None),
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         theme_timer: Cell::new(None),
         status_at: Cell::new(Instant::now()),
         manual_scan: RefCell::default(),
@@ -349,7 +349,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         saved_btn,
         restart_requested: Cell::new(false),
         archive_request: RefCell::new(None),
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         html: {
             let link = weak.clone();
             let hover = weak.clone();
@@ -402,7 +402,7 @@ fn start_services(gui: &Rc<Gui>, provider: gtk::CssProvider, dev_run: bool) {
 }
 
 fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     gui.preview.stack.add_named(&gui.html.widget, Some("html"));
     gui.preview.stack.connect_visible_child_name_notify(|s| log::debug!("message pane shows {:?}", s.visible_child_name()));
     let g = Rc::downgrade(gui);
@@ -426,7 +426,7 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         }
     });
     app.add_action(&show);
-    #[cfg(has_blitz)]
+    #[cfg(feature = "blitz")]
     gui.html.configure(&gui.cfg().view);
     gui.set_smooth_scrolling(gui.cfg().view.smooth_scrolling);
     gui.scroll_lines.set(gui.cfg().view.list_scroll_lines.unwrap_or(0.0));
@@ -587,33 +587,25 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
     add("undo", Box::new(|g| g.undo_last()));
     // Give focused text widgets their own editing commands before dispatching list actions.
     add("edit-undo", Box::new(|g| {
-        if !g.edit_focused("text.undo", None) {
+        if !g.edit_focused("text.undo") {
             g.undo_last();
         }
     }));
     add("edit-redo", Box::new(|g| {
-        g.edit_focused("text.redo", None);
+        g.edit_focused("text.redo");
     }));
     add("edit-cut", Box::new(|g| {
-        g.edit_focused("clipboard.cut", None);
+        g.edit_focused("clipboard.cut");
     }));
     add("edit-copy", Box::new(|g| {
-        #[cfg(has_webkit)]
-        let web = Some(webkit6::EDITING_COMMAND_COPY.as_str());
-        #[cfg(not(has_webkit))]
-        let web = None;
-        g.edit_focused("clipboard.copy", web);
+        g.edit_focused("clipboard.copy");
     }));
     add("edit-paste", Box::new(|g| {
-        g.edit_focused("clipboard.paste", None);
+        g.edit_focused("clipboard.paste");
     }));
     add("edit-select-all", Box::new(|g| {
-        #[cfg(has_webkit)]
-        let web = Some(webkit6::EDITING_COMMAND_SELECT_ALL.as_str());
-        #[cfg(not(has_webkit))]
-        let web = None;
         if g.focus_in_list() && !g.whole_list_ready() { return; }
-        if !g.edit_focused("selection.select-all", web) && g.focus_in_list() {
+        if !g.edit_focused("selection.select-all") && g.focus_in_list() {
             g.list.selection.select_all();
         }
     }));
@@ -892,7 +884,7 @@ fn install_find_bar(gui: &Rc<Gui>) {
     f.connect_stop_search(move |_| {
         if let Some(g) = g.upgrade() {
             g.preview.find_bar.set_visible(false);
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             g.html.find("", |_| {});
         }
     });

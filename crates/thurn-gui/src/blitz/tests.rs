@@ -1,11 +1,10 @@
 use super::*;
 use crate::live::tests::{test_mailboxes, wait};
+use std::cell::Cell;
 
 #[test]
-#[ignore = "scripts/test-webkit.sh --blitz-tests supplies a private desktop and the worker"]
+#[ignore = "scripts/test-blitz.sh supplies a private desktop and the worker"]
 fn live_reader_switch() -> anyhow::Result<()> {
-    #[cfg(has_webkit)]
-    let _shutdown = crate::htmlview::Shutdown;
     let (_app, g, db, folder, _) = test_mailboxes()?;
     g.window.set_opacity(1.0);
     wait(|| g.preview.root.width() > 8);
@@ -39,18 +38,12 @@ fn live_reader_switch() -> anyhow::Result<()> {
     let ready = |p: &crate::preview::Preview| {
         !p.holding_content() && p.stack.visible_child_name().as_deref() == Some("html")
     };
-    wait(|| ready(&g.preview));
+    wait(|| ready(&g.preview) && g.html.pane.frame_ready());
     crate::msgwin::MessageWindow::open_related(&g, db.row(100)?.unwrap());
     let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
     wait(|| ready(w.pane().p));
-    let set = |renderer| {
-        let mut config = (*g.cfg()).clone();
-        config.view.html_renderer = renderer;
-        g.apply_settings(config, false);
-    };
-    set(HtmlRenderer::Blitz);
     for h in [&g.html, w.pane().html] {
-        wait(|| h.active.get() && h.pane.frame_ready() && h.pane.scroll.vadjustment().upper() > 1500.);
+        wait(|| h.pane.frame_ready() && h.pane.scroll.vadjustment().upper() > 1500.);
         let count = Rc::new(Cell::new(0));
         let n = count.clone();
         h.find("alpha", move |v| n.set(v));
@@ -137,8 +130,12 @@ fn live_reader_switch() -> anyhow::Result<()> {
     p.original_btn.emit_clicked();
     wait(|| ready(p) && p.colors.button.get_visible());
     assert_eq!(p.colors.button.label().as_deref(), Some("☾"));
+    let old = p.subject.text();
     g.list.go_to(101);
+    assert_eq!(p.subject.text(), old);
+    assert!(p.holding_content() && g.html.pane.frame_ready());
     wait(|| ready(p) && p.text_btn.get_visible() && p.html_btn.is_active());
+    assert_eq!(p.subject.text(), "Both");
     crate::msgwin::MessageWindow::open_related(&g, db.row(101)?.unwrap());
     let both = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
     wait(|| ready(both.pane().p));
@@ -182,22 +179,43 @@ fn live_reader_switch() -> anyhow::Result<()> {
     }
     g.list.go_to(100);
     wait(|| ready(p) && g.html.pane.frame_ready());
-    #[cfg(has_webkit)]
-    {
-        set(HtmlRenderer::System);
-        wait(|| !g.html.active.get() && ready(&g.preview));
-        let refused = Rc::new(Cell::new(false));
-        let check = refused.clone();
-        g.html.prepare_blitz(
-            100,
-            Input::html("<script>bad()</script>".into(), true, vec![]),
-            gdk::RGBA::WHITE,
-            move |success, _| {
-                check.set(!success);
-                false
-            },
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires THURN_TEST_BLITZ_BIN pointing to the built desktop executable"]
+fn offline_worker() -> anyhow::Result<()> {
+    use protocol::{Area, Event, Pipes};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("http://{}/private", listener.local_addr()?);
+    let html = format!(
+        r#"<style>@import "{url}";body{{background-image:url({url})}}</style>
+        <p>Offline check</p><img src="{url}"><iframe src="{url}"></iframe>
+        <a href="{url}">Inspect only</a><script>fetch("{url}")</script>"#
+    );
+    let area = Area { width: 480, height: 200, x: 0, y: 0, scale: 1, zoom: 1. };
+    for page in [
+        Input::html(html.clone(), true, vec![]),
+        Input::html(html.clone(), false, vec![]),
+        Input::text(thurn_render::Bodies { text: None, html: Some(html) }),
+    ] {
+        let mode = page.mode;
+        let (mut child, mut pipes) = Pipes::launch()?;
+        let (accepted, _) = pipes.initialize(page)?;
+        assert!(accepted);
+        let (_, pixels) = pipes.transact(area, &Event::Draw)?;
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p != &pixels[..4]), "worker painted a blank page");
+        let (reply, _) = pipes.transact(area, &Event::All)?;
+        assert!(
+            reply.selection.as_deref().is_some_and(|s| s.contains("Offline check")),
+            "{mode:?} {:?}",
+            reply.selection
         );
-        assert!(refused.get());
+        drop(pipes);
+        child.wait()?;
     }
+    listener.set_nonblocking(true)?;
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     Ok(())
 }

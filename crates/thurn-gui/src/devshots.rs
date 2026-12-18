@@ -1,4 +1,4 @@
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -330,7 +330,7 @@ pub(super) fn install(gui: &Rc<Gui>, app: &gtk::Application, screenshot: Option<
                                             crate::devshots::snapshot_titled(|t| t == "New Message from Template", &crate::devshots::path("templates.png"));
                                         });
                                     }
-                                    #[cfg(has_html_view)]
+                                    #[cfg(feature = "blitz")]
                                     'J' => {
                                         let g3 = Rc::downgrade(&g);
                                         glib::timeout_add_local_once(Duration::from_millis(1000), move || {
@@ -435,7 +435,7 @@ pub(super) fn install(gui: &Rc<Gui>, app: &gtk::Application, screenshot: Option<
                     app.quit();
                 }
             };
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             if let Some(g) = gd.upgrade() && g.html.widget.is_mapped() {
                 return g.html.snapshot(&g.window, snap, finish);
             }

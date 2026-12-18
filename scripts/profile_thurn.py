@@ -65,10 +65,8 @@ def sample(pid):
             if child == pid:
                 app_pss = size
             else:
-                comm = (path / "comm").read_bytes()
-                if comm.startswith(b"WebKitWeb"):
+                if (path / "cmdline").read_bytes().split(b"\0")[1:2] == [b"--blitz-worker"]:
                     renderers += 1
-                if comm.startswith(b"WebKit"):
                     web_pss = web_pss + size if web_pss is not None and size is not None else None
             ticks[child, start] = cpu
             pss = pss + size if pss is not None and size is not None else None
@@ -109,7 +107,7 @@ def main():
     writer.writerow(["seconds", "app_cpu_pct", "main_cpu_pct", "tree_cpu_pct",
                      "app_rss_mib", "app_anon_mib", "tree_pss_mib", "processes",
                      "app_threads", "app_read_mib", "app_write_mib",
-                     "app_pss_mib", "webkit_pss_mib", "webkit_renderers"])
+                     "app_pss_mib", "blitz_pss_mib", "blitz_renderers"])
     first = last = time.monotonic()
     while last - first < args.seconds:
         time.sleep(max(0, min(last + args.interval, first + args.seconds) - time.monotonic()))

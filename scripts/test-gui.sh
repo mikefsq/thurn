@@ -2,16 +2,6 @@
 # Never run the security test in the user's desktop session.
 set -eu
 cd "$(dirname "$0")/.."
-# The network probe listens on WebKit's proxy port 9. Without root or a lowered
-# net.ipv4.ip_unprivileged_port_start, run in a private network namespace where
-# that port is unprivileged, then map back to the calling user.
-if [ -z "${1:-}" ] && [ "$(id -u)" != 0 ] && [ "$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" -gt 9 ]; then
-    exec unshare --user --map-root-user --net sh -ec '
-        ip link set lo up
-        echo 9 >/proc/sys/net/ipv4/ip_unprivileged_port_start
-        exec unshare --user --map-user="$1" --map-group="$2" -- env CARGO_NET_OFFLINE=true "$3"
-    ' sh "$(id -u)" "$(id -g)" "$(pwd)/scripts/test-webkit.sh"
-fi
 XDG_RUNTIME_DIR=$(mktemp -d)
 export XDG_RUNTIME_DIR GDK_BACKEND=wayland GSK_RENDERER=cairo
 trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
@@ -27,9 +17,8 @@ cat >"$XDG_RUNTIME_DIR/bus.conf" <<'EOF'
 </busconfig>
 EOF
 case "${1:-}" in
-    "") exec_test='python3 -I -u scripts/e2e_webkit_sandbox.py' ;;
+    ""|--blitz-tests) exec_test="sh scripts/test-blitz.sh" ;;
     --gtk-tests) exec_test='/usr/bin/python3 -I -u scripts/e2e_background.py --gtk-tests' ;;
-    --blitz-tests) exec_test="sh scripts/test-blitz.sh" ;;
     *) exit 2 ;;
 esac
 if command -v weston >/dev/null; then
@@ -65,6 +54,6 @@ else
 $exec_test && touch "$XDG_RUNTIME_DIR/passed"
 EOF
     chmod 700 "$XDG_RUNTIME_DIR/run"
-    dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- kwin_wayland --virtual --socket thurn-test --exit-with-session "$XDG_RUNTIME_DIR/run"
+    dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- kwin_wayland --virtual --width 1920 --height 1200 --no-lockscreen --socket thurn-test --exit-with-session "$XDG_RUNTIME_DIR/run"
     test -e "$XDG_RUNTIME_DIR/passed"
 fi

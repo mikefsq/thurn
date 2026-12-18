@@ -346,6 +346,12 @@ impl Page {
                 if let (Some(&(first, _)), Some(&(last, text))) = (runs.first(), runs.last()) {
                     let end = text.len();
                     self.doc.set_text_selection(first, 0, last, end);
+                    // Blitz can lose a selection ending in an anonymous block
+                    // (e.g. a link after a paragraph). Copy the same layout runs.
+                    if self.doc.get_selected_text().is_none() {
+                        reply.selection =
+                            Some(self.text_runs().into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n"));
+                    }
                 }
             }
             Event::Find(term) => {
@@ -361,7 +367,7 @@ impl Page {
         if reply.unchanged {
             return Ok((reply, vec![]));
         }
-        if !draw {
+        if !draw && reply.selection.is_none() {
             reply.selection = self.doc.get_selected_text();
         }
         let buf = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
@@ -376,9 +382,7 @@ impl Page {
 pub(super) fn run() -> Result<()> {
     // Limit the helper before parsing untrusted markup. A crash or exceeded
     // limit closes the pipe and makes the parent display its text fallback.
-    let limit = libc::rlimit { rlim_cur: 1536 << 20, rlim_max: 1536 << 20 };
-    // SAFETY: a valid initialized rlimit, affecting only this helper.
-    ensure!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } == 0);
+    super::sandbox::restrict()?;
     let (mut input, mut out) = (io::stdin().lock(), io::stdout().lock());
     let Some(mut page) = Page::prepare(Input::read(&mut input)?, &mut out)? else { return Ok(()) };
     loop {
@@ -623,6 +627,7 @@ mod tests {
         let html = "<p>Read <a href='https://example.org/'>this link</a> now.</p>";
         for (plain, expected) in [
             ("Plain body", "Plain body"),
+            ("Heading\r\n&#8199;&#847; &#8199;&#847; &#8199;&#847; \r\n\r\nDetails", "Heading\n\nDetails"),
             ("View in your browser", "Read this link now."),
             ("", "Read this link now."),
         ] {

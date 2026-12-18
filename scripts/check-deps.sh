@@ -86,9 +86,7 @@ if command -v pkg-config >/dev/null 2>&1; then
         fi
     else
         library libical 3.0
-        library webkitgtk-6.0 2.40
-        library javascriptcoregtk-6.0 2.40
-        library libsoup-3.0 3.0
+        tool bwrap "Bubblewrap for the isolated Blitz reader"
     fi
 else
     missing 'pkg-config (native development libraries could not be checked)'

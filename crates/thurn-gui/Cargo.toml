@@ -16,15 +16,11 @@ path = "src/main.rs"
 [features]
 dev-shots = []
 graph-fixture = ["thurn-core/graph-fixture"]
-# WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows.
-default = ["webkit", "webview2"]
-webview2 = ["dep:webview2-com", "dep:windows", "dep:serde_json"]
-webkit = ["dep:webkit6"]
-# Optional Linux reader. Only the sandboxed helper parses and paints mail.
+default = ["blitz"]
 blitz = ["thurn-render/blitz", "dep:blitz-html", "dep:blitz-dom", "dep:blitz-paint", "dep:blitz-traits", "dep:parley", "dep:stylo",
     "dep:anyrender", "dep:anyrender_vello_cpu", "dep:image", "dep:serde", "dep:serde_json", "dep:libc", "dep:regex", "dep:data-url"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[dependencies]
 parley = { version = "0.14", default-features = false, features = ["std"], optional = true }
 stylo = { version = "0.26", optional = true }
 blitz-html = { version = "=0.3.0-beta.8", optional = true }
@@ -40,19 +36,6 @@ libc = { workspace = true, optional = true }
 regex = { version = "1", optional = true }
 data-url = { version = "0.3", optional = true }
 
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-webkit6 = { version = "0.5", optional = true }
-
-[target.'cfg(windows)'.dependencies]
-webview2-com = { version = "0.39.1", optional = true }
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"], optional = true }
-serde_json = { workspace = true, optional = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
-
-[target.'cfg(target_os = "macos")'.build-dependencies]
-cc = "1"
-
-[dependencies]
 anyhow.workspace = true
 jiff.workspace = true
 gtk = { version = "0.10", package = "gtk4", features = ["v4_12"] }
@@ -66,6 +49,12 @@ log.workspace = true
 mail-parser.workspace = true
 spellbook = "0.4"
 pangocairo = "0.21"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security", "Win32_System_SystemServices"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [package.metadata.deb]
 name = "thurn"
@@ -81,7 +70,7 @@ calendars and contacts through CalDAV, CardDAV, or Microsoft Graph.
 View events by day, week, month, or year. The reader blocks
 remote content and shows link destinations. Sign and encrypt messages
 with OpenPGP or S/MIME."""
-depends = "$auto, ca-certificates, libgpgme11t64 (>= 1.24.2) | libgpgme45 (>= 2.0.0), libgtk-4-1 (>= 4.12), libwebkitgtk-6.0-4, bubblewrap, xdg-dbus-proxy"
+depends = "$auto, ca-certificates, libgpgme11t64 (>= 1.24.2) | libgpgme45 (>= 2.0.0), libgtk-4-1 (>= 4.12), bubblewrap"
 recommends = "gnupg, gpgsm, hunspell-en-us | hunspell-dictionary"
 suggests = "thurn-cli"
 assets = [

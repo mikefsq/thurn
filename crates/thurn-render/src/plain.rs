@@ -5,6 +5,45 @@ use lol_html::{
 };
 use std::borrow::Cow;
 
+// Newsletter generators pad the preview with repeated figure space + combining
+// grapheme joiner pairs. Some emit the HTML references verbatim in text/plain.
+// Only remove runs, preserving literal examples and ordinary Unicode spacing.
+fn without_preview_padding(input: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(input);
+    for pair in ["&#8199;&#847;", "&amp;#8199;&amp;#847;", "\u{2007}\u{34f}"] {
+        if !text.contains(pair) {
+            continue;
+        }
+        let mut cleaned = String::new();
+        let mut rest = text.as_ref();
+        while let Some((before, after)) = rest.split_once(pair) {
+            cleaned.push_str(before);
+            // Plain alternatives can put a space between every pair or
+            // wrap the run across lines. Keep whitespace outside the run.
+            let mut tail = after;
+            let mut count = 1;
+            // U+2007 itself is whitespace and starts the decoded pair.
+            while let Some(next) = tail.trim_start_matches([' ', '\t', '\n']).strip_prefix(pair) {
+                tail = next;
+                count += 1;
+            }
+            if count < 3 {
+                cleaned.push_str(pair);
+                cleaned.push_str(&after[..after.len() - tail.len()]);
+            } else if !before.ends_with(char::is_whitespace)
+                && !tail.is_empty()
+                && !tail.starts_with(char::is_whitespace)
+            {
+                cleaned.push(' ');
+            }
+            rest = tail;
+        }
+        cleaned.push_str(rest);
+        text = Cow::Owned(cleaned);
+    }
+    text
+}
+
 pub(super) fn clean(input: &str) -> String {
     let stripped = if input.contains('<') { strip_markup(input) } else { Cow::Borrowed(input) };
     let text = if stripped.contains('\r') {
@@ -12,6 +51,7 @@ pub(super) fn clean(input: &str) -> String {
     } else {
         stripped
     };
+    let text = without_preview_padding(&text);
     let mut out = String::with_capacity(text.len());
     let mut blank = false;
     for line in text.lines() {
@@ -171,6 +211,31 @@ mod tests {
         assert_eq!(body.links.len(), 1);
         assert_eq!(body.links[0].url, "https://example.org/");
         assert_eq!(crate::quotable_text(raw.as_bytes()), expected);
+    }
+
+    #[test]
+    fn remove_newsletter_preview_spacers_only() {
+        for pair in ["&#8199;&#847;", "&amp;#8199;&amp;#847;", "\u{2007}\u{34f}"] {
+            let padding = pair.repeat(150);
+            let text = format!("Tax season\r\n{padding}\r\n\r\nFind out when\r\nhttps://example.com/");
+            let raw = format!("Content-Type: text/plain; charset=utf-8\r\n\r\n{text}");
+            assert_eq!(crate::quotable_text(raw.as_bytes()), "Tax season\n\nFind out when\nhttps://example.com/");
+            assert_eq!(clean(&format!("Before{padding}after")), "Before after");
+            assert_eq!(clean(&format!("A{pair}B")), format!("A{pair}B"));
+            assert_eq!(clean(&format!("A{pair} {pair}B")), format!("A{pair} {pair}B"));
+            assert_eq!(clean(&format!("A{pair} \r\n{pair}\t{pair}B")), "A B");
+        }
+    }
+
+    #[test]
+    fn quoted_printable_spaced_preview_padding() {
+        let padding = ["&#8199;&#847;"; 180].join(" ");
+        let raw = format!(
+            "Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+             Heading\r\n{}{}\r\n\r\nDetails\r\nhttps://example.com/",
+            padding.replace(";&#847;", ";=\r\n&#847;"), "=20".repeat(179)
+        );
+        assert_eq!(crate::quotable_text(raw.as_bytes()), "Heading\n\nDetails\nhttps://example.com/");
     }
 
     #[test]

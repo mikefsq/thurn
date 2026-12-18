@@ -147,9 +147,8 @@ jobs:
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
             apt-get install -y --no-install-recommends /packages/thurn-cli_*.deb /packages/thurn_*.deb
-            dpkg-query -W libgtk-4-1 libwebkitgtk-6.0-4 "libgpgme[0-9]*" "libical3*" bubblewrap xdg-dbus-proxy
+            dpkg-query -W libgtk-4-1 "libgpgme[0-9]*" "libical3*" bubblewrap
             command -v bwrap
-            command -v xdg-dbus-proxy
             thurn-cli --version
             thurn --version
           '

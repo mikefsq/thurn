@@ -1,6 +1,6 @@
 //! Window lifetime is separate from the mail engine. The main window stays
 //! registered while hidden, keeping the GtkApplication and its actions alive.
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -149,7 +149,7 @@ impl Gui {
                 }
                 g.preview.show_status("");
                 window.set_visible(false);
-                #[cfg(has_html_view)]
+                #[cfg(feature = "blitz")]
                 g.html.release();
             } else {
                 g.request_quit();
@@ -344,25 +344,12 @@ mod tests {
         assert!(
             calendar.window.transient_for().is_none() && contacts.window.transient_for().is_none()
         );
-        #[cfg(has_webkit)]
-        let view = g.html.view().downgrade();
         g.window.close();
         assert!(!g.window.is_visible());
         assert!(calendar.window.is_visible() && contacts.window.is_visible());
         calendar.window.close();
         contacts.window.close();
         assert!(!g.quitting.get());
-        #[cfg(has_webkit)]
-        {
-            let start = Instant::now();
-            while view.upgrade().is_some() {
-                assert!(
-                    start.elapsed() < Duration::from_secs(5),
-                    "hidden Mail retained its WebView"
-                );
-                glib::MainContext::default().iteration(false);
-            }
-        }
         g.launch(Action::Mail);
         assert!(g.window.is_visible());
         g.window.close();

@@ -1,6 +1,6 @@
 use super::*;
 use crate::dialogs::{ask_text, confirm};
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use std::cell::RefCell;
 
@@ -187,7 +187,7 @@ impl Gui {
     /// A fresh search starts at the top. Repeated searches advance from the active match.
     pub(crate) fn find_run(self: &Rc<Self>, again: bool, forward: bool) {
         let text = self.preview.find_entry.text().to_string();
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         if self.preview.stack.visible_child_name().as_deref() == Some("html") {
             if again {
                 self.html.find_again(forward);
@@ -342,7 +342,7 @@ impl Gui {
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || -> anyhow::Result<_> {
                     let store = store::Store::open_reader(&paths)?;
-                    let mut pages = String::new();
+                    let mut pages = Vec::new();
                     let mut skipped = false;
                     for id in ids {
                         let raw = store.load_complete_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?;
@@ -352,12 +352,7 @@ impl Gui {
                             continue;
                         }
                         let display = o.display.as_deref().unwrap_or(&raw);
-                        #[cfg(has_webkit)]
-                        if crate::html_enabled() {
-                            pages.push_str(&thurn_render::browser::print_page(display));
-                            continue;
-                        }
-                        append_print_text(&mut pages,display);
+                        pages.push(print_message(display));
                     }
                     Ok((pages,skipped))
                 }).await;
@@ -369,10 +364,6 @@ impl Gui {
                 };
                 if skipped { g.set_status("Encrypted messages that can't be read were left out", true); }
                 if pages.is_empty() { return; }
-                #[cfg(has_webkit)]
-                if crate::html_enabled() {
-                    return crate::htmlview::HtmlView::print(&thurn_render::browser::print_document(&pages),g.window.upcast_ref(),to_file);
-                }
                 print_text(pages,g.window.upcast_ref(),to_file);
             });
         });
@@ -433,67 +424,171 @@ impl Gui {
     }
 }
 
-/// Printing without WebKit: each message's headers and text, paginated
-/// (to the printer, or straight to a PDF file).
-fn append_print_text(text: &mut String, raw: &[u8]) {
-    let m = mail_parser::MessageParser::default().parse_headers(raw);
-    let h = |name: &str| m.as_ref().and_then(|m| m.header_raw(name)).map(|v| v.trim().to_string()).unwrap_or_default();
-    for name in ["From", "To", "Cc", "Date", "Subject"] {
-        let v = h(name);
-        if !v.is_empty() {
-            text.push_str(&format!("{name}: {v}\n"));
-        }
+fn print_message(raw: &[u8]) -> String {
+    use thurn_render::address_list;
+    let message = mail_parser::MessageParser::default().parse_headers(raw);
+    let m = message.as_ref();
+    let mut text = String::new();
+    for (name, value) in [
+        ("From", address_list(m.and_then(|m| m.from()))),
+        ("To", address_list(m.and_then(|m| m.to()))),
+        ("Cc", address_list(m.and_then(|m| m.cc()))),
+        ("Date", m.and_then(|m| m.date()).map(|d| d.to_rfc822()).unwrap_or_default()),
+        ("Subject", m.and_then(|m| m.subject()).unwrap_or("").to_string()),
+    ] {
+        if !value.is_empty() { text.push_str(&format!("{name}: {value}\n")); }
     }
     text.push('\n');
-    text.push_str(&thurn_render::render_message(raw, 90, thurn_render::Choice::Auto).rendered.plain_text());
-    text.push_str("\n\n\u{c}");
+    text.push_str(&thurn_render::quotable_text(raw));
+    text
 }
 
-fn print_text(text: String, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
-    let pages: Rc<RefCell<Vec<(usize, usize)>>> = Default::default();
-    let op = gtk::PrintOperation::new();
-    let (t1, p1) = (text.clone(), pages.clone());
-    op.connect_begin_print(move |op, ctx| {
-        let layout = ctx.create_pango_layout();
-        layout.set_font_description(Some(&gtk::pango::FontDescription::from_string("Monospace 9")));
-        layout.set_text("X");
-        let line_h = layout.pixel_size().1.max(1) as f64;
-        let per_page = ((ctx.height() / line_h).floor() as usize).max(1);
-        let mut v = vec![];
-        let lines: Vec<&str> = t1.split('\n').collect();
-        let mut start = 0;
-        while start < lines.len() {
-            let mut end = (start + per_page).min(lines.len());
-            if let Some(ff) = lines[start..end].iter().position(|l| l.contains('\u{c}')) {
-                end = start + ff + 1;
-            }
-            v.push((start, end));
-            start = end;
+// Paginate the actual wrapped lines. Keep the layout so page boundaries never
+// split a glyph or cause the following page to reflow. Each message starts fresh.
+fn paginate(layout: &gtk::pango::Layout, height: i32) -> Vec<(i32, i32)> {
+    let mut lines = layout.iter();
+    let mut pages = vec![];
+    let mut start = 0;
+    loop {
+        let (top, bottom) = lines.line_yrange();
+        if top > start && bottom - start > height {
+            pages.push((start, top));
+            start = top;
         }
-        op.set_n_pages(v.len().max(1) as i32);
-        *p1.borrow_mut() = v;
+        if !lines.next_line() {
+            pages.push((start, bottom));
+            return pages;
+        }
+    }
+}
+
+pub(crate) fn print_text(documents: Vec<String>, parent: &gtk::Window, to_file: Option<std::path::PathBuf>) {
+    use gtk::pango;
+    let scale = f64::from(pango::SCALE);
+    let pages = Rc::new(RefCell::new(Vec::new()));
+    let op = gtk::PrintOperation::new();
+    let setup = gtk::PageSetup::new();
+    setup.set_orientation(gtk::PageOrientation::Portrait);
+    op.set_default_page_setup(Some(&setup));
+    let prepared = pages.clone();
+    op.connect_begin_print(move |op, ctx| {
+        let mut pages = prepared.borrow_mut();
+        pages.clear();
+        for doc in &documents {
+            let layout = ctx.create_pango_layout();
+            layout.set_font_description(Some(&pango::FontDescription::from_string("Sans 10")));
+            layout.set_width((ctx.width() * scale) as i32);
+            layout.set_wrap(pango::WrapMode::WordChar);
+            layout.set_text(&doc.replace('\0', "�"));
+            for (top, bottom) in paginate(&layout, (ctx.height() * scale) as i32) {
+                pages.push((layout.clone(), f64::from(top) / scale, f64::from(bottom - top) / scale));
+            }
+        }
+        op.set_n_pages(pages.len() as i32);
     });
     op.connect_draw_page(move |_, ctx, n| {
-        let Some(&(a, b)) = pages.borrow().get(n as usize) else { return };
-        let lines: Vec<&str> = text.split('\n').collect();
-        let chunk = lines[a..b].join("\n").replace('\u{c}', "");
-        let layout = ctx.create_pango_layout();
-        layout.set_font_description(Some(&gtk::pango::FontDescription::from_string("Monospace 9")));
-        layout.set_width((ctx.width() * gtk::pango::SCALE as f64) as i32);
-        layout.set_wrap(gtk::pango::WrapMode::WordChar);
-        layout.set_text(&chunk);
+        let pages = pages.borrow();
+        let Some((layout, top, height)) = pages.get(n as usize) else { return };
         let cr = ctx.cairo_context();
-        cr.move_to(0.0, 0.0);
-        pangocairo::functions::show_layout(&cr, &layout);
+        cr.rectangle(0., 0., ctx.width(), *height);
+        cr.clip();
+        cr.move_to(0., -*top);
+        pangocairo::functions::show_layout(&cr, layout);
     });
-    let r = match &to_file {
-        Some(path) => {
-            op.set_export_filename(path);
-            op.run(gtk::PrintOperationAction::Export, Some(parent))
+    if let Some(path) = to_file {
+        op.set_export_filename(path);
+        if let Err(e) = op.run(gtk::PrintOperationAction::Export, Some(parent)) {
+            log::warn!("PDF export: {e}");
         }
-        None => op.run(gtk::PrintOperationAction::PrintDialog, Some(parent)),
-    };
-    if let Err(e) = r {
-        log::warn!("print: {e}");
+    } else {
+        // GTK can run a nested main loop for the dialog. Leave the GLib
+        // future that prepared the mail before another future can be polled.
+        let parent = parent.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(parent) = parent.upgrade() else { return };
+            if let Err(e) = op.run(gtk::PrintOperationAction::PrintDialog, Some(&parent)) {
+                log::warn!("print: {e}");
+            }
+        });
     }
+}
+
+#[test]
+fn print_decodes_headers_and_paginates_wrapped_lines() {
+    use gtk::pango;
+    use gtk::pango::prelude::FontMapExt;
+    let raw = b"Subject: =?utf-8?Q?Test_=C3=A9?=\r\nContent-Type: text/plain\r\n\r\n<script>hidden()</script>Body\r\n";
+    let text = print_message(raw);
+    assert!(text.contains("Subject: Test é") && text.contains("Body") && !text.contains("hidden()"));
+    let layout = pango::Layout::new(&pangocairo::FontMap::default().create_context());
+    layout.set_width(100 * pango::SCALE);
+    layout.set_wrap(pango::WrapMode::WordChar);
+    layout.set_text(&"wrapped ".repeat(40));
+    let pages = paginate(&layout, 60 * pango::SCALE);
+    assert!(pages.len() > 1 && pages[0].0 == 0);
+    assert!(pages.windows(2).all(|p| p[0].1 == p[1].0));
+    assert_eq!(pages.last().unwrap().1, layout.size().1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires isolated GTK without a print portal"]
+fn cancel_print_dialog_during_async_work() -> anyhow::Result<()> {
+    gtk::init()?;
+    let window = gtk::Window::new();
+    window.present();
+    let parent = window.clone();
+    glib::spawn_future_local(async move {
+        print_text(vec!["Test".into()], &parent, None);
+    });
+    // Simulate another GLib task waking while the print dialog is active.
+    let cancelled = Rc::new(std::cell::Cell::new(false));
+    let done = cancelled.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(20), move || {
+        let Some(dialog) = gtk::Window::list_toplevels().into_iter()
+            .filter_map(|w| w.downcast::<gtk::PrintUnixDialog>().ok()).find(|d| d.is_visible())
+        else { return glib::ControlFlow::Continue };
+        let done = done.clone();
+        glib::spawn_future_local(async move {
+            dialog.close();
+            done.set(true);
+        });
+        glib::ControlFlow::Break
+    });
+    crate::live::tests::wait(|| cancelled.get());
+    window.close();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn print_exports_portrait_pages() -> anyhow::Result<()> {
+    gtk::init()?;
+    let file = std::path::PathBuf::from(std::env::var_os("THURN_HOME").unwrap()).join("portrait-test.pdf");
+    assert!(!file.exists());
+    let window = gtk::Window::new();
+    let text = print_message(format!(
+        "Subject: Example\r\nContent-Type: text/plain\r\n\r\nTax season\r\n{}\r\nFind out when",
+        "&#8199;&#847;".repeat(150)
+    ).as_bytes());
+    assert!(!text.contains("&#") && text.contains("Find out when"));
+    print_text(vec![text, "Agenda".into()], &window, Some(file.clone()));
+    window.close();
+    // Cairo can compress the PDF page dictionaries, including the MediaBox.
+    let info = std::process::Command::new("pdfinfo")
+        .env("LC_ALL", "C")
+        .args(["-f", "1", "-l", "2"]).arg(&file).output();
+    std::fs::remove_file(file)?;
+    let info = info?;
+    assert!(info.status.success(), "{}", String::from_utf8_lossy(&info.stderr));
+    let pdf = String::from_utf8(info.stdout)?;
+    let mut sizes = pdf.lines().filter_map(|line| line.split_once(" size:"));
+    for _ in 0..2 {
+        let (_, size) = sizes.next().expect("missing PDF page");
+        let mut dims = size.split_whitespace();
+        let width = dims.next().unwrap().parse::<f64>()?;
+        let height = dims.nth(1).unwrap().parse::<f64>()?;
+        assert!(width < height, "expected portrait page: {size}");
+    }
+    Ok(())
 }

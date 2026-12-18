@@ -1,4 +1,4 @@
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -18,7 +18,7 @@ impl Gui {
 
     pub(super) fn apply_zoom(&self) {
         self.apply_text_sizes();
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         self.html.set_zoom(self.zoom.get());
     }
 

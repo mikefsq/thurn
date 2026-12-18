@@ -6,6 +6,6 @@ clang
 libclang-dev
 mold
 libgtk-4-dev
-libwebkitgtk-6.0-dev
+bubblewrap
 libgpgme-dev
 libical-dev

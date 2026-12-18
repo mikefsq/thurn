@@ -84,11 +84,11 @@ jobs:
         run: |
           sudo apt-get update
           grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends \
-            weston xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
+            weston xvfb xauth dbus-daemon bubblewrap poppler-utils \
             python3-dbus python3-gi gir1.2-glib-2.0 fonts-dejavu-core
-      - name: Check WebKit sandbox support
+      - name: Check Blitz sandbox support
         run: |
-          # Ubuntu 24.04 can deny the UID mapping needed by WebKit's D-Bus proxy.
+          # Ubuntu 24.04 can deny the UID mapping needed by the reader sandbox.
           # Load Ubuntu's restricted bubblewrap profile only on affected runners.
           if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
             sudo apt-get install -y --no-install-recommends apparmor-profiles
@@ -100,17 +100,15 @@ jobs:
         run: |
           exec > >(tee "$RUNNER_TEMP/security-tests.log") 2>&1
           git rev-parse HEAD
-          pkg-config --modversion webkitgtk-6.0 gtk4 gpgme
+          pkg-config --modversion gtk4 gpgme
           # One-result GTK jobs must wake the main loop, never poll for completion.
           if grep -rnE '\.try_recv\(' crates/thurn-gui/src --include='*.rs' | grep -vE 'self\.rx\.try_recv|/jobs.rs:|// test-only receiver'; then
             exit 1
           fi
           cargo test --workspace --locked
           python3 -I scripts/e2e_graph_mail.py
-          # The WebKit network probe listens on the proxy port 9.
-          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=9
-          scripts/test-webkit.sh
-          scripts/test-webkit.sh --gtk-tests
+          scripts/test-gui.sh
+          scripts/test-gui.sh --gtk-tests
       - uses: actions/upload-artifact@v7
         if: always()
         with:

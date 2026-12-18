@@ -48,8 +48,6 @@ mod dispatch;
 mod contactform;
 mod compose;
 mod invitebar;
-#[cfg(has_webkit)]
-mod compare;
 mod dialogs;
 mod folder_ops;
 mod message_ops;
@@ -59,17 +57,10 @@ mod folders;
 mod folder_cache;
 use folder_cache::{Key as FolderKey, Stamp};
 use theme::application_style;
-#[cfg(has_blitz)]
+#[cfg(feature = "blitz")]
 mod blitz;
-#[cfg(all(has_html_view, any(not(has_blitz), has_webkit)))]
-#[cfg_attr(target_os = "macos", path = "macos_html.rs")]
-#[cfg_attr(windows, path = "windows_html.rs")]
-mod htmlview;
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 mod html_api;
-#[cfg(all(has_html_view, any(test, windows, target_os = "macos")))]
-#[cfg_attr(test, allow(dead_code))]
-mod overlay;
 mod list;
 mod lazy_drag;
 mod live;
@@ -306,9 +297,9 @@ struct Gui {
     /// Time the status display independently of the activity history.
     status_at: Cell<Instant>,
     /// the message pane's measured background color (Clean is drawn on it)
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     pane_bg: Cell<Option<gdk::RGBA>>,
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     theme_timer: Cell<Option<glib::SourceId>>,
     /// Zero delegates message-list wheel scrolling to GTK.
     pub(crate) scroll_lines: Cell<f64>,
@@ -330,7 +321,7 @@ struct Gui {
     restart_requested: Cell<bool>,
     archive_request: RefCell<Option<thurn_core::store::verify::Request>>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     html: html_api::Reader,
 }
 
@@ -414,7 +405,7 @@ fn build(app: &gtk::Application, screenshot: Option<std::path::PathBuf>, demo: O
 }
 
 fn main() -> glib::ExitCode {
-    #[cfg(has_blitz)]
+    #[cfg(feature = "blitz")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--blitz-worker")) {
         return blitz::worker();
     }
@@ -426,18 +417,6 @@ fn demo_plain() -> bool {
     { std::env::var_os("THURN_SHOT_PLAIN").is_some() }
     #[cfg(not(feature = "dev-shots"))]
     { false }
-}
-
-fn html_enabled_for(_prefs: &thurn_core::config::ViewPrefs) -> bool {
-    #[cfg(has_blitz)]
-    if blitz::enabled(_prefs) { return true; }
-    html_enabled()
-}
-
-fn html_enabled() -> bool {
-    #[cfg(has_webkit)]
-    if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() { return false; }
-    cfg!(has_html_view)
 }
 
 #[cfg(test)]

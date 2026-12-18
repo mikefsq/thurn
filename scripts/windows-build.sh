@@ -30,7 +30,6 @@ if [[ ${1:-} == --compile-only ]]; then
     "${release_build[@]}"
     exit 0
 fi
-bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/debug"
 export PATH="$PWD/$CARGO_TARGET_DIR/debug:$PATH"
 # Keep Cargo's exact test paths. Reinvoking Cargo with different package
 # selections changes feature resolution and can rebuild the whole test graph.
@@ -59,8 +58,6 @@ for test_name in bulk::bulk_local_maildir \
     THURN_HOME="$(cygpath -aw "$profile/${test_name##*::}")" GSK_RENDERER=cairo \
         "$gui_tests" "$test_name" --ignored --exact
 done
-# Fail if the native renderer silently falls back to text.
-GSK_RENDERER=cairo "$gui_tests" htmlview::tests::webview2_reader --ignored --exact
 for TZ in UTC America/New_York Europe/Berlin; do
     export TZ
     "$core_tests" calendar
@@ -71,7 +68,6 @@ rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/fil
 THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" "$core_tests" windows_filter_processes --ignored
 THURN_KEYRING=1 "$credential_tests" --ignored
 "${release_build[@]}"
-bash scripts/windows-webview2.sh "$CARGO_TARGET_DIR/release"
 exe=target/windows/release/thurn-cli.exe
 "$exe" --version
 "$exe" paths
@@ -85,6 +81,7 @@ objdump -p "$exe" | grep 'DLL Name'
 
 # Exercise the reader against the same offline Maildir. Check that GTK renders into a texture.
 desktop=target/windows/release/thurn.exe
+THURN_TEST_BLITZ_BIN="$(cygpath -aw "$desktop")" timeout 60s "$gui_tests" blitz::tests::offline_worker --ignored --exact
 objdump -p "$desktop" | grep 'DLL Name'
 GSK_RENDERER=cairo timeout 60s "$desktop" --check-render
 

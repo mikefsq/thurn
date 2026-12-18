@@ -1,6 +1,4 @@
 //! Apply account settings without replacing the GTK application or its windows.
-#[cfg(all(test, has_webkit))]
-use crate::html_api::HtmlApi as _;
 use super::*;
 use thurn_core::{checks, compose::Draft, config::DavKind, send::ComposeAction};
 
@@ -206,16 +204,13 @@ impl Gui {
         if self.default_view() != cfg.view.default {
             self.default_view_action.set_state(&cfg.view.default.as_str().to_variant());
         }
-        #[cfg(has_blitz)]
+        #[cfg(feature = "blitz")]
         {
-            let changed = self.html.configure(&cfg.view);
+            self.html.configure(&cfg.view);
             let windows: Vec<_> = self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade).collect();
             for w in windows {
-                if w.pane().html.configure(&cfg.view) {
-                    w.render(self);
-                }
+                w.pane().html.configure(&cfg.view);
             }
-            if changed { self.show_selected_again(); }
         }
         if old.view.smooth_scrolling != cfg.view.smooth_scrolling {
             self.set_smooth_scrolling(cfg.view.smooth_scrolling);
@@ -558,28 +553,6 @@ password="unused"
         Ok(())
     }
 
-    #[cfg(has_webkit)]
-    #[test]
-    #[ignore = "requires isolated WebKitGTK"]
-    fn prepare_failure_falls_back_to_text() -> anyhow::Result<()> {
-        let _shutdown = crate::htmlview::Shutdown;
-        let (_app, g, db, folder, _) = test_mailboxes()?;
-        db.store_body(folder, 100, b"Subject: Failure\r\nContent-Type: text/html\r\n\r\n<p>Fallback body</p>")?;
-        wait(|| g.list.total() == 400 && g.rows.load.borrow().is_none());
-        g.window.set_opacity(1.0);
-        g.html.fail_test_load();
-        g.render_check.set(crate::startup::RenderCheck::Waiting);
-        g.list.go_to(100);
-        wait(|| g.preview.subject.text() == "Failure");
-        assert!(matches!(g.render_check.get(), crate::startup::RenderCheck::Failed));
-        assert!(!g.preview.original_btn.is_visible());
-        assert_eq!(g.preview.stack.visible_child_name().as_deref(), Some("text"));
-        let buf = g.preview.text.buffer();
-        let body = buf.text(&buf.start_iter(), &buf.end_iter(), false);
-        assert!(body.contains("Fallback body") && body.contains("HTML preview unavailable"), "{body}");
-        Ok(())
-    }
-
     #[track_caller]
     pub(crate) fn click_dialog(label: &str) {
         let button = || gtk::Window::list_toplevels().iter().find_map(|w| {
@@ -770,174 +743,6 @@ password="unused"
         Ok(())
     }
 
-    #[cfg(has_webkit)]
-    #[test]
-    #[ignore = "scripts/test-webkit.sh supplies an isolated desktop and HTML message"]
-    fn sandbox_message() -> anyhow::Result<()> {
-        use webkit6::prelude::*;
-        let (_app, g, ..) = test_mailboxes()?;
-        g.open_eml(std::path::Path::new(&std::env::var("THURN_TEST_MESSAGE")?));
-        wait(|| !g.windows.messages.borrow().is_empty());
-        let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
-        let pane = w.pane();
-        if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() {
-            wait(|| {
-                let buffer = pane.p.text.buffer();
-                buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).contains("SandboxMarker")
-            });
-            assert_eq!(pane.p.stack.visible_child_name().as_deref(), Some("text"));
-            assert!(pane.html.widget.first_child().is_none());
-        } else {
-            wait(|| pane.p.stack.visible_child_name().as_deref() == Some("html") && !pane.p.holding_content());
-            let view = pane.html.view();
-            let js = "document.body.innerText.includes('SandboxMarker') && document.title !== 'BAD' && !performance.getEntriesByType('resource').some(r => r.name.startsWith('http'))";
-            assert!(glib::MainContext::default().block_on(view.evaluate_javascript_future(js, None, None))?.to_boolean());
-        }
-        Ok(())
-    }
-
-    #[cfg(has_webkit)]
-    #[test]
-    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
-    fn live_theme_preserves_open_message() -> anyhow::Result<()> {
-        use webkit6::prelude::*;
-        let _shutdown = crate::htmlview::Shutdown;
-        let (_app, g, db, folder, _) = test_mailboxes()?;
-        g.window.set_opacity(1.0);
-        // Wait for an actual frame before triggering the theme measurement.
-        // The first map can precede the window's initial allocation.
-        let painted = Rc::new(Cell::new(false));
-        let ready = painted.clone();
-        g.window.add_tick_callback(move |_, _| {
-            ready.set(true);
-            glib::ControlFlow::Break
-        });
-        wait(|| painted.get() && g.preview.root.width() > 8);
-        let settings = g.window.settings();
-        settings.set_gtk_enable_animations(false);
-        settings.set_gtk_theme_name(Some("Adwaita"));
-        settings.set_gtk_application_prefer_dark_theme(false);
-        let raw = format!("Subject: Test\r\nContent-Type: text/html\r\n\r\n{}", "<p>Message</p>".repeat(250));
-        db.store_body(folder, 100, raw.as_bytes())?;
-        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
-        wait(|| g.pane_bg.get().is_some());
-        g.list.go_to(100);
-        // Wayland may stop sending frame callbacks to an obscured surface.
-        // Let Mail finish its first paint before presenting the second window.
-        let ready = |p: &preview::Preview| !p.holding_content() && p.stack.visible_child_name().as_deref() == Some("html");
-        wait(|| ready(&g.preview) && !g.html.view().is_loading());
-        msgwin::MessageWindow::open_related(&g, db.row(100)?.unwrap());
-        let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
-        let views = [g.html.view(), w.pane().html.view()];
-        let js = |view: &webkit6::WebView, script: &str| {
-            glib::MainContext::default().block_on(view.evaluate_javascript_future(script, None, None)).unwrap().to_str().to_string()
-        };
-        wait(|| ready(w.pane().p) && !views[1].is_loading());
-        // Fractional display scaling can round the requested scroll offset.
-        // Compare with the actual position and verify the original document survives.
-        for view in &views {
-            js(view, "window.scrollTo(0, 120); window.testPage = window.scrollY");
-        }
-        let check_scroll = |view: &webkit6::WebView| {
-            assert_eq!(js(view, "window.testPage > 100 && Math.abs(window.scrollY - window.testPage) <= 1"), "true");
-        };
-        for dark in [false, true, false] {
-            settings.set_gtk_application_prefer_dark_theme(dark);
-            wait(|| g.pane_bg.get().is_some_and(|c| (c.red() < 0.5) == dark));
-            for view in &views {
-                assert_eq!(view.background_color(), g.pane_bg.get().unwrap());
-                assert_eq!(js(view, "getComputedStyle(document.body).backgroundColor").replace(' ', ""), view.background_color().to_string());
-                assert_eq!(js(view, "parseInt(getComputedStyle(document.body).color.slice(4)) > 127"), dark.to_string());
-                check_scroll(view);
-            }
-            assert_eq!(g.list.selected().unwrap().id, 100);
-        }
-        // Plasma replaces colors.css even when the GTK theme name stays the same.
-        // Use a private import and a fixed sender layout in the detached window.
-        let dir = g.paths.data_dir.join("test-palette");
-        std::fs::create_dir_all(&dir)?;
-        if std::path::Path::new("/usr/share/themes/Breeze/gtk-4.0/gtk.css").exists() {
-            settings.set_gtk_theme_name(Some("Breeze"));
-        }
-        // Declare the palette consumers in our fixture too. Some GTK themes
-        // resolve their own named colors before the user stylesheet loads.
-        let css = "@import 'colors.css'; window { background-color: @theme_bg_color_breeze; color: @theme_fg_color_breeze; }";
-        std::fs::write(dir.join("gtk.css"), css)?;
-        let palette = dir.join("colors.css");
-        std::fs::write(&palette, "@define-color theme_bg_color_breeze #ffffff;")?;
-        g.watch_palette(&dir);
-        w.pane().html.prepare("<body style='background:#abcdef'>Original</body>", None, |_| true);
-        wait(|| !views[1].is_loading() && g.pane_bg.get().is_some());
-        for (color, text) in [("#232629", "#eff0f1"), ("#eff0f1", "#232629")] {
-            let tmp = dir.join("new.css");
-            std::fs::write(&tmp, format!("@define-color theme_bg_color_breeze {color}; @define-color theme_fg_color_breeze {text};"))?;
-            std::fs::rename(tmp, &palette)?;
-            let expected = gdk::RGBA::parse(color)?;
-            wait(|| views[0].background_color() == expected);
-            assert_eq!(g.preview.root.color(), gdk::RGBA::parse(text)?);
-            assert_eq!(js(&views[0], "getComputedStyle(document.body).color").replace(' ', ""), gdk::RGBA::parse(text)?.to_string());
-            check_scroll(&views[0]);
-            assert_eq!(js(&views[1], "getComputedStyle(document.body).backgroundColor"), "rgb(171, 205, 239)");
-            assert_eq!(views[1].background_color(), gdk::RGBA::WHITE);
-        }
-        w.window.close();
-        g.window.close();
-        Ok(())
-    }
-
-    #[cfg(has_webkit)]
-    #[test]
-    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
-    fn cached_html_keeps_previous_frame_and_header_until_ready() -> anyhow::Result<()> {
-        use webkit6::prelude::*;
-        let _shutdown = crate::htmlview::Shutdown;
-        let (_app, g, db, folder, _) = test_mailboxes()?;
-        g.window.set_opacity(1.0);
-        for (uid, name) in [(100, "First"), (101, "Second")] {
-            let raw = format!("Subject: {name}\r\nContent-Type: text/html\r\n\r\n<style>body{{background:#ff00ff}}</style><p>{name} body</p>");
-            db.store_body(folder, uid, raw.as_bytes())?;
-        }
-        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
-        g.list.go_to(100);
-        let view = g.html.view();
-        let p = &g.preview;
-        let painted = gtk::WidgetPaintable::new(Some(&view));
-        wait(|| p.subject.text() == "First" && view.is_mapped() && view.width() > 0);
-        // Even at load completion the header must still describe the covered page.
-        let held = Rc::new(Cell::new(false));
-        let (observed, weak) = (held.clone(), Rc::downgrade(&g));
-        let handler = view.connect_load_changed(move |_, event| {
-            if event == webkit6::LoadEvent::Finished && let Some(g) = weak.upgrade() {
-                let p = &g.preview;
-                observed.set(p.holding_content() && !p.empty.is_visible() && p.subject.text() == "First");
-            }
-        });
-        let current = g.shown.get();
-        g.default_view_action.change_state(&"original".to_variant());
-        assert_eq!(g.shown.get(), current);
-        assert!(!g.original.get());
-        g.list.go_to(101);
-        wait(|| g.original.get());
-        wait(|| p.subject.text() == "Second");
-        view.disconnect(handler);
-        assert!(held.get());
-        assert!(!p.empty.is_visible() && !p.holding_content());
-        // Inspect the frame already painted when the subject changed, without
-        // waiting for another event loop iteration or asking the DOM to render.
-        let snap = gtk::Snapshot::new();
-        painted.current_image().snapshot(&snap, view.width() as f64, view.height() as f64);
-        let node = snap.to_node().expect("HTML frame");
-        let renderer = g.window.native().unwrap().renderer().unwrap();
-        let tex = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(2., 2., 1., 1.)));
-        let mut pixel = [0u8; 4];
-        tex.download(&mut pixel, 4);
-        assert_eq!(pixel, [255, 0, 255, 255], "second body should already be painted");
-        let body = glib::MainContext::default().block_on(view.evaluate_javascript_future("document.body.innerText", None, None))?;
-        assert_eq!(body.to_str().trim(), "Second body");
-        g.window.close();
-        Ok(())
-    }
-
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn source_is_bounded_and_follows_selection() -> anyhow::Result<()> {
@@ -963,33 +768,6 @@ password="unused"
         assert!((2_000_000..=2_097_152).contains(&text.buffer().char_count()));
         win.close();
         assert!(source().is_none());
-        g.window.close();
-        Ok(())
-    }
-
-    #[cfg(has_webkit)]
-    #[test]
-    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
-    fn closing_message_window_releases_webview() -> anyhow::Result<()> {
-        use webkit6::prelude::*;
-        let _shutdown = crate::htmlview::Shutdown;
-        let (_app, g, db, folder, _) = test_mailboxes()?;
-        let raw = b"Subject: Test\r\nContent-Type: text/html\r\n\r\n<p>Test message</p>";
-        db.store_body(folder, 1, raw)?;
-        let row = db.row(1)?.unwrap();
-        for _ in 0..3 {
-            msgwin::MessageWindow::open_related(&g, row.clone());
-            let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
-            w.window.set_opacity(0.0);
-            let window = w.window.downgrade();
-            let view = w.pane().html.view().downgrade();
-            // A filter may still be compiling before WebKit reports is_loading.
-            wait(|| w.pane().html.view().uri().is_some() && !w.pane().html.view().is_loading());
-            w.window.close();
-            drop(w);
-            wait(|| window.upgrade().is_none());
-            wait(|| view.upgrade().is_none());
-        }
         g.window.close();
         Ok(())
     }

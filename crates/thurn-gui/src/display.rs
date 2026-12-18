@@ -1,4 +1,4 @@
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -111,7 +111,7 @@ impl Gui {
     pub(super) fn main_pane(&self) -> Pane<'_> {
         Pane {
             p: &self.preview,
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             html: &self.html,
             original: self.original.get(),
             conversation: true,
@@ -192,13 +192,13 @@ impl Gui {
         }
         self.set_invite(p, self.account_of(row.folder_id), ready.invite);
         let s = ready.body;
-        let embedded_html = html_enabled_for(&self.cfg().view) && ready.has_html;
-        #[cfg(has_html_view)]
-        let embedded_html = embedded_html && pane.html.available() && (!s.html || ready.page.is_some());
+        let embedded_html = cfg!(feature = "blitz") && ready.has_html;
+        #[cfg(feature = "blitz")]
+        let embedded_html = embedded_html && (!s.html || ready.page.is_some());
         p.text_btn.set_visible(true);
         p.html_btn.set_visible(s.both || embedded_html);
         p.original_btn.set_visible(embedded_html);
-        #[cfg(has_blitz)]
+        #[cfg(feature = "blitz")]
         p.colors.reset();
         if s.html && embedded_html && pane.original {
             p.original_btn.set_active(true);
@@ -209,24 +209,24 @@ impl Gui {
         }
         p.browser_btn.set_sensitive(report.encrypted.is_none() && ready.has_html);
         let note = s.auto_reason.map(|r| format!("({r}: showing the HTML version)"));
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         let note = if s.html && ready.page.is_none() {
             Some("HTML preview unavailable. Showing the message as text.".to_owned())
         } else { note };
         self.set_unsubscribe(p, row.folder_id, ready.list);
         let mine: Vec<&str> = row.keywords.split_whitespace().collect();
         p.set_tags(&self.cfg().tags().into_iter().filter(|t| mine.contains(&t.keyword().as_str())).map(|t| (t.name, t.color)).collect::<Vec<_>>());
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         let html_ready = ready.page.is_some();
-        #[cfg(not(has_html_view))]
+        #[cfg(not(feature = "blitz"))]
         let html_ready = false;
         if html_ready {
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             pane.html.fallback(p, &s.rendered);
             p.stack.set_visible_child_name("html");
         } else {
-            #[cfg(has_blitz)]
-            if blitz::enabled(&self.cfg().view) { pane.html.release(); }
+            #[cfg(feature = "blitz")]
+            pane.html.release();
             p.stack.set_visible_child_name("text");
             p.set_text(&s.rendered, note.as_deref());
         }
@@ -247,7 +247,7 @@ impl Gui {
         p.show_content();
         if !std::ptr::eq(p, &self.preview) { return; }
         if matches!(self.render_check.get(), startup::RenderCheck::Waiting) {
-            self.render_check.set(if s.html && html_enabled_for(&self.cfg().view) && !html_ready {
+            self.render_check.set(if s.html && cfg!(feature = "blitz") && !html_ready {
                 startup::RenderCheck::Failed
             } else {
                 startup::RenderCheck::Loaded(row.id, html_ready)
@@ -263,15 +263,11 @@ impl Gui {
     /// Lines of the message per wheel step, in the text and HTML views.
     pub(crate) fn set_message_lines(&self, n: f64) {
         self.message_lines.set(n);
-        #[cfg(all(has_html_view, any(not(has_blitz), has_webkit)))]
-        htmlview::set_wheel_lines(n);
     }
 
     /// Animated scrolling (Settings → General): the message views, and the
     /// list and folder panes (GTK's kinetic scrolling).
     pub(crate) fn set_smooth_scrolling(&self, on: bool) {
-        #[cfg(has_webkit)]
-        htmlview::set_smooth_scrolling(on);
         for w in [self.list.view.upcast_ref::<gtk::Widget>(), self.folders.view.upcast_ref(), self.preview.text.upcast_ref()] {
             if let Some(sw) = w.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() {
                 sw.set_kinetic_scrolling(on);
@@ -337,7 +333,7 @@ impl Gui {
         p.unsub_btn.set_popover(Some(&gtk::Popover::builder().child(&b).build()));
     }
 
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     pub(super) fn hover_link(&self, uri: Option<&str>, label: &str) {
         if let Some(uri) = uri {
             let link = thurn_render::links::inspect(0, label, uri);
@@ -449,7 +445,7 @@ pub(crate) fn text_wheel(gui: &Rc<Gui>, text: &gtk::TextView) {
 /// Where a message is shown: the main window's message pane, or a message window.
 pub(crate) struct Pane<'a> {
     pub p: &'a preview::Preview,
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     pub html: &'a html_api::Reader,
     pub original: bool,
     pub conversation: bool,
@@ -457,11 +453,6 @@ pub(crate) struct Pane<'a> {
 
 impl Pane<'_> {
     pub(super) fn show_loading(&self) {
-        #[cfg(has_html_view)]
-        if self.html.begin_loading() {
-            self.p.show_html_loading();
-            return;
-        }
         self.p.show_status("Loading message…");
     }
 }

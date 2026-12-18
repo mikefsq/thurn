@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Stdio},
 };
 
 pub const MAX_PAGE: usize = 16 << 20;
@@ -223,43 +223,13 @@ pub struct Pipes(ChildStdin, ChildStdout);
 
 impl Pipes {
     pub fn launch() -> Result<(Child, Self)> {
-        let mut cmd = Command::new("/usr/bin/bwrap");
-        cmd.env_clear().args([
-            "--unshare-all",
-            "--die-with-parent",
-            "--new-session",
-            "--cap-drop",
-            "ALL",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--chdir",
-            "/tmp",
-            "--setenv",
-            "HOME",
-            "/tmp",
-            "--setenv",
-            "LANG",
-            "C.UTF-8",
-        ]);
-        for path in ["/lib", "/lib64", "/etc/fonts", "/etc/ld.so.cache", "/var/cache/fontconfig"] {
-            cmd.args(["--ro-bind-try", path, path]);
-        }
         #[cfg(not(test))]
         let binary = std::env::current_exe()?;
         #[cfg(test)]
         let binary =
             std::env::var_os("THURN_TEST_BLITZ_BIN").ok_or_else(|| anyhow::anyhow!("Missing test renderer"))?;
-        let mut child = cmd
-            .arg("--ro-bind")
-            .arg(binary)
-            .args(["/renderer", "/renderer", "--blitz-worker"])
+        let mut child = super::sandbox::command(binary.as_ref())
+            .arg("--blitz-worker")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

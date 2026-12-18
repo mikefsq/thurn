@@ -1,4 +1,4 @@
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
@@ -79,7 +79,7 @@ impl Gui {
     pub(super) fn start_compose(self: &Rc<Self>, mode: &str) {
         let pane = Pane {
             p: &self.preview,
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             html: &self.html,
             original: self.original.get(),
             conversation: false,
@@ -157,7 +157,7 @@ impl Gui {
             // A reply to the new selection mustn't quote the previous message.
             return done(None);
         }
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         if pane.p.stack.visible_child_name().as_deref() == Some("html") {
             return pane.html.selected_text(done);
         }

@@ -3,6 +3,6 @@
 <pkgmetadata>
 	<!-- maintainer-needed -->
 	<use>
-		<flag name="webkit">Render HTML mail with <pkg>net-libs/webkit-gtk</pkg> and block remote content. When disabled, display HTML messages as sanitized text.</flag>
+		<flag name="blitz">Render mail with Blitz in a Bubblewrap sandbox. Disable for a text-only reader.</flag>
 	</use>
 </pkgmetadata>

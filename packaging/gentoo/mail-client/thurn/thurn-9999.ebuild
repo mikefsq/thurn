@@ -4,7 +4,7 @@
 EAPI=8
 
 # Keep in sync with workspace.package.rust-version in Cargo.toml.
-RUST_MIN_VER="1.95.0"
+RUST_MIN_VER="1.96.0"
 
 inherit cargo desktop git-r3 xdg
 
@@ -20,7 +20,7 @@ LICENSE+="
 	Unicode-3.0 Unlicense ZLIB
 "
 SLOT="0"
-IUSE="+webkit"
+IUSE="+blitz"
 
 # Keep native requirements aligned with packaging/debian/build-deps.txt, scripts/check-deps.sh,
 # macos.yml and windows.yml.
@@ -32,10 +32,10 @@ DEPEND="
 	x11-libs/cairo
 	x11-libs/gdk-pixbuf:2
 	x11-libs/pango
-	webkit? ( >=net-libs/webkit-gtk-2.54.3:6[seccomp] )
 "
 RDEPEND="${DEPEND}
 	app-crypt/gnupg
+	blitz? ( sys-apps/bubblewrap )
 "
 BDEPEND="virtual/pkgconfig"
 
@@ -55,7 +55,7 @@ src_prepare() {
 src_configure() {
 	# Preserve debug information for Portage to split during installation.
 	export CARGO_PROFILE_RELEASE_STRIP=false
-	cargo_src_configure --workspace $(usev !webkit --no-default-features)
+	cargo_src_configure --workspace $(usev !blitz --no-default-features)
 }
 
 src_compile() {

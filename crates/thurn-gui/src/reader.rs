@@ -1,7 +1,5 @@
 //! Worker-side preparation for the main preview and standalone message windows.
 //! Only data and immutable GDK textures cross the GTK boundary. Each pane owns one cancellable job.
-#[cfg(has_html_view)]
-use crate::html_api::HtmlApi as _;
 use crate::{Config, Gui, Pane, Paths, Row, Store, msgwin};
 use gtk::{gio, glib};
 use mail_parser::{MessageParser, MimeHeaders};
@@ -70,7 +68,7 @@ struct Request {
     row: Row,
     account: String,
     choice: Choice,
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     original: bool,
     cancelled: Arc<AtomicBool>,
 }
@@ -81,15 +79,11 @@ pub(super) enum ScanBanner {
     Blocked(String),
 }
 
-// Unfiltered mail must never enter a system WebView, even when the renderer
-// preference changes between parsing the message and presenting it.
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 #[derive(Default)]
 pub(super) enum HtmlPage {
     #[default]
     Displayed,
-    Filtered(String),
-    #[cfg(has_blitz)]
     Blitz(crate::blitz::Input),
 }
 
@@ -107,7 +101,7 @@ pub(super) struct Ready {
     pub list: Option<compose::ListInfo>,
     pub body: Shown,
     pub has_html: bool,
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     pub page: Option<HtmlPage>,
     pub items: Vec<Attachment>,
     pub images: Vec<(String, gtk::gdk::Texture)>,
@@ -157,7 +151,7 @@ impl Request {
         let shown = opened.display.as_deref().unwrap_or(raw);
         let hash = digest.filter(|_| opened.display.is_none()).unwrap_or_else(|| store::digest(shown));
         // An inline image is still an attachment. Don't pass it to either
-        // WebKit or GTK's image decoder until this exact message is cleared.
+        // Blitz or GTK's image decoder until this exact message is cleared.
         let verdict = if sealed || self.cfg.filters.virus == thurn_core::config::ClamMode::Off {
             Some(None)
         } else {
@@ -252,8 +246,7 @@ impl Request {
             }
         } else {
             bodies.as_ref().map(|b| {
-                #[cfg(has_blitz)]
-                if crate::blitz::enabled(&self.cfg.view) {
+                if cfg!(feature = "blitz") {
                     // Never parse HTML here. Keep the sender's plain part available
                     // even if the sandbox cannot start or the worker times out.
                     return Shown {
@@ -274,34 +267,22 @@ impl Request {
             }).unwrap_or_default()
         };
         self.check()?;
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         let page = visible.zip(bodies).and_then(|(message, bodies)| {
-            if !crate::html_enabled_for(&self.cfg.view) { return None; }
             if !body.html {
-                #[cfg(has_blitz)]
-                if crate::blitz::enabled(&self.cfg.view) {
-                    return Some(HtmlPage::Blitz(crate::blitz::Input::text(bodies)));
-                }
-                return None;
+                return Some(HtmlPage::Blitz(crate::blitz::Input::text(bodies)));
             }
             let html = bodies.html?;
             let inline = if self.original && allow_images { thurn_render::parsed_inline_parts(message) } else { Vec::new() };
-            #[cfg(has_blitz)]
-            if crate::blitz::enabled(&self.cfg.view) {
-                return Some(HtmlPage::Blitz(crate::blitz::Input::html(html, self.original, inline)));
-            }
-            if !self.original {
-                return Some(HtmlPage::Filtered(thurn_render::browser::for_clean(&html, &[], "")));
-            }
-            Some(HtmlPage::Filtered(thurn_render::browser::for_viewer(&html, &inline)))
+            Some(HtmlPage::Blitz(crate::blitz::Input::html(html, self.original, inline)))
         });
         self.check()?;
         let items = visible.map(|m| mime.attachments(m)).unwrap_or_default();
         // The HTML viewer handles the approved inline parts in its own page.
         // Never decode a second set for the hidden text pane.
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         let text_pane = page.is_none();
-        #[cfg(not(has_html_view))]
+        #[cfg(not(feature = "blitz"))]
         let text_pane = true;
         let mut images = Vec::new();
         if let Some(m) = visible.filter(|_| allow_images && text_pane) {
@@ -343,7 +324,7 @@ impl Request {
             list,
             body,
             has_html,
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             page,
             items,
             images,
@@ -373,7 +354,7 @@ impl Gui {
             choice,
             file: self.files.borrow().get(&row.id).cloned(),
             cancelled: cancelled.clone(),
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             original: pane.original,
         };
         let row = row.clone();
@@ -403,17 +384,13 @@ impl Gui {
             let pane = win.as_ref().map_or_else(|| g.main_pane(), |w| w.pane());
             match result {
                 Ok(Ok(Some(ready))) => {
-                    #[cfg(has_html_view)]
+                    #[cfg(feature = "blitz")]
                     let mut ready = ready;
-                    #[cfg(has_html_view)]
+                    #[cfg(feature = "blitz")]
                     if let Some(page) = ready.page.as_mut().map(std::mem::take) {
-                        // Commit headers and body together after the native viewer finishes layout.
-                        #[cfg(has_blitz)]
+                        // Commit headers and body together after Blitz finishes layout.
                         let message = row.id;
                         let paper = g.pane_color(pane.p);
-                        let bg = (!pane.original || !ready.body.html).then_some(paper);
-                        #[cfg(has_webkit)]
-                        pane.p.stage_html(paper);
                         let done = move |success: bool, fallback: Option<thurn_render::Rendered>| {
                             let Some((g, win)) = target() else { return false };
                             let pane = win.as_ref().map_or_else(|| g.main_pane(), |w| w.pane());
@@ -427,8 +404,6 @@ impl Gui {
                             true
                         };
                         match page {
-                            HtmlPage::Filtered(source) => pane.html.prepare(&source, bg, move |ok| done(ok, None)),
-                            #[cfg(has_blitz)]
                             HtmlPage::Blitz(input) => pane.html.prepare_blitz(message, input, paper, done),
                             HtmlPage::Displayed => unreachable!(),
                         }
@@ -810,7 +785,7 @@ virus="auto"
                     paths: g.paths.clone(), cfg: g.cfg(), history: g.contacts.history(), file: None,
                     row: db.row(db.ids_for_uids(folder, &[uid])?[0])?.unwrap(), account: "test".into(),
                     choice: Choice::Text, cancelled: Arc::default(),
-                    #[cfg(has_html_view)]
+                    #[cfg(feature = "blitz")]
                     original: true,
                 };
                 let ready = std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap();
@@ -851,32 +826,26 @@ virus="auto"
                 paths: paths.clone(), cfg: g.cfg(), history: g.contacts.history(),
                 file: Some(image.clone()), row: db.row(200)?.unwrap(), account: "test".into(),
                 choice, cancelled: Arc::default(),
-                #[cfg(has_html_view)]
+                #[cfg(feature = "blitz")]
                 original: true,
             };
             Ok(std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap())
         };
         assert!(prepare(Choice::Text)?.images.is_empty());
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         let has_image = |page: HtmlPage| match page {
-            HtmlPage::Filtered(s) => s.contains("data:image/png"),
-            #[cfg(has_blitz)]
             HtmlPage::Blitz(input) => input.images.contains_key("dot"),
             HtmlPage::Displayed => unreachable!(),
         };
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         assert!(!has_image(prepare(Choice::Html)?.page.unwrap()));
         db.record_malware_scan(200, &store::digest(&image), None)?;
         let text = prepare(Choice::Text)?;
-        #[cfg(has_blitz)]
-        if crate::blitz::enabled(&g.cfg().view) {
-            assert!(text.images.is_empty() && matches!(text.page, Some(HtmlPage::Blitz(_))));
-        } else {
-            assert_eq!(text.images.len(), 1);
-        }
-        #[cfg(not(has_blitz))]
+        #[cfg(feature = "blitz")]
+        assert!(text.images.is_empty() && matches!(text.page, Some(HtmlPage::Blitz(_))));
+        #[cfg(not(feature = "blitz"))]
         assert_eq!(text.images.len(), 1);
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         {
             let mut html = prepare(Choice::Html)?;
             assert!(has_image(html.page.take().unwrap()) && html.images.is_empty());

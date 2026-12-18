@@ -8,7 +8,7 @@ use thurn_render::{Kind, Link, Rendered};
 
 /// HTML readers are read-only. Route commands to this pane even when the
 /// popover has focus. Never expose the browser's navigation or download menu.
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 pub fn reader_actions(widget: &gtk::Box, copy: impl Fn() + 'static, select_all: impl Fn() + 'static) {
     let group = gio::SimpleActionGroup::new();
     let action = gio::SimpleAction::new("copy", None);
@@ -23,7 +23,7 @@ pub fn reader_actions(widget: &gtk::Box, copy: impl Fn() + 'static, select_all: 
     widget.insert_action_group("reader", Some(&group));
 }
 
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 pub fn reader_menu(widget: &gtk::Box, x: f64, y: f64, selected: bool) {
     if !widget.is_mapped() { return; }
     let menu = gio::Menu::new();
@@ -211,10 +211,6 @@ pub struct Preview {
     pub(crate) job: crate::reader::Job,
     pub root: gtk::Box,
     content: gtk::ScrolledWindow,
-    #[cfg(has_webkit)]
-    cover: gtk::Picture,
-    #[cfg(has_webkit)]
-    painted: gtk::WidgetPaintable,
     pub sender: gtk::Label,
     pub address: gtk::Label,
     pub to: gtk::Label,
@@ -232,7 +228,7 @@ pub struct Preview {
     pub html_btn: gtk::ToggleButton,
     /// Preserve the sender’s HTML layout.
     pub original_btn: gtk::ToggleButton,
-    #[cfg(has_blitz)]
+    #[cfg(feature = "blitz")]
     pub(crate) colors: Action,
     pub links_btn: gtk::MenuButton,
     links: Rc<RefCell<Vec<Link>>>,
@@ -354,8 +350,8 @@ impl Preview {
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         tools.add_css_class("msg-tools");
         let text_btn = gtk::ToggleButton::with_label("Text");
-        // WebKit provides Clean and Original views. The fallback renders HTML as text.
-        let html_btn = gtk::ToggleButton::with_label(if cfg!(has_html_view) { "Clean" } else { "HTML" });
+        // Blitz provides Clean and Original views. The fallback renders HTML as text.
+        let html_btn = gtk::ToggleButton::with_label(if cfg!(feature = "blitz") { "Clean" } else { "HTML" });
         html_btn.set_group(Some(&text_btn));
         let original_btn = gtk::ToggleButton::with_label("Original");
         original_btn.set_group(Some(&text_btn));
@@ -382,7 +378,7 @@ impl Preview {
         browser_btn.set_action_name(Some("win.browser"));
         browser_btn.set_tooltip_text(Some("Open a sanitized copy with remote content and links disabled"));
         tools.append(&switch);
-        #[cfg(has_blitz)]
+        #[cfg(feature = "blitz")]
         let colors = {
             let action = Action::default();
             action.reset();
@@ -474,20 +470,8 @@ impl Preview {
             .build();
         content.set_visible(false);
         let empty = gtk::Label::builder().label("No message selected").css_classes(["dim"]).vexpand(true).build();
-        #[cfg(has_webkit)]
-        let (display, cover, painted) = {
-            let display = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let painted = gtk::WidgetPaintable::new(Some(&display));
-            let overlay = gtk::Overlay::builder().child(&display).vexpand(true).build();
-            let cover = gtk::Picture::builder().can_target(false).visible(false).content_fit(gtk::ContentFit::Fill).build();
-            overlay.add_overlay(&cover);
-            root.append(&overlay);
-            (display, cover, painted)
-        };
-        #[cfg(not(has_webkit))]
-        let display = &root;
-        display.append(&empty);
-        display.append(&content);
+        root.append(&empty);
+        root.append(&content);
         for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), tools.upcast_ref(), attach_bar.bar.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref(), conversation_bar.bar.upcast_ref()] {
             rows.append(w);
         }
@@ -495,10 +479,6 @@ impl Preview {
             arm_read: Default::default(),
             job: Default::default(),
             root,
-            #[cfg(has_webkit)]
-            cover,
-            #[cfg(has_webkit)]
-            painted,
             content,
             sender,
             address,
@@ -516,7 +496,7 @@ impl Preview {
             text_btn,
             html_btn,
             original_btn,
-            #[cfg(has_blitz)]
+            #[cfg(feature = "blitz")]
             colors,
             links_btn,
             links,
@@ -554,41 +534,6 @@ impl Preview {
         !self.content.can_target()
     }
 
-    #[cfg(has_html_view)]
-    pub fn show_html_loading(&self) {
-        self.job.cancel();
-        // Unmapping the GTK container would take the native loading surface
-        // with it. Keep its allocation and hide the previous header/actions.
-        self.content.set_sensitive(false);
-        self.content.set_opacity(0.0);
-        self.scan_watch.take();
-        self.clear_links();
-    }
-
-    /// WebKit needs a mapped viewport to paint, even when switching from
-    /// text or a status screen. Cover the whole preview until the swap.
-    #[cfg(has_webkit)]
-    pub fn stage_html(&self, background: gdk::RGBA) {
-        if !self.cover.get_visible() {
-            let (w, h) = (self.root.width().max(1), self.root.height().max(1));
-            let snap = gtk::Snapshot::new();
-            snap.append_color(&background, &gtk::graphene::Rect::new(0., 0., w as f32, h as f32));
-            self.painted.current_image().snapshot(&snap, w.into(), h.into());
-            self.cover.set_paintable(snap.to_paintable(None).as_ref());
-            self.cover.set_visible(true);
-        }
-        self.content.set_can_target(false);
-        self.empty.set_visible(false);
-        self.content.set_visible(true);
-        self.stack.set_visible_child_name("html");
-    }
-
-    #[cfg(has_webkit)]
-    fn uncover(&self) {
-        self.cover.set_visible(false);
-        self.cover.set_paintable(gdk::Paintable::NONE);
-    }
-
     pub fn show_status(&self, message: &str) {
         self.job.cancel();
         self.reset_actions();
@@ -600,8 +545,6 @@ impl Preview {
         self.clear_conversation();
         self.empty.set_text(message);
         self.empty.set_visible(true);
-        #[cfg(has_webkit)]
-        self.uncover();
     }
 
     pub fn show_content(&self) {
@@ -610,14 +553,7 @@ impl Preview {
             self.scroll_to_top();
             self.content.set_can_target(true);
         }
-        #[cfg(all(target_os = "macos", has_html_view))]
-        {
-            self.content.set_opacity(1.0);
-            self.content.set_sensitive(true);
-        }
         self.content.set_visible(true);
-        #[cfg(has_webkit)]
-        self.uncover();
     }
 
     /// The message's tags: (name, color).

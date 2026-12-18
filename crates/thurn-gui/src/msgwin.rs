@@ -2,7 +2,7 @@
 //! that message.
 
 use crate::{Gui, Pane, preview};
-#[cfg(has_html_view)]
+#[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use gtk::prelude::*;
 use gtk::glib;
@@ -13,7 +13,7 @@ use std::rc::Rc;
 pub struct MessageWindow {
     pub window: gtk::Window,
     preview: preview::Preview,
-    #[cfg(has_html_view)]
+    #[cfg(feature = "blitz")]
     html: crate::html_api::Reader,
     row: Row,
     choice: Cell<thurn_render::Choice>,
@@ -39,10 +39,10 @@ impl MessageWindow {
         let window = gtk::Window::builder().title(&row.subject).default_width(900).default_height(800).build();
         window.set_application(gui.window.application().as_ref());
         let preview = preview::Preview::standalone();
-        #[cfg(has_html_view)]
+        #[cfg(feature = "blitz")]
         let html = {
             let g = Rc::downgrade(gui);
-            // The container owns the WebView which holds this link callback.
+            // The container owns the reader which holds this link callback.
             let view_cell = Rc::new(glib::WeakRef::<gtk::Widget>::new());
             let vc = view_cell.clone();
             let on_link: crate::html_api::OnLink = Rc::new(move |uri, label, x, y| {
@@ -57,7 +57,6 @@ impl MessageWindow {
                 }
             });
             let h = crate::html_api::Reader::new(on_link, on_hover);
-            #[cfg(has_blitz)]
             h.configure(&gui.cfg().view);
             h.set_zoom(gui.zoom.get());
             view_cell.set(Some(h.widget.upcast_ref()));
@@ -69,7 +68,7 @@ impl MessageWindow {
         let w = Rc::new(MessageWindow {
             window: window.clone(),
             preview,
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             html,
             row,
             choice: Cell::new(gui.default_view().choice().0),
@@ -150,7 +149,7 @@ impl MessageWindow {
     pub(crate) fn pane(&self) -> Pane<'_> {
         Pane {
             p: &self.preview,
-            #[cfg(has_html_view)]
+            #[cfg(feature = "blitz")]
             html: &self.html,
             original: self.original.get(),
             conversation: self.conversation,

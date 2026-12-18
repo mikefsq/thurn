@@ -216,7 +216,7 @@ def run(args, home, server, address, cli):
         ticks = sum(cpu - before[1].get(pid, cpu) for pid, cpu in current[1].items())
         print(f"{label}: {elapsed:.1f}s, CPU {ticks * 100 / TICKS / elapsed:.2f}% of one core, "
               f"tree PSS {current[5]/1024:.1f} MiB (peak {peak/1024:.1f}), "
-              f"GETs {len(server.reads) - polls}, app RSS {current[4]['VmRSS']/1024:.1f} MiB, WebKit renderers {current[8]}")
+              f"GETs {len(server.reads) - polls}, app RSS {current[4]['VmRSS']/1024:.1f} MiB, Blitz renderers {current[8]}")
 
     def reminder(title, seconds):
         start = datetime.now(timezone.utc) + timedelta(minutes=10, seconds=seconds)
@@ -377,9 +377,7 @@ END:VCALENDAR
 def gtk_env(home, address):
     env = profile_env(home, GTK_A11Y="none", DBUS_SESSION_BUS_ADDRESS=address,
                       DBUS_SYSTEM_BUS_ADDRESS=address, XDG_CONFIG_HOME=f"{home}/cfg",
-                      XDG_DATA_HOME=f"{home}/share", XDG_CACHE_HOME=f"{home}/cache",
-                      WEBKIT_DISABLE_DMABUF_RENDERER="1")
-    env.pop("THURN_TEST_FAIL_HTML", None)
+                      XDG_DATA_HOME=f"{home}/share", XDG_CACHE_HOME=f"{home}/cache")
     return env
 
 
@@ -390,6 +388,10 @@ def check_render(root, address, cli):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             home = Path(tmp)
             env = gtk_env(tmp, address)
+
+            if case == "failed-html":
+                # Exceed the sanitizer's depth limit in the actual worker.
+                body = "<div>" * 200 + body
 
             def check(error=None):
                 r = subprocess.run([cli.with_name("thurn"), "--check-render"], env=env,
@@ -407,7 +409,6 @@ def check_render(root, address, cli):
                 f"Content-Type: text/{kind}\r\n\r\n{body}\r\n").encode())
             subprocess.run([cli, "sync", "--once"], env=env, check=True, capture_output=True)
             if case == "failed-html":
-                env["THURN_TEST_FAIL_HTML"] = "1"
                 check("first message failed to render")
             elif case == "prompt":
                 # Existence alone opens the unlock prompt. No password is entered.
@@ -425,8 +426,8 @@ def check_render(root, address, cli):
     print("Render checks passed for text, HTML, failed load, blocked startup, empty and reused profiles")
 
 
-def gtk_tests(home, address, profile):
-    """Run each display test in its own process, including WebKit teardown."""
+def gtk_tests(home, address, profile, cli):
+    """Run each display test in its own process, including reader teardown."""
     build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run", *fixture.OPTIONS, "--profile", profile,
                             "--message-format=json-render-diagnostics"], cwd=ROOT,
                            check=True, stdout=subprocess.PIPE, text=True)
@@ -436,30 +437,24 @@ def gtk_tests(home, address, profile):
     tests = [
         "reader::tests::rapid_preview_changes_keep_latest_body_and_scan_gate",
         "reader::tests::signed_attachment_drag_after_scan",
+        "message_ops::print_exports_portrait_pages",
+        "message_ops::cancel_print_dialog_during_async_work",
         "background::tests::background_windows_and_settings",
         "live::tests::saving_search_during_apply_starts_engine_once",
         "live::tests::saved_search_round_trip",
         "live::tests::reload_config_retries_after_replacement",
         "live::tests::undo_restores_moved_rows",
-        "live::tests::prepare_failure_falls_back_to_text",
         "live::tests::junk_after_selection_change_keeps_undo",
         "live::tests::training_failure_is_reported",
         "live::tests::not_spam_result_ignores_next_message",
-        "live::tests::live_theme_preserves_open_message",
-        "htmlview::reader_text_menu",
-        "htmlview::offline_navigation_and_crash_recovery",
-        "htmlview::print_releases_window",
         "settings::maildir::live_account_settings",
         "settings::rules_with_and_without_message_selection",
-        "live::tests::cached_html_keeps_previous_frame_and_header_until_ready",
-        "live::tests::closing_message_window_releases_webview",
         "live::tests::closing_eml_windows_releases_buffers",
         "live::tests::source_is_bounded_and_follows_selection",
         "live::tests::large_drag_does_not_export_until_requested",
         "calact::refresh_after_interruption",
         "settings::sign_in_cancel_discards_result",
         "settings::loopback_sign_in_error_and_no_answer",
-        "overlay::half_scrolled_view_clips_the_native_child",
         "context_menus_enable_expected_actions",
         "registered_actions_match_the_menu_contract",
         "menus::every_menu_action_is_registered",
@@ -485,6 +480,11 @@ def gtk_tests(home, address, profile):
                 env["PATH"] = profile + os.pathsep + env["PATH"]
             if case.endswith("editor_and_closed_jobs_release_widgets"):
                 env["THURN_CLAMD_CONFIG"] = str(Path(profile) / "data" / "silent-clamd.conf")
+            # These two cases inspect the GTK text buffer when the helper is unavailable.
+            if case.endswith(("rapid_preview_changes_keep_latest_body_and_scan_gate", "subscription_edit_keeps_preview")):
+                env.pop("THURN_TEST_BLITZ_BIN", None)
+            else:
+                env["THURN_TEST_BLITZ_BIN"] = str(cli.with_name("thurn"))
             command = [binary, "--ignored", "--exact", case]
             if case.endswith("signed_attachment_drag_after_scan"):
                 # A probe would stall for the handshake timeout. Catch even a fast or asynchronous probe.
@@ -525,7 +525,7 @@ def main():
                 run(args, home, server, address, cli)
                 if args.gtk_tests:
                     check_render(home, address, cli)
-                    gtk_tests(home, address, profile)
+                    gtk_tests(home, address, profile, cli)
             finally:
                 daemon.terminate()
 

@@ -14,8 +14,6 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 NAME = "Thurn-windows-x64"
-# Match the notices in WebView2/ to the x64 SDK loader in webview2-com-sys.
-LOADER_SHA256 = "86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5"
 # Windows OS libraries only. Fail on new imports until classified, even if the
 # build machine happens to have them in System32 (e.g. a GPU vendor runtime).
 SYSTEM = set("""
@@ -87,7 +85,6 @@ def install_loaders(prefix, app):
 
 def notices(metadata, app):
     licenses = app / 'share/licenses'
-    shutil.copytree(HERE / 'WebView2', licenses / 'WebView2')
     crates = []
     for pkg in metadata['packages']:
         if not pkg['source']:
@@ -108,9 +105,7 @@ def stage(args, app):
     release = args.release
     bindir = app / 'bin'
     bindir.mkdir(parents=True)
-    if digest(release / 'WebView2Loader.dll') != LOADER_SHA256:
-        raise ValueError('WebView2 loader changed. Review the SDK notices and loader checksum.')
-    binaries = [release / name for name in ('thurn.exe', 'thurn-cli.exe', 'WebView2Loader.dll')]
+    binaries = [release / name for name in ('thurn.exe', 'thurn-cli.exe')]
     binaries.extend(prefix / 'bin' / name for name in
                     ('gspawn-win64-helper.exe', 'gspawn-win64-helper-console.exe', 'gdbus.exe'))
     modules = install_loaders(prefix, app)

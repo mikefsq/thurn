@@ -85,8 +85,8 @@ pub(crate) fn build(app: &gtk::Application) {
     s.append_submenu(
         Some("Default Message Format"),
         &section(&[
-            (if cfg!(has_html_view) { "Clean HTML" } else { "HTML as Text" }, "win.default-body-view::clean"),
-            #[cfg(has_html_view)]
+            (if cfg!(feature = "blitz") { "Clean HTML" } else { "HTML as Text" }, "win.default-body-view::clean"),
+            #[cfg(feature = "blitz")]
             ("Original HTML", "win.default-body-view::original"),
             ("Plain Text", "win.default-body-view::text"),
         ]),

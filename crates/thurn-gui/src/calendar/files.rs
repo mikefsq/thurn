@@ -135,34 +135,26 @@ impl CalendarWin {
             }
         };
         let occ = self.between(first, last + 1.day());
-        let esc = |t: &str| glib::markup_escape_text(t).to_string();
-        let mut html = format!(
-            "<html><head><meta charset=utf-8><style>body{{font-family:sans-serif;font-size:11pt}} h1{{font-size:16pt}} h2{{font-size:12pt;margin:14px 0 4px;border-bottom:1px solid #999}} td{{padding:2px 10px 2px 0;vertical-align:top}} .t{{color:#555;white-space:nowrap}} .c{{color:#777}}</style></head><body><h1>{}</h1>",
-            esc(&title)
-        );
+        let mut agenda = format!("{title}\n");
         let mut d = first;
         while d <= last {
             let day: Vec<&Occurrence> = occ.iter().filter(|o| o.start.date() <= d && (o.end > self.midnight(d) || o.start.date() == d)).collect();
             if !day.is_empty() {
-                html += &format!("<h2>{}</h2><table>", d.strftime("%A %-d %B"));
+                agenda += &format!("\n{}\n", d.strftime("%A %-d %B"));
                 for o in day {
                     let when = if o.all_day { "all day".to_string() } else { format!("{}–{}", o.start.strftime(hm()), o.end.strftime(hm())) };
                     let cal = self.calendar(o.calendar).map(|c| c.name).unwrap_or_default();
-                    let place = if o.location.is_empty() { String::new() } else { format!("<br><span class=c>{}</span>", esc(&o.location)) };
-                    html += &format!("<tr><td class=t>{when}</td><td><b>{}</b>{place}</td><td class=c>{}</td></tr>", esc(&o.summary), esc(&cal));
+                    agenda += &format!("  {when}  {}  ({cal})\n", o.summary);
+                    if !o.location.is_empty() {
+                        agenda += &format!("    {}\n", o.location);
+                    }
                 }
-                html += "</table>";
             }
             d += 1.day();
         }
-        html += "</body></html>";
-        #[cfg(has_webkit)]
-        if crate::html_enabled() {
-            let output = None;
-            #[cfg(feature = "dev-shots")]
-            let output = std::env::var("THURN_SHOT_PRINT").ok().map(std::path::PathBuf::from).or(output);
-            return crate::htmlview::HtmlView::print(&html, &self.window, output);
-        }
-        self.status.set_text("Calendar printing requires sandboxed WebKit");
+        let output = None;
+        #[cfg(feature = "dev-shots")]
+        let output = std::env::var("THURN_SHOT_PRINT").ok().map(std::path::PathBuf::from).or(output);
+        crate::message_ops::print_text(vec![agenda], &self.window, output);
     }
 }

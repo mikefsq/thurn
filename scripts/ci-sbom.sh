@@ -19,10 +19,7 @@ for binary in ("thurn", "thurn-cli"):
     components = {(c["name"], c["version"]) for c in bom["components"]}
     required = {"async-imap", "reqwest", "rustls"}
     if binary == "thurn":
-        if "linux" in target:
-            required.add("webkit6")
-        if "windows" in target:
-            required.add("webview2-com")
+        required.update({"blitz-dom", "blitz-html", "blitz-paint"})
     missing = required - {name for name, version in components & locked}
     if missing or components - locked:
         sys.exit(f"{binary} {target}: missing {missing}, unlocked {components - locked}")

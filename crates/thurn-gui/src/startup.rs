@@ -134,17 +134,6 @@ pub(super) fn run() -> glib::ExitCode {
         println!("{}", thurn_core::build::version("thurn"));
         return glib::ExitCode::SUCCESS;
     }
-    #[cfg(has_webkit)]
-    if std::env::var_os("GST_REGISTRY").is_none() {
-        // WebKit's bindGStreamerData mounts the registry's parent writable.
-        // Its implicit path would expose the entire cache to the page process.
-        // https://github.com/WebKit/WebKit/blob/main/Source/WebKit/UIProcess/Launcher/glib/BubblewrapLauncher.cpp
-        let file = glib::user_cache_dir().join("gstreamer-1.0").join(format!("registry.{}.bin", std::env::consts::ARCH));
-        // SAFETY: Before GTK, WebKit or worker threads start.
-        unsafe { std::env::set_var("GST_REGISTRY", file) };
-    }
-    #[cfg(all(windows, has_html_view))]
-    let _apartment = htmlview::init();
     #[cfg(windows)]
     if let Some(pid) = std::env::args().nth(1)
         .and_then(|arg| arg.strip_prefix("--wait-for-exit=")?.parse().ok())
@@ -153,8 +142,7 @@ pub(super) fn run() -> glib::ExitCode {
         eprintln!("Could not wait for Thurn to exit: {error}");
         return glib::ExitCode::FAILURE;
     }
-    // Reduce GTK's graphics allocations on macOS. Native WKWebView handles
-    // HTML independently. Keep explicit renderer overrides for profiling.
+    // Reduce GTK's graphics allocations on macOS.
     #[cfg(target_os = "macos")]
     if std::env::var_os("GSK_RENDERER").is_none() {
         // SAFETY: Set the process default before GTK or worker threads start.
@@ -167,13 +155,6 @@ pub(super) fn run() -> glib::ExitCode {
     }
     profile::enable();
     thurn_core::configure_allocator();
-    // Prefer shared memory because DMA-BUF can leave WebKit pages blank on NVIDIA X11 and remote
-    // desktops. Set WEBKIT_DISABLE_DMABUF_RENDERER=0 to test GPU rendering.
-    #[cfg(has_webkit)]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        // SAFETY: This runs before any threads start.
-        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
-    }
     if args.iter().any(|a| a == "--register") {
         return match register() {
             Ok(()) => glib::ExitCode::SUCCESS,
@@ -195,18 +176,6 @@ pub(super) fn run() -> glib::ExitCode {
         let _ = thurn_core::logging::init(&paths);
     }
     log::info!("thurn {} started", thurn_core::build::describe());
-    #[cfg(has_webkit)]
-    if !html_enabled() {
-        log::warn!("WebKit sandbox disabled. Showing HTML mail as text.");
-        if args.iter().any(|a| a == "--compare-clean") { return glib::ExitCode::FAILURE; }
-    }
-    #[cfg(has_webkit)]
-    if let Some(i) = args.iter().position(|a| a == "--compare-clean") {
-        let (list, out) = (args.get(i + 1).cloned().unwrap_or_default(), args.get(i + 2).cloned().unwrap_or_else(|| "clean-report.txt".into()));
-        let app = gtk::Application::builder().application_id("dev.thurn.Compare").flags(gio::ApplicationFlags::NON_UNIQUE).build();
-        app.connect_activate(move |app| compare::run(app, list.clone().into(), out.clone().into()));
-        return app.run_with_args(&args[..1]);
-    }
     // Route external mail links and files to the running instance. Development profiles run
     // separately.
     let dev = check_render || screenshot.is_some() || demo.is_some() || demo_settings.is_some() || args.iter().any(|a| a.starts_with("--demo"));
@@ -368,8 +337,6 @@ pub(super) fn run() -> glib::ExitCode {
         pass.extend(args[1..].iter().filter(|a| !a.starts_with("--")
             || background::Action::parse(a).is_some()).cloned());
     }
-    #[cfg(has_webkit)]
-    let _shutdown = htmlview::Shutdown;
     if check_render {
         // Cover startup prompts too, before a reader window exists.
         let app = app.downgrade();
@@ -409,8 +376,6 @@ pub(super) enum RenderCheck {
 }
 
 fn check_package(gui: &Rc<Gui>, success: Rc<Cell<bool>>) {
-    #[cfg(all(has_webkit, feature = "graph-fixture"))]
-    if std::env::var_os("THURN_TEST_FAIL_HTML").is_some() { gui.html.fail_test_load(); }
     gui.render_check.set(RenderCheck::Waiting);
     let weak = gui.weak.clone();
     glib::timeout_add_local(Duration::from_millis(50), move || {
