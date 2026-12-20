@@ -14,7 +14,7 @@ impl CalendarWin {
             if !file.is_file() { continue; }
             for (caption, save) in [("Open", false), ("Save As…", true)] {
                 if !save && thurn_core::attachments::save_only(&name, file.content_type.as_deref().unwrap_or("")) {
-                    row.append(&gtk::Label::new(Some("Save only")));
+                    row.append(&gtk::Label::builder().label("Save only").tooltip_text("This file type cannot be opened directly from Thurn.").build());
                     continue;
                 }
                 let button = gtk::Button::with_label(caption);

@@ -5,11 +5,14 @@ impl Gui {
                        hash: String, decrypted: bool, scan: Option<reader::ScanBanner>) {
         p.clear_attachments();
         p.attachments.set_sensitive(true);
+        p.attachments.set_tooltip_text(None);
         if items.is_empty() { return; }
+        p.save_all.set_visible(items.len() > 1);
         let partial = items.iter().any(|a| a.on_server);
         if !partial && self.cfg().filters.virus != thurn_core::config::ClamMode::Off {
             let has_verdict = matches!(scan, None | Some(reader::ScanBanner::Blocked(_)));
             self.bind_rescan(p, id, has_verdict);
+            if scan.is_none() { p.attachments.set_tooltip_text(Some("Scanned")); }
         }
         let items = Rc::new(items);
         if let Some(banner) = scan {
@@ -64,6 +67,7 @@ impl Gui {
                     g.drag_file(id, index, on_server, hash)
                 },
             );
+            fb.bind_property("tooltip-text", &tile, "tooltip-text").sync_create().build();
             fb.append(&tile);
         }
     }
@@ -77,7 +81,10 @@ impl Gui {
             if g.start_scan(scans::Target::Message { id, fetch: false, batch: true }, true) {
                 button.set_sensitive(false);
                 button.set_label("Rescanning…");
-                if let Some(tiles) = tiles.upgrade() { tiles.set_sensitive(false); }
+                if let Some(tiles) = tiles.upgrade() {
+                    tiles.set_tooltip_text(Some("Rescanning…"));
+                    tiles.set_sensitive(false);
+                }
             }
         });
     }
@@ -94,17 +101,22 @@ impl Gui {
         let blocked = move |store: &Store, hash: &str, sig: &str, bar: &gtk::Box, label: &gtk::Label| {
             let warning = thurn_core::filters::malware_warning(store, id, Some(hash), sig, &items);
             bar.set_css_classes(&["banner", "bad"]);
-            label.set_text(&format!("✘  {warning}"));
+            label.set_text(&format!("✘  Suspicious message. {warning}"));
             label.set_tooltip_text(Some(&warning));
         };
         p.banners.set_visible(true);
         let tiles = p.attachments.clone();
         match banner {
-            reader::ScanBanner::Pending => tiles.set_sensitive(false),
+            reader::ScanBanner::Pending => {
+                tiles.set_tooltip_text(Some(if partial { "Fetch and scan first" } else { "Scan first" }));
+                tiles.set_sensitive(false);
+            }
             reader::ScanBanner::Unavailable => {
+                tiles.set_tooltip_text(Some("Unscanned · confirm first"));
                 label.set_text("ClamAV is unavailable. Opening or saving an unscanned attachment requires confirmation.");
             }
             reader::ScanBanner::Blocked(signature) => {
+                tiles.set_tooltip_text(Some("Blocked · threat detected"));
                 tiles.set_sensitive(false);
                 blocked(&self.store, &hash, &signature, bar, &label);
                 button.set_visible(false);
@@ -124,12 +136,14 @@ impl Gui {
                 if bar.parent().is_none() || !bar.get_visible() { return true; }
                 match g.store.malware_scan(&hash) {
                     Ok(Some(None)) => {
+                        tiles.set_tooltip_text(Some("Scanned"));
                         tiles.set_sensitive(true);
                         bar.set_visible(false);
                         if has_images { g.refresh_scanned_message(id); }
                     }
                     Ok(Some(Some(sig))) => {
                         blocked(&g.store, &hash, &sig, &bar, &label);
+                        tiles.set_tooltip_text(Some("Blocked · threat detected"));
                         tiles.set_sensitive(false);
                         button.set_visible(false);
                         if !partial && let Some(b) = rescan.upgrade() { b.set_visible(true); }
@@ -147,10 +161,13 @@ impl Gui {
         if refresh() { return; }
         p.scan_watch.replace(Some(watch));
         let weak = self.weak.clone();
+        let tiles = p.attachments.clone();
         p.scan.action.bind(move |button| {
             let Some(g) = weak.upgrade() else { return };
             if g.start_scan(scans::Target::Message { id, fetch: partial, batch: true }, false) {
                 button.set_sensitive(false);
+                tiles.set_tooltip_text(Some("Scanning…"));
+                tiles.set_sensitive(false);
                 label.set_text("Scanning attachments…");
             }
         });

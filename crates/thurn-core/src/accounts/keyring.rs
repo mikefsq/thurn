@@ -79,3 +79,35 @@ pub(super) fn visit_passwords(cfg: &Config, mut take: impl FnMut(&str, &str, &st
     }
     Ok(())
 }
+
+pub(super) fn publish_passwords(path: &Path, name: &str, passwords: &[(&str, String)],
+    publish: impl FnOnce() -> Result<Config>) -> Result<Config> {
+    use crate::secrets;
+    if passwords.is_empty() { return publish(); }
+    let mut previous = BTreeMap::new();
+    let result = (|| {
+        for (kind, value) in passwords {
+            anyhow::ensure!(matches!(*kind, "password" | "dav" | "cal"), "Unknown password type");
+            // A legacy DAV update may also create the separate calendar entry.
+            for key in std::iter::once(*kind).chain((*kind == "dav").then_some("cal")) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = previous.entry(key) {
+                    entry.insert(secrets::lookup_entry(key, name)?);
+                }
+            }
+            store_password(path, name, kind, value)?;
+            anyhow::ensure!(secrets::lookup(kind, name)?.as_ref() == Some(value), "Password verification failed");
+        }
+        publish()
+    })();
+    if result.is_err() {
+        let mut failed = false;
+        for (key, old) in previous {
+            failed |= match old {
+                Some((value, legacy)) => secrets::set_entry(key, name, &value, legacy),
+                None => secrets::delete(key, name),
+            }.is_err();
+        }
+        if failed { return result.context("Could not restore all previous passwords"); }
+    }
+    result
+}

@@ -322,7 +322,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         }
     }
     let checked = spec.jmap_calendars && !args.has("no-test") && (spec.oauth.is_none() || interactive());
-    let grant = if checked { accounts::check_new_jmap_calendar(paths, &spec, Default::default())? } else { None };
+    let grant = if checked { accounts::check_new_account(paths, &spec, Default::default())? } else { None };
     let cfg = accounts::add(&paths.config_file, &spec)?;
     println!("Added account {:?} to {}", spec.name, paths.config_file.display());
     let acct = cfg.account(cfg.account_key(&spec.name)?)?;
@@ -388,17 +388,23 @@ pub fn test(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<()> {
             Ok(text) => ("ok  ", text),
             Err(error) => { failed += 1; ("FAIL", error) }
         };
-        println!("{mark} {:<14} {what} ({ms} ms): {text}", cfg.account_label(account));
+        println!("{mark} {account:<14} {what} ({ms} ms): {text}");
     };
     for archive in cfg.local.iter().filter(|l| name.is_none_or(|n| n == l.name)) {
         let start = std::time::Instant::now();
         let result = thurn_core::store::local::validate_root(paths, &archive.path)
             .map(|_| archive.path.display().to_string()).map_err(|e| e.to_string());
-        report(&archive.name, "Maildir", start.elapsed().as_millis(), result);
+        report(cfg.account_label(&archive.name), "Maildir", start.elapsed().as_millis(), result);
     }
-    for step in accounts::doctor_plan(cfg).into_iter().filter(|s| name.is_none_or(|n| n == s.account)) {
+    let plan = if name.is_none() { accounts::full_doctor_plan(cfg, paths) } else { accounts::doctor_plan(cfg) };
+    for step in plan.into_iter().filter(|s| name.is_none_or(|n| n == s.account)) {
         let c = thurn_core::send::block_on(step.run(paths));
-        report(&c.account, &c.what, c.millis, c.result);
+        let label = step.storage().map_or_else(|| cfg.account_label(&c.account), |s| &s.name);
+        if step.skipped() {
+            println!("SKIP {label:<14} {}: {}", c.what, c.result.unwrap_or_default());
+        } else {
+            report(label, &c.what, c.millis, c.result);
+        }
     }
     anyhow::ensure!(checked > 0, "no enabled account services to test");
     anyhow::ensure!(failed == 0, "{failed} check(s) failed");

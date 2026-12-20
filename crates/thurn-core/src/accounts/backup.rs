@@ -1,4 +1,5 @@
 use super::*;
+use crate::sharing::{Accounts, Settings as Storage};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Bundle {
@@ -10,11 +11,21 @@ pub(super) struct Bundle {
     pub(super) secrets: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) scoped_contacts: Vec<String>,
+    #[serde(default)]
+    pub(super) sharing: Option<Accounts>,
+    // Portable storage IDs, never profile-specific keyring names.
+    #[serde(default)]
+    pub(super) storage_keys: BTreeMap<String, String>,
 }
 
 /// Bundle the config and OAuth tokens in one passphrase-encrypted age file.
 pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
+    export_with_storage(paths, file, passphrase, false)
+}
+
+pub fn export_with_storage(paths: &Paths, file: &Path, passphrase: &str, include_keys: bool) -> Result<usize> {
     let held = store_key::lock(paths)?;
+    let sharing_lock = Accounts::lock(paths)?;
     let config = std::fs::read_to_string(&paths.config_file).context("no config to export")?;
     let cfg = validate_text(&config)?;
     let tokens = held.backup(&cfg)?;
@@ -33,9 +44,19 @@ pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
         let secret = crate::oauth::stored_client_secret(acct)?;
         secrets.insert(format!("client_secret:{}", acct.name), crate::oauth::encode_client_secret(acct, &secret)?);
     }
-    let n = tokens.len() + secrets.len();
+    let mut sharing = Accounts::load(paths)?;
+    sharing.prepare_backup(&cfg)?;
+    let mut storage_keys = BTreeMap::new();
+    if include_keys {
+        for storage in &sharing.storage {
+            let key = storage.secret(paths).with_context(|| format!("Cannot export the storage key for {}", storage.name))?;
+            storage_keys.insert(storage.id.clone(), key.to_string());
+        }
+    }
+    let n = tokens.len() + secrets.len() + storage_keys.len();
+    drop(sharing_lock);
     drop(held);
-    let plain = serde_json::to_vec(&Bundle { version: 2, config, tokens, secrets, scoped_contacts })?;
+    let plain = serde_json::to_vec(&Bundle { version: 3, config, tokens, secrets, scoped_contacts, sharing: Some(sharing), storage_keys })?;
     let mut recipient = age::scrypt::Recipient::new(passphrase.to_owned().into());
     if cfg!(test) {
         recipient.set_work_factor(10);
@@ -48,15 +69,33 @@ pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
 /// Restore credentials and settings from an export. Forced replacement backs up config.toml.
 /// Warnings identify stale sign-ins excluded from the restore.
 pub fn import(paths: &Paths, file: &Path, passphrase: &str, force: bool) -> Result<(Config, Vec<String>)> {
+    prepare_import(file, passphrase)?.install(paths, force)
+}
+
+/// Review and install the same validated snapshot, even if the source file changes.
+pub struct PreparedImport {
+    bundle: Bundle,
+    cfg: Config,
+    grants: Vec<(Key, String)>,
+    skipped: Vec<String>,
+}
+
+pub fn prepare_import(file: &Path, passphrase: &str) -> Result<PreparedImport> {
     let enc = std::fs::read(file)?;
     let plain = age::decrypt(&age::scrypt::Identity::new(passphrase.to_owned().into()), &enc)
         .map_err(|e| anyhow::anyhow!("cannot decrypt {} (wrong passphrase?): {e}", file.display()))?;
     let b: Bundle = serde_json::from_slice(&plain).context("not a thurn-cli export")?;
-    restore_bundle(paths, b, force)
+    prepare(b)
 }
 
-pub(super) fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Result<(Config, Vec<String>)> {
-    anyhow::ensure!(matches!(b.version, 1 | 2), "Unsupported backup version {}", b.version);
+#[cfg(test)]
+pub(super) fn restore_bundle(paths: &Paths, b: Bundle, force: bool) -> Result<(Config, Vec<String>)> {
+    prepare(b)?.install(paths, force)
+}
+
+fn prepare(mut b: Bundle) -> Result<PreparedImport> {
+    anyhow::ensure!(matches!(b.version, 1..=3), "Unsupported backup version {}", b.version);
+    anyhow::ensure!((b.version == 3) == b.sharing.is_some(), "Invalid backup storage section");
     let cfg: Config = toml::from_str(&b.config).context("Invalid backup configuration")?;
     if let Some(owner) = store_key::owners(&cfg).find(|name| !store_key::safe(name)) {
         bail!("Cannot restore an unsafe account key ({owner:?}). Add the account again in Settings.");
@@ -90,7 +129,7 @@ pub(super) fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Resul
     let legacy = Inventory::new(store_key::owners(&cfg));
     let mut skipped = Vec::new();
     let mut grants = Vec::new();
-    for (name, value) in b.tokens {
+    for (name, value) in std::mem::take(&mut b.tokens) {
         let key = if b.version == 1 {
             match legacy.ring.get(&name) {
                 Some(None) => bail!("Ambiguous token name {name:?}"),
@@ -120,6 +159,56 @@ pub(super) fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Resul
             "Unrecognized backup credential {key:?}"
         );
     }
+    if let Some(sharing) = &mut b.sharing {
+        sharing.prepare_backup(&cfg)?;
+    }
+    for (id, key) in &b.storage_keys {
+        anyhow::ensure!(!key.is_empty() && b.sharing.as_ref().is_some_and(|a| a.find(id).is_ok()), "Invalid file storage credential in backup");
+    }
+    Ok(PreparedImport { bundle: b, cfg, grants, skipped })
+}
+
+impl PreparedImport {
+    /// Only count entries in this snapshot, excluding storage retained from a legacy restore.
+    pub fn account_count(&self) -> usize {
+        self.cfg.accounts.len() + self.cfg.dav.len() + self.cfg.local.len()
+            + self.bundle.sharing.as_ref().map_or(0, |a| a.storage.len())
+    }
+
+    pub fn summary(&self) -> String {
+        let b = &self.bundle;
+        let cfg = &self.cfg;
+        let mut lines = vec![format!(
+            "{} accounts, {} standalone calendar or contact accounts, {} local archives.\n{} sign-in tokens and {} saved credentials.",
+            cfg.accounts.len(), cfg.dav.len(), cfg.local.len(), self.grants.len(), b.secrets.len())];
+        if let Some(sharing) = &b.sharing {
+            lines.push(format!("Replace file storage and sharing rules with {} storage accounts and {} secret keys.", sharing.storage.len(), b.storage_keys.len()));
+            if sharing.storage.len() > b.storage_keys.len() {
+                lines.push("Enter missing keys in File Storage unless already saved on this device.".into());
+            }
+        } else {
+            lines.push("This older backup leaves file storage and sharing rules unchanged.".into());
+        }
+        for local in &cfg.local {
+            if !local.path.is_dir() { lines.push(format!("Missing local archive: {}", local.path.display())); }
+        }
+        for acct in cfg.accounts.iter().filter(|a| !a.mail_archived) {
+            if let Some(root) = acct.mail_dir.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(crate::expand_home)
+                && !root.is_dir() {
+                lines.push(format!("Missing mail folder: {}", root.display()));
+            }
+        }
+        lines.extend(self.skipped.iter().cloned());
+        lines.join("\n")
+    }
+
+    pub fn install(self, paths: &Paths, force: bool) -> Result<(Config, Vec<String>)> {
+        install_snapshot(self, paths, force)
+    }
+}
+
+fn install_snapshot(snapshot: PreparedImport, paths: &Paths, force: bool) -> Result<(Config, Vec<String>)> {
+    let PreparedImport { bundle: b, cfg, grants, mut skipped } = snapshot;
     let dir = paths.config_file.parent().context("Missing configuration directory")?;
     crate::platform::permissions::private_dir().recursive(true).create(dir)?;
     let profile = crate::store::verify::profile_lock(paths)?;
@@ -149,6 +238,12 @@ pub(super) fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Resul
         tokens.stage(paths, key, value)?;
     }
     crate::store::rename::restore_maildirs(paths, &cfg)?;
+    let sharing_file = Storage::file(paths);
+    let _sharing_lock = b.sharing.as_ref().map(|_| Accounts::lock(paths)).transpose()?;
+    let old_sharing = if b.sharing.is_some() && sharing_file.try_exists()? {
+        anyhow::ensure!(force, "File storage settings exist. Use --force to replace them.");
+        Some(std::fs::read(&sharing_file)?)
+    } else { None };
     let mut keyring = Vec::new();
     let install = || -> Result<(Config, Vec<String>)> {
         for (key, secret) in &b.secrets {
@@ -161,10 +256,29 @@ pub(super) fn restore_bundle(paths: &Paths, mut b: Bundle, force: bool) -> Resul
             let backup = paths.config_file.with_extension("toml.bak");
             stage(&backup, &old)?.persist(&backup)?;
         }
-        if force {
-            config.persist(&file.path)?;
-        } else {
-            config.persist_noclobber(&file.path)?;
+        if let Some(sharing) = &b.sharing {
+            for storage in &sharing.storage {
+                let name = storage.key(paths);
+                if let Some(value) = b.storage_keys.get(&storage.id) {
+                    restore_secret("sharing", &name, value, false, &mut keyring)?;
+                } else if storage.secret(paths).is_err() {
+                    skipped.push(format!("{}: enter the secret key in File Storage.", storage.name));
+                }
+            }
+            if let Some(old) = &old_sharing {
+                write_private(&sharing_file.with_extension("json.bak"), old)?;
+            }
+            write_private(&sharing_file, &serde_json::to_vec(sharing)?)?;
+        }
+        let publish = if force { config.persist(&file.path) } else { config.persist_noclobber(&file.path) };
+        if let Err(error) = publish {
+            if b.sharing.is_some() {
+                match old_sharing {
+                    Some(old) => write_private(&sharing_file, &old)?,
+                    None => std::fs::remove_file(&sharing_file)?,
+                }
+            }
+            return Err(error.into());
         }
         Ok((cfg, skipped))
     };

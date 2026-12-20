@@ -9,7 +9,7 @@ impl Settings {
         key: &str,
         path: PathBuf,
         ready: bool,
-    ) {
+    ) -> gtk::Label {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let name = gtk::Entry::builder()
             .hexpand(true)
@@ -19,19 +19,19 @@ impl Settings {
                     .unwrap_or_default(),
             )
             .build();
-        let update = gtk::Button::with_label("Update");
+        let update = gtk::Button::with_label("Rename Now");
         update.set_sensitive(false);
         row.append(&name);
         row.append(&update);
-        grid.attach(&Self::field_label("Maildir name"), 0, 1, 1, 1);
-        grid.attach(&row, 1, 1, 1, 1);
-        let detail = Self::account_detail(grid, 2, "Maildir", &path.to_string_lossy());
+        grid.attach(&Self::field_label("Maildir name"), 0, 2, 1, 1);
+        grid.attach(&row, 1, 2, 1, 1);
+        let detail = Self::maildir_path(grid, 0, &path);
         if !ready {
             row.set_sensitive(false);
             row.set_tooltip_text(Some(
                 "Wait for the storage change to finish before renaming.",
             ));
-            return;
+            return detail;
         }
 
         let current = Rc::new(RefCell::new(path));
@@ -55,6 +55,7 @@ impl Settings {
         });
         let weak = Rc::downgrade(self);
         let key = key.to_owned();
+        let label = detail.clone();
         update.connect_clicked(move |button| {
             let Some(s) = weak.upgrade() else { return };
             let Some(g) = s.gui.upgrade() else { return };
@@ -104,6 +105,7 @@ impl Settings {
                 name.set_sensitive(true);
             });
         });
+        label
     }
 }
 
@@ -160,7 +162,7 @@ password="unused"
     let s = g.windows.settings.borrow().clone().unwrap();
     let grid = gtk::Grid::new();
     s.maildir_name_row(&grid, "test", paths.mail().join("test"), true);
-    let row = grid.child_at(1, 1).unwrap();
+    let row = grid.child_at(1, 2).unwrap();
     let name = row.first_child().and_downcast::<gtk::Entry>().unwrap();
     let btn = row.last_child().and_downcast::<gtk::Button>().unwrap();
     name.set_text("Saved");

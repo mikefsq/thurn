@@ -17,6 +17,7 @@ pub struct Entry {
 pub struct ActivityWindow {
     window: gtk::Window,
     list: gtk::ListBox,
+    cancel_scan: gtk::Button,
 }
 
 fn activity_row(e: &Entry) -> gtk::ListBoxRow {
@@ -40,12 +41,17 @@ impl Gui {
         let e = Entry { at: jiff::Zoned::now(), text: text.to_string(), error };
         if let Some(w) = self.windows.activity.borrow().as_ref() {
             w.list.prepend(&activity_row(&e));
+            w.cancel_scan.set_visible(self.scan_cancellable());
         }
         let mut a = self.activity.borrow_mut();
         a.push_back(e);
         while a.len() > 1000 {
             a.pop_front();
         }
+    }
+
+    fn scan_cancellable(&self) -> bool {
+        self.manual_scan.borrow().as_ref().is_some_and(|stop| !stop.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Show newest entries first and append updates while the window is open.
@@ -71,6 +77,13 @@ impl Gui {
         let log = gtk::Button::with_label("Open Log File");
         bar.append(&clear);
         bar.append(&log);
+        let cancel_scan = gtk::Button::with_label("Cancel ClamAV Scan");
+        cancel_scan.set_visible(self.scan_cancellable());
+        let weak = Rc::downgrade(self);
+        cancel_scan.connect_clicked(move |_| {
+            if let Some(gui) = weak.upgrade() { gui.cancel_scan(); }
+        });
+        bar.append(&cancel_scan);
         b.append(&bar);
         window.set_child(Some(&b));
         let (g, l) = (Rc::downgrade(self), list.clone());
@@ -92,7 +105,7 @@ impl Gui {
             glib::Propagation::Proceed
         });
         window.present();
-        *self.windows.activity.borrow_mut() = Some(ActivityWindow { window, list });
+        *self.windows.activity.borrow_mut() = Some(ActivityWindow { window, list, cancel_scan });
     }
 
     pub(crate) fn keys_window(self: &Rc<Self>) {

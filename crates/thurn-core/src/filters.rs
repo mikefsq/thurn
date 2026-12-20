@@ -167,8 +167,13 @@ pub enum ScanScope<'a> {
     Account(&'a str),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedScan { Clean, Blocked, Failed, AlreadyScanned }
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct ScanProgress {
+    /// A console batch can report other work before the selected verdict is available.
+    pub selected: Option<SelectedScan>,
     pub scanned: usize,
     /// A message with a detection and an unchecked sibling is both blocked and failed.
     pub blocked: usize,
@@ -180,13 +185,18 @@ pub struct ScanProgress {
 
 #[derive(Default)]
 struct ScanRun<'a> {
+    selected: Option<i64>,
     stream: Option<ScannerSession>,
     files: Option<scanner::FileBatch<'a>>,
     state: ScanProgress,
 }
 
 impl ScanRun<'_> {
-    fn record(&mut self, message: &MessageVerdict) {
+    fn record(&mut self, id: i64, message: &MessageVerdict) {
+        if self.selected == Some(id) {
+            self.state.selected = Some(if !message.hits.is_empty() { SelectedScan::Blocked }
+                else if message.failed { SelectedScan::Failed } else { SelectedScan::Clean });
+        }
         self.state.failed += usize::from(message.failed);
         self.state.scanned += usize::from(!message.failed);
         self.state.blocked += usize::from(!message.hits.is_empty());
@@ -202,7 +212,7 @@ impl ScanRun<'_> {
                 if !message.failed || !message.hits.is_empty() {
                     store.record_detections(id, &hash, &message.hits)?;
                 }
-                self.record(&message);
+                self.record(id, &message);
                 progress(self.state);
             }
         } else if !finish {
@@ -249,6 +259,7 @@ impl Filters {
         let scanner = self.clam.as_ref().context("ClamAV is unavailable")?;
         let Some(msg) = mail_parser::MessageParser::default().parse(raw)
             .filter(|_| crate::partial::omitted(raw).is_empty()) else {
+            if run.selected == Some(id) { run.state.selected = Some(SelectedScan::Failed); }
             run.state.failed += 1;
             return Ok(true);
         };
@@ -272,7 +283,7 @@ impl Filters {
         if message.hits.len() > 1 { store.record_detections(id, hash, &message.hits)?; }
         result?;
         if !message.failed && message.hits.is_empty() { store.record_detections(id, hash, &[])?; }
-        run.record(&message);
+        run.record(id, &message);
         Ok(true)
     }
 
@@ -304,7 +315,6 @@ impl Filters {
             anyhow::ensure!(self.has_scanner(), "ClamAV is unavailable or disabled");
         }
         let mut run = ScanRun { files: self.clam.as_ref().and_then(Scanner::file_batch), ..Default::default() };
-        let mut first = None;
         let mut folder = None;
         let mut account = None;
         let mut limit = usize::MAX;
@@ -313,7 +323,7 @@ impl Filters {
             ScanScope::Account(name) => account = Some(name),
             ScanScope::Pending(count) => limit = count,
             ScanScope::Message { id, file, count } => {
-                first = Some(id);
+                run.selected = Some(id);
                 limit = count.saturating_sub(1);
                 let local;
                 let raw = if let Some(file) = file {
@@ -330,6 +340,7 @@ impl Filters {
                 if rescan || store.malware_scan(&hash)?.is_none() {
                     anyhow::ensure!(self.scan_parts(store, id, shown, &hash, &mut run)?, "This message has no attachments");
                 } else {
+                    run.state.selected = Some(SelectedScan::AlreadyScanned);
                     run.state.skipped = 1;
                 }
                 run.report(store, false, &mut progress)?;
@@ -348,7 +359,7 @@ impl Filters {
             for (received, id) in page {
                 if limit == 0 || stop.load(Ordering::Acquire) { break; }
                 cursor = (received, id);
-                if first == Some(id) { continue; }
+                if run.selected == Some(id) { continue; }
                 if self.scan_cached(store, id, force, &mut run)? {
                     limit -= 1;
                 } else {

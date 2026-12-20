@@ -1,5 +1,68 @@
 use super::*;
 
+pub(super) struct ListFeedback {
+    root: gtk::Box,
+    title: gtk::Label,
+    detail: gtk::Label,
+    clear: gtk::Button,
+    retry: gtk::Button,
+}
+
+impl ListFeedback {
+    pub(super) fn new(overlay: &gtk::Overlay) -> Self {
+        let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6)
+            .halign(gtk::Align::Center).valign(gtk::Align::Center).visible(false).build();
+        let label = || gtk::Label::builder().wrap(true).justify(gtk::Justification::Center)
+            .max_width_chars(36).lines(2).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let title = label();
+        let detail = label();
+        detail.add_css_class("dim");
+        let clear = gtk::Button::with_label("Clear Filters");
+        let retry = gtk::Button::with_label("Retry");
+        root.append(&title);
+        root.append(&detail);
+        for button in [&clear, &retry] {
+            button.set_halign(gtk::Align::Center);
+            root.append(button);
+        }
+        overlay.add_overlay(&root);
+        overlay.set_clip_overlay(&root, true);
+        Self { root, title, detail, clear, retry }
+    }
+
+    pub(super) fn connect(&self, gui: &Rc<Gui>) {
+        let weak = Rc::downgrade(gui);
+        self.clear.connect_clicked(move |_| {
+            let Some(g) = weak.upgrade() else { return };
+            g.leave_saved_search();
+            g.folder_state.restoring.set(true);
+            g.search.set_text("");
+            for (toggle, _) in &g.toggles { toggle.set_active(false); }
+            g.folder_state.restoring.set(false);
+            g.search.grab_focus();
+            g.reload_rows();
+        });
+        let weak = Rc::downgrade(gui);
+        self.retry.connect_clicked(move |_| {
+            if let Some(g) = weak.upgrade() { g.reload_rows(); }
+        });
+    }
+
+    fn show(&self, title: &str, detail: &str, clear: bool, retry: bool) {
+        self.title.set_text(title);
+        self.title.set_tooltip_text(Some(title));
+        self.detail.set_text(detail);
+        self.detail.set_visible(!detail.is_empty());
+        self.clear.set_visible(clear);
+        self.retry.set_visible(retry);
+        self.root.set_visible(true);
+    }
+
+    pub(super) fn hide(&self) {
+        self.root.set_visible(false);
+    }
+}
+
 pub(super) struct RowState {
     pub(super) dirty: Cell<bool>,
     // Number of scheduled thread-cache retries and the next GTK deadline.
@@ -75,6 +138,48 @@ impl Drop for RowLoad {
 }
 
 impl Gui {
+    fn mailbox_label(&self) -> String {
+        match self.view.get() {
+            View::Unified(u) => u.label.to_owned(),
+            View::Folder(id) => self.list.mailboxes.borrow().get(&id).map(|m| m.name.clone()).unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn show_count(&self, n: usize) {
+        let context = self.rows.context.borrow();
+        let query = context.as_ref().map_or("", |(_, q)| q.as_str());
+        let scoped = thurn_core::search::explicit_scope(query);
+        let label = if scoped { "Search results".to_owned() } else { self.mailbox_label() };
+        let count = match n {
+            0 if !query.is_empty() => "No matches".to_owned(),
+            0 => "Empty mailbox".to_owned(),
+            1 => "1 message".to_owned(),
+            _ => format!("{n} messages"),
+        };
+        self.count.set_text(&format!("{label} · {count}"));
+        if n > 0 {
+            self.feedback.hide();
+        } else if query.is_empty() {
+            self.feedback.show(&format!("{label} is empty"), "", false, false);
+        } else {
+            let title = if scoped { "No matches in the selected search scope".to_owned() } else { format!("No matches in {label}") };
+            let detail = if thurn_core::search::needs_body(query) { "Only downloaded content can be searched." } else { "" };
+            self.feedback.show(&title, detail, true, false);
+        }
+    }
+
+    pub(super) fn list_failed(&self, error: &anyhow::Error) {
+        let q = self.query();
+        let title = if q.is_empty() { "Couldn’t load messages" } else { "Search failed" };
+        self.count.set_text(if self.rows.opening_visible.get() { "Full list unavailable" } else { title });
+        if self.list.len() == 0 {
+            let syntax = thurn_core::search::parse(&q).err();
+            let detail = syntax.as_ref().map(ToString::to_string).unwrap_or_default();
+            self.feedback.show(title, &detail, !q.is_empty(), syntax.is_none());
+        }
+        self.set_status(&format!("Message list: {error:#}"), true);
+    }
+
     /// The query from the search box and the toggles.
     pub(super) fn query(&self) -> String {
         let mut q = self.cfg().resolve_search(self.search.text().trim());
@@ -85,6 +190,18 @@ impl Gui {
             }
         }
         q.trim().to_string()
+    }
+
+    pub(super) fn update_mailbox_column(&self, everywhere: bool) {
+        if let Some(c) = self.list.column("mailbox") {
+            let on = self.mailbox_override.get().unwrap_or_else(|| {
+                !self.column_enabled("account-color") && (everywhere || matches!(self.view.get(), View::Unified(_)))
+            });
+            if let Some(a) = self.window.lookup_action("col-mailbox").and_downcast::<gio::SimpleAction>() {
+                a.set_state(&on.to_variant());
+            }
+            if !self.layout.get().multiline { c.set_visible(on); }
+        }
     }
 
     pub(super) fn reload_rows(&self) {
@@ -109,10 +226,8 @@ impl Gui {
         if switched || target.is_some() {
             self.rows.select_after_load.set(target);
         }
-        let everywhere = q.split_whitespace().any(|w| w.starts_with("in:") || w.starts_with("account:"));
-        if let Some(c) = self.list.column("mailbox") {
-            c.set_visible(self.mailbox_override.get().unwrap_or(everywhere || self.view.get() == View::AllInboxes));
-        }
+        let everywhere = thurn_core::search::explicit_scope(&q);
+        self.update_mailbox_column(everywhere);
         let spec = self.folder_key(self.view_folders());
         let key = (q.is_empty() && hide.is_empty()).then(|| spec.clone());
         self.rows.dirty.set(false);
@@ -140,7 +255,7 @@ impl Gui {
                     if self.rows.retry.get().is_none() {
                         stamp.revision = revision.unwrap_or(stamp.revision);
                     }
-                    self.count.set_text(&format!("{} messages", stamp.count));
+                    self.show_count(stamp.count);
                     self.list_spinner.stop();
                     self.rows.last_reload.set(Instant::now());
                     *self.rows.active.borrow_mut() = Some((spec, stamp));
@@ -157,7 +272,13 @@ impl Gui {
             self.rows.refilling.set(false);
             self.show_selected(false);
         }
-        self.count.set_text("Loading messages…");
+        let loading = if q.is_empty() { "Loading messages…" } else { "Searching…" };
+        self.count.set_text(loading);
+        if self.list.len() > 0 {
+            self.feedback.hide();
+        } else if switched || !self.feedback.root.get_visible() || self.feedback.retry.get_visible() {
+            self.feedback.show(loading, "", false, false);
+        }
         self.list_spinner.start();
         *self.rows.load.borrow_mut() = Some(self.start_load(spec, key, q, everywhere, hide.to_vec(), switched));
     }
@@ -208,7 +329,7 @@ impl Gui {
         if self.list.is_paged() {
             match self.list.refresh_paged(self.rows.seq.get()) {
                 Ok(Some(seq)) => {
-                    self.count.set_text(&format!("{} messages", self.list.total()));
+                    self.show_count(self.list.total());
                     self.rows.seq.set(seq);
                     self.rows.dirty.set(false);
                     self.rows.last_reload.set(Instant::now());
@@ -268,8 +389,45 @@ impl Gui {
             return false;
         }
         self.rows.seq.set(seq);
-        self.count.set_text(&format!("{} messages", self.list.total()));
+        self.show_count(self.list.total());
         log::debug!("refresh: {} changed, {} gone, in {:?}", n.0, n.1, t0.elapsed());
         true
     }
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn search_feedback_tracks_the_active_mailbox() -> anyhow::Result<()> {
+    use live::tests::{test_mailboxes, wait};
+    let (_app, g, db, first, _) = test_mailboxes()?;
+    let f = &g.feedback;
+    wait(|| g.list.total() == 400 && g.rows.load.borrow().is_none());
+    assert!(!f.root.get_visible());
+    g.search.set_text("subject:nonexistent");
+    g.toggles[0].0.set_active(true);
+    assert_eq!(f.title.text(), "Searching…");
+    wait(|| f.clear.is_mapped() && f.clear.width() > 0);
+    assert_eq!(f.title.text(), "No matches in All Inboxes");
+    assert!(g.folders.select_folder(first));
+    wait(|| f.title.text() == "No matches in first");
+    f.clear.emit_clicked();
+    wait(|| g.list.total() == 200 && !f.root.get_visible());
+    assert_eq!(g.view.get(), View::Folder(first));
+    assert!(g.query().is_empty());
+    g.search.set_text("is:invalid");
+    wait(|| f.root.is_mapped() && f.title.text() == "Search failed");
+    assert!(f.clear.get_visible() && f.detail.text().contains("invalid"));
+    f.clear.emit_clicked();
+    wait(|| g.list.total() == 200);
+    let empty = db.upsert_folder("first", "Empty", None, None, true)?;
+    g.reload_folders();
+    wait(|| g.list.mailboxes.borrow().contains_key(&empty));
+    assert!(g.folders.select_folder(empty));
+    wait(|| f.title.text() == "first/Empty is empty" && f.root.is_mapped());
+    assert!(!f.clear.get_visible() && !f.retry.get_visible());
+    g.list_failed(&anyhow::anyhow!("read error"));
+    assert!(f.retry.get_visible());
+    f.retry.emit_clicked();
+    wait(|| !f.retry.get_visible() && f.title.text() == "first/Empty is empty");
+    Ok(())
 }

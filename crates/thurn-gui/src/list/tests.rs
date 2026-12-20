@@ -1,11 +1,14 @@
 use super::*;
 
 #[test]
-fn date_column_includes_today_without_changing_conversation_times() {
-    let now = jiff::Zoned::now();
-    let ts = now.timestamp().as_second();
-    assert_eq!(column_date(ts), now.strftime("%b %d  %H:%M").to_string());
-    assert_eq!(short_date(ts), now.strftime("%H:%M").to_string());
+fn dates_shorten_by_local_calendar_day() {
+    use jiff::civil::date;
+    let today = date(2026, 1, 4);
+    assert_eq!(date_format(today, today), "%H:%M");
+    assert_eq!(date_format(date(2025, 12, 29), today), "%a  %H:%M");
+    assert_eq!(date_format(date(2025, 12, 28), today), "%Y-%m-%d");
+    assert_eq!(date_format(today, date(2026, 1, 11)), "%b %d  %H:%M");
+    assert_eq!(date_format(date(2026, 1, 5), today), "%b %d  %H:%M");
 }
 
 pub(super) fn row(id: i64) -> Row {
@@ -118,6 +121,7 @@ fn flexible_columns_fit_the_visible_pane() {
     // default window size after the window has been presented.
     pane.set_margin_end(290);
     settle(&|| subject.fixed_width() < wide[0] && from.fixed_width() < wide[1]);
+    assert!(mailbox.fixed_width() < list.preferred_width("mailbox", mailbox));
     let narrow = subject.fixed_width();
     mailbox.set_visible(false);
     settle(&|| subject.fixed_width() > narrow);
@@ -163,7 +167,7 @@ fn scroll_recycled_rows() {
         column.set_visible(!crate::OPTIONAL_COLUMNS.contains(key));
     }
     list.tags.borrow_mut().push(("work".into(), "#3070cc".into(), "Work".into()));
-    list.mailboxes.borrow_mut().insert(1, ("Example/INBOX".into(), "#118855".into()));
+    list.mailboxes.borrow_mut().insert(1, Mailbox { name: "Example/INBOX".into(), account: "Example".into(), color: gtk::gdk::RGBA::parse("#118855").ok() });
     let rows = (1..=4096).rev().map(|id| {
         let mut r = row(id);
         r.date = 1_800_000_000 + id * 60;
@@ -205,13 +209,19 @@ fn scroll_recycled_rows() {
 #[ignore = "requires a GTK display"]
 fn read_updates_preserve_scroll_selection_and_thread_scope() {
     init_list_test();
-    fn label_with_text(widget: &gtk::Widget, text: &str) -> Option<gtk::Inscription> {
-        if let Some(label) = widget.downcast_ref::<gtk::Inscription>() && label.text().as_deref() == Some(text) {
+    // The summary and newest child now share the same subject. Only the
+    // summary has a disclosure icon and reflects the whole thread's state.
+    fn label_with_text(widget: &gtk::Widget, text: &str, summary: bool) -> Option<gtk::Inscription> {
+        if let Some(label) = widget.downcast_ref::<gtk::Inscription>()
+            && label.text().as_deref() == Some(text)
+            && let Some(arrow) = label.prev_sibling().and_downcast::<gtk::Image>()
+            && arrow.icon_name().is_some() == summary
+        {
             return Some(label.clone());
         }
         let mut child = widget.first_child();
         while let Some(w) = child {
-            if let Some(label) = label_with_text(&w, text) { return Some(label); }
+            if let Some(label) = label_with_text(&w, text, summary) { return Some(label); }
             child = w.next_sibling();
         }
         None
@@ -242,7 +252,8 @@ fn read_updates_preserve_scroll_selection_and_thread_scope() {
     assert_eq!(list.selected_read_targets().len(), 1);
     let before = adj.value();
     assert!(before > 0.0);
-    let label = label_with_text(list.view.upcast_ref(), "Message 201").unwrap();
+    let label = label_with_text(list.view.upcast_ref(), "Message 201", false).unwrap();
+    let summary = label_with_text(list.view.upcast_ref(), "Message 201", true).unwrap();
     assert!(label.has_css_class("unread"));
     let unchanged = list.lines().item(child).unwrap();
     let mut newest = list.selected().unwrap();
@@ -250,10 +261,22 @@ fn read_updates_preserve_scroll_selection_and_thread_scope() {
     list.update(newest);
     wait_for_layout(&list.view, || !label.has_css_class("unread"));
     assert!(!label.has_css_class("unread"));
+    assert!(summary.has_css_class("unread"));
     assert_eq!(list.lines().item(child).unwrap(), unchanged);
     assert!(list.selection.is_selected(child));
     assert_eq!(adj.value(), before);
 
+    // Changing row height preserves the same position within an expanded
+    // conversation, even when the selected row is its duplicate child.
+    let upper = adj.upper();
+    list.set_multiline(true, |_| true);
+    wait_for_layout(&list.view, || adj.upper() > upper && (adj.value() / adj.upper() - before / upper).abs() < 0.001);
+    assert_eq!(list.lines().item(child).unwrap(), unchanged);
+    assert!(list.selection.is_selected(child));
+    list.set_multiline(false, |_| true);
+    wait_for_layout(&list.view, || (adj.value() - before).abs() < 1.0);
+    assert_eq!(list.lines().item(child).unwrap(), unchanged);
+    assert!(list.selection.is_selected(child));
     let saved = list.save_view();
     let previous = list.lines();
     list.switch_view(None, false);
@@ -505,4 +528,74 @@ fn expanding_an_open_thread_skips_its_child_with_the_same_id() {
     assert_eq!(model.len(), 3);
     model.set_open(0, false);
     assert_eq!(model.len(), 1);
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn conversation_selection_scope() -> anyhow::Result<()> {
+    init_list_test();
+    let list = MessageList::new();
+    let rows = (1..=14).rev().map(|id| {
+        let mut r = row(id);
+        r.message_id = Some(format!("id{id}"));
+        if matches!(id, 2 | 3) { r.refs = "id1".into(); }
+        r
+    }).collect();
+    list.install(PreparedRows::build(rows, true, None, &HashMap::new()), &[]).discard();
+    list.select_ids(&[3]);
+    assert_eq!(list.selection_scope(), (1, Some(3)));
+    assert_eq!(list.selection_ids(false)?, [3]);
+    list.select_conversations()?;
+    assert_eq!(list.selection_ids(false)?.len(), 3);
+    assert_eq!(list.selection_scope(), (3, Some(3)));
+    list.set_all_open(false);
+    list.selection.select_all();
+    assert_eq!(list.selection_scope(), (12, Some(14)));
+    list.select_conversations()?;
+    assert_eq!(list.selection_scope(), (14, Some(14)));
+    assert_eq!(list.selection_ids(false)?.len(), 14);
+    list.set_all_open(false);
+    list.select_ids(&[3, 5]);
+    list.select_conversations()?;
+    assert_eq!(list.selection_scope(), (4, Some(4)));
+    assert_eq!(list.selection_ids(false)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn paged_conversation_scope() -> anyhow::Result<()> {
+    use thurn_core::{Paths, store::{Store, parse_header, browse::Browse}};
+    let paths = Paths::discover()?;
+    let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+    assert!(home.is_absolute() && home.read_dir()?.next().is_none() && paths.config_file == home.join("config.toml"));
+    // GTK can create its XDG cache inside the isolated profile.
+    init_list_test();
+    let db = Store::open(&paths)?;
+    let folder = db.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
+    let headers: Vec<_> = (1..=14).map(|n| {
+        let mut h = parse_header(n, b"Subject: Test\r\n\r\n", Some(n as i64), n, 1);
+        h.message_id = Some(n.to_string());
+        if matches!(n, 2 | 3) { h.refs = "1".into(); }
+        h
+    }).collect();
+    db.insert_headers(folder, &headers)?;
+    let list = MessageList::new();
+    let index = Browse::new(Store::open_browser(&paths)?, &[folder], true, None, &[])?;
+    let ids = db.ids_for_uids(folder, &[3, 5])?;
+    list.install(PreparedRows::paged(index, paths, &[])?, &[]).discard();
+    list.select_ids(&ids);
+    list.select_conversations()?;
+    assert_eq!(list.selection_scope().0, 4);
+    assert_eq!(list.selection_ids(false)?.len(), 4);
+    let pos = list.lines().line_of(ids[0]).unwrap() as u32;
+    list.selection.unselect_item(pos + 1);
+    assert_eq!(list.selection_scope().0, list.selection_ids(false)?.len());
+    list.set_all_open(false);
+    list.selection.select_all();
+    assert_eq!(list.selection_scope(), (12, Some(14)));
+    list.select_conversations()?;
+    assert_eq!(list.selection_scope(), (14, Some(14)));
+    assert_eq!(list.selection_ids(false)?.len(), 14);
+    Ok(())
 }

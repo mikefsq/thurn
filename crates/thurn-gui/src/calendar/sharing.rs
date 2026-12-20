@@ -218,7 +218,8 @@ impl CalendarWin {
                     } else {
                         "Can add events"
                     };
-                    row.append(&details(&c.name, &format!("{} · {mode}", c.owner)));
+                    let owner = if c.owner.is_empty() { "Unknown" } else { &c.owner };
+                    row.append(&details(&c.name, &format!("Owner · {owner} · {mode}")));
                     let visible = saved
                         .as_ref()
                         .is_some_and(|s| !me.hidden.borrow().contains(&s.id));
@@ -296,7 +297,7 @@ impl CalendarWin {
             move || block_on(cal::sharing(&acct, &paths, &source)),
             move |dialog, body, list| {
                 let Some(me) = weak.upgrade() else { return };
-                body.append(&details(&c.name, &format!("Owner · {}", list.owner)));
+                body.append(&details(&c.name, &format!("Owner · {}\nYour access · {}", list.owner, list.access.label())));
                 if !list.may_share {
                     body.append(&label(&format!(
                         "Your access is {}. The owner manages sharing.",
@@ -447,7 +448,7 @@ impl CalendarWin {
         };
         let confirm = gtk::AlertDialog::builder()
             .message(question)
-            .detail(
+            .detail(format!("Owner · {}\nYour access · {}\n{}", list.owner, list.access.label(),
                 if person
                     .as_ref()
                     .is_some_and(|p| p.can_reshare || p.can_delete)
@@ -456,7 +457,7 @@ impl CalendarWin {
                 } else {
                     "This changes calendar access on the server."
                 },
-            )
+            ))
             .buttons(["Cancel", if access.is_none() { "Remove" } else { "Share" }])
             .cancel_button(0)
             .default_button(0)

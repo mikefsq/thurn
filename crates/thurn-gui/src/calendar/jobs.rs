@@ -12,16 +12,20 @@ impl CalendarWin {
 
     // Only dismiss the editor which submitted this operation, and only on success.
     pub(super) fn run_edit(self: &Rc<Self>, what: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        self.run_edit_then(what, None, job);
+    }
+
+    pub(super) fn run_edit_then(self: &Rc<Self>, what: &str, after: AfterSave, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         let Some(form) = self.editor.child().filter(|w| w.is_sensitive()) else { return };
         form.set_sensitive(false);
-        self.run_job(what, Some(form), false, job);
+        self.run_job(what, Some((form, after)), false, job);
     }
 
     pub(super) fn current(&self) -> bool {
         self.gui().is_some_and(|g| g.windows.calendar.borrow().as_deref().is_some_and(|w| std::ptr::eq(w,self)))
     }
 
-    pub(super) fn run_job(self: &Rc<Self>, what: &str, form: Option<gtk::Widget>, config_changed: bool, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    pub(super) fn run_job(self: &Rc<Self>, what: &str, form: Option<(gtk::Widget, AfterSave)>, config_changed: bool, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         if self.jobs.begin_or_queue() {
             let what = what.to_owned();
             self.jobs.enqueue(Box::new(move |me| me.run_job(&what, form, config_changed, job)));
@@ -42,6 +46,7 @@ impl CalendarWin {
                     reload = result.is_ok() && before.subscriptions == g.cfg().subscriptions;
                 } else {
                     g.refresh_invitations();
+                    g.refresh_sidebar(crate::sidebar::Tab::Calendar);
                 }
                 match &result {
                     Err(e) => { g.record_activity(e, true); g.set_status(e, true); }
@@ -51,12 +56,17 @@ impl CalendarWin {
                 if reload && !me.current() && let Some(win) = g.windows.calendar.borrow().clone() { win.reload(); }
             }
             if me.current() {
-                if let Some(form) = form {
+                let mut resume = None;
+                if let Some((form, after)) = form {
                     form.set_sensitive(true);
-                    if result.is_ok() && me.editor.child().as_ref() == Some(&form) { dismiss_editor(&me.editor); }
+                    if result.is_ok() && me.editor.child().as_ref() == Some(&form) {
+                        dismiss_editor(&me.editor);
+                        resume = after;
+                    }
                 }
                 if reload { me.reload(); }
                 me.status.set_text(result.as_deref().unwrap_or_default());
+                if let Some(next) = resume { next(&me); }
                 if let Err(e) = result {
                     gtk::AlertDialog::builder().message("The calendar was not changed").detail(&e).build().show(Some(&me.window));
                 }
@@ -158,6 +168,7 @@ impl Gui {
                     win.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
                 }
                 g.refresh_invitations();
+                g.refresh_sidebar(crate::sidebar::Tab::Calendar);
                 g.ask_elsewhere(elsewhere);
             });
         }

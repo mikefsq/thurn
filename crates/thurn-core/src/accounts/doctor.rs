@@ -64,6 +64,7 @@ pub(super) enum GraphCheck {
 }
 
 pub(super) enum StepKind {
+    Storage(Box<crate::sharing::Settings>),
     JmapContacts(Box<Account>),
     JmapCalendars(Box<Account>),
     Receive(Box<Account>),
@@ -111,6 +112,24 @@ pub fn doctor_plan(cfg: &Config) -> Vec<Step> {
     out
 }
 
+/// Include a read-only probe of each configured storage destination.
+pub fn full_doctor_plan(cfg: &Config, paths: &Paths) -> Vec<Step> {
+    let mut steps = doctor_plan(cfg);
+    match crate::sharing::Accounts::load(paths) {
+        Ok(accounts) => steps.extend(accounts.storage.into_iter().map(|s| Step {
+            account: s.id.clone(),
+            what: format!("File Storage · {} · bucket listing", s.bucket),
+            kind: StepKind::Storage(Box::new(s)),
+        })),
+        Err(e) => steps.push(Step {
+            account: String::new(),
+            what: "File Storage".into(),
+            kind: StepKind::Known(Err(format!("Cannot load storage settings: {e:#}"))),
+        }),
+    }
+    steps
+}
+
 fn dav_steps(acct: &Account, out: &mut Vec<Step>) {
     for (dav, kind) in [(&acct.dav, thurn_dav::Kind::Contacts), (&acct.cal, thurn_dav::Kind::Calendars)] {
         if let Some(d) = dav.as_ref().filter(|d| d.enabled != Some(false)) {
@@ -137,11 +156,22 @@ fn dav_label(d: &crate::config::Dav, kind: thurn_dav::Kind) -> String {
 }
 
 impl Step {
+    pub fn storage(&self) -> Option<&crate::sharing::Settings> {
+        if let StepKind::Storage(s) = &self.kind { Some(s) } else { None }
+    }
+
+    pub fn skipped(&self) -> bool {
+        matches!(self.kind, StepKind::Known(Ok(_)))
+    }
+
     /// Verify authentication without modifying server data.
     pub async fn run(&self, paths: &Paths) -> Check {
         let t = std::time::Instant::now();
         let result: std::result::Result<String, String> = match &self.kind {
             StepKind::Known(r) => r.clone(),
+            StepKind::Storage(s) => async { s.open(paths)?.test().await }.await
+                .map(|_| "Bucket listing succeeded. Upload and delete permissions were not tested.".into())
+                .map_err(|e| format!("{e:#}")),
             StepKind::JmapCalendars(acct) => crate::jmap_calendar::test(acct, paths).await
                 .map(|n| format!("{n} calendars")).map_err(|e| format!("{e:#}")),
             StepKind::JmapContacts(acct) => crate::jmap_contacts::test(acct, paths).await

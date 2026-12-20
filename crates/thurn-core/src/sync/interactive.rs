@@ -63,22 +63,22 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
                 let _ = kick.send(Kick::All);
                 r.map(|msg| ctx.status(msg))
             }
-            cmd => {
+            mut cmd => {
                 let operation = match &cmd {
-                    Cmd::FetchBody(_) => "download message",
+                    Cmd::FetchBody(_) | Cmd::Preview(..) => "download message",
                     Cmd::Complete(_) => "download complete message",
                     Cmd::SetFlag { .. } => "update message flag",
                     Cmd::SetKeyword { .. } => "update message keyword",
                     _ => unreachable!(),
                 };
                 let result = async {
-                    let Some(t) = prepare::<R>(&ctx, &store, &cmd)? else { return Ok(()) };
-                    let first = handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
+                    let Some(t) = prepare::<R>(&ctx, &store, &mut cmd)? else { return Ok(()) };
+                    let first = handle(&ctx, &mut store, &mut remote, &mut cmd, &t).await;
                     if let Err(e) = &first && R::KIND == IdentityKind::Imap
                         && !network::interrupted(e) && !e.is::<FolderChanged>()
                     {
                         remote = None;
-                        return handle(&ctx, &mut store, &mut remote, &cmd, &t).await;
+                        return handle(&ctx, &mut store, &mut remote, &mut cmd, &t).await;
                     }
                     if let Err(e) = &first && R::KIND == IdentityKind::Remote && retry::unauthorized(e)
                         && let Some(session) = remote.take()
@@ -87,7 +87,7 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
                         if matches!(ctx.acct.auth, crate::config::Auth::Oauth2 { .. }) {
                             crate::oauth::access_token_except(&ctx.acct, &ctx.paths, session.bearer()).await?;
                         }
-                        return handle(&ctx, &mut store, &mut remote, &cmd, &t).await.map_err(crate::jmap::sign_in_error);
+                        return handle(&ctx, &mut store, &mut remote, &mut cmd, &t).await.map_err(crate::jmap::sign_in_error);
                     }
                     first
                 }.await.with_context(|| format!("{}: {operation}", match R::KIND { IdentityKind::Graph => "Graph", IdentityKind::Remote => "JMAP", IdentityKind::Imap => "IMAP" }));
@@ -127,13 +127,20 @@ pub(crate) async fn finish_compose(
     ctx.send(Event::Folders);
 }
 
-pub(crate) fn prepare<R: Remote>(ctx: &Ctx, store: &Store, cmd: &Cmd) -> Result<Option<CapturedTarget>> {
+fn body_ready(ctx: &Ctx, cmd: &mut Cmd, id: i64) {
+    ctx.send(Event::Body(id));
+    if let Cmd::Preview(_, reply) = cmd && let Some(tx) = reply.take() {
+        let _ = tx.send(());
+    }
+}
+
+pub(crate) fn prepare<R: Remote>(ctx: &Ctx, store: &Store, cmd: &mut Cmd) -> Result<Option<CapturedTarget>> {
     let id = match cmd {
-        Cmd::FetchBody(id) | Cmd::Complete(id) | Cmd::SetFlag { id, .. } | Cmd::SetKeyword { id, .. } => *id,
+        Cmd::FetchBody(id) | Cmd::Preview(id, _) | Cmd::Complete(id) | Cmd::SetFlag { id, .. } | Cmd::SetKeyword { id, .. } => *id,
         _ => return Ok(None),
     };
-    if matches!(cmd, Cmd::FetchBody(_)) && store.load_body(id)?.is_some() {
-        ctx.send(Event::Body(id));
+    if matches!(cmd, Cmd::FetchBody(_) | Cmd::Preview(..)) && store.load_body(id)?.is_some() {
+        body_ready(ctx, cmd, id);
         return Ok(None);
     }
     let Some(t) = store.capture(id, R::KIND)? else { return Ok(None) };
@@ -149,16 +156,16 @@ pub(crate) fn prepare<R: Remote>(ctx: &Ctx, store: &Store, cmd: &Cmd) -> Result<
     Ok(Some(t))
 }
 
-pub(crate) async fn handle<R: IndexedRemote>(ctx: &Ctx, store: &mut Store, link: &mut Option<R>, cmd: &Cmd, t: &CapturedTarget) -> Result<()> {
+pub(crate) async fn handle<R: IndexedRemote>(ctx: &Ctx, store: &mut Store, link: &mut Option<R>, cmd: &mut Cmd, t: &CapturedTarget) -> Result<()> {
     if !ctx.network.online() || t.uid == 0 { return Ok(()); }
     if link.is_none() { *link = Some(R::connect(&ctx.acct, &ctx.paths).await?); }
     let remote = link.as_mut().unwrap();
-    let delta = match cmd {
-        Cmd::FetchBody(_) | Cmd::Complete(_) => {
+    let delta = match &*cmd {
+        Cmd::FetchBody(_) | Cmd::Preview(..) | Cmd::Complete(_) => {
             let raw = ctx.network.read(remote.fetch_message(t)).await?;
             if store.store_body_for(t, &raw, false)? {
                 store.flush()?;
-                ctx.send(Event::Body(t.id));
+                body_ready(ctx, cmd, t.id);
             } else { log::debug!("Discarded a stale message download"); }
             return Ok(());
         }

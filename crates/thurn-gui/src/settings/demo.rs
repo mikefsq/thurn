@@ -35,23 +35,8 @@ pub fn demo(gui: &Rc<Gui>, dir: std::path::PathBuf) {
                         if let Ok(w) = w.downcast::<gtk::Window>()
                             && w.title().is_some_and(|t| t.starts_with("Add Account"))
                         {
-                            fn find(w: &gtk::Widget) -> Option<gtk::DropDown> {
-                                if let Some(d) = w.downcast_ref::<gtk::DropDown>() {
-                                    return Some(d.clone());
-                                }
-                                let mut c = w.first_child();
-                                while let Some(x) = c {
-                                    if let Some(d) = find(&x) {
-                                        return Some(d);
-                                    }
-                                    c = x.next_sibling();
-                                }
-                                None
-                            }
-                            if let Some(k) = find(w.upcast_ref())
-                                && let Some(i) = ACCOUNT_TYPES.iter().position(|(_, ty)| *ty == SetupType::Dav(thurn_dav::Kind::Calendars))
-                            {
-                                k.set_selected(i as u32);
+                            if let Some(button) = crate::compose::find_button(w.upcast_ref(), "CalDAV") {
+                                button.emit_clicked();
                             }
                             let w2 = w.clone();
                             let d2 = d.clone();

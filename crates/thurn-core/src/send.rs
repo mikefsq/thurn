@@ -211,12 +211,13 @@ pub async fn transmit_and_file(acct: &Account, paths: &Paths, built: &Built) -> 
 async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Draft) -> Result<String> {
     acct.require_mail()?;
     anyhow::ensure!(acct.name == draft.account, "draft belongs to account {}", draft.account);
-    let built = draft.build()?;
+    let built = crate::sharing::build(paths, draft).await?;
     let route = match transmit(acct, paths, &built).await {
         Ok(route) => route,
         Err(e) if e.downcast_ref::<NotSent>().is_some() => return Err(e),
         Err(e) if not_sent(&e) => return Err(e.context(NotSent)),
         Err(e) => {
+            RECOVERY.lock().unwrap().entry(recovery_key(draft)).or_default().unconfirmed = Some(built.message_id);
             return Err(e.context("Delivery unconfirmed. Check Sent or the outgoing server before sending it again"));
         }
     };
@@ -261,11 +262,16 @@ pub fn postpone(store: &Store, draft: &Draft) -> Result<Option<std::path::PathBu
         anyhow::ensure!(draft.send_at.is_none(), "attachment not found: {}", p.display());
     }
     let built = draft.build_unchecked()?;
-    if draft.send_at.is_some() {
+    crate::sharing::preserve(draft, &built.sent_copy)?;
+    let result = if draft.send_at.is_some() {
         store.save_scheduled(draft, &built)
     } else {
         store.deliver_local(&draft.account, "drafts", &built.sent_copy, store::DRAFT | store::SEEN)
+    };
+    if !draft.shared.is_empty() && !matches!(result, Ok(Some(_))) {
+        crate::sharing::discard_staging(draft, &built.sent_copy);
     }
+    result
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -290,7 +296,7 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
                     Ok(Some(path)) => {
                         if let Ok(raw) = std::fs::read(&path) {
                             let source = crate::store::outbox::saved_source(&recovery.account, &raw);
-                            let earlier = RECOVERY.lock().unwrap().insert(key.clone(), (source, path));
+                            let earlier = RECOVERY.lock().unwrap().entry(key.clone()).or_default().copy.replace((source, path));
                             if let Some(earlier) = earlier {
                                 discard_recovery(acct, paths, store, earlier).await;
                             }
@@ -341,7 +347,7 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
         }.await;
         if let Err(e) = cleanup { message.push_str(&format!(" Previous draft cleanup failed: {e:#}")); }
     }
-    let earlier = RECOVERY.lock().unwrap().remove(&key);
+    let earlier = RECOVERY.lock().unwrap().remove(&key).and_then(|r| r.copy);
     if let Some(earlier) = earlier {
         discard_recovery(acct, paths, store, earlier).await;
     }
@@ -363,9 +369,21 @@ fn keep_locally(paths: &Paths, draft: &Draft, why: anyhow::Error) -> String {
     }
 }
 
-/// Copies kept after a failed send, by [`recovery_key`]: (Drafts source, file).
-static RECOVERY: std::sync::Mutex<std::collections::BTreeMap<String, (DraftSource, PathBuf)>> =
+/// Keep the outgoing Message-ID separate from the locally rebuilt recovery draft.
+#[derive(Default)]
+struct Recovery {
+    copy: Option<(DraftSource, PathBuf)>,
+    unconfirmed: Option<String>,
+}
+
+static RECOVERY: std::sync::Mutex<std::collections::BTreeMap<String, Recovery>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A missing local copy is not evidence of non-delivery. Providers may rewrite
+/// Message-IDs, or the account may not have synchronized its Sent folder yet.
+pub fn unconfirmed_id(draft: &Draft) -> Option<String> {
+    RECOVERY.lock().unwrap().get(&recovery_key(draft))?.unconfirmed.clone()
+}
 
 /// The same composition ([`Draft::compose_id`]) in the same account. Edits
 /// keep the key; another editor with identical headers has its own.
@@ -379,6 +397,7 @@ async fn discard_recovery(acct: &Account, paths: &Paths, store: &mut Store, (sou
     let result = async {
         if !crate::store::outbox::remove_draft(store, acct, paths, &source).await? && path.is_file() {
             std::fs::remove_file(&path)?;
+            crate::sharing::forget(paths, &source);
         }
         Ok::<_, anyhow::Error>(())
     }
@@ -394,6 +413,7 @@ pub fn save_template(store: &Store, draft: &Draft) -> Result<Option<std::path::P
     d.attachments.retain(|p| p.is_file());
     d.send_at = None;
     d.replaces = None;
+    anyhow::ensure!(d.shared.is_empty(), "Remove shared files before saving a template.");
     let built = d.build_unchecked()?;
     store.deliver_local(&d.account, "templates", &built.sent_copy, store::SEEN)
 }

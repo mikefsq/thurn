@@ -53,7 +53,7 @@ pub(super) async fn worker(
                             store.local_move(&local, id, &target)?;
                         }
                         Cmd::Folder(op) => store.local_folder_action(&local, &op)?,
-                        Cmd::Complete(_) | Cmd::FetchBody(_) => {}
+                        Cmd::Complete(_) | Cmd::FetchBody(_) | Cmd::Preview(..) => {}
                         Cmd::Compose { reply, .. } => {
                             let _ = reply.send(Err("Choose an outgoing mail account".into()));
                         }

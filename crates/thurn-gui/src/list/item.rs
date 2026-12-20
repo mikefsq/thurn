@@ -76,7 +76,7 @@ pub(super) fn sort_key(key: &str) -> Option<SortKey> {
     })
 }
 
-pub(super) fn compare(key: SortKey, a: &Item, b: &Item, names: &HashMap<i64, (String, String)>) -> std::cmp::Ordering {
+pub(super) fn compare(key: SortKey, a: &Item, b: &Item, names: &Mailboxes) -> std::cmp::Ordering {
     match key {
         SortKey::Flag => (a.row.flags & store::FLAGGED).cmp(&(b.row.flags & store::FLAGGED)),
         SortKey::Priority => a.row.priority.cmp(&b.row.priority),
@@ -88,8 +88,8 @@ pub(super) fn compare(key: SortKey, a: &Item, b: &Item, names: &HashMap<i64, (St
         SortKey::To => a.row.recipients.to_lowercase().cmp(&b.row.recipients.to_lowercase()),
         SortKey::Size => a.row.size.cmp(&b.row.size),
         SortKey::Tags => a.row.keywords.cmp(&b.row.keywords),
-        SortKey::Account => names.get(&a.row.folder_id).map(|x| x.0.split('/').next()).cmp(&names.get(&b.row.folder_id).map(|x| x.0.split('/').next())),
-        SortKey::Mailbox => names.get(&a.row.folder_id).map(|x| &x.0).cmp(&names.get(&b.row.folder_id).map(|x| &x.0)),
+        SortKey::Account => names.get(&a.row.folder_id).map(|x| &x.account).cmp(&names.get(&b.row.folder_id).map(|x| &x.account)),
+        SortKey::Mailbox => names.get(&a.row.folder_id).map(|x| &x.name).cmp(&names.get(&b.row.folder_id).map(|x| &x.name)),
     }
     .then(b.date.cmp(&a.date))  // Break sort ties by newest message first.
 }
@@ -105,22 +105,22 @@ pub(super) fn item_of(obj: &glib::Object) -> Option<Rc<Item>> {
     obj.downcast_ref::<RowObject>()?.item()
 }
 
-/// Conversation summaries use just the time for today's messages.
+/// Use calendar days in the reader's zone, including across DST and New Year.
 pub fn short_date(ts: i64) -> String {
-    format_short_date(ts, true)
-}
-
-pub(super) fn column_date(ts: i64) -> String {
-    format_short_date(ts, false)
-}
-
-pub(super) fn format_short_date(ts: i64, time_only_today: bool) -> String {
     let Ok(t) = jiff::Timestamp::from_second(ts) else { return String::new() };
     let zone = jiff::tz::TimeZone::system();
     let t = zone.to_datetime(t);
     let today = zone.to_datetime(jiff::Timestamp::now()).date();
-    let format = if time_only_today && t.date() == today { "%H:%M" } else if t.year() == today.year() { "%b %d  %H:%M" } else { "%Y-%m-%d" };
-    t.strftime(format).to_string()
+    t.strftime(date_format(t.date(), today)).to_string()
+}
+
+pub(super) fn date_format(date: jiff::civil::Date, today: jiff::civil::Date) -> &'static str {
+    match today.duration_since(date).as_secs() / 86400 {
+        0 => "%H:%M",
+        1..=6 => "%a  %H:%M",
+        _ if date.year() == today.year() => "%b %d  %H:%M",
+        _ => "%Y-%m-%d",
+    }
 }
 
 pub(super) fn sorter(key: impl Fn(&Item, &Item) -> std::cmp::Ordering + 'static) -> gtk::CustomSorter {

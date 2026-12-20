@@ -2,7 +2,11 @@
 use super::*;
 use thurn_core::{checks, compose::Draft, config::DavKind, send::ComposeAction};
 
-type StorageChange = Box<dyn FnOnce(&Paths) -> anyhow::Result<Option<&'static str>> + Send>;
+type EditStorage = Box<dyn FnOnce(&Paths) -> anyhow::Result<Option<&'static str>> + Send>;
+enum StorageChange {
+    Edit(EditStorage),
+    Import(Box<thurn_core::accounts::PreparedImport>),
+}
 
 pub(super) struct LiveSync {
     current: RefCell<Option<Engine>>,
@@ -171,6 +175,7 @@ impl Gui {
         let cfg = Arc::new(cfg);
         let old = self.cfg.replace(cfg.clone());
         let accounts_changed = old.accounts != cfg.accounts || old.local != cfg.local;
+        if accounts_changed { self.update_workspace(); }
         let workers_changed = (accounts_changed && mail_changed(&old, &cfg))
             || old.filters.scan_incoming() != cfg.filters.scan_incoming();
         if let Some(engine) = self.engine.current.borrow().as_ref() {
@@ -226,11 +231,18 @@ impl Gui {
             *self.list.tags.borrow_mut() = cfg.tags().iter()
                 .map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
         }
-        if old.searches != cfg.searches { self.fill_saved_searches(); }
+        if old.searches != cfg.searches || old.search_folders != cfg.search_folders {
+            self.fill_saved_searches();
+            self.rebuild_sidebar();
+        }
 
         let mailbox_set = accounts_changed && old.mailbox_names().ne(cfg.mailbox_names());
         if accounts_changed && mailbox_styles(&old).ne(mailbox_styles(&cfg)) {
             self.account_style.load_from_string(&folders::account_css(&cfg));
+            self.preview.refresh_account(&cfg);
+            for w in self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+                w.pane().p.refresh_account(&cfg);
+            }
             menus::refresh_accounts(self);
             if mailbox_set {
                 self.rows.cache.replace(Default::default());
@@ -268,7 +280,9 @@ impl Gui {
             || old.calendar.notify_minutes != cfg.calendar.notify_minutes;
         if reminders { self.refresh_reminders(); }
         #[cfg(target_os = "linux")]
-        if !reminders && old.view.tray_events != cfg.view.tray_events { self.tray.refresh_events(self); }
+        if !reminders && (old.view.tray_events != cfg.view.tray_events || old.calendar.private_reminders != cfg.calendar.private_reminders) {
+            self.tray.refresh_events(self);
+        }
 
         let virus = old.filters.virus != cfg.filters.virus;
         let authentication = accounts_changed && old.accounts.iter().any(|a| {
@@ -295,7 +309,15 @@ impl Gui {
             self.set_status("Wait for the current settings change to finish.", true);
             return;
         }
-        self.reload_sync(Some(Box::new(change)));
+        self.reload_sync(Some(StorageChange::Edit(Box::new(change))));
+    }
+
+    pub(super) fn restore_accounts(self: &Rc<Self>, snapshot: thurn_core::accounts::PreparedImport) {
+        if self.engine.applying.get() {
+            return self.set_status("Wait for the current settings change before importing.", true);
+        }
+        self.set_status("Restoring accounts…", false);
+        self.reload_sync(Some(StorageChange::Import(Box::new(snapshot))));
     }
 
     fn reload_sync(self: &Rc<Self>, change: Option<StorageChange>) {
@@ -309,6 +331,8 @@ impl Gui {
         let g = self.clone();
         let mut previous = g.engine.current.take();
         glib::spawn_future_local(async move {
+            let importing = matches!(change, Some(StorageChange::Import(_)));
+            let mut restored = None;
             let storage = change.is_some();
             let mut change = change;
             let mut edit = Ok(None);
@@ -329,7 +353,10 @@ impl Gui {
                         previous.stop();
                     }
                     // Even a rejected edit needs the old configuration running again.
-                    let edit = job.map(|change| change(&paths));
+                    let edit = job.map(|change| match change {
+                        StorageChange::Edit(edit) => edit(&paths).map(|warning| (warning, None)),
+                        StorageChange::Import(snapshot) => snapshot.install(&paths, true).map(|(_, notes)| (None, Some(notes))),
+                    });
                     let start = (|| {
                         let store = Store::open(&paths)?;
                         let cfg = Config::existing(&paths.config_file)?;
@@ -343,7 +370,10 @@ impl Gui {
                 let result = match result {
                     Ok((outcome, start)) => {
                         if let Some(outcome) = outcome {
-                            edit = outcome;
+                            edit = outcome.map(|(warning, notes)| {
+                                restored = notes;
+                                warning
+                            });
                         }
                         start.and_then(|(cfg, engine)| {
                             g.store.refresh_roots(&g.paths)?;
@@ -375,11 +405,15 @@ impl Gui {
             } else if let Err(e) = &edit {
                 g.set_status(&format!("Could not change storage: {e:#}"), true);
             }
+            if importing && let Err(e) = &edit {
+                gtk::AlertDialog::builder().message("Could not import accounts").detail(format!("{e:#}")).build().show(Some(&g.window));
+            }
             let settings = g.windows.settings.borrow().clone();
             if let Some(s) = settings {
                 s.applied(result, edit);
             }
             g.reload_folders();
+            if let Some(notes) = restored { g.import_complete(notes); }
         });
     }
 }
@@ -598,6 +632,58 @@ password="unused"
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&dir.metadata()?.permissions()) & 0o777, 0o700);
         g.window.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn reader_shows_the_stored_account() -> anyhow::Result<()> {
+        let (_app, g, db, first, second) = test_mailboxes()?;
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
+        let raw = b"From: Someone <sender@example.org>\r\nTo: alias@example.org\r\nSubject: Forwarded\r\n\r\nHello";
+        for folder in [first, second] {
+            db.store_body(folder, 200, raw)?;
+        }
+        let one = db.ids_for_uids(first, &[200])?[0];
+        let two = db.ids_for_uids(second, &[200])?[0];
+        g.list.go_to(one);
+        wait(|| g.preview.account.is_mapped() && g.preview.account.text() == "first");
+        crate::msgwin::MessageWindow::open(&g, db.row(one)?.unwrap());
+        let w = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
+        let separate = &w.pane().p.account;
+        wait(|| separate.is_mapped() && separate.text() == "first");
+        g.list.go_to(two);
+        wait(|| g.preview.account.text() == "second");
+        assert!(g.preview.account.has_css_class(&crate::folders::acct_class("second")));
+        assert!(separate.has_css_class(&crate::folders::acct_class("first")));
+        let mut cfg = (*g.cfg()).clone();
+        cfg.accounts[0].display_name = Some("Work & Travel".into());
+        g.refresh_settings(cfg, false);
+        assert_eq!(separate.text(), "Work & Travel");
+        assert_eq!(g.preview.account.text(), "second");
+        w.window.close();
+        wait(|| g.rows.load.borrow().is_none());
+        g.list.go_to(two);
+        wait(|| g.list.selected().is_some_and(|row| row.id == two));
+        g.show_eml(raw.to_vec());
+        let file = g.windows.messages.borrow().last().unwrap().upgrade().unwrap();
+        wait(|| file.pane().p.subject.text() == "Forwarded");
+        assert!(!file.pane().p.account.get_visible());
+        let menu = &file.pane().p.more;
+        menu.popup();
+        let popup = menu.popover().unwrap();
+        let source = crate::local_pim_test::find(popup.upcast_ref(), &|b: &gtk::Button| b.action_name().as_deref() == Some("win.source")).unwrap();
+        assert!(source.is_sensitive());
+        source.emit_clicked();
+        let source = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.title().is_some_and(|t| t.starts_with("Source"))).unwrap();
+        assert_eq!(source.transient_for().as_ref(), Some(&file.window));
+        let view = crate::local_pim_test::find(source.upcast_ref(), &|_: &gtk::TextView| true).unwrap();
+        let buf = view.buffer();
+        assert!(buf.text(&buf.start_iter(), &buf.end_iter(), false).contains("Subject: Forwarded"));
+        assert_eq!(g.list.selected().unwrap().id, two);
+        source.close();
+        file.window.close();
         Ok(())
     }
 
@@ -888,7 +974,7 @@ password="unused"
         let next = deliver(&mut db, second, 202)?;
         wait(|| loaded(403));
         assert!(g.list.contains_id(next));
-        assert_eq!(g.view.get(), View::AllInboxes);
+        assert_eq!(g.view.get(), View::Unified(INBOX));
 
         gio::prelude::ActionGroupExt::activate_action(&app, "show-message", Some(&next.to_variant()));
         wait(|| g.list.selected().is_some_and(|r| r.id == next));

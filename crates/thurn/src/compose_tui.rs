@@ -153,7 +153,7 @@ impl ComposeView {
             self.subject.lines().join(""),
             self.body.lines().join("\n"),
             self.draft.security,
-            (&self.draft.attachments, &self.draft.unresolved, self.draft.send_at)
+            (&self.draft.attachments, &self.draft.shared, &self.draft.unresolved, self.draft.send_at)
         )
     }
 
@@ -422,7 +422,7 @@ impl ComposeView {
                     self.adding = Some(t);
                 }
                 KeyCode::Backspace | KeyCode::Delete => {
-                    if self.draft.attachments.pop().is_none() && self.draft.unresolved.pop().is_none() {
+                    if self.draft.attachments.pop().is_none() && self.draft.unresolved.pop().is_none() && self.draft.shared.pop().is_none() {
                         self.draft.carried.pop();
                     }
                 }
@@ -596,6 +596,7 @@ impl ComposeView {
             names.extend(self.draft.unresolved.iter().map(|p| {
                 format!("{} (missing)", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             }));
+            names.extend(self.draft.shared.iter().map(|f| format!("{} ({})", f.name(), f.link_label())));
             names.extend(self.draft.carried.iter().map(|c| format!("{} ({} KB)", c.name, c.data.len().div_ceil(1024))));
             let shown = if names.is_empty() { "none".to_string() } else { names.join(", ") };
             let hint = if self.focus == Field::Attach { "   Enter: add a file   Backspace: remove the last" } else { "" };

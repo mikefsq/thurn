@@ -2,9 +2,14 @@
 //! settings. Validate edits before writing config.toml and preserve existing comments.
 
 mod archive;
+mod setup;
+pub(super) use setup::install_welcome;
+mod leave;
 mod maildir;
 mod registration;
+mod rules;
 mod sync;
+mod storage;
 
 use registration::OAuthRegistration;
 use crate::{Gui, PRIVACY_URL};
@@ -55,6 +60,8 @@ impl AcctType {
 
 #[derive(Clone, Copy, PartialEq)]
 enum SetupType {
+    Choose,
+    Storage,
     Local,
     Imap,
     Jmap,
@@ -62,15 +69,17 @@ enum SetupType {
     MailPreset(accounts::Preset),
 }
 
-const ACCOUNT_TYPES: [(&str, SetupType); 8] = [
-    ("Generic IMAP", SetupType::Imap),
-    ("Generic JMAP", SetupType::Jmap),
-    ("Local Maildir", SetupType::Local),
-    ("Contacts (CardDAV)", SetupType::Dav(thurn_dav::Kind::Contacts)),
-    ("Calendars (CalDAV)", SetupType::Dav(thurn_dav::Kind::Calendars)),
-    ("Fastmail", SetupType::MailPreset(accounts::Preset::Fastmail)),
+const ACCOUNT_TYPES: [(&str, SetupType); 10] = [
+    ("Choose an account", SetupType::Choose),
     ("Google", SetupType::MailPreset(accounts::Preset::Google)),
     ("Microsoft 365", SetupType::MailPreset(accounts::Preset::Microsoft)),
+    ("Fastmail", SetupType::MailPreset(accounts::Preset::Fastmail)),
+    ("File Storage", SetupType::Storage),
+    ("Local Maildir", SetupType::Local),
+    ("IMAP", SetupType::Imap),
+    ("JMAP", SetupType::Jmap),
+    ("CalDAV", SetupType::Dav(thurn_dav::Kind::Calendars)),
+    ("CardDAV", SetupType::Dav(thurn_dav::Kind::Contacts)),
 ];
 
 const MICROSOFT_SEND_ROUTES: [&str; 2] = ["Graph", "SMTP"];
@@ -149,6 +158,8 @@ struct SigEdit {
 
 #[derive(Default)]
 struct FormData {
+    storage: Option<crate::sharing::Form>,
+    sharing: Option<crate::sharing::RuleForm>,
     values: accounts::AccountSettings,
     appearance: Option<AppearanceForm>,
     registration: Option<OAuthRegistration>,
@@ -163,13 +174,24 @@ struct AppearanceForm {
     hide_menu_bar: gtk::CheckButton,
 }
 
+impl SigEdit {
+    fn changed(&self) -> bool {
+        self.name.text().trim() != self.name0 || self.ed.to_plain().trim_end() != self.text0.trim_end()
+            || self.rich.is_active() != self.html0.is_some()
+            || (self.rich.is_active() && self.ed.to_html() != self.html_loaded)
+    }
+}
+
 pub struct Settings {
+    guard: leave::Guard,
     window: gtk::Window,
     gui: Weak<Gui>,
     list: gtk::ListBox,
     page: gtk::Notebook,
     /// Restore the active tab after saving or switching accounts.
-    tab: std::cell::Cell<u32>,
+    tab: RefCell<Option<glib::GString>>,
+    heading: gtk::Label,
+    remove: gtk::Button,
     status: gtk::Label,
     retry: gtk::Button,
     editors: [gtk::Widget; 3],
@@ -196,6 +218,11 @@ impl Settings {
         }
         let Some(s) = gui.windows.settings.borrow().clone() else { return };
         s.window.present();
+        s.leave(move |s| s.show_rules(new));
+    }
+
+    fn show_rules(self: &Rc<Self>, new: Option<thurn_core::config::Rule>) {
+        let s = self;
         s.rule_draft.replace(new);
         s.fill_list(Some(""));
         for i in 0..s.page.n_pages() {
@@ -205,27 +232,56 @@ impl Settings {
         }
     }
 
+    pub(crate) fn edit_connection(gui: &Rc<Gui>, key: String, storage: bool) {
+        Self::open(gui);
+        let Some(s) = gui.windows.settings.borrow().clone() else { return };
+        let key = if storage { format!("{}{key}", storage::PREFIX) } else { key };
+        if s.account.borrow().as_deref() != Some(&key) {
+            s.leave(move |s| s.fill_list(Some(&key)));
+        }
+    }
+
     pub fn open(gui: &Rc<Gui>) {
         if let Some(existing) = gui.windows.settings.borrow().as_ref() {
             existing.window.present();
             return;
         }
+        Self::create(gui).window.present();
+    }
+
+    fn create(gui: &Rc<Gui>) -> Rc<Self> {
         let window = gtk::Window::builder()
-            .title("Account Settings — thurn")
+            .title("Settings — thurn")
             .default_width(900)
             .default_height(720)
             .build();
         window.set_application(gui.window.application().as_ref());
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);
+        list.set_header_func(|row, previous| {
+            for (class, title) in [
+                ("mail-group", "Mail Accounts"),
+                ("pim-group", "Calendars & Contacts"),
+                ("storage-group", "File Storage"),
+                ("archive-group", "Local Archives"),
+            ] {
+                if row.has_css_class(class) && !previous.is_some_and(|r| r.has_css_class(class)) {
+                    let label = gtk::Label::builder().label(title).margin_top(12).margin_bottom(4)
+                        .xalign(0.).css_classes(["section-title"]).build();
+                    row.set_header(Some(&label));
+                    return;
+                }
+            }
+            row.set_header(gtk::Widget::NONE);
+        });
         let add = gtk::Button::with_label("Add Account…");
         let remove = gtk::Button::with_label("Remove…");
         let left = gtk::Box::new(gtk::Orientation::Vertical, 6);
         left.set_margin_start(8);
         left.set_margin_top(8);
         left.set_margin_bottom(8);
-        left.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).min_content_width(200).build());
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        left.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).min_content_width(200).build());
+        let buttons = gtk::Box::new(gtk::Orientation::Vertical, 4);
         buttons.append(&add);
         buttons.append(&remove);
         left.append(&buttons);
@@ -259,18 +315,26 @@ impl Settings {
         bottom.append(&test);
         bottom.append(&revert);
         bottom.append(&save);
-        let paned = gtk::Paned::builder().start_child(&left).end_child(&page).position(220).resize_start_child(false).shrink_end_child(false).vexpand(true).build();
+        let heading = gtk::Label::builder().xalign(0.0).margin_start(12).margin_end(12).margin_top(8)
+            .ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["heading"]).build();
+        let pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        pane.append(&heading);
+        pane.append(&page);
+        let paned = gtk::Paned::builder().start_child(&left).end_child(&pane).position(235).resize_start_child(false).shrink_start_child(false).shrink_end_child(false).vexpand(true).build();
         let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
         layout.append(&paned);
         layout.append(&bottom);
         window.set_child(Some(&layout));
 
         let s = Rc::new(Settings {
+            guard: Default::default(),
             window: window.clone(),
             gui: Rc::downgrade(gui),
             list,
             page,
-            tab: std::cell::Cell::new(0),
+            tab: RefCell::default(),
+            heading,
+            remove: remove.clone(),
             status,
             retry,
             editors: [paned.upcast(), save.clone().upcast(), revert.clone().upcast()],
@@ -286,6 +350,10 @@ impl Settings {
             after_sign_out: RefCell::new(None),
             archives: Default::default(),
         });
+        let weak = Rc::downgrade(&s);
+        s.page.connect_switch_page(move |_, _, _| {
+            if let Some(s) = weak.upgrade() { s.mark_changes(); }
+        });
         // Migrate legacy identity signatures to the shared signature list.
         if !gui.store.removal_pending().unwrap_or(true) {
             match accounts::migrate_signatures(&s.config_file()) {
@@ -298,7 +366,7 @@ impl Settings {
         s.list.connect_row_selected(move |_, row| {
             let (Some(s), Some(row)) = (w.upgrade(), row) else { return };
             let name = row.widget_name().to_string();
-            s.show_account(&name);
+            s.switch_account(name);
         });
         s.fill_list(None);
         let w = Rc::downgrade(&s);
@@ -329,13 +397,13 @@ impl Settings {
         let w = Rc::downgrade(&s);
         add.connect_clicked(move |_| {
             if let Some(s) = w.upgrade() {
-                s.add_dialog();
+                s.leave(|s| s.add_dialog());
             }
         });
         let w = Rc::downgrade(&s);
         remove.connect_clicked(move |_| {
             if let Some(s) = w.upgrade() {
-                s.remove_dialog();
+                s.leave(|s| s.remove_dialog());
             }
         });
         // Hold the dialog state until the window closes.
@@ -344,11 +412,19 @@ impl Settings {
         let g = Rc::downgrade(gui);
         window.connect_close_request(move |_| {
             if let Some(g) = g.upgrade() {
+                let current = g.windows.settings.borrow().clone();
+                if let Some(s) = current {
+                    if !s.window.get_sensitive() { return glib::Propagation::Stop; }
+                    if s.dirty() {
+                        s.leave(|s| s.close());
+                        return glib::Propagation::Stop;
+                    }
+                }
                 g.windows.settings.replace(None);
             }
             glib::Propagation::Proceed
         });
-        window.present();
+        s
     }
 
     pub fn close(&self) {
@@ -365,80 +441,63 @@ impl Settings {
 
     fn say(&self, text: &str, error: bool) { crate::dialogs::show_status(&self.status, text, error); }
 
+    fn account_row(key: &str, title: &str, detail: &str, icon: Option<gtk::Widget>) -> gtk::ListBoxRow {
+        let row = gtk::ListBoxRow::builder().margin_top(3).margin_bottom(3).build();
+        row.set_widget_name(key);
+        let description = format!("{title} — {detail}");
+        row.set_tooltip_text(Some(&description));
+        row.update_property(&[gtk::accessible::Property::Label(&description)]);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        if let Some(icon) = icon { line.append(&icon); }
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for (label, class) in [(title, "account"), (detail, "dim")] {
+            text.append(&gtk::Label::builder().label(label).xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End).css_classes([class]).build());
+        }
+        line.append(&text);
+        row.set_child(Some(&line));
+        row
+    }
+
     fn fill_list(&self, select: Option<&str>) {
+        self.account.take();
         self.list.remove_all();
         let Some(cfg) = self.on_disk_config() else { return };
-        {
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            row.append(&gtk::Label::builder().label("General").xalign(0.0).css_classes(["account"]).build());
-            row.append(&gtk::Label::builder().label("reading and writing").xalign(0.0).css_classes(["dim"]).build());
-            let r = gtk::ListBoxRow::new();
-            r.set_child(Some(&row));
-            r.set_widget_name("");
-            r.set_margin_top(3);
-            r.set_margin_bottom(6);
-            self.list.append(&r);
-        }
-        for a in &cfg.accounts {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let general = Self::account_row("", "General", "All accounts", None);
+        general.set_margin_bottom(6);
+        self.list.append(&general);
+        for a in cfg.accounts.iter().filter(|a| a.mail_enabled)
+            .chain(cfg.accounts.iter().filter(|a| !a.mail_enabled)) {
             let dot = gtk::Label::new(None);
             dot.set_markup(&format!("<span foreground=\"{}\">●</span>", cfg.account_color(&a.name)));
-            row.append(&dot);
-            let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            text.append(&gtk::Label::builder().label(cfg.account_label(&a.name)).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(32).xalign(0.0).css_classes(["account"]).build());
             let services = if a.mail_enabled { a.server() } else {
                 match (a.dav.as_ref().is_some_and(|d| d.enabled != Some(false)), a.cal.as_ref().is_some_and(|d| d.enabled != Some(false))) {
                     (true, true) => "Contacts and calendars", (true, false) => "Contacts", (false, true) => "Calendars", _ => "Mail disabled",
                 }.into()
             };
-            text.append(&gtk::Label::builder().label(services).xalign(0.0).css_classes(["dim"]).build());
-            row.append(&text);
-            let r = gtk::ListBoxRow::new();
-            r.set_child(Some(&row));
-            r.set_widget_name(&a.name);
-            r.set_margin_top(3);
-            r.set_margin_bottom(3);
-            self.list.append(&r);
-        }
-        for d in &cfg.dav {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            row.append(&gtk::Image::from_icon_name(if d.kind == thurn_core::config::DavKind::Carddav { "x-office-address-book-symbolic" } else { "x-office-calendar-symbolic" }));
-            let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            text.append(&gtk::Label::builder().label(cfg.account_label(&d.name)).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(32).xalign(0.0).css_classes(["account"]).build());
-            text.append(&gtk::Label::builder().label(d.kind.label()).xalign(0.0).css_classes(["dim"]).build());
-            row.append(&text);
-            let r = gtk::ListBoxRow::new();
-            r.set_child(Some(&row));
-            r.set_widget_name(&d.name);
-            r.set_margin_top(3);
-            r.set_margin_bottom(3);
-            self.list.append(&r);
-        }
-        for mailbox in &cfg.local {
-            let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            text.append(&gtk::Label::builder().label(cfg.account_label(&mailbox.name)).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(32).xalign(0.0).css_classes(["account"]).build());
-            text.append(&gtk::Label::builder().label("Local Maildir").xalign(0.0).css_classes(["dim"]).build());
-            let row = gtk::ListBoxRow::new();
-            row.set_widget_name(&mailbox.name);
-            row.set_child(Some(&text));
+            let row = Self::account_row(&a.name, cfg.account_label(&a.name), &services, Some(dot.upcast()));
+            row.add_css_class(if a.mail_enabled { "mail-group" } else { "pim-group" });
             self.list.append(&row);
         }
-        // General occupies row zero, before the account rows.
-        let i = match select {
-            Some("") => 0,
-            Some(n) => cfg
-                .accounts
-                .iter()
-                .position(|a| a.name == n)
-                .map(|p| p + 1)
-                .or_else(|| cfg.dav.iter().position(|d| d.name == n).map(|p| p + 1 + cfg.accounts.len()))
-                .or_else(|| cfg.local.iter().position(|l| l.name == n).map(|p| p + 1 + cfg.accounts.len() + cfg.dav.len()))
-                .unwrap_or(0),
-            None => 1.min(cfg.accounts.len() + cfg.dav.len() + cfg.local.len()),
-        };
-        if let Some(r) = self.list.row_at_index(i as i32) {
-            self.list.select_row(Some(&r));
+        for d in &cfg.dav {
+            let icon = gtk::Image::from_icon_name(if d.kind == thurn_core::config::DavKind::Carddav {
+                "x-office-address-book-symbolic"
+            } else { "x-office-calendar-symbolic" });
+            let row = Self::account_row(&d.name, cfg.account_label(&d.name), d.kind.label(), Some(icon.upcast()));
+            row.add_css_class("pim-group");
+            self.list.append(&row);
         }
+        self.storage_rows();
+        for mailbox in &cfg.local {
+            let row = Self::account_row(&mailbox.name, cfg.account_label(&mailbox.name), "Local Maildir", None);
+            row.add_css_class("archive-group");
+            self.list.append(&row);
+        }
+        let selected = match select {
+            Some(key) => (0..).map_while(|i| self.list.row_at_index(i)).find(|r| r.widget_name() == key),
+            None => self.list.row_at_index(1),
+        };
+        self.list.select_row(selected.or_else(|| self.list.row_at_index(0)).as_ref());
     }
 
     fn tab(&self, title: &str) -> gtk::Box {
@@ -475,7 +534,18 @@ impl Settings {
     }
 
     fn account_id_row(grid: &gtk::Grid, row: i32, key: &str) {
-        Self::account_detail(grid, row, "Account ID", &thurn_core::config::account_id(key).to_string());
+        let id = gtk::Label::builder().label(thurn_core::config::account_id(key).to_string())
+            .selectable(true).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).max_width_chars(28).build();
+        grid.attach(&gtk::Expander::builder().label("Account ID").child(&id).build(), 1, row, 1, 1);
+    }
+
+    fn maildir_path(grid: &gtk::Grid, row: i32, path: &std::path::Path) -> gtk::Label {
+        let label = Self::account_detail(grid, row, "Active path", &path.to_string_lossy());
+        let copy = gtk::Button::builder().label("Copy Path").halign(gtk::Align::Start).build();
+        let text = label.clone();
+        copy.connect_clicked(move |b| b.clipboard().set_text(&text.text()));
+        grid.attach(&copy, 1, row + 1, 1, 1);
+        label
     }
 
     /// Bind the row to its config path. An empty account selects global settings.
@@ -665,6 +735,13 @@ impl Settings {
         reset.connect_clicked(move |_| size.set_value(theme::font_points().into()));
         row.append(&reset);
         grid.attach(&row, 1, 0, 1, 1);
+        let sample = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let preview = sample.clone();
+        let update = move |p: &gtk::SpinButton| preview.set_markup(&format!(
+            "<span size=\"{}\">Inbox · Tomorrow at 9 am</span>", p.value_as_int() * gtk::pango::SCALE));
+        update(&points);
+        points.connect_value_changed(update);
+        grid.attach(&sample, 1, 3, 1, 1);
 
         #[cfg(target_os = "macos")]
         let hide_menu_bar = {
@@ -706,9 +783,16 @@ impl Settings {
         changed
     }
 
-    fn show_account(self: &Rc<Self>, name: &str) {
+    fn restore_tab(&self) {
+        let tab = self.tab.borrow();
+        let page = (0..self.page.n_pages()).find(|&i|
+            self.page.nth_page(Some(i)).and_then(|p| self.page.tab_label_text(&p)) == *tab);
+        self.page.set_current_page(Some(page.unwrap_or(0)));
+    }
+
+    fn build_account(self: &Rc<Self>, name: &str) {
         if self.page.n_pages() > 0 {
-            self.tab.set(self.page.current_page().unwrap_or(0));
+            self.tab.replace(self.page.nth_page(self.page.current_page()).and_then(|p| self.page.tab_label_text(&p)));
         }
         while self.page.n_pages() > 0 {
             self.page.remove_page(None);
@@ -717,6 +801,13 @@ impl Settings {
         self.sync_form.borrow_mut().take();
         *self.sig_edit.borrow_mut() = None;
         *self.account.borrow_mut() = Some(name.to_string());
+        self.remove.set_visible(!name.is_empty());
+        self.test.set_visible(false);
+        if let Some(id) = name.strip_prefix(storage::PREFIX) {
+            self.data.replace(FormData::default());
+            self.storage_tab(id);
+            return;
+        }
         let Some(cfg) = self.on_disk_config() else { return };
         let values = match accounts::AccountSettings::read(&self.config_file(), name) {
             Ok(values) => values,
@@ -731,19 +822,20 @@ impl Settings {
         }
         self.data.replace(data);
         let local = cfg.local.iter().find(|l| l.name == name);
-        self.test.set_visible(local.is_none());
+        self.test.set_visible(!name.is_empty() && local.is_none());
         if let Some(local) = local {
             let tab = self.tab("Account");
             let grid = self.section(&tab, "Local Maildir");
             self.field(&grid, 0, name, "Display name", &["display_name"], Kind::Text, "");
-            Self::account_id_row(&grid, 1, name);
-            Self::account_detail(&grid, 2, "Maildir", &local.path.to_string_lossy());
+            Self::maildir_path(&grid, 1, &local.path);
+            Self::account_id_row(&grid, 3, name);
+            Self::account_detail(&grid, 4, "", "This archive uses the files in this folder. Changes to messages affect those files.");
             self.page.set_current_page(Some(0));
             self.say("", false);
             return;
         }
         if name.is_empty() {
-            let t = self.tab("Reading and Writing");
+            let t = self.tab("Appearance & Reading");
             self.appearance_section(&t);
             let g = self.section(&t, "Reading");
             #[cfg(not(feature = "blitz"))]
@@ -751,11 +843,29 @@ impl Settings {
             #[cfg(feature = "blitz")]
             self.field(&g, 0, "", "HTML mail opens as", &["view", "default"], Kind::Choice(&["clean", "original", "text"]), "Clean uses your desktop theme. Original uses the sender’s layout. Text uses the plain text part when available.");
             self.field(&g, 1, "", "Mark as read after (seconds)", &["view", "mark_read_seconds"],
-                Kind::Seconds(cfg.view.mark_read_seconds), "Use 0 to mark messages as read immediately.");
+                Kind::Seconds(cfg.view.mark_read_seconds), "The timer starts when the message appears. Use 0 for immediate marking.");
             self.field(&g, 2, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
             self.field(&g, 3, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
             self.field(&g, 4, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
-            self.field(&g, 5, "", "New mail", &["view", "notify"], Kind::CheckOn, "notify");
+            Self::account_detail(&g, 5, "", "The read timer starts when the message appears. Set it to 0 to mark it read immediately.");
+            let t = self.tab("Writing");
+            let g = self.section(&t, "Writing");
+            self.field(&g, 0, "", "New messages in", &["compose", "format"], Kind::Choice(&["plain", "rich"]), "Default format for new messages");
+            self.field(&g, 1, "", "Replies and forwards in", &["compose", "reply_format"], Kind::LabeledChoice(&["original", "plain", "rich"], &["same as original", "plain", "rich"]), "You can change the format while composing.");
+            self.field(&g, 2, "", "Reply position", &["compose", "reply_below_selection"], Kind::Check, "Reply below selected text");
+            self.field(&g, 3, "", "Spelling", &["compose", "spell"], Kind::Text, "Use a language code such as en_US, or off to disable. Defaults to your language.");
+            self.field(&g, 4, "", "Privacy", &["compose", "user_agent"], Kind::CheckOn, "Identify Thurn in the User-Agent header of outgoing mail");
+            let formats = g.child_at(1, 0).and_downcast::<gtk::DropDown>().unwrap();
+            let example = Self::account_detail(&g, 5, "Example", "");
+            let update = move |mode: &gtk::DropDown| {
+                if mode.selected() == 1 { example.set_markup("Meet at <b>10 am</b> in <i>Room 2</i>."); }
+                else { example.set_text("Meet at 10 am in Room 2."); }
+            };
+            update(&formats);
+            formats.connect_selected_notify(update);
+            let t = self.tab(if cfg!(target_os = "linux") { "Notifications & Background" } else { "Notifications" });
+            let g = self.section(&t, "Notifications");
+            self.field(&g, 5, "", "New mail", &["view", "notify"], Kind::CheckOn, "Show desktop notifications");
             #[cfg(all(unix, not(target_os = "macos")))]
             self.field(&g, 6, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
             #[cfg(target_os = "linux")]
@@ -765,6 +875,7 @@ impl Settings {
                 self.field(&g, 1, "", "", &["view", "start_at_login"], Kind::Check, "Start Thurn at login");
                 self.field(&g, 2, "", "", &["view", "start_hidden"], Kind::Check, "Start with windows hidden at login");
                 self.field(&g, 3, "", "", &["view", "tray_events"], Kind::Check, "Show upcoming events in the tray menu");
+                Self::account_detail(&g, 4, "", "Reopen Mail from the tray or launch Thurn again. Choose Quit to stop background sync.");
                 let check = |row| g.child_at(1, row).unwrap().downcast::<gtk::CheckButton>().unwrap();
                 let (background, login, hidden, events) = (check(0), check(1), check(2), check(3));
                 let update = move |on: bool, login: &gtk::CheckButton| {
@@ -779,6 +890,22 @@ impl Settings {
                 let b = background.downgrade();
                 login.connect_toggled(move |l| update(b.upgrade().is_some_and(|b| b.is_active()), l));
             }
+            let t = self.tab("Calendar");
+            let g = self.section(&t, "Calendar");
+            self.field(&g, 0, "", "Time zones", &["calendar", "timezone_support"], Kind::Check, "Show the time zone selector");
+            self.field(&g, 1, "", "Week starts", &["calendar", "week_start"], Kind::Choice(&["monday", "sunday"]), "");
+            self.field(&g, 10, "", "Times", &["calendar", "time_format"], Kind::Choice(&["24h", "12h"]), "24h: 14:30 · 12h: 2:30 PM");
+            self.field(&g, 2, "", "Working day from", &["calendar", "day_start"], Kind::Port, "hour, e.g. 8");
+            self.field(&g, 3, "", "Working day until", &["calendar", "day_end"], Kind::Port, "hour, e.g. 18");
+            self.field(&g, 4, "", "New events in", &["calendar", "default_calendar"], Kind::Text, "Calendar name (default: first calendar)");
+            self.field(&g, 5, "", "New events last", &["calendar", "default_minutes"], Kind::Port, "minutes (default 60)");
+            self.field(&g, 6, "", "New event reminder", &["calendar", "default_alert"], Kind::Port, "minutes before (empty: no alert)");
+            self.field(&g, 7, "", "Alerts", &["calendar", "reminders"], Kind::CheckOn, "as desktop notifications");
+            self.field(&g, 12, "", "Privacy", &["calendar", "private_reminders"], Kind::Check, "Hide event titles and locations in notifications and the tray");
+            self.field(&g, 11, "", "Default alert", &["calendar", "notify_minutes"], Kind::Port, "Minutes before event (blank to disable)");
+            self.field(&g, 8, "", "Sync every", &["calendar", "sync_minutes"], Kind::Port, "minutes (default 15)");
+            self.field(&g, 9, "", "Invitation mail", &["calendar", "auto_apply"], Kind::Check, "apply changes from confirmed senders automatically");
+            let t = self.tab("Privacy & Security");
             let g = self.section(&t, "Mail filters");
             self.field(&g, 0, "", "ClamAV mode", &["filters", "virus"],
                 Kind::LabeledChoice(&["auto", "daemon", "console", "off"], &["Automatic", "Daemon", "Console", "Disabled"]),
@@ -797,23 +924,6 @@ impl Settings {
             update(&mode);
             mode.connect_selected_notify(update);
             self.field(&g, 3, "", "Bogofilter spam filtering", &["filters", "spam"], Kind::FilterToggle, "Check messages for spam");
-            let g = self.section(&t, "Writing");
-            self.field(&g, 0, "", "New messages in", &["compose", "format"], Kind::Choice(&["plain", "rich"]), "Replies use the original message format");
-            self.field(&g, 1, "", "Spelling", &["compose", "spell"], Kind::Text, "Use a language code such as en_US, or off to disable. Defaults to your language.");
-            self.field(&g, 2, "", "Privacy", &["compose", "user_agent"], Kind::CheckOn, "Identify Thurn in the User-Agent header of outgoing mail");
-            let g = self.section(&t, "Calendar");
-            self.field(&g, 0, "", "Time zones", &["calendar", "timezone_support"], Kind::Check, "Show the time zone selector");
-            self.field(&g, 1, "", "Week starts", &["calendar", "week_start"], Kind::Choice(&["monday", "sunday"]), "");
-            self.field(&g, 10, "", "Times", &["calendar", "time_format"], Kind::Choice(&["24h", "12h"]), "24h: 14:30 · 12h: 2:30 PM");
-            self.field(&g, 2, "", "Working day from", &["calendar", "day_start"], Kind::Port, "hour, e.g. 8");
-            self.field(&g, 3, "", "Working day until", &["calendar", "day_end"], Kind::Port, "hour, e.g. 18");
-            self.field(&g, 4, "", "New events in", &["calendar", "default_calendar"], Kind::Text, "Calendar name (default: first calendar)");
-            self.field(&g, 5, "", "New events last", &["calendar", "default_minutes"], Kind::Port, "minutes (default 60)");
-            self.field(&g, 6, "", "New event reminder", &["calendar", "default_alert"], Kind::Port, "minutes before (empty: no alert)");
-            self.field(&g, 7, "", "Alerts", &["calendar", "reminders"], Kind::CheckOn, "as desktop notifications");
-            self.field(&g, 11, "", "Default alert", &["calendar", "notify_minutes"], Kind::Port, "Minutes before event (blank to disable)");
-            self.field(&g, 8, "", "Sync every", &["calendar", "sync_minutes"], Kind::Port, "minutes (default 15)");
-            self.field(&g, 9, "", "Invitation mail", &["calendar", "auto_apply"], Kind::Check, "apply changes from confirmed senders automatically");
             let g = self.section(&t, "Log file");
             self.field(&g, 0, "", "Detail", &["logging", "level"], Kind::Choice(&["info", "debug", "trace", "warn", "error"]), "Log level for thurn.log. Use debug or trace for troubleshooting.");
             self.field(&g, 1, "", "Personal details", &["logging", "redact"], Kind::CheckOn, "Hide sender names, address, subjects in logs.");
@@ -858,8 +968,7 @@ impl Settings {
             }
             self.signatures_tab(&cfg);
             self.rules_tab(&cfg);
-            let keep = self.tab.get();
-            self.page.set_current_page(Some(keep.min(self.page.n_pages().saturating_sub(1))));
+            self.restore_tab();
             self.say("", false);
             return;
         }
@@ -875,7 +984,6 @@ impl Settings {
         let google_password = kind == AcctType::Gmail && matches!(acct.auth, thurn_core::config::Auth::Password { .. });
         Self::account_detail(&g, 1, "Type", kind.label());
         self.field(&g, 2, name, "Color", &["color"], Kind::Color, &cfg.account_color(name));
-        self.field(&g, 3, name, "Trusted server", &["trusted_auth"], Kind::Text, "automatic for Fastmail, Microsoft 365, Gmail; others only if the server strips incoming results");
         if acct.mail_archived {
             Self::account_detail(&g, 4, "Mail", "Archived locally. Add a new account to sync mail again.");
         } else {
@@ -903,29 +1011,13 @@ impl Settings {
             g.attach(&row, 1, 6, 1, 1);
         }
 
-        let storage = self.section(&t, "Local storage");
-        Self::account_id_row(&storage, 0, name);
         if !acct.mail_archived && let Some(gui) = self.gui.upgrade() {
-            // Display the active path until the move has completed.
-            let default = gui.paths.mail();
-            let configured = acct.mail_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                .map(thurn_core::expand_home).unwrap_or_else(|| default.clone());
-            let own = acct.maildir_leaf();
-            let active = gui.cfg().accounts.iter().any(|a| a.name == name);
-            let current = if active { gui.store.root(name) } else { configured.clone() };
-            self.maildir_name_row(&storage, name, current.join(&own), active && current == configured);
-            if current != configured {
-                Self::account_detail(&storage, 3, "New location", &configured.join(&own).to_string_lossy());
-            }
-            self.field(&storage, 4, name, "Parent folder", &["mail_dir"], Kind::Dir, &format!("Default: {}", default.display()));
-            let hint = gtk::Label::builder().label("Saving a new parent folder moves this account’s mail. Large moves can take a while.")
-                .xalign(0.0).wrap(true).max_width_chars(60).css_classes(["dim", "caption"]).build();
-            storage.attach(&hint, 1, 5, 1, 1);
-            if acct.mail_enabled {
-                self.archive_row(&storage, name, active && current == configured);
+            let grid = self.section(&t, "File Sharing");
+            match thurn_core::sharing::Accounts::load(&gui.paths) {
+                Ok(a) => self.sharing_controls(&a, name, &grid),
+                Err(e) => grid.attach(&gtk::Label::new(Some(&format!("{e:#}"))),0,0,1,1),
             }
         }
-
         let t = self.tab("Servers");
         if kind == AcctType::Microsoft {
             let g = self.section(&t, "Mail protocols");
@@ -1088,6 +1180,7 @@ impl Settings {
         let (w, n2) = (Rc::downgrade(self), name.to_string());
         plus.connect_clicked(move |_| {
             if let Some(s) = w.upgrade() {
+                if s.dirty() { return s.say("Save or revert your changes before adding an identity.", true); }
                 s.add_identity_dialog(&n2);
             }
         });
@@ -1100,6 +1193,7 @@ impl Settings {
             if count < 2 {
                 return s.say("an account needs at least one identity", true);
             }
+            if s.dirty() { return s.say("Save or revert your changes before removing an identity.", true); }
             match accounts::remove_identity(&s.config_file(), &n2, i) {
                 Ok(_) => {
                     s.show_account(&n2);
@@ -1140,7 +1234,7 @@ impl Settings {
             self.field(&g, i as i32, name, label, &["folders", role], Kind::Folder, &now(role));
         }
 
-        let t = self.tab("Address Book");
+        let t = self.tab("Services");
         let microsoft = kind == AcctType::Microsoft;
         if google_password {
             Self::account_detail(&self.section(&t, "Google contacts"), 0, "Contacts", "Use Google sign-in on the Servers tab to sync contacts.");
@@ -1168,7 +1262,6 @@ impl Settings {
             self.field(&g, 5, name, "Allowed origins", &["dav", "allowed_origins"], Kind::List, "Additional trusted origins, comma separated");
         }
 
-        let t = self.tab("Calendar");
         let g = self.section(&t, if acct.jmap_calendars() { "JMAP calendars (experimental)" } else if microsoft { "Microsoft 365 calendars" } else { "Calendars on the server (CalDAV)" });
         if google_password {
             Self::account_detail(&g, 0, "Calendars", "Use Google sign-in on the Servers tab to sync calendars.");
@@ -1201,6 +1294,48 @@ impl Settings {
             self.sync_form.replace(Some(sync::SyncForm::new(self, &acct)));
         }
 
+        let t = self.tab("Advanced");
+        let trust = self.section(&t, "Sender authentication");
+        self.field(&trust, 0, name, "Trusted server", &["trusted_auth"], Kind::Text, "Automatic for Fastmail, Microsoft 365 and Gmail");
+        Self::account_detail(&trust, 1, "", "Only trust a server that removes incoming authentication results for its own name.");
+        let storage = self.section(&t, "Local storage");
+        Self::account_id_row(&storage, 8, name);
+        if !acct.mail_archived && let Some(gui) = self.gui.upgrade() {
+            // Display the active path until the move has completed.
+            let default = gui.paths.mail();
+            let configured = acct.mail_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                .map(thurn_core::expand_home).unwrap_or_else(|| default.clone());
+            let own = acct.maildir_leaf();
+            let active = gui.cfg().accounts.iter().any(|a| a.name == name);
+            let current = if active { gui.store.root(name) } else { configured.clone() };
+            let path = self.maildir_name_row(&storage, name, current.join(&own), active && current == configured);
+            if current != configured {
+                Self::account_detail(&storage, 3, "Pending location", &configured.join(&own).to_string_lossy());
+            }
+            self.field(&storage, 4, name, "Parent folder", &["mail_dir"], Kind::Dir, &format!("Default: {}", default.display()));
+            let parent = storage.child_at(1, 4).unwrap().first_child().and_downcast::<gtk::Entry>().unwrap();
+            let hint = Self::account_detail(&storage, 5, "", "");
+            let update = move |entry: &gtk::Entry, path: &gtk::Label| {
+                let text = entry.text();
+                let parent = if text.trim().is_empty() { default.clone() } else { thurn_core::expand_home(text.trim()) };
+                let current = std::path::PathBuf::from(path.text().as_str());
+                let target = parent.join(current.file_name().unwrap_or_default());
+                if target == current {
+                    hint.set_text("Changing the parent folder moves this account’s mail when you save.");
+                } else {
+                    hint.set_text(&format!("Save moves this account’s mail to {}. Large moves can take a while.", target.display()));
+                }
+            };
+            update(&parent, &path);
+            let (weak, change) = (path.downgrade(), update.clone());
+            parent.connect_changed(move |e| { if let Some(p) = weak.upgrade() { change(e, &p); } });
+            let weak = parent.downgrade();
+            path.connect_label_notify(move |p| { if let Some(e) = weak.upgrade() { update(&e, p); } });
+            if acct.mail_enabled {
+                self.archive_row(&storage, name, active && current == configured);
+            }
+        }
+
         // Expose unrepresented config keys in the advanced settings.
         let shown: Vec<Vec<String>> = self.fields.borrow().iter().map(|f| f.path.clone()).collect();
         let rest: Vec<(Vec<String>, Kind)> = self.data.borrow().values.leaves()
@@ -1222,7 +1357,6 @@ impl Settings {
             })
             .collect();
         if !rest.is_empty() {
-            let t = self.tab("Other");
             let g = self.section(&t, "Other settings in config.toml");
             for (i, (p, kind)) in rest.iter().enumerate() {
                 let refs: Vec<&str> = p.iter().map(String::as_str).collect();
@@ -1230,11 +1364,17 @@ impl Settings {
                 self.field(&g, i as i32, name, &label, &refs, *kind, "");
             }
         }
-        self.page.set_current_page(Some(self.tab.get().min(self.page.n_pages().saturating_sub(1))));
+        self.restore_tab();
         self.say("", false);
     }
 
     fn save(self: &Rc<Self>) {
+        if self.data.borrow().storage.is_some() { return self.storage_action(false); }
+        if self.rule_dirty() {
+            let button = self.guard.rule_save.borrow().clone();
+            if let Some(button) = button { button.emit_clicked(); }
+            if self.rule_dirty() { return; }
+        }
         let Some(name) = self.account.borrow().clone() else { return };
         let mut edits = match self.sync_form.borrow().as_ref().map(sync::SyncForm::edits).transpose() {
             Ok(edits) => edits.unwrap_or_default(),
@@ -1246,6 +1386,7 @@ impl Settings {
             return self.say(&e.to_string(), true);
         }
         let mut credential_changed = self.data.borrow().registration.as_ref().is_some_and(OAuthRegistration::changed);
+        let mut passwords = Vec::new();
         // Save an explicit calendar password before replacing a legacy shared DAV entry.
         self.fields.borrow_mut().sort_by_key(|f| f.path != ["cal", "password"]);
         for f in self.fields.borrow().iter() {
@@ -1284,9 +1425,9 @@ impl Settings {
                     } else {
                         match f.kind {
                             Kind::Port => match t.parse::<i64>() {
-                                Ok(n) => Some(Value::Int(n)),
-                                Err(_) => {
-                                    self.say(&format!("{}: not a port number", f.path.join(".")), true);
+                                Ok(n @ 1..=65535) => Some(Value::Int(n)),
+                                _ => {
+                                    self.say(&format!("{} · Enter a port between 1 and 65535.", f.label), true);
                                     return;
                                 }
                             },
@@ -1350,14 +1491,9 @@ impl Settings {
                     } else {
                         // Verify the keyring copy by reading it back before removing the config value.
                         let kind = secret_kind(&f.path.iter().map(String::as_str).collect::<Vec<_>>());
-                        let kept = thurn_core::accounts::store_password(&self.config_file(), &name, kind, &t).and_then(|()| {
-                            anyhow::ensure!(thurn_core::secrets::get(kind, &name).as_deref() == Some(t.as_str()), "Password verification failed in the keyring");
-                            Ok(())
-                        });
-                        match kept {
-                            Ok(()) => { credential_changed = true; f.original.is_some().then_some(Value::Remove) },
-                            Err(e) => return self.say(&format!("Could not save {} securely: {e:#}", f.label), true),
-                        }
+                        passwords.push((kind, t));
+                        credential_changed = true;
+                        f.original.is_some().then_some(Value::Remove)
                     }
                 }
                 Kind::Check => {
@@ -1392,6 +1528,8 @@ impl Settings {
                 edits.push((f.path.clone(), v));
             }
         }
+        let sharing = self.data.borrow().sharing.as_ref().and_then(|form| form.change());
+        let Some(gui) = self.gui.upgrade() else { return };
         let other_saved = if name.is_empty() {
             match self.save_signature() {
                 Ok(saved) => saved,
@@ -1401,7 +1539,11 @@ impl Settings {
             false
         };
         if edits.is_empty() {
-            let other_saved = self.save_appearance() || other_saved;
+            if (sharing.is_some() || !passwords.is_empty())
+                && let Err(e) = accounts::update_settings(&gui.paths, &name, &[], sharing.as_ref(), &passwords) {
+                return self.say(&format!("Not saved: {e:#}"), true);
+            }
+            let other_saved = self.save_appearance() || other_saved || sharing.is_some();
             if credential_changed {
                 self.fill_list(Some(&name));
                 self.reconnect();
@@ -1410,6 +1552,8 @@ impl Settings {
             } else {
                 self.say("nothing changed", false);
             }
+            if !credential_changed { self.show_account(&name); }
+            self.finish_save();
             return;
         }
         if let Some((_, value)) = edits.iter().find(|(path, _)| path == &["mail_dir"]) {
@@ -1419,22 +1563,24 @@ impl Settings {
                     Value::Str(path) => thurn_core::expand_home(path),
                     _ => g.paths.mail(),
                 };
+                self.guard.saving_location.set(true);
                 g.change_storage(move |paths| {
                     thurn_core::store::Store::check_maildir_parent(paths, &name, &parent)?;
                     let refs: Vec<(Vec<&str>, Value)> = edits.iter().map(|(p, v)| (p.iter().map(String::as_str).collect(), v.clone())).collect();
-                    accounts::update(&paths.config_file, &name, &refs).map(|_| None)
+                    accounts::update_settings(paths, &name, &refs, sharing.as_ref(), &passwords).map(|_| None)
                 });
             }
             return;
         }
         let refs: Vec<(Vec<&str>, Value)> = edits.iter().map(|(p, v)| (p.iter().map(String::as_str).collect(), v.clone())).collect();
-        match accounts::update(&self.config_file(), &name, &refs) {
+        match accounts::update_settings(&gui.paths, &name, &refs, sharing.as_ref(), &passwords) {
             Ok(cfg) => {
                 self.save_appearance();
                 self.fill_list(Some(&name));
                 self.archives.clear();
                 self.say("Settings applied.", false);
                 if let Some(g) = self.gui.upgrade() { g.apply_settings(cfg, credential_changed); }
+                self.finish_save();
             }
             Err(e) => self.say(&format!("Not saved: {e:#}"), true),
         }
@@ -1454,12 +1600,27 @@ impl Settings {
             row.set_margin_end(8);
             row.set_margin_top(4);
             row.set_margin_bottom(4);
-            let name = gtk::Label::builder().label(&r.name).xalign(0.0).build();
+            let name = gtk::Label::builder().label(&r.name).xalign(0.0).max_width_chars(20)
+                .ellipsize(gtk::pango::EllipsizeMode::End).build();
+            row.append(&gtk::Label::builder().label(if r.enabled() { "On" } else { "Off" }).width_chars(3).build());
+            let summary = rules::describe(cfg, r);
+            row.set_tooltip_text(Some(&format!("{} · {summary}", r.name)));
+            if let Some(key) = &r.tag && let Some(tag) = cfg.tags.iter()
+                .find(|t| t.name.eq_ignore_ascii_case(key) || t.keyword() == *key)
+                && let Ok(color) = gtk::gdk::RGBA::parse(&tag.color) {
+                let swatch = gtk::DrawingArea::builder().content_width(12).content_height(12).valign(gtk::Align::Center).build();
+                swatch.set_draw_func(move |_, cr, w, h| {
+                    cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), 1.0);
+                    cr.arc(w as f64 / 2., h as f64 / 2., 5., 0., std::f64::consts::TAU);
+                    let _ = cr.fill();
+                });
+                row.append(&swatch);
+            }
             if !r.enabled() {
                 name.add_css_class("dim");
             }
             row.append(&name);
-            row.append(&gtk::Label::builder().label(format!("{} → {}", r.when, r.actions())).xalign(0.0).hexpand(true).width_chars(10).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["dim"]).build());
+            row.append(&gtk::Label::builder().label(&summary).xalign(0.0).hexpand(true).width_chars(10).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["dim"]).build());
             list.append(&row);
         }
         pane.append(&gtk::ScrolledWindow::builder().child(&list).min_content_height(110).max_content_height(180).propagate_natural_height(true).build());
@@ -1480,6 +1641,7 @@ impl Settings {
         let weak = Rc::downgrade(self);
         examples.connect_clicked(move |_| {
             let Some(s) = weak.upgrade() else { return };
+            if s.dirty() { return s.say("Save or revert your changes before adding examples.", true); }
             match accounts::add_rule_examples(&s.config_file()) {
                 Ok(Some(first)) => {
                     s.reload_config();
@@ -1492,12 +1654,15 @@ impl Settings {
             }
         });
         bar.append(&examples);
-        let run = gtk::Button::with_label("Run Now on Inboxes");
-        run.set_tooltip_text(Some("Apply the selected rule to all inbox messages"));
+        let duplicate = gtk::Button::with_label("Duplicate");
+        bar.append(&duplicate);
+        let run = gtk::Button::with_label("Run on Existing Mail…");
+        run.set_tooltip_text(Some("Review matching inbox messages before applying this rule"));
         run.set_margin_start(12);
         bar.append(&run);
-        pane.append(&bar);
-
+        pane.append(&crate::adaptive::toolbar(&bar, &[(&examples, ""), (&duplicate, ""), (&run, "")]));
+        pane.append(&gtk::Label::builder().label("Rules run from top to bottom. Moving a message or stopping processing skips later rules. Examples start turned off.")
+            .xalign(0.0).wrap(true).max_width_chars(60).css_classes(["dim"]).build());
         let g = gtk::Grid::builder().row_spacing(6).column_spacing(10).build();
         let name = gtk::Entry::builder().placeholder_text("Name").hexpand(true).build();
         let enabled = gtk::CheckButton::with_label("On");
@@ -1505,9 +1670,17 @@ impl Settings {
         let refs: Vec<&str> = std::iter::once("every account").chain(cfg.accounts.iter().map(|a| a.label())).collect();
         let account = gtk::DropDown::from_strings(&refs);
         let when = gtk::Entry::builder().placeholder_text("from:github.com subject:\"[thurn]\"   (the search language)").hexpand(true).build();
-        let try_btn = gtk::Button::with_label("Try");
+        let try_btn = gtk::Button::with_label("Test");
         try_btn.set_tooltip_text(Some("Count matching inbox messages"));
-        let tried = gtk::Label::builder().xalign(0.0).css_classes(["dim"]).build();
+        let tried = rules::Check::default();
+        tried.note.set_xalign(0.);
+        tried.note.set_wrap(true);
+        tried.note.set_max_width_chars(46);
+        tried.note.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        let check = tried.clone();
+        when.connect_changed(move |_| check.clear());
+        let check = tried.clone();
+        account.connect_selected_notify(move |_| check.clear());
         let mark_read = gtk::CheckButton::with_label("Mark read");
         let flag = gtk::CheckButton::with_label("Flag");
         let tags: Vec<String> = cfg.tags.iter().map(|t| t.name.clone()).collect();
@@ -1531,7 +1704,7 @@ impl Settings {
         row(&g, 0, "Name", &hb(&[name.upcast_ref(), enabled.upcast_ref()]));
         row(&g, 1, "New mail in", &account.clone().upcast());
         row(&g, 2, "Matching", &hb(&[when.upcast_ref(), try_btn.upcast_ref()]));
-        row(&g, 3, "", &tried.clone().upcast());
+        row(&g, 3, "", tried.note.upcast_ref());
         row(&g, 4, "Then", &hb(&[mark_read.upcast_ref(), flag.upcast_ref()]));
         row(&g, 5, "Tag", &tag.clone().upcast());
         row(&g, 6, "Move to", &hb(&[move_to.upcast_ref(), trash.upcast_ref()]));
@@ -1575,15 +1748,31 @@ impl Settings {
             move_to.set_text(r.move_to.as_deref().unwrap_or(""));
             trash.set_active(r.trash);
             stop.set_active(r.stop);
-            tried2.set_text("");
+            tried2.clear();
         };
+        let baseline = Rc::new(RefCell::new(read()));
+        let (saved, current) = (baseline.clone(), read.clone());
+        self.guard.rule.replace(Some(Box::new(move || *saved.borrow() != current())));
+        self.guard.rule_save.replace(Some(save.clone()));
         let (rs, show) = (rules.clone(), fill.clone());
-        let controls = [minus.clone(), up.clone(), down.clone(), run.clone()];
+        let (weak, current) = (Rc::downgrade(self), read.clone());
+        let prev = std::cell::Cell::new(None);
+        let restoring = std::cell::Cell::new(false);
+        let controls = [minus.clone(), up.clone(), down.clone(), run.clone(), duplicate.clone()];
         for b in &controls { b.set_sensitive(false); }
-        list.connect_row_selected(move |_, row| {
+        list.connect_row_selected(move |list, row| {
+            if restoring.get() { return; }
+            if let Some(s) = weak.upgrade() && s.rule_dirty() {
+                restoring.set(true);
+                list.select_row(prev.get().and_then(|i| list.row_at_index(i)).as_ref());
+                restoring.set(false);
+                return s.say("Save Rule or Revert before selecting another rule.", true);
+            }
+            prev.set(row.map(|r| r.index()));
             for b in &controls { b.set_sensitive(row.is_some()); }
             if let Some(row) = row {
                 show(&rs[row.index() as usize]);
+                baseline.replace(current());
             } else {
                 g.set_sensitive(false);
             }
@@ -1592,7 +1781,9 @@ impl Settings {
         // Drafts have no list row until saved. Never put a placeholder search
         // into the config or let a failed edit leak into a later reorder.
         let (rs, l2) = (rules.clone(), list.clone());
+        let weak = Rc::downgrade(self);
         let start = move |mut r: Rule| {
+            if let Some(s) = weak.upgrade() && s.rule_dirty() { return s.say("Save Rule or Revert before creating a rule.", true); }
             l2.unselect_all();
             let base = r.name.clone();
             let mut n = 1;
@@ -1610,6 +1801,12 @@ impl Settings {
         } else if let Some(r) = list.row_at_index(self.rule_select.get() as i32) {
             list.select_row(Some(&r));
         }
+        let (copy, selected, saved) = (start.clone(), list.downgrade(), rules.clone());
+        duplicate.connect_clicked(move |_| {
+            if let Some(row) = selected.upgrade().and_then(|l| l.selected_row()) {
+                copy(saved[row.index() as usize].clone());
+            }
+        });
         plus.connect_clicked(move |_| start(Rule { name: "New rule".into(), ..Default::default() }));
 
         let w = Rc::downgrade(self);
@@ -1619,7 +1816,15 @@ impl Settings {
                 Ok(_) => {
                     s.reload_config();
                     s.rule_select.set(select);
-                    s.show_account("");
+                    // Rules save independently. Keep other General tabs and their edits.
+                    if let Some(cfg) = s.on_disk_config() {
+                        let active = s.page.current_page();
+                        s.page.remove_page(Some(s.page.n_pages()-1));
+                        s.rules_tab(&cfg);
+                        if let Some(tab) = s.page.nth_page(None) { s.watch_inputs(&tab); }
+                        s.page.set_current_page(active);
+                        s.mark_changes();
+                    }
                     s.say("Saved. Rules apply to new mail from the next sync.", false);
                 }
                 Err(e) => s.say(&format!("Not saved: {e:#}"), true),
@@ -1637,16 +1842,20 @@ impl Settings {
             wr(&updated, i);
         });
         let (rs, l2, wr) = (rules.clone(), list.downgrade(), write.clone());
+        let weak = Rc::downgrade(self);
         minus.connect_clicked(move |_| {
             let Some(row) = l2.upgrade().and_then(|l| l.selected_row()) else { return };
             let i = row.index() as usize;
+            if let Some(s) = weak.upgrade() && s.rule_dirty() { return s.say("Save Rule or Revert before deleting a rule.", true); }
             let mut updated = rs.as_ref().clone();
             updated.remove(i);
             wr(&updated, i.saturating_sub(1));
         });
         for (b, delta) in [(up, -1i32), (down, 1)] {
             let (rs, l2, wr) = (rules.clone(), list.downgrade(), write.clone());
+            let weak = Rc::downgrade(self);
             b.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() && s.rule_dirty() { return s.say("Save Rule or Revert before reordering.", true); }
                 let Some(row) = l2.upgrade().and_then(|l| l.selected_row()) else { return };
                 let i = row.index();
                 let j = i + delta;
@@ -1656,61 +1865,16 @@ impl Settings {
                 wr(&updated, j as usize);
             });
         }
-        let (w, rd, tried2) = (Rc::downgrade(self), read.clone(), tried.clone());
+        let (weak, test) = (Rc::downgrade(self), tried.clone());
         try_btn.connect_clicked(move |_| {
-            let Some(s) = w.upgrade() else { return };
-            let Some(gui) = s.gui.upgrade() else { return };
-            let r = rd();
-            let store = match thurn_core::store::Store::open(&gui.paths) {
-                Ok(st) => st,
-                Err(e) => return tried2.set_text(&format!("{e:#}")),
-            };
-            let accts: Vec<String> = gui.cfg().accounts.iter().filter(|a| r.account.as_ref().is_none_or(|x| x == &a.name)).map(|a| a.name.clone()).collect();
-            let mut parts = vec![];
-            for a in accts {
-                match thurn_core::rules::try_rule(&store, &a, &r.when) {
-                    Ok(n) => parts.push(format!("{}: {n}", gui.account_label(&a))),
-                    Err(e) => return tried2.set_text(&format!("{e:#}")),
-                }
-            }
-            tried2.set_text(&format!("In the inbox now: {}", parts.join(", ")));
+            if let Some(s) = weak.upgrade() { test.start(&s, read(), false); }
         });
-        let (w, l2, rs) = (Rc::downgrade(self), list.downgrade(), rules);
+        let (weak, selected) = (Rc::downgrade(self), list.downgrade());
         run.connect_clicked(move |_| {
-            let Some(s) = w.upgrade() else { return };
-            let Some(gui) = s.gui.upgrade() else { return };
-            let Some(r) = l2.upgrade().and_then(|l| l.selected_row()).and_then(|x| rs.get(x.index() as usize).cloned()) else {
-                return s.say("select the rule to run", false);
-            };
-            if !r.enabled() {
-                return s.say("Turn the rule on and save it before running it. Use Try to count matches.", false);
+            let Some(s) = weak.upgrade() else { return };
+            if let Some(row) = selected.upgrade().and_then(|l| l.selected_row()) {
+                tried.start(&s, rules[row.index() as usize].clone(), true);
             }
-            let (paths, name) = (gui.paths.clone(), r.name.clone());
-            s.say(&format!("Running {name}…"), false);
-            let w = Rc::downgrade(&s);
-            crate::jobs::run("rules", move || {
-                let cfg = Config::load(&paths.config_file).map_err(|e| format!("{e:#}"))?;
-                let mut out = vec![];
-                for a in &cfg.accounts {
-                    let lines = thurn_core::send::block_on(thurn_core::rules::run_now(&cfg, a, &paths, Some(&name))).map_err(|e| format!("{}: {e:#}", a.label()))?;
-                    out.extend(lines.into_iter().map(|l| format!("{}: {l}", a.label())));
-                }
-                Ok(out)
-            }, move |r| {
-                let Some(s) = w.upgrade() else { return };
-                match r {
-                    Ok(lines) => {
-                        if let Some(g) = s.gui.upgrade() {
-                            for l in &lines {
-                                g.record_activity(&format!("rule {l}"), false);
-                            }
-                            g.reload_rows();
-                        }
-                        s.say(&format!("{} message{} (details in Activity)", lines.len(), if lines.len() == 1 { "" } else { "s" }), false);
-                    }
-                    Err(e) => s.say(&e, true),
-                }
-            });
         });
     }
 
@@ -1727,8 +1891,10 @@ impl Settings {
         }
         left.append(&gtk::ScrolledWindow::builder().child(&list).min_content_height(110).max_content_height(160).propagate_natural_height(true).build());
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let plus = gtk::Button::from_icon_name("list-add-symbolic");
-        plus.set_tooltip_text(Some("New signature"));
+        let plus = gtk::Button::with_label("Create Signature");
+        if cfg.signatures.is_empty() {
+            list.set_placeholder(Some(&gtk::Label::new(Some("No signatures yet"))));
+        }
         let minus = gtk::Button::from_icon_name("list-remove-symbolic");
         minus.set_tooltip_text(Some("Delete the selected signature"));
         bar.append(&plus);
@@ -1745,7 +1911,9 @@ impl Settings {
         top.append(&name);
         top.append(&rich);
         right.append(&top);
-        right.append(&gtk::ScrolledWindow::builder().child(&ed.bar).vscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).build());
+        let usage = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(48).css_classes(["dim"]).build();
+        right.append(&usage);
+        right.append(&ed.bar);
         let frame = gtk::Frame::new(None);
         frame.set_child(Some(&gtk::ScrolledWindow::builder().child(&ed.view).min_content_height(180).vexpand(true).hexpand(true).build()));
         right.append(&frame);
@@ -1759,19 +1927,33 @@ impl Settings {
         let names: Vec<String> = cfg.signatures.iter().map(|x| x.name.clone()).collect();
         let sigs = cfg.signatures.clone();
         let (w, r2) = (Rc::downgrade(self), right.clone());
-        list.connect_row_selected(move |_, row| {
+        let previous = std::cell::Cell::new(None);
+        list.connect_row_selected(move |list, row| {
             let Some(s) = w.upgrade() else { return };
+            let index = row.map(|r| r.index());
+            if index == previous.get() { return; }
             match s.save_signature() {
                 Ok(true) => s.reload_config(),
                 Ok(false) => {}
-                Err(e) => s.say(&format!("Not saved: {e:#}"), true),
+                Err(e) => {
+                    if let Some(i) = previous.get() { list.select_row(list.row_at_index(i).as_ref()); }
+                    return s.say(&format!("Not saved: {e:#}"), true);
+                }
             }
+            previous.set(index);
+            // An earlier switch may have saved edits to this signature.
+            let cfg = s.on_disk_config();
+            let sigs = cfg.as_ref().map_or(&sigs, |c| &c.signatures);
             let Some(sig) = row.and_then(|r| sigs.get(r.index() as usize)) else {
                 r2.set_sensitive(false);
                 *s.sig_edit.borrow_mut() = None;
                 return;
             };
             r2.set_sensitive(true);
+            let assigned: Vec<_> = cfg.iter().flat_map(|c| &c.accounts).flat_map(|a| &a.identities)
+                .filter(|i| i.use_signature.as_ref() == Some(&sig.name)).map(|i| i.address.as_str()).collect();
+            if assigned.is_empty() { usage.set_text("Choose this signature on an account’s Identities tab."); }
+            else { usage.set_text(&format!("Used by {}", assigned.join(", "))); }
             name.set_text(&sig.name);
             let buf = ed.view.buffer();
             buf.set_text("");
@@ -1805,6 +1987,7 @@ impl Settings {
         let w = Rc::downgrade(self);
         plus.connect_clicked(move |_| {
             let Some(s) = w.upgrade() else { return };
+            if s.dirty() { return s.say("Save or revert your changes before adding a signature.", true); }
             if let Err(e) = s.save_signature() {
                 return s.say(&format!("Not saved: {e:#}"), true);
             }
@@ -1821,6 +2004,7 @@ impl Settings {
         let (w, l2, names2) = (Rc::downgrade(self), list.clone(), names);
         minus.connect_clicked(move |_| {
             let Some(s) = w.upgrade() else { return };
+            if s.dirty() { return s.say("Save or revert your changes before deleting a signature.", true); }
             let Some(n) = l2.selected_row().and_then(|r| names2.get(r.index() as usize).cloned()) else {
                 return s.say("select the signature to delete", false);
             };
@@ -1850,17 +2034,10 @@ impl Settings {
     fn save_signature(&self) -> anyhow::Result<bool> {
         let edit = self.sig_edit.borrow();
         let Some(e) = edit.as_ref() else { return Ok(false) };
+        if !e.changed() { return Ok(false); }
         let name = e.name.text().trim().to_string();
         let text = e.ed.to_plain().trim_end().to_string();
         let html = e.rich.is_active().then(|| e.ed.to_html());
-        let same_html = match (&html, &e.html0) {
-            (None, None) => true,
-            (Some(h), Some(_)) => *h == e.html_loaded,
-            _ => false,
-        };
-        if name == e.name0 && text == e.text0.trim_end() && same_html {
-            return Ok(false);
-        }
         let (old, file) = (e.name0.clone(), self.config_file());
         drop(edit);
         accounts::set_signature(&file, &old, &name, &text, html.as_deref())?;
@@ -1919,13 +2096,18 @@ impl Settings {
     pub(super) fn applying(&self) {
         self.window.set_sensitive(false);
         self.retry.set_visible(false);
-        self.say("Applying mail settings…", false);
+        self.say(if self.guard.saving_location.get() { "Moving local mail… Keep Thurn open until the move finishes." }
+            else { "Applying mail settings…" }, false);
     }
 
     pub(super) fn applied(self: &Rc<Self>, result: anyhow::Result<()>, edit: anyhow::Result<Option<&'static str>>) {
         self.window.set_sensitive(true);
         let next = self.after_sign_out.take();
-        if edit.is_ok() {
+        let saved = edit.is_ok() && result.is_ok();
+        if !saved { self.guard.after.take(); }
+        // A sync restart may have been initiated elsewhere while editing.
+        let location = self.guard.saving_location.replace(false);
+        if edit.is_ok() && (location || !self.dirty()) {
             let key = self.account.borrow().clone();
             self.fill_list(key.as_deref());
         }
@@ -1946,6 +2128,7 @@ impl Settings {
             }
             Err(e) => self.say(&format!("Mail sync stopped. Check the settings and retry. {e:#}"), true),
         }
+        if saved { self.finish_save(); }
     }
 
     fn show_dav(self: &Rc<Self>, d: &thurn_core::config::DavAccount) {
@@ -1972,6 +2155,8 @@ impl Settings {
     }
 
     fn test(self: &Rc<Self>) {
+        if self.dirty() { return self.leave(|s| s.test()); }
+        if self.data.borrow().storage.is_some() { return self.storage_action(true); }
         let (Some(name), Some(cfg), Some(g)) = (self.account.borrow().clone(), self.on_disk_config(), self.gui.upgrade()) else { return };
         if cfg.dav.iter().any(|d| d.name == name) {
             let Ok(acct) = cfg.pim_account(&name) else { return };
@@ -2017,6 +2202,7 @@ impl Settings {
     }
 
     fn sign_out(self: &Rc<Self>, acct: &Account, again: bool) {
+        if self.dirty() { return self.say("Save or revert your changes before signing out.", true); }
         let Some(provider) = acct.oauth_provider() else { return };
         let extra = if again { " If you cancel the new sign-in, you’ll stay signed out." } else { "" };
         let ask = gtk::AlertDialog::builder()
@@ -2042,6 +2228,7 @@ impl Settings {
 
     fn sign_in(self: &Rc<Self>, acct: &Account) {
         let Some(g) = self.gui.upgrade() else { return };
+        if self.dirty() { return self.say("Save or revert your changes before signing in.", true); }
         if thurn_core::oauth::requires_sign_out(acct, &g.paths) { return self.sign_out(acct, true); }
         let s = match thurn_core::oauth::begin(acct, false, self.on_disk_config().as_ref().unwrap_or(&g.cfg())) {
             Ok(s) => s,
@@ -2054,17 +2241,38 @@ impl Settings {
         b.set_margin_end(12);
         b.set_margin_top(12);
         b.set_margin_bottom(12);
-        b.append(&gtk::Label::builder().label(format!("Sign in as {} in the browser window that opened.", acct.user())).wrap(true).xalign(0.0).build());
+        let waiting = gtk::Label::builder().label(format!("Waiting for browser sign-in as {}…", acct.user()))
+            .wrap(true).xalign(0.).css_classes(["heading"]).build();
+        b.append(&waiting);
+        b.append(&gtk::Label::builder().label("If the browser shows a different account, choose another account before approving access.")
+            .xalign(0.).wrap(true).build());
         let url = gtk::Label::builder().label(&s.url).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).xalign(0.0).css_classes(["dim"]).build();
-        b.append(&url);
-        let reopen = gtk::Button::with_label("Open the Page Again");
+        b.append(&gtk::Expander::builder().label("Sign-in URL").child(&url).build());
+        let msg = gtk::Label::builder().xalign(0.0).wrap(true).selectable(true).build();
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let cancel = gtk::Button::with_label("Cancel");
+        let window = dlg.downgrade();
+        cancel.connect_clicked(move |_| if let Some(d) = window.upgrade() { d.close(); });
+        buttons.append(&cancel);
+        let reopen = gtk::Button::with_label("Reopen Browser");
         let u = s.url.clone();
         reopen.connect_clicked(move |_| thurn_core::oauth::open_browser(&u));
-        b.append(&reopen);
-        let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        buttons.append(&reopen);
+        let retry = gtk::Button::builder().label("Retry Sign-In").visible(false).build();
+        let (weak, window, account) = (Rc::downgrade(self), dlg.downgrade(), acct.name.clone());
+        retry.connect_clicked(move |_| {
+            let Some(s) = weak.upgrade() else { return };
+            if let Some(d) = window.upgrade() { d.close(); }
+            if let Some(cfg) = s.on_disk_config() && let Ok(acct) = cfg.account(&account) { s.sign_in(acct); }
+        });
+        buttons.append(&retry);
+        msg.connect_label_notify(move |label| {
+            if !label.text().is_empty() { waiting.set_text("Sign-in failed"); }
+            reopen.set_visible(label.text().is_empty());
+            retry.set_visible(!label.text().is_empty());
+        });
         let acct2 = acct.clone();
         let paths = g.paths.clone();
-        b.append(&gtk::Label::builder().label("Waiting for the browser to come back…").xalign(0.0).build());
         let (w, acct_name) = (Rc::downgrade(self), acct.name.clone());
         wait_for_sign_in(&dlg, &msg, s.cancellation(), move ||
             thurn_core::oauth::finish(&acct2, &paths, s, None).map_err(|e| format!("{e:#}")),
@@ -2075,6 +2283,7 @@ impl Settings {
                 else { s.say("Signed in.", false); }
             });
         b.append(&msg);
+        b.append(&buttons);
         dlg.set_child(Some(&b));
         dlg.present();
     }
@@ -2193,16 +2402,35 @@ impl Settings {
     }
 
     pub(super) fn add_dialog(self: &Rc<Self>) {
-        let dlg = gtk::Window::builder().title("Add Account — thurn").transient_for(&self.window).modal(true).default_width(520).default_height(600).build();
+        self.setup(&self.window, SetupType::Choose);
+    }
+
+    fn setup(self: &Rc<Self>, parent: &impl IsA<gtk::Window>, initial: SetupType) {
+        self.setup_for(parent, initial, None);
+    }
+
+    fn setup_for(self: &Rc<Self>, parent: &impl IsA<gtk::Window>, initial: SetupType, mail: Option<String>) {
+        let dlg = gtk::Window::builder().title("Add Account — thurn").transient_for(parent).modal(true)
+            .destroy_with_parent(true).default_width(610).default_height(600).build();
+        if !self.window.is_visible() {
+            // A welcome action borrows the same editor without opening Settings underneath it.
+            let weak = Rc::downgrade(self);
+            dlg.connect_unmap(move |_| {
+                if let Some(s) = weak.upgrade() && !s.window.is_visible() {
+                    if let Some(g) = s.gui.upgrade() { g.windows.settings.take(); }
+                    glib::idle_add_local_once(move || s.window.destroy());
+                }
+            });
+        }
         let grid = gtk::Grid::builder().row_spacing(6).column_spacing(10).margin_start(12).margin_end(12).margin_top(12).margin_bottom(12).build();
         let email = gtk::Entry::builder().placeholder_text("me@example.com").hexpand(true).build();
         let name = gtk::Entry::builder().placeholder_text("Your Name").build();
         let display = gtk::Entry::builder().placeholder_text("Defaults to your email address").build();
         display.set_tooltip_text(Some("Shown in Thurn. Recipients see Your name instead."));
-        let kind = gtk::DropDown::from_strings(&ACCOUNT_TYPES.map(|(label, _)| label));
+        let kind = gtk::SingleSelection::new(Some(gtk::StringList::new(&ACCOUNT_TYPES.map(|(label, _)| label))));
         let selected = {
-            let kind = kind.clone();
-            move || ACCOUNT_TYPES[kind.selected() as usize].1
+            let kind = kind.downgrade();
+            move || kind.upgrade().map_or(SetupType::Choose, |k| ACCOUNT_TYPES[k.selected() as usize].1)
         };
         let password = gtk::PasswordEntry::builder().show_peek_icon(true).placeholder_text("password or app password").build();
         let imap = gtk::Entry::builder().placeholder_text("imap.example.com").build();
@@ -2308,6 +2536,7 @@ impl Settings {
             });
         }
         grid.attach(&msg, 0, 29, 2, 1);
+        let ok = gtk::Button::with_label("Add Account");
         let chosen = {
             let selected = selected.clone();
             move || match selected() {
@@ -2316,6 +2545,7 @@ impl Settings {
             }
         };
         let update = {
+            let action = ok.clone();
             let (chosen, password, imap, smtp, hint, google_mode) = (chosen.clone(), password.clone(), imap.clone(), smtp.clone(), hint.clone(), google_mode.clone());
             let (enable_contacts, enable_calendars) = (enable_contacts.clone(), enable_calendars.clone());
             let (native_cal, dav_cal) = (native_cal.clone(), dav_cal.clone());
@@ -2390,6 +2620,8 @@ impl Settings {
                 password.set_visible(!no_password);
                 pw_label.set_visible(!no_password);
                 let fast_oauth = fast && fast_auth.selected() == 0;
+                action.set_label(if google_sign_in { "Continue with Google" } else if microsoft { "Continue with Microsoft" }
+                    else if fast_oauth { "Continue with Fastmail" } else { "Add Account" });
                 google_override.set_visible(google_sign_in);
                 fast_override.set_visible(fast_oauth);
                 mail.set_sensitive(!google || google_sign_in);
@@ -2447,57 +2679,132 @@ impl Settings {
         kind.connect_selected_notify(move |_| u());
         let u = update.clone();
         google_mode.connect_selected_notify(move |_| u());
-        let ok = gtk::Button::with_label("Add Account");
         ok.add_css_class("suggested-action");
         grid.attach(&ok, 1, 31, 1, 1);
         let top = gtk::Grid::builder().row_spacing(6).column_spacing(10).margin_start(12).margin_end(12).margin_top(12).build();
-        top.attach(&gtk::Label::builder().label("Account type").xalign(1.0).css_classes(["dim"]).build(), 0, 0, 1, 1);
-        kind.set_hexpand(true);
-        top.attach(&kind, 1, 0, 1, 1);
+        let back = gtk::Button::with_label("Back");
+        let heading = gtk::Label::builder().label(ACCOUNT_TYPES[0].0).xalign(0.).hexpand(true).css_classes(["title-3"]).build();
+        back.set_visible(false);
+        top.attach(&back, 0, 0, 1, 1);
+        top.attach(&heading, 1, 0, 1, 1);
+        let selection = kind.clone();
+        back.connect_clicked(move |_| selection.set_selected(0));
         let stack = gtk::Stack::new();
+        stack.add_named(&setup::chooser(&kind), Some("chooser"));
+        let fixed = mail.is_some();
         stack.add_named(&grid, Some("mail"));
+        stack.add_named(&self.new_storage(&dlg, mail),Some("storage"));
         stack.add_named(&self.local_form(&dlg), Some("local"));
         stack.add_named(&self.dav_form(&dlg, thurn_dav::Kind::Contacts), Some("contacts"));
         stack.add_named(&self.dav_form(&dlg, thurn_dav::Kind::Calendars), Some("calendars"));
-        let pages = stack.clone();
+        stack.set_vhomogeneous(false);
+        stack.set_hhomogeneous(false);
+        let feedback = setup::Feedback::default();
+        for choice in [&google_mode, &transport, &fast_auth, &generic_auth] {
+            let (feedback, msg) = (feedback.clone(), msg.clone());
+            let pw = password.clone();
+            choice.connect_selected_notify(move |_| {
+                pw.set_text("");
+                feedback.clear();
+                msg.set_text("");
+            });
+        }
+        for registration in [&registration, &google_registration, &fast_registration] {
+            let feedback = feedback.clone();
+            registration.toggle.connect_toggled(move |_| feedback.clear());
+        }
+        let pages = stack.downgrade();
+        let (errors, note) = (feedback.clone(), msg.clone());
+        let stop = gtk::Button::builder().label("Cancel Sign-In").visible(false).build();
+        top.attach(&stop, 2, 0, 1, 1);
+
+        let pw = password.clone();
+        let pending = Rc::new(RefCell::new(None::<thurn_core::oauth::Cancellation>));
+        let current = pending.clone();
+        let (active, status, form) = (pending.clone(), msg.clone(), stack.downgrade());
+        stop.connect_clicked(move |b| {
+            if let Some(check) = active.take() { check.cancel(); }
+            if let Some(form) = form.upgrade() { form.set_sensitive(true); }
+            status.set_text("Cancelled. You can try again or choose another account in your browser.");
+            b.set_visible(false);
+        });
+        let stop_check = stop.clone();
         kind.connect_selected_notify(move |k| {
-            let page = match ACCOUNT_TYPES[k.selected() as usize].1 {
+            if let Some(check) = current.take() { check.cancel(); }
+            let Some(pages) = pages.upgrade() else {return};
+            pages.set_sensitive(true);
+            pw.set_text("");
+            errors.clear();
+            note.set_text("");
+            stop_check.set_visible(false);
+            let (title, ty) = ACCOUNT_TYPES[k.selected() as usize];
+            heading.set_text(title);
+            back.set_visible(!fixed && ty != SetupType::Choose);
+            let page = match ty {
+                SetupType::Choose => "chooser",
+                SetupType::Storage => "storage",
                 SetupType::Local => "local",
                 SetupType::Dav(thurn_dav::Kind::Contacts) => "contacts",
                 SetupType::Dav(thurn_dav::Kind::Calendars) => "calendars",
                 _ => "mail",
             };
             pages.set_visible_child_name(page);
+            if let Some(child) = pages.visible_child() {
+                if let Some(first) = child.downcast_ref::<gtk::Grid>().and_then(|grid| grid.child_at(1, 0)) {
+                    first.grab_focus();
+                } else {
+                    child.child_focus(gtk::DirectionType::TabForward);
+                }
+            }
         });
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         outer.append(&top);
-        outer.append(&stack);
         let scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
             .overlay_scrolling(false)
-            .propagate_natural_height(true)
+            .propagate_natural_width(true)
+            .max_content_width(900)
             .min_content_height(200)
-            .child(&outer)
+            .vexpand(true)
+            .child(&stack)
             .build();
-        dlg.set_child(Some(&scroll));
-        // Larger fonts, extra server fields and validation messages can make
-        // the form taller after the dialog is already on screen.
-        let dialog = dlg.downgrade();
-        let last_extent = std::cell::Cell::new(0.0);
-        scroll.vadjustment().connect_changed(move |adj| {
-            let extent = adj.upper() - adj.lower();
-            let overflow = extent - adj.page_size();
-            if extent <= last_extent.replace(extent) || overflow <= 0.0 || adj.page_size() <= 0.0 {
-                return;
-            }
-            if let Some(dlg) = dialog.upgrade() {
-                dlg.set_default_size(dlg.width(), dlg.height() + overflow.ceil() as i32);
-            }
-        });
+        outer.append(&scroll);
+        dlg.set_child(Some(&outer));
+        let scroll_top = scroll.vadjustment();
+        kind.connect_selected_notify(move |_| scroll_top.set_value(0.));
+        kind.set_selected(ACCOUNT_TYPES.iter().position(|(_, p)| *p == initial).unwrap() as u32);
+        let cancel = gtk::Button::with_label("Cancel");
+        top.attach(&cancel, 3, 0, 1, 1);
+        let window = dlg.downgrade();
+        cancel.connect_clicked(move |_| { if let Some(d) = window.upgrade() { d.close(); } });
+        let current = pending.clone();
+        dlg.connect_unmap(move |_| { if let Some(check) = current.take() { check.cancel(); } });
+        let form = stack.downgrade();
         let (w, d2) = (Rc::downgrade(self), dlg.clone());
         ok.connect_clicked(move |button| {
             let Some(s) = w.upgrade() else { return };
+            feedback.clear();
+            msg.set_text("");
             let addr = email.text().trim().to_string();
+            if selected() == SetupType::Imap && imap.text().trim().is_empty() {
+                return feedback.show(&imap, "Enter the IMAP server.");
+            }
+            if !addr.contains('@') { return feedback.show(&email, "Enter your email address."); }
+            if selected() == SetupType::Jmap && jmap_url.text().trim().is_empty() {
+                return feedback.show(&jmap_url, "Enter the JMAP base URL.");
+            }
+            if selected() == SetupType::Jmap && outgoing.selected() != 0 && smtp.text().trim().is_empty() {
+                return feedback.show(&smtp, "Enter the SMTP server or choose JMAP submission.");
+            }
+            if password.text().is_empty() && password.get_visible() && chosen().is_none() {
+                return feedback.show(&password, if selected() == SetupType::Jmap && generic_auth.selected() == 1 {
+                    "Enter your API token."
+                } else { "Enter your password." });
+            }
+            if password.text().is_empty() && password.get_visible() && chosen().is_some() {
+                return feedback.show(&password, if chosen() == Some(accounts::Preset::Google) {
+                    "Enter your Google app password."
+                } else { "Enter your Fastmail credential." });
+            }
             let mut spec = accounts::Spec {
                 name: if display.text().trim().is_empty() { addr.clone() } else { display.text().trim().to_owned() },
                 email: addr.clone(),
@@ -2530,44 +2837,35 @@ impl Settings {
                         spec.smtp_host.clear();
                     } else if fast {
                         spec.smtp_host = "smtp.fastmail.com".into();
-                    } else {
-                        anyhow::ensure!(!spec.smtp_host.is_empty(), "enter the SMTP server or choose JMAP submission");
                     }
                 }
-                if fast {
-                    if fast_auth.selected() == 0 { spec.password = None; }
-                    else { anyhow::ensure!(spec.password.is_some(), "enter the Fastmail credential"); }
-                }
+                if fast && fast_auth.selected() == 0 { spec.password = None; }
                 if preset == Some(accounts::Preset::Microsoft) {
                     spec.preset_services = Some(accounts::PresetServices { contacts: ms_contacts.is_active(), calendars: ms_calendars.is_active() });
                     spec.graph_send = ms_send.selected() == 0;
                     spec.graph_receive = ms_receive.selected() == 0;
                     spec.password = None;
                 }
-                if preset == Some(accounts::Preset::Google) {
-                    if google_mode.selected() == 0 {
-                        spec.preset_services = Some(accounts::PresetServices { contacts: use_contacts.is_active(), calendars: use_calendars.is_active() });
-                        spec.password = None;
-                    } else if spec.password.is_none() {
-                        anyhow::bail!("enter the app password: create one at {}", accounts::GOOGLE_APP_PASSWORDS);
-                    }
+                if preset == Some(accounts::Preset::Google) && google_mode.selected() == 0 {
+                    spec.preset_services = Some(accounts::PresetServices { contacts: use_contacts.is_active(), calendars: use_calendars.is_active() });
+                    spec.password = None;
                 }
                 if gtk::prelude::WidgetExt::is_visible(&sources) && spec.preset_services.is_none_or(|s| s.calendars) {
                     spec.calendar_mail_accounts = source_checks.iter().filter(|c| c.is_active()).map(|c| c.widget_name().to_string()).collect();
                 }
                 let own_id = match preset {
                     Some(accounts::Preset::Microsoft) => {
-                        let [id, tenant] = registration.values()?;
+                        let [id, tenant] = registration.setup_values(&feedback)?;
                         spec.microsoft_tenant = tenant;
                         id
                     }
                     Some(accounts::Preset::Google) if google_mode.selected() == 0 => {
-                        let [id, secret] = google_registration.values()?;
+                        let [id, secret] = google_registration.setup_values(&feedback)?;
                         spec.client_secret = secret;
                         id
                     }
                     Some(accounts::Preset::Fastmail) if fast_auth.selected() == 0 => {
-                        let [id, _] = fast_registration.values()?;
+                        let [id, _] = fast_registration.setup_values(&feedback)?;
                         id
                     }
                     _ => None,
@@ -2581,55 +2879,67 @@ impl Settings {
                     if !enable_contacts.is_active() { spec.carddav_url = None; }
                     if !enable_calendars.is_active() { spec.caldav_url = None; }
                     spec.set_jmap_services(native_contacts.is_active(), enable_contacts.is_active(), enable_calendars.is_active())?;
-                } else if spec.imap_host.is_empty() && spec.jmap_url.is_none() {
-                    anyhow::bail!("Enter the IMAP server.");
+
                 }
                 Ok(())
             })();
-            if let Err(e) = result { msg.set_text(&format!("{e:#}")); return; }
+            if let Err(e) = result {
+                if !feedback.visible() { msg.set_text(&format!("{e:#}")); }
+                return;
+            }
             let Some(gui) = s.gui.upgrade() else { return };
             let (paths, dialog, msg, button) = (gui.paths.clone(), d2.clone(), msg.clone(), button.clone());
+            let oauth = spec.oauth.is_some();
             let check_calendar = spec.jmap_calendars && !spec.calendars_disabled;
+            let stop = stop.clone();
             // Keep the setup choices intact if the server lacks calendar support.
-            let form = dialog.child().unwrap();
+            let Some(form) = form.upgrade() else { return };
             form.set_sensitive(false);
-            if check_calendar {
-                msg.set_text(if spec.oauth.is_some() { "Checking calendar access. Complete sign-in in your browser…" } else { "Checking JMAP calendar access…" });
+            let cancellation = thurn_core::oauth::Cancellation::default();
+            pending.replace(Some(cancellation.clone()));
+            let current = pending.clone();
+            if oauth || check_calendar {
+                stop.set_label(if oauth { "Cancel Sign-In" } else { "Stop Check" });
+                stop.set_visible(true);
+                if oauth {
+                    msg.set_text(&format!("Waiting for your browser. Choose {addr} to continue. Wrong account? Cancel sign-in and try again."));
+                } else { msg.set_text("Checking JMAP calendar access…"); }
             }
             glib::spawn_future_local(async move {
                 let result = async {
-                    if !dialog.is_visible() { return Ok(()); }
-                    let token = if check_calendar {
+                    if !dialog.is_visible() || cancellation.is_cancelled() { return Ok(()); }
+                    let token = if oauth || check_calendar {
                         let (paths, spec) = (paths.clone(), spec.clone());
-                        let cancellation = thurn_core::oauth::Cancellation::default();
                         let cancel = cancellation.clone();
-                        let handler = dialog.connect_unmap(move |_| cancel.cancel());
-                        let result = gio::spawn_blocking(move || accounts::check_new_jmap_calendar(&paths, &spec, cancellation)).await;
-                        dialog.disconnect(handler);
-                        result.map_err(|_| anyhow::anyhow!("Calendar check interrupted"))??
+                        let result = gio::spawn_blocking(move || accounts::check_new_account(&paths, &spec, cancel)).await;
+                        if cancellation.is_cancelled() { return Ok(()); }
+                        result.map_err(|_| anyhow::anyhow!("Account setup interrupted"))??
                     } else { None };
                     if !dialog.is_visible() { return Ok(()); }
                     let cfg = accounts::add(&paths.config_file, &spec)?;
                     let a = cfg.accounts.last().expect("new mail account");
+                    if matches!(a.auth, thurn_core::config::Auth::Oauth2 { .. }) { s.window.present(); }
                     dialog.close();
                     s.fill_list(Some(&a.name));
                     if let Some(token) = token {
                         let stored = token.store(a, &paths);
-                        s.account_saved(cfg.clone());
+                        s.account_saved(s.on_disk_config().unwrap_or_else(|| cfg.clone()));
                         match stored {
                             Ok(Some(warning)) => { s.fill_list(Some(&a.name)); s.permission_warning(warning); }
                             Err(e) => s.say(&format!("Account added. Sign in again to save credentials: {e:#}"), true),
                             _ => {}
                         }
-                    } else if matches!(a.auth, thurn_core::config::Auth::Oauth2 { .. }) {
-                        s.sign_in(a);
                     } else {
                         s.account_saved(cfg);
                     }
                     Ok::<_, anyhow::Error>(())
                 }.await;
+                if cancellation.is_cancelled() { return; }
+                current.take();
                 if let Err(e) = result {
+                    stop.set_visible(false);
                     form.set_sensitive(true);
+                    if oauth { button.set_label("Retry Sign-In"); }
                     button.grab_focus();
                     msg.set_text(&format!("{e:#}"));
                 }
@@ -2653,11 +2963,11 @@ impl Settings {
         let hint = gtk::Label::builder().label("Choose an empty folder or enter the path for a new folder.")
             .xalign(0.0).wrap(true).visible(false).css_classes(["dim"]).build();
         grid.attach(&hint, 1, 3, 2, 1);
-        let add = gtk::Button::with_label("Add Account");
+        let add = gtk::Button::with_label("Add Maildir");
         let action = add.clone();
         create.connect_toggled(move |check| {
             hint.set_visible(check.is_active());
-            action.set_label(if check.is_active() { "Create Archive" } else { "Add Account" });
+            action.set_label(if check.is_active() { "Create Archive" } else { "Add Maildir" });
         });
         let (entry, parent, mode) = (directory.clone(), dialog.clone(), create.clone());
         browse.connect_clicked(move |_| {
@@ -2668,6 +2978,8 @@ impl Settings {
         });
         let error = gtk::Label::builder().wrap(true).xalign(0.0).css_classes(["error"]).build();
         grid.attach(&error, 1, 4, 2, 1);
+        let clear = error.clone();
+        grid.connect_unmap(move |_| clear.set_text(""));
         add.add_css_class("suggested-action");
         grid.attach(&add, 1, 5, 2, 1);
         let (weak, dialog) = (Rc::downgrade(self), dialog.clone());
@@ -2675,6 +2987,10 @@ impl Settings {
             let Some(s) = weak.upgrade() else { return };
             let Some(g) = s.gui.upgrade() else { return };
             let name = if name.text().trim().is_empty() { "Local mail".to_string() } else { name.text().trim().to_owned() };
+            if directory.text().trim().is_empty() {
+                directory.grab_focus();
+                return error.set_text("Choose a Maildir folder.");
+            }
             let path = thurn_core::expand_home(directory.text().trim());
             let result = if create.is_active() {
                 accounts::create_local(&g.paths, &name, &path)
@@ -2732,7 +3048,7 @@ impl Settings {
             grid.attach(&sources, 1, 5, 1, 1);
         }
         let note = gtk::Label::builder()
-            .label("For Fastmail, use an app password with CalDAV or CardDAV access. For Google, choose Google under Account type.")
+            .label("For Fastmail, use an app password with CalDAV or CardDAV access. For Google, go back and choose Google.")
             .xalign(0.0)
             .wrap(true)
             .css_classes(["dim"])
@@ -2740,11 +3056,21 @@ impl Settings {
         grid.attach(&note, 0, 6, 2, 1);
         let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
         grid.attach(&msg, 0, 7, 2, 1);
-        let ok = gtk::Button::with_label("Add Account");
+        let ok = gtk::Button::with_label(if caldav { "Add Calendar Account" } else { "Add Contacts Account" });
         ok.add_css_class("suggested-action");
         grid.attach(&ok, 1, 8, 1, 1);
+        let feedback = setup::Feedback::default();
+        let reset = {
+            let (feedback, msg) = (feedback.clone(), msg.clone());
+            move || { feedback.clear(); msg.set_text(""); }
+        };
+        let clear = reset.clone();
+        grid.connect_unmap(move |_| clear());
         let u2 = url.clone();
+        let pw = password.clone();
         provider.connect_selected_notify(move |p| {
+            reset();
+            pw.set_text("");
             if p.selected() == 1 {
                 u2.set_text(if caldav { "https://caldav.fastmail.com/" } else { "https://carddav.fastmail.com/" });
             }
@@ -2753,8 +3079,10 @@ impl Settings {
         ok.connect_clicked(move |_| {
             let Some(s) = w.upgrade() else { return };
             let n = name.text().trim().to_string();
-            if n.is_empty() || url.text().trim().is_empty() || user.text().trim().is_empty() {
-                return msg.set_text("Give it a name, the server and the user.");
+            feedback.clear();
+            msg.set_text("");
+            for (entry, detail) in [(&name, "Enter a display name."), (&url, "Enter the server URL."), (&user, "Enter the user name.")] {
+                if entry.text().trim().is_empty() { return feedback.show(entry, detail); }
             }
             let selected: Vec<_> = checks.iter().filter(|c| c.is_active()).map(|c| c.widget_name().to_string()).collect();
             let spec = accounts::DavSpec {
@@ -2783,22 +3111,26 @@ impl Settings {
         let Some(name) = self.account.borrow().clone().filter(|n| !n.is_empty()) else {
             return self.say("choose an account to remove", false);
         };
-        let Some(cfg) = self.on_disk_config() else { return };
-        let local = cfg.local.iter().any(|l| l.name == name);
+        if let Some(id)=name.strip_prefix(storage::PREFIX) {return self.remove_storage(id.to_owned());}
+        let Some(g) = self.gui.upgrade() else { return };
+        let (cfg, removal) = match accounts::Removal::review(&g.paths, &g.store, &name) {
+            Ok(value) => value,
+            Err(e) => return self.say(&format!("Cannot review removal: {e:#}"), true),
+        };
         let mail = cfg.account(&name).ok().filter(|a| !a.mail_archived);
-        let mut detail = if local {
-            "Thurn will clear the index for this archive. All Maildir files stay on disk.".to_owned()
-        } else if let Some(acct) = mail {
-            let enable = if acct.mail_enabled { "" } else { " Enable mail and save your settings." };
-            format!(
-                "Both options delete saved sign-ins, the mail index, cached calendars and contacts, and scheduled sends. \
-                 Server data and local archives stay intact.\n\n\
-                 Remove keeps the Maildir. The Maildir may be incomplete. \
-                 To keep a complete archive, cancel and open the Account tab.{enable} \
-                 Choose Verify Mail for Archiving, then Convert to Local Archive."
-            )
+        let mut detail = if let Some(local) = cfg.local.iter().find(|l| l.name == name) {
+            format!("Thurn clears the archive index. All Maildir files stay at {}.", local.path.display())
         } else {
-            "Thurn will delete this account’s saved sign-ins, cached calendars and contacts. Server data and local archives stay intact.".to_owned()
+            let mut text = "Removes saved sign-ins, the local index, cached contacts and calendars, and pending changes. Server data, shared files and local archives stay in place.".to_owned();
+            if let Some(acct) = mail {
+                let Some(path) = &removal.path else { return self.say("Unable to verify the Maildir location.", true) };
+                text.push_str(&format!("\n\nScheduled sends to cancel: {}. Other outbox records to clear: {}.\n\nMaildir: {}\nRemove keeps this folder. Remove and Delete Maildir permanently deletes it and local outbox recovery copies.",
+                    removal.scheduled, removal.recovery, path.display()));
+                if acct.mail_enabled {
+                    text.push_str("\n\nThis cache may be incomplete. To keep a full archive, cancel and choose Advanced → Verify Mail for Archiving.");
+                }
+            }
+            text
         };
         if let Some(provider) = cfg.account(&name).ok().and_then(Account::oauth_provider) {
             detail.push_str("\n\n");
@@ -2822,7 +3154,7 @@ impl Settings {
             };
             let Some(g) = s.gui.upgrade() else { return };
             s.archives.clear();
-            g.change_storage(move |paths| accounts::remove_account(paths, &name, purge).map(|(_, _, warning)| warning));
+            g.change_storage(move |paths| removal.apply(paths, purge));
         });
     }
 }
@@ -2855,6 +3187,9 @@ fn first_account_clamav_probe() -> anyhow::Result<()> {
     let app = gtk::Application::builder().flags(gio::ApplicationFlags::NON_UNIQUE).build();
     app.register(gio::Cancellable::NONE)?;
     crate::build(&app, None, None, None, None)?;
+    let g = crate::GUI.with(|g| g.borrow().clone().unwrap());
+    crate::live::tests::wait(|| g.workspace.is_mapped());
+    crate::compose::find_button(g.workspace.upcast_ref(), "Connect an account").unwrap().emit_clicked();
     let start = std::time::Instant::now();
     loop {
         assert!(start.elapsed().as_secs() < 10, "first account probe timed out");
@@ -2967,6 +3302,12 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     button("Save Rule").emit_clicked();
     assert_eq!(s.on_disk_config().unwrap().rules, first);
     s.window.close();
+    crate::live::tests::click_dialog("Keep Editing");
+    wait(|| !s.guard.asking.get());
+    assert_eq!(matching().text(), "is:invalid");
+    s.window.close();
+    crate::live::tests::click_dialog("Discard Changes");
+    wait(|| gui.windows.settings.borrow().is_none());
 
     let other = b"From: Other <other@example.org>\r\nSubject: Another message\r\n\r\n";
     db.insert_headers(first_folder, &[store::parse_header(201, other, Some(301), 50, store::SEEN)])?;
@@ -2994,6 +3335,11 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     assert_eq!(saved[1].account.as_deref(), Some("second"));
     assert_eq!(saved[1].when, r#"from-address:"sender@example.org""#);
     assert!(!saved[1].enabled());
+    let button = |label| crate::compose::find_button(s.window.upcast_ref(), label).unwrap();
+    button("Test").emit_clicked();
+    wait(|| find(s.page.upcast_ref(), &|l: &gtk::Label| l.text().contains("1 match") && l.text().contains("Just headers")).is_some());
+    assert!(find(s.page.upcast_ref(), &|l: &gtk::Label| l.text().contains("Sender address is “sender@example.org”")).is_some());
+    assert_eq!(s.on_disk_config().unwrap().rules, saved);
     let examples = || crate::compose::find_button(s.window.upcast_ref(), "Add Examples").unwrap().emit_clicked();
     examples();
     let all = s.on_disk_config().unwrap().rules;
@@ -3062,10 +3408,11 @@ fn loopback_sign_in_error_and_no_answer() -> anyhow::Result<()> {
     use crate::live::tests::wait;
     use std::io::Write;
     use thurn_core::{oauth, secrets, Paths, config::Config};
-    gtk::init()?;
     let paths = Paths::discover()?;
     let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
     assert!(home.is_absolute() && home.read_dir()?.next().is_none() && paths.data_dir.starts_with(&home));
+    // GTK can create its XDG cache inside the isolated profile.
+    gtk::init()?;
     secrets::open_vault(&paths, secrets::MasterPassword::new("temporary vault".into()), true)?;
     std::fs::write(&paths.config_file, r#"[[account]]
 name="test"
@@ -3104,6 +3451,39 @@ auth={method="oauth2",provider="microsoft",client_id="fixture"}
         wait(|| cancel.is_cancelled());
         let err = rx.recv_timeout(std::time::Duration::from_secs(3))?.unwrap_err();
         assert!(err.contains(if respond { "access_denied" } else { "cancelled" }), "{err}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires GTK and a temporary THURN_HOME"]
+fn reply_format_settings() -> anyhow::Result<()> {
+    use thurn_core::config::{Format, ReplyFormat};
+    let (_app, gui, _db, _, _) = crate::live::tests::test_mailboxes()?;
+    Settings::open(&gui);
+    let s = gui.windows.settings.borrow().clone().unwrap();
+    s.list.select_row(s.list.row_at_index(0).as_ref());
+    let field = |name: &str| {
+        s.fields.borrow().iter().find(|f| f.path == ["compose", name]).unwrap()
+            .widget.clone().downcast::<gtk::DropDown>().unwrap()
+    };
+    assert_eq!(field("reply_format").selected(), 0);
+    let below = || s.fields.borrow().iter().find(|f| f.path == ["compose", "reply_below_selection"]).unwrap()
+        .widget.clone().downcast::<gtk::CheckButton>().unwrap();
+    assert!(!below().is_active());
+    field("format").set_selected(1);
+    for (index, value) in [(1, ReplyFormat::Plain), (2, ReplyFormat::Rich), (0, ReplyFormat::Original)] {
+        below().set_active(index != 0);
+        field("reply_format").set_selected(index);
+        s.save();
+        let cfg = s.on_disk_config().unwrap();
+        assert_eq!(cfg.compose.format, Format::Rich);
+        assert_eq!(cfg.compose.reply_format, value);
+        assert_eq!(cfg.compose.reply_below_selection, index != 0);
+        assert_eq!(below().is_active(), index != 0);
+        assert_eq!(gui.cfg().compose.reply_format, value);
+        assert_eq!(field("reply_format").selected(), index);
     }
     Ok(())
 }

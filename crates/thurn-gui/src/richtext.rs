@@ -10,7 +10,7 @@ use std::rc::Rc;
 pub struct RichEditor {
     pub view: gtk::TextView,
     /// Visible in rich-text mode.
-    pub bar: gtk::Box,
+    pub bar: gtk::ScrolledWindow,
     rich: Cell<bool>,
     /// Formatting to apply to the next insertion.
     pending: RefCell<BTreeSet<String>>,
@@ -143,7 +143,7 @@ impl RichEditor {
 
         let ed = Rc::new(RichEditor {
             view,
-            bar,
+            bar: crate::adaptive::toolbar(&bar, &[(&bullets, ""), (&numbers, ""), (&quote, ""), (&clear, "")]),
             rich: Cell::new(false),
             pending: RefCell::new(BTreeSet::new()),
             buttons,
@@ -316,6 +316,19 @@ impl RichEditor {
         self.rich.get()
     }
 
+    // Ignore spell checking, protected file placeholders and quote prefixes.
+    // A pristine quoted message is restored from the original MIME alternative.
+    pub(crate) fn loses_formatting(&self, intact: Option<(i32, i32)>) -> bool {
+        let buf = self.view.buffer();
+        (0..buf.line_count()).any(|line| {
+            if intact.is_some_and(|(a, b)| (a..=b).contains(&line)) { return false; }
+            self.runs(line).iter().any(|(_, tags)| tags.iter().any(|name| {
+                matches!(name.as_str(), "b" | "i" | "u" | "s" | "big" | "small")
+                    || name.starts_with("link:") || name.starts_with("img:")
+            }))
+        })
+    }
+
     /// Plain mode preserves quote prefixes and list markers when discarding rich formatting.
     pub fn set_rich(&self, rich: bool) {
         if rich == self.rich.get() {
@@ -323,11 +336,19 @@ impl RichEditor {
         }
         if !rich {
             let plain = self.to_plain();
-            self.view.buffer().set_text(&plain);
+            let buf = self.view.buffer();
+            // set_text clears GTK's undo history. Leave unchanged text in place.
+            if plain != self.text() || !self.images.borrow().is_empty() {
+                buf.set_text(&plain);
+            } else {
+                buf.remove_all_tags(&buf.start_iter(), &buf.end_iter());
+            }
+            self.images.borrow_mut().clear();
+            self.pending.borrow_mut().clear();
         } else {
             let text = self.text();
             self.rich.set(true);
-            self.load_plain(&text);
+            if text.lines().any(|line| line.starts_with('>')) { self.load_plain(&text); }
         }
         self.rich.set(rich);
         self.bar.set_visible(rich);
@@ -349,9 +370,8 @@ impl RichEditor {
             if i > 0 {
                 buf.insert(&mut end, "\n");
             }
-            let stripped = line.trim_start_matches(['>', ' ']);
-            if self.rich.get() && line.starts_with('>') {
-                buf.insert_with_tags_by_name(&mut end, stripped, &["quote"]);
+            if self.rich.get() && let Some(rest) = line.strip_prefix('>') {
+                buf.insert_with_tags_by_name(&mut end, rest.strip_prefix(' ').unwrap_or(rest), &["quote"]);
             } else {
                 buf.insert(&mut end, line);
             }
@@ -573,7 +593,12 @@ impl RichEditor {
             if !next.forward_to_tag_toggle(None::<&gtk::TextTag>) || next.offset() > end.offset() {
                 next = end;
             }
-            let tags: BTreeSet<String> = at.tags().iter().filter_map(|t| t.name().map(|n| n.to_string())).collect();
+            let mut tags: BTreeSet<String> = at.tags().iter().filter_map(|t| t.name().map(|n| n.to_string())).collect();
+            // Keep the draft placeholder intact when a selection spanning it
+            // is styled or linked. Its final link has its own formatting.
+            if tags.contains("shared-file") {
+                tags.clear();
+            }
             // Keep images separate from adjacent text during serialization.
             let mut from = at;
             let mut it = at;
@@ -607,7 +632,7 @@ impl RichEditor {
             if i.ends_line() {
                 return i.has_tag(&tag) || (i.backward_char() && i.has_tag(&tag));
             }
-            i.has_tag(&tag)
+            i.has_tag(&tag) && !buf.tag_table().lookup("shared-file").is_some_and(|t| i.has_tag(&t))
         })
     }
 
@@ -713,7 +738,13 @@ impl RichEditor {
 
     /// Insert the HTML subset produced by this editor, preserving supported formatting.
     pub fn insert_html(&self, at: &mut gtk::TextIter, html: &str) {
-        self.insert_html_with(at, html, &[]);
+        self.insert_html_with(at, html, &[], false);
+    }
+
+    /// Clean HTML has no pictures or sender styles. Its nested block wrappers
+    /// should not add empty lines each time the conversation is quoted.
+    pub fn insert_clean_quote(&self, at: &mut gtk::TextIter, html: &str) {
+        self.insert_html_with(at, html, &[], true);
     }
 
     /// Replace the draft body and resolve inline images by Content-ID.
@@ -721,12 +752,12 @@ impl RichEditor {
         let buf = self.view.buffer();
         buf.set_text("");
         let mut at = buf.start_iter();
-        self.insert_html_with(&mut at, html, images);
+        self.insert_html_with(&mut at, html, images, false);
         buf.place_cursor(&buf.start_iter());
     }
 
     /// Resolve cid: references against the supplied message parts.
-    pub fn insert_html_with(&self, at: &mut gtk::TextIter, html: &str, images: &[thurn_core::compose::Carried]) {
+    fn insert_html_with(&self, at: &mut gtk::TextIter, html: &str, images: &[thurn_core::compose::Carried], clean: bool) {
         let buf = self.view.buffer();
         // HTML5 parsing decodes both decimal and hexadecimal character references.
         let html = thurn_render::browser::for_editor(html);
@@ -734,10 +765,12 @@ impl RichEditor {
         let mut tags: Vec<String> = vec![];
         let mut list: Vec<(bool, usize)> = vec![];
         let mut first_line = true;
+        let mut pre = false;
+        let mut pictures = std::collections::HashMap::new();
         let mut rest = body;
         let unesc = |s: &str| s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&nbsp;", " ").replace("&amp;", "&");
         let newline = |at: &mut gtk::TextIter, first: &mut bool, tags: &[String]| {
-            if !*first {
+            if !*first && (!clean || !at.starts_line()) {
                 let names: Vec<&str> = tags.iter().filter(|t| *t == "quote").map(String::as_str).collect();
                 buf.insert_with_tags_by_name(at, "\n", &names);
             }
@@ -773,26 +806,54 @@ impl RichEditor {
                         }
                         ("a", false) => {
                             let href = tag.split("href=\"").nth(1).and_then(|h| h.split('"').next()).unwrap_or("");
-                            tags.push(format!("link:{}", unesc(href)));
+                            if !href.is_empty() { tags.push(format!("link:{}", unesc(href))); }
                         }
                         ("a", true) => pop("a"),
-                        ("blockquote", false) => tags.push("quote".into()),
+                        ("blockquote", false) => {
+                            if clean { newline(at, &mut first_line, &tags); }
+                            tags.push("quote".into());
+                        }
+                        ("pre", _) if clean => {
+                            newline(at, &mut first_line, &tags);
+                            pre = !closing;
+                        }
                         ("blockquote", true) => pop("quote"),
                         ("ul", false) => list.push((false, 0)),
                         ("ol", false) => list.push((true, 0)),
                         ("ul" | "ol", true) => {
                             list.pop();
                         }
-                        ("div" | "p", false) => newline(at, &mut first_line, &tags),
+                        ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", false) => {
+                            newline(at, &mut first_line, &tags);
+                            tags.push("b".into());
+                            tags.push("big".into());
+                        }
+                        ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => {
+                            pop("big");
+                            pop("b");
+                        }
+                        ("div" | "p" | "tr", false) => newline(at, &mut first_line, &tags),
+                        ("th" | "td", false) => {
+                            if !at.starts_line() { buf.insert(at, "    "); }
+                            if name == "th" { tags.push("b".into()); }
+                        }
+                        ("th", true) => pop("b"),
                         ("img", _) => {
-                            let cid = tag.split("src=\"cid:").nth(1).and_then(|c| c.split('"').next()).unwrap_or("");
-                            if let Some(p) = images.iter().find(|p| p.name == cid)
-                                && let Ok(t) = gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&p.data))
-                            {
-                                buf.insert_paintable(at, &t);
-                                self.images.borrow_mut().push((t, p.content_type.clone(), p.data.clone()));
+                            let Some(cid) = tag.split("src=\"cid:").nth(1).and_then(|c| c.split('"').next()) else { continue };
+                            let cid = unesc(cid);
+                            // Multiple references must not decode or attach the same picture repeatedly.
+                            let texture = pictures.entry(cid.clone()).or_insert_with(|| {
+                                let p = images.iter().find(|p| p.name == cid)?;
+                                let t = gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&p.data)).ok()?;
+                                self.images.borrow_mut().push((t.clone(), p.content_type.clone(), p.data.clone()));
+                                Some(t)
+                            });
+                            if let Some(t) = texture.as_ref() {
+                                buf.insert_paintable(at, t);
+                                first_line = false;
                             }
                         }
+                        ("br", _) if clean && at.starts_line() && !first_line => buf.insert(at, "\n"),
                         ("br", _) if !rest.starts_with("</div>") => newline(at, &mut first_line, &tags),
                         ("li", false) => {
                             newline(at, &mut first_line, &tags);
@@ -808,13 +869,27 @@ impl RichEditor {
                 }
                 found => {
                     let n = found.unwrap_or(rest.len());
-                    let text = unesc(&rest[..n]);
+                    let mut text = unesc(&rest[..n]);
                     rest = &rest[n..];
-                    if text.trim().is_empty() && text.contains('\n') {
+                    if clean && !pre {
+                        // Follow HTML whitespace rules rather than quoting source indentation.
+                        let mut space = at.starts_line() || (at.offset() > 0 && {
+                            let mut prev = *at;
+                            prev.backward_char() && prev.char() == ' '
+                        });
+                        text = text.replace(['\n', '\r', '\t', '\x0c'], " ");
+                        text.retain(|c| {
+                            let duplicate = space && c == ' ';
+                            space = c == ' ';
+                            !duplicate
+                        });
+                        if text.is_empty() { continue; }
+                    } else if !pre && text.trim().is_empty() && text.contains('\n') {
                         continue;  // Ignore indentation whitespace between HTML tags.
                     }
                     let start = at.offset();
                     buf.insert(at, &text);
+                    first_line = false;
                     let s = buf.iter_at_offset(start);
                     for t in &tags {
                         if t == "span" {
@@ -858,7 +933,10 @@ impl RichEditor {
 
     /// Use one div per editor line to preserve paragraph breaks in HTML mail.
     pub fn to_html(&self) -> String {
-        let buf = self.view.buffer();
+        self.html_lines(0..self.view.buffer().line_count())
+    }
+
+    pub(super) fn html_lines(&self, lines: std::ops::Range<i32>) -> String {
         let mut body = String::new();
         let mut open: Option<&'static str> = None;
         let close = |body: &mut String, open: &mut Option<&'static str>| {
@@ -866,7 +944,7 @@ impl RichEditor {
                 body.push_str(&format!("</{t}>"));
             }
         };
-        for l in 0..buf.line_count() {
+        for l in lines {
             let runs = self.runs(l);
             let plain: String = runs.iter().map(|(t, _)| t.as_str()).collect();
             let quote = self.line_is_quote(l);

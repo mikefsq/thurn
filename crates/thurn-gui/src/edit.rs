@@ -13,12 +13,13 @@ impl Gui {
     /// Run a text command on the focused text (`action`, e.g. "clipboard.copy").
     pub(crate) fn edit_focused(&self, action: &str) -> bool {
         #[cfg(feature = "blitz")]
-        if self.html.edit(action) || self.windows.messages.borrow().iter()
+        if (!self.preview.holding_content() && self.html.edit(action)) || self.windows.messages.borrow().iter()
             .filter_map(std::rc::Weak::upgrade).any(|window| window.pane().html.edit(action))
         {
             return true;
         }
         let Some(w) = self.focus_widget() else { return false };
+        if self.preview.holding_content() && w.is_ancestor(&self.preview.content) { return false; }
         let text = w.is::<gtk::Text>() || w.is::<gtk::TextView>();
         text && w.activate_action(action, None).is_ok()
     }

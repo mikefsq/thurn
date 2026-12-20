@@ -304,7 +304,9 @@ pub(super) fn install(gui: &Rc<Gui>, app: &gtk::Application, screenshot: Option<
                                         });
                                     }
                                     'S' => {
-                                        g.folders.selection.set_selected(1);
+                                        if let Some(account) = g.cfg().mail_accounts().next() {
+                                            g.folders.select_key(std::slice::from_ref(&account.name));
+                                        }
                                         g.subscriptions_dialog();
                                         glib::timeout_add_local_once(Duration::from_millis(2500), || {
                                             crate::devshots::snapshot_titled(|t| t.starts_with("Subscriptions"), &crate::devshots::path("subs.png"));

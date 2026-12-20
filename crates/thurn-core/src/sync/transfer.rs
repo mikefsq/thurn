@@ -20,14 +20,29 @@ pub(crate) async fn send_upload(
     wait: Duration,
 ) -> Result<Response> {
     let size = body.len();
-    let (tx, mut progress) = tokio::sync::watch::channel((Instant::now(), size == 0));
     let stream = futures::stream::poll_fn(move |_| {
         if body.is_empty() {
             return std::task::Poll::Ready(None);
         }
         let chunk = body.split_to(body.len().min(64 * 1024));
-        tx.send_replace((Instant::now(), body.is_empty()));
         std::task::Poll::Ready(Some(Ok::<_, io::Error>(chunk)))
+    });
+    send_stream(req, stream, size as u64, stall, wait).await
+}
+
+pub(crate) async fn send_stream(
+    req: RequestBuilder,
+    stream: impl futures::Stream<Item = io::Result<Bytes>> + Send + 'static,
+    size: u64,
+    stall: Duration,
+    wait: Duration,
+) -> Result<Response> {
+    use futures::TryStreamExt;
+    let (tx, mut progress) = tokio::sync::watch::channel((Instant::now(), size == 0));
+    let mut remaining = size;
+    let stream = stream.inspect_ok(move |chunk| {
+        remaining = remaining.saturating_sub(chunk.len() as u64);
+        tx.send_replace((Instant::now(), remaining == 0));
     });
     let send = req.header("Content-Length", size).body(reqwest::Body::wrap_stream(stream)).send();
     tokio::pin!(send);

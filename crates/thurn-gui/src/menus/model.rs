@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) const COLUMNS: &[(&str, &str)] = &[
     ("account", "Account"),
+    ("account-color", "Account Color"),
     ("attach", "Attachments"),
     ("from", "Correspondents"),
     ("date", "Date"),
@@ -19,12 +20,14 @@ pub(super) fn column_choices() -> gio::Menu {
     for (key, label) in COLUMNS {
         choices.append(Some(label), Some(&format!("win.col-{key}")));
     }
+    choices.append_section(None, &section(&[("Reset Columns", "win.reset-columns")]));
     choices
 }
 
 pub(super) fn sort_choices() -> gio::Menu {
     let sort = gio::Menu::new();
     for &(key, label) in COLUMNS.iter().chain([("subject", "Subject")].iter()) {
+        if key == "account-color" { continue; }
         let item = gio::MenuItem::new(Some(label), None);
         item.set_action_and_target_value(Some("win.sort"), Some(&key.to_variant()));
         sort.append_item(&item);
@@ -77,6 +80,13 @@ pub(crate) fn build(app: &gtk::Application) {
 
     let v = gio::Menu::new();
     let s = gio::Menu::new();
+    s.append_submenu(Some("Message List"), &section(&[("Columns", "win.message-list::columns"), ("Multiline", "win.message-list::multiline")]));
+    s.append_submenu(Some("Reading Pane"), &section(&[("Right", "win.reading-pane::right"), ("Bottom", "win.reading-pane::bottom"), ("Hidden", "win.reading-pane::hidden")]));
+    let lines = gio::Menu::new();
+    for n in 0..=5 {
+        lines.append(Some(&n.to_string()), Some(&format!("win.preview-lines::{n}")));
+    }
+    s.append_submenu(Some("Preview Lines"), &lines);
     s.append_submenu(Some("Columns"), &column_choices());
     s.append_submenu(Some("Sort By"), &sort_choices());
     s.append_submenu(Some("Threads"), &menu(&[section(&[("Threaded", "win.threads")]), section(&[("Expand All Threads", "win.threads-expand"), ("Collapse All Threads", "win.threads-collapse")])]));
@@ -137,6 +147,7 @@ pub(crate) fn build(app: &gtk::Application) {
             ("Redirect…", "win.redirect"),
             ("Edit as New / Edit Draft", "win.edit-new"),
             ("Send Again", "win.send-again"),
+            ("Scheduled Messages…", "win.scheduled"),
         ]),
     );
     message.append_section(None, &section(&[("Open in New Window", "win.open-window"), ("Open in Conversation", "win.open-conversation")]));
@@ -156,7 +167,7 @@ pub(crate) fn build(app: &gtk::Application) {
     bar.append_submenu(
         Some("_Tools"),
         &menu(&[
-            section(&[("Address Book", "win.address-book"), ("Calendar", "win.calendar")]),
+            section(&[("Address Book", "win.address-book"), ("Calendar", "win.calendar"), ("Stored Files…", "win.stored-files")]),
             section(&[("Rules…", "win.rules"), ("Run Rules on Folder", "win.run-rules-folder")]),
             section(&[("OpenPGP and S/MIME Keys…", "win.keys")]),
             section(&[("Activity", "win.activity"), ("Connection Doctor", "win.doctor")]),

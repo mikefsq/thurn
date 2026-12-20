@@ -26,6 +26,14 @@ impl CalendarWin {
         cal::occurrences(&self.objects.borrow(), from, to).into_iter().filter(|o| !hidden.contains(&o.calendar)).collect()
     }
 
+    pub(super) fn select_mini(&self, a: Date) {
+        self.mini_quiet.set(true);
+        if let Ok(dt) = glib::DateTime::from_local(a.year().into(), a.month() as i32, a.day() as i32, 0, 0, 0.0) {
+            self.mini.select_day(&dt);
+        }
+        self.mini_quiet.set(false);
+    }
+
     pub(super) fn redraw(self: &Rc<Self>) {
         // Keyboard navigation must update the view buttons too.
         let want = self.toggles.borrow().iter().find(|(v, b)| *v == self.view.get() && !b.is_active()).map(|(_, b)| b.clone());
@@ -38,13 +46,14 @@ impl CalendarWin {
         self.hits.borrow_mut().clear();
         self.chips.borrow_mut().clear();
         let a = self.anchor.get();
-        self.mini_quiet.set(true);
-        if let Ok(dt) = glib::DateTime::from_local(a.year().into(), a.month() as i32, a.day() as i32, 0, 0, 0.0) {
-            self.mini.select_day(&dt);
-        }
-        self.mini_quiet.set(false);
+        self.select_mini(a);
         let q = self.search.text().trim().to_lowercase();
+        self.views.set_visible(q.is_empty());
+        self.nav.set_visible(q.is_empty());
+        self.mini.set_sensitive(q.is_empty());
+        self.back.set_visible(!q.is_empty());
         if !q.is_empty() {
+            self.back.set_label(&format!("Back to {:?}", self.view.get()));
             self.title.set_markup("<big><b>Search</b></big>");
             return self.results(&q);
         }
@@ -112,6 +121,7 @@ impl CalendarWin {
                 if busy.contains(&d) {
                     l.add_css_class("busy");
                 }
+                if d == self.anchor.get() { l.add_css_class("chosen"); }
                 if d == today {
                     l.add_css_class("today");
                 }
@@ -151,6 +161,7 @@ impl CalendarWin {
             let day = start + n.days();
             let cell = gtk::Box::new(gtk::Orientation::Vertical, 1);
             cell.add_css_class("day");
+            if day == a { cell.add_css_class("chosen"); }
             if day.month() != a.month() {
                 cell.add_css_class("other");
             }
@@ -184,11 +195,21 @@ impl CalendarWin {
                 cell.append(&more);
             }
             let click = gtk::GestureClick::new();
-            let (w, d, c2) = (Rc::downgrade(self), day, cell.clone());
+            let (w, d, c2) = (Rc::downgrade(self), day, cell.downgrade());
             click.connect_pressed(move |_, n, x, y| {
-                if n == 2
-                    && let Some(me) = w.upgrade()
-                {
+                let (Some(me), Some(c2)) = (w.upgrade(), c2.upgrade()) else { return };
+                if n == 1 {
+                    me.anchor.set(d);
+                    if let Some(parent) = c2.parent() {
+                        let mut sibling = parent.first_child();
+                        while let Some(item) = sibling {
+                            item.remove_css_class("chosen");
+                            sibling = item.next_sibling();
+                        }
+                    }
+                    c2.add_css_class("chosen");
+                    me.select_mini(d);
+                } else if n == 2 {
                     let at = d.at(9, 0, 0, 0);
                     me.new_event(at, at + me.default_len(), false, c2.upcast_ref(), gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1));
                 }
@@ -197,9 +218,9 @@ impl CalendarWin {
             self.drop_day(&cell, day);
             let menu = gtk::GestureClick::new();
             menu.set_button(3);
-            let (w, d, c2) = (Rc::downgrade(self), day, cell.clone());
+            let (w, d, c2) = (Rc::downgrade(self), day, cell.downgrade());
             menu.connect_pressed(move |_, _, x, y| {
-                if let Some(me) = w.upgrade() {
+                if let (Some(me), Some(c2)) = (w.upgrade(), c2.upgrade()) {
                     me.slot_menu(c2.upcast_ref(), x, y, d.at(9, 0, 0, 0));
                 }
             });
@@ -395,23 +416,24 @@ impl CalendarWin {
         // List upcoming matches first, followed by past matches in reverse date order.
         let now = self.midnight(t);
         occ.sort_by_key(|o| if o.end >= now { (0, o.start.instant.as_second()) } else { (1, -o.start.instant.as_second()) });
-        occ.truncate(400);
+
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::None);
         let mut seen = HashSet::new();
-        let mut n = 0;
+        let mut results = Vec::new();
         for o in occ.iter().filter(|o| [&o.summary, &o.location, &o.description].iter().any(|s| s.to_lowercase().contains(q))) {
-            if !seen.insert((o.uid.clone(), o.start.date())) {
+            if !seen.insert((o.calendar, o.uid.clone(), o.instance, o.start.instant)) {
                 continue;
             }
-            n += 1;
+            if results.len() == 400 { break; }
+            results.push(o.clone());
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             row.set_margin_top(4);
             row.set_margin_bottom(4);
             row.set_margin_start(8);
             let when = gtk::Label::builder().label(o.start.strftime("%a %-d %b %Y").to_string()).width_chars(16).xalign(0.0).css_classes(["dim"]).build();
             let time = gtk::Label::builder().label(if o.all_day { "all-day".into() } else { o.start.strftime(hm()).to_string() }).width_chars(7).xalign(0.0).css_classes(["dim"]).build();
-            let title = gtk::Label::builder().xalign(0.0).hexpand(true).build();
+            let title = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
             title.set_markup(&format!(
                 "<span foreground=\"{}\">●</span> {}{}",
                 hex(&self.colour_of(o.calendar)),
@@ -421,24 +443,27 @@ impl CalendarWin {
             row.append(&when);
             row.append(&time);
             row.append(&title);
+            if let Some(c) = self.calendar(o.calendar) {
+                let source = self.calendar_label(&c);
+                row.append(&gtk::Label::builder().label(&source).tooltip_text(&source).max_width_chars(26)
+                    .ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["dim"]).margin_end(8).build());
+            }
             let r = gtk::ListBoxRow::new();
             r.set_child(Some(&row));
-            let (w, d) = (Rc::downgrade(self), o.start.date());
-            let click = gtk::GestureClick::new();
-            click.connect_released(move |_, _, _, _| {
-                if let Some(me) = w.upgrade() {
-                    me.search.set_text("");
-                    me.anchor.set(d);
-                    me.view.set(View::Day);
-                    me.redraw();
-                }
-            });
-            r.add_controller(click);
             list.append(&r);
         }
-        if n == 0 {
+        let count = results.len();
+        let weak = Rc::downgrade(self);
+        list.connect_row_activated(move |_, row| {
+            if let Some(me) = weak.upgrade() && let Some(event) = results.get(row.index() as usize) {
+                me.view.set(View::Day);
+                me.show_saved_event(event);
+            }
+        });
+        if count == 0 {
             self.body.append(&gtk::Label::builder().label("Nothing found.").css_classes(["dim"]).margin_top(20).build());
         } else {
+            self.title.set_text(&format!("Search · {}{count} results", if count == 400 { "first " } else { "" }));
             self.body.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());
         }
     }
@@ -450,8 +475,8 @@ impl CalendarWin {
         self.anchor.set(match self.view.get() {
             View::Day => a + dir.days(),
             View::Week => a + dir.weeks(),
-            View::Month => a.first_of_month() + dir.months(),
-            View::Year => a.first_of_year() + dir.years(),
+            View::Month => a + dir.months(),
+            View::Year => a + dir.years(),
         });
         self.redraw();
     }

@@ -175,8 +175,8 @@ Message files, iCalendar event files, and mailto: links open in the running appl
 Open .ics, .ical, .icalendar, and legacy .vcs files to preview events before importing.
 Open .vcf, .vcard, or a vCard named .icard to preview contacts and choose an address book.
 .PP
-On Linux, enable background operation under General, Reading and Writing in
-Account Settings to keep syncing after closing all windows. Run thurn again
+On Linux, enable background operation in Settings under General,
+Notifications & Background to keep syncing after closing all windows. Run thurn again
 to reopen Mail. Choose Quit to exit.
 .SH OPTIONS
 .TP

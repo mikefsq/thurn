@@ -99,12 +99,13 @@ impl Quantity {
         (Self { key, label, initial, units, mode, number, unit }, row)
     }
 
-    fn edit(&self) -> anyhow::Result<Option<Value>> {
+    fn amount(&self) -> anyhow::Result<Amount> {
         let value = match self.mode.as_ref().map(|m| m.selected()) {
             Some(0) => Amount::All,
             Some(1) => Amount::None,
             _ => {
-                let scale = self.units.choices()[self.unit.selected() as usize].1;
+                let scale = self.units.choices().get(self.unit.selected() as usize)
+                    .ok_or_else(|| anyhow::anyhow!("Choose a unit for {}.", self.label))?.1;
                 let n = self.number.text().trim().parse::<u64>().ok().and_then(|n| n.checked_mul(scale))
                     .ok_or_else(|| anyhow::anyhow!("{} requires a whole number in range.", self.label))?;
                 if matches!(self.units, Units::Age) && n > u64::from(u32::MAX) {
@@ -116,6 +117,11 @@ impl Quantity {
                 Amount::Limit(n)
             }
         };
+        Ok(value)
+    }
+
+    fn edit(&self) -> anyhow::Result<Option<Value>> {
+        let value = self.amount()?;
         Ok((value != self.initial).then(|| Value::Str(self.units.encode(value))))
     }
 }
@@ -197,11 +203,14 @@ impl FolderPicker {
 pub(super) struct SyncForm {
     quantities: Vec<Quantity>,
     folders: Vec<FolderPicker>,
+    summary: gtk::Label,
 }
 
 impl SyncForm {
     pub(super) fn new(settings: &Settings, account: &Account) -> Self {
         let tab = settings.tab("Sync");
+        let summary = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(60).build();
+        tab.append(&summary);
         let offline = settings.section(&tab, "Offline mail");
         let schedule = settings.section(&tab, "Folders and updates");
         let policy = &account.sync;
@@ -252,7 +261,49 @@ impl SyncForm {
         settings.field(&schedule, 3, &account.name, "When a local mail file is deleted", &["sync","local_delete"],
             Kind::LabeledChoice(&["trash","expunge","ignore"], &["Move to server Trash", "Delete permanently on server", "Keep on server"]),
             "Applies when another program deletes a file from your Maildir.");
-        Self { quantities, folders }
+        let delete = schedule.child_at(1, 3).and_downcast::<gtk::DropDown>().unwrap();
+        let note = Settings::account_detail(&schedule, 4, "", "");
+        let explain = move |choice: &gtk::DropDown| note.set_text(match choice.selected() {
+            0 => "Deleting a file outside Thurn moves the message to Trash on the server and your other devices.",
+            1 => "Deleting a file outside Thurn permanently deletes the server copy without moving it to Trash.",
+            _ => "Deleting a file outside Thurn leaves the server copy unchanged.",
+        });
+        explain(&delete);
+        delete.connect_selected_notify(explain);
+        Self { quantities, folders, summary }
+    }
+
+    pub(super) fn update_summary(&self) {
+        let describe = || -> anyhow::Result<String> {
+            let mut parts: Vec<String> = Vec::new();
+            for q in &self.quantities {
+                if matches!(q.units, Units::Interval) { continue; }
+                let amount = q.amount()?;
+                let limit = || {
+                    let unit = q.unit.selected_item().and_downcast::<gtk::StringObject>().unwrap();
+                    format!("{} {}", q.number.text().trim(), unit.string())
+                };
+                let part = match (q.key, amount) {
+                    ("headers", Amount::All) => "List all messages.".into(),
+                    ("headers", Amount::None) => return Ok("No new message headers will be downloaded.".into()),
+                    ("headers", _) => format!("List messages from the last {}.", limit()),
+                    ("bodies", Amount::None) => {
+                        parts.push("Download messages when you open them.".into());
+                        break;
+                    }
+                    ("bodies", Amount::All) => "Keep all listed messages offline.".into(),
+                    ("bodies", _) => format!("Keep the last {} offline.", limit()),
+                    ("attachments", Amount::All) => "Include all attachments.".into(),
+                    ("attachments", Amount::None | Amount::Limit(0)) => "Download attachments on demand.".into(),
+                    ("attachments", _) => format!("Include attachments up to {} each.", limit()),
+                    ("max_body_size", _) => format!("Messages over {} download when opened.", limit()),
+                    _ => continue,
+                };
+                parts.push(part);
+            }
+            Ok(parts.join(" "))
+        };
+        self.summary.set_text(&describe().unwrap_or_else(|e| e.to_string()));
     }
 
     pub(super) fn edits(&self) -> anyhow::Result<Edits> {
@@ -302,7 +353,17 @@ mod tests {
 
         let names = vec!["INBOX".into(), "Accounts, Europe".into()];
         let (picker, menu) = FolderPicker::new("watch", &names, &[]);
-        let form = SyncForm { quantities: vec![], folders: vec![picker] };
+        let form = SyncForm { quantities: vec![age, size, interval], folders: vec![picker], summary: gtk::Label::new(None) };
+        form.update_summary();
+        assert_eq!(form.summary.text(), "Download messages when you open them.");
+        let [age, _, interval] = &form.quantities[..] else { unreachable!() };
+        age.mode.as_ref().unwrap().set_selected(2);
+        form.update_summary();
+        assert_eq!(form.summary.text(), "Keep the last 2 years offline. Messages over 25 MiB download when opened.");
+        age.number.set_text("1");
+        interval.number.set_text("5");
+        form.quantities[1].number.set_text("12345");
+        form.quantities[1].unit.set_selected(0);
         assert!(form.edits().unwrap().is_empty());
         let panel = menu.popover().unwrap().child().unwrap();
         let custom = panel.last_child().unwrap();

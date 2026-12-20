@@ -65,6 +65,8 @@ pub enum Cmd {
     /// Acknowledge consumption of earlier commands, including reported failures.
     BatchEnd(mpsc::Sender<()>),
     FetchBody(i64),
+    /// As FetchBody, with a receipt for the individual reader request.
+    Preview(i64, Option<tokio::sync::oneshot::Sender<()>>),
     Complete(i64),
     SetFlag { id: i64, flag: u8, on: bool },
     /// Tag or untag (an IMAP/JMAP keyword).
@@ -82,6 +84,15 @@ pub enum Cmd {
     Folder(crate::actions::FolderOp),
     /// Send a message built elsewhere as it is (Redirect).
     Transmit(Box<crate::compose::Built>),
+}
+
+impl Cmd {
+    /// A dropped command (including a disabled account) also ends the wait.
+    /// The usual Body event still refreshes every window on success.
+    pub fn preview(id: i64) -> (Self, impl std::future::Future<Output = bool>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self::Preview(id, Some(tx)), async { rx.await.is_ok() })
+    }
 }
 
 #[derive(Debug, PartialEq)]

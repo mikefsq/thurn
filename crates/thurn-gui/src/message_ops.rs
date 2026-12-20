@@ -4,6 +4,11 @@ use crate::dialogs::{ask_text, confirm};
 use crate::html_api::HtmlApi as _;
 use std::cell::RefCell;
 
+const EML_TITLE: &str = "Save Original EML with All Headers and Attachments";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Output { Print, Pdf, Eml }
+
 /// Never overwrite another export or an existing file, even if subjects collide.
 pub(super) fn export_eml(dir: &std::path::Path, base: &str, raw: &[u8],
                          suffixes: &mut std::collections::HashMap<String, usize>) -> std::io::Result<std::path::PathBuf> {
@@ -44,19 +49,37 @@ fn save_message(status: gtk::Label, path: std::path::PathBuf,
     });
 }
 
+#[derive(Clone, Copy)]
+enum Load { Selection, Window, Complete }
+
+struct Preparing(gtk::Window);
+
+impl Drop for Preparing {
+    fn drop(&mut self) { self.0.close(); }
+}
+
 impl Gui {
     fn with_selected_raw(&self, then: impl FnOnce(&Rc<Gui>, store::Row, String, Vec<u8>) + 'static) {
         let Some(row) = self.list.selected() else { return self.set_status("select one message first", false) };
+        self.with_row_raw(row, Load::Selection, then);
+    }
+
+    fn with_row_raw(&self, row: store::Row, target: Load,
+                    then: impl FnOnce(&Rc<Gui>, store::Row, String, Vec<u8>) + 'static) {
         let Some(account) = self.account_of(row.folder_id) else { return };
         let (weak, paths, id) = (self.weak.clone(), self.paths.clone(), row.id);
         glib::spawn_future_local(async move {
             let raw = gio::spawn_blocking(move || {
                 let timer = crate::profile::Timer::start();
-                let raw = store::Store::open_reader(&paths)?.load_body(id)?;
+                let store = store::Store::open_reader(&paths)?;
+                let raw = match target {
+                    Load::Complete => Some(store.load_complete_body(id)?.ok_or_else(|| anyhow::anyhow!("The message or its attachments could not be downloaded."))?),
+                    _ => store.load_body(id)?,
+                };
                 timer.record("gtk_load_message", raw.as_ref().map_or(0, Vec::len));
                 anyhow::Ok(raw)
             }).await;
-            let Some(g) = weak.upgrade().filter(|g| g.list.selected().is_some_and(|r| r.id == id)) else { return };
+            let Some(g) = weak.upgrade().filter(|g| !matches!(target, Load::Selection) || g.list.selected().is_some_and(|r| r.id == id)) else { return };
             match raw {
                 Ok(Ok(Some(raw))) => then(&g, row, account, raw),
                 Ok(Ok(None)) => {
@@ -71,17 +94,29 @@ impl Gui {
 
     /// View → Message Source (Ctrl+U), or only the headers.
     pub(crate) fn show_source(&self, headers_only: bool) {
-        self.with_selected_raw(move |g, row, _, raw| g.source_window(row, raw, headers_only));
+        self.with_selected_raw(move |g, row, _, raw| g.source_window(g.window.upcast_ref(), row, Arc::new(raw), headers_only));
     }
 
-    fn source_window(&self, row: store::Row, raw: Vec<u8>, headers_only: bool) {
+    pub(crate) fn window_source(&self, parent: &gtk::Window, row: store::Row, headers_only: bool) {
+        if let Some(raw) = self.files.borrow().get(&row.id).cloned() {
+            return self.source_window(parent, row, raw, headers_only);
+        }
+        let parent = parent.downgrade();
+        self.with_row_raw(row, Load::Window, move |g, row, _, raw| {
+            if let Some(parent) = parent.upgrade().filter(|w| w.get_visible()) {
+                g.source_window(&parent, row, Arc::new(raw), headers_only);
+            }
+        });
+    }
+
+    fn source_window(&self, parent: &gtk::Window, row: store::Row, raw: Arc<Vec<u8>>, headers_only: bool) {
         let timer = crate::profile::Timer::start();
         const MAX: usize = 2 * 1024 * 1024;
         let text = String::from_utf8_lossy(&raw[..raw.len().min(MAX)]).replace("\r\n", "\n").replace('\0', "�");
         let shown = if headers_only { text.split("\n\n").next().unwrap_or("") } else { &text };
         let win = gtk::Window::builder()
             .title(format!("{} — {}", if headers_only { "Headers" } else { "Source" }, row.subject))
-            .transient_for(&self.window)
+            .transient_for(parent)
             .default_width(900)
             .default_height(700)
             .build();
@@ -94,14 +129,23 @@ impl Gui {
         bar.set_margin_top(6);
         bar.set_margin_bottom(6);
         let find = gtk::SearchEntry::builder().placeholder_text("Find").hexpand(true).build();
-        let save = gtk::Button::with_label("Save As…");
+        let copy = gtk::Button::with_label("Copy Displayed Text");
+        let buffer = view.buffer();
+        copy.connect_clicked(move |b| {
+            b.clipboard().set_text(&buffer.text(&buffer.start_iter(), &buffer.end_iter(), true));
+        });
+        let partial = row.id >= 0 && self.store.is_partial(row.id).unwrap_or(true);
+        let save = gtk::Button::with_label(if partial { "Download and Save Full EML…" } else { "Save Full EML…" });
         bar.append(&find);
+        bar.append(&copy);
         bar.append(&save);
         if raw.len() > MAX && shown.len() == text.len() {
-            bar.append(&gtk::Label::new(Some("Showing the first 2 MiB. Save As keeps the full source.")));
+            bar.append(&gtk::Label::new(Some("Showing the first 2 MiB.")));
         }
         let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
         b.append(&bar);
+        b.append(&gtk::Label::builder().xalign(0.0).wrap(true).margin_start(8).margin_bottom(6).css_classes(["dim"])
+            .label("Check for private addresses, routing details and tokens before sharing. Saving includes the full message and attachments.").build());
         b.append(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build());
         win.set_child(Some(&b));
         let v = view.clone();
@@ -119,11 +163,18 @@ impl Gui {
         let s2 = s1.clone();
         find.connect_search_changed(move |e| s1(e, false));
         find.connect_activate(move |e| s2(e, true));
-        let (w, subject, raw) = (win.downgrade(), row.subject, std::sync::Arc::new(raw));
+        let (w, subject) = (win.downgrade(), row.subject);
         let self_status = self.status.clone();
+        let weak = self.weak.clone();
         save.connect_clicked(move |_| {
+            if partial {
+                if let (Some(g), Some(parent)) = (weak.upgrade(), w.upgrade()) {
+                    g.output_messages(&parent, vec![row.id], subject.clone(), Output::Eml);
+                }
+                return;
+            }
             let name: String = subject.chars().map(|c| if c.is_alphanumeric() || " -_.,()".contains(c) { c } else { '_' }).take(60).collect();
-            let d = gtk::FileDialog::builder().title("Save Message").initial_name(format!("{}.eml", name.trim())).build();
+            let d = gtk::FileDialog::builder().title(EML_TITLE).initial_name(format!("{}.eml", name.trim())).build();
             let Some(w) = w.upgrade() else { return };
             let raw = raw.clone();
             let status = self_status.clone();
@@ -228,8 +279,55 @@ impl Gui {
 
     /// Reopen drafts in place. Use a new composition for Edit as New elsewhere.
     pub(crate) fn compose_from_message(self: &Rc<Self>, mode: &str) {
+        if let Some(row) = self.list.selected() {
+            self.prepare_composition(mode, row);
+        } else {
+            self.set_status("Select a message first", false);
+        }
+    }
+
+    /// Keep the chosen row through the download even if the selection moves.
+    /// Closing the progress window cancels opening the editor, not the cache fill.
+    pub(super) fn prepare_composition(self: &Rc<Self>, mode: &str, row: store::Row) {
         let mode = mode.to_owned();
-        self.with_selected_raw(move |g, row, account, raw| g.compose_loaded(&mode, row, account, raw));
+        let progress = if !row.has_body || self.store.is_partial(row.id).unwrap_or(false) {
+            let window = gtk::Window::builder().title("Preparing Message").transient_for(&self.window)
+                .destroy_with_parent(true).default_width(400).build();
+            let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10)
+                .margin_top(16).margin_bottom(16).margin_start(16).margin_end(16).build();
+            b.append(&gtk::Spinner::builder().spinning(true).build());
+            b.append(&gtk::Label::builder().label("Downloading message and attachments…").wrap(true).build());
+            b.append(&gtk::Label::builder().label(&row.subject).ellipsize(gtk::pango::EllipsizeMode::End).build());
+            let cancel = gtk::Button::builder().label("Cancel").halign(gtk::Align::End).build();
+            let w = window.downgrade();
+            cancel.connect_clicked(move |_| { if let Some(w) = w.upgrade() { w.close(); } });
+            b.append(&cancel);
+            window.set_child(Some(&b));
+            window.present();
+            Some(window)
+        } else { None };
+        let progress = progress.map(Preparing);
+        self.with_complete_messages(vec![row.id], move |g, _| {
+            if let Some(w) = progress.as_ref() && !w.0.get_visible() { return; }
+            let now = match g.store.row(row.id) {
+                Ok(Some(current)) if current.folder_id == row.folder_id && current.message_id == row.message_id => current,
+                _ => {
+                    drop(progress);
+                    return g.set_status("The original message is no longer available.", true);
+                }
+            };
+            g.with_row_raw(now, Load::Complete, move |g, row, account, raw| {
+                if let Some(w) = progress && !w.0.get_visible() { return; }
+                if mode == "scheduled" && !matches!(row.draft_schedule, Some(thurn_core::compose::DraftSchedule::Scheduled(_))) {
+                    return g.set_status("The schedule changed. Reopen Scheduled Messages.", true);
+                }
+                if mode == "forward" {
+                    if let Some(sender) = g.mail_account_for(Some(row.folder_id)) { g.forward_loaded(row, sender, raw); }
+                    return;
+                }
+                g.compose_loaded(&mode, row, account, raw);
+            });
+        });
     }
 
     fn compose_loaded(self: &Rc<Self>, mode: &str, row: store::Row, account: String, raw: Vec<u8>) {
@@ -241,13 +339,8 @@ impl Gui {
                 .is_some_and(|a| self.cfg().accounts.iter().any(|x| x.is_me(&a)));
             if !sent && !mine { return self.set_status("Send Again is for messages you sent (Edit as New works on any)", false); }
         }
-        if self.store.is_partial(row.id).unwrap_or(false) {
-            self.engine.send(&account, Cmd::Complete(row.id));
-            self.set_status("downloading the attachments first — try again in a moment", false);
-            return;
-        }
         let is_draft = self.store.folder_special(row.folder_id).ok().flatten().as_deref() == Some("drafts");
-        if is_draft && mode != "forward-attached" {
+        if is_draft && matches!(mode, "edit" | "scheduled" | "send-again") {
             let g = self.clone();
             let edit = move |reviewed| {
                 match g.store.open_draft(&g.cfg(), &g.paths, &account, row.id, &raw, reviewed) {
@@ -275,7 +368,20 @@ impl Gui {
             _ => Draft::edit_as_new(&self.cfg(), &account, &raw, false),
         };
         match draft {
-            Ok(d) => { compose::Compose::open(self, d, None, None); }
+            Ok(d) if mode == "template" => {
+                let files = d.attachments.len() + d.carried.len() + d.unresolved.len();
+                let recipients = d.recipients().join(", ");
+                let detail = format!("From {} ({})\nRecipients including Cc and Bcc: {}\nAttachments: {files}",
+                    d.from, self.account_label(&d.account), if recipients.is_empty() { "None" } else { &recipients });
+                let weak = self.weak.clone();
+                confirm(self.window.upcast_ref(), "Create a message from this template?", &detail, "Create Message", move || {
+                    if let Some(g) = weak.upgrade() { compose::Compose::open(&g, d, None, None); }
+                });
+            }
+            Ok(d) => {
+                let editor = compose::Compose::open(self, d, None, None);
+                if mode != "forward-attached" { editor.say("New copy. The original message is unchanged.", false); }
+            }
             Err(e) => self.set_status(&format!("{e:#}"), true),
         }
     }
@@ -287,7 +393,7 @@ impl Gui {
 
     fn redirect_loaded(self: &Rc<Self>, row: store::Row, account: String, raw: Vec<u8>) {
         let g = Rc::downgrade(self);
-        let label = format!("Send “{}” on unchanged to (replies will go to its sender):", row.subject);
+        let label = format!("Redirect “{}” with the original sender. Replies go to that sender. Redirect to", row.subject);
         ask_text(self.window.upcast_ref(), "Redirect", &label, "", "Redirect", move |to| {
             let Some(g) = g.upgrade() else { return };
             let addrs = thurn_core::compose::parse_addrs(&to);
@@ -303,8 +409,8 @@ impl Gui {
 
     // Finish pending downloads before opening a file dialog. Hold only IDs
     // until the user has selected the destination.
-    fn with_complete_messages(&self, done: impl FnOnce(&Gui, Vec<i64>) + 'static) {
-        let ids = self.selected_ids(false);
+    fn with_complete_messages(&self, ids: Vec<i64>, done: impl FnOnce(&Gui, Vec<i64>) + 'static) {
+        if ids.len() == 1 && ids[0] < 0 { return done(self, ids); }
         if ids.is_empty() { return self.set_status("Select a message first", false); }
         let weak = self.weak.clone();
         glib::spawn_future_local(async move {
@@ -336,8 +442,53 @@ impl Gui {
         });
     }
 
+    pub(crate) fn output_selected(&self, output: Output) {
+        let ids = self.selected_ids(false);
+        if ids.is_empty() { return self.set_status("Select a message first", false); }
+        let subject = self.list.selected().map(|row| row.subject).unwrap_or_else(|| "Messages".into());
+        self.output_messages(self.window.upcast_ref(), ids, subject, output);
+    }
+
+    // Freeze the target before opening a dialog. A standalone reader can show
+    // a message that is no longer in the main window's folder or selection.
+    pub(crate) fn output_messages(&self, parent: &gtk::Window, ids: Vec<i64>, subject: String, output: Output) {
+        if ids.is_empty() { return; }
+        if matches!(output, Output::Eml) {
+            let window = parent.downgrade();
+            return self.with_complete_messages(ids, move |g, ids| {
+                if let Some(parent) = window.upgrade().filter(|w| w.get_visible()) {
+                    g.save_complete_messages(&parent, ids, &subject);
+                }
+            });
+        }
+        let pdf = matches!(output, Output::Pdf);
+        let action = if pdf { "Export as PDF" } else { "Print" };
+        let scope = if ids.len() == 1 { "this message".to_owned() } else { format!("{} messages", ids.len()) };
+        let (weak, window) = (self.weak.clone(), parent.downgrade());
+        confirm(parent, &format!("{action} — {scope}?"),
+            "Plain text with From, To, Cc, Date and Subject. Attachments and HTML formatting are omitted.",
+            if pdf { "Choose File…" } else { "Print…" }, move || {
+                let (Some(g), Some(parent)) = (weak.upgrade(), window.upgrade()) else { return };
+                if !pdf { return g.print_messages(&parent, ids, None); }
+                let name: String = subject.chars().take(60).map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
+                let dialog = gtk::FileDialog::builder().title("Export as PDF").initial_name(format!("{}.pdf", name.trim())).modal(true).build();
+                dialog.save(Some(&parent), gio::Cancellable::NONE, move |r| {
+                    if let (Some(g), Some(parent), Some(path)) = (weak.upgrade(), window.upgrade(), r.ok().and_then(|f| f.path())) {
+                        g.print_messages(&parent, ids, Some(path));
+                    }
+                });
+            });
+    }
+
+    #[cfg(feature = "dev-shots")]
     pub(crate) fn print(&self, to_file: Option<std::path::PathBuf>) {
-        self.with_complete_messages(move |g,ids| {
+        self.print_messages(self.window.upcast_ref(), self.selected_ids(false), to_file);
+    }
+
+    fn print_messages(&self, parent: &gtk::Window, ids: Vec<i64>, to_file: Option<std::path::PathBuf>) {
+        let window = parent.downgrade();
+        self.with_complete_messages(ids, move |g,ids| {
+            let external = g.files.borrow().get(&ids[0]).cloned();
             let (weak,paths) = (g.weak.clone(), g.paths.clone());
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || -> anyhow::Result<_> {
@@ -345,7 +496,10 @@ impl Gui {
                     let mut pages = Vec::new();
                     let mut skipped = false;
                     for id in ids {
-                        let raw = store.load_complete_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?;
+                        let raw = match &external {
+                            Some(raw) => raw.clone(),
+                            None => Arc::new(store.load_complete_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?),
+                        };
                         let o = thurn_core::crypto::open_quiet(&raw);
                         if o.report.locked || o.report.decrypt_error.is_some() {
                             skipped = true;
@@ -364,16 +518,12 @@ impl Gui {
                 };
                 if skipped { g.set_status("Encrypted messages that can't be read were left out", true); }
                 if pages.is_empty() { return; }
-                print_text(pages,g.window.upcast_ref(),to_file);
+                if let Some(parent) = window.upgrade().filter(|w| w.get_visible()) { print_text(pages, &parent, to_file); }
             });
         });
     }
 
-    pub(crate) fn save_messages(&self) {
-        self.with_complete_messages(Self::save_complete_messages);
-    }
-
-    fn save_complete_messages(&self, ids: Vec<i64>) {
+    fn save_complete_messages(&self, parent: &gtk::Window, ids: Vec<i64>, subject: &str) {
         let name = |subject: &str| {
             let n: String = subject.chars().map(|c| if c.is_alphanumeric() || " -_.,()".contains(c) { c } else { '_' }).take(60).collect();
             if n.trim().is_empty() { "message".to_string() } else { n.trim().to_string() }
@@ -381,25 +531,27 @@ impl Gui {
         let status = self.status.clone();
         if ids.len() == 1 {
             let paths = self.paths.clone();
-            let Ok(Some(row)) = self.store.row(ids[0]) else {
-                return self.set_status("Message unavailable",true);
-            };
-            let d = gtk::FileDialog::builder().title("Save Message").initial_name(format!("{}.eml", name(&row.subject))).build();
+            let id = ids[0];
+            let external = self.files.borrow().get(&id).cloned();
+            let d = gtk::FileDialog::builder().title(EML_TITLE).initial_name(format!("{}.eml", name(subject))).build();
             d.set_initial_folder(Some(&gio::File::for_path(thurn_core::attachments::download_dir())));
-            d.save(Some(&self.window), None::<&gio::Cancellable>, move |f| {
+            d.save(Some(parent), None::<&gio::Cancellable>, move |f| {
                 if let Ok(f) = f
                     && let Some(p) = f.path()
                 {
-                    save_message(status, p, move || store::Store::open_reader(&paths)?
-                        .load_complete_body(row.id)?.map(std::sync::Arc::new).ok_or_else(|| anyhow::anyhow!("Message unavailable")));
+                    save_message(status, p, move || match external {
+                        Some(raw) => Ok(raw),
+                        None => store::Store::open_reader(&paths)?.load_complete_body(id)?
+                            .map(Arc::new).ok_or_else(|| anyhow::anyhow!("Message unavailable")),
+                    });
                 }
             });
             return;
         }
-        let d = gtk::FileDialog::builder().title(format!("Save {} Messages In", ids.len())).build();
+        let d = gtk::FileDialog::builder().title(format!("Save {} Original EML Files with All Headers and Attachments", ids.len())).build();
         d.set_initial_folder(Some(&gio::File::for_path(thurn_core::attachments::download_dir())));
         let paths = self.paths.clone();
-        d.select_folder(Some(&self.window), None::<&gio::Cancellable>, move |f| {
+        d.select_folder(Some(parent), None::<&gio::Cancellable>, move |f| {
             let Some(dir) = f.ok().and_then(|f| f.path()) else { return };
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || -> anyhow::Result<()> {

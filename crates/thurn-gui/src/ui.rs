@@ -10,17 +10,9 @@ pub(super) fn tool_button(icon: &str, label: &str, action: &str, tip: &str) -> g
     b.set_child(Some(&c));
     b.set_action_name(Some(action));
     b.set_tooltip_text(Some(tip));
+    b.update_property(&[gtk::accessible::Property::Label(label)]);
     b.add_css_class("flat");
     b
-}
-
-pub(super) fn folder_menu(scans: &gio::Menu) -> gio::Menu {
-    menus::menu(&[
-        menus::section(&[("New Folder…", "win.folder-new"), ("Rename Folder…", "win.folder-rename"), ("Delete Folder…", "win.folder-delete")]),
-        menus::section(&[("Mark Folder Read", "win.folder-read"), ("Empty Trash…", "win.empty-trash"), ("Empty Spam…", "win.empty-junk")]),
-        scans.clone(),
-        menus::section(&[("Subscriptions…", "win.subscriptions")]),
-    ])
 }
 
 pub(super) fn build_ui(
@@ -54,6 +46,7 @@ pub(super) fn build_ui(
 }
 
 struct Chrome {
+    sidebar: sidebar::Sidebar,
     window: gtk::ApplicationWindow,
     folders: folders::FolderPane,
     list: list::MessageList,
@@ -61,11 +54,14 @@ struct Chrome {
     search: gtk::SearchEntry,
     toggles: Vec<(gtk::ToggleButton, &'static str)>,
     status: gtk::Label,
+    scope: gtk::Button,
     count: gtk::Label,
     list_spinner: gtk::Spinner,
+    feedback: ListFeedback,
+    workspace: gtk::Stack,
     folders_paned: gtk::Paned,
     preview_paned: gtk::Paned,
-    undo: gtk::Button,
+    undo: gtk::Box,
     undo_act: gtk::Button,
     saved_btn: gtk::MenuButton,
     #[cfg(target_os = "macos")]
@@ -82,6 +78,14 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
 
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     toolbar.add_css_class("toolbar");
+    let toggle = gtk::ToggleButton::builder().icon_name("sidebar-show-symbolic")
+        .css_classes(["flat"]).action_name("win.folder-pane").tooltip_text("Show Folders").build();
+    toggle.connect_active_notify(|b| {
+        let label = if b.is_active() { "Hide Folders" } else { "Show Folders" };
+        b.set_tooltip_text(Some(label));
+        b.update_property(&[gtk::accessible::Property::Label(label)]);
+    });
+    toolbar.append(&toggle);
     for (icon, label, action, tip) in [
         ("mail-send-receive-symbolic", "Get Messages", "win.sync", "Check all accounts now (F5)"),
         ("mail-message-new-symbolic", "Write", "win.compose", "New message (Ctrl+N)"),
@@ -97,24 +101,26 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
         toolbar.append(&tool_button(icon, label, action, tip));
     }
     toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    for (icon, label, action, tip) in [
-        ("folder-documents-symbolic", "Archive", "win.archive", "Ctrl+E"),
-        ("mail-mark-junk-symbolic", "Spam", "win.junk", "Move to the Spam folder"),
-        ("user-trash-symbolic", "Delete", "win.delete", "Delete"),
-    ] {
-        toolbar.append(&tool_button(icon, label, action, tip));
-    }
+    let archive = tool_button("folder-documents-symbolic", "Archive", "win.archive", "Ctrl+E");
+    let junk = tool_button("mail-mark-junk-symbolic", "Spam", "win.junk", "Move to the Spam folder");
+    let delete = tool_button("user-trash-symbolic", "Delete", "win.delete", "Delete");
+    for button in [&archive, &junk, &delete] { toolbar.append(button); }
 
     let search = gtk::SearchEntry::builder()
         .placeholder_text("Search messages")
         .tooltip_text("Example: from:alex has:attachment. To search other folders, use in:Archive or account:work.")
         .hexpand(true)
         .build();
+    search.set_width_chars(6);
     let searchbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     searchbar.add_css_class("searchbar");
     let saved_btn = gtk::MenuButton::builder().label("★").tooltip_text("Saved searches").build();
     searchbar.append(&saved_btn);
     searchbar.append(&search);
+    let quick = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let options = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let filters = gtk::MenuButton::builder().label("Filters")
+        .popover(&gtk::Popover::builder().child(&options).build()).build();
     let mut toggles = vec![];
     for (label, term, tip) in [
         ("Unread", "is:unread", "Only unread messages"),
@@ -124,9 +130,44 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
     ] {
         let t = gtk::ToggleButton::with_label(label);
         t.set_tooltip_text(Some(tip));
-        searchbar.append(&t);
+        quick.append(&t);
+        let check = gtk::CheckButton::with_label(match term {
+            "has:attachment" => "Has attachments",
+            "is:suspicious" => "Suspicious",
+            _ => label,
+        });
+        check.set_tooltip_text(Some(tip));
+        options.append(&check);
+        t.bind_property("active", &check, "active").bidirectional().sync_create().build();
+        let (weak, menu) = (options.downgrade(), filters.downgrade());
+        check.connect_toggled(move |_| {
+            let (Some(options), Some(menu)) = (weak.upgrade(), menu.upgrade()) else { return };
+            let n = std::iter::successors(options.first_child(), |w| w.next_sibling())
+                .filter_map(|w| w.downcast::<gtk::CheckButton>().ok()).filter(|c| c.is_active()).count();
+            if n == 0 { menu.set_label("Filters"); } else { menu.set_label(&format!("Filters ({n})")); }
+        });
         toggles.push((t, term));
     }
+
+    let modes = gtk::Stack::builder().hhomogeneous(false).build();
+    modes.add_named(&filters, Some("menu"));
+    modes.add_named(&quick, Some("buttons"));
+    searchbar.append(&modes);
+    // The wide row must not impose its minimum on the divider. Measure the
+    // buttons even when the compact menu is showing, avoiding a resize loop.
+    let search_row = gtk::ScrolledWindow::builder().child(&searchbar).min_content_width(265)
+        .hscrollbar_policy(gtk::PolicyType::External).vscrollbar_policy(gtk::PolicyType::Never).build();
+    let star = saved_btn.clone();
+    let entry = search.clone();
+    search_row.hadjustment().connect_page_size_notify(move |adj| {
+        let horizontal = gtk::Orientation::Horizontal;
+        let needed = star.measure(horizontal, -1).1 + quick.measure(horizontal, -1).1
+            + entry.measure(horizontal, -1).0.max(180) + 24;
+        let mode = if adj.page_size() >= f64::from(needed) { "buttons" } else { "menu" };
+        if modes.visible_child_name().as_deref() != Some(mode) {
+            modes.set_visible_child_name(mode);
+        }
+    });
 
     let folders = folders::FolderPane::new();
     folders.account_order.replace(st.account_order.clone());
@@ -144,37 +185,56 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
             list.view.insert_column(i as u32, c);
         }
     }
+    // Older saved layouts predate the optional account stripe.
+    if !st.order.is_empty() && !st.order.iter().any(|k| k == "account-color")
+        && let Some(c) = list.column("account-color") {
+        list.view.insert_column(0, c);
+    }
     let sort_col = st.sort.as_ref().and_then(|(k, _)| list.column(k)).cloned().or_else(|| list.column("date").cloned());
     let asc = st.sort.as_ref().is_some_and(|(_, a)| *a);
     list.view.sort_by_column(sort_col.as_ref(), if asc { gtk::SortType::Ascending } else { gtk::SortType::Descending });
     list.sort_changed();
     let preview = preview::Preview::new();
 
-    let list_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    list_box.append(&searchbar);
-    list_box.append(&list.scroller());
     let folder_scroll = gtk::ScrolledWindow::builder()
         .child(&folders.view)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .build();
-    let preview_paned = gtk::Paned::builder().orientation(gtk::Orientation::Vertical).start_child(&list_box).end_child(&preview.root).build();
-    preview_paned.set_position(st.preview_pane.unwrap_or(330));
+    let messages = list.scroller();
+    let feedback = ListFeedback::new(&messages);
+    let preview_paned = gtk::Paned::builder().orientation(gtk::Orientation::Vertical)
+        .start_child(&messages).end_child(&preview.root)
+        .vexpand(true)
+        .resize_start_child(false).shrink_start_child(false).build();
+    st.layout.apply(&preview_paned);
     preview_paned.set_wide_handle(true);
+    // Keep the search controls independent of the list/preview divider.
+    let mail = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    mail.append(&search_row);
+    mail.append(&preview_paned);
     let folders_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&folder_scroll)
-        .end_child(&preview_paned)
+        .end_child(&mail)
+        .shrink_end_child(false)
         .resize_start_child(false)
         .build();
-    folders_paned.set_position(st.folders_pane.unwrap_or(250));
+    folder_scroll.set_visible(!st.layout.folders_hidden);
+    folders_paned.set_position(st.layout.folder_width.unwrap_or(250));
     folders_paned.set_wide_handle(true);
     let status = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
     let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     statusbar.add_css_class("statusbar");
+    let scope = gtk::Button::builder().css_classes(["flat"]).visible(false)
+        .action_name("win.select-thread").build();
+    statusbar.append(&scope);
     statusbar.append(&status);
-    let undo = gtk::Button::with_label("Undo Send");
+    let undo = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let pending = gtk::ScrolledWindow::builder().child(&undo)
+        .hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true)
+        .max_content_height(160).visible(false).build();
+    undo.bind_property("visible", &pending, "visible").build();
     undo.set_visible(false);
-    statusbar.append(&undo);
     let undo_act = gtk::Button::with_label("Undo");
     undo_act.set_visible(false);
     undo_act.set_tooltip_text(Some("Restore messages to their original folders (Ctrl+Z)"));
@@ -185,7 +245,7 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
         .xalign(1.0)
         .width_chars(42)
         .max_width_chars(42)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .ellipsize(gtk::pango::EllipsizeMode::Start)
         .css_classes(["dim"])
         .build();
     statusbar.append(&connectivity.indicator);
@@ -213,13 +273,19 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
         });
         window.add_controller(close);
     }
-    root.append(&toolbar);
+
     folders_paned.set_vexpand(true);
-    root.append(&folders_paned);
+    let workspace = gtk::Stack::builder().hhomogeneous(false).vhomogeneous(false).build();
+    workspace.add_named(&folders_paned, Some("mail"));
+    let area = gtk::Overlay::builder().child(&workspace).vexpand(true).build();
+    let sidebar = sidebar::Sidebar::new(&toolbar, &area);
+    root.append(&adaptive::toolbar(&toolbar, &[(&archive, "Archive"), (&junk, "Spam"), (&delete, "Delete")]));
+    root.append(&area);
+    root.append(&pending);
     root.append(&statusbar);
     window.set_child(Some(&root));
 
-    Chrome { window, folders, list, preview, search, toggles, status, count, list_spinner, folders_paned, preview_paned, undo, undo_act, saved_btn,
+    Chrome { workspace, sidebar, window, folders, list, preview, search, toggles, status, scope, count, list_spinner, feedback, folders_paned, preview_paned, undo, undo_act, saved_btn,
         #[cfg(target_os = "macos")] menubar }
 }
 
@@ -233,8 +299,11 @@ struct Startup {
 fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     let paths = Paths::discover()?;
     let cfg = Config::load_for_setup(&paths.config_file)?;
-    let sign_in_notices = thurn_core::oauth::migrate(&paths)
+    let mut sign_in_notices = thurn_core::oauth::migrate(&paths)
         .unwrap_or_else(|e| vec![format!("Could not check saved sign-ins ({e})")]);
+    if let Err(e) = thurn_core::sharing::Accounts::migrate(&paths) {
+        sign_in_notices.push(format!("Could not migrate file sharing settings ({e})"));
+    }
     let provider = application_style();
     let account_style = gtk::CssProvider::new();
     account_style.load_from_string(&folders::account_css(&cfg));
@@ -252,12 +321,20 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     let connectivity = connectivity::Connectivity::new();
     let engine = Engine::start_with_network(&cfg, &paths, tx.clone(), false, &store, connectivity.network.clone())?;
     let state_path = paths.data_dir.join("gui-state");
-    let st = UiState::load(&state_path);
+    let mut st = UiState::load(&state_path);
+    if !state_path.exists() && cfg.accounts.is_empty() && cfg.dav.is_empty()
+        && gtk::gdk::Display::default().and_then(|d| d.monitors().item(0))
+            .and_downcast::<gtk::gdk::Monitor>().is_some_and(|m| m.geometry().width() >= 1280)
+    {
+        st.layout.pane = layout::Pane::Right;
+        st.layout.multiline = true;
+        st.layout.preview_lines = 1;
+    }
 
     let chrome = build_chrome(app, &st, &connectivity);
     #[cfg(target_os = "macos")]
     let menubar = chrome.menubar;
-    let Chrome { window, folders, list, preview, search, toggles, status, count, list_spinner, folders_paned, preview_paned, undo, undo_act, saved_btn, .. } = chrome;
+    let Chrome { workspace, sidebar, window, folders, list, preview, search, toggles, status, scope, count, list_spinner, feedback, folders_paned, preview_paned, undo, undo_act, saved_btn, .. } = chrome;
     let checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
     let mark_dirty = {
         let dirty = checks_dirty.clone();
@@ -276,7 +353,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     );
     let gui = Rc::new_cyclic(|weak| Gui {
         rows: Default::default(),
-        folder_state: folders_view::FolderState { collapsed: RefCell::new(st.collapsed.clone()), ..Default::default() },
+        folder_state: folders_view::FolderState { excluded: RefCell::new(st.excluded_accounts.clone()), collapsed: RefCell::new(st.collapsed.clone()), ..Default::default() },
         send_queue: Default::default(),
         windows: Default::default(),
         account_style,
@@ -306,11 +383,16 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         search,
         toggles,
         status,
+        scope,
         count,
         list_spinner,
+        feedback,
+        workspace,
         folders_paned,
         preview_paned,
-        view: Cell::new(View::AllInboxes),
+        layout: Cell::new(st.layout),
+        sidebar,
+        view: Cell::new(View::Unified(INBOX)),
         threaded: Cell::new(st.threads),
         compose_headers: RefCell::new(st.compose_headers.clone()),
         shown: Cell::new(None),
@@ -404,6 +486,7 @@ fn start_services(gui: &Rc<Gui>, provider: gtk::CssProvider, dev_run: bool) {
 fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
     #[cfg(feature = "blitz")]
     gui.preview.stack.add_named(&gui.html.widget, Some("html"));
+    gui.wire_sidebar();
     gui.preview.stack.connect_visible_child_name_notify(|s| log::debug!("message pane shows {:?}", s.visible_child_name()));
     let g = Rc::downgrade(gui);
     gui.undo_act.connect_clicked(move |_| {
@@ -411,18 +494,12 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
             g.undo_last();
         }
     });
-    let g = Rc::downgrade(gui);
-    gui.undo.connect_clicked(move |_| {
-        if let Some(g) = g.upgrade() {
-            g.undo_send();
-        }
-    });
     *gui.list.tags.borrow_mut() = gui.cfg().tags().iter().map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
     let show = gio::SimpleAction::new("show-message", Some(glib::VariantTy::INT64));
     let g = Rc::downgrade(gui);
     show.connect_activate(move |_, v| {
         if let (Some(g), Some(id)) = (g.upgrade(), v.and_then(|v| v.get::<i64>())) {
-            g.show_message(id);
+            g.open_notification(id);
         }
     });
     app.add_action(&show);
@@ -465,7 +542,9 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
     gui.apply_zoom();
     gui.reload_contacts();
 
-    if let Some((account, name)) = &st.view
+    if let Some(u) = st.unified {
+        gui.view.set(View::Unified(u));
+    } else if let Some((account, name)) = &st.view
         && let Ok(Some(fid)) = gui.store.folder_named(account, name)
     {
         gui.view.set(View::Folder(fid));
@@ -495,22 +574,42 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
     }
 
     let g = Rc::downgrade(gui);
-    gui.folders.enable_account_drag(move |source, target, after| {
+    gui.folders.enable_sidebar_drag(move |dest| {
         let Some(g) = g.upgrade() else { return };
-        g.folder_state.restoring.set(true);
-        let changed = g.folders.move_account(source, target, after);
-        g.folder_state.restoring.set(false);
-        if changed { g.save_state(); }
+        match dest {
+            folders::Destination::Account { source, target, after } => {
+                g.folder_state.restoring.set(true);
+                let changed = g.folders.move_account(&source, &target, after);
+                g.folder_state.restoring.set(false);
+                if changed { g.save_state(); }
+            }
+            folders::Destination::Search { name, folder } => g.move_search(&name, folder.as_deref()),
+        }
+    });
+    let g = Rc::downgrade(gui);
+    // Expanding the first row reveals the active combined folder again.
+    gui.folders.selection.connect_items_changed(move |_, pos, _, added| {
+        if pos == 1 && added > 0 && let Some(g) = g.upgrade()
+            && let View::Unified(u) = g.view.get() && u != INBOX && g.folders.selected().is_none()
+        {
+            g.folders.select_visible(&u.key());
+        }
     });
     let g = Rc::downgrade(gui);
     gui.folders.selection.connect_selected_notify(move |_| {
         let Some(g) = g.upgrade() else { return };
         if g.folder_state.restoring.get() { return; }
         let Some(node) = g.folders.selected() else { return };
+        if searches::tree::is_search(&node.key) {
+            if node.special.as_deref() == Some("query") { g.open_search(&node.label); }
+            return;
+        }
         let view = match node.folder {
             Some(id) => View::Folder(id),
-            None if node.key.is_empty() => View::AllInboxes,
-            None => return,
+            None => match Unified::from_node(&node) {
+                Some(u) => View::Unified(u),
+                None => return,
+            },
         };
         if g.view.get() != view {
             g.view.set(view);
@@ -526,6 +625,16 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         }
     });
     let g = Rc::downgrade(gui);
+    gui.install_search_hints();
+    gui.feedback.connect(gui);
+    let owner = Rc::downgrade(gui);
+    gui.preview.retry.connect_clicked(move |_| {
+        if let Some(g) = owner.upgrade() { g.show_selected_again(); }
+    });
+    gui.search.connect_changed(move |_| {
+        if let Some(g) = g.upgrade() { g.leave_saved_search(); }
+    });
+    let g = Rc::downgrade(gui);
     gui.search.connect_search_changed(move |_| {
         if let Some(g) = g.upgrade() && !g.folder_state.restoring.get()
             && g.rows.context.borrow().as_ref().is_none_or(|(_, q)| *q != g.query())
@@ -537,6 +646,7 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         let g = Rc::downgrade(gui);
         t.connect_toggled(move |_| {
             if let Some(g) = g.upgrade() && !g.folder_state.restoring.get() {
+                g.leave_saved_search();
                 g.reload_rows();
             }
         });
@@ -616,8 +726,8 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
     add("zoom-reset", Box::new(|g| g.zoom_by(0.0)));
     add("source", Box::new(|g| g.show_source(false)));
     add("headers", Box::new(|g| g.show_source(true)));
-    add("print", Box::new(|g| g.print(None)));
-    add("save-messages", Box::new(|g| g.save_messages()));
+    add("print", Box::new(|g| g.output_selected(crate::message_ops::Output::Print)));
+    add("save-messages", Box::new(|g| g.output_selected(crate::message_ops::Output::Eml)));
     add("go-next", Box::new(|g| g.go(true, false)));
     add("go-prev", Box::new(|g| g.go(false, false)));
     add("go-next-unread", Box::new(|g| g.go(true, true)));
@@ -627,12 +737,12 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
         add(&format!("rescan-{kind}"), Box::new(move |g| g.scan_selection(kind, true)));
     }
     add("scan-cancel", Box::new(|g| g.cancel_scan()));
-    add("folder-new", Box::new(|g| g.folder_new()));
-    add("folder-rename", Box::new(|g| g.folder_rename()));
-    add("folder-delete", Box::new(|g| g.folder_delete()));
-    add("folder-read", Box::new(|g| g.folder_mark_read()));
-    add("empty-trash", Box::new(|g| g.folder_empty(Some("trash"))));
-    add("empty-junk", Box::new(|g| g.folder_empty(Some("junk"))));
+    add("folder-new", Box::new(|g| g.folder_new(g.folders.selected().as_ref())));
+    add("folder-rename", Box::new(|g| g.folder_rename(g.folders.selected().as_ref())));
+    add("folder-delete", Box::new(|g| g.folder_delete(g.folders.selected().as_ref())));
+    add("folder-read", Box::new(|g| g.folder_mark_read(g.folders.selected().as_ref())));
+    add("empty-trash", Box::new(|g| g.folder_empty(g.folders.selected().as_ref(), Some("trash"))));
+    add("empty-junk", Box::new(|g| g.folder_empty(g.folders.selected().as_ref(), Some("junk"))));
     add("forward-attached", Box::new(|g| g.compose_from_message("forward-attached")));
     add("edit-new", Box::new(|g| g.compose_from_message("edit")));
     add("redirect", Box::new(|g| g.redirect_dialog()));
@@ -703,7 +813,7 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
     for &(key, _) in menus::COLUMNS {
         let Some(column) = gui.list.column(key) else { continue };
         let visible = if key == "mailbox" {
-            gui.mailbox_override.get().unwrap_or(gui.view.get() == View::AllInboxes)
+            gui.mailbox_override.get().unwrap_or(!gui.column_enabled("account-color") && matches!(gui.view.get(), View::Unified(_)))
         } else if OPTIONAL_COLUMNS.contains(&key) {
             st.extra.iter().any(|h| h == key)
         } else {
@@ -712,17 +822,39 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
         column.set_visible(visible);
         let action = gio::SimpleAction::new_stateful(&format!("col-{key}"), None, &visible.to_variant());
         let g = Rc::downgrade(gui);
-        action.connect_activate(move |_, _| {
+        action.connect_activate(move |a, _| {
             let Some(g) = g.upgrade() else { return };
             let Some(c) = g.list.column(key) else { return };
             let visible = !c.is_visible();
             if key == "mailbox" { g.mailbox_override.set(Some(visible)); }
+            a.set_state(&visible.to_variant());
             c.set_visible(visible);
+            if key == "account-color" {
+                g.update_mailbox_column(thurn_core::search::explicit_scope(&g.query()));
+            }
             g.save_state();
         });
         window.add_action(&action);
-        column.connect_visible_notify(move |c| action.set_state(&c.is_visible().to_variant()));
     }
+
+    let reset = gio::SimpleAction::new("reset-columns", None);
+    let weak = Rc::downgrade(gui);
+    reset.connect_activate(move |_, _| {
+        let Some(g) = weak.upgrade() else { return };
+        g.mailbox_override.set(None);
+        for &(key, _) in menus::COLUMNS {
+            if key == "mailbox" { continue; }
+            let visible = !OPTIONAL_COLUMNS.contains(&key);
+            if let Some(action) = g.window.lookup_action(&format!("col-{key}")).and_downcast::<gio::SimpleAction>() {
+                action.set_state(&visible.to_variant());
+            }
+            if let Some(column) = g.list.column(key) { column.set_visible(visible); }
+        }
+        g.update_mailbox_column(thurn_core::search::explicit_scope(&g.query()));
+        g.list.reset_columns();
+        g.save_state();
+    });
+    window.add_action(&reset);
 
     let tag_menu = gio::Menu::new();
     {
@@ -776,18 +908,25 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
     // Select the clicked message before dispatching its context-menu action.
     let menu = gio::Menu::new();
     use menus::section;
-    menu.append_section(None, &section(&[("Reply", "win.reply"), ("Reply All", "win.reply-all"), ("Reply to List", "win.reply-list"), ("Forward", "win.forward")]));
-    menu.append_section(None, &section(&[("Forward as Attachment", "win.forward-attached"), ("Redirect…", "win.redirect"), ("Edit as New / Edit Draft", "win.edit-new")]));
-    menu.append_submenu(Some("Tag"), tag_menu);
+    menu.append_section(None, &section(&[("Reply", "win.reply"), ("Reply All", "win.reply-all"), ("Forward", "win.forward")]));
+    menu.append_section(None, &section(&[("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Archive", "win.archive"),
+        ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
     let flags = gio::Menu::new();
     menu.append_section(None, &flags);
+    let organize = gio::Menu::new();
+    organize.append_submenu(Some("Tag"), tag_menu);
+    organize.append_section(None, &marks::menu());
+    organize.append_section(None, &section(&[("Create Rule from Message…", "clicked.rule-from-message"),
+        ("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
+    menu.append_submenu(Some("Organize"), &organize);
     let message_scans = gio::Menu::new();
     menu.append_section(None, &message_scans);
-    menu.append_section(None, &marks::menu());
-    menu.append_section(None, &section(&[("Archive", "win.archive"), ("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Move to Spam", "win.junk"), ("Delete", "win.delete")]));
-    menu.append_section(None, &section(&[("Create Rule from Message…", "clicked.rule-from-message"), ("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
-    menu.append_section(None, &section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]));
-    menu.append_section(None, &section(&[("Save As…", "win.save-messages"), ("Print…", "win.print")]));
+    menu.append_submenu(Some("More"), &menus::menu(&[
+        section(&[("Reply to List", "win.reply-list"), ("Forward as Attachment", "win.forward-attached"),
+            ("Redirect…", "win.redirect"), ("Edit as New / Edit Draft", "win.edit-new")]),
+        section(&[("Open in Browser", "win.browser"), ("Message Source", "win.source")]),
+        section(&[("Save As…", "win.save-messages"), ("Print…", "win.print")]),
+    ]));
     let popover = context_popover(&menu, &gui.list.view);
     marks::color_flags(popover.upcast_ref());
     // Right-clicking one of several selected messages preserves the selection.
@@ -812,7 +951,7 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
         let row = g.list.row_at(pos);
         rule.set_enabled(row.is_some());
         target.replace(row);
-        g.scan_menu(&message_scans, true);
+        g.scan_menu(&message_scans, None);
         flags.remove_all();
         if g.large_selection() {
             flags.prepend(Some("Mark Selection Unread"), Some("win.mark-selection-unread"));
@@ -823,13 +962,27 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
         }
         popup_at(&popover, w, &g.list.view, x, y);
     }));
-    let folder_scans = gio::Menu::new();
-    let fpop = context_popover(&folder_menu(&folder_scans), &gui.folders.view);
+    let special = gtk::Popover::builder().has_arrow(false).build();
+    special.set_parent(&gui.folders.view);
+    let pop = special.clone();
+    gui.folders.view.connect_destroy(move |_| pop.unparent());
+    let fpop = context_popover(&gio::Menu::new(), &gui.folders.view);
     let g = Rc::downgrade(gui);
     *gui.folders.context.borrow_mut() = Some(Rc::new(move |pos, w, x, y| {
         let Some(g) = g.upgrade() else { return };
-        g.folders.selection.set_selected(pos);
-        g.scan_menu(&folder_scans, false);
+        let Some(node) = g.folders.node_at(pos) else { return };
+        if searches::tree::is_search(&node.key)
+        {
+            special.set_child(Some(&g.search_menu(&special, &node)));
+            popup_at(&special, w, &g.folders.view, x, y);
+            return;
+        }
+        if Unified::from_node(&node).is_some() {
+            special.set_child(Some(&g.unified_menu()));
+            popup_at(&special, w, &g.folders.view, x, y);
+            return;
+        }
+        g.folder_menu(&fpop, &node);
         popup_at(&fpop, w, &g.folders.view, x, y);
     }));
 }
@@ -955,6 +1108,7 @@ fn first_run(gui: &Rc<Gui>, archive: Option<anyhow::Result<String>>, show_mail: 
     let window = &gui.window;
     let first_run = gui.cfg().accounts.is_empty() && gui.cfg().dav.is_empty()
         && gui.cfg().local.is_empty() && !thurn_core::store::local_pim::has_collections(&gui.store)?;
+    settings::install_welcome(gui);
     if show_mail || archive.is_some() || first_run {
         window.present();
     }
@@ -969,13 +1123,6 @@ fn first_run(gui: &Rc<Gui>, archive: Option<anyhow::Result<String>>, show_mail: 
             Err(e) => ("Could not convert mail to a local archive", format!("{e:#}")),
         };
         gtk::AlertDialog::builder().message(title).detail(detail).build().show(Some(window));
-    }
-    if first_run {
-        let g = gui.clone();
-        glib::idle_add_local_once(move || {
-            settings::Settings::open(&g);
-            if let Some(settings) = g.windows.settings.borrow().as_ref() { settings.add_dialog(); }
-        });
     }
     Ok(())
 }

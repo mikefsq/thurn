@@ -233,7 +233,7 @@ pub fn accounts(cfg: &Config) -> Vec<Account> {
     v
 }
 
-pub use recurrence::{describe_rule, DAY_CODES, NTH};
+pub use recurrence::{describe_rule, preview_rule, DAY_CODES, NTH};
 
 #[cfg(test)]
 mod tests {

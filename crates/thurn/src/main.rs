@@ -112,7 +112,7 @@ Accounts and keys
   thurn-cli account vault                  Create an encrypted credential vault for this profile
   thurn-cli account keyring                Move credentials from config.toml to secure storage
   thurn-cli account test [NAME]            Test the configured mail, contact, and calendar services
-  thurn-cli export FILE                    Encrypt configuration and sign-in tokens with a passphrase
+  thurn-cli export FILE [--include-storage-keys]  Encrypt settings and sign-ins, optionally including storage secret keys
   thurn-cli import FILE [--force]          Restore an encrypted export
     Export and import prompt or use THURN_PASSPHRASE (at least 8 characters).
   thurn-cli auth ACCOUNT [--paste]         Sign in to an OAuth mail account (--paste is Microsoft only)
@@ -494,11 +494,11 @@ fn run() -> Result<()> {
         Some("account") if args == ["account", "vault"] => profile.open().map(|_| ()),
         Some("account") => accounts_ui::cli(profile, &args[1..]),
         Some("export") => {
-            let opts = accounts_ui::parse_args(&args[1..], &[], &[], 1)?;
+            let opts = accounts_ui::parse_args(&args[1..], &[], &["include-storage-keys"], 1)?;
             let file = opts.arg(0, "file")?;
             let paths = profile.open()?;
-            let n = thurn_core::accounts::export(&paths, std::path::Path::new(file), &accounts_ui::passphrase(true)?)?;
-            println!("Exported the settings and {n} password(s) and sign-in(s) to {file} (encrypted).");
+            let n = thurn_core::accounts::export_with_storage(&paths, std::path::Path::new(file), &accounts_ui::passphrase(true)?, opts.has("include-storage-keys"))?;
+            println!("Exported the settings and {n} credential(s) to {file} (encrypted).");
             Ok(())
         }
         Some("import") => {
@@ -506,11 +506,13 @@ fn run() -> Result<()> {
             let file = opts.arg(0, "file")?;
             let force = opts.has("force");
             let paths = profile.open()?;
-            let (cfg, warnings) = thurn_core::accounts::import(&paths, std::path::Path::new(file), &accounts_ui::passphrase(false)?, force)?;
+            let backup = thurn_core::accounts::prepare_import(std::path::Path::new(file), &accounts_ui::passphrase(false)?)?;
+            let count = backup.account_count();
+            let (_, warnings) = backup.install(&paths, force)?;
             for w in warnings {
                 eprintln!("warning: {w}");
             }
-            println!("Imported {} account(s) into {}.", cfg.accounts.len(), paths.config_file.display());
+            println!("Imported {count} account{} into {}.", if count == 1 { "" } else { "s" }, paths.config_file.display());
             Ok(())
         }
         Some("auth") => {
@@ -640,6 +642,29 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, opts: &accounts_ui::Args)
             };
             if cmd == "forward" && opts.has("attached") {
                 Draft::forward_attached(cfg, &account, &raw)?
+            } else if cmd == "forward" && role.as_deref() == Some("sent") {
+                let (mut d, links) = Draft::forward_sent(cfg, &account, &raw, paths)?;
+                if !links.is_empty() {
+                    match send::block_on(thurn_core::sharing::prepare_forward(paths, &d.account, links)) {
+                        Ok((files, summary)) => {
+                            println!("{}", thurn_core::terminal_text(&summary, true));
+                            match compose_ui::ask("Active links keep their expiry. Expired or revoked files get new links. [i]nclude, [r]enew all (invalidates old links), [w]ithout files or [c]ancel? ").to_lowercase().as_str() {
+                                "i" => d.shared = files,
+                                "r" => {
+                                    d.shared = files;
+                                    for p in &mut d.shared { p.set_renew(true); }
+                                }
+                                "w" => {}
+                                _ => return Ok(()),
+                            }
+                        }
+                        Err(e) => {
+                            println!("{}", thurn_core::terminal_text(&format!("{e:#}"), false));
+                            if !compose_ui::ask("Forward without shared files? [y/N] ").eq_ignore_ascii_case("y") { return Ok(()); }
+                        }
+                    }
+                }
+                d
             } else if cmd == "forward" {
                 Draft::forward(cfg, &account, &raw)?
             } else if cmd == "edit" {

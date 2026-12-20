@@ -61,6 +61,7 @@ macro_rules! row_select {
 mod remote_ids;
 mod verdicts;
 mod bodies;
+mod snippets;
 mod sync_state;
 mod mail_move;
 use mail_move::*;
@@ -363,7 +364,7 @@ pub(crate) fn sha_hex(raw: &[u8]) -> String {
     hash_string(&Sha256::digest(raw))
 }
 
-fn hash_string(hash: &[u8]) -> String {
+pub(crate) fn hash_string(hash: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(hash.len() * 2);
     for byte in hash {
@@ -1749,6 +1750,7 @@ enum TextIndex {
 
 fn reset_text_index(db: &Connection, id: i64) -> Result<()> {
     db.execute("DELETE FROM fts_body WHERE rowid = ?1", [id])?;
+    db.execute("DELETE FROM message_snippets WHERE message = ?1", [id])?;
     index_headers(db, id, &attachment_names(db, id)?, true)
 }
 

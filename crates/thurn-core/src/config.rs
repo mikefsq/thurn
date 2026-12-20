@@ -35,6 +35,9 @@ pub struct Config {
     /// Saved searches, each with a name and query.
     #[serde(default, rename = "search")]
     pub searches: Vec<SavedSearch>,
+    /// Also retain folders with no saved searches.
+    #[serde(default)]
+    pub search_folders: Vec<String>,
     #[serde(default)]
     pub calendar: CalendarPrefs,
     /// Calendars subscribed to by URL (read only), e.g. holidays.
@@ -168,6 +171,7 @@ impl Tag {
 #[serde(deny_unknown_fields)]
 pub struct SavedSearch {
     pub name: String,
+    pub folder: Option<String>,
     pub query: String,
 }
 

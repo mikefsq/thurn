@@ -1,13 +1,66 @@
 use super::*;
+use thurn_core::folder_tree::Node;
 use crate::dialogs::{ask_text, confirm};
 use thurn_core::actions::FolderOp;
 
 impl Gui {
-    /// The folder a folder command is about: the one selected in the folder
-    /// pane (a right click selects it first).
     pub(crate) fn command_folder(&self) -> Option<Folder> {
-        let id = self.folders.selected().and_then(|n| n.folder)?;
-        self.store.folders().ok()?.into_iter().find(|f| f.id == id)
+        self.resolve_folder(self.folders.selected().as_ref())
+    }
+
+    fn resolve_folder(&self, node: Option<&Node>) -> Option<Folder> {
+        let n = node?;
+        let id = n.folder?;
+        let account = n.key.first()?;
+        self.store.folders().ok()?.into_iter().find(|f| f.id == id && &f.account == account)
+    }
+
+    // A popup owns its target. Navigation and keyboard commands continue to use
+    // the actual selection, even if the tree refreshes while the menu is open.
+    pub(super) fn folder_menu(self: &Rc<Self>, pop: &gtk::PopoverMenu, node: &Node) {
+        let Some(account) = node.key.first() else { return };
+        let group = gio::SimpleActionGroup::new();
+        let edit = gio::Menu::new();
+        let manage = gio::Menu::new();
+        let action = |section: &gio::Menu, label: &str, name: &str, run: fn(&Rc<Self>, Option<&Node>)| {
+            let target = node.clone();
+            add_action(&group, self, name, move |g| run(g, Some(&target)));
+            section.append(Some(label), Some(&format!("folder.{name}")));
+        };
+        if node.depth == 0 || node.folder.is_some() {
+            action(&edit, "New Folder…", "new", Self::folder_new);
+        }
+        if node.folder.is_some() {
+            if node.depth > 0 {
+                action(&edit, "Rename Folder…", "rename", Self::folder_rename);
+                action(&edit, "Delete Folder…", "delete", Self::folder_delete);
+            }
+            action(&manage, "Mark Folder Read", "read", Self::folder_mark_read);
+            if let Some(role @ ("trash" | "junk")) = node.special.as_deref() {
+                let label = if role == "trash" { "Empty Trash…" } else { "Empty Spam…" };
+                action(&manage, label, "empty", |g, n| g.folder_empty(n, None));
+            }
+        }
+        if self.cfg().account(account).is_ok() {
+            action(&manage, "Subscriptions…", "subscriptions", |g, n| g.subscriptions_for(n));
+        }
+        let scans = gio::Menu::new();
+        self.scan_menu(&scans, Some(node));
+        for (prefix, rescan) in [("scan", false), ("rescan", true)] {
+            let account = account.clone();
+            add_action(&group, self, &format!("{prefix}-account"), move |g| {
+                g.start_scan(scans::Target::Account(account.clone()), rescan);
+            });
+            if let Some(id) = node.folder {
+                add_action(&group, self, &format!("{prefix}-folder"), move |g| {
+                    g.start_scan(scans::Target::Folder(id), rescan);
+                });
+            }
+        }
+        pop.insert_action_group("folder", Some(&group));
+        pop.set_menu_model(Some(&menus::menu(&[edit, manage, scans,
+            menus::section(&[("Expand All Folders", "win.folders-expand"), ("Collapse All Folders", "win.folders-collapse")]),
+        ])));
     }
 
     fn folder_cmd(&self, account: &str, op: FolderOp) {
@@ -15,11 +68,17 @@ impl Gui {
         self.set_status("working on the folder…", false);
     }
 
-    pub(crate) fn folder_new(self: &Rc<Self>) {
-        let parent = self.command_folder();
+    pub(crate) fn folder_new(self: &Rc<Self>, node: Option<&Node>) {
+        if node.is_some_and(|n| searches::tree::is_search(&n.key)) {
+            return self.name_search_folder(None);
+        }
+        let parent = self.resolve_folder(node.filter(|n| n.depth > 0));
+        if node.is_some_and(|n| n.depth > 0) && parent.is_none() {
+            return self.set_status("Choose an existing parent folder", false);
+        }
         let (account, parent_name) = match &parent {
             Some(f) => (f.account.clone(), Some(f.name.clone())),
-            None => { let Some(account) = self.mail_account_for(None) else { return }; (account, None) },
+            None => { let Some(account) = node.and_then(|n| n.key.first()).filter(|a| !a.is_empty()).cloned().or_else(|| self.mail_account_for(None)) else { return }; (account, None) },
         };
         let label = self.account_label(&account);
         let inside = parent_name.as_deref().map(|p| format!("A new folder inside {p} ({label}):")).unwrap_or_else(|| format!("A new folder in {label}:"));
@@ -31,8 +90,11 @@ impl Gui {
         });
     }
 
-    pub(crate) fn folder_rename(self: &Rc<Self>) {
-        let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
+    pub(crate) fn folder_rename(self: &Rc<Self>, node: Option<&Node>) {
+        if let Some(n) = node && n.special.as_deref() == Some("search-folder") && searches::tree::is_search(&n.key) {
+            return self.name_search_folder(Some(n.label.clone()));
+        }
+        let Some(f) = self.resolve_folder(node) else { return self.set_status("choose a folder first", false) };
         let delim = f.delim.clone().unwrap_or_else(|| "/".into());
         let leaf = f.name.rsplit(delim.as_str()).next().unwrap_or(&f.name).to_string();
         let g = Rc::downgrade(self);
@@ -43,13 +105,16 @@ impl Gui {
         });
     }
 
-    pub(crate) fn folder_delete(self: &Rc<Self>) {
-        let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
+    pub(crate) fn folder_delete(self: &Rc<Self>, node: Option<&Node>) {
+        if let Some(n) = node && n.special.as_deref() == Some("search-folder") && searches::tree::is_search(&n.key) {
+            return self.delete_search_folder(&n.label);
+        }
+        let Some(f) = self.resolve_folder(node) else { return self.set_status("choose a folder first", false) };
         let g = Rc::downgrade(self);
         let detail = if self.cfg().local.iter().any(|l| l.name == f.account) {
             "The local folder must be empty before it can be removed.".to_owned()
         } else { format!("{} and the {} messages in it are deleted on the server. This can't be undone.", f.name, f.total) };
-        confirm(self.window.upcast_ref(), &format!("Delete the folder {}?", f.name), &detail, "Delete Folder", move || {
+        confirm(self.window.upcast_ref(), &format!("Delete the folder {} ({})?", f.name, self.account_label(&f.account)), &detail, "Delete Folder", move || {
             if let Some(g) = g.upgrade() {
                 g.folder_cmd(&f.account, FolderOp::Delete { folder: f.name.clone() });
             }
@@ -58,8 +123,8 @@ impl Gui {
 
     /// Empty Trash / Empty Spam: the folder right-clicked if it's one of
     /// those, else `role` of the selected account.
-    pub(crate) fn folder_empty(self: &Rc<Self>, role: Option<&str>) {
-        let f = match (self.command_folder(), role) {
+    pub(crate) fn folder_empty(self: &Rc<Self>, node: Option<&Node>, role: Option<&str>) {
+        let f = match (self.resolve_folder(node), role) {
             (Some(f), None) => Some(f),
             (Some(f), Some(r)) => {
                 let (_, name) = self.store.special_folder(&f.account, r).ok().flatten().unwrap_or_default();
@@ -80,8 +145,8 @@ impl Gui {
         });
     }
 
-    pub(crate) fn folder_mark_read(self: &Rc<Self>) {
-        let Some(f) = self.command_folder() else { return self.set_status("choose a folder first", false) };
+    pub(crate) fn folder_mark_read(self: &Rc<Self>, node: Option<&Node>) {
+        let Some(f) = self.resolve_folder(node) else { return self.set_status("choose a folder first", false) };
         let (weak, paths, cfg) = (Rc::downgrade(self), self.paths.clone(), self.cfg());
         self.set_status("Marking folder read…", false);
         glib::spawn_future_local(async move {

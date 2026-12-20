@@ -33,6 +33,24 @@ CREATE TRIGGER IF NOT EXISTS outbox_removed AFTER DELETE ON outbox BEGIN
 END;";
 
 impl Store {
+    /// Scheduled sends and other local recovery records removed with an account.
+    pub(crate) fn outbox_counts(&self, account: &str) -> Result<(i64, i64)> {
+        Ok(self.db.query_row(
+            "SELECT count(*) FILTER (WHERE state='scheduled'), count(*) FILTER (WHERE state!='scheduled')
+             FROM outbox WHERE account=?1", [account], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Only list drafts with an active local schedule and unchanged contents.
+    pub fn scheduled_messages(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.db.prepare(
+            "SELECT m.id FROM outbox o JOIN messages m ON m.message_id=o.draft_id AND m.sha256=o.digest
+             JOIN folders f ON m.folder_id=f.id AND f.account=o.account
+             WHERE o.state='scheduled' AND f.special='drafts' AND m.body_state=1 ORDER BY o.send_at, m.id"
+        )?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(super) fn outbox_status(
         &self,
         account: &str,
@@ -105,6 +123,7 @@ impl Store {
         {
             fs::remove_dir_all(files)?;
         }
+        crate::sharing::restore(paths, &mut d, &source)?;
         d.replaces = Some(source);
         Ok(d)
     }
@@ -359,7 +378,7 @@ async fn process_jobs(
                 if !store.claim(&acct.name, &key)? {
                     return Ok(());
                 }
-                let prepared = prepare(&store, cfg, &source, &raw, at, &files);
+                let prepared = prepare(&mut store, cfg, paths, &source, &raw, at, &files).await;
                 let (built, origin) = match prepared {
                     Ok(b) => b,
                     Err(e) => {
@@ -432,14 +451,15 @@ async fn process_jobs(
     Ok(notes)
 }
 
-fn prepare(store: &Store, cfg: &Config, source: &DraftSource, raw: &[u8], at: i64, files: &Path) -> Result<(Built, Option<crate::compose::MessageOrigin>)> {
+async fn prepare(store: &mut Store, cfg: &Config, paths: &Paths, source: &DraftSource, raw: &[u8], at: i64, files: &Path) -> Result<(Built, Option<crate::compose::MessageOrigin>)> {
     ensure!(sha_hex(raw) == source.digest, "Scheduled draft has changed");
-    let draft = Draft::reopen_scheduled(cfg, &source.account, raw)?;
+    let mut draft = Draft::reopen_scheduled(cfg, &source.account, raw)?;
+    crate::sharing::restore(paths, &mut draft, source)?;
     ensure!(
         draft.account == source.account && draft.send_at == Some(at),
         "Scheduled draft has changed"
     );
-    let built = draft.build()?;
+    let built = crate::sharing::build(paths, &draft).await?;
     permissions::private_dir().create(files)?;
     stage(files, "outgoing", &built.message)?;
     stage(files, "sent", &built.sent_copy)?;
@@ -549,7 +569,7 @@ pub(crate) async fn remove_draft(store: &mut Store, acct: &Account, paths: &Path
     if store.source_draft(source)?.is_none() {
         return Ok(false);
     }
-    if acct.receives_graph() {
+    let removed = if acct.receives_graph() {
         let mut remote = crate::graph_inbox::GraphRemote::connect(acct, paths).await?;
         remove_from(&mut remote, store, source).await
     } else if acct.is_jmap() {
@@ -558,7 +578,9 @@ pub(crate) async fn remove_draft(store: &mut Store, acct: &Account, paths: &Path
     } else {
         let mut remote = crate::sync::Link::connect(acct, paths).await?;
         remove_from(&mut remote, store, source).await
-    }
+    }?;
+    if removed { crate::sharing::forget(paths, source); }
+    Ok(removed)
 }
 
 async fn remove_from<R: Remote>(remote: &mut R, store: &mut Store, source: &DraftSource) -> Result<bool> {
@@ -626,6 +648,37 @@ password="unused"
         super::process(cfg, acct, paths, &crate::sync::network::Network::new(true)).await
     }
 
+    #[tokio::test]
+    async fn scheduled_share_holds_for_review_after_sharing_disabled() -> Result<()> {
+        let (_dir, paths, cfg, mut store, folder) = fixture();
+        let mut d = draft(&cfg);
+        let settings = crate::sharing::Settings {
+            name:"Tests".into(),
+            enabled: true, access_key: "testing".into(), bucket: "bucket".into(),
+            ..Default::default()
+        };
+        crate::sharing::Accounts::save(&paths, settings.clone(), "local")?;
+        crate::sharing::Accounts::set_rule(&paths, "a", crate::sharing::Rule {
+            storage:settings.id.clone(), mode:crate::sharing::Mode::Automatic, ..crate::sharing::Rule::off()
+        })?;
+        let file = paths.data_dir.join("proposal.pdf");
+        fs::write(&file, b"private data")?;
+        d.shared.push(crate::sharing::Pending::snapshot(&paths, &settings, &file)?);
+        let raw = fs::read(send::postpone(&store, &d)?.unwrap())?;
+        drop(d);
+        fs::remove_file(file)?;
+        let id = index(&mut store, folder, &raw);
+        crate::sharing::Accounts::remove(&paths, &settings.id)?;
+        let reports = process_with(&cfg, &cfg.accounts[0], &paths,
+            async |_: &Account, _: &Paths, _: &Built| panic!("must not submit without the shared file")
+        ).await?;
+        assert!(reports[0].as_ref().is_err_and(|s| s.contains("File sharing is disabled")));
+        let reopened = store.open_draft(&cfg, &paths, "a", id, &raw, false)?;
+        assert_eq!(reopened.shared[0].name(), "proposal.pdf");
+        assert!(reopened.unresolved.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn wakeup_tracks_send_time_retry_and_recovery() {
         let (_dir, _, cfg, store, _) = fixture();
@@ -656,6 +709,7 @@ password="unused"
         assert_eq!(status(), DraftSchedule::NeedsReview);
         store.register_schedule(&draft, &built).unwrap();
         assert_eq!(status(), DraftSchedule::Scheduled(100));
+        assert_eq!(store.scheduled_messages().unwrap(), vec![id]);
         let other = Store::open(&paths).unwrap();
         let changed = store
             .outbox_status(
@@ -667,6 +721,7 @@ password="unused"
             .unwrap();
         assert_eq!(changed, Some(DraftSchedule::NeedsReview));
         assert!(other.claim("a", &built.message_id).unwrap());
+        assert!(store.scheduled_messages().unwrap().is_empty());
         assert!(!store.claim("a", &built.message_id).unwrap());
         assert!(store.open_draft(&cfg, &paths, "a", id, raw, true).is_err());
         assert_eq!(status(), DraftSchedule::Submitting);

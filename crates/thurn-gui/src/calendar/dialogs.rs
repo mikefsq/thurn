@@ -1,10 +1,49 @@
 use super::*;
 use cal::{DAY_CODES, NTH};
 
+// The picker shows an inclusive calendar day. Timed events with a TZID
+// store the corresponding end of day in UTC, which may be a different date.
+fn repeat_until(date: Date, zone: Option<Tz>) -> String {
+    zone.and_then(|tz| cal::at_local(tz, date.at(23, 59, 59, 0)))
+        .map(|end| end.instant.strftime("%Y%m%dT%H%M%SZ").to_string())
+        .unwrap_or_else(|| date.strftime("%Y%m%d").to_string())
+}
+
+fn repeat_day(value: &str, zone: Tz) -> Option<Date> {
+    if value.ends_with('Z') {
+        let utc = DateTime::strptime("%Y%m%dT%H%M%SZ", value).ok()?;
+        return Some(zone.display(Tz::UTC.strict(utc)?).date());
+    }
+    Date::strptime("%Y%m%d", value.get(..8)?).ok()
+}
+
+pub(super) fn pattern_description(rule: &str, zone: Tz) -> String {
+    let Some(mut fields) = thurn_dav::ical::RRule::parse(rule) else { return rule.to_string() };
+    if let Some(end) = fields.get("UNTIL").and_then(|v| repeat_day(v, zone)) {
+        fields.set("UNTIL", end.strftime("%Y%m%d"));
+    } else if fields.count().is_none() {
+        return format!("{} · No end date", cal::describe_rule(rule));
+    }
+    cal::describe_rule(&fields.to_string())
+}
+
+#[test]
+fn repeat_includes_last_evening_in_event_zone() {
+    let date = jiff::civil::date(2026, 3, 8);
+    let zone = cal::zone("America/Los_Angeles");
+    assert_eq!(repeat_until(date, None), "20260308");
+    let until = repeat_until(date, Some(zone));
+    assert_eq!(until, "20260309T065959Z");
+    let rule = format!("FREQ=DAILY;UNTIL={until}");
+    assert!(pattern_description(&rule, zone).ends_with("until 8 Mar 2026"));
+    let late = date.at(22, 0, 0, 0);
+    assert_eq!(cal::preview_rule(&rule, late, late, zone).unwrap(), [late]);
+}
+
 impl CalendarWin {
     /// Return None to the callback if the recurrence dialog is cancelled.
-    pub(super) fn repeat_dialog(&self, start: Date, current: Option<&str>, done: impl Fn(Option<String>) + 'static) {
-        let done = Rc::new(done);
+    pub(super) fn repeat_dialog(&self, start: Date, zone: Option<Tz>, current: Option<&str>, done: impl Fn(Option<String>) + 'static) {
+        let selected = Rc::new(RefCell::new(None));
         let dlg = gtk::Window::builder().title("Custom Repeat").transient_for(&self.window).modal(true).default_width(380).build();
         let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).margin_start(14).margin_end(14).margin_top(14).margin_bottom(14).build();
         let label = |t: &str| gtk::Label::builder().label(t).xalign(1.0).css_classes(["dim"]).build();
@@ -16,7 +55,7 @@ impl CalendarWin {
                 "FREQ" => freq = v.to_ascii_uppercase(),
                 "INTERVAL" => interval = v.parse().unwrap_or(1.0),
                 "COUNT" => count = v.parse::<f64>().ok(),
-                "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
+                "UNTIL" => until = repeat_day(v, zone.unwrap_or(Tz::UTC)),
                 "BYDAY" => byday = v.split(',').map(str::to_string).collect(),
                 "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
                 _ => {}
@@ -101,12 +140,9 @@ impl CalendarWin {
         bar.append(&ok);
         grid.attach(&bar, 0, rows.len() as i32, 2, 1);
         dlg.set_child(Some(&grid));
-        let (d2, dn) = (dlg.clone(), done.clone());
-        cancel.connect_clicked(move |_| {
-            dn(None);
-            d2.close();
-        });
-        let (d2, dn) = (dlg.clone(), done.clone());
+        let d2 = dlg.downgrade();
+        cancel.connect_clicked(move |_| if let Some(d) = d2.upgrade() { d.close(); });
+        let (d2, result) = (dlg.downgrade(), selected.clone());
         ok.connect_clicked(move |_| {
             let f = freq_dd.selected();
             let mut parts = thurn_dav::ical::RRule::default();
@@ -140,17 +176,16 @@ impl CalendarWin {
                 2 => {
                     let d = until_cal.date();
                     if let Some(u) = selected_date(&d) {
-                        parts.set("UNTIL", format!("{}T235959Z", u.strftime("%Y%m%d")));
+                        parts.set("UNTIL", repeat_until(u, zone));
                     }
                 }
                 _ => {}
             }
-            dn(Some(parts.to_string()));
-            d2.close();
+            *result.borrow_mut() = Some(parts.to_string());
+            if let Some(d) = d2.upgrade() { d.close(); }
         });
-        let dn = done.clone();
         dlg.connect_close_request(move |_| {
-            let _ = &dn;
+            done(selected.take());
             glib::Propagation::Proceed
         });
         dlg.present();
@@ -175,20 +210,22 @@ impl CalendarWin {
         bar.append(&okb);
         grid.attach(&bar, 0, rows.len() as i32, 2, 1);
         dlg.set_child(Some(&grid));
-        let d2 = dlg.clone();
-        cancel.connect_clicked(move |_| d2.close());
+        let d2 = dlg.downgrade();
+        cancel.connect_clicked(move |_| if let Some(dlg) = d2.upgrade() { dlg.close(); });
         (dlg, okb)
     }
 
     /// Ask the organizer for another time (this time of a repeating one).
-    pub(super) fn propose_dialog(self: &Rc<Self>, obj: cal::Object, occ: cal::Occurrence) {
+    pub(super) fn propose_dialog(self: &Rc<Self>, obj: cal::Object, occ: cal::Occurrence, route: &str, graph: bool) {
         let fmt = |t: CalendarTime| t.strftime("%Y-%m-%d %H:%M").to_string();
         let start = gtk::Entry::builder().text(fmt(occ.start.in_zone(Tz::LOCAL))).build();
         let end = gtk::Entry::builder().text(fmt(occ.end.in_zone(Tz::LOCAL))).build();
         let say = gtk::Entry::builder().placeholder_text("optional").build();
         let mut rows: Vec<(&str, gtk::Widget)> = vec![("Starts", start.clone().upcast()), ("Ends", end.clone().upcast()), ("Comment", say.clone().upcast())];
         let note = if occ.recurring { "For this time only. Your local time." } else { "Your local time." };
-        rows.push(("", gtk::Label::builder().label(note).xalign(0.0).css_classes(["dim", "caption"]).build().upcast()));
+        let action = if graph { "Microsoft 365 sends a tentative response with the proposed time." } else { "Send the proposal to the organizer. Your event stays at its current time." };
+        rows.push(("", gtk::Label::builder().label(format!("{route}\n{note} {action}")).xalign(0.).wrap(true).max_width_chars(48)
+            .css_classes(["dim", "caption"]).build().upcast()));
         let (dlg, ok) = self.dialog(&format!("{} — Propose New Time", occ.summary), &rows, "Send");
         let (w, d2) = (Rc::downgrade(self), dlg.clone());
         ok.connect_clicked(move |_| {
@@ -200,6 +237,9 @@ impl CalendarWin {
                 gtk::AlertDialog::builder().message("Use times like 2026-12-10 15:00").build().show(Some(&d2));
                 return;
             };
+            if b <= a {
+                return gtk::AlertDialog::builder().message("Choose an end after the start.").build().show(Some(&d2));
+            }
             let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
             let (cfg, paths, obj, occ, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), occ.clone(), say.text().to_string());
             d2.close();
@@ -211,27 +251,32 @@ impl CalendarWin {
         dlg.present();
     }
 
-    pub(super) fn delegate_dialog(self: &Rc<Self>, obj: cal::Object) {
+    pub(super) fn delegate_dialog(self: &Rc<Self>, obj: cal::Object, route: &str, series: bool, graph: bool) {
         let Some(g) = self.gui() else { return };
         let to = gtk::Entry::builder().placeholder_text("address").build();
         let completion = crate::complete::AddressCompletion::new(&g);
         completion.attach(&to);
         let say = gtk::Entry::builder().placeholder_text("optional").build();
+        let what = if series { "the entire series" } else { "this invitation" };
+        let note = if graph { format!("Microsoft 365 forwards {what}. This does not delegate your response.") }
+            else { format!("Delegate {what}. The delegate gets the invitation and the organizer gets a delegation notice.") };
         let rows: Vec<(&str, gtk::Widget)> = vec![
             ("To", to.clone().upcast()),
             ("Comment", say.clone().upcast()),
-            ("", gtk::Label::builder().label("The delegate receives the invitation. The organizer receives a delegation notice.").xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build().upcast()),
+            ("", gtk::Label::builder().label(format!("{route}\n{note}")).max_width_chars(48).xalign(0.0).wrap(true).css_classes(["dim", "caption"]).build().upcast()),
         ];
-        let (dlg, ok) = self.dialog("Delegate", &rows, "Send");
+        let (dlg, ok) = self.dialog(if graph { "Forward Invitation" } else { "Delegate" }, &rows, "Send");
         let (w, d2) = (Rc::downgrade(self), dlg.clone());
         ok.connect_clicked(move |_| {
             let _keep = &completion;
             let Some(me) = w.upgrade() else { return };
-            let Some(addr) = thurn_core::compose::parse_addrs(&to.text()).into_iter().next() else {
-                gtk::AlertDialog::builder().message("Who to pass it on to?").build().show(Some(&d2));
+            let addresses = thurn_core::compose::parse_addrs(&to.text());
+            let [addr] = addresses.as_slice() else {
+                gtk::AlertDialog::builder().message("Enter one recipient address.").build().show(Some(&d2));
                 return;
             };
             let (Some(g), Some(c)) = (me.gui(), me.calendar(obj.calendar)) else { return };
+            let addr = addr.clone();
             let (cfg, paths, obj, text) = (g.cfg().as_ref().clone(), g.paths.clone(), obj.clone(), say.text().to_string());
             d2.close();
             me.run("Delegating", move || thurn_core::send::block_on(invite::delegate(&cfg, &paths, &obj, &c, &addr, &text)).map_err(|e| format!("{e:#}")));
@@ -250,9 +295,15 @@ impl CalendarWin {
         let name = gtk::Entry::builder().text(&c.name).build();
         let color = Self::color_button(&hex(&rgba_of(c)));
         let mut rows: Vec<(&str, gtk::Widget)> = vec![("Name", name.clone().upcast()), ("Color", color.clone().upcast())];
-        let where_ = gtk::Label::builder().label(if c.is_local() { "On this computer" } else { &c.url }).xalign(0.0).selectable(true).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).css_classes(["dim"]).build();
+        let location = if c.is_local() { "On this computer" } else { &c.url };
+        let where_ = gtk::Label::builder().label(location).tooltip_text(location).xalign(0.0).selectable(true)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle).max_width_chars(36).css_classes(["dim"]).build();
         rows.push((if c.is_subscription() { "Subscribed to" } else { "Location" }, where_.upcast()));
-        if c.readonly && !c.is_subscription() {
+        if c.is_subscription() {
+            let refresh = self.gui().and_then(|g| cal::subscription(&g.cfg(), c).and_then(|s| s.refresh.clone())).unwrap_or_else(|| "1h".into());
+            rows.push(("Refresh", gtk::Label::builder().label(format!("Every {refresh} · Read only\nUnsubscribe to stop updates."))
+                .xalign(0.).build().upcast()));
+        } else if c.readonly {
             rows.push(("", gtk::Label::builder().label("Read-only calendar.").xalign(0.0).css_classes(["dim"]).build().upcast()));
         }
         let (dlg, ok) = self.dialog(&format!("{} — Info", c.name), &rows, "Save");
@@ -293,7 +344,7 @@ impl CalendarWin {
 
     pub(super) fn calendar_delete(self: &Rc<Self>, c: &Calendar) {
         let (msg, detail, button) = if c.is_subscription() {
-            (format!("Unsubscribe from {}?", c.name), "Remove this feed's events from thurn.".to_string(), "Unsubscribe")
+            (format!("Unsubscribe from {}?", c.name), "Stop refreshing this read-only feed and remove its events from Thurn. The publisher’s calendar stays unchanged.".to_string(), "Unsubscribe")
         } else if c.is_local() {
             (format!("Delete the local calendar {}?", c.name), "This permanently deletes its events and tasks from this computer. Export the calendar first to keep a copy.".to_owned(), "Delete")
         } else {
@@ -323,9 +374,14 @@ impl CalendarWin {
     }
 
     pub(super) fn new_calendar(self: &Rc<Self>) {
+        self.calendar_dialog(false);
+    }
+
+    pub(super) fn calendar_dialog(self: &Rc<Self>, local: bool) {
         let Some(g) = self.gui() else { return };
         let cfg = g.cfg();
         let mut accts: Vec<String> = cal::accounts(&cfg).into_iter().map(|a| a.name).collect();
+        if local { accts.clear(); }
         accts.push(thurn_core::config::LOCAL_PIM.to_owned());
         let labels: Vec<_> = accts.iter().map(|key| g.account_label(key)).collect();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -361,7 +417,7 @@ impl CalendarWin {
             ("Name", name.clone().upcast()),
             ("Color", color.clone().upcast()),
             ("Refresh", refresh.clone().upcast()),
-            ("", gtk::Label::builder().label("Read only. thurn fetches it from that address on the schedule above.").xalign(0.0).wrap(true).css_classes(["dim"]).build().upcast()),
+            ("", gtk::Label::builder().label("Read-only calendar · Auto-refresh").xalign(0.0).css_classes(["dim"]).build().upcast()),
         ];
         let (dlg, ok) = self.dialog("New Calendar Subscription", &rows, "Subscribe");
         let (w, d2, paths) = (Rc::downgrade(self), dlg.clone(), g.paths.clone());

@@ -1,10 +1,19 @@
+mod hints;
+pub(crate) mod tree;
+mod editor;
 #[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use super::*;
 
 impl Gui {
     pub(super) fn update_searches(self: &Rc<Self>, cfg: Config) {
-        Arc::make_mut(&mut self.cfg.borrow_mut()).searches = cfg.searches;
+        {
+            let mut current = self.cfg.borrow_mut();
+            let current = Arc::make_mut(&mut current);
+            current.searches = cfg.searches;
+            current.search_folders = cfg.search_folders;
+        }
+        self.rebuild_sidebar();
         self.fill_saved_searches();
     }
     /// Multiply the current zoom by the requested factor. Zero restores the theme size.
@@ -35,6 +44,13 @@ impl Gui {
         self.zoom_css.load_from_string(&format!(
             "{interface}\ntextview.body, .conversation textview {{ font-size: {reader}; }}"
         ));
+        // GTK applies font changes during the next frame. Queue the width
+        // calculation from that frame so Pango sees the new font.
+        let weak = self.weak.clone();
+        self.list.view.add_tick_callback(move |_, _| {
+            if let Some(g) = weak.upgrade() { g.list.refit(); }
+            glib::ControlFlow::Break
+        });
     }
 }
 
@@ -54,27 +70,23 @@ impl Gui {
         }
         for s in searches {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            let go = gtk::Button::builder().label(&s.name).tooltip_text(&s.query).hexpand(true).css_classes(["flat"]).build();
+            let label = s.folder.as_ref().map_or_else(|| s.name.clone(), |folder| format!("{folder} › {}", s.name));
+            let go = gtk::Button::builder().label(&label).tooltip_text(&s.query).hexpand(true).css_classes(["flat"]).build();
             if let Some(l) = go.child().and_downcast::<gtk::Label>() {
                 l.set_xalign(0.0);
             }
-            let (g, q) = (Rc::downgrade(self), s.query.clone());
+            let (g, name) = (Rc::downgrade(self), s.name.clone());
             go.connect_clicked(move |_| {
                 if let Some(g) = g.upgrade() {
                     g.saved_btn.popdown();
-                    g.search.set_text(&q);
+                    g.open_search(&name);
                 }
             });
             let rm = gtk::Button::builder().label("✕").tooltip_text("Forget this search").css_classes(["flat"]).build();
             let (g, name) = (Rc::downgrade(self), s.name.clone());
             rm.connect_clicked(move |_| {
                 let Some(g) = g.upgrade() else { return };
-                match thurn_core::accounts::remove_search(&g.paths.config_file, &name) {
-                    Ok(c) => {
-                        g.update_searches(c);
-                    }
-                    Err(e) => g.set_status(&format!("{e:#}"), true),
-                }
+                g.forget_search(&name);
             });
             row.append(&go);
             row.append(&rm);
@@ -86,21 +98,7 @@ impl Gui {
         save.connect_clicked(move |_| {
             let Some(g) = g.upgrade() else { return };
             g.saved_btn.popdown();
-            let q = g.search.text().trim().to_string();
-            if q.is_empty() {
-                return g.set_status("type a search first, then save it", false);
-            }
-            let g2 = Rc::downgrade(&g);
-            crate::dialogs::ask_text(g.window.upcast_ref(), "Save Search", &format!("A name for “{q}”:"), "", "Save", move |name| {
-                let Some(g) = g2.upgrade() else { return };
-                match thurn_core::accounts::add_search(&g.paths.config_file, &name, &q) {
-                    Ok(c) => {
-                        g.update_searches(c);
-                        g.set_status(&format!("saved the search “{name}”"), false);
-                    }
-                    Err(e) => g.set_status(&format!("{e:#}"), true),
-                }
-            });
+            g.new_saved_search();
         });
         b.append(&save);
         self.saved_btn.set_popover(Some(&gtk::Popover::builder().child(&b).build()));

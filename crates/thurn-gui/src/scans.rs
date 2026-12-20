@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use thurn_core::config::ClamMode;
-use thurn_core::filters::{Filters, ScanProgress, ScanScope};
+use thurn_core::filters::{Filters, ScanProgress, ScanScope, SelectedScan};
 use thurn_core::store::Store;
 
 pub(super) enum Target {
@@ -33,11 +33,20 @@ fn describe(p: ScanProgress) -> String {
     if p.blocked > 0 {
         text.push_str(&format!(", {} blocked", p.blocked));
     }
+    if let Some(result) = p.selected {
+        let verdict = match result {
+            SelectedScan::Clean => "no threats found",
+            SelectedScan::Blocked => "threat detected",
+            SelectedScan::Failed => "scan incomplete",
+            SelectedScan::AlreadyScanned => "already scanned",
+        };
+        return format!("Selected message — {verdict}. Total — {text}");
+    }
     text
 }
 
 impl Gui {
-    pub(super) fn scan_menu(&self, section: &gio::Menu, message: bool) {
+    pub(super) fn scan_menu(&self, section: &gio::Menu, folder: Option<&thurn_core::folder_tree::Node>) {
         section.remove_all();
         if self.cfg().filters.virus == ClamMode::Off {
             return;
@@ -45,32 +54,34 @@ impl Gui {
         let menu = gio::Menu::new();
         if self.manual_scan.borrow().is_some() {
             menu.append(Some("Cancel Scan"), Some("win.scan-cancel"));
-        } else if message {
+        } else if folder.is_none() {
             if self.list.selected().is_none() {
                 return;
             }
             menu.append(Some("Scan Message"), Some("win.scan-message"));
             menu.append(Some("Rescan Message"), Some("win.rescan-message"));
         } else {
-            let Some(node) = self.folders.selected() else {
+            let Some(node) = folder else {
                 return;
             };
-            if node.key.is_empty() {
+            if node.key.first().is_none_or(String::is_empty) {
                 return;
             }
             if node.folder.is_some() {
-                menu.append(Some("Scan Folder"), Some("win.scan-folder"));
-                menu.append(Some("Rescan Folder"), Some("win.rescan-folder"));
+                menu.append(Some("Scan Folder"), Some("folder.scan-folder"));
+                menu.append(Some("Rescan Folder"), Some("folder.rescan-folder"));
             }
-            menu.append(Some("Scan Account"), Some("win.scan-account"));
-            menu.append(Some("Rescan Account"), Some("win.rescan-account"));
+            menu.append(Some("Scan Account"), Some("folder.scan-account"));
+            menu.append(Some("Rescan Account"), Some("folder.rescan-account"));
         }
         section.append_submenu(Some("ClamAV"), &menu);
     }
 
     pub(super) fn cancel_scan(&self) {
-        if let Some(stop) = self.manual_scan.borrow().as_ref() {
-            stop.store(true, Ordering::Release);
+        if let Some(stop) = self.manual_scan.borrow().as_ref()
+            && !stop.swap(true, Ordering::AcqRel)
+        {
+            self.record_activity("ClamAV: Cancelling after the current scan operation…", false);
         }
     }
 
@@ -96,7 +107,7 @@ impl Gui {
                 let Some(name) = self
                     .folders
                     .selected()
-                    .and_then(|n| n.key.into_iter().next())
+                    .and_then(|n| n.key.into_iter().next().filter(|key| !key.is_empty()))
                 else {
                     return;
                 };
@@ -130,7 +141,7 @@ impl Gui {
                 }
             }
             Target::Folder(id) => {
-                let Some(f) = self.command_folder().filter(|f| f.id == *id) else {
+                let Some(f) = self.folder_state.list.borrow().iter().find(|f| f.id == *id).cloned() else {
                     return false;
                 };
                 format!("{} / {}", self.account_label(&f.account), f.name)
@@ -139,12 +150,12 @@ impl Gui {
         };
         let action = if rescan { "rescan" } else { "scan" };
         let title = format!("ClamAV: {label} · {action}");
-        self.record_activity(&format!("{title} started"), false);
         self.set_status("ClamAV scan started. See Activity for progress.", false);
         let file = selected.and_then(|id| self.files.borrow().get(&id).cloned());
         let paths = self.paths.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.manual_scan.replace(Some(stop.clone()));
+        self.record_activity(&format!("{title} started"), false);
         let weak = self.weak.clone();
         glib::spawn_future_local(async move {
             let heading = title.clone();
@@ -175,9 +186,11 @@ impl Gui {
                     }
                 };
                 let mut last = None;
+                let mut waiting = selected.is_some();
                 filters.scan(&store, scope, rescan, &cancel, |p| {
-                    let first = last.is_none();
-                    if last.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(3)) {
+                    let first = waiting && p.selected.is_some();
+                    waiting &= !first;
+                    if !first && last.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(3)) {
                         return;
                     }
                     last = Some(Instant::now());

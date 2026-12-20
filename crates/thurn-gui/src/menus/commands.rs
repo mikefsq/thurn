@@ -22,22 +22,27 @@ impl Gui {
     /// File → Save Attachments…: every attachment of the message, into a folder.
     pub(super) fn save_all_attachments(self: &Rc<Self>) {
         let Some(row) = self.list.selected() else { return };
-        let Some(raw) = self.message_bytes(row.id, false) else { return };
+        self.save_attachments_for(self.window.upcast_ref(), row.id);
+    }
+
+    pub(crate) fn save_attachments_for(self: &Rc<Self>, parent: &gtk::Window, id: i64) {
+        let parent = parent.clone();
+        let Some(raw) = self.message_bytes(id, false) else { return };
         let items = thurn_core::attachments::list(&raw);
         if items.is_empty() {
             return self.set_status("this message has no attachments", false);
         }
         if items.iter().any(|a| a.on_server) {
-            self.message_bytes(row.id, true);
+            self.message_bytes(id, true);
             return;
         }
         let g = self.clone();
         glib::spawn_future_local(async move {
             let dialog = gtk::FileDialog::builder().title("Save Attachments Into").modal(true).build();
-            let Ok(dir) = dialog.select_folder_future(Some(&g.window)).await else { return };
+            let Ok(dir) = dialog.select_folder_future(Some(&parent)).await else { return };
             let Some(dir) = dir.path() else { return };
             let selection = format!("all {} attachments from this message", items.len());
-            let Some(raw) = g.confirm_attachment_access(raw, g.window.upcast_ref(), &selection, "Save").await else { return };
+            let Some(raw) = g.confirm_attachment_access(raw, &parent, &selection, "Save").await else { return };
             let mut saved = 0;
             for a in &items {
                 match thurn_core::attachments::save(&raw, a.index, &dir) {
@@ -46,42 +51,6 @@ impl Gui {
                 }
             }
             g.set_status(&format!("saved {saved} attachment{} in {}", if saved == 1 { "" } else { "s" }, dir.display()), false);
-        });
-    }
-
-    pub(super) fn export_pdf(self: &Rc<Self>) {
-        let Some(row) = self.list.selected() else { return };
-        let name = format!("{}.pdf", row.subject.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect::<String>().trim());
-        let w = Rc::downgrade(self);
-        gtk::FileDialog::builder().title("Export as PDF").initial_name(&name).modal(true).build().save(Some(&self.window), gio::Cancellable::NONE, move |r| {
-            if let (Some(g), Ok(f)) = (w.upgrade(), r)
-                && let Some(p) = f.path()
-            {
-                g.print(Some(p));
-            }
-        });
-    }
-
-    /// Folder → New Saved Search…: a search (the one typed, to start) and a name.
-    pub(super) fn new_saved_search(self: &Rc<Self>) {
-        let typed = self.search.text().trim().to_string();
-        let w = Rc::downgrade(self);
-        crate::dialogs::ask_text(self.window.upcast_ref(), "New Saved Search", "Search (from: subject: is:unread …):", &typed, "Next", move |q| {
-            let Some(g) = w.upgrade() else { return };
-            if q.trim().is_empty() {
-                return;
-            }
-            let w2 = Rc::downgrade(&g);
-            crate::dialogs::ask_text(g.window.upcast_ref(), "New Saved Search", &format!("A name for “{q}”:"), "", "Save", move |name| {
-                let Some(g) = w2.upgrade() else { return };
-                match thurn_core::accounts::add_search(&g.paths.config_file, &name, &q) {
-                    Ok(c) => {
-                        g.update_searches(c);
-                        g.set_status(&format!("saved the search “{name}”"), false);
-                    }
-                    Err(e) => g.set_status(&format!("{e:#}"), true),
-                }
-            });
         });
     }
 

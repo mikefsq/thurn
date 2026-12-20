@@ -17,6 +17,7 @@ struct AlertItem {
     start: CalendarTime,
     end: CalendarTime,
     all_day: bool,
+    private: bool,
     summary: String,
     location: String,
 }
@@ -31,6 +32,7 @@ pub(crate) struct Reminders {
     until: Cell<Option<Timestamp>>,
     queue: RefCell<VecDeque<AlertItem>>,
     fired: RefCell<HashSet<Key>>,
+    targets: RefCell<VecDeque<(i64, Key, Timestamp)>>,
 }
 
 fn upcoming(
@@ -61,6 +63,7 @@ fn upcoming(
                     start: o.start,
                     end: o.end,
                     all_day: o.all_day,
+                    private: o.private,
                     summary: o.summary,
                     location: o.location,
                 });
@@ -72,6 +75,31 @@ fn upcoming(
 }
 
 impl Gui {
+    // The native notification bridge takes an i64. Mail row IDs are positive.
+    // Keep calendar details in memory only, never in the system notification ID.
+    pub(crate) fn open_notification(self: &Rc<Self>, id: i64) {
+        if id >= 0 { return self.show_message(id); }
+        let w = self.calendar_window();
+        let targets = self.reminders.targets.borrow();
+        let Some((_, (calendar, url, uid, instance, _), start)) = targets.iter().find(|t| t.0 == id) else {
+            return w.status.set_text("This reminder has expired.");
+        };
+        let event = (|| {
+            let c = w.calendar(*calendar)?;
+            let objects = cal::lookup(&self.store, &[c], cal::Lookup::Url(url)).ok()?;
+            let from = w.tz.get().display(*start);
+            let to = from.checked_add(SignedDuration::from_secs(1))?;
+            cal::occurrences(&objects, from, to).into_iter().find(|o|
+                o.uid == *uid && o.start.instant == *start && o.instance.unwrap_or(start.as_second()) == *instance)
+        })();
+        if let Some(event) = event {
+            w.object_range.set(None);
+            w.show_saved_event(&event);
+        } else {
+            w.status.set_text("This event has moved or is no longer available.");
+        }
+    }
+
     pub(crate) fn start_reminders(self: &Rc<Self>) {
         match self.watch_calendar() {
             Ok(monitor) => {
@@ -216,14 +244,17 @@ impl Gui {
                         o.end.strftime(hm())
                     )
                 };
-                let body = if o.location.is_empty() {
+                let private = o.private || self.cfg().calendar.private_reminders;
+                let title = if private { "Calendar reminder" } else { &o.summary };
+                let body = if private || o.location.is_empty() {
                     when
                 } else {
                     format!("{when} · {}", o.location)
                 };
-                crate::notify(&app, &format!("event-{key:?}"), &o.summary, &body, None);
+                let id = r.register(&o);
+                crate::notify(&app, &format!("event-{id}"), title, &body, Some(id));
                 self.record_activity(
-                    &format!("calendar: alert: {} at {}", o.summary, o.start.strftime(hm())),
+                    &format!("Calendar reminder at {}", o.start.strftime(hm())),
                     false,
                 );
             }
@@ -239,6 +270,15 @@ impl Gui {
 }
 
 impl Reminders {
+    fn register(&self, alert: &AlertItem) -> i64 {
+        use std::hash::BuildHasher;
+        let id = std::collections::hash_map::RandomState::new().hash_one(&alert.key) as i64 | i64::MIN;
+        let mut recent = self.targets.borrow_mut();
+        if recent.len() >= 256 { recent.pop_front(); }
+        recent.push_back((id, alert.key.clone(), alert.start.instant));
+        id
+    }
+
     fn pop_due(&self, now: Timestamp) -> Option<AlertItem> {
         let mut queue = self.queue.borrow_mut();
         if queue.front()?.trigger > now { return None; }
@@ -266,7 +306,7 @@ mod tests {
             let start = Tz::LOCAL.display(trigger);
             AlertItem {
                 key: (1, String::new(), String::new(), second, second),
-                trigger, start, end: start, all_day: false,
+                trigger, start, end: start, all_day: false, private: false,
                 summary: String::new(), location: String::new(),
             }
         };
@@ -330,6 +370,13 @@ mod tests {
             assert_eq!(r.queue.borrow().len(), 1);
             assert_eq!(r.next().unwrap().as_second(), time.as_second() - 300);
         }
+        let target = r.register(r.queue.borrow().front().unwrap());
+        assert!(target < 0);
+        gio::prelude::ActionGroupExt::activate_action(&app, "show-message", Some(&target.to_variant()));
+        let win = g.calendar_window();
+        wait("open reminder", || win.editor.is_visible());
+        assert!(crate::local_pim_test::find(win.editor.upcast_ref(), &|e: &gtk::Entry| e.text() == "Rescheduled").is_some());
+        win.window.close();
         // A wake after the alert should include it just once in the catch-up window.
         let at = r.next().unwrap();
         assert_eq!(

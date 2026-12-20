@@ -119,6 +119,7 @@ pub struct AddressBook {
     saving: Cell<bool>,
     rebuilding_lists: Cell<bool>,
     loading: Cell<bool>,
+    sidebar_request: RefCell<Option<SidebarRequest>>,
     again: Cell<bool>,
     jobs: crate::jobs::Serial<Self>,
     title: gtk::Label,
@@ -147,6 +148,11 @@ fn text_area(rows: i32) -> (gtk::TextView, gtk::ScrolledWindow) {
     (t, s)
 }
 
+enum SidebarRequest {
+    New,
+    Find(String),
+}
+
 impl AddressBook {
     pub(super) fn gui(&self) -> Option<Rc<Gui>> {
         self.gui.upgrade()
@@ -164,6 +170,10 @@ impl AddressBook {
                 if !me.again.get() { break; }
             }
             me.loading.set(false);
+            let request = me.sidebar_request.take();
+            if me.current() && let Some(request) = request {
+                me.sidebar_action(request);
+            }
         });
     }
 
@@ -197,9 +207,10 @@ impl AddressBook {
         self.books_list.remove_all();
         let row = |text: &str, sub: &str| {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            b.set_tooltip_text(Some(&format!("{text} {sub}")));
             b.append(&gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build());
             if !sub.is_empty() {
-                b.append(&gtk::Label::builder().label(sub).xalign(0.0).css_classes(["dim", "caption"]).build());
+                b.append(&gtk::Label::builder().label(sub).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["dim", "caption"]).build());
             }
             b.set_margin_top(4);
             b.set_margin_bottom(4);
@@ -499,6 +510,32 @@ impl AddressBook {
 
     // Restore the old selection before prompting. A save or a sync can
     // reorder both lists, so remember destinations by identity, never index.
+    pub(crate) fn find_person(self: &Rc<Self>, query: &str) {
+        self.sidebar_action(SidebarRequest::Find(query.to_owned()));
+    }
+
+    pub(crate) fn new_person(self: &Rc<Self>) {
+        self.sidebar_action(SidebarRequest::New);
+    }
+
+    fn sidebar_action(self: &Rc<Self>, request: SidebarRequest) {
+        if self.loading.get() {
+            self.sidebar_request.replace(Some(request));
+            return;
+        }
+        let SidebarRequest::Find(query) = request else {
+            return self.new_card(false, "", "", None);
+        };
+        self.leave_form(move |me| {
+            me.select_book(&Pick::All);
+            me.search.set_text(&query);
+            me.fill_people();
+            if !query.is_empty() && me.people.visible.n_items() == 1 {
+                me.people.selection.select_item(0, true);
+            }
+        });
+    }
+
     fn select_book(&self, pick: &Pick) {
         let index = self.picks.borrow().iter().position(|p| match (p, pick) {
             (Pick::Book(a), Pick::Book(b)) => a.id == b.id,
@@ -1106,18 +1143,23 @@ impl Widgets {
         form.append(&grid);
         form.append(&person_box);
         form.append(&group_box);
-        form.append(&buttons);
+        form.bind_property("sensitive", &buttons, "sensitive").sync_create().build();
         form.set_sensitive(false);
         let right = gtk::Box::new(gtk::Orientation::Vertical, 8);
         right.set_margin_start(12);
         right.set_margin_end(12);
         right.set_margin_top(8);
         right.append(&title);
-        right.append(&gtk::ScrolledWindow::builder().child(&form).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build());
+        let scroll = gtk::ScrolledWindow::builder().child(&form).vexpand(true).build();
+        crate::adaptive::fields(&grid, &scroll);
+        right.append(&scroll);
+        right.append(&buttons);
         let mid = gtk::Paned::new(gtk::Orientation::Horizontal);
         mid.set_start_child(Some(&gtk::ScrolledWindow::builder().child(&people.view).width_request(260).build()));
         mid.set_end_child(Some(&right));
         mid.set_position(300);
+        mid.set_shrink_start_child(false);
+        mid.set_shrink_end_child(false);
         let outer = gtk::Paned::new(gtk::Orientation::Horizontal);
         let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 4);
         sidebar.append(&gtk::ScrolledWindow::builder().child(&books_list).width_request(170).vexpand(true).build());
@@ -1134,6 +1176,8 @@ impl Widgets {
         sidebar.append(&new_book);
         outer.set_start_child(Some(&sidebar));
         outer.set_end_child(Some(&mid));
+        outer.set_shrink_start_child(false);
+        outer.set_shrink_end_child(false);
         outer.set_position(190);
         outer.set_vexpand(true);
         let status = gtk::Label::builder().xalign(0.0).css_classes(["dim"]).ellipsize(gtk::pango::EllipsizeMode::End).build();
@@ -1142,7 +1186,7 @@ impl Widgets {
         root.set_margin_end(8);
         root.set_margin_top(8);
         root.set_margin_bottom(6);
-        root.append(&bar);
+        root.append(&crate::adaptive::toolbar(&bar, &[(&new_list, ""), (&import, ""), (&export, "")]));
         root.append(&outer);
         root.append(&status);
         window.set_child(Some(&root));
@@ -1165,6 +1209,7 @@ impl Widgets {
             saving: Cell::new(false),
             rebuilding_lists: Cell::new(false),
             loading: Cell::new(false),
+            sidebar_request: Default::default(),
             again: Cell::new(false),
             jobs: Default::default(),
             title,
@@ -1378,8 +1423,10 @@ impl Gui {
         let g = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             if crate::jobs::reply(rx).await.is_err() { return; }
-            if let Some(g) = g.upgrade() && g.contacts_generation.get() == generation
-                && let Some(w) = g.windows.address_book.borrow().as_ref() { w.reload(); }
+            if let Some(g) = g.upgrade() && g.contacts_generation.get() == generation {
+                g.refresh_sidebar(crate::sidebar::Tab::Contacts);
+                if let Some(w) = g.windows.address_book.borrow().as_ref() { w.reload(); }
+            }
         });
     }
 

@@ -35,16 +35,14 @@ impl CalendarWin {
             let Some(mut root) = cal::parse_ical(text).filter(|root| root.name == "VCALENDAR") else {
                 return error("The file does not contain an iCalendar calendar.");
             };
-            let converted;
-            let text = if root.text("VERSION").trim() == "1.0" {
-                converted = match crate::vcalendar::convert(text) {
+            if root.text("VERSION").trim() == "1.0" {
+                let converted = match crate::vcalendar::convert(text) {
                     Ok(text) => text,
                     Err(e) => return error(&e.to_string()),
                 };
                 let Some(calendar) = cal::parse_ical(&converted) else { return error("Cannot read the converted events.") };
                 root = calendar;
-                converted.as_str()
-            } else { text };
+            }
             let mut events = Vec::new();
             for event in root.children_named("VEVENT") {
                 let summary = event.text("SUMMARY");
@@ -70,22 +68,67 @@ impl CalendarWin {
             let target: gtk::Widget = if cals.is_empty() {
                 gtk::Label::builder().label(if tasks > 0 { "Create a local calendar to import tasks." } else { "Create a calendar first." }).xalign(0.0).build().upcast()
             } else { which.clone().upcast() };
+            let summary = gtk::Label::builder().xalign(0.).selectable(true).wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(52).build();
+            let review_scroll = gtk::ScrolledWindow::builder().child(&summary).max_content_height(160)
+                .propagate_natural_height(true).hscrollbar_policy(gtk::PolicyType::Never).build();
             let (dlg, ok) = me.dialog("Import Calendar", &[
                 ("File", gtk::Label::builder().label(&name).xalign(0.0).wrap(true).build().upcast()),
-                (if tasks > 0 { "Items (tasks import locally only)" } else { "Events" }, scroll.upcast()), ("Into", target),
+                ("Items", scroll.upcast()), ("Into", target), ("Review", review_scroll.upcast()),
             ], "Import");
-            ok.set_sensitive(!cals.is_empty());
-            let text = text.to_owned();
-            let (w2, d2) = (Rc::downgrade(&me), dlg.clone());
+            ok.set_sensitive(false);
+            let plan = Rc::new(RefCell::new(None));
+            let review = {
+                let (w, ok, plan) = (Rc::downgrade(&me), ok.downgrade(), plan.clone());
+                let root = std::sync::Arc::new(root);
+                let generation = Rc::new(Cell::new(0u64));
+                move |dd: &gtk::DropDown| {
+                    let (Some(button), Some(g)) = (ok.upgrade(), w.upgrade().and_then(|me| me.gui())) else { return };
+                    button.set_sensitive(false);
+                    plan.take();
+                    let index = generation.get() + 1;
+                    generation.set(index);
+                    let Some(cal) = cals.get(dd.selected() as usize).cloned() else { return };
+                    summary.set_text("Checking the selected calendar…");
+                    let (root, paths, generation) = (root.clone(), g.paths.clone(), generation.clone());
+                    let (summary, ok, plan) = (summary.clone(), ok.clone(), plan.clone());
+                    glib::spawn_future_local(async move {
+                        let result = gio::spawn_blocking(move || {
+                            let store = thurn_core::store::Store::open_reader(&paths)?;
+                            cal::review_import(&store, &cal, (*root).clone())
+                        }).await;
+                        let Some(button) = ok.upgrade().filter(|_| generation.get() == index) else { return };
+                        match result {
+                            Ok(Ok(review)) => {
+                                let (new, existing, skip) = (review.new_count(), review.replacements.len(), review.skipped.len());
+                                let mut info = format!("{new} new · {existing} to replace · {skip} skipped\nOne-time copy. Repeating events count once.");
+                                for (label, items) in [("Replace", &review.replacements), ("Skip", &review.skipped)] {
+                                    for name in items {
+                                        info.push_str(&format!("\n{label} · {}", name.chars().take(70).collect::<String>()));
+                                    }
+                                }
+                                summary.set_text(&info);
+                                button.set_label(if existing > 0 { "Import and Replace" } else { "Import" });
+                                button.set_sensitive(new + existing > 0);
+                                *plan.borrow_mut() = Some(review);
+                            }
+                            Ok(Err(e)) => summary.set_text(&format!("Cannot review the import. {e:#}")),
+                            Err(_) => summary.set_text("Import review interrupted."),
+                        }
+                    });
+                }
+            };
+            review(&which);
+            which.connect_selected_notify(review);
+            let (w2, d2) = (Rc::downgrade(&me), dlg.downgrade());
             ok.connect_clicked(move |_| {
-                let Some(me) = w2.upgrade() else { return };
-                let Some(cal) = cals.get(which.selected() as usize).cloned() else { return };
+                let (Some(me), Some(dlg), Some(review)) = (w2.upgrade(), d2.upgrade(), plan.take()) else { return };
                 let Some(g) = me.gui() else { return };
-                let cfg = g.cfg().as_ref().clone();
-                let (paths, text) = (g.paths.clone(), text.clone());
-                d2.close();
+                let name = which.selected_item().and_downcast::<gtk::StringObject>().map(|s| s.string()).unwrap_or_default();
+                let (paths, cfg, skipped) = (g.paths.clone(), g.cfg().as_ref().clone(), review.skipped.len());
+                dlg.close();
                 me.run("Importing", move || {
-                    thurn_core::send::block_on(cal::import_ics(&cfg, &paths, &cal, &text)).map(|n| format!("Imported {n} items into {}", cal.name)).map_err(|e| format!("{e:#}"))
+                    thurn_core::send::block_on(review.apply(&cfg, &paths)).map(|n| format!("Imported {n} items into {name} · {skipped} skipped")).map_err(|e| format!("{e:#}"))
                 });
             });
             dlg.present();
@@ -95,12 +138,16 @@ impl CalendarWin {
     pub(crate) fn export(self: &Rc<Self>) {
         let cals = self.cals.borrow().clone();
         if cals.is_empty() {
-            return;
+            return self.status.set_text("Add a calendar before exporting.");
         }
         let names: Vec<String> = cals.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.name, self.account_label(&c.account)) }).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let which = gtk::DropDown::from_strings(&refs);
-        let (dlg, ok) = self.dialog("Export a Calendar", &[("Calendar", which.clone().upcast())], "Export…");
+        let (dlg, ok) = self.dialog("Export a Calendar", &[
+            ("Calendar", which.clone().upcast()),
+            ("", gtk::Label::builder().label("Save the events and tasks cached on this device as an .ics file. Sync first for the latest changes.")
+                .xalign(0.).wrap(true).max_width_chars(44).build().upcast()),
+        ], "Export…");
         let (w, d2) = (Rc::downgrade(self), dlg.clone());
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };
@@ -128,14 +175,19 @@ impl CalendarWin {
                 let s = self.week_start(a);
                 (s, s + 6.days(), format!("{} – {}", s.strftime("%-d %b"), (s + 6.days()).strftime("%-d %b %Y")))
             }
-            View::Month | View::Year => {
+            View::Year => (a.first_of_year(), a.last_of_year(), a.year().to_string()),
+            View::Month => {
                 let s = a.first_of_month();
                 let e = s.last_of_month();
                 (s, e, a.strftime("%B %Y").to_string())
             }
         };
+        let calendars = self.cals.borrow().iter().filter(|c| c.has_events() && !self.hidden.borrow().contains(&c.id))
+            .map(|c| self.calendar_label(c)).collect::<Vec<_>>();
+        if calendars.is_empty() { return self.status.set_text("Show a calendar before printing."); }
         let occ = self.between(first, last + 1.day());
-        let mut agenda = format!("{title}\n");
+        let sources = calendars.join(", ");
+        let mut agenda = format!("{title}\n{sources}\n");
         let mut d = first;
         while d <= last {
             let day: Vec<&Occurrence> = occ.iter().filter(|o| o.start.date() <= d && (o.end > self.midnight(d) || o.start.date() == d)).collect();
@@ -155,6 +207,15 @@ impl CalendarWin {
         let output = None;
         #[cfg(feature = "dev-shots")]
         let output = std::env::var("THURN_SHOT_PRINT").ok().map(std::path::PathBuf::from).or(output);
-        crate::message_ops::print_text(vec![agenda], &self.window, output);
+        if output.is_some() { return crate::message_ops::print_text(vec![agenda], &self.window, output); }
+        let dialog = gtk::AlertDialog::builder().message(format!("Print agenda for {title}?"))
+            .detail(format!("{} events · {}\n{sources}", occ.len(), self.tz.get().name()))
+            .buttons(["Cancel", "Print…"]).cancel_button(0).default_button(1).build();
+        let w = Rc::downgrade(self);
+        dialog.choose(Some(&self.window), gio::Cancellable::NONE, move |choice| {
+            if let (Ok(1), Some(me)) = (choice, w.upgrade()) {
+                crate::message_ops::print_text(vec![agenda], &me.window, None);
+            }
+        });
     }
 }

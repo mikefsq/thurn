@@ -255,10 +255,7 @@ impl Gui {
                         for m in &messages { pending.remove(&m.0); }
                     }
                     if matches!(change, Change::Move(_)) {
-                        g.undo_act.set_visible(!undo.is_empty());
-                        crate::dispatch::wake();
-                        *g.last_act.borrow_mut() =
-                            (!undo.is_empty()).then(|| (undo, Instant::now()));
+                        g.record_move_undo(undo);
                     }
                     if matches!(change, Change::Mark(store::Mark::Priority(_))) {
                         g.reload_rows();

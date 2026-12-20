@@ -47,7 +47,7 @@ pub fn for_viewer(html: &str, inline: &[(String, String, Vec<u8>)]) -> String {
 /// Reduce third-party HTML to the elements the draft editor understands.
 pub fn for_editor(html: &str) -> String {
     ammonia::Builder::default()
-        .tags("b strong i em u s strike span a blockquote ul ol li div p br img".split_whitespace().collect())
+        .tags("b strong i em u s strike span a blockquote ul ol li div p pre br img h1 h2 h3 h4 h5 h6 table tbody thead tfoot tr th td".split_whitespace().collect())
         .add_clean_content_tags(["title"])
         .tag_attributes([("a", ["href"].into_iter().collect()), ("span", ["style"].into_iter().collect()),
             ("li", ["value"].into_iter().collect()), ("img", ["src", "alt"].into_iter().collect())].into_iter().collect())

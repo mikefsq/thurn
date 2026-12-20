@@ -91,6 +91,14 @@ impl Default for RowModel {
 }
 
 impl RowModel {
+    // A settings edit can change a label or color without changing any message.
+    pub(super) fn refresh_labels(&self) {
+        let imp = self.imp();
+        let rows: Vec<_> = imp.objects.borrow().values().filter_map(glib::WeakRef::upgrade)
+            .chain(imp.made.borrow().values().cloned()).collect();
+        for row in rows { row.emit_by_name::<()>("updated", &[]); }
+    }
+
     pub fn new() -> Self {
         glib::Object::new()
     }
@@ -290,6 +298,30 @@ impl RowModel {
         for obj in live { obj.apply_header(row, summary); }
         true
     }
+    pub(super) fn select_conversations(&self, selected: &gtk::Bitset) -> anyhow::Result<gtk::Bitset> {
+        let old = self.n_items();
+        let paged = self.imp().paged.borrow_mut().as_mut().map(|p| p.select_conversations(selected));
+        if let Some(result) = paged {
+            let result = result?;
+            self.imp().objects.borrow_mut().clear();
+            self.items_changed(0, old, self.n_items());
+            return Ok(result);
+        }
+        let result = selected.copy();
+        for pos in (0..old).rev() {
+            let Some(item) = self.line(pos as usize).filter(|i| i.count > 1) else { continue };
+            let n = item.count as u32;
+            if selected.contains(pos) || (item.open && selected.size_in_range(pos + 1, pos + n) > 0) {
+                if !item.open {
+                    self.set_open(pos as usize, true);
+                    result.splice(pos + 1, 0, n);
+                }
+                result.add_range(pos, n + 1);
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn expand_paged(&self, open: bool) -> bool {
         let old = self.n_items();
         {

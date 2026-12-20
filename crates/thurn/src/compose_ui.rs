@@ -123,6 +123,9 @@ fn summary(d: &Draft) {
     let proto = if sec.sign || sec.encrypt { format!(" ({})", sec.protocol.label()) } else { String::new() };
     let auto = if sec.auto { if sec.encrypt { "  — every recipient has a key" } else { "  — not encrypted: a recipient has no key (k looks)" } } else { "" };
     println!("  Security: {what}{proto}{auto}");
+    for f in &d.shared {
+        println!("  Shared: {} ({})", thurn_core::terminal_text(f.name(), false), f.link_label());
+    }
     for a in &d.attachments {
         println!("  Attach:  {}", a.display());
     }

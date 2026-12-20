@@ -54,6 +54,9 @@ pub struct CalendarPrefs {
     pub default_alert: Option<i64>,
     /// Alerts as desktop notifications (default on).
     pub reminders: Option<bool>,
+    /// Omit event titles and locations from desktop notifications and the tray.
+    #[serde(default)]
+    pub private_reminders: bool,
     /// Local reminder lead time for timed events without an alert. Unset disables this
     /// notification. The event itself is unchanged.
     pub notify_minutes: Option<i64>,
@@ -165,9 +168,14 @@ impl DefaultView {
 #[serde(deny_unknown_fields)]
 pub struct ComposePrefs {
     /// New messages: "plain" (default) or "rich" (HTML with a text alternative).
-    /// Replies and forwards follow the original message's format.
     #[serde(default)]
     pub format: Format,
+    /// Initial format for replies and forwards, independent of new messages.
+    #[serde(default)]
+    pub reply_format: ReplyFormat,
+    /// Start below the quote only when replying to an explicit selection.
+    #[serde(default)]
+    pub reply_below_selection: bool,
     /// Hunspell dictionary, such as en_US or de_DE. An empty value uses the system
     /// locale. Set to "off" to disable spell checking.
     pub spell: Option<String>,
@@ -185,6 +193,15 @@ impl ComposePrefs {
 #[serde(rename_all = "lowercase")]
 pub enum Format {
     #[default]
+    Plain,
+    Rich,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyFormat {
+    #[default]
+    Original,
     Plain,
     Rich,
 }

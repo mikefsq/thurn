@@ -81,6 +81,10 @@ pub struct CalendarWin {
     gui: Weak<Gui>,
     view: Cell<View>,
     anchor: Cell<Date>,
+    timeline_offset: Cell<Option<f64>>,
+    back: gtk::Button,
+    nav: gtk::Box,
+    views: gtk::Box,
     tz: Cell<Tz>,
     /// [calendar] settings (week start, working hours, defaults).
     prefs: RefCell<thurn_core::config::CalendarPrefs>,
@@ -109,6 +113,7 @@ pub struct CalendarWin {
     /// The event popover (or calendar menu) open now: a click anywhere else closes it.
     open_pop: RefCell<Option<gtk::Popover>>,
     editor: gtk::ScrolledWindow,
+    guard: RefCell<Option<EventGuard>>,
     editor_calendars: RefCell<Option<Rc<EditorCalendars>>>,
     /// Events shown as chips (month view, all-day rows), for dragging.
     chips: RefCell<std::collections::HashMap<String, Occurrence>>,
@@ -216,10 +221,13 @@ impl CalendarWin {
         }
     }
 
-    fn show_saved_event(self: &Rc<Self>, event: &Occurrence) {
+    pub(crate) fn show_saved_event(self: &Rc<Self>, event: &Occurrence) {
         if self.hidden.borrow_mut().remove(&event.calendar) { self.fill_side(); }
         self.search.set_text("");
         self.anchor.set(event.start.date());
+        if !event.all_day {
+            self.timeline_offset.set(Some((wall_minutes(event.start, event.start.date()) as f64 / 60. - 1.).max(0.) * HOUR));
+        }
         if self.view.get() == View::Year { self.view.set(View::Day); }
         self.redraw();
         let rect = gtk::gdk::Rectangle::new(self.body.width() / 2, 40, 1, 1);
@@ -229,9 +237,16 @@ impl CalendarWin {
     /// Start a new event at the next whole hour today.
     pub(crate) fn new_event_now(self: &Rc<Self>) {
         let now = self.tz.get().now().datetime();
-        let start = now.date().at((now.hour() + 1).min(23), 0, 0, 0);
+        self.sidebar_date(now.date(), true);
+    }
+
+    pub(crate) fn sidebar_date(self: &Rc<Self>, date: Date, create: bool) {
+        self.search.set_text("");
+        let now = self.tz.get().now().datetime();
+        let start = date.at((now.hour() + 1).min(23), 0, 0, 0);
         self.anchor.set(start.date());
         self.redraw();
+        if !create { return; }
         let rect = gtk::gdk::Rectangle::new(self.body.width() / 2, 40, 1, 1);
         let body = self.body.clone().upcast::<gtk::Widget>();
         self.new_event(start, start + self.default_len(), false, &body, rect);
@@ -240,18 +255,20 @@ impl CalendarWin {
     /// Show the Tasks panel (`new`: ready to type one).
     pub(crate) fn show_tasks(&self, new: bool) {
         self.tasks_btn.set_active(true);
-        if new {
+        if new && self.new_task.get_visible() {
             self.new_task.grab_focus();
         }
     }
 
     pub(crate) fn go_today(self: &Rc<Self>) {
+        self.search.set_text("");
         self.anchor.set(self.today());
         self.redraw();
     }
 
     pub(super) fn apply_preferences(self: &Rc<Self>, prefs: &thurn_core::config::CalendarPrefs, collections: bool) {
         let old = self.prefs.replace(prefs.clone());
+        if old.day_start != prefs.day_start { self.timeline_offset.set(None); }
         if old.time_format != prefs.time_format { TWELVE.with(|t| t.set(prefs.twelve_hour())); }
         if old.timezone_support != prefs.timezone_support {
             self.zone_selector.set_visible(prefs.timezone_support);
@@ -271,7 +288,7 @@ impl CalendarWin {
         let Some(g) = self.gui() else { return };
         let cfg = g.cfg();
         let cals = cal::visible_calendars(&g.store, &cfg).unwrap_or_default();
-        if self.editor.is_visible() && let Some(picker) = self.editor_calendars.borrow().as_ref() {
+        if self.editor.is_visible() && !self.has_event_edits() && let Some(picker) = { let p = self.editor_calendars.borrow(); p.clone() } {
             if picker.original.is_some_and(|id| !cals.iter().any(|c| c.id == id)) {
                 dismiss_editor(&self.editor);
             } else {
@@ -435,6 +452,7 @@ fn editor_and_closed_jobs_release_widgets() -> anyhow::Result<()> {
             .flatten().find_map(|c| c.downcast::<gtk::EventControllerKey>().ok()).unwrap();
         assert!(keys.emit_by_name::<bool>("key-pressed", &[&gtk::gdk::Key::Escape, &0u32, &gtk::gdk::ModifierType::empty()]));
         drop(keys);
+        crate::live::tests::click_dialog("Discard Changes");
         wait(|| title.upgrade().is_none() && field.upgrade().is_none());
         assert_eq!(LIVE_PENDING.with_borrow(|files| files.strong_count()), 0);
     }
@@ -577,5 +595,143 @@ fn subscription_edit_keeps_preview() -> anyhow::Result<()> {
     assert!(!preview.load(std::sync::atomic::Ordering::Acquire));
     w.window.close();
     g.window.close();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires GTK and a temporary THURN_HOME"]
+fn unsaved_event() -> anyhow::Result<()> {
+    use crate::live::tests::{click_dialog, test_mailboxes, wait};
+    let (_app, g, _, _, _) = test_mailboxes()?;
+    let acct = g.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
+    thurn_core::send::block_on(cal::create_calendar(&acct, &g.paths, "Personal", ""))?;
+    let w = g.calendar_window();
+    wait(|| w.body.is_mapped() && w.body.width() > 0);
+    w.new_event_now();
+    assert!(!w.has_event_edits());
+    let title = crate::local_pim_test::find(w.editor.upcast_ref(), &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("New Event")).unwrap();
+    title.set_text("Unsaved");
+    assert!(w.has_event_edits());
+    w.new_event_now();
+    click_dialog("Keep Editing");
+    assert_eq!(title.text(), "Unsaved");
+    w.window.close();
+    click_dialog("Save");
+    wait(|| !w.window.is_visible());
+    assert!(!w.editor.get_visible());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn calendar_workflow() -> anyhow::Result<()> {
+    use crate::{live::tests::{click_dialog, test_mailboxes, wait}, local_pim_test::find};
+    let (_app, g, db, ..) = test_mailboxes()?;
+    let w = g.calendar_window();
+    w.show_tasks(true);
+    wait(|| w.body.is_mapped());
+    assert!(!w.new_task.get_visible());
+    let add = find(w.tasks_list.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Create Local Calendar…")).unwrap();
+    add.emit_clicked();
+    click_dialog("Cancel");
+    let acct = g.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
+    for name in ["Team", "Other"] {
+        thurn_core::send::block_on(cal::create_calendar(&acct, &g.paths, name, ""))?;
+    }
+    let day = w.today();
+    let stamp = day.strftime("%Y%m%d");
+    let data = format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:shared\nSUMMARY:Budget\nDTSTART:{stamp}T100000\nDURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT\nEND:VCALENDAR");
+    for c in cal::calendars(&db)? {
+        thurn_core::send::block_on(cal::import_ics(&g.cfg(), &g.paths, &c, &data))?;
+    }
+    w.reload();
+    assert!(w.new_task.get_visible() && w.task_lists.get_visible());
+    w.show_tasks(false);
+    w.tasks_btn.set_active(false);
+    w.new_event_now();
+    let panel = w.editor.upcast_ref();
+    let exp = find(panel, &|e: &gtk::Expander| e.label().as_deref() == Some("More Options")).unwrap();
+    assert!(!exp.is_expanded());
+    let guest = find(panel, &|e: &gtk::Entry| e.placeholder_text().is_some_and(|s| s.starts_with("Add Invitees"))).unwrap();
+    let click = |label: &str| find(panel, &|b: &gtk::Button| b.label().as_deref() == Some(label)).unwrap().emit_clicked();
+    assert!(!WidgetExt::is_visible(&guest));
+    click("Add Guests");
+    assert!(WidgetExt::is_visible(&guest));
+    exp.set_expanded(true);
+    assert!(!w.has_event_edits());
+    click("Cancel");
+    w.view.set(View::Month);
+    w.redraw();
+    w.search.set_text("Budget");
+    wait(|| w.back.get_visible());
+    assert_eq!(w.back.label().as_deref(), Some("Back to Month"));
+    let list = find(w.body.upcast_ref(), &|_: &gtk::ListBox| true).unwrap();
+    assert!(list.row_at_index(3).is_some(), "two dates in both calendars");
+    w.back.emit_clicked();
+    wait(|| !w.back.get_visible());
+    assert_eq!((w.view.get(), w.anchor.get()), (View::Month, day));
+    w.search.set_text("Budget");
+    wait(|| w.back.get_visible());
+    let list = find(w.body.upcast_ref(), &|_: &gtk::ListBox| true).unwrap();
+    list.emit_by_name::<()>("row-activated", &[&list.row_at_index(0).unwrap()]);
+    wait(|| w.editor.is_visible());
+    assert!(find(panel, &|l: &gtk::Label| l.text().contains("Pattern from this date")).is_some());
+    let title = find(panel, &|e: &gtk::Entry| e.text() == "Budget").unwrap();
+    title.set_text("Just once");
+    click("Save");
+    click_dialog("This Occurrence");
+    wait(|| !w.editor.is_visible() && !w.jobs.busy());
+    let occ = w.between(day, day + 2.days());
+    assert_eq!(occ.iter().filter(|o| o.summary == "Just once").count(), 1);
+    assert_eq!(occ.iter().filter(|o| o.summary == "Budget").count(), 3);
+
+    let meeting = data.replace("UID:shared", "UID:guest\nORGANIZER:mailto:organizer@example.org\nATTENDEE;PARTSTAT=ACCEPTED:mailto:first@example.org");
+    let c = cal::calendars(&db)?.remove(0);
+    thurn_core::send::block_on(cal::import_ics(&g.cfg(), &g.paths, &c, &meeting))?;
+    w.reload();
+    let event = w.between(day, day + 2.days()).into_iter().find(|o| o.uid == "guest").unwrap();
+    w.show_saved_event(&event);
+    wait(|| w.editor.is_visible());
+    let label = find(panel, &|l: &gtk::Label| l.text().contains("Organizer ·")).unwrap().text();
+    assert!(label.contains("organizer@example.org") && label.contains("Reply as · first@example.org") && label.contains("Your answer · accepted"));
+    let notify = find(panel, &|b: &gtk::CheckButton| b.label().as_deref() == Some("Send a response email to the organizer")).unwrap();
+    notify.set_active(false);
+    assert!(find(panel, &|l: &gtk::Label| l.text().contains("without emailing")).is_some());
+    click("Decline");
+    click_dialog("Cancel");
+    assert!(w.editor.is_visible() && !w.jobs.busy());
+    click("Cancel");
+    w.window.close();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn calendar_import_review() -> anyhow::Result<()> {
+    use crate::{live::tests::{test_mailboxes, wait}, local_pim_test::find};
+    let (_app, g, db, ..) = test_mailboxes()?;
+    let acct = g.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
+    for name in ["A", "B"] {
+        thurn_core::send::block_on(cal::create_calendar(&acct, &g.paths, name, ""))?;
+    }
+    let cals = cal::calendars(&db)?;
+    let contents = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:same\nSUMMARY:Existing\nDTSTART:20270210T120000Z\nEND:VEVENT\nEND:VCALENDAR";
+    thurn_core::send::block_on(cal::import_ics(&g.cfg(), &g.paths, &cals[0], contents))?;
+    let path = g.paths.data_dir.join("review.ics");
+    std::fs::write(&path, contents)?;
+    let w = g.calendar_window();
+    w.open_calendar_file(&gio::File::for_path(&path));
+    let dialog = || gtk::Window::list_toplevels().into_iter().find(|win|
+        win.downcast_ref::<gtk::Window>().is_some_and(|win| win.title().as_deref() == Some("Import Calendar")));
+    wait(|| dialog().is_some());
+    let dlg = dialog().unwrap();
+    let button = |label: &str| find(&dlg, &|b: &gtk::Button| b.is_sensitive() && b.label().as_deref() == Some(label));
+    wait(|| button("Import and Replace").is_some());
+    find(&dlg, &|_: &gtk::DropDown| true).unwrap().set_selected(1);
+    wait(|| button("Import").is_some());
+    button("Import").unwrap().emit_clicked();
+    wait(|| !w.jobs.busy());
+    assert!(cal::export_ics(&db, &cals[1])?.contains("Existing"));
+    w.window.close();
     Ok(())
 }

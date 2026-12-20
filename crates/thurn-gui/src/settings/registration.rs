@@ -116,6 +116,14 @@ impl OAuthRegistration {
         self.toggle.is_active() != self.initially_active || self.current() != self.original
     }
 
+    pub(super) fn setup_values(&self, feedback: &super::setup::Feedback) -> anyhow::Result<[Option<String>; 2]> {
+        self.values().inspect_err(|error| {
+            if let Some(entry) = self.entries.iter().find(|entry| entry.text().trim().is_empty()) {
+                feedback.show(entry, &error.to_string());
+            }
+        })
+    }
+
     pub fn values(&self) -> anyhow::Result<[Option<String>; 2]> {
         let values = self.current();
         if self.toggle.is_active() {
@@ -249,8 +257,8 @@ client_secret = "old-secret"
     existing.entries[1].set_text("replacement");
     assert!(existing.values().is_ok());
     check_fastmail_overrides(&path)?;
-    std::fs::remove_file(path)?;
-    std::fs::remove_dir(dir)?;
+    // Account updates also leave a config lock in this private fixture.
+    std::fs::remove_dir_all(dir)?;
     let restored =
         OAuthRegistration::attach(&gtk::Grid::new(), 1, Provider::Microsoft, Some(&settings));
     assert!(restored.toggle.is_active());

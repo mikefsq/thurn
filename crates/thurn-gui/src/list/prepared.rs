@@ -19,7 +19,7 @@ impl PreparedRows {
             std::thread::spawn(move || drop(self));
         }
     }
-    pub(crate) fn build(rows: Vec<Row>, threaded: bool, sort: Option<(SortKey, bool)>, names: &HashMap<i64, (String, String)>) -> Self {
+    pub(crate) fn build(rows: Vec<Row>, threaded: bool, sort: Option<(SortKey, bool)>, names: &Mailboxes) -> Self {
         let mut kids: HashMap<i64, Vec<Item>> = HashMap::new();
         let mut roots = Vec::with_capacity(rows.len());
         if threaded {

@@ -5,7 +5,6 @@ use gtk::{gdk, glib, prelude::*};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::HashMap,
     rc::Rc,
 };
 use thurn_core::store;
@@ -105,6 +104,16 @@ impl TextCell {
     }
 }
 
+fn date_tooltip(widget: &impl IsA<gtk::Widget>, li: &gtk::ListItem) {
+    let weak = li.downgrade();
+    widget.set_has_tooltip(true);
+    widget.connect_query_tooltip(move |_, _, _, _, tooltip| {
+        let Some(item) = weak.upgrade().and_then(|li| li.item()).and_then(|o| super::item_of(&o)) else { return false };
+        tooltip.set_text(Some(&crate::full_date(item.date)));
+        true
+    });
+}
+
 pub(super) fn label_column(
     ctx: &ContextFn,
     title: &str,
@@ -114,10 +123,12 @@ pub(super) fn label_column(
 ) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     let ctx = ctx.clone();
+    let date = title == "Date";
     let render = Rc::new(move |label: &TextCell, i: &Item| label.plain(&text(i), classes(i)));
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
         let label = TextCell::new(xalign);
+        if date { date_tooltip(&label.widget, li); }
         with_context(&label.widget, li, &ctx);
         li.set_child(Some(&label.widget));
         let render = render.clone();
@@ -203,10 +214,6 @@ fn show_subject(label: &TextCell, i: &Item, tags: &Tags) {
     if let std::borrow::Cow::Owned(clean) = thurn_core::visible_text(&subject) {
         subject = clean.into();
     }
-    if i.count > 1 {
-        use std::fmt::Write;
-        let _ = write!(subject.to_mut(), "  ({})", i.count);
-    }
     if !i.row.keywords.is_empty() {
         let tags = tags.borrow();
         let mut colors = tags
@@ -230,7 +237,32 @@ fn show_subject(label: &TextCell, i: &Item, tags: &Tags) {
     label.plain(&subject, unread(i));
 }
 
-pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, tags: &Tags) -> gtk::ColumnViewColumn {
+pub(super) fn correspondent<'a>(i: &'a Item, sent: &super::SentFolders) -> Cow<'a, str> {
+    let r = &i.row;
+    if sent.borrow().contains(&r.folder_id) {
+        format!("→ {}", super::names_only(&r.recipients)).into()
+    } else if r.check >= 2 {
+        format!("⚠ {}", r.sender).into()
+    } else if r.new_sender {
+        format!("✱ {}", r.sender).into()
+    } else {
+        r.sender.as_str().into()
+    }
+}
+
+pub(super) fn sender_style(i: &Item) -> Style {
+    Style {
+        accent: match (i.row.check, i.row.new_sender) {
+            (3, _) => Some("bad"),
+            (2, _) => Some("warn"),
+            (_, true) => Some("newsender"),
+            _ => None,
+        },
+        ..unread(i)
+    }
+}
+
+pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, tags: &Tags, sent: Option<(super::SentFolders, Rc<super::snippets::Snippets>)>) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     let (ctx, selection, tags) = (ctx.clone(), selection.clone(), tags.clone());
     factory.connect_setup(move |_, li| {
@@ -254,24 +286,60 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
         row.append(&arrow);
         let label = TextCell::new(0.0);
         label.widget.set_hexpand(true);
-        row.append(&label.widget);
+        let heading = sent.as_ref().map(|(folders, snippets)| {
+            let lines = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            let sender = TextCell::new(0.0);
+            sender.widget.set_hexpand(true);
+            let date = gtk::Label::builder().css_classes(["dim"]).build();
+            date_tooltip(&date, li);
+            top.append(&sender.widget);
+            top.append(&date);
+            lines.append(&top);
+            lines.append(&label.widget);
+            let excerpt = snippets.cell();
+            lines.append(&excerpt.widget);
+            row.append(&lines);
+            (sender, date, folders.clone(), excerpt)
+        });
+        if heading.is_none() { row.append(&label.widget); }
         with_context(&row, li, &ctx);
         li.set_child(Some(&row));
         let tags = tags.clone();
-        let previous = Cell::new((None, 0));
+        let previous = Cell::new((None, 0, 0));
         bind_cell(li, move |item| {
+            if heading.is_some() { arrow.set_visible(item.is_some_and(|i| i.depth > 0 || i.count > 1)); }
             let glyph = item
                 .filter(|i| i.depth == 0 && i.count > 1)
                 .map(|i| if i.open { "pan-down-symbolic" } else { "pan-end-symbolic" });
             let margin = item
                 .filter(|i| i.depth > 0)
                 .map_or(0, |i| 4 + 10 * i.depth.min(6) as i32);
-            let (old_glyph, old_margin) = previous.replace((glyph, margin));
+            let count = item.map_or(0, |i| i.count);
+            let (old_glyph, old_margin, old_count) = previous.replace((glyph, margin, count));
+            if glyph != old_glyph || count != old_count {
+                arrow.set_tooltip_text(glyph.map(|_| {
+                    let verb = if item.is_some_and(|i| i.open) { "Collapse" } else { "Expand" };
+                    format!("{verb} conversation ({count} messages)")
+                }).as_deref());
+            }
             if glyph != old_glyph {
                 arrow.set_icon_name(glyph);
             }
             if margin != old_margin {
                 arrow.set_margin_start(margin);
+            }
+            if let Some((sender, date, folders, excerpt)) = &heading {
+                excerpt.bind(item.filter(|i| i.row.has_body).map(|i| i.row.id));
+                if let Some(i) = item {
+                    sender.plain(&correspondent(i, folders), sender_style(i));
+                    let flag = if unread(i).flagged { "⚑ " } else { "" };
+                    let clip = if i.row.attachment { "📎 " } else { "" };
+                    date.set_text(&format!("{flag}{clip}{}", super::short_date(i.date)));
+                } else {
+                    sender.clear();
+                    date.set_text("");
+                }
             }
             match item {
                 Some(i) => show_subject(&label, i, &tags),
@@ -284,41 +352,59 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
 
 pub(super) fn mailbox_column(
     ctx: &ContextFn,
-    names: &Rc<RefCell<HashMap<i64, (String, String)>>>,
+    names: &Rc<RefCell<super::Mailboxes>>,
+    stripe: bool,
 ) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     let (ctx, names) = (ctx.clone(), names.clone());
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        let dot = dot_area();
+        let dot = if stripe {
+            row.add_css_class("account-stripe");
+            row.set_accessible_role(gtk::AccessibleRole::Img);
+            gtk::DrawingArea::builder().hexpand(true).can_target(false).build()
+        } else { dot_area() };
         let color = Rc::new(Cell::new(None::<gdk::RGBA>));
         let paint = color.clone();
         dot.set_draw_func(move |_, cr, w, h| {
             if let Some(color) = paint.get() {
                 cr.set_source_color(&color);
-                cr.arc((w / 2) as f64, (h / 2) as f64, DOT_SIZE as f64 / 2., 0., std::f64::consts::TAU);
+                if stripe {
+                    cr.rectangle(f64::from((w - 4) / 2), 0., 4., f64::from(h));
+                } else {
+                    cr.arc((w / 2) as f64, (h / 2) as f64, DOT_SIZE as f64 / 2., 0., std::f64::consts::TAU);
+                }
                 let _ = cr.fill();
             }
         });
-        let label = TextCell::new(0.0);
-        label.widget.set_hexpand(true);
         row.append(&dot);
-        row.append(&label.widget);
+        let label = (!stripe).then(|| {
+            let label = TextCell::new(0.0);
+            label.widget.set_hexpand(true);
+            row.append(&label.widget);
+            label
+        });
         with_context(&row, li, &ctx);
         li.set_child(Some(&row));
         let names = names.clone();
         bind_cell(li, move |item| {
             let names = names.borrow();
             let mailbox = item.and_then(|i| names.get(&i.row.folder_id));
-            let next = mailbox.and_then(|(_, value)| gdk::RGBA::parse(value).ok());
+            let next = mailbox.and_then(|m| m.color);
             if color.replace(next) != next {
                 dot.queue_draw();
             }
-            label.plain(mailbox.map_or("", |(name, _)| name.as_str()), Style::default());
+            if let Some(label) = &label {
+                label.plain(mailbox.map_or("", |m| m.name.as_str()), Style::default());
+            } else {
+                let account = mailbox.map(|m| m.account.as_str());
+                row.set_tooltip_text(account);
+                row.update_property(&[gtk::accessible::Property::Label(account.unwrap_or(""))]);
+            }
         });
     });
-    gtk::ColumnViewColumn::new(Some("Mailbox"), Some(factory))
+    gtk::ColumnViewColumn::new(Some(if stripe { "" } else { "Mailbox" }), Some(factory))
 }
 
 #[cfg(test)]

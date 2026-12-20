@@ -82,3 +82,16 @@ pub(crate) fn attach_popover(pop: &gtk::Popover, parent: &impl IsA<gtk::Widget>,
         glib::idle_add_local_once(move || if p.parent().is_some() { p.unparent(); });
     });
 }
+
+/// Share the same safe default for navigation, closing a window and Quit.
+pub(crate) fn unsaved(parent: &gtk::Window, what: &str, done: impl FnOnce(Option<bool>) + 'static) {
+    let dialog = gtk::AlertDialog::builder()
+        .message(format!("Save changes to {what}?"))
+        .buttons(["Keep Editing", "Discard Changes", "Save"])
+        .cancel_button(0).default_button(0).build();
+    dialog.choose(Some(parent), gio::Cancellable::NONE, move |r| match r {
+        Ok(1) => done(Some(false)),
+        Ok(2) => done(Some(true)),
+        _ => done(None)
+    });
+}

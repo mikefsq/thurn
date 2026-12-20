@@ -47,7 +47,7 @@ impl Gui {
         let (zone_dd, zone_names) = zone_menu(Some(&local_name));
         zone_dd.set_tooltip_text(Some("Show the calendar in this time zone"));
         zone_dd.set_visible(tz_support);
-        let search = gtk::SearchEntry::builder().placeholder_text("Search").width_chars(18).build();
+        let search = gtk::SearchEntry::builder().placeholder_text("Search").width_chars(9).build();
         let activity_btn = gtk::Button::with_label("Activity");
         activity_btn.set_margin_start(12);
         activity_btn.set_tooltip_text(Some("Review pending invitations, responses, and calendar activity"));
@@ -56,11 +56,10 @@ impl Gui {
         tasks_btn.set_margin_start(12);
         tasks_btn.set_tooltip_text(Some("Show or hide your tasks"));
         right.append(&tasks_btn);
-        right.append(&zone_dd);
         right.append(&search);
         bar.set_end_widget(Some(&right));
         let nav = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let title = gtk::Label::builder().xalign(0.0).hexpand(true).margin_start(4).build();
+        let title = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).margin_start(4).build();
         let prev = gtk::Button::from_icon_name("go-previous-symbolic");
         let today = gtk::Button::with_label("Today");
         let next = gtk::Button::from_icon_name("go-next-symbolic");
@@ -70,7 +69,10 @@ impl Gui {
         navb.append(&today);
         navb.append(&next);
         nav.append(&title);
+        nav.append(&zone_dd);
         nav.append(&navb);
+        let back = gtk::Button::builder().visible(false).tooltip_text("Leave search (Escape)").build();
+        nav.append(&back);
         let side = gtk::Box::new(gtk::Orientation::Vertical, 4);
         side.set_margin_end(6);
         side.set_width_request(210);
@@ -95,11 +97,12 @@ impl Gui {
         tasks.set_margin_start(8);
         tasks.append(&gtk::Label::builder().label("<b>Tasks</b>").use_markup(true).xalign(0.0).build());
         let new_task = gtk::Entry::builder().placeholder_text("New task (Enter)").build();
-        tasks.append(&new_task);
+
         let task_lists = gtk::DropDown::from_strings(&[]);
         task_lists.set_tooltip_text(Some("Default list for new tasks"));
         task_lists.set_visible(false);
         tasks.append(&task_lists);
+        tasks.append(&new_task);
         let tasks_list = gtk::ListBox::new();
         tasks_list.set_selection_mode(gtk::SelectionMode::None);
         tasks.append(&gtk::ScrolledWindow::builder().child(&tasks_list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build());
@@ -136,6 +139,8 @@ impl Gui {
             gui: Rc::downgrade(self),
             view: Cell::new(View::Week),
             anchor: Cell::new(Tz::LOCAL.now().date()),
+            timeline_offset: Cell::new(None),
+            back: back.clone(), nav: navb, views,
             tz: Cell::new(Tz::LOCAL),
             prefs: RefCell::new(prefs),
             zone_selector: zone_dd.clone(),
@@ -161,6 +166,7 @@ impl Gui {
             open_pop: Default::default(),
             editor,
             editor_calendars: RefCell::default(),
+            guard: RefCell::default(),
             chips: Default::default(),
             copied: Default::default(),
             tasks_list: tasks_list.clone(),
@@ -169,6 +175,13 @@ impl Gui {
             task_list_ids: Default::default(),
             tasks_btn: tasks_btn.clone(),
             new_task: new_task.clone(),
+        });
+        let weak = Rc::downgrade(&me);
+        me.editor.connect_visible_notify(move |editor| {
+            if !editor.get_visible() && let Some(me) = weak.upgrade() {
+                me.guard.take();
+                me.editor_calendars.take();
+            }
         });
         week.set_active(true);
         {
@@ -276,9 +289,14 @@ impl Gui {
             }
             let d = c.date();
             if let Some(n) = selected_date(&d) {
+                me.search.set_text("");
                 me.anchor.set(n);
                 me.redraw();
             }
+        });
+        let w = Rc::downgrade(&me);
+        back.connect_clicked(move |_| {
+            if let Some(me) = w.upgrade() { me.search.set_text(""); }
         });
         let w = Rc::downgrade(&me);
         search.connect_search_changed(move |_| {
@@ -300,7 +318,7 @@ impl Gui {
             use gtk::gdk::Key;
             if me.editor.is_visible() {
                 if key == Key::Escape {
-                    dismiss_editor(&me.editor);
+                    me.leave_editor(|_| {});
                     return glib::Propagation::Stop;
                 }
                 return glib::Propagation::Proceed;
@@ -319,6 +337,10 @@ impl Gui {
                     me.search.grab_focus();
                     return glib::Propagation::Stop;
                 }
+                return glib::Propagation::Proceed;
+            }
+            if !me.search.text().trim().is_empty() {
+                if key == Key::Escape { me.search.set_text(""); return glib::Propagation::Stop; }
                 return glib::Propagation::Proceed;
             }
             match key {
@@ -343,14 +365,14 @@ impl Gui {
             glib::Propagation::Stop
         });
         window.add_controller(keys);
-        // Clicks on the popover use a separate surface. A window click discards the open editor.
+        // Clicks on the popover use a separate surface. Outside clicks dismiss only an untouched editor.
         let outside = gtk::GestureClick::new();
         outside.set_button(0);
         outside.set_propagation_phase(gtk::PropagationPhase::Capture);
         let w = Rc::downgrade(&me);
         outside.connect_pressed(move |_, _, x, y| {
             if let Some(me) = w.upgrade()
-                && me.editor.is_visible()
+                && me.editor.is_visible() && !me.has_event_edits()
                 && me.window.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|hit| hit != me.editor && !hit.is_ancestor(&me.editor))
             {
                 dismiss_editor(&me.editor);
@@ -364,9 +386,15 @@ impl Gui {
         });
         window.add_controller(outside);
         let g = Rc::downgrade(self);
-        let editor = me.editor.clone();
+        let weak = Rc::downgrade(&me);
         window.connect_close_request(move |_| {
-            dismiss_editor(&editor);
+            if let Some(me) = weak.upgrade() {
+                if me.has_event_edits() {
+                    me.leave_editor(|me| me.window.close());
+                    return glib::Propagation::Stop;
+                }
+                dismiss_editor(&me.editor);
+            }
             if let Some(g) = g.upgrade() {
                 *g.windows.calendar.borrow_mut() = None;
             }
@@ -388,7 +416,9 @@ const CSS: &str = "
 .calendar-month .day.weekend { background-color: alpha(currentColor, 0.03); }
 .calendar-month .day.other .daynum { opacity: 0.4; }
 .calendar-month .daynum { padding: 1px 6px; }
-.calendar-month .daynum.today { background-color: #e5484d; color: white; border-radius: 10px; font-weight: bold; }
+.calendar-month .day.chosen, .yearday.chosen, .timeline-date.chosen { background-color: alpha(@theme_selected_bg_color, 0.25); }
+.calendar-month .daynum.today, .timeline-date.today, .yearday.today { box-shadow: inset 0 0 0 2px #e5484d; border-radius: 4px; font-weight: bold; }
+button.timeline-date { padding: 3px; min-height: 0; }
 .chip, .more { padding: 0 4px; min-height: 0; font-size: smaller; }
 .chip.allday-chip { background-color: alpha(currentColor, 0.08); }
 .allday { min-height: 22px; }
@@ -397,7 +427,6 @@ button.cal-action { padding: 2px 4px; min-height: 18px; min-width: 18px; }
 .yearmonth { font-weight: bold; color: #e5484d; padding: 0 4px; min-height: 0; }
 .yearday { padding: 0; min-height: 0; min-width: 0; font-size: smaller; }
 .yearday.busy { font-weight: bold; text-decoration: underline; }
-.yearday.today { background-color: #e5484d; color: white; border-radius: 9px; }
 .inspector button.link label { color: #3584e4; text-decoration-line: underline; }
 .inspector entry.title { font-size: larger; font-weight: bold; }
 calendar.mini { font-size: smaller; }

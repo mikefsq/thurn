@@ -2,19 +2,6 @@ name: macOS desktop and CLI
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/macos.yml'
-      - 'crates/thurn-gui/src/blitz/**'
-      - 'crates/thurn-gui/src/html_api.rs'
-      - 'crates/thurn-gui/src/blitz.rs'
-  pull_request:
-    paths:
-      - '.github/workflows/macos.yml'
-      - 'crates/thurn-gui/src/blitz/**'
-      - 'crates/thurn-gui/src/html_api.rs'
-      - 'crates/thurn-gui/src/blitz.rs'
 
 permissions:
   contents: read

@@ -6,6 +6,7 @@ pub(super) struct FolderState {
     pub(super) loading: Cell<bool>,
     pub(super) last_load: Cell<Instant>,
     pub(super) restoring: Cell<bool>,
+    pub(super) excluded: RefCell<HashSet<String>>,
     pub(super) collapsed: RefCell<HashSet<Vec<String>>>,
 }
 
@@ -15,6 +16,7 @@ impl Default for FolderState {
             list: Default::default(), dirty: Default::default(),
             loading: Default::default(), last_load: Cell::new(Instant::now()),
             restoring: Default::default(), collapsed: Default::default(),
+            excluded: Default::default(),
         }
     }
 }
@@ -26,7 +28,12 @@ impl Gui {
 
     pub(super) fn view_folders(&self) -> Vec<i64> {
         match self.view.get() {
-            View::AllInboxes => self.folder_state.list.borrow().iter().filter(|f| f.special.as_deref() == Some("inbox") && self.cfg().mailbox_names().any(|a| a == f.account)).map(|f| f.id).collect(),
+            View::Unified(u) => {
+                let excluded = self.folder_state.excluded.borrow();
+                let cfg = self.cfg();
+                self.folder_state.list.borrow().iter().filter(|f| u.includes(f, &excluded)
+                    && cfg.mailbox_names().any(|a| a == f.account)).map(|f| f.id).collect()
+            }
             View::Folder(id) => vec![id],
         }
     }
@@ -62,31 +69,59 @@ impl Gui {
         let enabled: std::collections::HashSet<_> = cfg.mailbox_names().collect();
         folders.retain(|f| enabled.contains(f.account.as_str()));
         let previous = self.view_folders();
-        *self.list.mailboxes.borrow_mut() =
-            folders.iter().map(|f| (f.id, (self.short_mailbox(f), self.cfg().account_color(&f.account)))).collect();
+        self.list.set_mailboxes(folders.iter().map(|f| (f.id, list::Mailbox {
+            name: self.short_mailbox(f),
+            account: cfg.account_label(&f.account).to_owned(),
+            color: gdk::RGBA::parse(cfg.account_color(&f.account)).ok(),
+        })).collect());
         *self.list.sent_folders.borrow_mut() =
             folders.iter().filter(|f| matches!(f.special.as_deref(), Some("sent" | "drafts"))).map(|f| f.id).collect();
         *self.folder_state.list.borrow_mut() = folders;
-        let nodes = thurn_core::folder_tree::build(&self.cfg(), &self.folder_state.list.borrow());
-        // Restore expansion from the currently displayed tree.
-        let now_collapsed = self.folders.collapsed();
-        if !now_collapsed.is_empty() || self.folders.selected().is_some() {
-            *self.folder_state.collapsed.borrow_mut() = now_collapsed;
+        {
+            let mut excluded = self.folder_state.excluded.borrow_mut();
+            excluded.retain(|key| enabled.contains(key.as_str()));
+            if excluded.len() == enabled.len() { excluded.clear(); }
         }
-        let select = self.folders.selected().map(|n| n.key).filter(|key| nodes.iter().any(|n| n.key == *key)).or_else(|| {
-            match self.view.get() {
-                View::AllInboxes => Some(vec![]),
-                View::Folder(id) => nodes.iter().find(|n| n.folder == Some(id)).map(|n| n.key.clone()),
-            }
-        });
-        let select = select.unwrap_or_else(|| { self.view.set(View::AllInboxes); vec![] });
-        self.folder_state.restoring.set(true);
-        self.folders.set(nodes, &self.folder_state.collapsed.borrow(), Some(&select));
-        self.folder_state.restoring.set(false);
+        self.rebuild_sidebar();
         if self.rows.context.borrow().is_none() || previous != self.view_folders() {
             self.reload_rows();
         }
         self.plan_folder_warmup();
+    }
+
+    pub(super) fn collapsed_folders(&self) -> HashSet<Vec<String>> {
+        let mut collapsed = self.folders.collapsed();
+        // The first sync can deliver the inbox before any other roles exist.
+        if !self.folders.has_unified_children() && self.folder_state.collapsed.borrow().contains(&INBOX.key()) {
+            collapsed.insert(INBOX.key());
+        }
+        collapsed
+    }
+
+    pub(super) fn rebuild_sidebar(&self) {
+        let cfg = self.cfg();
+        let mut nodes = unified::build(&cfg, &self.folder_state.list.borrow(), &self.folder_state.excluded.borrow());
+        searches::tree::append(&mut nodes, &cfg);
+        // Restore expansion from the currently displayed tree.
+        let now_collapsed = self.collapsed_folders();
+        if !now_collapsed.is_empty() || self.folders.selected().is_some() {
+            *self.folder_state.collapsed.borrow_mut() = now_collapsed;
+        }
+        // A selected search can outlive the mailbox it was filtering.
+        let scope = match self.view.get() {
+            View::Unified(u) => nodes.iter().find(|n| Unified::from_node(n) == Some(u)),
+            View::Folder(id) => nodes.iter().find(|n| n.folder == Some(id)),
+        };
+        let select = if let Some(scope) = scope {
+            self.folders.selected().map(|n| n.key).filter(|key| nodes.iter().any(|n| n.key == *key))
+                .unwrap_or_else(|| scope.key.clone())
+        } else {
+            self.view.set(View::Unified(INBOX));
+            INBOX.key()
+        };
+        self.folder_state.restoring.set(true);
+        self.folders.set(nodes, &self.folder_state.collapsed.borrow(), Some(&select));
+        self.folder_state.restoring.set(false);
         let unread = self.folders.inbox_unread();
         #[cfg(unix)]
         self.badge.update(cfg.view.unread_badge, unread);

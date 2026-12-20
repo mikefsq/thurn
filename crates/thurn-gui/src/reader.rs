@@ -1,7 +1,7 @@
 //! Worker-side preparation for the main preview and standalone message windows.
 //! Only data and immutable GDK textures cross the GTK boundary. Each pane owns one cancellable job.
 use crate::{Config, Gui, Pane, Paths, Row, Store, msgwin};
-use gtk::{gio, glib};
+use gtk::{gio, glib, prelude::{ObjectExt, WidgetExt}};
 use mail_parser::{MessageParser, MimeHeaders};
 use std::{
     cell::{Cell, RefCell},
@@ -103,6 +103,7 @@ pub(super) struct Ready {
     pub has_html: bool,
     #[cfg(feature = "blitz")]
     pub page: Option<HtmlPage>,
+    pub shared: Vec<thurn_core::sharing::Link>,
     pub items: Vec<Attachment>,
     pub images: Vec<(String, gtk::gdk::Texture)>,
     pub hash: String,
@@ -237,7 +238,10 @@ impl Request {
             Some((invite, mime.raw().get(..end)?.to_vec()))
         });
         let list = visible.and_then(|_| compose::list_info(mime.raw()));
-        let bodies = visible.map(|m| thurn_render::parsed_bodies(m).for_display());
+        let bodies = visible.map(thurn_render::parsed_bodies);
+        let shared = bodies.as_ref().and_then(|b| b.text.as_deref())
+            .map(|t| thurn_core::sharing::links(t, &self.paths, self.file.is_none() && special.as_deref()==Some("sent"))).unwrap_or_default();
+        let bodies = bodies.map(|b| b.for_display());
         let has_html = bodies.as_ref().is_some_and(|b| b.html.is_some());
         let body = if sealed {
             Shown {
@@ -311,6 +315,7 @@ impl Request {
             }
         });
         Ok(Some(Ready {
+            shared,
             report,
             checks,
             missing_dmarc,
@@ -344,6 +349,7 @@ impl Gui {
         delay: Duration,
     ) {
         let weak = self.weak.clone();
+        pane.p.retry.set_visible(false);
         let cancelled = pane.p.job.start();
         let req = Request {
             paths: self.paths.clone(),
@@ -412,20 +418,33 @@ impl Gui {
                     g.display_ready(&pane, &row, ready);
                 }
                 Ok(Ok(None)) => {
+                    let Some(acct) = g.account_of(row.folder_id) else {
+                        return pane.p.show_problem("This message is unavailable");
+                    };
                     if !g.connectivity.network.online() {
-                        pane.p.show_status("Offline · This message hasn’t been downloaded");
-                    } else {
-                        pane.show_loading();
-                        if let Some(acct) = g.account_of(row.folder_id) {
-                            g.engine.send(&acct, thurn_core::sync::Cmd::FetchBody(row.id));
-                        }
+                        return pane.p.show_problem("Offline · This message hasn’t been downloaded");
                     }
+                    pane.p.show_status("Loading message…");
+                    let pending = pane.p.job.start();
+                    let retry = pane.p.retry.downgrade();
+                    let label = pane.p.empty.downgrade();
+                    let (cmd, ready) = thurn_core::sync::Cmd::preview(row.id);
+                    g.engine.send(&acct, cmd);
+                    // A newer selection, close or successful Body event cancels
+                    // this receipt. Don't hold either window across the wait.
+                    glib::spawn_future_local(async move {
+                        if !ready.await && !pending.load(Ordering::Acquire)
+                            && let (Some(label), Some(retry)) = (label.upgrade(), retry.upgrade()) {
+                            label.set_text("Couldn’t download this message");
+                            retry.set_visible(true);
+                        }
+                    });
                 }
                 Ok(Err(e)) => {
                     log::warn!("Preparing message: {e:#}");
-                    pane.p.show_status("Couldn’t read this message");
+                    pane.p.show_problem("Couldn’t read this message");
                 }
-                Err(_) => pane.p.show_status("Message reader stopped"),
+                Err(_) => pane.p.show_problem("Message reader stopped"),
             }
         });
     }
@@ -615,18 +634,25 @@ virus="auto"
         let p = &g.preview;
         assert!(p.attach_bar.bar.is_visible() && p.attachments.first_child().is_none());
         assert!(p.conversation_bar.bar.is_visible() && p.conversation.first_child().is_none());
+        let disclosure = &p.conversation_bar.bar;
+        assert_eq!(disclosure.parent(), p.subject.parent());
+        assert_eq!(disclosure.label_widget().and_downcast::<gtk::Label>().unwrap().text(), "2 messages");
         p.attach_bar.bar.set_expanded(true);
         let tile = p.attachments.first_child().expect("attachment tile");
         assert!(!p.rescan.button.get_visible());
         assert_eq!(tile.is_sensitive(), !has_scanner);
+        let status = |value: &str| crate::local_pim_test::find(&tile, &|l: &gtk::Label| l.text().contains(value)).is_some();
+        assert!(status(if has_scanner { "Scan first" } else { "Unscanned" }));
         p.attach_bar.bar.set_expanded(false);
         p.attach_bar.bar.set_expanded(true);
-        assert_eq!(p.attachments.first_child(), Some(tile));
-        p.conversation_bar.bar.set_expanded(true);
+        assert_eq!(p.attachments.first_child(), Some(tile.clone()));
+        disclosure.emit_by_name::<()>("activate", &[]);
+        wait(|| p.conversation.is_mapped());
         let member = p.conversation.first_child().expect("conversation member");
         assert!(member.next_sibling().is_none());
-        p.conversation_bar.bar.set_expanded(false);
-        p.conversation_bar.bar.set_expanded(true);
+        disclosure.emit_by_name::<()>("activate", &[]);
+        assert!(!p.conversation.is_mapped());
+        disclosure.emit_by_name::<()>("activate", &[]);
         assert_eq!(p.conversation.first_child(), Some(member));
         let pending_hash = store::digest(pending.as_bytes());
         assert!(drag(&g, 201, &pending_hash).is_err());
@@ -635,8 +661,23 @@ virus="auto"
         wait(|| !banner.is_visible() && g.preview.attachments.is_sensitive());
         assert!(p.rescan.button.get_visible() && p.rescan.button.is_sensitive());
         assert_eq!(p.rescan.button.label().as_deref(), Some("Rescan Attachments"));
+        assert!(status("Scanned"));
         assert_eq!(drag(&g, 201, &pending_hash)?, b"abcd");
         assert!(drag(&g, 201, "stale preview").is_err());
+        for on in [false, true] {
+            gtk::prelude::WidgetExt::activate_action(&g.window, "win.threads", None).unwrap();
+            wait(|| g.rows.load.borrow().is_none() && g.list.selected().is_some_and(|r| r.id == 201));
+            wait(|| !p.holding_content() && !p.empty.is_visible());
+            assert_eq!(disclosure.get_visible(), on);
+            assert_eq!(p.subject.text(), "Pending files");
+        }
+        let mut reply = store::parse_header(700, b"Subject: Test\r\n\r\n", Some(700), 50, store::SEEN);
+        reply.refs = "prior".into();
+        db.insert_headers(folder, &[reply])?;
+        g.refresh_rows();
+        let count = disclosure.label_widget().and_downcast::<gtk::Label>().unwrap();
+        wait(|| count.text() == "3 messages");
+        assert_eq!(p.subject.text(), "Pending files");
         g.list.go_to(600);
         g.list.go_to(200);
         wait(|| !g.preview.empty.is_visible() && g.preview.subject.text() == "Files");
@@ -659,7 +700,7 @@ virus="auto"
             p.rescan.button.emit_clicked();
             assert!(!p.rescan.button.is_sensitive() && !p.attachments.is_sensitive());
             wait(|| db.malware_scan(&hash).unwrap() == Some(None) && g.manual_scan.borrow().is_none());
-            assert!(g.activity.borrow().iter().any(|e| e.text.contains("rescan finished")));
+            assert!(g.activity.borrow().iter().any(|e| e.text.contains("rescan finished") && e.text.contains("Selected message — no threats found")));
         } else {
             db.record_malware_scan(200, &hash, None)?;
             g.show_selected(true);
@@ -692,12 +733,18 @@ virus="auto"
         g.connectivity.network.set_online(true);
         g.list.go_to(599);
         assert!(!p.empty.is_visible() && p.subject.text() == "Previous");
-        wait(|| p.empty.is_visible() && p.empty.text() == "Loading message…");
+        wait(|| p.empty.is_visible() && p.retry.get_visible() && p.empty.text().contains("Couldn’t download"));
         g.connectivity.network.set_online(false);
+        p.retry.emit_clicked();
+        wait(|| p.empty.text().contains("Offline") && p.retry.get_visible());
+        db.store_body(folder, 599, b"Subject: Recovered\r\n\r\nAvailable now")?;
+        p.retry.emit_clicked();
+        wait(|| !p.empty.is_visible() && p.subject.text() == "Recovered");
+        assert!(!p.retry.get_visible());
         if std::env::var_os("THURN_TEST_CLAMAV").is_some() {
             assert!(g.folders.select_folder(folder));
             let section = gio::Menu::new();
-            g.scan_menu(&section, false);
+            g.scan_menu(&section, g.folders.selected().as_ref());
             assert_eq!(section.n_items(), 1);
             gtk::prelude::WidgetExt::activate_action(&g.window, "win.rescan-account", None)?;
             wait(|| g.manual_scan.borrow().is_none());
@@ -727,6 +774,9 @@ virus="auto"
         g.store.upsert_calendar(local, "/two", "Two", "", false, false).unwrap();
         event.receiving_account = "test".into();
         g.set_invite(p, Some("test".into()), Some((invite::InvitationPreview::Complete(event.clone()), vec![])));
+        assert!(head.text().contains(&g.account_label("test")));
+        let start = event.start.unwrap().in_zone(thurn_core::calendar::Tz::LOCAL);
+        assert!(head.text().contains(&start.strftime("%H:%M %Z").to_string()));
         let row = head.next_sibling().unwrap();
         let which = row.first_child().and_downcast::<gtk::DropDown>().unwrap();
         let action = which.next_sibling().and_downcast::<gtk::Button>().unwrap();

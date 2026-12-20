@@ -25,7 +25,7 @@ impl Gui {
                 let Some(g) = w.upgrade() else { return Vec::new() };
                 list.remove_all();
                 let cfg = g.cfg();
-                let plan = thurn_core::accounts::doctor_plan(&cfg);
+                let plan = thurn_core::accounts::full_doctor_plan(&cfg, &g.paths);
                 let mut v = vec![];
                 for step in &plan {
                     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -33,7 +33,8 @@ impl Gui {
                     row.set_margin_bottom(4);
                     let mark = gtk::Label::builder().label("·").width_chars(2).valign(gtk::Align::Start).css_classes(["dim"]).build();
                     row.append(&mark);
-                    row.append(&gtk::Label::builder().label(cfg.account_label(&step.account)).width_chars(14).xalign(0.0).valign(gtk::Align::Start).ellipsize(gtk::pango::EllipsizeMode::End).build());
+                    let label = step.storage().map_or_else(|| cfg.account_label(&step.account), |s| &s.name);
+                    row.append(&gtk::Label::builder().label(label).tooltip_text(label).width_chars(14).max_width_chars(20).xalign(0.0).valign(gtk::Align::Start).ellipsize(gtk::pango::EllipsizeMode::End).build());
                     let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
                     text.set_hexpand(true);
                     let what = gtk::Label::builder().label(&step.what).xalign(0.0).wrap(true).build();
@@ -41,6 +42,13 @@ impl Gui {
                     text.append(&what);
                     text.append(&detail);
                     row.append(&text);
+                    let edit = gtk::Button::with_label("Edit Settings");
+                    edit.set_valign(gtk::Align::Start);
+                    let (weak, key, storage) = (Rc::downgrade(&g), step.account.clone(), step.storage().is_some());
+                    edit.connect_clicked(move |_| {
+                        if let Some(g) = weak.upgrade() { settings::Settings::edit_connection(&g, key.clone(), storage); }
+                    });
+                    row.append(&edit);
                     list.append(&row);
                     v.push((mark, what, detail));
                 }
@@ -52,10 +60,11 @@ impl Gui {
         start.set_sensitive(!fill().is_empty());
         enum Ev {
             Start(usize),
-            Done(usize, thurn_core::accounts::Check),
+            Done(usize, thurn_core::accounts::Check, bool),
         }
-        let (w, start2, status2, lines2) = (Rc::downgrade(self), start.clone(), status.clone(), lines.clone());
-        start.connect_clicked(move |_| {
+        let w = Rc::downgrade(self);
+        let window_weak = window.downgrade();
+        start.connect_clicked(move |start2| {
             let Some(g) = w.upgrade() else { return };
             let plan = fill();
             if plan.is_empty() {
@@ -64,19 +73,21 @@ impl Gui {
             start2.set_sensitive(false);
             start2.set_label("Checking…");
             let paths = g.paths.clone();
-            let (start3, status3, lines3) = (start2.clone(), status2.clone(), lines2.clone());
+            let (start3, status3, lines3) = (start2.clone(), status.clone(), lines.clone());
+            let alive = window_weak.clone();
             let label = status3.clone();
             crate::jobs::run_streaming("doctor", 8, move |tx| {
-                let (mut done, mut bad) = (0, 0);
+                let (mut done, mut bad, mut skipped) = (0, 0, 0);
                 for (i, step) in plan.iter().enumerate() {
-                    if tx.send_blocking(Ev::Start(i)).is_err() { break; }
+                    if !step.skipped() && tx.send_blocking(Ev::Start(i)).is_err() { break; }
                     let c = thurn_core::send::block_on(step.run(&paths));
-                    done += 1;
+                    if step.skipped() { skipped += 1; } else { done += 1; }
                     if c.result.is_err() { bad += 1; }
-                    if tx.send_blocking(Ev::Done(i, c)).is_err() { break; }
+                    if tx.send_blocking(Ev::Done(i, c, step.skipped())).is_err() { break; }
                 }
-                Ok((done, bad))
+                Ok((done, bad, skipped))
             }, move |ev| {
+                if !alive.upgrade().is_some_and(|w| w.is_visible()) { return false; }
                 match ev {
                     Ev::Start(i) => {
                         if let Some((mark, _, detail)) = lines3.borrow().get(i) {
@@ -86,8 +97,13 @@ impl Gui {
                         }
                         status3.set_text(&format!("checking {} of {}…", i + 1, lines3.borrow().len()));
                     }
-                    Ev::Done(i, c) => {
+                    Ev::Done(i, c, skipped) => {
                         if let Some((mark, what, detail)) = lines3.borrow().get(i) {
+                            if skipped {
+                                mark.set_label("–");
+                                detail.set_text(&format!("Skipped · {}", c.result.unwrap_or_default()));
+                                return true;
+                            }
                             let ok = c.result.is_ok();
                             mark.set_label(if ok { "✓" } else { "✗" });
                             mark.remove_css_class("dim");
@@ -97,7 +113,7 @@ impl Gui {
                                 Ok(t) => detail.set_text(t),
                                 Err(e) => {
                                     detail.set_text(e);
-                                    detail.add_css_class("error");
+                                    detail.remove_css_class("dim");
                                 }
                             }
                         }
@@ -106,14 +122,43 @@ impl Gui {
                 true
             }, move |result| {
                 start3.set_sensitive(true);
-                start3.set_label("Start Again");
+                start3.set_label(if matches!(result, Ok((_, 0, _))) { "Check Again" } else { "Retry" });
                 label.set_text(&match result {
-                    Ok((done, 0)) => format!("All {done} checks passed"),
-                    Ok((done, bad)) => format!("{bad} of {done} checks failed"),
+                    Ok((done, bad, skipped)) => format!("{} passed · {bad} failed · {skipped} skipped", done - bad),
                     Err(e) => e,
                 });
             });
         });
         window.present();
     }
+}
+
+#[test]
+#[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+fn storage_diagnosis_and_retry() -> anyhow::Result<()> {
+    use crate::{live::tests::{test_mailboxes, wait}, local_pim_test::find};
+    let (_app, gui, _db, _, _) = test_mailboxes()?;
+    let file = gui.paths.data_dir.join("file-sharing.json");
+    std::fs::write(&file, r#"{"storage":[{"name":"Test storage","enabled":true,"id":"d65c3a95-d61f-40b3-ab78-2a9c035fd849","bucket":"offline","access_key":"sample","endpoint":"https://unused.invalid"}],"rules":{}}"#)?;
+    gui.connection_doctor();
+    let window = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .find(|w| w.title().is_some_and(|s| s.starts_with("Connection Doctor"))).unwrap();
+    let click = |label| crate::compose::find_button(window.upcast_ref(), label).unwrap().emit_clicked();
+    let text = |value: &str| find(window.upcast_ref(), &|l: &gtk::Label| l.text().contains(value));
+    click("Start");
+    wait(|| text("3 failed · 2 skipped").is_some());
+    let storage = text("Test storage").unwrap().ancestor(gtk::ListBoxRow::static_type()).unwrap();
+    crate::compose::find_button(&storage, "Edit Settings").unwrap().emit_clicked();
+    let settings = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .find(|w| w.title().is_some_and(|s| s.starts_with("Settings"))).unwrap();
+    wait(|| settings.is_mapped());
+    assert!(find(settings.upcast_ref(), &|e: &gtk::Entry| e.text() == "offline").is_some());
+    settings.close();
+    std::fs::remove_file(file)?;
+    click("Retry");
+    wait(|| text("2 failed · 2 skipped").is_some());
+    assert!(text("Test storage").is_none());
+    window.close();
+    gui.window.close();
+    Ok(())
 }

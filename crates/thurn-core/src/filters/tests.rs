@@ -123,6 +123,15 @@ done
     for i in [1, 3] {
         assert_eq!(db.malware_scan(&digest(&message(i)))?, Some(None));
     }
+    let batch = filters.scan(
+        &db,
+        ScanScope::Message { id: -1, file: Some(&message(1)), count: 2 },
+        true,
+        &AtomicBool::new(false),
+        |_| {},
+    )?;
+    assert_eq!(batch.selected, Some(SelectedScan::Clean));
+    assert_eq!((batch.scanned, batch.failed), (1, 1));
     // A MIME decoder fallback must never be treated as a clean attachment.
     let malformed = String::from_utf8(message(4))?
         .replace("Document 4", "%%%%")

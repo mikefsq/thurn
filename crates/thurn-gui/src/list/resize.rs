@@ -1,4 +1,4 @@
-//! Fit the two text columns to the pane and provide a divider after the last column.
+//! Fit text and metadata columns to the pane and provide a divider after the last column.
 use super::MessageList;
 use gtk::{gdk, prelude::*};
 use std::{
@@ -51,7 +51,41 @@ fn header_gutter(view: &gtk::ColumnView, overlay: &gtk::Overlay) -> Option<gdk::
     })
 }
 
-const TEXT_COLUMNS: [&str; 2] = ["subject", "from"];
+pub(super) fn default_width(key: &str) -> i32 {
+    match key {
+        "flag" | "priority" | "attach" => 34,
+        "account-color" => 18,
+        "subject" => 420,
+        "status" => 38,
+        "from" => 240,
+        "to" => 200,
+        "date" => 130,
+        "size" => 70,
+        "tags" => 120,
+        "account" => 110,
+        _ => 140,
+    }
+}
+
+const FITTED: [&str; 4] = ["subject", "from", "date", "mailbox"];
+
+#[derive(Default)]
+pub(super) struct Fit {
+    preferred: Rc<Cell<[i32; 4]>>,
+    refit: std::cell::OnceCell<Box<dyn Fn()>>,
+}
+
+// Use the actual UI font, including the bold face of unread rows.
+fn date_width(view: &gtk::ColumnView) -> i32 {
+    let layout = view.create_pango_layout(None);
+    layout.set_markup(
+        "<b>Wed  23:58
+Sep 28  23:58
+2026-08-28</b>",
+    );
+    layout.pixel_size().0 + 16
+}
+
 const MIN_TEXT: i32 = 64;
 
 fn split_width(available: i32, preferred: [i32; 2], dragged: Option<(usize, i32)>) -> [i32; 2] {
@@ -70,21 +104,40 @@ fn split_width(available: i32, preferred: [i32; 2], dragged: Option<(usize, i32)
 
 impl MessageList {
     pub fn preferred_width(&self, key: &str, column: &gtk::ColumnViewColumn) -> i32 {
-        TEXT_COLUMNS
+        FITTED
             .iter()
             .position(|k| *k == key)
-            .map_or_else(|| column.fixed_width(), |i| self.text_widths.get()[i])
+            .map_or_else(|| column.fixed_width(), |i| self.fit.preferred.get()[i])
+    }
+
+    pub fn refit(&self) {
+        if let Some(refit) = self.fit.refit.get() {
+            refit();
+        }
+    }
+
+    pub fn reset_columns(&self) {
+        for (i, (key, column)) in self.columns.iter().enumerate() {
+            self.view.insert_column(i as u32, column);
+            if !FITTED.contains(key) {
+                column.set_fixed_width(default_width(key));
+            }
+        }
+        self.fit.preferred.set(FITTED.map(default_width));
+        self.refit();
     }
 
     fn fit_columns(&self, scroll: &gtk::ScrolledWindow) {
-        let text = TEXT_COLUMNS.map(|key| self.column(key).unwrap());
-        self.text_widths.set(text.map(|c| c.fixed_width()));
+        let text = FITTED.map(|key| self.column(key).unwrap());
+        self.fit.preferred.set(text.map(|c| c.fixed_width()));
         let text = text.map(|c| c.downgrade());
         let view = self.view.downgrade();
-        let preferred = self.text_widths.clone();
+        let preferred = self.fit.preferred.clone();
         let applying = Rc::new(Cell::new(false));
         let pending = Rc::new(Cell::new(false));
         let dragged = Rc::new(Cell::new(None));
+        let updating = applying.clone();
+        let pending_drag = dragged.clone();
         // Adjustments can change during allocation. Coalesce signals and apply
         // the new widths outside GTK's layout pass, using the actual viewport
         // (which already excludes the scrollbar gutter).
@@ -103,46 +156,82 @@ impl MessageList {
             gtk::glib::idle_add_local_once(move || {
                 pending.set(false);
                 let resize = dragged.take();
-                let (Some(view), [Some(subject), Some(from)]) =
+                let (Some(view), [Some(subject), Some(from), Some(date), Some(mailbox)]) =
                     (view.upgrade(), text.map(|c| c.upgrade()))
                 else {
                     return;
                 };
-                if view.width() <= 0 {
+                if view.width() <= 0 || view.has_css_class("multiline") {
                     return;
                 }
                 let fixed: i32 = view
                     .columns()
                     .iter::<gtk::ColumnViewColumn>()
                     .flatten()
-                    .filter(|c| c.is_visible() && c != &subject && c != &from)
+                    .filter(|c| c.is_visible() && ![&subject, &from, &date, &mailbox].contains(&c))
                     .map(|c| c.fixed_width())
                     .sum();
-                let available = view.width() - fixed;
+                let [a, b, d, m] = preferred.get();
+                let mut available = view.width() - fixed;
                 applying.set(true);
-                match (subject.is_visible(), from.is_visible()) {
-                    (true, true) => {
-                        let widths = split_width(available, preferred.get(), resize);
-                        if resize.is_some() {
-                            preferred.set(widths);
-                        }
-                        subject.set_fixed_width(widths[0]);
-                        from.set_fixed_width(widths[1]);
+                if date.is_visible() {
+                    let width = if d == default_width("date") {
+                        date_width(&view)
+                    } else {
+                        d
+                    };
+                    date.set_fixed_width(width);
+                    available -= width;
+                }
+                if mailbox.is_visible() {
+                    // Shrink the automatic mailbox first. Never save the fitted
+                    // width over the user's preference when the pane narrows.
+                    let width = if m == default_width("mailbox") {
+                        let reserve = if from.is_visible() { 520 } else { 300 };
+                        (available - reserve).clamp(MIN_TEXT, m)
+                    } else {
+                        m
+                    };
+                    mailbox.set_fixed_width(width);
+                    available -= width;
+                }
+                if from.is_visible() {
+                    let [left, right] = split_width(available, [a, b], resize);
+                    if resize.is_some() {
+                        preferred.set([left, right, d, m]);
                     }
-                    (true, false) => subject.set_fixed_width(available.max(MIN_TEXT)),
-                    (false, true) => from.set_fixed_width(available.max(MIN_TEXT)),
-                    (false, false) => {}
+                    subject.set_fixed_width(left);
+                    from.set_fixed_width(right);
+                } else {
+                    subject.set_fixed_width(available.max(MIN_TEXT));
                 }
                 applying.set(false);
             });
         };
         for (key, column) in &self.columns {
-            let index = TEXT_COLUMNS.iter().position(|k| k == key);
+            let index = FITTED.iter().position(|k| k == key);
             let update = schedule.clone();
-            column.connect_fixed_width_notify(move |c| update(index.map(|i| (i, c.fixed_width()))));
+            let preferred = self.fit.preferred.clone();
+            let applying = updating.clone();
+            column.connect_fixed_width_notify(move |c| {
+                if applying.get() {
+                    return;
+                }
+                if let Some(i @ 2..=3) = index {
+                    let mut widths = preferred.get();
+                    widths[i] = c.fixed_width();
+                    preferred.set(widths);
+                }
+                update(index.filter(|&i| i < 2).map(|i| (i, c.fixed_width())));
+            });
             let update = schedule.clone();
             column.connect_visible_notify(move |_| update(None));
         }
+        let refit = schedule.clone();
+        let _ = self.fit.refit.set(Box::new(move || {
+            pending_drag.take();
+            refit(None);
+        }));
         scroll
             .hadjustment()
             .connect_page_size_notify(move |_| schedule(None));
@@ -154,6 +243,7 @@ impl MessageList {
             .child(&self.view)
             .css_classes(["view"])
             .build();
+        self.snippets.attach(&scroll);
         self.fit_columns(&scroll);
         let overlay = gtk::Overlay::builder().child(&scroll).vexpand(true).build();
         let gutter = gtk::Box::builder()
@@ -170,7 +260,12 @@ impl MessageList {
 
         let view = self.view.clone();
         overlay.connect_get_child_position(move |overlay, child| {
-            let rect = if child == &gutter {
+            if child != &gutter && !child.has_css_class("column-grip") {
+                return None;
+            }
+            let rect = if view.has_css_class("multiline") {
+                None
+            } else if child == &gutter {
                 header_gutter(&view, overlay)
             } else {
                 edge(&view, overlay.upcast_ref()).map(|e| e.0)
@@ -223,6 +318,9 @@ impl MessageList {
             else {
                 return;
             };
+            if !column.is_resizable() {
+                return;
+            }
             start.replace(Some((column, width)));
             handle.add_css_class("dragging");
             g.set_state(gtk::EventSequenceState::Claimed);

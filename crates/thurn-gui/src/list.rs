@@ -9,6 +9,7 @@ mod build;
 use build::*;
 mod flat;
 mod selection;
+mod snippets;
 
 use gtk::prelude::*;
 use gtk::glib;
@@ -17,13 +18,26 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+// Resolve account identity once per folder, including account labels containing "/".
+#[derive(Clone, PartialEq)]
+pub(crate) struct Mailbox {
+    pub name: String,
+    pub account: String,
+    pub color: Option<gtk::gdk::RGBA>,
+}
+pub(crate) type Mailboxes = HashMap<i64, Mailbox>;
+
 /// Right click on a line: (its position, the widget clicked, x, y).
 pub type ContextFn = Rc<RefCell<Option<Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>>>>;
 
 /// Dragging lines: given the dragged line's position, what to drag.
 pub type DragFn = Rc<RefCell<Option<Rc<dyn Fn(u32) -> Option<gtk::gdk::ContentProvider>>>>>;
 
+type SentFolders = Rc<RefCell<HashSet<i64>>>;
+
 pub struct MessageList {
+    snippets: Rc<snippets::Snippets>,
+    multiline: [gtk::ColumnViewColumn; 3],
     pub view: gtk::ColumnView,
     pub context: ContextFn,
     pub drag: DragFn,
@@ -32,14 +46,13 @@ pub struct MessageList {
     sort: Rc<std::cell::Cell<Option<(SortKey, bool)>>>,
     /// (key, column) in display order.
     pub columns: Vec<(&'static str, gtk::ColumnViewColumn)>,
-    /// User's preferred split before fitting the visible columns to the pane.
-    text_widths: Rc<std::cell::Cell<[i32; 2]>>,
-    /// Folder names and account colors for the Mailbox column.
-    pub mailboxes: Rc<RefCell<HashMap<i64, (String, String)>>>,
+    fit: resize::Fit,
+    /// Shared by column and multiline cells, independently of the row cache.
+    pub mailboxes: Rc<RefCell<Mailboxes>>,
     /// The tags: (keyword, color, name) in order (set by the window).
     pub tags: Tags,
     /// Folders of mail you sent (Sent, Drafts): Correspondents shows the recipients.
-    pub sent_folders: Rc<RefCell<std::collections::HashSet<i64>>>,
+    pub sent_folders: SentFolders,
 }
 
 /// The tags: (keyword, color, name).
@@ -67,7 +80,7 @@ fn current_model(selection: &gtk::MultiSelection) -> model::RowModel {
 pub(super) struct SavedView {
     model: model::RowModel,
     selected: gtk::Bitset,
-    scroll: f64,
+    scroll_rows: f64,
 }
 
 impl SavedView {
@@ -77,8 +90,33 @@ impl SavedView {
 }
 
 impl MessageList {
+    pub(super) fn set_mailboxes(&self, next: Mailboxes) {
+        let old = self.mailboxes.replace(next);
+        if old != *self.mailboxes.borrow() {
+            self.lines().refresh_labels();
+        }
+    }
+
     fn lines(&self) -> model::RowModel {
         current_model(&self.selection)
+    }
+
+    // Store the top row plus its fractional offset. Row heights change with
+    // the layout, even for folders parked in the cache.
+    fn scroll_rows(&self) -> f64 {
+        self.view.vadjustment().map_or(0.0, |a| a.value() * self.lines().len() as f64 / a.upper().max(1.0))
+    }
+
+    pub(super) fn set_multiline(&self, on: bool, visible: impl Fn(&str) -> bool) {
+        let offset = self.scroll_rows();
+        if on { self.view.add_css_class("multiline"); }
+        else { self.view.remove_css_class("multiline"); }
+        self.view.set_reorderable(!on);
+        self.view.set_show_column_separators(!on);
+        if let Some(header) = self.view.first_child() { header.set_visible(!on); }
+        for c in &self.multiline { c.set_visible(on); }
+        for (key, c) in &self.columns { c.set_visible(!on && visible(key)); }
+        if self.view.is_mapped() { self.restore_scroll_rows(&self.lines(), offset); }
     }
 
     pub(super) fn save_view(&self) -> SavedView {
@@ -87,7 +125,7 @@ impl MessageList {
         SavedView {
             model,
             selected: self.selection.selection().copy(),
-            scroll: self.view.vadjustment().map_or(0.0, |a| a.value()),
+            scroll_rows: self.scroll_rows(),
         }
     }
 
@@ -100,11 +138,11 @@ impl MessageList {
         self.selection.set_model(Some(&saved.model));
         if !restore_position { return; }
         self.selection.set_selection(&saved.selected, &saved.selected);
-        self.restore_scroll(&saved.model, saved.scroll);
+        self.restore_scroll_rows(&saved.model, saved.scroll_rows);
     }
 
     // Wait for the new adjustment bounds and ignore superseded switches.
-    fn restore_scroll(&self, model: &model::RowModel, offset: f64) {
+    fn restore_scroll_rows(&self, model: &model::RowModel, offset: f64) {
         let view = self.view.downgrade();
         let selection = self.selection.downgrade();
         let model = model.downgrade();
@@ -117,7 +155,7 @@ impl MessageList {
                 && current_model(&sel) == m
                 && let Some(a) = v.vadjustment()
             {
-                a.set_value(offset);
+                a.set_value((offset * a.upper() / m.len().max(1) as f64).round());
             }
             glib::ControlFlow::Break
         });

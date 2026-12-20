@@ -8,9 +8,12 @@ use state::*;
 mod rows;
 use rows::*;
 mod folders_view;
+mod unified;
+use unified::{Unified, INBOX};
 mod display;
 pub(crate) use display::*;
 mod attachments;
+mod sharing;
 mod sending;
 mod actions;
 pub(crate) use actions::*;
@@ -20,6 +23,7 @@ use edit::*;
 
 mod startup;
 mod ui;
+mod adaptive;
 use ui::*;
 #[cfg(feature = "dev-shots")]
 mod devshots;
@@ -61,6 +65,8 @@ use theme::application_style;
 mod blitz;
 #[cfg(feature = "blitz")]
 mod html_api;
+mod layout;
+mod sidebar;
 mod list;
 mod lazy_drag;
 mod live;
@@ -106,16 +112,22 @@ text > placeholder { font-style: italic; opacity: 0.65; }
 .toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
 .toolbar button { padding: 1px 6px; }
 .searchbar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.folders { padding-top: 5px; }
 .folders row { min-height: 0; padding: 4px 6px; }
-.folders row:first-child { margin-bottom: 8px; }
 .folders row.insert-before { box-shadow: inset 0 2px #0a84ff; }
 .folders row.insert-after { box-shadow: inset 0 -2px #0a84ff; }
+.folders row.search-target { box-shadow: inset 0 0 0 2px #0a84ff; }
 .folders .count { font-size: smaller; opacity: 0.85; }
 .folders .account { font-weight: bold; }
 columnview.messages, columnview.messages > listview { background-color: transparent; }
 columnview.messages row { min-height: 0; }
 .folders row:hover:not(:selected), columnview.messages row:hover:not(:selected) { background-color: alpha(#808080, 0.18); }
 columnview.messages row cell { padding: 2px 6px; }
+columnview.messages.multiline row { border-bottom: 1px solid alpha(currentColor, 0.12); }
+columnview.messages.multiline row cell { padding: 5px 4px; }
+/* Extend only the account stripe through the cell padding to the row separator. */
+columnview.messages .account-stripe { margin: -2px 0; min-height: 4px; }
+columnview.messages.multiline .account-stripe { margin: -5px 0; min-height: 10px; }
 columnview.messages button.message-flag {
     min-height: 0; min-width: 0; padding: 0; margin: 0; border: none; box-shadow: none;
     background: transparent;
@@ -137,10 +149,11 @@ columnview.messages row:selected .priority-high { color: inherit; }
 .newsender { color: @theme_selected_bg_color; }
 row:selected .newsender, row:selected .warn, row:selected .bad, columnview.flags-hidden row:selected .flagged { color: inherit; }
 .msg-header { padding: 8px 12px 6px 12px; }
-.msg-header .sender { font-weight: bold; }
+.msg-header .sender, .links .link-host { font-weight: bold; }
 .msg-header .subject { font-size: 1.3em; font-weight: bold; margin-top: 4px; }
 .verified { color: @success_color; }
 .banner { padding: 3px 12px; }
+.banner.notice { background: alpha(currentColor, 0.06); }
 .banner.good { background: alpha(@success_color, 0.18); }
 .banner.warn { background: alpha(@warning_color, 0.25); color: inherit; }
 .banner.bad { background: alpha(@error_color, 0.30); color: inherit; }
@@ -194,7 +207,7 @@ columnview.messages > header > button:not(:first-child), .column-grip {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum View {
-    AllInboxes,
+    Unified(Unified),
     Folder(i64),
 }
 
@@ -214,7 +227,7 @@ fn context_popover(menu: &gio::Menu, parent: &impl IsA<gtk::Widget>) -> gtk::Pop
     pop
 }
 
-fn popup_at(pop: &gtk::PopoverMenu, from: &gtk::Widget, to: &impl IsA<gtk::Widget>, x: f64, y: f64) {
+fn popup_at(pop: &impl IsA<gtk::Popover>, from: &gtk::Widget, to: &impl IsA<gtk::Widget>, x: f64, y: f64) {
     let at = from.compute_point(to, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
     pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
     pop.popup();
@@ -260,10 +273,15 @@ struct Gui {
     search: gtk::SearchEntry,
     toggles: Vec<(gtk::ToggleButton, &'static str)>,
     status: gtk::Label,
+    scope: gtk::Button,
     count: gtk::Label,
     list_spinner: gtk::Spinner,
+    feedback: ListFeedback,
+    workspace: gtk::Stack,
     folders_paned: gtk::Paned,
     preview_paned: gtk::Paned,
+    layout: Cell<layout::Layout>,
+    sidebar: sidebar::Sidebar,
     view: Cell<View>,
     threaded: Cell<bool>,
     compose_headers: RefCell<Vec<String>>,
@@ -317,7 +335,7 @@ struct Gui {
     weak: std::rc::Weak<Gui>,
     spam_pending: RefCell<HashSet<i64>>,
     state_path: std::path::PathBuf,
-    undo: gtk::Button,
+    undo: gtk::Box,
     restart_requested: Cell<bool>,
     archive_request: RefCell<Option<thurn_core::store::verify::Request>>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
@@ -374,6 +392,7 @@ fn send_notification(app: &gtk::Application, key: &str, title: &str, body: &str,
     let n = gio::Notification::new(title);
     n.set_body(Some(body));
     if let Some(id) = message {
+        if id < 0 { n.set_priority(gio::NotificationPriority::High); }
         n.set_default_action_and_target_value("app.show-message", Some(&id.to_variant()));
     } else {
         n.set_priority(gio::NotificationPriority::High);
@@ -434,19 +453,19 @@ fn registered_actions_match_the_menu_contract() -> anyhow::Result<()> {
     assert_eq!(names(app.list_actions()), "close-window front main-window paste-quote quit show-message window");
     assert_eq!(names(g.window.list_actions()), [
         "about accounts-export accounts-import activity add-sender address-book apply-rules archive",
-        "block browser cal-export cal-import calendar calendar-activity col-account col-attach",
+        "block browser cal-export cal-import calendar calendar-activity col-account col-account-color col-attach",
         "col-date col-flag col-from col-mailbox col-priority col-size col-status col-tags col-to",
         "compose copy default-body-view delete doctor edit-copy edit-cut edit-new edit-paste",
         "edit-redo edit-select-all edit-undo empty-junk empty-trash export-pdf find find-message",
         "find-next find-prev flag-color folder-delete folder-new folder-next folder-pane folder-prev",
-        "folder-read folder-rename forward forward-attached from-template go-back go-folder",
+        "folder-read folder-rename folders-collapse folders-expand forward forward-attached from-template go-back go-folder",
         "go-forward go-next go-next-thread go-next-unread go-prev go-prev-thread go-prev-unread",
-        "headers junk keys links mark-selection-read mark-selection-unread move move-again mute",
-        "new-event new-task open-conversation open-data open-file open-log open-window print redirect",
-        "reindex-folder reply reply-all reply-list rescan-account rescan-folder rescan-message",
+        "headers junk keys links mark-selection-read mark-selection-unread message-list move move-again mute",
+        "new-event new-task open-conversation open-data open-file open-log open-window preview-lines print reading-pane redirect",
+        "reindex-folder reply reply-all reply-list rescan-account rescan-folder rescan-message reset-columns",
         "rule-from-message rules run-rules-folder save-attachments save-messages saved-search-new",
-        "scan-account scan-cancel scan-folder scan-message select-thread send-again set-priority",
-        "settings shortcuts sort source subscriptions sync sync-account sync-folder tag-0 tag-1 tag-2",
+        "scan-account scan-cancel scan-folder scan-message scheduled select-thread send-again set-priority",
+        "settings shortcuts sort source stored-files subscriptions sync sync-account sync-folder tag-0 tag-1 tag-2",
         "tag-3 tag-4 tag-5 tasks threads threads-collapse threads-expand today toggle-flag",
         "toggle-read undo zoom-in zoom-out zoom-reset",
     ].join(" "));
@@ -479,83 +498,87 @@ fn context_menus_enable_expected_actions() -> anyhow::Result<()> {
     const MESSAGE_MENU: &str = r#"[]
   Reply | win.reply
   Reply All | win.reply-all
-  Reply to List | win.reply-list
   Forward | win.forward
 []
-  Forward as Attachment | win.forward-attached
-  Redirect… | win.redirect
-  Edit as New / Edit Draft | win.edit-new
-Tag >
-  []
-    Important   (1) | win.tag-1
-    Work   (2) | win.tag-2
-    Personal   (3) | win.tag-3
-    To Do   (4) | win.tag-4
-    Later   (5) | win.tag-5
-  []
-    Remove All Tags   (0) | win.tag-0
-[]
-  Mark Unread | win.mark-selection-unread
-[]
-[]
-  Flag >
-    ⚑   Orange | win.flag-color::Orange
-    ⚑   Red | win.flag-color::Red
-    ⚑   Purple | win.flag-color::Purple
-    ⚑   Blue | win.flag-color::Blue
-    ⚑   Yellow | win.flag-color::Yellow
-    ⚑   Green | win.flag-color::Green
-    ⚑   Gray | win.flag-color::Gray
-    []
-      Clear Flag | win.flag-color::clear
-      Toggle Flag | win.toggle-flag
-  Set Priority >
-    ↓   Low | win.set-priority::low
-    !    Normal | win.set-priority::normal
-    !!   High | win.set-priority::high
-    []
-      Use Original Priority | win.set-priority::original
-[]
-  Archive | win.archive
   Move To… | win.move
   Copy To… | win.copy
+  Archive | win.archive
   Move to Spam | win.junk
   Delete | win.delete
 []
-  Create Rule from Message… | clicked.rule-from-message
-  Mute Thread | win.mute
-  Block Sender… | win.block
+  Mark Unread | win.mark-selection-unread
+Organize >
+  Tag >
+    []
+      Important   (1) | win.tag-1
+      Work   (2) | win.tag-2
+      Personal   (3) | win.tag-3
+      To Do   (4) | win.tag-4
+      Later   (5) | win.tag-5
+    []
+      Remove All Tags   (0) | win.tag-0
+  []
+    Flag >
+      ⚑   Orange | win.flag-color::Orange
+      ⚑   Red | win.flag-color::Red
+      ⚑   Purple | win.flag-color::Purple
+      ⚑   Blue | win.flag-color::Blue
+      ⚑   Yellow | win.flag-color::Yellow
+      ⚑   Green | win.flag-color::Green
+      ⚑   Gray | win.flag-color::Gray
+      []
+        Clear Flag | win.flag-color::clear
+        Toggle Flag | win.toggle-flag
+    Set Priority >
+      ↓   Low | win.set-priority::low
+      !    Normal | win.set-priority::normal
+      !!   High | win.set-priority::high
+      []
+        Use Original Priority | win.set-priority::original
+  []
+    Create Rule from Message… | clicked.rule-from-message
+    Mute Thread | win.mute
+    Block Sender… | win.block
 []
-  Open in Browser | win.browser
-  Message Source | win.source
-[]
-  Save As… | win.save-messages
-  Print… | win.print"#;
+More >
+  []
+    Reply to List | win.reply-list
+    Forward as Attachment | win.forward-attached
+    Redirect… | win.redirect
+    Edit as New / Edit Draft | win.edit-new
+  []
+    Open in Browser | win.browser
+    Message Source | win.source
+  []
+    Save As… | win.save-messages
+    Print… | win.print"#;
     const FOLDER_MENU: &str = r#"[]
-  New Folder… | win.folder-new
-  Rename Folder… | win.folder-rename
-  Delete Folder… | win.folder-delete
+  New Folder… | folder.new
 []
-  Mark Folder Read | win.folder-read
-  Empty Trash… | win.empty-trash
-  Empty Spam… | win.empty-junk
+  Mark Folder Read | folder.read
+  Subscriptions… | folder.subscriptions
 []
 []
-  Subscriptions… | win.subscriptions"#;
+  Expand All Folders | win.folders-expand
+  Collapse All Folders | win.folders-collapse"#;
     use live::tests::wait;
     let (_app, g, ..) = live::tests::test_mailboxes()?;
     g.window.present();
     wait(|| g.rows.load.borrow().is_none() && g.list.total() > 0);
     for (view, commands) in [
         (g.list.view.upcast_ref::<gtk::Widget>(), &["reply", "forward", "archive", "move", "copy", "delete"][..]),
-        (g.folders.view.upcast_ref::<gtk::Widget>(), &["folder-new", "folder-rename", "folder-delete", "folder-read", "subscriptions"][..]),
+        (g.folders.view.upcast_ref::<gtk::Widget>(), &["folders-expand", "folders-collapse"][..]),
     ] {
         let gesture = |w: &gtk::Widget| {
             w.observe_controllers().iter::<glib::Object>().flatten()
                 .filter_map(|c| c.downcast::<gtk::GestureClick>().ok()).find(|g| g.button() == 3)
         };
-        let find = || local_pim_test::find(view, &|w: &gtk::Widget| w.is_mapped() && gesture(w).is_some())
-            .and_then(|w| gesture(&w));
+        // Only real mailbox rows have the folder commands. Both pinned
+        // groups have their own popovers and no folder ID.
+        let find = || local_pim_test::find(view, &|w: &gtk::Widget| {
+            w.is_mapped() && (!commands.contains(&"folders-expand") || w.widget_name().parse::<i64>().is_ok())
+                && gesture(w).is_some()
+        }).and_then(|w| gesture(&w));
         wait(|| find().is_some());
         find().unwrap().emit_by_name::<()>("pressed", &[&1i32, &2f64, &2f64]);
         let popup = || local_pim_test::find(view, &|p: &gtk::PopoverMenu| p.is_mapped());

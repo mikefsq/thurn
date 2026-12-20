@@ -17,12 +17,17 @@ impl CalendarWin {
         let allday_days = gtk::Box::builder().homogeneous(true).hexpand(true).build();
         allday.append(&allday_days);
         for d in &days {
-            let l = gtk::Label::builder().hexpand(true).build();
-            let wd = d.strftime("%a").to_string();
-            l.set_markup(&if *d == today {
-                format!("{wd} <span background=\"#e5484d\" foreground=\"white\"><b> {} </b></span>", d.day())
-            } else {
-                format!("{wd} <b>{}</b>", d.day())
+            let l = gtk::Button::builder().label(d.strftime("%a %-d").to_string())
+                .css_classes(["flat", "timeline-date"]).tooltip_text("Open this day").build();
+            if *d == today { l.add_css_class("today"); }
+            if *d == self.anchor.get() { l.add_css_class("chosen"); }
+            let (weak, date) = (Rc::downgrade(self), *d);
+            l.connect_clicked(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    me.anchor.set(date);
+                    me.view.set(View::Day);
+                    me.redraw();
+                }
             });
             head_days.append(&l);
             let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
@@ -40,10 +45,34 @@ impl CalendarWin {
         *self.days.borrow_mut() = days.clone();
         let area = gtk::DrawingArea::builder().content_height((24.0 * HOUR) as i32).hexpand(true).build();
         let timed: Vec<Occurrence> = occ.into_iter().filter(|o| !o.all_day).collect();
+        let selected = Rc::new(Cell::new(0usize));
+        let index = selected.clone();
+        area.set_focusable(!timed.is_empty());
+        area.set_has_tooltip(true);
+        area.update_property(&[gtk::accessible::Property::Label("Events. Use Up and Down to select, Home and End for first and last, and Enter to open.")]);
+        let me = Rc::downgrade(self);
+        area.connect_query_tooltip(move |_, x, y, keyboard, tip| {
+            let Some(me) = me.upgrade() else {return false};
+            let hit = if keyboard { me.hits.borrow().get(index.get()).cloned() } else { me.hit(x as f64,y as f64) };
+            let Some(((x,y,w,h),o)) = hit else {return false};
+            tip.set_text(Some(&describe(&o)));
+            tip.set_tip_area(&gtk::gdk::Rectangle::new(x as i32,y as i32,w as i32,h as i32));
+            true
+        });
+        let index = selected.clone();
         let me = Rc::downgrade(self);
         area.set_draw_func(move |area, cr, w, _h| {
             let Some(me) = me.upgrade() else { return };
             me.draw_timeline(area, cr, w as f64, &timed);
+            if area.has_focus() && let Some(((x,y,w,h),_)) = me.hits.borrow().get(index.get()) {
+                let _ = cr.save();
+                let c = area.color();
+                cr.set_source_rgb(c.red().into(), c.green().into(), c.blue().into());
+                cr.set_line_width(2.);
+                cr.rectangle(x+1., y+1., w-2., h-2.);
+                let _ = cr.stroke();
+                let _ = cr.restore();
+            }
         });
         let drag = gtk::GestureDrag::new();
         let me = Rc::downgrade(self);
@@ -65,10 +94,26 @@ impl CalendarWin {
             }
         });
         area.add_controller(drag);
+        // Keep the date selection in sync without rebuilding the gesture's widget.
+        let choose_day = |headers: gtk::Box| move |me: &CalendarWin, x: f64| {
+            let day = me.slot(x, 0.).0;
+            let Some(date) = me.days.borrow().get(day).copied() else { return };
+            if me.anchor.replace(date) == date { return; }
+            me.select_mini(date);
+            let mut child = headers.first_child();
+            for i in 0.. {
+                let Some(button) = child else { break };
+                if i == day { button.add_css_class("chosen"); } else { button.remove_css_class("chosen"); }
+                child = button.next_sibling();
+            }
+            if let Some(a) = me.area.borrow().as_ref() { a.queue_draw(); }
+        };
+        let click_day = choose_day(head_days.clone());
         let dbl = gtk::GestureClick::new();
         let me = Rc::downgrade(self);
         dbl.connect_pressed(move |_, n, x, y| {
             let Some(me) = me.upgrade() else { return };
+            if n == 1 && x > GUTTER { click_day(&me, x); }
             if n == 2 && me.hit(x, y).is_none() && x > GUTTER {
                 let (day, mins) = me.slot(x, y);
                 let d = me.days.borrow()[day];
@@ -112,13 +157,62 @@ impl CalendarWin {
         *self.area.borrow_mut() = Some(area.clone());
         let scroll = gtk::ScrolledWindow::builder().child(&area).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
         no_scroll_to_focus(&scroll);
+        let (me, adj, index) = (Rc::downgrade(self), scroll.vadjustment(), selected.clone());
+        let reveal = move |area: &gtk::DrawingArea| {
+            area.queue_draw();
+            if area.has_focus() && let Some(me) = me.upgrade()
+                && let Some(((_, y, _, h), event)) = me.hits.borrow().get(index.get()) {
+                adj.clamp_page(*y, y+h);
+                area.update_property(&[gtk::accessible::Property::Description(&describe(event))]);
+            }
+        };
+        let focus = reveal.clone();
+        area.connect_has_focus_notify(move |a| focus(a));
+        let key_day = choose_day(head_days);
+        let keys = gtk::EventControllerKey::new();
+        let me = Rc::downgrade(self);
+        keys.connect_key_pressed(move |keys, key, _, _| {
+            use gtk::gdk::Key;
+            let (Some(me),Some(a)) = (me.upgrade(), keys.widget().and_downcast::<gtk::DrawingArea>()) else { return glib::Propagation::Proceed };
+            let n = me.hits.borrow().len();
+            match key {
+                Key::Home => selected.set(0),
+                Key::End => selected.set(n.saturating_sub(1)),
+                Key::Up => selected.set(selected.get().saturating_sub(1)),
+                Key::Down => selected.set((selected.get()+1).min(n.saturating_sub(1))),
+                Key::Return | Key::KP_Enter => {
+                    let hit = me.hits.borrow().get(selected.get()).cloned();
+                    if let Some(((x,y,w,h),o)) = hit {
+                        me.open(&o, a.upcast_ref(), gtk::gdk::Rectangle::new(x as i32,y as i32,w as i32,h as i32));
+                    }
+                    return glib::Propagation::Stop;
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            if let Some(((x, _, w, _), _)) = me.hits.borrow().get(selected.get()) {
+                key_day(&me, x + w / 2.);
+            }
+            reveal(&a);
+            glib::Propagation::Stop
+        });
+        area.add_controller(keys);
         self.body.append(&scroll);
         // Wait for layout before scrolling to working hours so the range is known.
         let adj = scroll.vadjustment();
         let start_hour = self.prefs.borrow().day_start.unwrap_or(8) as f64;
-        area.add_tick_callback(move |_, _| {
-            if adj.upper() > adj.page_size() && adj.page_size() > 0.0 {
-                adj.set_value((start_hour - 0.5).max(0.0) * HOUR);
+        let offset = self.timeline_offset.get().unwrap_or_else(|| (start_hour - 0.5).max(0.) * HOUR);
+        let weak = Rc::downgrade(self);
+        area.add_tick_callback(move |area, _| {
+            if adj.page_size() > 0.0 {
+                adj.set_value(offset);
+                let current = area.downgrade();
+                let weak = weak.clone();
+                adj.connect_value_changed(move |a| {
+                    if let Some(me) = weak.upgrade() && let Some(current) = current.upgrade()
+                        && me.area.borrow().as_ref() == Some(&current) {
+                        me.timeline_offset.set(Some(a.value()));
+                    }
+                });
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
@@ -264,24 +358,18 @@ impl CalendarWin {
             });
             return;
         }
-        let ask = gtk::AlertDialog::builder()
-            .message(format!("{name} repeats."))
-            .detail("Change only this time, this and the following times, or every time?")
-            .buttons(["Cancel", "Only This Event", "This and Following", "All Events"])
-            .cancel_button(0)
-            .default_button(1)
-            .build();
         let (w, occ2) = (Rc::downgrade(self), occ.clone());
-        ask.choose(Some(&self.window), gio::Cancellable::NONE, move |r| {
+        let detail = format!("{}\nNew start · {} {}", meeting_notice(&obj, occ, &calendar), s_n.strftime(&format!("%a %-d %b %Y {}", hm())), tzv.name());
+        choose_scope(&self.window, &occ.summary, &detail, &[Scope::One, Scope::Following, Scope::Series], move |scope| {
             let Some(me) = w.upgrade() else { return };
-            match r {
-                Ok(1) => me.run("Saving", move || {
+            match scope {
+                Scope::One => me.run("Saving", move || {
                     thurn_core::send::block_on(cal::update_one(&acct, &paths, &calendar, &obj, &occ2, &edit)).map(|_| format!("Moved {name} (this time)")).map_err(|e| format!("{e:#}"))
                 }),
-                Ok(2) => me.run("Saving", move || {
+                Scope::Following => me.run("Saving", move || {
                     thurn_core::send::block_on(cal::update_following(&acct, &paths, &calendar, &obj, &occ2, &edit)).map(|_| format!("Moved {name} (from this time on)")).map_err(|e| format!("{e:#}"))
                 }),
-                Ok(3) => {
+                Scope::Series => {
                     let wall = |t: CalendarTime| t.in_zone(tzv).datetime();
                     let delta = wall(start).duration_since(wall(occ2.start));
                     let duration = wall(end).duration_since(wall(start));
@@ -291,7 +379,7 @@ impl CalendarWin {
                         thurn_core::send::block_on(cal::shift_series(&acct, &paths, &calendar, &obj, &uid, delta, len)).map(|_| format!("Moved {name} (every time)")).map_err(|e| format!("{e:#}"))
                     })
                 }
-                _ => me.redraw(),
+
             }
         });
     }
@@ -320,7 +408,11 @@ impl CalendarWin {
         let (r, g, b) = (fg.red() as f64, fg.green() as f64, fg.blue() as f64);
         let colw = (width - GUTTER) / days.len() as f64;
         for (i, d) in days.iter().enumerate() {
-            if days.len() > 1 && d.weekday().to_monday_one_offset() >= 6 {
+            if days.len() > 1 && *d == self.anchor.get() {
+                cr.set_source_rgba(0.2, 0.5, 0.95, 0.075);
+                cr.rectangle(GUTTER + i as f64 * colw, 0., colw, 24. * HOUR);
+                let _ = cr.fill();
+            } else if days.len() > 1 && d.weekday().to_monday_one_offset() >= 6 {
                 cr.set_source_rgba(r, g, b, 0.035);
                 cr.rectangle(GUTTER + i as f64 * colw, 0.0, colw, 24.0 * HOUR);
                 let _ = cr.fill();
@@ -389,16 +481,14 @@ impl CalendarWin {
                 cr.clip();
                 cr.set_source_rgba(r, g, b, 0.95 * dim);
                 let layout = area.create_pango_layout(None);
-                let title = glib::markup_escape_text(&o.summary);
-                if h < 30.0 {
-                    layout.set_markup(&format!("<small><b>{title}</b> {}</small>", o.start.strftime(hm())));
+                let (lines, line_height) = event_label(&layout, &o.summary, &o.start.strftime(hm()).to_string(), &o.location, w, h);
+                if lines == 1 && line_height > h {
+                    // The shortest slots can be shorter than one line at 14 pt.
+                    cr.translate(x + 7., y);
+                    cr.scale(h / line_height, h / line_height);
                 } else {
-                    let line3 = if o.location.is_empty() { String::new() } else { format!("\n<small>{}</small>", glib::markup_escape_text(&o.location)) };
-                    layout.set_markup(&format!("<small><b>{title}</b></small>\n<small>{}</small>{line3}", o.start.strftime(hm())));
+                    cr.move_to(x + 7., y + ((h - line_height) / 2.).clamp(0., 2.));
                 }
-                layout.set_width(((w - 9.0) * gtk::pango::SCALE as f64) as i32);
-                layout.set_wrap(gtk::pango::WrapMode::WordChar);
-                cr.move_to(x + 7.0, y + 2.0);
                 pangocairo::functions::show_layout(cr, &layout);
                 let _ = cr.restore();
                 hits.push(((x, y, w, h), o.clone()));
@@ -504,4 +594,51 @@ pub(super) fn day_layout(spans: &[(i64, i64)]) -> Vec<(usize, i64, i64, usize, u
     let n = lanes.len().max(1);
     out[group_start..].iter_mut().for_each(|p| p.4 = n);
     out
+}
+
+// Ellipsize each line independently so a long title cannot displace the time.
+fn event_label(layout: &gtk::pango::Layout, title: &str, time: &str, location: &str, w: f64, h: f64) -> (i32, f64) {
+    layout.set_width(((w - 9.).max(1.) * gtk::pango::SCALE as f64) as i32);
+    layout.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    layout.set_height(-1);
+    let title = glib::markup_escape_text(&title.replace(['\n','\r'], " "));
+    let mut markup = format!("<small><b>{title}</b></small>");
+    layout.set_markup(&markup);
+    let mut lines = 1;
+    let mut height = f64::from(layout.pixel_size().1);
+    for detail in [time,location] {
+        if detail.is_empty() || height + 2. >= h {break}
+        let next = format!("{markup}\n<small>{}</small>", glib::markup_escape_text(&detail.replace(['\n','\r'], " ")));
+        layout.set_markup(&next);
+        let needed = f64::from(layout.pixel_size().1);
+        if needed + 2. > h {
+            layout.set_markup(&markup);
+            break;
+        }
+        markup = next;
+        height = needed;
+        lines += 1;
+    }
+    (lines,height)
+}
+
+#[test]
+#[ignore = "requires GTK"]
+fn short_event_labels() -> anyhow::Result<()> {
+    gtk::init()?;
+    let area = gtk::DrawingArea::new();
+    let layout = area.create_pango_layout(None);
+    for size in [10,14] {
+        layout.set_font_description(Some(&gtk::pango::FontDescription::from_string(&format!("Sans {size}"))));
+        let title = "An event with a very long title & a meeting room";
+        for h in [14.,22.,46.,94.] {
+            let (lines, height) = event_label(&layout,title,"12:00","Room 1",100.,h);
+            assert_eq!(layout.line_count(),lines);
+            assert!(lines == 1 || height <= h);
+            assert!(layout.is_ellipsized());
+            if h <= 22. { assert_eq!(layout.text(),title); }
+            if h >= 94. { assert_eq!(lines,3); }
+        }
+    }
+    Ok(())
 }

@@ -37,6 +37,9 @@ thurn-dav.workspace = true
 thurn-render.workspace = true
 notify = "9.0.0"
 reqwest = { workspace = true, features = ["json", "blocking", "stream"] }
+ring = "0.17"
+roxmltree = "0.21"
+tokio-util = { version = "0.7", features = ["io"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
 scrypt = { version = "0.12", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }

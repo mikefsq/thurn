@@ -1,6 +1,16 @@
 use super::*;
 
+type CheckedShares = Result<(Vec<thurn_core::sharing::Pending>, String)>;
+
+pub(super) struct SharedForward {
+    pub draft: thurn_core::compose::Draft,
+    pub original: thurn_core::compose::OriginalMessage,
+    pub rx: mpsc::Receiver<CheckedShares>,
+    pub result: Option<CheckedShares>,
+}
+
 pub(super) enum Overlay {
+    SharedForward(Box<SharedForward>),
     Move { account: String, folders: Vec<String>, filter: String, sel: usize },
     Attach { id: i64, items: Vec<thurn_core::attachments::Attachment>, sel: usize },
     Links { items: Vec<thurn_render::Link>, sel: usize },
@@ -167,6 +177,19 @@ impl App {
         use thurn_core::attachments;
         Ok(match ov {
             Overlay::Help => None,
+            Overlay::SharedForward(mut share) => {
+                match k.code {
+                    KeyCode::Char(key @ ('i' | 'r')) if matches!(share.result, Some(Ok(_))) => {
+                        if let Some(Ok((files, _))) = share.result { share.draft.shared = files; }
+                        if key == 'r' { for file in &mut share.draft.shared { file.set_renew(true); } }
+                    }
+                    KeyCode::Char('w') => {}
+                    KeyCode::Esc => return Ok(None),
+                    _ => return Ok(Some(Overlay::SharedForward(share))),
+                }
+                self.composer = Some(crate::compose_tui::ComposeView::new(&self.cfg, share.draft, Some(share.original), None, self.contacts.clone()));
+                None
+            }
             Overlay::ConfirmAttachment { raw, index, open, .. } => {
                 if matches!(k.code, KeyCode::Char('y' | 'Y')) {
                     let result = self.use_attachment(raw, index, "", open, true);
@@ -273,12 +296,32 @@ impl App {
 
 impl App {
     pub(super) fn draw_overlay(&mut self, f: &mut Frame) {
+        if let Some(Overlay::SharedForward(share)) = &mut self.overlay && share.result.is_none() {
+            share.result = match share.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("Storage check stopped"))),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+        }
         let Some(ov) = &self.overlay else { return };
         let first_item = match ov {
             Overlay::Move { .. } => 3,
             _ => 1,
         };
         let (title, lines): (String, Vec<Line>) = match ov {
+            Overlay::SharedForward(share) => {
+                let mut lines = vec![Line::raw(" w  forward without shared files      Esc  cancel")];
+                match &share.result {
+                    Some(Ok((_, summary))) => {
+                        lines.push(Line::raw(" i  reuse active links     r  renew all and invalidate old links"));
+                        lines.push(Line::raw(" Both create new links for expired or revoked files when sent."));
+                        lines.extend(summary.lines().map(|s| Line::raw(thurn_core::terminal_text(s, false))));
+                    }
+                    Some(Err(e)) => lines.push(Line::raw(thurn_core::terminal_text(&format!("{e:#}"), false).into_owned())),
+                    None => lines.push(Line::raw(" Checking shared files…")),
+                }
+                (" Forward shared files? ".into(), lines)
+            }
             Overlay::Help => (" Keys (any key closes) ".into(), HELP.lines().map(|l| Line::raw(l.to_string())).collect()),
             Overlay::ConfirmAttachment { name, open, .. } => (
                 format!(" {} {name}? ", if *open { "Open" } else { "Save" }),

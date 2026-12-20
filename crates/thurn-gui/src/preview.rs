@@ -55,10 +55,10 @@ pub(crate) struct Section {
 }
 
 impl Section {
-    fn new(child: &impl IsA<gtk::Widget>, class: &str) -> Self {
+    fn new(class: &str) -> Self {
         let label = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::End)
             .hexpand(true).width_chars(20).xalign(0.0).build();
-        let bar = gtk::Expander::builder().child(child).label_widget(&label)
+        let bar = gtk::Expander::builder().label_widget(&label)
             .css_classes([class]).visible(false).build();
         let pending = Rc::new(Pending::default());
         let on_expand = pending.clone();
@@ -131,6 +131,35 @@ impl Banner {
         self.label.set_text(text);
         self.action.show(title);
         self.root.set_visible(true);
+    }
+}
+
+struct SenderInfo {
+    root: gtk::Box,
+    summary: gtk::Label,
+    why: gtk::MenuButton,
+    detail: gtk::Label,
+}
+
+impl SenderInfo {
+    fn new() -> Self {
+        let root = gtk::Box::builder().spacing(8).visible(false).build();
+        let label = || gtk::Label::builder().wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).xalign(0.).build();
+        let summary = label();
+        let detail = label();
+        detail.add_css_class("links");
+        detail.set_max_width_chars(54);
+        let pop = gtk::Popover::builder().child(&detail).build();
+        let why = gtk::MenuButton::builder().label("Why?").popover(&pop).css_classes(["flat"]).build();
+        why.set_tooltip_text(Some("Explain the sender checks for this message"));
+        root.append(&summary);
+        root.append(&why);
+        Self { root, summary, why, detail }
+    }
+
+    fn reset(&self) {
+        self.why.popdown();
+        self.root.set_visible(false);
     }
 }
 
@@ -210,15 +239,18 @@ pub struct Preview {
     pub(crate) arm_read: std::cell::Cell<bool>,
     pub(crate) job: crate::reader::Job,
     pub root: gtk::Box,
-    content: gtk::ScrolledWindow,
+    pub(super) content: gtk::ScrolledWindow,
     pub sender: gtk::Label,
     pub address: gtk::Label,
+    pub account: gtk::Label,
+    account_key: RefCell<Option<String>>,
     pub to: gtk::Label,
     pub date: gtk::Label,
     pub subject: gtk::Label,
     pub tags: gtk::Box,
     pub banners: gtk::Box,
     warnings: gtk::Box,
+    sender_info: SenderInfo,
     pub(crate) spam: Banner,
     pub(crate) scan: Banner,
     pub(crate) scan_watch: RefCell<Option<Rc<ScanWatch>>>,
@@ -232,20 +264,26 @@ pub struct Preview {
     pub(crate) colors: Action,
     pub links_btn: gtk::MenuButton,
     links: Rc<RefCell<Vec<Link>>>,
+    pub more: gtk::MenuButton,
     /// Display List-Unsubscribe destinations for inspection.
     pub unsub_btn: gtk::MenuButton,
     pub browser_btn: gtk::Button,
+    pub shared: gtk::Box,
     pub attachments: gtk::FlowBox,
     pub(crate) rescan: Action,
+    pub(crate) save_all: gtk::Button,
     /// the attachments, folded to one line ("28 attachments · 1.1 MB: …")
     pub attach_bar: Section,
+    pub conversation_files: gtk::Button,
     pub text: gtk::TextView,
     pub images: gtk::Box,
     pub conversation: gtk::Box,
     pub conversation_bar: Section,
+    pub conversation_count: std::cell::Cell<usize>,
     /// "text" (text and HTML-as-text) or "html" (the rendered HTML view).
     pub stack: gtk::Stack,
     pub empty: gtk::Label,
+    pub retry: gtk::Button,
     /// Track the current find query and match position in the message pane.
     pub find_bar: gtk::Box,
     pub find_entry: gtk::SearchEntry,
@@ -264,18 +302,76 @@ fn button(icon: &str, label: &str, action: &str) -> gtk::Button {
     b
 }
 
-pub(crate) fn open_link_button(target: &str) -> Option<gtk::Button> {
-    let uri = glib::Uri::parse(target, glib::UriFlags::NONE).ok()?;
-    if !matches!(uri.scheme().as_str(), "https" | "http") || uri.host().is_none() { return None; }
-    let target = target.to_owned();
-    let button = gtk::Button::with_label("Open in browser");
+fn open_link_button(link: &Link) -> Option<gtk::Button> {
+    let uri = glib::Uri::parse(&link.target, glib::UriFlags::NONE).ok()?;
+    if !matches!(uri.scheme().as_str(), "https" | "http") || link.host.is_empty() || uri.host().is_none() { return None; }
+    let target = link.target.clone();
+    let question = format!("Open a link to {}?", link.host);
+    let warnings = link.warnings.join("\n");
+    let button = gtk::Button::with_label(if warnings.is_empty() { "Open Link" } else { "Open Link…" });
     button.connect_clicked(move |b| {
-        if let Err(error) = gio::AppInfo::launch_default_for_uri(&target, None::<&gio::AppLaunchContext>) {
-            let window = b.root().and_downcast::<gtk::Window>();
-            gtk::AlertDialog::builder().message("Could not open link").detail(error.to_string()).build().show(window.as_ref());
+        let Some(window) = b.root().and_downcast::<gtk::Window>() else { return };
+        let parent = window.downgrade();
+        let url = target.clone();
+        let launch = move || {
+            if let Some(parent) = parent.upgrade()
+                && let Err(error) = gio::AppInfo::launch_default_for_uri(&url, None::<&gio::AppLaunchContext>) {
+                gtk::AlertDialog::builder().message("Could not open link").detail(error.to_string()).build().show(Some(&parent));
+            }
+        };
+        if warnings.is_empty() {
+            launch();
+        } else {
+            crate::dialogs::confirm(&window, &question, &warnings, "Open Link", launch);
         }
     });
     Some(button)
+}
+
+/// Both a clicked link and the message inspector lead with the parsed host.
+/// Never find the host by highlighting a substring of a sender-supplied URL.
+pub(super) fn link_details(link: &Link) -> (gtk::Box, gtk::Button) {
+    let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let label = |text: &str| gtk::Label::builder().label(text).xalign(0.0).wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(70).build();
+    let host = if link.host.is_empty() { "No web host" } else { &link.host };
+    let title = if link.n == 0 { host.to_owned() } else { format!("[{}]  {host}", link.n) };
+    let heading = label(&title);
+    heading.add_css_class("link-host");
+    row.append(&heading);
+    for warning in &link.warnings {
+        let warning = label(&format!("⚠ {warning}"));
+        warning.add_css_class("warn");
+        row.append(&warning);
+    }
+    if !link.text.is_empty() && link.text != link.target {
+        let text = label(&format!("Link text: {}", thurn_core::terminal_text(&link.text, false)));
+        text.set_lines(2);
+        text.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.add_css_class("dim");
+        row.append(&text);
+    }
+    let url = label(&link.target);
+    url.set_selectable(true);
+    row.append(&url);
+    if !link.wrappers.is_empty() {
+        row.append(&label(&format!("Unwrapped from {}", link.wrappers.join(", "))));
+    }
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let copied = label("");
+    copied.add_css_class("dim");
+    copied.set_hexpand(true);
+    actions.append(&copied);
+    let copy = gtk::Button::with_label("Copy Address");
+    let target = link.target.clone();
+    copy.connect_clicked(move |button| {
+        button.clipboard().set_text(&target);
+        copied.set_text("Address copied");
+    });
+    actions.append(&copy);
+    if let Some(open) = open_link_button(link) { actions.append(&open); }
+    row.append(&actions);
+    (row, copy)
 }
 
 impl Preview {
@@ -294,15 +390,9 @@ impl Preview {
         let header = gtk::Box::new(gtk::Orientation::Vertical, 2);
         header.add_css_class("msg-header");
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let sender = gtk::Label::builder().xalign(0.0).css_classes(["sender"]).selectable(true)
+        let sender = gtk::Label::builder().xalign(0.0).hexpand(true).css_classes(["sender"]).selectable(true)
             .ellipsize(gtk::pango::EllipsizeMode::End).build();
-        let address = gtk::Label::builder().xalign(0.0).css_classes(["dim"]).selectable(true)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle).build();
-        who.append(&sender);
-        who.append(&address);
-        who.set_hexpand(true);
-        top.append(&who);
+        top.append(&sender);
         if standalone {
             let actions = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             for (icon, label, action) in [
@@ -317,6 +407,13 @@ impl Preview {
             }
             top.append(&actions);
         }
+        let address_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let address = gtk::Label::builder().xalign(0.0).hexpand(true).css_classes(["dim"]).selectable(true)
+            .ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+        let account = gtk::Label::builder().visible(false).xalign(1.0).max_width_chars(32)
+            .single_line_mode(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+        address_line.append(&address);
+        address_line.append(&account);
         let to_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let to_label = gtk::Label::builder().label("To").css_classes(["dim"]).build();
         let to = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).selectable(true).build();
@@ -324,23 +421,37 @@ impl Preview {
         to_line.append(&to_label);
         to_line.append(&to);
         to_line.append(&date);
-        let subject = gtk::Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar)
+        let subject_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let subject = gtk::Label::builder().xalign(0.0).hexpand(true).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar)
             .css_classes(["subject"]).selectable(true).build();
+        subject_line.append(&subject);
+        let conversation_bar = Section::new("conv-title");
+        conversation_bar.bar.set_valign(gtk::Align::Start);
+        conversation_bar.bar.set_hexpand(false);
+        conversation_bar.label.set_width_chars(1);
+        conversation_bar.bar.set_tooltip_text(Some("Show conversation"));
+        conversation_bar.bar.connect_expanded_notify(|bar| {
+            bar.set_tooltip_text(Some(if bar.is_expanded() { "Hide conversation" } else { "Show conversation" }));
+        });
+        subject_line.append(&conversation_bar.bar);
         header.append(&top);
+        header.append(&address_line);
         header.append(&to_line);
-        header.append(&subject);
+        header.append(&subject_line);
         let tags = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         tags.set_visible(false);
         header.append(&tags);
 
         let banners = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let warnings = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let sender_info = SenderInfo::new();
         let spam = Banner::new();
         let scan = Banner::new();
         scan.label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         scan.label.set_lines(3);
         scan.label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         banners.append(&warnings);
+        banners.append(&sender_info.root);
         banners.append(&spam.root);
         banners.append(&scan.root);
         let invite = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -356,12 +467,15 @@ impl Preview {
         let original_btn = gtk::ToggleButton::with_label("Original");
         original_btn.set_group(Some(&text_btn));
         original_btn.set_visible(false);
+        text_btn.set_tooltip_text(Some("Read the plain text used for replies, converted from HTML when needed"));
+        html_btn.set_tooltip_text(Some("Keep links and basic formatting using Thurn’s reading style"));
+        original_btn.set_tooltip_text(Some("Keep the sender’s layout and styling with remote content blocked"));
         let switch = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         switch.add_css_class("linked");
         switch.append(&text_btn);
         switch.append(&html_btn);
         switch.append(&original_btn);
-        let links_btn = gtk::MenuButton::builder().label("No links").build();
+        let links_btn = gtk::MenuButton::builder().label("No links in this view").build();
         let links = Rc::new(RefCell::new(Vec::<Link>::new()));
         let current = links.clone();
         // Both the button and View → Links request this popup through GTK.
@@ -371,12 +485,32 @@ impl Preview {
                 button.set_popover(Some(&Self::links_popup(&links)));
             }
         });
+        links_btn.set_tooltip_text(Some("Inspect the links in this view"));
         links_btn.set_sensitive(false);
-        let unsub_btn = gtk::MenuButton::builder().label("Unsubscribe…").visible(false).build();
-        unsub_btn.set_tooltip_text(Some("Show unsubscribe options"));
-        let browser_btn = gtk::Button::with_label("Open in Browser");
-        browser_btn.set_action_name(Some("win.browser"));
-        browser_btn.set_tooltip_text(Some("Open a sanitized copy with remote content and links disabled"));
+        let more = gtk::MenuButton::builder().label("More").tooltip_text("More message actions").build();
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let popup = gtk::Popover::builder().child(&menu).build();
+        more.set_popover(Some(&popup));
+        let command = |title: &str, action: &str| {
+            let button = gtk::Button::builder().label(title).action_name(action).css_classes(["flat"]).build();
+            if let Some(label) = button.child().and_downcast::<gtk::Label>() { label.set_xalign(0.0); }
+            let pop = popup.downgrade();
+            button.connect_clicked(move |_| { if let Some(pop) = pop.upgrade() { pop.popdown(); } });
+            menu.append(&button);
+            button
+        };
+        let browser_btn = command("Open Message in Browser", "win.browser");
+        browser_btn.set_tooltip_text(Some("Open the entire message with remote content and links disabled"));
+        let unsub_btn = gtk::MenuButton::builder().label("Unsubscribe…").direction(gtk::ArrowType::Right)
+            .visible(false).css_classes(["flat"]).build();
+        unsub_btn.set_tooltip_text(Some("Review the destination and unsubscribe method"));
+        menu.append(&unsub_btn);
+        command("Show All Headers", "win.headers");
+        command("View Message Source", "win.source");
+        menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        command("Save Message as EML…", "win.save-messages").set_tooltip_text(Some("Original message with all headers and attachments"));
+        command("Export as PDF…", "win.export-pdf");
+        command("Print Message…", "win.print");
         tools.append(&switch);
         #[cfg(feature = "blitz")]
         let colors = {
@@ -386,9 +520,10 @@ impl Preview {
             action
         };
         tools.append(&links_btn);
-        tools.append(&unsub_btn);
-        tools.append(&browser_btn);
+        tools.append(&more);
 
+        let shared = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        shared.set_visible(false);
         let attachments = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .max_children_per_line(8)
@@ -402,8 +537,16 @@ impl Preview {
         rescan.button.set_halign(gtk::Align::Start);
         rescan.button.set_tooltip_text(Some("Check all attachments in this message with the current ClamAV signatures"));
         tray.append(&attachments);
-        tray.append(&rescan.button);
-        let attach_bar = Section::new(&tray, "attach-bar");
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let save_all = gtk::Button::builder().label("Save All…").action_name("win.save-attachments").build();
+        attachments.bind_property("sensitive", &save_all, "sensitive").sync_create().build();
+        actions.append(&save_all);
+        actions.append(&rescan.button);
+        let conversation_files = gtk::Button::with_label("Show Conversation Attachments");
+        if !standalone { actions.append(&conversation_files); }
+        tray.append(&actions);
+        let attach_bar = Section::new("attach-bar");
+        attach_bar.bar.set_child(Some(&tray));
 
         let text = gtk::TextView::builder()
             .editable(false)
@@ -429,8 +572,11 @@ impl Preview {
         }
         let images = gtk::Box::new(gtk::Orientation::Vertical, 8);
         let conversation = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        let conversation_bar = Section::new(&conversation, "conversation");
-        conversation_bar.label.add_css_class("conv-title");
+        // Let the expanded thread use the whole pane, not just the end of the subject line.
+        let thread = gtk::ScrolledWindow::builder().child(&conversation)
+            .css_classes(["conversation"]).propagate_natural_height(true).max_content_height(240)
+            .hscrollbar_policy(gtk::PolicyType::Never).build();
+        conversation_bar.bar.bind_property("expanded", &thread, "visible").sync_create().build();
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&text);
         body.append(&images);
@@ -469,10 +615,17 @@ impl Preview {
             .hscrollbar_policy(gtk::PolicyType::Automatic)
             .build();
         content.set_visible(false);
-        let empty = gtk::Label::builder().label("No message selected").css_classes(["dim"]).vexpand(true).build();
-        root.append(&empty);
+        let status = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8)
+            .valign(gtk::Align::Center).vexpand(true).build();
+        let empty = gtk::Label::builder().label("No message selected").css_classes(["dim"])
+            .wrap(true).justify(gtk::Justification::Center).build();
+        let retry = gtk::Button::builder().label("Retry").visible(false).halign(gtk::Align::Center).build();
+        status.append(&empty);
+        status.append(&retry);
+        empty.bind_property("visible", &status, "visible").sync_create().build();
+        root.append(&status);
         root.append(&content);
-        for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), tools.upcast_ref(), attach_bar.bar.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref(), conversation_bar.bar.upcast_ref()] {
+        for w in [header.upcast_ref::<gtk::Widget>(), banners.upcast_ref(), invite.upcast_ref(), thread.upcast_ref(), tools.upcast_ref(), attach_bar.bar.upcast_ref(), shared.upcast_ref(), find_bar.upcast_ref(), stack.upcast_ref()] {
             rows.append(w);
         }
         Self {
@@ -482,12 +635,15 @@ impl Preview {
             content,
             sender,
             address,
+            account,
+            account_key: RefCell::default(),
             to,
             date,
             subject,
             tags,
             banners,
             warnings,
+            sender_info,
             spam,
             scan,
             scan_watch: RefCell::default(),
@@ -500,15 +656,20 @@ impl Preview {
             colors,
             links_btn,
             links,
+            more,
             unsub_btn,
             browser_btn,
+            shared,
             attachments,
             rescan,
+            save_all,
             attach_bar,
+            conversation_files,
             text,
             images,
             conversation,
             conversation_bar,
+            conversation_count: std::cell::Cell::new(1),
             stack,
             find_bar,
             find_entry,
@@ -516,7 +677,32 @@ impl Preview {
             find_next,
             find_note,
             empty,
+            retry,
         }
+    }
+
+    pub(super) fn set_account(&self, key: Option<String>, cfg: &thurn_core::config::Config) {
+        self.account_key.replace(key);
+        self.refresh_account(cfg);
+    }
+
+    // Use the account of the displayed message, even while another selection loads.
+    pub(super) fn refresh_account(&self, cfg: &thurn_core::config::Config) {
+        let key = self.account_key.borrow();
+        let Some(key) = key.as_deref().filter(|k| cfg.mailbox_names().any(|name| name == *k)) else {
+            self.account.set_visible(false);
+            self.account.set_text("");
+            self.account.set_tooltip_text(None);
+            self.account.set_css_classes(&[]);
+            return;
+        };
+        let label = cfg.account_label(key);
+        self.account.set_css_classes(&[&crate::folders::acct_class(key)]);
+        self.account.set_text(label);
+        let description = format!("Account: {label}");
+        self.account.set_tooltip_text(Some(&description));
+        self.account.update_property(&[gtk::accessible::Property::Label(&description)]);
+        self.account.set_visible(true);
     }
 
     pub fn scroll_to_top(&self) {
@@ -526,6 +712,9 @@ impl Preview {
     // Keep the old headers and body at their current scroll position while
     // the worker checks the local store. Don't act on the old message.
     pub fn hold_content(&self) {
+        self.close_more();
+        self.retry.set_visible(false);
+        self.content.set_can_focus(false);
         self.content.set_can_target(false);
         self.scan_watch.take();
     }
@@ -534,7 +723,13 @@ impl Preview {
         !self.content.can_target()
     }
 
+    pub fn show_problem(&self, message: &str) {
+        self.show_status(message);
+        self.retry.set_visible(true);
+    }
+
     pub fn show_status(&self, message: &str) {
+        self.retry.set_visible(false);
         self.job.cancel();
         self.reset_actions();
         self.clear_invite();
@@ -548,10 +743,12 @@ impl Preview {
     }
 
     pub fn show_content(&self) {
+        self.retry.set_visible(false);
         self.empty.set_visible(false);
         if self.holding_content() {
             self.scroll_to_top();
             self.content.set_can_target(true);
+            self.content.set_can_focus(true);
         }
         self.content.set_visible(true);
     }
@@ -568,7 +765,15 @@ impl Preview {
         });
     }
 
+    fn close_more(&self) {
+        self.unsub_btn.popdown();
+        self.more.popdown();
+    }
+
     fn reset_actions(&self) {
+        self.close_more();
+        self.unsub_btn.set_popover(gtk::Popover::NONE);
+        self.sender_info.reset();
         self.scan_watch.take();
         for banner in [&self.scan, &self.spam] {
             banner.action.reset();
@@ -591,6 +796,48 @@ impl Preview {
             l.set_css_classes(&["banner", class]);
         });
         self.banners.set_visible(!lines.is_empty());
+    }
+
+    /// Keep sender history and authentication separate from attachment threats.
+    pub fn show_sender_info(&self, missing: bool, report: Option<&thurn_core::checks::Report>) {
+        use thurn_core::checks::SenderNotice;
+        let info = &self.sender_info;
+        let mut summary = Vec::new();
+        let mut detail = Vec::new();
+        let mut severity = 0;
+        if missing {
+            summary.push("ⓘ  Sender verification is incomplete".to_owned());
+            detail.push("Thurn found no trusted DMARC result. This can happen with forwarded mail. It doesn’t mean the sender failed a check.".to_owned());
+        }
+        for finding in report.into_iter().flat_map(|r| &r.findings) {
+            if finding.level == 0 {
+                detail.push(finding.text.clone());
+                continue;
+            }
+            match finding.sender_notice() {
+                Some(SenderNotice::FirstContact(from)) => {
+                    summary.push(format!("✉  First email from {from}"));
+                    detail.push("Thurn hasn’t seen earlier correspondence with this sender in your local mail history.".into());
+                }
+                Some(SenderNotice::Unconfirmed(domain)) => {
+                    summary.push(format!("ⓘ  Your server couldn’t verify {domain}"));
+                    detail.push("Your mail server returned no conclusive result for this sender domain. Check the address before replying or opening links.".into());
+                }
+                Some(SenderNotice::Failed) => {
+                    summary.push("✘  Your mail server reported a failed sender check".into());
+                    detail.push(finding.text.clone());
+                }
+                None => continue,
+            }
+            severity = severity.max(finding.level);
+        }
+        if summary.is_empty() { return; }
+        let class = match severity { 3.. => "bad", 2 => "warn", _ => "notice" };
+        info.root.set_css_classes(&["banner", class]);
+        info.summary.set_text(&thurn_core::visible_text(&summary.join("\n")));
+        info.detail.set_text(&thurn_core::visible_text(&detail.join("\n\n")));
+        info.root.set_visible(true);
+        self.banners.set_visible(true);
     }
 
     pub fn set_text(&self, r: &Rendered, note: Option<&str>) {
@@ -640,7 +887,7 @@ impl Preview {
         // Changing the display format can also replace the current link list.
         self.clear_links();
         self.links_btn.set_label(&match links.len() {
-            0 => "No links".to_string(),
+            0 => "No links in this view".to_string(),
             1 => "1 Link".to_string(),
             n => format!("{n} Links"),
         });
@@ -659,37 +906,10 @@ impl Preview {
     fn links_popup(links: &[Link]) -> gtk::Popover {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
         list.add_css_class("links");
-        list.append(&gtk::Label::builder().label("Check the destination before opening a link.").xalign(0.0).css_classes(["dim"]).build());
-        for l in links {
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 1);
-            let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let title = if l.text.is_empty() { format!("[{}]", l.n) } else { format!("[{}]  “{}”", l.n, l.text) };
-            head.append(&gtk::Label::builder().label(title).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build());
-            let copy = gtk::Button::with_label("Copy");
-            let target = l.target.clone();
-            copy.connect_clicked(move |b| b.clipboard().set_text(&target));
-            head.append(&copy);
-            if let Some(open) = open_link_button(&l.target) { head.append(&open); }
-            row.append(&head);
-            let goes = gtk::Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).selectable(true).max_width_chars(80).build();
-            let esc = |s: &str| glib::markup_escape_text(s).to_string();
-            let marked = match l.target.split_once(&l.host).filter(|_| !l.host.is_empty()) {
-                Some((a, b)) => format!("→ {}<b>{}</b>{}", esc(a), esc(&l.host), esc(b)),
-                None => format!("→ {}", esc(&l.target)),
-            };
-            goes.set_markup(&marked);
-            row.append(&goes);
-            if !l.wrappers.is_empty() {
-                row.append(&gtk::Label::builder().label(format!("unwrapped from {}", l.wrappers.join(", "))).xalign(0.0).css_classes(["dim"]).build());
-            }
-            if let Some(u) = &l.host_unicode {
-                row.append(&gtk::Label::builder().label(format!("site {} (written as {u})", l.host)).xalign(0.0).css_classes(["dim"]).build());
-            }
-            for w in &l.warnings {
-                row.append(&gtk::Label::builder().label(format!("⚠ {w}")).xalign(0.0).wrap(true).css_classes(["warn"]).build());
-            }
-            list.append(&row);
+        list.append(&gtk::Label::builder().label("Links in this view").xalign(0.0).css_classes(["dim"]).build());
+        for link in links {
             list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            list.append(&link_details(link).0);
         }
         let scroll = gtk::ScrolledWindow::builder()
             .child(&list)
@@ -732,28 +952,45 @@ pub fn attachment_tile(
 ) -> gtk::Widget {
     let tile = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     tile.add_css_class("attachment");
+    let info = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let icon = gio::content_type_get_icon(&gio::content_type_from_mime_type(content_type).unwrap_or_else(|| content_type.into()));
-    tile.append(&gtk::Image::from_gicon(&icon));
+    info.append(&gtk::Image::from_gicon(&icon));
     let save_only = thurn_core::attachments::save_only(name, content_type);
+    let lines = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let label = gtk::Label::builder().label(name).xalign(0.0).max_width_chars(32)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle).tooltip_text(name).build();
+    lines.append(&label);
     let mut size = size_text(size);
-    if save_only { size.push_str(" · Save only"); }
-    let label = gtk::Label::builder().label(format!("{name}\n{size}{}", if on_server { " · on the server" } else { "" })).xalign(0.0).build();
-    tile.append(&label);
-    tile.set_tooltip_text(Some(if save_only {
-        "This file could run code. Choose Save As from the attachment menu."
-    } else {
-        "Double-click to open, right-click to save, or drag to a folder"
-    }));
+    if on_server { size.push_str(" · on server"); }
+    if save_only { size.push_str(" · Save only (can run code)"); }
+    let details = gtk::Label::builder().xalign(0.0).css_classes(["caption"]).build();
+    // The tray publishes one scan state for every attachment, including tiles
+    // created after a background scan has finished.
+    tile.bind_property("tooltip-text", &details, "label").sync_create()
+        .transform_to(move |_, status: Option<String>| Some(match status {
+            Some(status) => format!("{size} · {status}"),
+            None => size.clone(),
+        })).build();
+    lines.append(&details);
+    info.append(&lines);
+    tile.append(&info);
 
     let open = std::rc::Rc::new(open);
-    let click = gtk::GestureClick::new();
-    let o = open.clone();
-    click.connect_pressed(move |_, n, _, _| {
-        if n == 2 {
-            o();
-        }
-    });
-    if !save_only { tile.add_controller(click); }
+    let save_as = std::rc::Rc::new(save_as);
+    if !save_only {
+        let o = open.clone();
+        let click = gtk::GestureClick::new();
+        click.connect_pressed(move |_, n, _, _| { if n == 2 { o(); } });
+        info.add_controller(click);
+        let button = gtk::Button::builder().icon_name("document-open-symbolic").tooltip_text("Open attachment").css_classes(["flat"]).build();
+        let o = open.clone();
+        button.connect_clicked(move |_| o());
+        tile.append(&button);
+    }
+    let save = gtk::Button::builder().icon_name("document-save-as-symbolic").tooltip_text("Save attachment as…").css_classes(["flat"]).build();
+    let save_file = save_as.clone();
+    save.connect_clicked(move |_| save_file());
+    tile.append(&save);
 
     let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let open_b = gtk::Button::with_label("Open");
@@ -823,12 +1060,15 @@ pub type Jump = std::rc::Rc<dyn Fn(i64)>;
 
 impl Preview {
     pub fn clear_attachments(&self) {
+        self.shared.set_visible(false);
+        crate::dialogs::clear_box(&self.shared);
         self.rescan.reset();
         self.attach_bar.reset();
         self.attachments.remove_all();
     }
 
     pub fn clear_conversation(&self) {
+        self.conversation_count.set(1);
         self.conversation_bar.reset();
         crate::dialogs::clear_box(&self.conversation);
     }
@@ -931,6 +1171,33 @@ mod layout_tests {
 
     #[test]
     #[ignore = "requires a GTK display"]
+    fn sender_notices_distinguish_missing_results_and_failures() {
+        use thurn_core::checks::{History, Seen, Trust, check};
+        gtk::init().unwrap();
+        let p = Preview::new();
+        let info = &p.sender_info;
+        let show = |result: &str, seen| {
+            let raw = format!("Authentication-Results: mx.test.example; {result}\r\nFrom: Alice <alice@bank.example>\r\n\r\nHello");
+            let report = check(raw.as_bytes(), &Trust::Server("test.example".into()), &History::default(),
+                Seen { address: Some(seen), domain: Some(seen) });
+            p.set_banners(&[]);
+            p.show_sender_info(report.needs_dmarc_notice(), Some(&report));
+        };
+        show("dkim=pass header.d=bank.example", 3);
+        assert!(info.root.has_css_class("notice"));
+        assert!(info.summary.text().contains("incomplete") && info.detail.text().contains("DMARC"));
+        assert!(info.detail.text().contains("DKIM"));
+        show("dmarc=fail header.from=bank.example", 3);
+        assert!(info.root.has_css_class("bad") && info.summary.text().contains("failed"));
+        assert!(info.detail.text().contains("bank.example"));
+        show("dmarc=pass header.from=bank.example", 0);
+        assert!(info.root.has_css_class("notice") && info.summary.text().contains("First email"));
+        show("dmarc=pass header.from=bank.example", 3);
+        assert!(!info.root.get_visible() && !p.banners.get_visible());
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
     fn preview_reuses_labels_and_invalidates_previous_actions() {
         gtk::init().unwrap();
         let p = Preview::new();
@@ -969,6 +1236,14 @@ mod layout_tests {
         let window = gtk::Window::builder().child(&p.root).default_width(900).default_height(600).build();
         let mut link = thurn_render::links::inspect(1, "Example", "https://example.org/");
         link.warnings.push("Check this link".into());
+        let suspicious = thurn_render::links::inspect(1, "bank.example", "https://bank.example@other.example/path");
+        let (row, copy) = link_details(&suspicious);
+        assert_eq!(row.first_child().and_downcast::<gtk::Label>().unwrap().text(), "[1]  other.example");
+        let open = copy.next_sibling().and_downcast::<gtk::Button>().unwrap();
+        assert_eq!(open.label().as_deref(), Some("Open Link…"));
+        for url in ["file:///tmp/file", "mailto:test@example.org", "data:text/plain,test"] {
+            assert!(open_link_button(&thurn_render::links::inspect(0, "", url)).is_none());
+        }
         p.set_links(vec![link]);
         p.show_content();
         window.present();
@@ -991,7 +1266,7 @@ mod layout_tests {
         button.popup();
         assert_ne!(button.popover().unwrap(), first);
         p.set_links(vec![]);
-        assert_eq!(button.label().as_deref(), Some("No links"));
+        assert_eq!(button.label().as_deref(), Some("No links in this view"));
         assert!(button.popover().is_none() && !button.is_sensitive());
         window.close();
     }
@@ -1008,6 +1283,9 @@ mod layout_tests {
             ("report.pdf", "application/x-shellscript", false),
         ] {
             let tile = attachment_tile(name, mime, 128, false, || {}, || {}, || None);
+            let action = |icon: &str| crate::local_pim_test::find(&tile, &|b: &gtk::Button| b.icon_name().as_deref() == Some(icon));
+            assert_eq!(action("document-open-symbolic").is_some(), can_open);
+            assert!(action("document-save-as-symbolic").is_some());
             let popover = tile.last_child().unwrap().downcast::<gtk::Popover>().unwrap();
             let menu = popover.child().unwrap();
             let save = menu.last_child().unwrap().downcast::<gtk::Button>().unwrap();
@@ -1045,22 +1323,28 @@ mod layout_tests {
     fn switching_senders_keeps_the_preview_within_the_mail_pane() {
         gtk::init().unwrap();
         let main = Preview::new();
-        let who = main.sender.parent().unwrap();
-        assert!(who.next_sibling().is_none());
+        assert!(main.sender.next_sibling().is_none());
         let p = Preview::standalone();
         p.show_content();
         let minimum = || p.root.measure(gtk::Orientation::Horizontal, -1).0;
         let width = minimum().max(940);
-        let actions = p.sender.parent().unwrap().next_sibling().unwrap();
+        let actions = p.sender.next_sibling().unwrap();
         assert_eq!(actions.observe_children().n_items(), 6);
         for length in [5, 180, 5] {
             p.sender.set_text(&"W".repeat(length));
             p.address.set_text(&format!("{}@example.org", "a".repeat(length)));
+            p.account.set_visible(true);
+            p.account.set_text(&"W".repeat(length));
+            p.date.set_text("Fri 2026-12-18 14:19");
             p.subject.set_text(&"s".repeat(length));
             assert!(minimum() <= width, "header requires {}px in a {width}px pane", minimum());
             p.root.allocate(width, 640, -1, None);
             let bounds = actions.compute_bounds(&p.root).unwrap();
             assert!(bounds.width() > 0.0 && bounds.x() + bounds.width() <= width as f32);
+            let account = p.account.compute_bounds(&p.root).unwrap();
+            let date = p.date.compute_bounds(&p.root).unwrap();
+            assert!(account.y() + account.height() <= date.y());
+            assert_eq!(account.x() + account.width(), date.x() + date.width());
             assert_eq!(p.content.hadjustment().upper(), p.content.hadjustment().page_size());
         }
     }

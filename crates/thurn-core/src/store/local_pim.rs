@@ -281,7 +281,9 @@ pub(crate) fn split_series(
 
 // Keep exceptions with their series. Reimporting a UID updates the local copy,
 // matching the existing calendar import behaviour.
-pub(crate) fn import_calendar(paths: &Paths, cal: &Calendar, root: Component) -> Result<usize> {
+pub(crate) fn import_calendar(
+    paths: &Paths, cal: &Calendar, root: Component, expected: Option<&crate::calendar::ImportVersions>,
+) -> Result<usize> {
     let mut items = std::collections::BTreeMap::new();
     let zones: Vec<_> = root.children_named("VTIMEZONE").cloned().collect();
     for mut component in root
@@ -305,6 +307,7 @@ pub(crate) fn import_calendar(paths: &Paths, cal: &Calendar, root: Component) ->
         for (uid, item) in &items {
             let url = format!("{}/{}.ics", cal.url, digest(uid.as_bytes()));
             let existing = s.calendar_matches(cal.id, &crate::calendar::Lookup::Url(&url))?;
+            crate::calendar::check_import(expected, uid, existing.first())?;
             put(s, cal, existing.first(), item)?;
         }
         Ok(items.len())
@@ -351,6 +354,31 @@ mod tests {
         create_book(&paths, "Friends")?;
         assert!(save_card(&paths, b, None, &card).is_err());
         assert!(delete_book(&paths, b).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_import_reviews_series_and_checks_versions_inside_transaction() -> Result<()> {
+        use crate::calendar::{parse_ical, review_import};
+        let (_dir, paths, cfg) = profile()?;
+        create_calendar(&paths, "Test", "")?;
+        let s = Store::open(&paths)?;
+        let c = &calendar::calendars(&s)?[0];
+        let data = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:b\nSUMMARY:Series\nDTSTART:20261210T100000Z\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nRECURRENCE-ID:20261211T100000Z\nDTSTART:20261211T120000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:bad\nEND:VEVENT\nEND:VCALENDAR";
+        let plan = review_import(&s, c, parse_ical(data).unwrap())?;
+        assert_eq!(plan.new_count(), 1);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(crate::send::block_on(plan.apply(&cfg, &paths))?, 1);
+        let with_task = data.replace("END:VCALENDAR", "BEGIN:VTODO\nUID:a\nSUMMARY:Task\nEND:VTODO\nEND:VCALENDAR");
+        let plan = review_import(&s, c, parse_ical(&with_task).unwrap())?;
+        assert_eq!(plan.replacements, ["Series"]);
+        assert_eq!(plan.new_count(), 1);
+        let fresh = review_import(&s, c, parse_ical(&data.replace("Series", "Changed")).unwrap())?;
+        assert_eq!(fresh.replacements, ["Series → Changed"]);
+        crate::send::block_on(fresh.apply(&cfg, &paths))?;
+        assert!(crate::send::block_on(plan.apply(&cfg, &paths)).is_err());
+        let saved = calendar::export_ics(&s, c)?;
+        assert!(saved.contains("Changed") && !saved.contains("VTODO"));
         Ok(())
     }
 

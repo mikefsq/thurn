@@ -131,16 +131,33 @@ const DMARC_PASS: &str = "Sender verified by your server (DMARC pass for ";
 const DMARC_FAILURE: &str = "This email failed the sender check (DMARC)";
 const UNCONFIRMED: &str = "Your mail server couldn't verify the sender domain ";
 
+const FIRST_CONTACT: &str = "This is the first email from ";
+
+/// Presentation only. Never use these cached descriptions to authorize an action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SenderNotice<'a> {
+    FirstContact(&'a str),
+    Unconfirmed(&'a str),
+    Failed,
+}
+
+impl Finding {
+    pub fn sender_notice(&self) -> Option<SenderNotice<'_>> {
+        match self.level {
+            3 if self.text.starts_with(DMARC_FAILURE) => Some(SenderNotice::Failed),
+            1 | 2 => self.text.strip_prefix(FIRST_CONTACT).map(SenderNotice::FirstContact)
+                .or_else(|| self.text.strip_prefix(UNCONFIRMED).map(SenderNotice::Unconfirmed)),
+            _ => None,
+        }
+    }
+}
+
 impl Report {
     /// A trusted pass is silent. A failed or unconfirmed check has its own
     /// warning. A DKIM, SPF or Microsoft result alone isn't a DMARC pass.
     pub fn needs_dmarc_notice(&self) -> bool {
-        !self.findings.iter().any(|f| match f.level {
-            0 => f.text.starts_with(DMARC_PASS),
-            1 => f.text.starts_with(UNCONFIRMED),
-            3 => f.text.starts_with(DMARC_FAILURE),
-            _ => false,
-        })
+        !self.findings.iter().any(|f| (f.level == 0 && f.text.starts_with(DMARC_PASS))
+            || matches!(f.sender_notice(), Some(SenderNotice::Unconfirmed(_) | SenderNotice::Failed)))
     }
 }
 
@@ -641,9 +658,9 @@ fn check_parsed(msg: &mail_parser::Message, trust: &Trust, history: &History, se
         if new_domain {
             // An unfamiliar domain strengthens an existing warning.
             let other = f.iter().any(|x| x.level >= 1);
-            f.push(found(if other { 2 } else { 1 }, format!("This is the first email from anyone at {from_domain}")));
+            f.push(found(if other { 2 } else { 1 }, format!("{FIRST_CONTACT}anyone at {from_domain}")));
         } else {
-            f.push(found(1, format!("This is the first email from {from}")));
+            f.push(found(1, format!("{FIRST_CONTACT}{from}")));
         }
     }
 

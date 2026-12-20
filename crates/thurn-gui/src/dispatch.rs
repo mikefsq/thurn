@@ -78,7 +78,7 @@ impl Gui {
             self.refresh_calendar_if_due();
         }
         if !self.send_queue.pending.borrow().is_empty() {
-            self.flush_sends(false);
+            self.flush_sends(std::time::Instant::now());
         }
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(6) && let Ok(ev) = self.rx.try_recv() {

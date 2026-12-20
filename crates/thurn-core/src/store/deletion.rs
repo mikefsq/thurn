@@ -153,6 +153,7 @@ pub(crate) fn remove(
     updated: &str,
     local: bool,
     purge: bool,
+    reviewed: Option<(i64, i64)>,
 ) -> Result<Option<&'static str>> {
     if purge {
         managed(paths, key)?;
@@ -162,6 +163,9 @@ pub(crate) fn remove(
     let _location = rename::location_lock(paths, true)?;
     let _account = lock_account(&paths.data_dir, key)?.context("Maildir is being indexed.")?;
     let _outbox = store.lock_outbox_for_removal(paths, key)?;
+    if let Some(counts) = reviewed {
+        ensure!(store.outbox_counts(key)? == counts, "The outbox changed. Review the account before removing it.");
+    }
     let file = accounts::ConfigEdit::lock(&paths.config_file)?;
     let id = Uuid::new_v4();
     let plan = Plan {

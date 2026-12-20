@@ -21,7 +21,23 @@ fn when(inv: &Invite) -> String {
             let last = e.date().yesterday().unwrap_or(s.date());
             if last > s.date() { format!("{} – {}", s.strftime("%a %-d %b"), last.strftime("%a %-d %b %Y")) } else { s.strftime("%a %-d %b %Y, all day").to_string() }
         }
-        (Some(s), Some(e)) => format!("{} {}–{}", s.strftime("%a %-d %b %Y"), s.strftime("%H:%M"), e.strftime("%H:%M")),
+        (Some(s), _) if inv.all_day => s.strftime("%a %-d %b %Y, all day").to_string(),
+        (Some(s), end) => {
+            let start = s.in_zone(cal::Tz::LOCAL);
+            let mut text = start.strftime("%a %-d %b %Y %H:%M").to_string();
+            if let Some(end) = end {
+                let end = end.in_zone(cal::Tz::LOCAL);
+                let format = if end.date() == start.date() { "–%H:%M" } else { " – %a %-d %b %Y %H:%M" };
+                if start.strftime("%Z").to_string() != end.strftime("%Z").to_string() {
+                    text.push_str(&start.strftime(" %Z").to_string());
+                }
+                text.push_str(&end.strftime(format).to_string());
+                text.push_str(&end.strftime(" %Z").to_string());
+            } else {
+                text.push_str(&start.strftime(" %Z").to_string());
+            }
+            text
+        }
         _ => String::new(),
     }
 }
@@ -70,6 +86,14 @@ impl Controls {
         Self { head, row, which, primary, secondary, comment, note, choices, request: RefCell::default(), changed: RefCell::default() }
     }
 
+    fn lookup_failed(&self, error: &dyn std::fmt::Display, retry: impl Fn() + 'static) {
+        self.note.set_text(&format!("Couldn’t check calendars. {error}"));
+        self.note.set_visible(true);
+        self.row.set_visible(true);
+        self.primary.show("Check Again");
+        self.primary.bind(move |_| retry());
+    }
+
     fn clear(&self) {
         self.request.take();
         if let Some(id) = self.changed.take() { self.which.disconnect(id); }
@@ -113,6 +137,15 @@ impl Gui {
         p.invite.set_visible(true);
     }
 
+    fn invitation_details(&self, inv: &Invite, account: &str) -> String {
+        let mut details = when(inv);
+        if !account.is_empty() {
+            if !details.is_empty() { details.push_str(" · "); }
+            details.push_str(&self.account_label(account));
+        }
+        details
+    }
+
     fn show_invitation(self: &Rc<Self>, controls: &Rc<Controls>, account: &str, raw: &[u8], preview: invite::InvitationPreview, selected: Option<i64>) {
         controls.clear();
         let head = &controls.head;
@@ -121,7 +154,7 @@ impl Gui {
         let inv = match preview {
             invite::InvitationPreview::Complete(inv) => inv,
             invite::InvitationPreview::Incomplete(inv) => {
-                let mut details = vec![inv.summary.clone(), when(&inv)];
+                let mut details = vec![inv.summary.clone(), self.invitation_details(&inv, account)];
                 if inv.recurring { details.push("Repeating event".into()); }
                 if let Some(org) = &inv.organizer { details.push(format!("Organizer: {}", org.addr())); }
                 if !inv.location.is_empty() { details.push(inv.location); }
@@ -132,14 +165,22 @@ impl Gui {
                 return;
             }
         };
+        let details = self.invitation_details(&inv, account);
         // External messages lack a receiving account. Wait for the user to choose one before
         // matching identities.
         if account.is_empty() {
-            head.set_markup(&format!("<b>{}</b> — this message is not in one of your accounts. Choose the account that received it:", glib::markup_escape_text(&inv.summary)));
+            head.set_text(&format!("{}  {details}", inv.summary));
+            note.set_visible(true);
+            let cfg = self.cfg();
+            if cfg.mail_accounts().next().is_none() {
+                note.set_text("Add a mail account in Account Settings to handle this invitation.");
+                return;
+            }
+            note.set_text("Choose the account that received this message.");
             b.set_visible(true);
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let row = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).min_children_per_line(1).build();
             let raw: Rc<[u8]> = raw.into();
-            for a in &self.cfg().accounts {
+            for a in cfg.mail_accounts() {
                 let button = gtk::Button::with_label(&self.account_label(&a.name));
                 let (gui, bar, name, raw) = (Rc::downgrade(self), Rc::downgrade(controls), a.name.clone(), raw.clone());
                 let inv = inv.clone();
@@ -163,14 +204,25 @@ impl Gui {
         }
         let matches = match invite::existing(&self.cfg(), &self.store, account, &inv.uid) {
             Ok(list) => list,
-            Err(e) => { head.set_text(&format!("Calendar lookup failed: {e}")); return; }
+            Err(e) => {
+                head.set_text(&format!("{} · {details}", inv.summary));
+                let (gui, bar) = (Rc::downgrade(self), Rc::downgrade(controls));
+                let (account, raw) = (account.to_owned(), raw.to_vec());
+                controls.lookup_failed(&e, move || {
+                    if let (Some(gui), Some(bar)) = (gui.upgrade(), bar.upgrade()) {
+                        gui.show_invitation(&bar, &account, &raw, invite::InvitationPreview::Complete(inv.clone()), None);
+                    }
+                });
+                return;
+            }
         };
         if matches.len() > 1 && selected.is_none() {
-            head.set_text("Choose the calendar for this invitation.");
+            head.set_text(&format!("{} · {details}\nChoose the calendar for this invitation.", inv.summary));
             b.set_visible(true);
             let raw: Rc<[u8]> = raw.into();
             for (_, cal) in &matches {
-                let button = gtk::Button::with_label(&format!("{} ({})", cal.name, cal.url));
+                let button = gtk::Button::with_label(&format!("{} ({})", cal.name, self.account_label(&cal.account)));
+                button.set_tooltip_text(Some(&cal.url));
                 let (gui, bar, account, raw, id) = (Rc::downgrade(self), Rc::downgrade(controls), account.to_owned(), raw.clone(), cal.id);
                 let inv = inv.clone();
                 button.connect_clicked(move |_| {
@@ -189,6 +241,7 @@ impl Gui {
             head.set_text(message);
             return;
         }
+        let details = glib::markup_escape_text(&details);
         let what = glib::markup_escape_text(&inv.summary);
         let org = inv.organizer.as_ref().map(|o| o.name.clone().unwrap_or(o.email.clone())).unwrap_or_default();
         let comment = inv.ical.children_named("VEVENT").next().map(|e| e.text("COMMENT")).unwrap_or_default();
@@ -196,7 +249,7 @@ impl Gui {
         match inv.method.as_str() {
             "COUNTER" => {
                 let who = invite::proposer(&inv).map(|(p, _)| p.name.clone().unwrap_or(p.email)).unwrap_or_default();
-                head.set_markup(&format!("<b>{}</b> proposes a new time for <b>{what}</b>: {}{said}", glib::markup_escape_text(&who), when(&inv)));
+                head.set_markup(&format!("<b>{}</b> proposes a new time for <b>{what}</b>: {}{said}", glib::markup_escape_text(&who), details));
                 match &existing {
                     Some((o, c)) if inv.check_change(&self.cfg(), o).is_err() => {
                         let reason = inv.check_change(&self.cfg(), o).err().map(|e| e.to_string()).unwrap_or_default();
@@ -231,15 +284,15 @@ impl Gui {
                 }
             }
             "DECLINECOUNTER" => {
-                head.set_markup(&format!("<b>{}</b> keeps the time of <b>{what}</b> ({}){said}", glib::markup_escape_text(&org), when(&inv)));
+                head.set_markup(&format!("<b>{}</b> keeps the time of <b>{what}</b> ({}){said}", glib::markup_escape_text(&org), details));
                 note.set_text("Your proposed time was declined. Nothing to do.");
             }
             "REPLY" | "CANCEL" => {
                 let cancel = inv.method == "CANCEL";
                 if cancel {
-                    head.set_markup(&format!("Cancellation request for <b>{what}</b> ({})", when(&inv)));
+                    head.set_markup(&format!("Cancellation request for <b>{what}</b> ({})", details));
                 } else {
-                    head.set_markup(&format!("Response to <b>{what}</b>{said}"));
+                    head.set_markup(&format!("Response to <b>{what}</b> · {details}{said}"));
                 }
                 match existing {
                     None => note.set_text("Event not found in your calendars."),
@@ -251,7 +304,7 @@ impl Gui {
                             } else {
                                 let who: Vec<_> = inv.attendees.iter().filter(|a| inv.sender.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&a.email)))
                                     .map(|a| format!("{} {}", a.name.as_ref().unwrap_or(&a.email), a.status())).collect();
-                                head.set_markup(&format!("<b>{}</b> — your invitation <b>{what}</b>{said}", glib::markup_escape_text(&who.join(", "))));
+                                head.set_markup(&format!("<b>{}</b> — your invitation <b>{what}</b> · {details}{said}", glib::markup_escape_text(&who.join(", "))));
                                 controls.primary.show("Update Event");
                             }
                             note.set_text(&format!("In {}. Nothing is sent.", c.name));
@@ -299,7 +352,7 @@ impl Gui {
         let kind = if inv.method == "REQUEST" { "Invitation" } else { "Event" };
         let what = glib::markup_escape_text(&inv.summary);
         let place = if inv.location.is_empty() { String::new() } else { format!(" · {}", glib::markup_escape_text(&inv.location)) };
-        bar.head.set_markup(&format!("{kind}{from}: <b>{what}</b> — {}{place}{}", when(inv), if inv.recurring { " (repeats)" } else { "" }));
+        bar.head.set_markup(&format!("{kind}{from}: <b>{what}</b> — {}{place}{}", glib::markup_escape_text(&self.invitation_details(inv, &request.account)), if inv.recurring { " (repeats)" } else { "" }));
         let targets = match invite::destinations(&self.cfg(), &self.store, &request.account, &inv.uid) {
             Ok(list) if list.is_empty() => {
                 bar.note.set_text("Turn on calendars (Account Settings → Calendar) to add it.");
@@ -307,7 +360,16 @@ impl Gui {
                 return;
             }
             Ok(list) => list,
-            Err(e) => { bar.head.set_text(&format!("Calendar lookup failed: {e}")); return; }
+            Err(e) => {
+                let (gui, weak) = (Rc::downgrade(self), Rc::downgrade(bar));
+                bar.lookup_failed(&e, move || {
+                    if let (Some(gui), Some(bar)) = (gui.upgrade(), weak.upgrade()) {
+                        bar.clear();
+                        gui.show_request(&bar, request.clone());
+                    }
+                });
+                return;
+            }
         };
         let names: Vec<String> = targets.iter().map(|(c, _)| format!("{} ({})", c.name, self.account_label(&c.account))).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();

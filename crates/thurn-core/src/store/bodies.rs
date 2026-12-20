@@ -213,6 +213,9 @@ impl Store {
         )?.exists([id])?) {
             index_headers(&self.db, id, &names, changed)?;
         }
+        self.db.prepare_cached("INSERT INTO message_snippets(message,excerpt) VALUES (?1,?2)
+            ON CONFLICT(message) DO UPDATE SET excerpt=excluded.excerpt WHERE excerpt != excluded.excerpt")?
+            .execute(params![id, thurn_render::preview_excerpt(&body)])?;
         self.db.prepare_cached("INSERT OR REPLACE INTO fts_body(rowid, body) VALUES (?1, ?2)")?
             .execute(params![id, body])?;
         Ok(())

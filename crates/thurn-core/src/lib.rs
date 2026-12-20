@@ -57,6 +57,7 @@ mod platform;
 pub mod rules;
 pub mod search;
 pub mod secrets;
+pub mod sharing;
 pub mod send;
 pub mod store;
 pub mod sync;

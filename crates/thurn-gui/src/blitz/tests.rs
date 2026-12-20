@@ -95,8 +95,12 @@ fn live_reader_switch() -> anyhow::Result<()> {
     wait(|| ready(p) && p.html_btn.is_active() && g.html.pane.selection.borrow().is_none());
     g.html.pane.edit("selection.select-all");
     wait(|| g.html.pane.selection.borrow().as_ref().is_some_and(|s| s.contains("Alpha")));
+    assert!(g.html.pane.selection.borrow().as_ref().unwrap().starts_with("Alpha\nLine\nLine"));
     p.original_btn.emit_clicked();
     wait(|| ready(p) && p.original_btn.is_active() && g.html.pane.selection.borrow().is_none());
+    g.html.pane.edit("selection.select-all");
+    wait(|| g.html.pane.selection.borrow().is_some());
+    assert!(g.html.pane.selection.borrow().as_ref().unwrap().starts_with("Alpha\nLine\nLine"));
     // Both readers adapt their existing Original document in place. The
     // sender override has its own lifetime, independent of other windows.
     w.pane().p.original_btn.emit_clicked();
@@ -150,6 +154,7 @@ fn live_reader_switch() -> anyhow::Result<()> {
         wait(|| inspect().is_some_and(|pop| pop.is_visible()));
         let pop = inspect().unwrap();
         let first = pop.child().unwrap().first_child();
+        assert_eq!(first.as_ref().unwrap().downcast_ref::<gtk::Label>().unwrap().text(), "other.example");
         assert!(
             std::iter::successors(first, |w| w.next_sibling()).any(|w| w
                 .downcast_ref::<gtk::Label>()
@@ -164,6 +169,15 @@ fn live_reader_switch() -> anyhow::Result<()> {
         assert_eq!(h.pane.selection.borrow().as_deref(), Some("Plain literal\n\nNext"));
     }
     both.window.close();
+    g.find_open();
+    p.find_entry.set_text("literal");
+    wait(|| p.find_note.text() == "1 found");
+    p.html_btn.emit_clicked();
+    wait(|| p.find_note.text() == "not found");
+    p.text_btn.emit_clicked();
+    wait(|| p.find_note.text() == "1 found");
+    p.find_entry.set_text("");
+    p.find_bar.set_visible(false);
     p.html_btn.emit_clicked();
     wait(|| ready(p) && p.html_btn.is_active() && g.html.pane.selection.borrow().is_none());
     for (id, expected) in [(102, "Sender fallback"), (103, "Worker fallback")] {
@@ -194,6 +208,10 @@ fn offline_worker() -> anyhow::Result<()> {
         <p>Offline check</p><img src="{url}"><iframe src="{url}"></iframe>
         <a href="{url}">Inspect only</a><script>fetch("{url}")</script>"#
     );
+    // The earlier GTK test can still own the process-wide default context.
+    let quote = glib::MainContext::new().block_on(clean_quote(html.clone())).unwrap();
+    assert!(quote.contains("Offline check") && quote.contains("Inspect only"));
+    assert!(!quote.contains("<img") && !quote.contains("fetch(") && !quote.contains("background-image"));
     let area = Area { width: 480, height: 200, x: 0, y: 0, scale: 1, zoom: 1. };
     for page in [
         Input::html(html.clone(), true, vec![]),

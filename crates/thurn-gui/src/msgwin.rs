@@ -35,7 +35,16 @@ impl MessageWindow {
         Self::open_with(gui, row, false, false);
     }
 
-    fn open_with(gui: &Rc<Gui>, row: Row, conversation: bool, follow_selection: bool) {
+    pub fn open_files(gui: &Rc<Gui>, row: Row) {
+        let w = Self::open_with(gui, row, false, false);
+        let bar = &w.preview.attach_bar.bar;
+        if bar.get_visible() { bar.set_expanded(true); }
+        bar.connect_visible_notify(|bar| {
+            if bar.get_visible() { bar.set_expanded(true); }
+        });
+    }
+
+    fn open_with(gui: &Rc<Gui>, row: Row, conversation: bool, follow_selection: bool) -> Rc<Self> {
         let window = gtk::Window::builder().title(&row.subject).default_width(900).default_height(800).build();
         window.set_application(gui.window.application().as_ref());
         let preview = preview::Preview::standalone();
@@ -75,9 +84,32 @@ impl MessageWindow {
             original: Cell::new(gui.default_view().choice().1),
             conversation,
         });
+        w.install_actions(gui);
         if w.row.id >= 0 {
-            w.install_actions(gui);
+            // With no reading pane, explicit activation is the first time
+            // this message is displayed. Loading and error pages don't count.
+            if follow_selection && !gui.preview.root.get_visible() && w.row.flags & thurn_core::store::SEEN == 0 {
+                w.preview.arm_read.set(true);
+                let (weak, owner) = (Rc::downgrade(&w), Rc::downgrade(gui));
+                w.preview.content.connect_map(move |_| {
+                    let Some(g) = owner.upgrade() else { return };
+                    let (weak, owner) = (weak.clone(), owner.clone());
+                    glib::timeout_add_local_once(g.cfg().view.mark_read_delay(), move || {
+                        let (Some(w), Some(g)) = (weak.upgrade(), owner.upgrade()) else { return };
+                        if w.preview.content.is_mapped() && w.preview.arm_read.replace(false)
+                            && let Ok(Some(row)) = g.store.row(w.id())
+                            && row.folder_id == w.row.folder_id && row.message_id == w.row.message_id
+                        {
+                            g.set_flags(vec![row], thurn_core::store::SEEN, true);
+                        }
+                    });
+                });
+            }
         }
+        let (reader, owner) = (Rc::downgrade(&w), Rc::downgrade(gui));
+        w.preview.retry.connect_clicked(move |_| {
+            if let (Some(w), Some(g)) = (reader.upgrade(), owner.upgrade()) { w.render(&g); }
+        });
         for (btn, choice, original) in [
             (&w.preview.text_btn, thurn_render::Choice::Text, false),
             (&w.preview.html_btn, thurn_render::Choice::Html, false),
@@ -97,7 +129,7 @@ impl MessageWindow {
         window.connect_is_active_notify(move |win| {
             if follow_selection && win.is_active()
                 && let (Some(w), Some(g)) = (ww.upgrade(), g.upgrade())
-                && g.list.selected().is_none_or(|r| r.id != w.row.id)
+                && w.row.id >= 0 && g.list.selected().is_none_or(|r| r.id != w.row.id)
             {
                 g.list.go_to(w.row.id);
             }
@@ -132,6 +164,7 @@ impl MessageWindow {
             glib::Propagation::Proceed
         });
         w.window.present();
+        w
     }
 
     pub fn body_ready(self: &Rc<Self>, gui: &Gui, id: i64) {
@@ -162,6 +195,7 @@ impl MessageWindow {
 
         let group = gio::SimpleActionGroup::new();
         for name in gui.window.list_actions() {
+            if self.row.id < 0 && !matches!(name.as_str(), "headers" | "source" | "print" | "export-pdf" | "save-messages" | "save-attachments") { continue; }
             let Some(main) = gui.window.lookup_action(&name) else { continue };
             let message_action = name.starts_with("tag-") || matches!(name.as_str(),
                 "reply" | "reply-all" | "reply-list" | "forward" | "browser" | "archive" | "delete" | "junk" |
@@ -179,11 +213,11 @@ impl MessageWindow {
             action.connect_activate(move |_, arg| {
                 let (Some(w), Some(g)) = (window.upgrade(), gui.upgrade()) else { return };
                 if name == "rule-from-message" { return g.rule_from_message(&w.row); }
-                let row = match g.store.row(w.id()) {
+                let row = if w.id() < 0 { w.row.clone() } else { match g.store.row(w.id()) {
                     Ok(Some(row)) => row,
                     Ok(None) => { w.window.close(); return; }
                     Err(e) => { g.set_status(&format!("Could not read the message: {e}"), true); return; }
-                };
+                }};
                 if row.folder_id != w.row.folder_id || row.message_id != w.row.message_id {
                     w.window.close();
                     return;
@@ -200,6 +234,20 @@ impl MessageWindow {
                     "toggle-flag" => {
                         let on = row.flags & thurn_core::store::FLAGGED == 0;
                         g.set_flags(vec![row], thurn_core::store::FLAGGED, on);
+                    }
+                    "forward-attached" => g.prepare_composition("forward-attached", row),
+                    "edit-new" => g.prepare_composition("edit", row),
+                    "send-again" => g.prepare_composition("send-again", row),
+                    "headers" | "source" => g.window_source(&w.window, row, name == "headers"),
+                    "save-attachments" => g.save_attachments_for(&w.window, row.id),
+                    "print" | "export-pdf" | "save-messages" => {
+                        use crate::message_ops::Output;
+                        let output = match name.as_str() {
+                            "print" => Output::Print,
+                            "export-pdf" => Output::Pdf,
+                            _ => Output::Eml,
+                        };
+                        g.output_messages(&w.window, vec![row.id], row.subject, output);
                     }
                     "browser" => g.view_row_in_browser(&row),
                     "archive" => g.act_rows(vec![row], Target::Archive),

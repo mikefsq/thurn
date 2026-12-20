@@ -7,14 +7,115 @@ pub fn parse_ical(text: &str) -> Option<Component> {
     Some(c)
 }
 
+/// The selected destination and exact UID versions reviewed before import.
+/// Recurrences count once, including their detached instances.
+pub struct ImportPlan {
+    calendar: Calendar,
+    root: Component,
+    expected: ImportVersions,
+    pub skipped: Vec<String>,
+    pub replacements: Vec<String>,
+}
+
+pub(crate) type ImportVersions = std::collections::HashMap<String, Option<(String, String)>>;
+
+impl ImportPlan {
+    pub fn new_count(&self) -> usize { self.expected.len() - self.replacements.len() }
+
+    pub async fn apply(self, cfg: &Config, paths: &Paths) -> Result<usize> {
+        let cal = &self.calendar;
+        let store = Store::open_reader(paths)?;
+        anyhow::ensure!(visible_calendars(&store, cfg)?.iter().any(|c| c.id == cal.id && !c.readonly &&
+            c.account == cal.account && c.url == cal.url), "Calendar changed. Review the import again.");
+        drop(store);
+        import_root(cfg, paths, cal, self.root, Some(&self.expected)).await
+    }
+}
+
+pub(crate) fn check_import(expected: Option<&ImportVersions>, uid: &str, old: Option<&Object>) -> Result<()> {
+    if let Some(expected) = expected {
+        let version = old.map(|o| (o.url.clone(), o.etag.clone()));
+        anyhow::ensure!(expected.get(uid) == Some(&version), "Calendar item changed. Review the import again.");
+    }
+    Ok(())
+}
+
+pub fn review_import(store: &Store, cal: &Calendar, mut root: Component) -> Result<ImportPlan> {
+    anyhow::ensure!(!cal.readonly && root.name == "VCALENDAR", "Choose a writable calendar and an iCalendar file.");
+    let mut groups = std::collections::BTreeMap::<String, Vec<Component>>::new();
+    let mut keep = Vec::new();
+    for mut item in root.children.drain(..) {
+        if !matches!(item.name.as_str(), "VEVENT" | "VTODO") {
+            if item.name == "VTIMEZONE" { keep.push(item); }
+            continue;
+        }
+        let mut uid = item.text("UID");
+        if uid.is_empty() {
+            uid = crate::ids::new_uid();
+            item.set_text("UID", &uid);
+        }
+        groups.entry(uid).or_default().push(item);
+    }
+    let mut expected = ImportVersions::new();
+    let mut skipped = Vec::new();
+    let mut replacements = Vec::new();
+    for (uid, items) in groups {
+        let task = items[0].name == "VTODO";
+        let title_of = |item: &Component| {
+            let title = item.text("SUMMARY");
+            if title.trim().is_empty() { "Untitled item".into() } else { title.split_whitespace().collect::<Vec<_>>().join(" ") }
+        };
+        let title = title_of(items.iter().find(|e| e.get("RECURRENCE-ID").is_none()).unwrap_or(&items[0]));
+        let found = if cal.is_local() {
+            let url = format!("{}/{}.ics", cal.url, crate::store::digest(uid.as_bytes()));
+            store.calendar_matches(cal.id, &Lookup::Url(&url))?
+        } else {
+            store.calendar_matches(cal.id, &Lookup::Uid(&uid))?
+        };
+        let mut instances = std::collections::HashSet::new();
+        let reason = if task && !cal.is_local() {
+            Some("tasks import locally only")
+        } else if items.iter().any(|e| e.name != items[0].name || !instances.insert(e.get("RECURRENCE-ID").map(|p| p.value.as_str())))
+            || found.len() > 1 || found.first().is_some_and(|o| o.ical.children_named(&items[0].name).next().is_none()) {
+            Some("conflicting IDs")
+        } else if !task && items.iter().any(|e| e.get("DTSTART").and_then(when_of).is_none()) {
+            Some("missing or invalid start")
+        } else if !instances.contains(&None) {
+            Some("missing series master")
+        } else if crate::graph_calendar::is_graph(cal) && found.first().is_some_and(crate::graph_calendar::exchange_meeting) {
+            Some("managed by Microsoft 365")
+        } else { None };
+        if let Some(reason) = reason {
+            skipped.push(format!("{title} — {reason}"));
+            continue;
+        }
+        let version = found.into_iter().next().map(|o| {
+            let old = o.ical.children_named(&items[0].name).find(|e| e.get("RECURRENCE-ID").is_none()).map(title_of);
+            replacements.push(match old {
+                Some(name) if name != title => format!("{name} → {title}"),
+                _ => title,
+            });
+            (o.url, o.etag)
+        });
+        expected.insert(uid, version);
+        keep.extend(items);
+    }
+    root.children = keep;
+    Ok(ImportPlan { calendar: cal.clone(), root, expected, skipped, replacements })
+}
+
 /// Import events from an .ics file, updating existing copies. Return the number imported.
 pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str) -> Result<usize> {
+    let root = parse_ical(text).context("that isn't an iCalendar file")?;
+    import_root(cfg, paths, cal, root, None).await
+}
+
+async fn import_root(cfg: &Config, paths: &Paths, cal: &Calendar, mut root: Component, expected: Option<&ImportVersions>) -> Result<usize> {
     if cal.readonly {
         bail!("{} is read only", cal.name);
     }
     let acct = cfg.pim_account(&cal.account)?;
-    let mut root = parse_ical(text).context("that isn't an iCalendar file")?;
-    if cal.is_local() { return local_pim::import_calendar(paths, cal, root); }
+    if cal.is_local() { return local_pim::import_calendar(paths, cal, root, expected); }
     let mut n = 0;
     for uid in import_uids(&mut root) {
         let mut one = Component::calendar();
@@ -22,6 +123,7 @@ pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str)
         one.children.extend(root.children_named("VEVENT").filter(|e| e.text("UID") == uid).cloned());
         let store = Store::open(paths)?;
         let matches = store.calendar_matches(cal.id, &Lookup::Uid(&uid))?;
+        check_import(expected, &uid, matches.first())?;
         let mut existing = matches.iter();
         if let Some(o) = existing.next() {
             anyhow::ensure!(existing.next().is_none(), "Multiple events share this UID in the selected calendar");

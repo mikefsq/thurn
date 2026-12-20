@@ -6,7 +6,7 @@ use super::*;
 /// The first supported database format. Only empty databases start at version zero.
 pub(super) const SCHEMA_VERSION: i64 = 7;
 // Bump for additive changes to the schema or data migrations within this version.
-pub(super) const SCHEMA_REVISION: i64 = 2;
+pub(super) const SCHEMA_REVISION: i64 = 3;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -252,6 +252,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5 (
     content = '', contentless_delete = 1,
     tokenize = 'unicode61 remove_diacritics 2'
 );
+CREATE TABLE IF NOT EXISTS message_snippets (
+    message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    excerpt TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS snippet_evicted AFTER UPDATE OF body_state,file ON messages
+WHEN new.body_state NOT IN (1,3) OR new.file IS NULL BEGIN
+    DELETE FROM message_snippets WHERE message=old.id;
+END;
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_body USING fts5 (
     body, content = '', contentless_delete = 1,
     tokenize = 'unicode61 remove_diacritics 2'

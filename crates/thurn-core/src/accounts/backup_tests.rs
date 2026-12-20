@@ -21,7 +21,7 @@ fn restore_skips_tokens_the_backup_has_no_account_for() {
         config,
         tokens: BTreeMap::from([("home".into(), TEST_TOKEN.into()), ("old".into(), "stale".into()), ("../escape".into(), "x".into())]),
         secrets: BTreeMap::new(),
-        scoped_contacts: Vec::new(),
+        scoped_contacts: Vec::new(), sharing: None, storage_keys: BTreeMap::new(),
     };
     let (_, warnings) = restore_bundle(&p, bundle, true).unwrap();
     assert_eq!(warnings.iter().filter(|w| w.starts_with("Skipped the sign-in token")).count(), 2, "{warnings:?}");
@@ -47,7 +47,7 @@ fn restore_validates_the_bundle_before_replacing_live_files() {
         config: format!("# restored\n{original}"),
         tokens: BTreeMap::from([("home".into(), TEST_TOKEN.into())]),
         secrets: BTreeMap::new(),
-        scoped_contacts: Vec::new(),
+        scoped_contacts: Vec::new(), sharing: None, storage_keys: BTreeMap::new(),
     };
     let mut invalid = bundle();
     invalid.version = 3;
@@ -126,4 +126,46 @@ fn export_import_roundtrip() {
         assert!(Config::load(&q.config_file).unwrap().searches.is_empty());
     }
     assert!(q.config_file.with_extension("toml.bak").exists());
+}
+
+#[test]
+fn storage_backup_rebinds_only_opted_in_keys_and_preserves_rules() -> Result<()> {
+    use crate::sharing::{Accounts, Settings, Mode, Rule};
+    let source = tmp("storage-export");
+    let target = tmp("storage-import");
+    let spec = Spec { name: "Sender".into(), email: "user@example.org".into(), imap_host: "mail.example.org".into(),
+        password_cmd: Some("example".into()), ..Default::default() };
+    let mail = add(&source.config_file, &spec)?.accounts[0].name.clone();
+    std::fs::create_dir_all(&source.data_dir)?;
+    let s = Settings { name: "Files".into(), enabled: true, bucket: "private".into(), access_key: "example".into(), ..Default::default() };
+    let secret = "private-storage-credential";
+    Accounts::save(&source, s.clone(), secret)?;
+    let rule = Rule { storage: s.id.clone(), mode: Mode::Ask, days: 3, threshold_mb: 12, allow_switch: true };
+    Accounts::set_rule(&source, &mail, rule.clone())?;
+    let file = source.data_dir.join("bundle.age");
+    assert_eq!(export(&source, &file, "example")?, 0);
+    let snapshot = prepare_import(&file, "example")?;
+    assert_eq!(snapshot.account_count(), 2);
+    assert!(snapshot.summary().contains("0 secret keys"));
+    assert!(!target.config_file.exists());
+    // A file replacement after review cannot switch the credentials being restored.
+    assert_eq!(export_with_storage(&source, &file, "example", true)?, 1);
+    let (_, notes) = snapshot.install(&target, false)?;
+    assert!(notes.iter().any(|n| n.contains("Files")));
+    assert_eq!(Accounts::load(&target)?.rule(&mail), rule);
+    assert!(s.secret(&target).is_err());
+    let previous = std::fs::read(Settings::file(&target))?;
+    crate::secrets::fail_next_write();
+    assert!(import(&target, &file, "example", true).is_err());
+    assert_eq!(std::fs::read(Settings::file(&target))?, previous);
+    let (_, notes) = import(&target, &file, "example", true)?;
+    assert!(notes.is_empty());
+    assert_eq!(&**s.secret(&target)?, secret);
+    assert!(!String::from_utf8(previous)?.contains(secret));
+    assert_ne!(s.key(&source), s.key(&target));
+    let legacy = Bundle { version: 2, config: std::fs::read_to_string(&source.config_file)?, tokens: BTreeMap::new(),
+        scoped_contacts: vec![], secrets: BTreeMap::new(), sharing: None, storage_keys: BTreeMap::new() };
+    restore_bundle(&target, legacy, true)?;
+    assert_eq!(Accounts::load(&target)?.rule(&mail), rule);
+    Ok(())
 }

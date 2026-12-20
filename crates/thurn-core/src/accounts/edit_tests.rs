@@ -340,7 +340,22 @@ fn saved_searches() {
     let c = add_search(&f, "Boss, unread", "from:boss is:unread newer:7d").unwrap();
     assert_eq!((c.searches.len(), c.searches[0].query.as_str()), (1, "from:boss is:unread newer:7d"), "same name: replaced");
     assert!(std::fs::read_to_string(&f).unwrap().starts_with("# mine"), "comments kept");
-    assert!(remove_search(&f, "Boss, unread").unwrap().searches.is_empty());
+    assert_eq!(edit_search_folder(&f, None, Some("Work")).unwrap().search_folders, ["Work"]);
+    assert!(edit_search_folder(&f, None, Some("Work")).is_err());
+    assert!(save_search(&f, None, "Boss, unread", "is:read", None).is_err());
+    save_search(&f, Some("Boss, unread"), "Review", "from:boss", Some("Work")).unwrap();
+    assert!(move_search(&f, "Missing", Some("Work")).is_err());
+    assert!(move_search(&f, "Review", Some("Missing")).is_err());
+    assert!(move_search(&f, "Review", None).unwrap().searches[0].folder.is_none());
+    let c = move_search(&f, "Review", Some("Work")).unwrap();
+    assert_eq!(c.searches[0].query, "from:boss");
+    let c = edit_search_folder(&f, Some("Work"), Some("Business")).unwrap();
+    assert_eq!(c.searches[0].folder.as_deref(), Some("Business"));
+    assert!(save_search(&f, None, "Bank", "from:bank", Some("Work")).is_err());
+    let c = edit_search_folder(&f, Some("Business"), None).unwrap();
+    assert!(c.search_folders.is_empty() && c.searches[0].folder.is_none());
+    assert_eq!(c.searches[0].query, "from:boss");
+    assert!(remove_search(&f, "Review").unwrap().searches.is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 

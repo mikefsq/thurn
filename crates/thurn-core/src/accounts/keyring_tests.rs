@@ -94,7 +94,7 @@ fn failed_secret_writes_never_publish_credentials_or_change_auth() -> Result<()>
     crate::secrets::fail_next_write();
     assert!(add_dav(&p.config_file, &dav).is_err());
     let bundle = Bundle { version: 1, config: legacy_account(&spec),
-        secrets: BTreeMap::new(), tokens: BTreeMap::new(), scoped_contacts: vec![] };
+        secrets: BTreeMap::new(), tokens: BTreeMap::new(), scoped_contacts: vec![], sharing: None, storage_keys: BTreeMap::new() };
     crate::secrets::fail_next_write();
     assert!(restore_bundle(&p, bundle, true).is_err());
     assert!(!p.config_file.with_extension("toml.bak").exists());

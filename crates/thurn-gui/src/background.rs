@@ -138,6 +138,11 @@ impl Gui {
             let Some(g) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if !g.send_queue.pending.borrow().is_empty() {
+                if !g.background_enabled() { g.request_quit(); return glib::Propagation::Stop; }
+                g.set_status("Wait for pending sends or undo them before hiding Mail.", false);
+                return glib::Propagation::Stop;
+            }
             if g.background_enabled()
                 || window
                     .application()
@@ -193,6 +198,19 @@ impl Gui {
             );
             return;
         }
+        let calendar = self.windows.calendar.borrow().clone();
+        if let Some(calendar) = calendar.filter(|c| c.has_event_edits()) {
+            calendar.window.present();
+            let weak = self.weak.clone();
+            calendar.leave_editor(move |_| if let Some(g) = weak.upgrade() { g.request_quit(); });
+            return;
+        }
+        let settings = self.windows.settings.borrow().clone();
+        if let Some(s) = settings.filter(|s| s.dirty()) {
+            let weak = self.weak.clone();
+            s.leave(move |_| if let Some(g) = weak.upgrade() { g.request_quit(); });
+            return;
+        }
         let book = self.windows.address_book.borrow().clone();
         if let Some(book) = book.filter(|b| b.dirty()) {
             book.window.present();
@@ -203,7 +221,12 @@ impl Gui {
             });
             return;
         }
-        self.flush_sends(true);
+        if !self.send_queue.pending.borrow().is_empty() {
+            self.window.present();
+            self.send_queue.quit_after_compose.set(true);
+            self.set_status("Thurn will quit after sending. Undo Send keeps it open.", false);
+            return;
+        }
         if self.send_queue.composers.borrow().iter().any(|c| c.busy()) {
             self.send_queue.quit_after_compose.set(true);
             self.set_status("Waiting for the compose operation to finish…", false);

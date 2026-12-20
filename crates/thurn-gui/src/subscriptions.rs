@@ -3,12 +3,12 @@ use super::*;
 impl Gui {
     /// Edit server subscriptions used by the subscribed-folders view and sync.
     pub(crate) fn subscriptions_dialog(self: &Rc<Self>) {
-        let account = match self.command_folder() {
-            Some(f) => f.account,
-            None => match self.folders.selected().and_then(|n| n.key.first().cloned()) {
-                Some(a) => a,
-                None => return self.set_status("choose an account (or one of its folders) first", false),
-            },
+        self.subscriptions_for(self.folders.selected().as_ref());
+    }
+
+    pub(super) fn subscriptions_for(self: &Rc<Self>, node: Option<&thurn_core::folder_tree::Node>) {
+        let Some(account) = node.and_then(|n| n.key.first()).filter(|k| !k.is_empty()).cloned() else {
+            return self.set_status("Choose an account or one of its folders first", false);
         };
         let Ok(acct) = self.cfg().account(&account).cloned() else { return };
         let dlg = gtk::Window::builder()

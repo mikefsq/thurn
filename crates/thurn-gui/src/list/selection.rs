@@ -29,6 +29,62 @@ impl MessageList {
 }
 
 impl MessageList {
+    /// Distinct messages and, when known, the count after including replies.
+    pub(crate) fn selection_scope(&self) -> (usize, Option<usize>) {
+        let set = self.selection.selection();
+        let n = set.size() as usize;
+        if n == 0 { return (0, Some(0)); }
+        let model = self.lines();
+        if n == 1 {
+            let total = model.item(set.minimum()).and_then(|o| item_of(&o)).map(|item| {
+                if item.depth == 0 { item.count } else { self.thread_summary(item.row.id).map_or(1, |s| s.1) }
+            });
+            return (1, total);
+        }
+        if let Some(p) = model.paged().as_ref() {
+            let count = p.selection_count(&set);
+            let total = if n == p.len() { Some(p.index.messages) }
+                else if p.index.roots == p.index.messages { Some(count) } else { None };
+            return (count, total);
+        }
+        if model.kids().is_empty() { return (n, Some(n)); }
+        let lines = model.lines();
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        let mut pos = 0;
+        while pos < lines.len() {
+            let item = &lines[pos];
+            let end = pos + if item.open { item.count } else { 0 };
+            if set.size_in_range(pos as u32, end as u32) != 0 {
+                total += item.count;
+                for i in pos..=end {
+                    if set.contains(i as u32) { seen.insert(lines[i].row.id); }
+                }
+            }
+            pos = end + 1;
+        }
+        (seen.len(), Some(total))
+    }
+
+    pub(crate) fn select_conversations(&self) -> anyhow::Result<()> {
+        let set = self.selection.selection();
+        if set.is_empty() { return Ok(()); }
+        if set.size() == 1 && let Some(item) = self.lines().line(set.minimum() as usize) {
+            let Some((root, count)) = self.thread_summary(item.row.id) else { return Ok(()) };
+            if let Some(pos) = self.lines().line_of(root) {
+                self.lines().set_open(pos, true);
+                self.selection.select_range(pos as u32, count as u32 + 1, true);
+            }
+        } else if set.size() as usize == self.lines().len() {
+            self.set_all_open(true);
+            self.selection.select_all();
+        } else {
+            let selected = self.lines().select_conversations(&set)?;
+            self.selection.set_selection(&selected, &gtk::Bitset::new_range(0, self.selection.n_items()));
+        }
+        Ok(())
+    }
+
     /// Take an immutable ID snapshot before any work can move a row. Walk
     /// compact slots a page at a time, without populating the header cache.
     pub(crate) fn selection_ids(&self, threads: bool) -> anyhow::Result<Vec<i64>> {

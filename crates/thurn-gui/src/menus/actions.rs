@@ -24,15 +24,17 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     let add = |name: &str, f: crate::GuiAction| crate::add_action(&window, gui, name, f);
     add("new-event", Box::new(|g| g.calendar_window().new_event_now()));
     add("new-task", Box::new(|g| g.calendar_window().show_tasks(true)));
+    add("scheduled", Box::new(|g| g.scheduled_messages()));
     add("open-file", Box::new(|g| g.open_file_dialog()));
     add("save-attachments", Box::new(|g| g.save_all_attachments()));
-    add("export-pdf", Box::new(|g| g.export_pdf()));
+    add("export-pdf", Box::new(|g| g.output_selected(crate::message_ops::Output::Pdf)));
     add("select-thread", Box::new(|g| {
         if !g.whole_list_ready() { return; }
-        if let Some(r) = g.list.selected() {
-            let ids: Vec<i64> = g.list.thread_of(r.id).iter().map(|r| r.id).collect();
-            g.list.select_ids(&ids);
-        }
+        g.rows.refilling.set(true);
+        let result = g.list.select_conversations();
+        g.rows.refilling.set(false);
+        if let Err(e) = result { g.set_status(&format!("{e:#}"), true); }
+        g.show_selected(false);
     }));
     add("threads-expand", Box::new(|g| { if g.whole_list_ready() { g.list.set_all_open(true); } }));
     add("threads-collapse", Box::new(|g| { if g.whole_list_ready() { g.list.set_all_open(false); } }));
@@ -44,17 +46,17 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         g.list.view.sort_by_column(g.list.column(&key), order);
     });
     window.add_action(&a);
-    let pane = gio::SimpleAction::new_stateful("folder-pane", None, &true.to_variant());
-    let w = Rc::downgrade(gui);
-    pane.connect_activate(move |a, _| {
-        let Some(g) = w.upgrade() else { return };
-        let on = !a.state().and_then(|s| s.get::<bool>()).unwrap_or(true);
-        a.set_state(&on.to_variant());
-        if let Some(c) = g.folders_paned.start_child() {
-            c.set_visible(on);
-        }
-    });
-    window.add_action(&pane);
+    gui.install_layout();
+    for (action, expand) in [("folders-expand", true), ("folders-collapse", false)] {
+        add(action, Box::new(move |g| {
+            g.folder_state.restoring.set(true);
+            g.folders.expand_all(expand);
+            if expand && g.folders.selected().is_none() && let crate::View::Folder(id) = g.view.get() {
+                g.folders.select_folder(id);
+            }
+            g.folder_state.restoring.set(false);
+        }));
+    }
     add("go-next-thread", Box::new(|g| g.go_thread(true)));
     add("go-prev-thread", Box::new(|g| g.go_thread(false)));
     add("go-back", Box::new(|g| g.go_history(true)));
@@ -116,6 +118,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         let ids = g.list.all_ids();
         g.apply_rules(ids, "this folder");
     }));
+    add("stored-files", Box::new(crate::sharing::open_stored_files));
     add("doctor", Box::new(|g| g.connection_doctor()));
     add("accounts-export", Box::new(|g| g.export_accounts()));
     add("accounts-import", Box::new(|g| g.import_accounts()));

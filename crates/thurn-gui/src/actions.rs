@@ -222,10 +222,17 @@ impl Gui {
             let _ = gui.wait_for_batch(accounts).await;
             if !gui.rows.pending_removals.borrow().is_empty() { gui.refresh_rows(); }
         });
+        self.record_move_undo(undo);
+        self.hide_moving(&ids);
+    }
+
+    pub(super) fn record_move_undo(&self, undo: Vec<UndoMove>) {
+        if !undo.is_empty() {
+            self.undo_act.set_label(&format!("Undo move ({})", undo.len()));
+        }
         self.undo_act.set_visible(!undo.is_empty());
         self.wake_at(Instant::now() + Duration::from_secs(20));
         *self.last_act.borrow_mut() = (!undo.is_empty()).then(|| (undo, Instant::now()));
-        self.hide_moving(&ids);
     }
 
     pub(super) fn hide_moving(&self, ids: &[i64]) {
@@ -250,7 +257,7 @@ impl Gui {
         self.rows.refilling.set(false);
         if ok && self.rows.load.borrow().is_none() {
             self.rows.pending_removals.borrow_mut().extend_from_slice(ids);
-            self.count.set_text(&format!("{} messages", self.list.total()));
+            self.show_count(self.list.total());
         } else {
             self.load_rows(ids, None);
         }
@@ -394,6 +401,11 @@ impl Gui {
     }
 
     pub(super) fn set_flags(&self, rows: Vec<Row>, flag: u8, on: bool) {
+        if flag == store::SEEN {
+            for w in self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+                if rows.iter().any(|r| r.id == w.id()) { w.pane().p.arm_read.set(false); }
+            }
+        }
         let affects_preview = self.shown.get().is_some_and(|(id, _)| rows.iter().any(|r| r.id == id));
         for row in rows {
             if (row.flags & flag != 0) == on {

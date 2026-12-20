@@ -49,7 +49,7 @@ impl Repeat {
 }
 
 /// Edit times are local to `tz`, defaulting to the system zone. All-day end dates are inclusive.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edit {
     pub summary: String,
     pub location: String,

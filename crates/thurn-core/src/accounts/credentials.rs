@@ -191,7 +191,7 @@ fn plan_for<'a>(paths: &Paths, cfg: &Config, removed: impl IntoIterator<Item = &
                             Some(Some(key)) => ids.contains(&key.account),
                             None => sweep_keyring && store_key::safe(stem),
                         })
-                    } else if logout.is_some() {
+                    } else if logout.is_some() || kind == "sharing" {
                         false
                     } else if kind == "client_secret" {
                         (sweep_keyring || removed.contains(name))

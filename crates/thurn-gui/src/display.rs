@@ -60,7 +60,18 @@ impl Gui {
     }
 
     pub(super) fn show_selected(&self, refresh: bool) {
-        if !self.window.is_visible() { return; }
+        let (n, total) = self.list.selection_scope();
+        let label = match (n, total) {
+            (1, Some(t)) if t > 1 => Some(format!("1 message selected · Select all {t} in conversation")),
+            (n, Some(t)) if t > n => Some(format!("{n} selected · Include {} more replies", t - n)),
+            (n, None) if n > 1 => Some(format!("{n} selected · Select entire conversations")),
+            _ => None,
+        };
+        self.scope.set_visible(label.is_some());
+        if let Some(label) = label { self.scope.set_label(&label); }
+        self.refresh_sidebar(sidebar::Tab::Files);
+        if self.sidebar.search_empty() { self.refresh_sidebar(sidebar::Tab::Contacts); }
+        if !self.window.is_visible() || !self.preview.root.get_visible() { return; }
         let Some(row) = self.list.preview_selection() else {
             if std::env::var_os("THURN_TRACE_SELECTION").is_some() {
                 eprintln!("show_selected: nothing ({} selected)\n{}", self.list.selection.selection().size(), std::backtrace::Backtrace::force_capture());
@@ -68,7 +79,7 @@ impl Gui {
             log::debug!("show_selected: nothing selected");
             self.shown.set(None);
             self.shown_at.set(None);
-            let n = self.list.selection.selection().size();
+
             if n <= 1 {
                 // select_ids clears the selection before setting it. A new
                 // row may also need to page in its headers asynchronously.
@@ -91,6 +102,12 @@ impl Gui {
         let (choice, delay) = match self.shown.get() {
             Some((id, c)) if id == row.id => {
                 if !refresh {
+                    // A new reply or a change to threading can leave the same
+                    // message selected. Keep its reader and scroll position.
+                    if let Some(count) = total && !self.preview.holding_content()
+                        && self.preview.conversation_count.get() != count.max(1) {
+                        self.set_conversation(&self.preview, id, count, false);
+                    }
                     return;
                 }
                 (c, Duration::ZERO)
@@ -132,21 +149,19 @@ impl Gui {
         if row.id < 0 {
             lines.push((thurn_core::crypto::Tone::Warn, "Opened from a file: not checked like your mail".into()));
         }
-        if row.id >= 0 && !matches!(ready.special.as_deref(), Some("sent" | "drafts" | "outbox"))
-            && ready.missing_dmarc
-        {
-            lines.push((thurn_core::crypto::Tone::Warn, "No trusted DMARC result is available for this message.".into()));
-        }
-        match ready.checks {
+        let missing = row.id >= 0 && !matches!(ready.special.as_deref(), Some("sent" | "drafts" | "outbox"))
+            && ready.missing_dmarc;
+        match &ready.checks {
             Ok(c) => {
-                for f in c.findings {
+                for f in &c.findings {
+                    if f.sender_notice().is_some() { continue; }
                     if f.bogofilter_spam {
-                        spam_warning = Some(f.text);
+                        spam_warning = Some(f.text.as_str());
                     } else if f.is_malware() && matches!(&ready.scan, Some(reader::ScanBanner::Blocked(_))) {
                         // The attachment banner already names the detected files.
                         continue;
                     } else if f.level > 0 {
-                        lines.push((f.tone, f.text));
+                        lines.push((f.tone, f.text.clone()));
                     }
                 }
             }
@@ -165,8 +180,9 @@ impl Gui {
         }
         let junk = ready.special.as_deref() == Some("junk");
         p.set_banners(&lines);
+        p.show_sender_info(missing, ready.checks.as_ref().ok());
         if junk || spam_warning.is_some() {
-            p.spam.show(spam_warning.as_deref().unwrap_or("This message is in Junk."), "Not Spam");
+            p.spam.show(spam_warning.unwrap_or("This message is in Junk."), "Not Spam");
             p.banners.set_visible(true);
             let row = row.clone();
             let weak = p.spam.root.downgrade();
@@ -190,7 +206,8 @@ impl Gui {
                 if let Err(e) = result { g.set_status(&format!("{e:#}"), true); }
             });
         }
-        self.set_invite(p, self.account_of(row.folder_id), ready.invite);
+        let account = self.account_of(row.folder_id);
+        self.set_invite(p, account.clone(), ready.invite);
         let s = ready.body;
         let embedded_html = cfg!(feature = "blitz") && ready.has_html;
         #[cfg(feature = "blitz")]
@@ -207,6 +224,7 @@ impl Gui {
         } else {
             p.text_btn.set_active(true);
         }
+        p.browser_btn.set_visible(row.id >= 0);
         p.browser_btn.set_sensitive(report.encrypted.is_none() && ready.has_html);
         let note = s.auto_reason.map(|r| format!("({r}: showing the HTML version)"));
         #[cfg(feature = "blitz")]
@@ -233,8 +251,13 @@ impl Gui {
         p.set_links(s.rendered.links);
         p.set_images(&ready.images);
         self.set_attachments(p, row.id, ready.items, ready.hash, report.encrypted.is_some(), ready.scan);
+        crate::sharing::show_links(self, &p.shared, ready.shared);
         if pane.conversation {
-            self.set_conversation(p, row, !std::ptr::eq(p, &self.preview));
+            let window = !std::ptr::eq(p, &self.preview);
+            let count = if self.threaded.get() || window {
+                self.list.thread_summary(row.id).map_or(1, |(_, count)| count)
+            } else { 1 };
+            self.set_conversation(p, row.id, count, window);
         }
         // Publish the header only after the matching body has been installed.
         p.sender.set_text(&ready.name);
@@ -242,10 +265,15 @@ impl Gui {
         p.address.set_text(&ready.email);
         p.address.set_tooltip_text(Some(&ready.email));
         p.to.set_text(&ready.to);
+        p.set_account(account, &self.cfg());
         p.date.set_text(&full_date(row.date));
         p.subject.set_text(&ready.subject);
         p.show_content();
         if !std::ptr::eq(p, &self.preview) { return; }
+        if p.find_bar.get_visible() && !p.find_entry.text().is_empty() {
+            p.find_note.set_text("");
+            self.find_run(false, true);
+        }
         if matches!(self.render_check.get(), startup::RenderCheck::Waiting) {
             self.render_check.set(if s.html && cfg!(feature = "blitz") && !html_ready {
                 startup::RenderCheck::Failed
@@ -293,12 +321,12 @@ impl Gui {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             if let Some((addr, subject, body)) = thurn_core::compose::parse_mailto(&u) {
                 row.append(&gtk::Label::builder().label(format!("Email {addr}")).xalign(0.0).hexpand(true).wrap(true).build());
-                let write = gtk::Button::with_label("Write It…");
+                let write = gtk::Button::with_label("Draft Email…");
                 write.set_tooltip_text(Some("Draft an unsubscribe request for review"));
-                let (g, mb) = (Rc::downgrade(&gui), p.unsub_btn.clone());
+                let (g, mb) = (Rc::downgrade(&gui), p.more.downgrade());
                 write.connect_clicked(move |_| {
                     let Some(g) = g.upgrade() else { return };
-                    mb.popdown();
+                    if let Some(mb) = mb.upgrade() { mb.popdown(); }
                     let Some(account) = g.mail_account_for(Some(folder_id)) else { return };
                     match thurn_core::compose::Draft::new(&g.cfg(), &account) {
                         Ok(mut d) => {
@@ -320,16 +348,16 @@ impl Gui {
                 text.set_text(&format!("Web page: {}{warn}", l.target));
                 row.append(&text);
                 let copy = gtk::Button::with_label("Copy Address");
-                let (t, mb) = (l.target.clone(), p.unsub_btn.clone());
+                let (t, mb) = (l.target.clone(), p.more.downgrade());
                 copy.connect_clicked(move |b| {
                     b.clipboard().set_text(&t);
-                    mb.popdown();
+                    if let Some(mb) = mb.upgrade() { mb.popdown(); }
                 });
                 row.append(&copy);
             }
             b.append(&row);
         }
-        b.append(&gtk::Label::builder().label("thurn never opens these; check the address first.").xalign(0.0).css_classes(["dim"]).build());
+        b.append(&gtk::Label::builder().label("Check the address first. Nothing is sent automatically.").xalign(0.0).css_classes(["dim"]).build());
         p.unsub_btn.set_popover(Some(&gtk::Popover::builder().child(&b).build()));
     }
 
@@ -348,50 +376,21 @@ impl Gui {
     /// Opening the destination requires an explicit click in the preview.
     pub(crate) fn show_link(&self, parent: &gtk::Widget, uri: &str, label: &str, x: f64, y: f64) {
         let l = thurn_render::links::inspect(0, label, uri);
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let (b, copy) = preview::link_details(&l);
         b.add_css_class("links");
-        let esc = |s: &str| glib::markup_escape_text(s).to_string();
-        if !l.host.is_empty() {
-            let server = gtk::Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).max_width_chars(70).build();
-            server.set_markup(&format!("Server  <b>{}</b>", esc(&l.host)));
-            b.append(&server);
-        }
-        let goes = gtk::Label::builder().label(&l.target).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::Char).selectable(true).max_width_chars(70).build();
-        b.append(&goes);
-        if !l.wrappers.is_empty() {
-            b.append(&gtk::Label::builder().label(format!("unwrapped from {}", l.wrappers.join(", "))).xalign(0.0).css_classes(["dim"]).build());
-        }
-        for w in &l.warnings {
-            b.append(&gtk::Label::builder().label(format!("⚠ {w}")).xalign(0.0).wrap(true).css_classes(["warn"]).build());
-        }
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let status = gtk::Label::builder().xalign(0.0).hexpand(true).css_classes(["dim"]).build();
-        row.append(&status);
-        if let Some(open) = preview::open_link_button(&l.target) { row.append(&open); }
-        let copy = gtk::Button::with_label("Copy Address");
-        let t = l.target.clone();
-        row.append(&copy);
-        b.append(&row);
         let pop = gtk::Popover::builder().child(&b).build();
         crate::dialogs::attach_popover(&pop, parent, Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        copy.connect_clicked(move |b| {
-            b.clipboard().set_text(&t);
-            status.set_text("Address copied");
-        });
         pop.popup();
         copy.grab_focus();
-        goes.select_region(0, 0);
     }
 
     /// Selecting a conversation member opens it in the list or in a separate conversation window.
-    pub(super) fn set_conversation(&self, p: &preview::Preview, row: &Row, window: bool) {
+    fn set_conversation(&self, p: &preview::Preview, id: i64, count: usize, window: bool) {
+        let expanded = p.conversation_bar.bar.is_expanded() && !p.holding_content();
         p.clear_conversation();
-        if !self.threaded.get() && !window { return; }
-        let id = row.id;
-        let Some((_, count)) = self.list.thread_summary(id) else { return };
         if count < 2 { return; }
-        let n = count - 1;
-        let summary = format!("This conversation — {n} other message{}", if n == 1 { "" } else { "s" });
+        p.conversation_count.set(count);
+        let summary = format!("{count} messages");
         let weak = self.weak.clone();
         let container = p.conversation.clone();
         p.conversation_bar.prepare(&summary, move || {
@@ -410,13 +409,13 @@ impl Gui {
                             msgwin::MessageWindow::open_conversation(&g, r);
                         }
                     } else {
-                        g.list.select_ids(&[id]);
+                        g.list.go_to(id);
                     }
                 }
             }));
         });
         // Opening a dedicated conversation window is itself an explicit request.
-        if window { p.conversation_bar.bar.set_expanded(true); }
+        if window || expanded { p.conversation_bar.bar.set_expanded(true); }
     }
 }
 
@@ -449,12 +448,6 @@ pub(crate) struct Pane<'a> {
     pub html: &'a html_api::Reader,
     pub original: bool,
     pub conversation: bool,
-}
-
-impl Pane<'_> {
-    pub(super) fn show_loading(&self) {
-        self.p.show_status("Loading message…");
-    }
 }
 
 pub(super) fn full_date(ts: i64) -> String {

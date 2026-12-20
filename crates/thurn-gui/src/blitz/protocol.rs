@@ -159,6 +159,8 @@ pub(super) enum Mode {
     Original,
     Clean,
     Text,
+    /// Return the Clean document once, without painting or accepting events.
+    Quote,
 }
 
 #[derive(Clone)]
@@ -236,6 +238,23 @@ impl Pipes {
             .spawn()?;
         let pipes = Self(child.stdin.take().unwrap(), child.stdout.take().unwrap());
         Ok((child, pipes))
+    }
+
+    pub(super) async fn quote(source: String) -> Option<String> {
+        if source.len() > MAX_PAGE { return None; }
+        let (mut child, mut pipes) = Self::launch().ok()?;
+        let work = gtk::gio::spawn_blocking(move || -> Result<String> {
+            let mut page = Input::html(source, false, Vec::new());
+            page.mode = Mode::Quote;
+            page.write(&mut pipes.0)?;
+            let html = String::from_utf8(read_bytes(&mut pipes.1, MAX_PAGE)?)?;
+            ensure!(!html.contains('\0'));
+            Ok(html)
+        });
+        let result = gtk::glib::future_with_timeout(std::time::Duration::from_secs(10), work).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        result.ok()?.ok()?.ok()
     }
 
     pub fn initialize(&mut self, page: Input) -> Result<(bool, Option<thurn_render::Rendered>)> {

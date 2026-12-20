@@ -2,7 +2,7 @@
 //! support plain-text editing in `$EDITOR`, and build MIME messages.
 
 use crate::crypto::Security;
-use crate::config::Config;
+use crate::config::{Config, Format};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use anyhow::{Context, Result, bail};
 use mail_builder::MessageBuilder;
@@ -68,6 +68,36 @@ impl MessageOrigin {
     }
 }
 
+/// Editor input only. Never serialize sender HTML directly into an outgoing message.
+#[derive(Clone, Debug)]
+pub struct RichQuote {
+    pub plain: String,
+    pub html: String,
+}
+
+fn inline_images<'a>(msg: &'a mail_parser::Message<'a>, html: &str) -> Vec<(&'a str, &'a mail_parser::MessagePart<'a>)> {
+    if !html.contains("cid:") { return Vec::new(); }
+    let clean = thurn_render::browser::for_editor(html);
+    msg.parts.iter().filter_map(|part| {
+        let id = part.content_id()?.trim_matches(['<', '>']);
+        let ct = part.content_type()?;
+        if !ct.ctype().eq_ignore_ascii_case("image") || id.is_empty()
+            || part.content_disposition().is_some_and(|d| d.is_attachment())
+            || !clean.contains(&format!("src=\"cid:{}\"", thurn_render::browser::escape(id))) {
+            return None;
+        }
+        Some((id, part))
+    }).collect()
+}
+
+fn original_format(msg: &mail_parser::Message) -> Format {
+    if msg.html_body.iter().any(|&i| msg.parts.get(i as usize).is_some_and(|p| matches!(p.body, mail_parser::PartType::Html(_)))) {
+        Format::Rich
+    } else {
+        Format::Plain
+    }
+}
+
 /// Identity of a stored draft across index rebuilds.
 #[derive(Clone, Debug)]
 pub struct DraftSource {
@@ -92,6 +122,7 @@ pub struct Draft {
     /// can write the Drafts folder can add one), so these files are never read: the user attaches
     /// each again or removes it before sending.
     pub unresolved: Vec<PathBuf>,
+    pub shared: Vec<crate::sharing::Pending>,
     pub carried: Vec<Carried>,
     /// Local source row to mark Answered after sending.
     pub answers: Option<i64>,
@@ -103,9 +134,11 @@ pub struct Draft {
     /// Rich text: the HTML version (sent with `body` as the plain-text
     /// alternative). None: plain text only.
     pub html: Option<String>,
-    /// The message answered or forwarded had an HTML version (replies follow
-    /// the original's format).
-    pub original_html: bool,
+    /// Set only for a new reply or forward, including selection-only replies.
+    pub original_format: Option<Format>,
+    /// Zero-based initial insertion line. Rich mode removes quote prefixes, so byte offsets differ.
+    pub reply_line: usize,
+    pub rich_quote: Option<Box<RichQuote>>,
     /// Replace the source draft after saving or sending its edited copy.
     pub replaces: Option<DraftSource>,
     /// Store scheduled Unix time in draft-only X-Thurn-Send-At.
@@ -287,8 +320,9 @@ fn with_signature(sig: &str, rest: &str) -> String {
 }
 
 /// The attachments of a message, to carry into a new one (not signatures).
-fn carried_of(msg: &mail_parser::Message) -> Vec<Carried> {
+fn carried_of(msg: &mail_parser::Message, inline: &[(&str, &mail_parser::MessagePart)]) -> Vec<Carried> {
     msg.attachments()
+        .filter(|a| !inline.iter().any(|(_, part)| std::ptr::eq(*a, *part)))
         .map(|a| Carried {
             name: a.attachment_name().unwrap_or("attachment").to_string(),
             content_type: a
@@ -525,13 +559,16 @@ impl Draft {
             body: with_signature(&signature_block(cfg, &acct.name, &id.address), ""),
             attachments: vec![],
             unresolved: vec![],
+            shared: vec![],
             carried: vec![],
             answers: None,
             origin: None,
             security: id.security(),
             message_security: false,
             html: None,
-            original_html: false,
+            original_format: None,
+            reply_line: 0,
+            rich_quote: None,
             replaces: None,
             send_at: None,
             reply_to: vec![],
@@ -560,9 +597,6 @@ impl Draft {
             None => choose_identity(cfg, msg_account, &delivered_to(&msg))?,
         };
         let security = answer_security(cfg, &account, &from.email, &opened.report);
-        let original_html = !msg.html_body.is_empty() && msg.html_body.iter().any(|&p| {
-            msg.parts.get(p as usize).is_some_and(|p| matches!(p.body, mail_parser::PartType::Html(_)))
-        });
         let reply_to = addrs(msg.reply_to());
         let mut to = if reply_to.is_empty() { sender.clone() } else { reply_to };
         if kind == ReplyKind::List {
@@ -595,13 +629,22 @@ impl Draft {
 
         let who = sender.first().map(|a| a.name.clone().unwrap_or_else(|| a.email.clone())).unwrap_or_else(|| "someone".into());
         // Quote the selection when present, otherwise use the readable message body.
-        let shown = opened.display.as_deref().unwrap_or(raw);
-        let original = match selection.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sel) => sel.to_string(),
-            None => thurn_render::quotable_text(shown),
+        let selection = selection.map(str::trim).filter(|s| !s.is_empty());
+        let (plain, html) = match selection {
+            Some(sel) => (quote(sel), None),
+            None => {
+                let bodies = thurn_render::parsed_bodies(&msg).for_display();
+                (quote(thurn_render::quotable_body(&bodies).plain_text().trim_end()), bodies.html)
+            }
         };
-        let quoted = format!("On {}, {who} wrote:\n{}\n", fmt_date(&msg), quote(original.trim_end()));
-        let body = with_signature(&signature_block(cfg, &account, &from.email), &quoted);
+        let quoted = format!("On {}, {who} wrote:\n{plain}\n", fmt_date(&msg));
+        let sig = signature_block(cfg, &account, &from.email);
+        let (body, reply_line) = if selection.is_some() && cfg.compose.reply_below_selection {
+            let line = quoted.lines().count() + 1;
+            (format!("{quoted}\n{}", with_signature(&sig, "")), line)
+        } else {
+            (with_signature(&sig, &quoted), 0)
+        };
 
         Ok(Self {
             account,
@@ -615,13 +658,16 @@ impl Draft {
             body,
             attachments: vec![],
             unresolved: vec![],
+            shared: vec![],
             carried: vec![],
             answers: None,
             origin: MessageOrigin::from_message(msg_account, raw, SentAction::Reply),
             security,
             message_security: opened.report.encrypted.is_some() || !opened.report.signatures.is_empty(),
             html: None,
-            original_html,
+            original_format: Some(original_format(&msg)),
+            reply_line,
+            rich_quote: html.map(|html| Box::new(RichQuote { plain, html })),
             replaces: None,
             send_at: None,
             reply_to: vec![],
@@ -634,13 +680,20 @@ impl Draft {
 
     /// Inline forward: the original text below a separator, its attachments carried along.
     pub fn forward(cfg: &Config, msg_account: &str, raw: &[u8]) -> Result<Self> {
+        Self::forward_inner(cfg, msg_account, raw, None).map(|v|v.0)
+    }
+
+    /// Only use this for messages from the sender's Sent folder. The caller
+    /// confirms replacement before adding any of the returned files.
+    pub fn forward_sent(cfg: &Config, msg_account: &str, raw: &[u8], paths: &crate::Paths) -> Result<(Self, Vec<crate::sharing::Link>)> {
+        Self::forward_inner(cfg, msg_account, raw, Some(paths))
+    }
+
+    fn forward_inner(cfg: &Config, msg_account: &str, raw: &[u8], paths: Option<&crate::Paths>) -> Result<(Self,Vec<crate::sharing::Link>)> {
         let opened = crate::crypto::open(raw);
         let msg = MessageParser::default().parse(opened.display.as_deref().unwrap_or(raw)).context("cannot parse the original message")?;
         let (account, from) = choose_identity(cfg, msg_account, &delivered_to(&msg))?;
         let security = answer_security(cfg, &account, &from.email, &opened.report);
-        let original_html = !msg.html_body.is_empty() && msg.html_body.iter().any(|&p| {
-            msg.parts.get(p as usize).is_some_and(|p| matches!(p.body, mail_parser::PartType::Html(_)))
-        });
         let list = |v: Vec<Addr>| v.iter().map(Addr::to_string).collect::<Vec<_>>().join(", ");
         let mut head = format!(
             "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n",
@@ -653,10 +706,25 @@ impl Draft {
         if !cc.is_empty() {
             head.push_str(&format!("Cc: {cc}\n"));
         }
-        let original = thurn_render::quotable_text(opened.display.as_deref().unwrap_or(raw));
-        let carried = carried_of(&msg);
+        let bodies = thurn_render::parsed_bodies(&msg);
+        // Never offer the unsplit HTML as an alternate route to the old share links.
+        let split = paths.and_then(|paths| crate::sharing::split_forward(bodies.text.as_deref()?, paths));
+        let (original, links, html) = match split {
+            Some((text, links)) => {
+                let html = bodies.html.and_then(|h| crate::sharing::forward_html(h, &links));
+                (text, links, html)
+            }
+            None => {
+                let bodies = bodies.for_display();
+                (thurn_render::quotable_body(&bodies).plain_text(), Vec::new(), bodies.html)
+            }
+        };
+        // The Clean quote uses image descriptions. Do not reattach the
+        // original embedded pictures as separate files.
+        let carried = carried_of(&msg, &inline_images(&msg, html.as_deref().unwrap_or_default()));
+        let rich_quote = html.map(|html| Box::new(RichQuote { plain: original.trim_end().to_owned(), html }));
         let sig = signature_block(cfg, &account, &from.email);
-        Ok(Self {
+        Ok((Self {
             account,
             from,
             to: vec![],
@@ -668,13 +736,16 @@ impl Draft {
             body: with_signature(&sig, &format!("{}\n\n{}\n", head.trim_start(), original.trim_end())),
             attachments: vec![],
             unresolved: vec![],
+            shared: vec![],
             carried,
             answers: None,
             origin: MessageOrigin::from_message(msg_account, raw, SentAction::Forward),
             security,
             message_security: opened.report.encrypted.is_some() || !opened.report.signatures.is_empty(),
             html: None,
-            original_html,
+            original_format: Some(original_format(&msg)),
+            reply_line: 0,
+            rich_quote,
             replaces: None,
             send_at: None,
             reply_to: vec![],
@@ -682,7 +753,7 @@ impl Draft {
             inline: vec![],
             user_agent: cfg.compose.user_agent(),
             compose_id: new_compose_id()?,
-        })
+        }, links))
     }
 
     /// Forward the message as an attachment, omitting private delivery headers.
@@ -705,13 +776,16 @@ impl Draft {
             references: vec![],
             attachments: vec![],
             unresolved: vec![],
+            shared: vec![],
             carried: vec![Carried { name: format!("{file}.eml"), content_type: "message/rfc822".into(), data: outgoing_copy(&msg, raw) }],
             answers: None,
             origin: MessageOrigin::from_message(msg_account, raw, SentAction::Forward),
             security: id.map(|i| i.security()).unwrap_or_default(),
             message_security: false,
             html: None,
-            original_html: false,
+            original_format: Some(original_format(&msg)),
+            reply_line: 0,
+            rich_quote: None,
             replaces: None,
             send_at: None,
             reply_to: vec![],
@@ -751,15 +825,12 @@ impl Draft {
         let body = bodies.text.unwrap_or_else(|| thurn_render::quotable_text(shown));
         // Preserve CID images when reopening an HTML draft.
         let html = bodies.html;
-        let inline: Vec<Carried> = if html.is_some() {
-            thurn_render::inline_parts(shown)
-                .into_iter()
-                .filter(|(cid, ct, _)| ct.starts_with("image/") && html.as_deref().is_some_and(|h| h.contains(&format!("cid:{cid}"))))
-                .map(|(cid, ct, data)| Carried { name: cid, content_type: ct, data })
-                .collect()
-        } else {
-            vec![]
-        };
+        let pictures = inline_images(&msg, html.as_deref().unwrap_or_default());
+        let inline = pictures.iter().filter_map(|&(id, part)| Some(Carried {
+            name: id.to_owned(),
+            content_type: format!("image/{}", part.content_type()?.subtype()?),
+            data: part.contents().to_vec(),
+        })).collect();
         let send_at = if is_draft { send_at_of(raw) } else { None };
         let (in_reply_to, references) = if is_draft {
             (
@@ -781,14 +852,17 @@ impl Draft {
             body: body.replace("\r\n", "\n"),
             attachments: vec![],
             unresolved: vec![],
+            shared: vec![],
             // Keep inline images separate from ordinary attachments.
-            carried: carried_of(&msg).into_iter().filter(|c| !inline.iter().any(|p| p.data == c.data)).collect(),
+            carried: carried_of(&msg, &pictures),
             answers: None,
             origin: if is_draft { msg.header_raw(ORIGIN_HEADER).and_then(|v| URL_SAFE_NO_PAD.decode(v.trim()).ok()).and_then(|v| serde_json::from_slice(&v).ok()) } else { None },
             security: id.map(|i| i.security()).unwrap_or_default(),
             message_security: false,
             html,
-            original_html: false,
+            original_format: None,
+            reply_line: 0,
+            rich_quote: None,
             replaces: None,
             send_at,
             reply_to: addrs(msg.reply_to()).into_iter().filter(|_| is_draft).collect(),
@@ -858,6 +932,9 @@ impl Draft {
             t.push_str(&format!("Attach: {}\n", single_line(&a.to_string_lossy())));
         }
         // Change Missing to Attach to attach the file again, or delete the line.
+        for shared in &self.shared {
+            t.push_str(&format!("Shared: {}\n", shared.name()));
+        }
         for a in &self.unresolved {
             t.push_str(&format!("Missing: {}\n", single_line(&a.to_string_lossy())));
         }
@@ -872,6 +949,7 @@ impl Draft {
         let (head, body) = text.split_once("\n\n").unwrap_or((text, ""));
         let (mut to, mut cc, mut bcc, mut attach) = (vec![], vec![], vec![], vec![]);
         let mut unresolved = vec![];
+        let mut shared = vec![];
         let mut from = None;
         let mut subject = String::new();
         let mut security = self.security.clone();
@@ -903,6 +981,11 @@ impl Draft {
                 // Kept as a record only; Missing lines are never read as files.
                 "missing" if !v.is_empty() => unresolved.push(PathBuf::from(v)),
                 "missing" => {}
+                "shared" => {
+                    let i = self.shared.iter().enumerate().find(|(i, f)| f.name() == v && !shared.contains(i))
+                        .context("Only existing shared files can be retained")?.0;
+                    shared.push(i);
+                }
                 other => bail!("unknown header {other:?}"),
             }
         }
@@ -926,6 +1009,7 @@ impl Draft {
         self.from = from;
         (self.to, self.cc, self.bcc, self.subject, self.attachments) = (to, cc, bcc, subject, attach);
         self.unresolved = unresolved;
+        self.shared = shared.into_iter().map(|i| self.shared[i].clone()).collect();
         let recipients = self.recipients();
         self.security.resolve(&recipients);
         self.body = body.to_string();
@@ -939,7 +1023,7 @@ impl Draft {
 
     /// Find attachment mentions in newly written text, excluding quotes and the signature.
     pub fn forgotten_attachment(&self) -> Option<String> {
-        if !self.attachments.is_empty() || !self.carried.is_empty() {
+        if !self.shared.is_empty() || !self.attachments.is_empty() || !self.carried.is_empty() {
             return None;
         }
         const WORDS: [&str; 16] = [
@@ -949,7 +1033,8 @@ impl Draft {
         let own: String = self
             .body
             .lines()
-            .take_while(|l| l.trim_end() != "--" && !(l.starts_with("On ") && l.trim_end().ends_with("wrote:")))
+            .take_while(|l| l.trim_end() != "--")
+            .filter(|l| !(l.starts_with("On ") && l.trim_end().ends_with("wrote:")))
             .take_while(|l| !l.starts_with("---------- Forwarded message"))
             .filter(|l| !l.starts_with('>'))
             .collect::<Vec<_>>()
@@ -962,6 +1047,10 @@ impl Draft {
     }
 
     pub fn check(&self) -> Result<()> {
+        for file in &self.shared {
+            file.check_placement(self)?;
+        }
+        anyhow::ensure!(self.shared.is_empty() || !self.security.encrypt, "Linked files are stored outside the encrypted email. Remove the links and attach the files directly.");
         if self.security.encrypt && self.security.protocol == crate::crypto::Protocol::Smime && !self.bcc.is_empty() {
             bail!("S/MIME encryption exposes blind recipients’ certificate identifiers. Send a separate message to each blind recipient.");
         }
@@ -983,6 +1072,7 @@ impl Draft {
     /// hostname.
     pub fn build(&self) -> Result<Built> {
         self.check()?;
+        anyhow::ensure!(self.shared.is_empty(), "Shared files must be uploaded before sending");
         self.build_inner(true)
     }
 
@@ -1056,7 +1146,7 @@ impl Draft {
                     m = m.header(SEND_AT_HEADER, mail_builder::headers::raw::Raw::new(at.to_string()));
                 }
                 m = m.header(COMPOSE_ID_HEADER, mail_builder::headers::raw::Raw::new(self.compose_id.clone()));
-                for p in missing.iter().copied().chain(&self.unresolved) {
+                for p in missing.iter().copied().chain(&self.unresolved).map(PathBuf::as_path).chain(self.shared.iter().map(|f| std::path::Path::new(f.name()))) {
                     m = m.header(MISSING_HEADER, mail_builder::headers::raw::Raw::new(encode_path(p)));
                 }
             }
@@ -1475,11 +1565,30 @@ mod tests {
     fn reply_quotes_text_of_html_and_selection() {
         let html_only = b"From: Shop <shop@x.example>\r\nTo: me@example.com\r\nSubject: Order\r\nMessage-ID: <o@x>\r\nContent-Type: text/html\r\n\r\n<p>Your <b>order</b> shipped. <a href='https://x.example/t'>Track it</a></p><p>Thanks</p>";
         let d = Draft::reply(&cfg(), "primary", None, html_only, ReplyKind::Sender).unwrap();
+        assert_eq!(d.original_format, Some(Format::Rich));
+        assert!(d.rich_quote.as_ref().unwrap().html.contains("<b>order</b>"));
+        assert!(d.html.is_none(), "the source markup is never sent directly");
         assert!(d.body.starts_with("\n\n-- \nAlex\nExample Co.\n\nOn "), "new text goes above the quote: {:?}", d.body);
         assert!(d.body.contains("> Your order shipped. Track it\n"), "HTML quoted as plain text, no [n]: {:?}", d.body);
         assert!(!d.body.contains("<b>") && !d.body.contains("[1]"));
         let d = Draft::reply_quoting(&cfg(), "primary", None, html_only, ReplyKind::Sender, Some("shipped.")).unwrap();
+        assert!(d.rich_quote.is_none());
         assert!(d.body.contains("> shipped.\n") && !d.body.contains("Thanks"), "only the selection: {:?}", d.body);
+        assert_eq!(d.reply_line, 0);
+        let mut c = cfg();
+        c.compose.reply_below_selection = true;
+        let reply = |sel| Draft::reply_quoting(&c, "primary", None, html_only, ReplyKind::All, sel).unwrap();
+        let mut d = reply(Some("Your order\nshipped."));
+        assert_eq!(d.reply_line, 4);
+        assert!(d.body.ends_with("> Your order\n> shipped.\n\n\n\n-- \nAlex\nExample Co.\n"), "{:?}", d.body);
+        d.body = d.body.replace("\n\n-- ", "See attached.\n\n-- ");
+        assert_eq!(d.forgotten_attachment().as_deref(), Some("attached"));
+        for sel in [None, Some(" \n ")] {
+            let d = reply(sel);
+            assert_eq!(d.reply_line, 0);
+            assert!(d.body.starts_with("\n\n-- "));
+            assert!(d.rich_quote.is_some());
+        }
     }
 
     #[test]

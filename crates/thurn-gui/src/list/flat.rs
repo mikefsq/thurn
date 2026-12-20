@@ -87,10 +87,8 @@ impl MessageList {
         // that gained a reply can have a new representative inside the splice.
         let keep = (self.selection.selection().size() <= 128).then(|| self.selected_items());
         let model = self.lines();
-        let (offset, height) = self.view.vadjustment()
-            .filter(|a| a.value() > 0.0 && a.upper() > 0.0 && model.len() > 0)
-            .map_or((0.0, 1.0), |a| (a.value(), a.upper() / model.len() as f64));
-        let top = (offset / height) as u32;
+        let offset = self.scroll_rows();
+        let top = offset as u32;
         let Some((next, anchor)) = model.refresh_paged(seq, top)? else { return Ok(None) };
         if let Some(keep) = keep && self.selection.selection().size() < keep.len() as u64 {
             for item in keep {
@@ -104,7 +102,7 @@ impl MessageList {
                 Some(model::Place::Reply(root, _, None)) => model.line_of(root).map(|p| p as u32),
                 _ => self.line_for(id, false),
             };
-            self.restore_scroll(&model, offset + (pos.unwrap_or(top) as f64 - top as f64) * height);
+            self.restore_scroll_rows(&model, pos.unwrap_or(top) as f64 + offset.fract());
         }
         Ok(Some(next))
     }

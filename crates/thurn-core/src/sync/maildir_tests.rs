@@ -288,6 +288,25 @@ fn target(store: &mut Store, fid: i64, uid: u32) -> Result<CapturedTarget> {
 }
 
 #[tokio::test]
+async fn preview_receipts_follow_individual_downloads() -> Result<()> {
+    let (_dir, ctx, mut db, fid, _, events) = fixture();
+    let t = target(&mut db, fid, 7)?;
+    db.store_body(fid, 7, b"Subject: example\r\n\r\nCached")?;
+    let (tx, rx) = unbounded_channel();
+    let (kick, _) = unbounded_channel();
+    let (cached, hit) = Cmd::preview(t.id);
+    let (missing, gone) = Cmd::preview(t.id + 1);
+    tx.send(cached)?;
+    tx.send(missing)?;
+    drop(tx);
+    interactive::<Link>(ctx, rx, kick, None).await;
+    assert!(hit.await);
+    assert!(!gone.await);
+    assert!(matches!(events.try_recv()?, Event::Body(id) if id == t.id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn recreated_folder_blocks_interactive_commands_even_during_select() -> Result<()> {
     for i in 0..4 {
         let (_dir, ctx, mut db, fid, _, events) = fixture();

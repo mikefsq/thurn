@@ -270,10 +270,10 @@ impl ContactForm {
             let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
             col.set_hexpand(true);
             col.append(&value_e);
-            let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            for (ph, v, w) in [("City", &a.city, 12), ("State", &a.region, 6), ("ZIP", &a.code, 7), ("Country", &a.country, 9)] {
-                let e = gtk::Entry::builder().placeholder_text(ph).text(v.as_str()).width_chars(w).hexpand(true).build();
-                line.append(&e);
+            let line = gtk::Grid::builder().row_spacing(4).column_spacing(4).build();
+            for (i, (ph, v)) in [("City", &a.city), ("State", &a.region), ("ZIP", &a.code), ("Country", &a.country)].into_iter().enumerate() {
+                let e = gtk::Entry::builder().placeholder_text(ph).text(v.as_str()).width_chars(6).hexpand(true).build();
+                line.attach(&e, i as i32 % 2, i as i32 / 2, 1, 1);
                 more.push(e);
             }
             col.append(&line);

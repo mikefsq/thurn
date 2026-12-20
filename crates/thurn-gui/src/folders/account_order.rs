@@ -1,5 +1,6 @@
-//! Sidebar ordering is a per-profile display preference.
+//! Local sidebar drags for account order and saved search organization.
 use super::{FolderPane, Node, node_of};
+use crate::searches::tree::is_search;
 use gtk::{glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 
@@ -8,6 +9,7 @@ pub(super) fn sorted_roots(mut roots: Vec<Node>, order: &[String]) -> Vec<Node> 
     roots.sort_by_key(|node| {
         node.key
             .first()
+            .filter(|name| !name.is_empty())
             .map(|name| order.iter().position(|n| n == name).unwrap_or(usize::MAX))
     });
     roots
@@ -35,7 +37,14 @@ impl FolderPane {
         let mut order: Vec<_> = self
             .root
             .iter::<glib::BoxedAnyObject>()
-            .filter_map(|item| item.ok()?.borrow::<Node>().key.first().cloned())
+            .filter_map(|item| {
+                item.ok()?
+                    .borrow::<Node>()
+                    .key
+                    .first()
+                    .filter(|k| !k.is_empty())
+                    .cloned()
+            })
             .collect();
         if !relocate(&mut order, source, target, after) {
             return false;
@@ -46,10 +55,11 @@ impl FolderPane {
         true
     }
 
-    // Use a local gesture so account names never become drag payloads for
+    // Use a local gesture so account and search names never become drag payloads for
     // other apps or for the message filing targets on these same rows.
-    pub fn enable_account_drag(&self, on_move: impl Fn(&str, &str, bool) + 'static) {
+    pub(crate) fn enable_sidebar_drag(&self, on_move: impl Fn(Destination) + 'static) {
         let gesture = gtk::GestureDrag::new();
+        gesture.set_name(Some("sidebar-drag"));
         gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
         let state = Rc::new(RefCell::new(None));
         let pending = state.clone();
@@ -59,15 +69,17 @@ impl FolderPane {
             };
             // Let clicks on disclosure arrows pass through to TreeExpander.
             let source = rows(&view).find_map(|(row, expander, item)| {
-                if item.depth() != 0 || x < f64::from(expander.child()?.compute_bounds(&view)?.x())
-                {
+                if x < f64::from(expander.child()?.compute_bounds(&view)?.x()) {
                     return None;
                 }
                 let bounds = row.compute_bounds(&view)?;
                 if !bounds.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)) {
                     return None;
                 }
-                node_of(item.upcast_ref())?.key.into_iter().next()
+                let node = node_of(item.upcast_ref())?;
+                let account = node.depth == 0 && node.key.first().is_some_and(|s| !s.is_empty());
+                let search = is_search(&node.key) && node.special.as_deref() == Some("query");
+                (account || search).then_some(node)
             });
             if let Some(source) = source {
                 pending.replace(Some(Drag {
@@ -113,15 +125,12 @@ impl FolderPane {
                     let speed = (y - h + 24.0).max(0.0) + (y - 24.0).min(0.0);
                     adj.set_value(adj.value() + speed.clamp(-12.0, 12.0) * 0.5);
                 }
-                let marker = destination(view, x, y).map(|(row, _, after)| (row, after));
+                let marker =
+                    destination(view, &drag.source, x, y).map(|(row, dest)| (row, dest.marker()));
                 if marker != drag.marker {
                     drag.clear_marker();
-                    if let Some((row, after)) = &marker {
-                        row.add_css_class(if *after {
-                            "insert-after"
-                        } else {
-                            "insert-before"
-                        });
+                    if let Some((row, class)) = &marker {
+                        row.add_css_class(class);
                     }
                     drag.marker = marker;
                 }
@@ -146,27 +155,48 @@ impl FolderPane {
                 return;
             };
             view.set_cursor(None);
-            if let Some((_, target, after)) = destination(&view, drag.x + dx, drag.y + dy) {
-                on_move(&drag.source, &target, after);
+            if let Some((_, dest)) = destination(&view, &drag.source, drag.x + dx, drag.y + dy) {
+                on_move(dest);
             }
         });
         self.view.add_controller(gesture);
     }
 }
 
+pub(crate) enum Destination {
+    Account {
+        source: String,
+        target: String,
+        after: bool,
+    },
+    Search {
+        name: String,
+        folder: Option<String>,
+    },
+}
+
+impl Destination {
+    fn marker(&self) -> &'static str {
+        match self {
+            Self::Search { .. } => "search-target",
+            Self::Account { after: true, .. } => "insert-after",
+            Self::Account { after: false, .. } => "insert-before",
+        }
+    }
+}
+
 struct Drag {
-    source: String,
+    source: Node,
     x: f64,
     y: f64,
     active: bool,
-    marker: Option<(gtk::Widget, bool)>,
+    marker: Option<(gtk::Widget, &'static str)>,
 }
 
 impl Drag {
     fn clear_marker(&mut self) {
-        if let Some((row, _)) = self.marker.take() {
-            row.remove_css_class("insert-before");
-            row.remove_css_class("insert-after");
+        if let Some((row, class)) = self.marker.take() {
+            row.remove_css_class(class);
         }
     }
 }
@@ -174,26 +204,61 @@ impl Drag {
 fn rows(
     view: &gtk::ListView,
 ) -> impl Iterator<Item = (gtk::Widget, gtk::TreeExpander, gtk::TreeListRow)> {
-    std::iter::successors(view.first_child(), |row| row.next_sibling()).filter_map(|row| {
+    std::iter::successors(view.first_child(), |row| row.next_sibling()).filter_map(move |row| {
         if !row.is_mapped() {
             return None;
         }
         let expander = row.first_child()?.downcast::<gtk::TreeExpander>().ok()?;
         let item = expander.list_row()?;
-        // Position zero is always All Inboxes. Avoid cloning every folder's
-        // path and label on each frame of a drag.
-        (item.position() != 0).then_some((row, expander, item))
+        Some((row, expander, item))
     })
 }
 
-// The area below an account's midpoint includes its expanded folders. Show
-// the insertion line at the boundary of the whole group, never inside it.
-fn destination(view: &gtk::ListView, x: f64, y: f64) -> Option<(gtk::Widget, String, bool)> {
+fn destination(
+    view: &gtk::ListView,
+    source: &Node,
+    x: f64,
+    y: f64,
+) -> Option<(gtk::Widget, Destination)> {
     if !view.contains(x, y) {
         return None;
     }
+    if is_search(&source.key) {
+        let point = gtk::graphene::Point::new(x as f32, y as f32);
+        let (row, _, item) = rows(view).find(|(row, _, _)| {
+            row.compute_bounds(view)
+                .is_some_and(|bounds| bounds.contains_point(&point))
+        })?;
+        let target = node_of(item.upcast_ref())?;
+        // Only a different parent can accept a shortcut. A drop on a
+        // sibling search or anywhere in a mailbox is a no-op.
+        if !is_search(&target.key) || source.key[..source.key.len() - 1] == target.key {
+            return None;
+        }
+        let folder = match target.special.as_deref() {
+            Some("searches") => None,
+            Some("search-folder") => Some(target.label),
+            _ => return None,
+        };
+        return Some((
+            row,
+            Destination::Search {
+                name: source.label.clone(),
+                folder,
+            },
+        ));
+    }
+    // The area below an account's midpoint includes its expanded folders.
+    // Keep the insertion line at a group boundary, past both pinned groups.
+    let first = view
+        .model()
+        .and_downcast::<gtk::SingleSelection>()?
+        .model()
+        .and_downcast::<gtk::TreeListModel>()?
+        .child_row(2)?
+        .position();
     let mut last = None;
-    for (row, _, item) in rows(view) {
+    for (row, _, item) in rows(view).filter(|(_, _, item)| item.position() >= first) {
         if item.depth() == 0
             && let Some(bounds) = row.compute_bounds(view)
             && y < f64::from(bounds.y() + bounds.height() / 2.0)
@@ -205,7 +270,14 @@ fn destination(view: &gtk::ListView, x: f64, y: f64) -> Option<(gtk::Widget, Str
     }
     let (row, item, after) = last?;
     let account = node_of(item.upcast_ref())?.key.into_iter().next()?;
-    Some((row, account, after))
+    Some((
+        row,
+        Destination::Account {
+            source: source.key.first()?.clone(),
+            target: account,
+            after,
+        },
+    ))
 }
 
 #[cfg(test)]

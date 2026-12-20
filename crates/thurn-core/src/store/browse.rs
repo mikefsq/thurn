@@ -570,6 +570,12 @@ impl Browse {
             .query_row([id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize))).optional()?)
     }
 
+    /// The summary message is repeated at this ordinal in an expanded conversation.
+    pub fn summary_offset(&self, id: i64) -> Result<Option<usize>> {
+        Ok(self.store.db.prepare_cached("SELECT ord FROM members WHERE id=?1 AND root=?1")?
+            .query_row([id], |r| Ok(r.get::<_, i64>(0)? as usize)).optional()?)
+    }
+
     pub fn replies(&self, root: i64, offset: usize, limit: usize) -> Result<Vec<Slot>> {
         if self.direct() {
             return Ok(vec![]);

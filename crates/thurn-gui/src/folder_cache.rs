@@ -4,7 +4,7 @@ use super::{Gui, RowLoad, list::{PreparedRows, SavedView}};
 use gtk::{gio, glib};
 use std::collections::VecDeque;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -72,7 +72,7 @@ impl Key {
         paths: Paths,
         mode: LoadMode,
         hide: &[i64],
-        names: &HashMap<i64, (String, String)>,
+        names: &super::list::Mailboxes,
         cancelled: Arc<AtomicBool>,
         opening: Option<(i64, Vec<thurn_core::store::Row>)>,
     ) -> anyhow::Result<Loaded> {
@@ -289,6 +289,7 @@ impl Gui {
                     g.list.install(prepared, &[]).discard();
                     g.rows.refilling.set(false);
                     g.rows.opening_visible.set(true);
+                    g.feedback.hide();
                     timer.record("folder_opening",count);
                     g.count.set_text(&format!("Showing {count} messages · loading full list…"));
                     log::debug!("Opening headers displayed for {} folders", spec.folders.len());
@@ -313,8 +314,7 @@ impl Gui {
                 Err(e) => {
                     g.rows.select_after_load.set(None);
                     g.list_spinner.stop();
-                    g.count.set_text(if g.rows.opening_visible.get() { "Full list unavailable" } else { "" });
-                    g.set_status(&format!("Message list: {e:#}"), true);
+                    g.list_failed(&e);
                 }
             }
             g.warm_next();
@@ -357,7 +357,7 @@ impl Gui {
         timer.record("list_install",count);
         self.rows.seq.set(seq);
         self.list_spinner.stop();
-        self.count.set_text(&format!("{count} messages"));
+        self.show_count(count);
     }
 }
 

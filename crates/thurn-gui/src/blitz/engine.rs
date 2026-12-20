@@ -88,6 +88,13 @@ impl Page {
         let text_mode = page.mode == Mode::Text;
         let raw = if text_mode { page.alternative.take() } else { Some(std::mem::take(&mut page.source)) };
         let html = raw.as_deref().and_then(thurn_render::blitz::filter);
+        if page.mode == Mode::Quote {
+            let filtered = html.ok_or_else(|| anyhow::anyhow!("Rejected quote"))?;
+            let clean = Self::clean(&filtered, "")?;
+            write_bytes(out, clean.as_bytes(), MAX_PAGE)?;
+            out.flush()?;
+            return Ok(None);
+        }
         if let Some(raw) = raw.filter(|_| html.is_none() && page.source.is_empty()) {
             let text = mail_parser::decoders::html::html_to_text(&raw);
             Fallback { rejected: true, text, links: vec![] }.write(out)?;
@@ -118,6 +125,18 @@ impl Page {
         Self::prepare(page, &mut io::sink()).unwrap().unwrap()
     }
 
+    /// Both the reader and composer resolve visibility before dropping sender
+    /// styles. No network provider, image decoding or display theme is needed for quotes.
+    fn clean(source: &str, css: &str) -> Result<String> {
+        let mut page = Self::parse(source, DocumentConfig::default());
+        page.sanitizer.layout(
+            &mut page.doc,
+            Viewport { window_size: (800, 600), ..Default::default() },
+            None,
+        );
+        super::clean::document(&page.doc, css)
+    }
+
     fn from_filtered(page: Input) -> Result<Self> {
         let Input { mode, source, css, images, .. } = page;
         Ok(match mode {
@@ -125,17 +144,8 @@ impl Page {
                 let images = Images { inline: images, ..Default::default() };
                 Self::parse(&source, DocumentConfig { net_provider: Some(Arc::new(images)), ..Default::default() })
             }
-            Mode::Clean => {
-                // Resolve visibility before discarding the sender's styles.
-                // Both passes use the null resource loader.
-                let mut page = Self::parse(&source, DocumentConfig::default());
-                page.sanitizer.layout(
-                    &mut page.doc,
-                    Viewport { window_size: (800, 600), ..Default::default() },
-                    None,
-                );
-                let clean = super::clean::document(&page.doc, &css)?;
-                drop(page);
+            Mode::Clean | Mode::Quote => {
+                let clean = Self::clean(&source, &css)?;
                 let mut page = Self::parse(&clean, DocumentConfig::default());
                 let mut links = Vec::new();
                 for (_, node) in page.doc.tree().iter() {
@@ -265,6 +275,25 @@ impl Page {
         runs
     }
 
+    // Blitz joins inline roots with spaces. Each root is a separate block;
+    // its shaped text already contains hard breaks and excludes soft wraps.
+    fn selected_text(&self, ranges: impl IntoIterator<Item = (NodeId, usize, usize)>) -> Option<String> {
+        let mut text = String::new();
+        for (id, start, end) in ranges {
+            let data = self.doc.get_node(id)?.element_data()?.inline_layout_data.as_ref()?;
+            let mut chars = data.text.get(start..end)?.char_indices()
+                .filter(|(i, _)| !data.is_inline_box_char(start + i))
+                .map(|(_, c)| c);
+            let Some(first) = chars.next() else { continue };
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push(first);
+            text.extend(chars);
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     fn find(&mut self, dir: Option<bool>, reply: &mut Reply) {
         self.doc.clear_text_selection();
         let Some(re) = self.query.as_ref() else { return };
@@ -332,7 +361,7 @@ impl Page {
         };
         let z = f64::from(a.zoom);
         self.doc.set_viewport_scroll(Point { x: a.x as f64 / z, y: a.y as f64 / z });
-        let draw = matches!(ev, Event::Draw);
+        let read_selection = !matches!(ev, Event::Draw | Event::All);
         match ev {
             Event::Click(x, y) | Event::Hover(x, y) => {
                 reply.link = self.link(x / a.zoom, y / a.zoom);
@@ -345,13 +374,10 @@ impl Page {
                 let runs = self.text_runs();
                 if let (Some(&(first, _)), Some(&(last, text))) = (runs.first(), runs.last()) {
                     let end = text.len();
-                    self.doc.set_text_selection(first, 0, last, end);
                     // Blitz can lose a selection ending in an anonymous block
                     // (e.g. a link after a paragraph). Copy the same layout runs.
-                    if self.doc.get_selected_text().is_none() {
-                        reply.selection =
-                            Some(self.text_runs().into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n"));
-                    }
+                    reply.selection = self.selected_text(runs.into_iter().map(|(id, s)| (id, 0, s.len())));
+                    self.doc.set_text_selection(first, 0, last, end);
                 }
             }
             Event::Find(term) => {
@@ -367,8 +393,8 @@ impl Page {
         if reply.unchanged {
             return Ok((reply, vec![]));
         }
-        if !draw && reply.selection.is_none() {
-            reply.selection = self.doc.get_selected_text();
+        if read_selection {
+            reply.selection = self.selected_text(self.doc.get_text_selection_ranges());
         }
         let buf = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
             |scene| blitz_paint::paint_scene(scene, &mut self.doc, 1.0, w, h, 0, 0),
@@ -433,7 +459,7 @@ mod tests {
                 let selected = page.handle(a, Event::Begin(x, y, Unit::Word))?.0;
                 assert_eq!(selected.selection.as_deref(), Some("Café"));
                 let forward = page.handle(a, Event::Extend(x, bottom))?.0.selection.unwrap();
-                assert!(forward.starts_with("Café alpha") && forward.ends_with("Beta"), "{forward:?}");
+                assert_eq!(forward, if plain { "Café alpha\n\nBeta" } else { "Café alpha\nBeta" });
                 page.handle(a, Event::Begin(x, bottom, Unit::Word))?;
                 assert_eq!(page.handle(a, Event::Extend(x, y))?.0.selection, Some(forward));
                 let line = page.handle(a, Event::Begin(x, y, Unit::Line))?.0.selection.unwrap();
@@ -443,12 +469,26 @@ mod tests {
                 let (gap, pixels) =
                     page.handle(a, Event::Extend(if plain { 1. } else { x }, (y + bottom) / 2.))?;
                 assert!(gap.unchanged && pixels.is_empty());
-                assert_eq!(page.doc.get_selected_text(), Some(prior));
+                assert_eq!(page.selected_text(page.doc.get_text_selection_ranges()), Some(prior));
                 let both = page.handle(a, Event::Extend(150., bottom))?.0.selection.unwrap();
                 assert!(both.contains("alpha") && both.contains("Beta end"), "{both:?}");
                 let (release, pixels) = page.handle(a, Event::Extend(150., bottom))?;
                 assert!(release.unchanged && pixels.is_empty());
                 assert!(page.handle(a, Event::Begin(x, y, Unit::Character))?.0.selection.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn html_selection_keeps_hard_breaks_only() -> Result<()> {
+        let html = "<p>One <b>long</b> line that wraps in narrow windows<br>Two</p><div>Three</div>";
+        for clean in [false, true] {
+            let mut page = Page::new(Input::html(html.into(), clean, vec![]));
+            for width in [130, 640] {
+                let a = Area { width, height: 320, x: 0, y: 0, scale: 1, zoom: 1. };
+                let text = page.handle(a, Event::All)?.0.selection.unwrap();
+                assert_eq!(text, "One long line that wraps in narrow windows\nTwo\nThree");
             }
         }
         Ok(())

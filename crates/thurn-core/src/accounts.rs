@@ -23,9 +23,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Verify the selected calendar protocol before fixing it in a new account.
+/// Authorize a new account and optionally verify JMAP calendar support before adding it.
 /// Keep any new OAuth grant in memory until the user finishes adding the account.
-pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec, cancellation: crate::oauth::Cancellation) -> Result<Option<crate::oauth::Token>> {
+pub fn check_new_account(paths: &Paths, spec: &Spec, cancellation: crate::oauth::Cancellation) -> Result<Option<crate::oauth::Token>> {
     let mut cfg = validate_edit(&paths.config_file, &with_new_account(&paths.config_file, spec)?)?;
     // The connection test needs the proposed credential only in memory.
     let acct = cfg.accounts.last_mut().context("Missing new account")?;
@@ -41,14 +41,16 @@ pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec, cancellation: crate::
         let mut signin = crate::oauth::begin(acct, false, &cfg)?;
         cancellation.check()?;
         signin.cancellation = cancellation.clone();
-        anyhow::ensure!(!signin.paste, "Calendar setup requires a loopback sign-in");
+        anyhow::ensure!(!signin.paste, "Account setup requires a loopback sign-in");
         crate::oauth::open_browser(&signin.url);
         let token = crate::oauth::exchange(acct, signin, None)?;
         cancellation.check()?;
-        if token.calendar_granted() { crate::send::block_on(crate::jmap_calendar::test_bearer(acct, token.bearer()))?; }
+        if spec.jmap_calendars && !spec.calendars_disabled && token.calendar_granted() { crate::send::block_on(crate::jmap_calendar::test_bearer(acct, token.bearer()))?; }
         Ok(Some(token))
     } else {
-        crate::send::block_on(crate::jmap_calendar::test(acct, paths))?;
+        if spec.jmap_calendars && !spec.calendars_disabled {
+            crate::send::block_on(crate::jmap_calendar::test(acct, paths))?;
+        }
         Ok(None)
     }
 }
@@ -56,6 +58,35 @@ pub fn check_new_jmap_calendar(paths: &Paths, spec: &Spec, cancellation: crate::
 /// Remove the account, its index and saved credentials. Purge additionally
 /// deletes the managed Maildir. Attached archives always stay on disk.
 pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config, Option<std::path::PathBuf>, Option<&'static str>)> {
+    apply_removal(paths, name, purge, None)
+}
+
+/// Bind destructive confirmation to the reviewed settings, folder and outbox.
+pub struct Removal {
+    name: String,
+    config_hash: String,
+    pub path: Option<std::path::PathBuf>,
+    pub scheduled: i64,
+    pub recovery: i64,
+}
+
+impl Removal {
+    pub fn review(paths: &Paths, store: &crate::store::Store, name: &str) -> Result<(Config, Self)> {
+        let text = read_config_text(&paths.config_file)?;
+        let cfg = validate_text(&text)?;
+        let (scheduled, recovery) = store.outbox_counts(name)?;
+        let path = paths.mail_locations()?.0.remove(name);
+        Ok((cfg, Self { name: name.into(), config_hash: crate::store::sha_hex(text.as_bytes()), path, scheduled, recovery }))
+    }
+
+    pub fn apply(self, paths: &Paths, purge: bool) -> Result<Option<&'static str>> {
+        apply_removal(paths, &self.name, purge, Some(&self)).map(|(_, _, warning)| warning)
+    }
+}
+
+type Removed = (Config, Option<std::path::PathBuf>, Option<&'static str>);
+
+fn apply_removal(paths: &Paths, name: &str, purge: bool, reviewed: Option<&Removal>) -> Result<Removed> {
     let profile = crate::store::verify::profile_lock(paths)?;
     profile.try_lock().context("Another Thurn process is using this profile. Stop syncing there before removing an account.")?;
     let original = read_config_text(&paths.config_file)?;
@@ -71,7 +102,12 @@ pub fn remove_account(paths: &Paths, name: &str, purge: bool) -> Result<(Config,
     // Check configuration writability before committing the removal.
     drop(stage(&ConfigEdit::lock(&paths.config_file)?.path, text.as_bytes())?);
     let dir = paths.mail_locations()?.0.remove(name);
-    let warning = crate::store::deletion::remove(paths, name, &original, &text, local, purge)?;
+    if let Some(r) = reviewed {
+        anyhow::ensure!(r.config_hash == crate::store::sha_hex(original.as_bytes()) && r.path == dir,
+            "Settings changed. Review the account before removing it.");
+    }
+    let warning = crate::store::deletion::remove(paths, name, &original, &text, local, purge,
+        reviewed.map(|r| (r.scheduled, r.recovery)))?;
     Ok((remaining, dir, warning))
 }
 

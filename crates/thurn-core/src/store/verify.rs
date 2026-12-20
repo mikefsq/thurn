@@ -1042,6 +1042,13 @@ mod tests {
             INSERT INTO sent_actions(sent_account,sent_id,source_account,source_id,kind)
                 VALUES('other','sent','test','original',1);
         ")?;
+        let (_, removal) = accounts::Removal::review(&paths, &s, "test")?;
+        assert_eq!((removal.scheduled, removal.recovery), (1, 0));
+        assert!(path.starts_with(removal.path.as_ref().unwrap()));
+        s.db.execute("UPDATE outbox SET state='review' WHERE account='test'", [])?;
+        assert!(removal.apply(&paths, true).unwrap_err().to_string().contains("outbox changed"));
+        assert!(path.exists());
+        s.db.execute("UPDATE outbox SET state='scheduled' WHERE account='test'", [])?;
         let other = Store::open(&paths)?;
         let old = other.upsert_folder("retained", "INBOX", None, Some("inbox"), true)?;
         other.insert_headers(old, &[parse_header(1, RAW, None, RAW.len() as u32, SEEN)])?;

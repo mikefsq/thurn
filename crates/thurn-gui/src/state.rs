@@ -6,11 +6,11 @@ pub(super) struct UiState {
     pub(super) compose_headers: Vec<String>,
     pub(super) widths: Vec<(String, i32)>,
     pub(super) sort: Option<(String, bool)>,
-    pub(super) folders_pane: Option<i32>,
-    pub(super) preview_pane: Option<i32>,
+    pub(super) layout: layout::Layout,
     pub(super) size: Option<(i32, i32)>,
     pub(super) collapsed: HashSet<Vec<String>>,
     pub(super) view: Option<(String, String)>,
+    pub(super) unified: Option<Unified>,
     pub(super) threads: bool,
     pub(super) hidden: Vec<String>,
     /// Message text size (1.0 = as the theme has it).
@@ -19,16 +19,18 @@ pub(super) struct UiState {
     #[cfg(target_os = "macos")]
     pub(super) hide_menu_bar: bool,
     pub(super) account_order: Vec<String>,
-    /// Optional columns switched on (Recipients, Size, Tags, Account).
+    pub(super) excluded_accounts: HashSet<String>,
+    /// Optional columns switched on (Recipients, Size, Tags, Account, Account Color).
     pub(super) extra: Vec<String>,
     pub(super) order: Vec<String>,
 }
 
-pub(super) const OPTIONAL_COLUMNS: [&str; 4] = ["to", "size", "tags", "account"];
+pub(super) const OPTIONAL_COLUMNS: [&str; 5] = ["to", "size", "tags", "account", "account-color"];
 
 impl UiState {
     pub(super) fn load(path: &std::path::Path) -> Self {
         let mut s = UiState { threads: true, zoom: 1.0, ..Default::default() };
+        s.collapsed.insert(Vec::new());
         let Ok(text) = std::fs::read_to_string(path) else { return s };
         let mut layout_version = 1;
         for line in text.lines() {
@@ -40,8 +42,13 @@ impl UiState {
                     }
                 }
                 "sort" => s.sort = v.split_once(' ').map(|(c, d)| (c.to_string(), d == "asc")),
-                "pane.folders" => s.folders_pane = v.parse().ok(),
-                "pane.preview" => s.preview_pane = v.parse().ok(),
+                "pane.folders" => s.layout.folder_width = v.parse().ok(),
+                "pane.preview" => s.layout.height = v.parse().ok(),
+                "pane.width" => s.layout.width = v.parse().ok(),
+                "pane.reading" => s.layout.pane = layout::Pane::parse(v).unwrap_or_default(),
+                "pane.lines" => s.layout.preview_lines = v.parse().ok().filter(|n| *n <= 5).unwrap_or_default(),
+                "pane.list" => s.layout.multiline = v == "multiline",
+                "pane.hide_folders" => s.layout.folders_hidden = v == "true",
                 "size" => s.size = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))),
                 "collapsed" => {
                     s.collapsed.insert(v.split('\u{1f}').map(str::to_string).collect());
@@ -56,6 +63,9 @@ impl UiState {
                 #[cfg(target_os = "macos")]
                 "hide_menu_bar" => s.hide_menu_bar = v == "true",
                 "sidebar_account" => s.account_order.push(v.to_owned()),
+                "unified.expanded" if v == "true" => { s.collapsed.remove(&Vec::new()); }
+                "unified.view" => s.unified = Unified::child(v),
+                "unified.exclude" => { s.excluded_accounts.insert(v.to_owned()); }
                 "compose.headers" => s.compose_headers = v.split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
                 "columns" => s.extra = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
                 "column_layout" => layout_version = v.parse::<u32>().unwrap_or(1),
@@ -89,16 +99,28 @@ impl UiState {
         if let Some((c, asc)) = &self.sort {
             t.push_str(&format!("sort = {c} {}\n", if *asc { "asc" } else { "desc" }));
         }
-        if let Some(p) = self.folders_pane {
+        t.push_str(&format!("pane.reading = {}\npane.list = {}\npane.hide_folders = {}\n",
+            self.layout.pane.name(), if self.layout.multiline { "multiline" } else { "columns" }, self.layout.folders_hidden));
+        t.push_str(&format!("pane.lines = {}\n", self.layout.preview_lines));
+        if let Some(p) = self.layout.width {
+            t.push_str(&format!("pane.width = {p}\n"));
+        }
+        if let Some(p) = self.layout.folder_width {
             t.push_str(&format!("pane.folders = {p}\n"));
         }
-        if let Some(p) = self.preview_pane {
+        if let Some(p) = self.layout.height {
             t.push_str(&format!("pane.preview = {p}\n"));
         }
         if let Some((w, h)) = self.size {
             t.push_str(&format!("size = {w}x{h}\n"));
         }
-        let mut c: Vec<String> = self.collapsed.iter().map(|k| k.join("\u{1f}")).collect();
+        if !self.collapsed.contains(&Vec::new()) {
+            t.push_str("unified.expanded = true\n");
+        }
+        if let Some(u) = self.unified {
+            t.push_str(&format!("unified.view = {}\n", u.role));
+        }
+        let mut c: Vec<String> = self.collapsed.iter().filter(|k| !k.is_empty()).map(|k| k.join("\u{1f}")).collect();
         c.sort();
         for k in c {
             t.push_str(&format!("collapsed = {k}\n"));
@@ -116,6 +138,11 @@ impl UiState {
         t.push_str(&format!("hide_menu_bar = {}\n", self.hide_menu_bar));
         for name in &self.account_order {
             t.push_str(&format!("sidebar_account = {name}\n"));
+        }
+        let mut excluded: Vec<_> = self.excluded_accounts.iter().collect();
+        excluded.sort_unstable();
+        for key in excluded {
+            t.push_str(&format!("unified.exclude = {key}\n"));
         }
         t.push_str(&format!("compose.headers = {}\n", self.compose_headers.join(",")));
         t.push_str(&format!("columns = {}\n", self.extra.join(",")));
@@ -136,6 +163,8 @@ pub(super) fn migrate_message_columns_once() -> std::io::Result<()> {
     assert_eq!(state.order, ["flag", "status", "from", "subject", "date", "attach", "priority"]);
     assert_eq!(state.widths, [("from".into(), 170)]);
     assert_eq!(state.hidden, ["attach"]);
+    assert!(!state.layout.multiline && !state.layout.folders_hidden);
+    assert_eq!(state.layout.pane, layout::Pane::Bottom);
     state.order.swap(0, 6);
     state.widths.push(("status".into(), 42));
     state.save(&path);
@@ -154,12 +183,22 @@ pub(super) fn desktop_layout_round_trips_independently_of_reader_zoom() -> std::
     state.account_order = vec!["Personal".into(), "Work, Studio".into()];
     state.interface_points = Some(14);
     state.zoom = 1.25;
+    state.layout.pane = layout::Pane::Right;
+    state.layout.multiline = true;
+    state.layout.preview_lines = 4;
+    state.layout.height = Some(340);
+    state.layout.width = Some(393);
+    state.layout.folders_hidden = true;
     state.save(&path);
     let saved = UiState::load(&path);
     std::fs::remove_file(path)?;
     assert_eq!(saved.account_order, state.account_order);
     assert_eq!(saved.interface_points, Some(14));
     assert_eq!(saved.zoom, 1.25);
+    assert_eq!(saved.layout.pane, layout::Pane::Right);
+    assert_eq!(saved.layout.preview_lines, 4);
+    assert!(saved.layout.multiline && saved.layout.folders_hidden);
+    assert_eq!((saved.layout.width, saved.layout.height), (Some(393), Some(340)));
     Ok(())
 }
 
@@ -168,7 +207,7 @@ impl Gui {
         let mut hidden = Vec::new();
         let mut extra = Vec::new();
         for &(key, _) in menus::COLUMNS {
-            let visible = self.list.column(key).is_some_and(|col| col.is_visible());
+            let visible = self.column_enabled(key);
             if key == "mailbox" {
                 match self.mailbox_override.get() {
                     Some(true) => extra.push(key.to_owned()),
@@ -187,7 +226,7 @@ impl Gui {
             .filter_map(|c| self.list.columns.iter().find(|(_, x)| *x == c).map(|(k, _)| k.to_string()))
             .collect();
         let mut st = UiState {
-            collapsed: self.folders.collapsed(),
+            collapsed: self.collapsed_folders(),
             threads: self.threaded.get(),
             compose_headers: self.compose_headers.borrow().clone(),
             hidden,
@@ -198,6 +237,7 @@ impl Gui {
             #[cfg(target_os = "macos")]
             hide_menu_bar: !self.menubar.get_visible(),
             account_order: self.folders.account_order.borrow().clone(),
+            excluded_accounts: self.folder_state.excluded.borrow().clone(),
             ..Default::default()
         };
         for (k, c) in &self.list.columns {
@@ -209,13 +249,14 @@ impl Gui {
         {
             st.sort = Some((k.to_string(), sorter.primary_sort_order() == gtk::SortType::Ascending));
         }
-        st.folders_pane = Some(self.folders_paned.position());
-        st.preview_pane = Some(self.preview_paned.position());
+        st.layout = self.current_layout();
         st.size = Some((self.window.width(), self.window.height()));
         if let View::Folder(id) = self.view.get()
             && let Some(f) = self.folder_state.list.borrow().iter().find(|f| f.id == id)
         {
             st.view = Some((f.account.clone(), f.name.clone()));
+        } else if let View::Unified(u) = self.view.get() && u != INBOX {
+            st.unified = Some(u);
         }
         st.save(&self.state_path);
     }

@@ -44,7 +44,7 @@ impl CalendarWin {
             });
         }
         if let Ok(r) = std::env::var("THURN_SHOT_REPEAT") {
-            self.repeat_dialog(self.anchor.get(), Some(&r), |_| {});
+            self.repeat_dialog(self.anchor.get(), Some(self.tz.get()), Some(&r), |_| {});
             glib::timeout_add_local_once(std::time::Duration::from_millis(1500), || {
                 crate::devshots::snapshot_titled(|t| t == "Custom Repeat", &crate::devshots::path("tool3.png"));
             });

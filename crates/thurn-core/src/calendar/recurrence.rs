@@ -119,6 +119,27 @@ impl Rule {
 }
 
 use super::Date;
+
+/// Preview regular slots, retaining the original start for counted series.
+/// Exclusions and moved occurrences are shown separately in the calendar.
+pub fn preview_rule(rule: &str, start: civil::DateTime, from: civil::DateTime, zone: Tz) -> Option<Vec<civil::DateTime>> {
+    let first = When::At(zone.strict(start)?, zone);
+    let r = Rule::new(rule, first)?;
+    let lo = zone.strict(from)?;
+    let hi = lo.checked_add(SignedDuration::from_hours(24 * 366 * 20)).unwrap_or(Timestamp::MAX);
+    Some(r.between(lo, hi, 3).ok()?.into_iter().take(3).map(|t| zone.display(t).datetime()).collect())
+}
+
+#[test]
+fn preview_counts_from_master_and_keeps_wall_time() {
+    let start = civil::date(2026, 3, 1).at(9, 0, 0, 0);
+    let next = civil::date(2026, 3, 8).at(9, 0, 0, 0);
+    let tz = super::zone("America/New_York");
+    assert_eq!(preview_rule("FREQ=WEEKLY;COUNT=2", start, next, tz).unwrap(), [next]);
+    assert_eq!(preview_rule("FREQ=WEEKLY", start, start, tz).unwrap().len(), 3);
+    assert_eq!(preview_rule("FREQ=WEEKLY;UNTIL=20260305", start, start, tz).unwrap(), [start]);
+}
+
 /// A repeat rule in words: "Every 2 weeks on Mon, Wed, 10 times".
 pub fn describe_rule(rule: &str) -> String {
     let mut freq = "";

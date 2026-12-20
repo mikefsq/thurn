@@ -56,6 +56,7 @@ pub(crate) fn set_entry(kind: &str, name: &str, secret: &str, legacy: bool) -> R
         let coll = ss.get_default_collection().context("the keyring has no default collection")?;
         coll.ensure_unlocked()?;
         let label = match kind.as_str() {
+            "sharing" => format!("thurn: file sharing for {name}"),
             "client_secret" => format!("thurn: OAuth client secret for {name}"),
             "password" => format!("thurn: password for {name}"),
             "dav" if legacy => format!("thurn: contacts and calendars password for {name}"),
@@ -100,7 +101,7 @@ fn metadata(item: &secret_service::blocking::Item<'_>) -> Result<Option<Entry>> 
         return Ok(None);
     };
     if attrs.get("application").map(String::as_str) != Some(APP)
-        || !matches!(kind.as_str(), "password" | "dav" | "cal" | "oauth" | "oauth-v2" | "client_secret")
+        || !matches!(kind.as_str(), "password" | "dav" | "cal" | "oauth" | "oauth-v2" | "client_secret" | "sharing")
         || name.is_empty()
     {
         return Ok(None);

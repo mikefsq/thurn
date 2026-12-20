@@ -1,4 +1,4 @@
-//! Display All Inboxes and each account's folder tree with role icons and unread counts.
+//! Display All Inboxes, Searches and each account's folder tree with role icons and unread counts.
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod account_order;
+pub(crate) use account_order::Destination;
 
 pub const ROLE_CSS: &str = "
 .role-inbox { color: #0a84ff; }
@@ -63,6 +64,13 @@ fn icon_for(n: &Node) -> &'static str {
     if n.key.is_empty() {
         return "folder-download-symbolic";
     }
+    if crate::searches::tree::is_search(&n.key) {
+        return match n.special.as_deref() {
+            Some("search-folder") => "folder-symbolic",
+            Some("query") => "system-search-symbolic",
+            _ => "folder-saved-search-symbolic",
+        };
+    }
     if n.depth == 0 {
         return "folder-remote-symbolic";
     }
@@ -83,9 +91,13 @@ pub fn acct_class(account: &str) -> String {
     format!("acct-{}", account.bytes().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// CSS giving each account its color (bar in the folder pane).
+/// Keep the folder stripe and the reader's account label in sync.
 pub fn account_css(cfg: &thurn_core::config::Config) -> String {
-    cfg.accounts.iter().map(|a| format!(".{} {{ background: {}; }}\n", acct_class(&a.name), cfg.account_color(&a.name))).collect()
+    cfg.mailbox_names().map(|key| {
+        let class = acct_class(key);
+        let color = cfg.account_color(key);
+        format!(".acct-bar.{class} {{ background: {color}; }}\n.msg-header .{class} {{ border-left: 4px solid {color}; padding-left: 6px; }}\n")
+    }).collect()
 }
 
 fn node_of(obj: &glib::Object) -> Option<Node> {
@@ -122,6 +134,15 @@ impl FolderPane {
         let hover = on_hover.clone();
         let labels = Rc::new(RefCell::new(Vec::new()));
         let setup_labels = labels.clone();
+        // Separate Searches and the first account from the preceding group. Apply
+        // the margin outside the selection, once GTK has installed the row.
+        let roots = root.clone();
+        let space_account = move |expander: &gtk::TreeExpander| {
+            if expander.is_mapped() && let Some(row) = expander.parent() {
+                let first = expander.list_row().is_some_and(|r| r.depth() == 0 && (r.item() == roots.item(1) || r.item() == roots.item(2)));
+                row.set_margin_top(if first { 8 } else { 0 });
+            }
+        };
         factory.connect_setup(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -137,6 +158,8 @@ impl FolderPane {
             row.append(&count);
             let expander = gtk::TreeExpander::new();
             expander.set_child(Some(&row));
+            expander.connect_map(space_account.clone());
+            expander.connect_list_row_notify(space_account.clone());
             let target = gtk::DropTarget::new(glib::types::Type::STRING, gtk::gdk::DragAction::MOVE | gtk::gdk::DragAction::COPY);
             let od = od.clone();
             let preferred = |target: &gtk::DropTarget, _: f64, _: f64| {
@@ -191,6 +214,7 @@ impl FolderPane {
             let clicked = item.downgrade();
             click.connect_pressed(move |gesture, _, x, y| {
                 if let (Some(f), Some(row), Some(item)) = (cx.borrow().clone(), gesture.widget(), clicked.upgrade()) {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
                     f(item.position(), &row, x, y);
                 }
             });
@@ -209,7 +233,7 @@ impl FolderPane {
             // Synthetic rows use an empty path because they have no folder drop target.
             row.set_widget_name(&node.folder.map(|f| f.to_string()).unwrap_or_default());
             let bar = row.first_child().and_downcast::<gtk::Box>().unwrap();
-            let is_account = node.depth == 0 && !node.key.is_empty();
+            let is_account = node.depth == 0 && node.key.first().is_some_and(|k| !k.is_empty());
             bar.set_visible(is_account);
             for c in bar.css_classes() {
                 if c.starts_with("acct-") && c != "acct-bar" {
@@ -245,6 +269,10 @@ impl FolderPane {
             view, on_drop, on_hover, context, selection, tree, root, children, structure: RefCell::default(), counts, labels,
             account_order: RefCell::default(),
         }
+    }
+
+    pub fn has_unified_children(&self) -> bool {
+        self.structure.borrow().first().is_some_and(|n| n.has_children)
     }
 
     /// Keys of folded nodes, to remember them.
@@ -285,9 +313,10 @@ impl FolderPane {
         if *self.structure.borrow() == nodes { return; }
         let mut kids: HashMap<Vec<String>, Vec<Node>> = HashMap::new();
         for n in &nodes {
-            // Derive parent keys by removing the final path component.
+            // Combined roles have the empty All Inboxes key as their parent.
             if n.depth > 0 {
-                let parent = n.key[..n.key.len() - 1].to_vec();
+                let parent = if crate::Unified::from_node(n).is_some() { vec![] }
+                    else { n.key[..n.key.len() - 1].to_vec() };
                 kids.entry(parent).or_default().push(n.clone());
             }
         }
@@ -311,13 +340,33 @@ impl FolderPane {
             }
         }
         if let Some(key) = select {
-            for i in 0..self.tree.n_items() {
-                if let Some(row) = self.tree.row(i)
-                    && node_of(row.upcast_ref()).is_some_and(|n| &n.key == key)
-                {
-                    self.selection.set_selected(i);
-                    break;
-                }
+            self.select_visible(key);
+        }
+    }
+
+    pub fn select_visible(&self, key: &[String]) {
+        for i in 0..self.tree.n_items() {
+            if let Some(row) = self.tree.row(i)
+                && node_of(row.upcast_ref()).is_some_and(|n| n.key == key)
+            {
+                self.selection.set_selected(i);
+                break;
+            }
+        }
+    }
+
+    pub fn expand_all(&self, expand: bool) {
+        if expand {
+            // The model grows as children are inserted after their parent.
+            let mut i = 0;
+            while i < self.tree.n_items() {
+                if let Some(row) = self.tree.row(i) { row.set_expanded(true); }
+                i += 1;
+            }
+        } else {
+            // Removing a subtree must not invalidate the remaining indices.
+            for i in (0..self.tree.n_items()).rev() {
+                if let Some(row) = self.tree.row(i) { row.set_expanded(false); }
             }
         }
     }
@@ -336,16 +385,23 @@ impl FolderPane {
 
     /// Expand ancestor nodes before selecting the target folder.
     pub fn select_key(&self, key: &[String]) {
+        self.reveal_key(key, true);
+    }
+
+    pub fn reveal_key(&self, key: &[String], select: bool) {
         loop {
             let mut opened = false;
             for i in 0..self.tree.n_items() {
                 let Some(row) = self.tree.row(i) else { continue };
                 let Some(n) = node_of(row.upcast_ref()) else { continue };
                 if n.key == key {
-                    self.selection.set_selected(i);
+                    if select { self.selection.set_selected(i); }
                     return;
                 }
-                if !n.key.is_empty() && key.starts_with(&n.key) && n.has_children && !row.is_expanded() {
+                let ancestor = if n.key.is_empty() {
+                    key.first().is_some_and(String::is_empty) && !crate::searches::tree::is_search(key)
+                } else { key.starts_with(&n.key) };
+                if ancestor && n.has_children && !row.is_expanded() {
                     row.set_expanded(true);
                     opened = true;
                     break;
@@ -362,6 +418,10 @@ impl FolderPane {
         let cur = self.selection.selected();
         let next = if cur == gtk::INVALID_LIST_POSITION { 0 } else if forward { (cur + 1).min(n.saturating_sub(1)) } else { cur.saturating_sub(1) };
         self.selection.set_selected(next);
+    }
+
+    pub fn node_at(&self, pos: u32) -> Option<Node> {
+        self.tree.item(pos).and_then(|o| node_of(&o))
     }
 
     pub fn selected(&self) -> Option<Node> {

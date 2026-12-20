@@ -33,7 +33,7 @@ pub(super) fn with_context(w: &impl IsA<gtk::Widget>, li: &gtk::ListItem, ctx: &
 
 impl MessageList {
     pub fn new() -> Self {
-        let mailboxes: Rc<RefCell<HashMap<i64, (String, String)>>> = Default::default();
+        let mailboxes: Rc<RefCell<Mailboxes>> = Default::default();
         let ctx: ContextFn = Default::default();
         use thurn_core::compose::Priority;
         let flag = cells::flag_column(&ctx);
@@ -56,7 +56,7 @@ impl MessageList {
 
         let selection = gtk::MultiSelection::new(Some(model::RowModel::new()));
         let tags: Tags = Default::default();
-        let subject = subject_column(&ctx, &selection, &tags);
+        let subject = subject_column(&ctx, &selection, &tags, None);
         subject.set_sorter(Some(&sorter(|a, b| {
             thurn_core::threads::base_subject(&a.row.subject).cmp(&thurn_core::threads::base_subject(&b.row.subject))
         })));
@@ -64,34 +64,7 @@ impl MessageList {
         status.set_sorter(Some(&sorter(|a, b| (a.row.flags & store::SEEN).cmp(&(b.row.flags & store::SEEN)))));
         let sent_folders: Rc<RefCell<std::collections::HashSet<i64>>> = Default::default();
         let sf = sent_folders.clone();
-        let from = label_column(
-            &ctx,
-            "Correspondents",
-            0.0,
-            move |i| {
-                let r = &i.row;
-                // Show recipients in outgoing folders so the correspondent remains identifiable.
-                if sf.borrow().contains(&r.folder_id) {
-                    return format!("→ {}", names_only(&r.recipients)).into();
-                }
-                if r.check >= 2 {
-                    format!("⚠ {}", r.sender).into()
-                } else if r.new_sender {
-                    format!("✱ {}", r.sender).into()
-                } else {
-                    r.sender.as_str().into()
-                }
-            },
-            |i| Style {
-                accent: match (i.row.check, i.row.new_sender) {
-                    (3, _) => Some("bad"),
-                    (2, _) => Some("warn"),
-                    (_, true) => Some("newsender"),
-                    _ => None,
-                },
-                ..unread(i)
-            },
-        );
+        let from = label_column(&ctx, "Correspondents", 0.0, move |i| cells::correspondent(i, &sf), cells::sender_style);
         from.set_sorter(Some(&sorter(|a, b| a.row.sender.to_lowercase().cmp(&b.row.sender.to_lowercase()))));
         let to = label_column(&ctx, "Recipients", 0.0, |i| names_only(&i.row.recipients).into(), unread);
         to.set_sorter(Some(&sorter(|a, b| a.row.recipients.to_lowercase().cmp(&b.row.recipients.to_lowercase()))));
@@ -115,21 +88,22 @@ impl MessageList {
             &ctx,
             "Account",
             0.0,
-            move |i| acct_names.borrow().get(&i.row.folder_id).map(|(n, _)| n.split('/').next().unwrap_or("").to_string()).unwrap_or_default().into(),
+            move |i| acct_names.borrow().get(&i.row.folder_id).map(|m| m.account.clone()).unwrap_or_default().into(),
             dim,
         );
         account.set_sorter(Some(&sorter(|a, b| a.row.folder_id.cmp(&b.row.folder_id))));
-        let date = label_column(&ctx, "Date", 0.0, |i| column_date(i.date).into(), unread);
+        let date = label_column(&ctx, "Date", 0.0, |i| short_date(i.date).into(), unread);
         date.set_sorter(Some(&sorter(|a, b| a.date.cmp(&b.date).then(a.row.id.cmp(&b.row.id)))));
 
         let names2 = mailboxes.clone();
-        let mailbox = mailbox_column(&ctx, &mailboxes);
+        let mailbox = mailbox_column(&ctx, &mailboxes, false);
         mailbox.set_sorter(Some(&sorter(move |a, b| {
             let n = names2.borrow();
-            n.get(&a.row.folder_id).map(|x| &x.0).cmp(&n.get(&b.row.folder_id).map(|x| &x.0))
+            n.get(&a.row.folder_id).map(|x| &x.name).cmp(&n.get(&b.row.folder_id).map(|x| &x.name))
         })));
 
         let columns = vec![
+            ("account-color", mailbox_column(&ctx, &mailboxes, true)),
             ("flag", flag.clone()),
             ("status", status),
             ("subject", subject),
@@ -157,22 +131,11 @@ impl MessageList {
         let header_menu = crate::menus::column_menu();
         for (key, c) in &columns {
             c.set_header_menu(Some(&header_menu));
-            c.set_resizable(true);
-            c.set_fixed_width(match *key {
-                "flag" | "priority" | "attach" => 34,
-                "subject" => 420,
-                "status" => 38,
-                "from" => 240,
-                "to" => 200,
-                "date" => 130,
-                "size" => 70,
-                "tags" => 120,
-                "account" => 110,
-                _ => 140,
-            });
+            c.set_resizable(*key != "account-color");
+            c.set_fixed_width(super::resize::default_width(key));
             view.append_column(c);
             // Center icon-only titles over their indicators, keeping the full resize target.
-            if matches!(*key, "flag" | "status" | "attach" | "priority")
+            if matches!(*key, "account-color" | "flag" | "status" | "attach" | "priority")
                 && let Some((_, label)) = crate::menus::COLUMNS.iter().find(|(k, _)| k == key)
                 && let Some(title) = view.first_child().and_then(|header| header.last_child())
                 && let Some(content) = title.first_child()
@@ -185,13 +148,26 @@ impl MessageList {
             }
         }
 
+        // Keep the compact status target independent of customized column widths.
+        let stripe = mailbox_column(&ctx, &mailboxes, true);
+        stripe.set_fixed_width(12);
+        let mark = status_column(&ctx);
+        mark.set_fixed_width(32);
+        let snippets = Rc::new(super::snippets::Snippets::default());
+        let summary = subject_column(&ctx, &selection, &tags, Some((sent_folders.clone(), snippets.clone())));
+        summary.set_expand(true);
+        for column in [&stripe, &mark, &summary] {
+            column.set_visible(false);
+            view.append_column(column);
+        }
+
         // Build thread rows on demand. GTK sorting and tree models would materialize the entire
         // folder.
         view.set_model(Some(&selection));
         view.add_css_class("messages");
         let drag: DragFn = Default::default();
         DRAG.with(|d| *d.borrow_mut() = Some(drag.clone()));
-        let list = Self { view, context: ctx, drag, selection, sort: Default::default(), columns, text_widths: Default::default(), mailboxes, tags, sent_folders };
+        let list = Self { view, snippets, context: ctx, drag, selection, sort: Default::default(), columns, multiline: [stripe, mark, summary], fit: Default::default(), mailboxes, tags, sent_folders };
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let sel = list.selection.clone();

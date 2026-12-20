@@ -62,29 +62,31 @@ fn ago(s: &str) -> Result<i64> {
     }
 }
 
-/// Split into tokens, keeping "quoted phrases" (also after a prefix: subject:"a b").
-pub(crate) fn tokens(q: &str) -> Vec<String> {
-    let mut out = vec![];
-    let mut cur = String::new();
+/// Byte ranges of editable terms, including the quotes in subject:"a b".
+pub fn term_ranges(q: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut start = 0;
     let mut quoted = false;
-    for c in q.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                cur.push(c);
-            }
-            c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
+    q.char_indices().chain([(q.len(), ' ')]).filter_map(move |(i, c)| {
+        if c == '"' { quoted = !quoted; }
+        if i == q.len() || (!quoted && c.is_whitespace()) {
+            let term = start..i;
+            start = i + c.len_utf8();
+            if !term.is_empty() { return Some(term); }
         }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+        None
+    })
+}
+
+pub(crate) fn tokens(q: &str) -> Vec<String> {
+    term_ranges(q).map(|r| q[r].to_string()).collect()
+}
+
+/// Only a complete scope operator overrides the folder selected in Mail.
+pub fn explicit_scope(q: &str) -> bool {
+    term_ranges(q).any(|r| q[r].split_once(':').is_some_and(|(key, value)| {
+        (key.eq_ignore_ascii_case("in") || key.eq_ignore_ascii_case("account"))
+            && !value.trim_matches('"').is_empty()
+    }))
 }
 
 /// Identify searches that require downloaded bodies or attachment metadata.
@@ -191,7 +193,7 @@ fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
 }
 
 impl Query {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.words.is_empty() && self.substrings.is_none() && self.conditions.is_empty()
     }
 
@@ -331,6 +333,14 @@ mod tests {
                        parse_in(&format!("after:{period} before:{next}"), &zone)?);
         }
         Ok(())
+    }
+
+    #[test]
+    fn editing_terms_and_folder_scope() {
+        assert_eq!(tokens("  from:José\t subject:\"team meeting"), ["from:José", "subject:\"team meeting"]);
+        assert!(!explicit_scope(r#"subject:"logged in: work" account: in:"""#));
+        assert!(explicit_scope(r#"test IN:"My Folder""#));
+        assert!(explicit_scope("ACCOUNT:work"));
     }
 
     #[test]

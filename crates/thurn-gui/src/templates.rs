@@ -20,7 +20,7 @@ impl Gui {
         for (id, acct, subject) in &items {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             row.append(&gtk::Label::builder().label(if subject.is_empty() { "(no subject)" } else { subject }).xalign(0.0).hexpand(true).build());
-            row.append(&gtk::Label::builder().label(acct).css_classes(["dim"]).build());
+            row.append(&gtk::Label::builder().label(self.account_label(acct)).css_classes(["dim"]).build());
             let r = gtk::ListBoxRow::new();
             r.set_child(Some(&row));
             r.set_widget_name(&id.to_string());
@@ -38,9 +38,9 @@ impl Gui {
         b.append(&go);
         dlg.set_child(Some(&b));
         let choose = {
-            let (g, d, l) = (Rc::downgrade(self), dlg.clone(), list.clone());
+            let (g, d, l) = (Rc::downgrade(self), dlg.downgrade(), list.downgrade());
             Rc::new(move || {
-                let (Some(g), Some(r)) = (g.upgrade(), l.selected_row()) else { return };
+                let (Some(g), Some(d), Some(r)) = (g.upgrade(), d.upgrade(), l.upgrade().and_then(|l| l.selected_row())) else { return };
                 let Ok(id) = r.widget_name().parse::<i64>() else { return };
                 d.close();
                 g.new_from_template(id);
@@ -57,16 +57,9 @@ impl Gui {
 
     /// A new message from a template (its recipients, subject, text and attachments).
     pub(crate) fn new_from_template(self: &Rc<Self>, id: i64) {
-        let Some(account) = self.store.account_of(id).ok().flatten() else { return };
-        let Some(raw) = self.store.load_body(id).ok().flatten() else {
-            self.engine.send(&account, Cmd::FetchBody(id));
-            return self.set_status("the template is still downloading — try again in a moment", false);
-        };
-        match thurn_core::compose::Draft::edit_as_new(&self.cfg(), &account, &raw, false) {
-            Ok(d) => {
-                compose::Compose::open(self, d, None, None);
-            }
-            Err(e) => self.set_status(&format!("{e:#}"), true),
+        match self.store.row(id) {
+            Ok(Some(row)) => self.prepare_composition("template", row),
+            _ => self.set_status("This template is no longer available.", true),
         }
     }
 }

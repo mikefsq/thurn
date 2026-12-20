@@ -404,6 +404,10 @@ impl Tray {
         if self.connection.borrow().is_none() {
             return;
         }
+        // Drop titles immediately, before the asynchronous agenda refresh.
+        if g.cfg().calendar.private_reminders {
+            self.events.borrow_mut().clear();
+        }
         self.update(g);
         if !g.cfg().view.tray_events || !self.watched.get() {
             self.events.borrow_mut().clear();
@@ -471,7 +475,7 @@ fn upcoming(paths: &Paths, cfg: &Config) -> anyhow::Result<(Vec<EventLink>, Dura
         } else {
             "%a %H:%M"
         };
-        let title = if o.private {
+        let title = if o.private || cfg.calendar.private_reminders {
             "Private event"
         } else {
             &o.summary
@@ -539,6 +543,12 @@ fn upcoming_events_filter_and_limit() -> anyhow::Result<()> {
         events.iter().map(|e| e.uid.as_str()).collect::<Vec<_>>(),
         ["event2", "event3", "event4", "event5", "event6"]
     );
+    assert!(events[2].label.ends_with("Meeting 4"));
+    let mut cfg = cfg;
+    cfg.calendar.private_reminders = true;
+    let (redacted, _) = upcoming(&paths, &cfg)?;
+    assert_eq!(events.len(), redacted.len());
+    assert!(redacted.iter().all(|e| e.label.ends_with("Private event")));
     drop(store);
     std::fs::remove_dir_all(dir)?;
     Ok(())

@@ -128,3 +128,23 @@ pub fn list_date(sent: Option<i64>, received: Option<i64>) -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+/// Metadata only. The reader resolves actual MIME parts and authorizes access.
+pub struct AttachmentSummary {
+    pub name: String,
+    pub size: usize,
+    pub on_server: bool,
+    pub scan: Option<Option<String>>,
+}
+
+impl Store {
+    pub fn attachment_summaries(&self, id: i64) -> Result<Vec<AttachmentSummary>> {
+        let mut stmt = self.db.prepare_cached("SELECT a.name, a.size, a.on_server, v.digest IS NOT NULL, v.signature
+            FROM attachments a JOIN messages m ON m.id=a.message
+            LEFT JOIN malware_scans v ON v.digest=m.sha256 WHERE a.message=?1 ORDER BY a.rowid")?;
+        Ok(stmt.query_map([id], |r| Ok(AttachmentSummary {
+            name: r.get(0)?, size: r.get::<_,i64>(1)?.max(0) as usize, on_server: r.get(2)?,
+            scan: if r.get(3)? { Some(r.get(4)?) } else { None },
+        }))?.collect::<rusqlite::Result<_>>()?)
+    }
+}

@@ -1,6 +1,11 @@
 use super::*;
 
 impl CalendarWin {
+    pub(super) fn calendar_label(&self, c: &Calendar) -> String {
+        let account = if c.is_subscription() { "Subscription".into() } else { self.account_label(&c.account) };
+        format!("{} ({account})", c.name)
+    }
+
     pub(super) fn fill_side(self: &Rc<Self>) {
         let b = &self.side_cals;
         crate::dialogs::clear_box(b);
@@ -26,6 +31,8 @@ impl CalendarWin {
                 let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
                 let check = gtk::CheckButton::new();
                 check.set_active(!self.hidden.borrow().contains(&c.id));
+                check.set_tooltip_text(Some("Show or hide events. Hiding does not change sync or reminder settings."));
+                check.update_property(&[gtk::accessible::Property::Label(&format!("Show {}", c.name))]);
                 let rgba = rgba_of(c);
                 let dot = gtk::Label::new(None);
                 dot.set_markup(&format!("<span foreground=\"{}\" size=\"large\">●</span>", hex(&rgba)));
@@ -33,7 +40,11 @@ impl CalendarWin {
                 row.append(&dot);
                 let name = gtk::Label::builder().label(&c.name).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
                 row.append(&name);
-                if c.readonly && !c.is_subscription() {
+                if c.is_subscription() {
+                    let refresh = cal::subscription(&cfg, c).and_then(|s| s.refresh.as_deref()).unwrap_or("1h");
+                    row.append(&gtk::Label::builder().label(format!("Read only · {refresh}")).tooltip_text("Feed refresh interval")
+                        .css_classes(["dim", "caption"]).build());
+                } else if c.readonly {
                     row.append(&gtk::Label::builder().label("read only").css_classes(["dim", "caption"]).build());
                 }
                 name.set_tooltip_text(Some(&c.name));
@@ -54,6 +65,7 @@ impl CalendarWin {
                         } else {
                             me.hidden.borrow_mut().insert(id);
                         }
+                        me.fill_tasks();
                         me.redraw();
                     }
                 });
@@ -160,15 +172,21 @@ impl CalendarWin {
         // Preserve the writable task list selected for new tasks.
         let lists: Vec<Calendar> = self.cals.borrow().iter().filter(|c| c.has_tasks() && !c.readonly).cloned().collect();
         let ids: Vec<i64> = lists.iter().map(|c| c.id).collect();
-        if *self.task_list_ids.borrow() != ids {
-            let was = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
-            let several_accounts = lists.iter().any(|c| c.account != lists[0].account);
-            let names: Vec<String> = lists.iter().map(|c| if several_accounts { format!("{} ({})", c.name, self.account_label(&c.account)) } else { c.name.clone() }).collect();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            self.task_lists.set_model(Some(&gtk::StringList::new(&refs)));
-            self.task_lists.set_selected(was.and_then(|w| ids.iter().position(|i| *i == w)).unwrap_or(0) as u32);
-            self.task_lists.set_visible(lists.len() > 1);
-            *self.task_list_ids.borrow_mut() = ids;
+        let was = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
+        let names: Vec<_> = lists.iter().map(|c| self.calendar_label(c)).collect();
+        self.task_lists.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
+        self.task_lists.set_selected(was.and_then(|w| ids.iter().position(|i| *i == w)).unwrap_or(0) as u32);
+        self.task_lists.set_visible(!lists.is_empty());
+        self.task_lists.set_sensitive(lists.len() > 1);
+        self.new_task.set_visible(!lists.is_empty());
+        *self.task_list_ids.borrow_mut() = ids;
+        if lists.is_empty() {
+            l.append(&gtk::Label::builder().label("No writable calendar supports tasks.")
+                .wrap(true).max_width_chars(26).css_classes(["dim"]).margin_top(10).build());
+            let add = gtk::Button::with_label("Create Local Calendar…");
+            let weak = Rc::downgrade(self);
+            add.connect_clicked(move |_| if let Some(me) = weak.upgrade() { me.calendar_dialog(true); });
+            l.append(&add);
         }
         let in_sidebar = |id: i64| self.cals.borrow().iter().any(|c| c.id == id && c.has_events());
         for t in cal::tasks(&self.task_objects.borrow()).into_iter().filter(|t| !(hidden.contains(&t.calendar) && in_sidebar(t.calendar)) && (show_done || !t.done)) {
@@ -228,8 +246,7 @@ impl CalendarWin {
             l.append(&row);
         }
         if l.first_child().is_none() {
-            let any = self.cals.borrow().iter().any(|c| c.has_tasks());
-            l.append(&gtk::Label::builder().label(if any { "No tasks." } else { "None of your calendars takes tasks." }).css_classes(["dim"]).margin_top(10).build());
+            l.append(&gtk::Label::builder().label("No tasks.").css_classes(["dim"]).margin_top(10).build());
         }
     }
 
@@ -242,8 +259,8 @@ impl CalendarWin {
         let Some(g) = self.gui() else { return };
         let picked = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
         let cals = self.cals.borrow().clone();
-        let Some(calendar) = cals.iter().find(|c| Some(c.id) == picked).or_else(|| cals.iter().find(|c| c.has_tasks() && !c.readonly)).cloned() else {
-            self.status.set_text("None of your calendars takes tasks.");
+        let Some(calendar) = cals.iter().find(|c| Some(c.id) == picked && c.has_tasks() && !c.readonly).cloned() else {
+            self.status.set_text("Choose a writable task list first.");
             return;
         };
         let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };

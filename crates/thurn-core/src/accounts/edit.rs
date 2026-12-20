@@ -276,6 +276,18 @@ pub fn update(config_file: &Path, account: &str, edits: &[(Vec<&str>, Value)]) -
 }
 
 pub(super) fn update_locked(file: &ConfigEdit, account: &str, edits: &[(Vec<&str>, Value)]) -> Result<Config> {
+    apply_edits(file, account, edits, None, &[])
+}
+
+/// Save the account pane, including its credentials and optional sharing rule.
+pub fn update_settings(paths: &Paths, account: &str, edits: &[(Vec<&str>, Value)],
+    rule: Option<&crate::sharing::RuleChange>, passwords: &[(&str, String)]) -> Result<Config> {
+    let file = ConfigEdit::lock(&paths.config_file)?;
+    apply_edits(&file, account, edits, rule.map(|r| (paths,r)), passwords)
+}
+
+fn apply_edits(file: &ConfigEdit, account: &str, edits: &[(Vec<&str>, Value)],
+    rule: Option<(&Paths, &crate::sharing::RuleChange)>, passwords: &[(&str, String)]) -> Result<Config> {
     let mut doc = file.document()?;
     let acct = find_account(&mut doc, account)?;
     let had_secret = acct.get("auth").and_then(|auth| auth.get("client_secret_stored"))
@@ -365,12 +377,23 @@ pub(super) fn update_locked(file: &ConfigEdit, account: &str, edits: &[(Vec<&str
         }
     }
     let text = doc.to_string();
-    if let Some(secret) = secret {
-        let cfg = validate_edit(&file.path, &text)?;
-        return publish_client_secret(cfg.account(account)?, secret, || file.save(&text));
-    }
-    let cfg = file.save(&text)?;
-    if reset_secret && had_secret && crate::secrets::delete("client_secret", account).is_err() {
+    let checked = validate_edit(&file.path, &text)?;
+    let publish = || keyring::publish_passwords(&file.path, account, passwords, || {
+        let owner = secret.map(|_| checked.account(account).cloned()).transpose()?;
+        let write = || {
+            if !edits.is_empty() { file.write(&text)?; }
+            Ok(checked)
+        };
+        match (owner, secret) {
+            (Some(owner), Some(secret)) => publish_client_secret(&owner, secret, write),
+            _ => write(),
+        }
+    });
+    let cfg = match rule {
+        Some((paths, change)) => crate::sharing::Accounts::with_rule(paths, account, change, publish)?,
+        None => publish()?,
+    };
+    if reset_secret && secret.is_none() && had_secret && crate::secrets::delete("client_secret", account).is_err() {
         log::warn!("Could not remove the previous OAuth client secret. Unlock secure storage and run thurn-cli db clean.");
     }
     Ok(cfg)
@@ -611,14 +634,79 @@ pub fn migrate_signatures(config_file: &Path) -> Result<bool> {
 
 /// Replace a saved search with the same name, or append a new one.
 pub fn add_search(config_file: &Path, name: &str, query: &str) -> Result<Config> {
-    let (file, mut doc) = ConfigEdit::open(config_file)?;
-    let arr = doc.entry("search").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()));
-    let toml_edit::Item::ArrayOfTables(a) = arr else { bail!("search is not a list of [[search]] sections") };
-    a.retain(|t| t.get("name").and_then(|v| v.as_str()) != Some(name));
-    let mut t = toml_edit::Table::new();
+    write_search(config_file, Some(name), name, query, None, true)
+}
+
+/// Create or edit a named search without overwriting a different search.
+pub fn save_search(path: &Path, previous: Option<&str>, name: &str, query: &str, folder: Option<&str>) -> Result<Config> {
+    write_search(path, previous, name, query, folder, false)
+}
+
+fn write_search(path: &Path, previous: Option<&str>, name: &str, query: &str, folder: Option<&str>, upsert: bool) -> Result<Config> {
+    anyhow::ensure!(!name.trim().is_empty() && !query.trim().is_empty(), "Enter a name and search terms.");
+    let (file, mut doc) = ConfigEdit::open(path)?;
+    let a = search_entries(&mut doc, folder)?;
+    let index = |key: &str| a.iter().position(|t| t.get("name").and_then(|v| v.as_str()) == Some(key));
+    let old = previous.and_then(index);
+    anyhow::ensure!(upsert || previous.is_none() || old.is_some(), "That search no longer exists.");
+    anyhow::ensure!(index(name).is_none() || previous == Some(name), "A search with that name already exists.");
+    let i = old.unwrap_or_else(|| { a.push(toml_edit::Table::new()); a.len() - 1 });
+    let t = a.get_mut(i).unwrap();
     t["name"] = toml_edit::value(name);
     t["query"] = toml_edit::value(query);
-    a.push(t);
+    if !upsert { set_search_folder(t, folder); }
+    file.save(&doc.to_string())
+}
+
+/// Move just the reference, preserving query edits made since the drag began.
+pub fn move_search(path: &Path, name: &str, folder: Option<&str>) -> Result<Config> {
+    let (file, mut doc) = ConfigEdit::open(path)?;
+    let t = search_entries(&mut doc, folder)?.iter_mut()
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+        .context("That search no longer exists.")?;
+    set_search_folder(t, folder);
+    file.save(&doc.to_string())
+}
+
+fn search_entries<'a>(doc: &'a mut toml_edit::DocumentMut, folder: Option<&str>) -> Result<&'a mut toml_edit::ArrayOfTables> {
+    if let Some(folder) = folder {
+        anyhow::ensure!(doc.get("search_folders").and_then(|a| a.as_array())
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(folder))), "That search folder no longer exists.");
+    }
+    let arr = doc.entry("search").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()));
+    let toml_edit::Item::ArrayOfTables(a) = arr else { bail!("search is not a list of [[search]] sections") };
+    Ok(a)
+}
+
+fn set_search_folder(t: &mut toml_edit::Table, folder: Option<&str>) {
+    if let Some(folder) = folder { t["folder"] = toml_edit::value(folder); }
+    else { t.remove("folder"); }
+}
+
+/// Rename the folder and its references together. Removing a folder returns
+/// its searches to the root. These folders have no corresponding Maildir.
+pub fn edit_search_folder(path: &Path, previous: Option<&str>, name: Option<&str>) -> Result<Config> {
+    let (file, mut doc) = ConfigEdit::open(path)?;
+    let item = doc.entry("search_folders").or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+    let folders = item.as_array_mut().context("Invalid search folders")?;
+    if let Some(name) = name {
+        anyhow::ensure!(!name.trim().is_empty(), "Enter a folder name.");
+        anyhow::ensure!(previous == Some(name) || !folders.iter().any(|f| f.as_str() == Some(name)), "That folder already exists.");
+    }
+    if let Some(old) = previous {
+        let i = folders.iter().position(|f| f.as_str() == Some(old)).context("That folder no longer exists.")?;
+        match name {
+            Some(new) => { folders.replace(i, new); }
+            None => { folders.remove(i); }
+        }
+        if let Some(a) = doc.get_mut("search").and_then(|v| v.as_array_of_tables_mut()) {
+            for t in a.iter_mut().filter(|t| t.get("folder").and_then(|v| v.as_str()) == Some(old)) {
+                set_search_folder(t, name);
+            }
+        }
+    } else {
+        folders.push(name.context("Enter a folder name.")?);
+    }
     file.save(&doc.to_string())
 }
 

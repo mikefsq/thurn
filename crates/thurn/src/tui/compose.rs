@@ -115,6 +115,22 @@ impl App {
         }
         let folder_role = self.store.folder_special(row.folder_id)?;
         let draft = match mode {
+            ReplyMode::Forward if folder_role.as_deref() == Some("sent") => {
+                let (d, links) = Draft::forward_sent(&self.cfg, &account, &raw, &self.paths)?;
+                if !links.is_empty() {
+                    let (tx, rx) = mpsc::channel();
+                    let (paths, mail) = (self.paths.clone(), d.account.clone());
+                    std::thread::spawn(move || {
+                        let result = thurn_core::send::block_on(thurn_core::sharing::prepare_forward(&paths, &mail, links));
+                        let _ = tx.send(result);
+                    });
+                    self.overlay = Some(Overlay::SharedForward(Box::new(overlay::SharedForward {
+                        draft: d, original: OriginalMessage { account, folder_role, raw }, rx, result: None,
+                    })));
+                    return Ok(());
+                }
+                Ok(d)
+            }
             ReplyMode::Forward => Draft::forward(&self.cfg, &account, &raw),
             ReplyMode::Reply | ReplyMode::All => {
                 let kind = if mode == ReplyMode::All { ReplyKind::All } else { ReplyKind::Sender };

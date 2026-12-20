@@ -150,7 +150,7 @@ pub(super) fn init_notifications() {
     extern "C" fn open(id: i64) {
         gtk::glib::idle_add_local_once(move || {
             if let Some(gui) = crate::GUI.with(|g| g.borrow().clone()) {
-                gui.show_message(id);
+                gui.open_notification(id);
             }
         });
     }

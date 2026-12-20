@@ -1,5 +1,5 @@
 //! HTML reader. The sandbox returns pixels, a bounded text fallback,
-//! link metadata and interaction results. Only this path accepts unfiltered HTML.
+//! link metadata, interaction results and Clean HTML for the composer.
 mod clean;
 mod colors;
 mod engine;
@@ -52,6 +52,10 @@ fn literal(text: &str) -> String {
     }
     out.push_str(&escape(&text[start..]));
     out
+}
+
+pub(crate) async fn clean_quote(source: String) -> Option<String> {
+    protocol::Pipes::quote(source).await
 }
 
 pub fn worker() -> glib::ExitCode {

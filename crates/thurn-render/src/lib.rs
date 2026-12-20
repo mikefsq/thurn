@@ -8,6 +8,23 @@ mod css;
 pub mod links;
 mod plain;
 
+/// A bounded, single-line version of the first body text for mailbox rows.
+pub fn preview_excerpt(text: &str) -> String {
+    let prefix = &text[..text.floor_char_boundary(text.len().min(8192))];
+    let clean = plain::clean(prefix);
+    let mut words = clean.lines().map(str::trim).take_while(|s| *s != "--")
+        .filter(|s| !s.starts_with('>')).flat_map(str::split_whitespace);
+    let Some(first) = words.next() else { return String::new() };
+    first.chars().chain(words.flat_map(|word| std::iter::once(' ').chain(word.chars())))
+        .filter(|c| !c.is_control()).take(400).collect()
+}
+
+#[test]
+fn excerpt_preserves_unicode_and_skips_quoted_text() {
+    assert_eq!(preview_excerpt("Hi  there!\r\n> old reply\n\tNew\n-- \nSignature"), "Hi there! New");
+    assert_eq!(preview_excerpt(&"界".repeat(4000)), "界".repeat(400));
+}
+
 pub use links::Link;
 use html2text::render::RichAnnotation;
 use mail_parser::{MessageParser, MimeHeaders, PartType};
