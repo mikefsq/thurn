@@ -503,6 +503,10 @@ def gtk_tests(home, address, profile, cli):
         "calendar::calendar_workflow",
         "calendar::calendar_import_review",
         "compose::undo_staggered_sends",
+        "compose::recovery::interrupted_editor",
+        "compose::recovery::abandoned_checkpoint",
+        "dialogs::dialog_keyboard",
+        "vault::tests::prompt_retries_and_unlocks",
         "menus::transfer::folder_and_transfer_scope",
         "list::tests::conversation_selection_scope",
         "list::tests::paged_conversation_scope",
@@ -527,6 +531,28 @@ def gtk_tests(home, address, profile, cli):
         assert f"{case}: test" in available, case
         with tempfile.TemporaryDirectory(dir=home) as profile:
             env = gtk_env(profile, address)
+            if env.get("GDK_BACKEND") == "wayland":
+                # These tests synthesize clicks and replace entries before a
+                # Wayland input method can finish its asynchronous focus cycle.
+                # Use GTK's local input context only for the synthetic tests.
+                env.setdefault("GTK_IM_MODULE", "gtk-im-context-simple")
+            if case.endswith("welcome_account_setup") and sys.platform == "linux":
+                opener = Path(home) / "xdg-open"
+                opener.write_text("""#!/usr/bin/python3 -I
+from http.client import HTTPConnection
+import sys
+from urllib.parse import parse_qs, urlencode, urlsplit
+params = parse_qs(urlsplit(sys.argv[1]).query)
+assert params["client_id"] == ["fixture"]
+target = urlsplit(params["redirect_uri"][0])
+assert target.hostname == "localhost" and target.port
+conn = HTTPConnection("127.0.0.1", target.port, timeout=3)
+query = urlencode(dict(error="access_denied", state=params["state"][0]))
+conn.request("GET", "/?" + query, headers={"Host": target.netloc})
+conn.getresponse().read()
+""")
+                opener.chmod(0o700)
+                env.update(PATH=str(opener.parent) + os.pathsep + env["PATH"], THURN_TEST_DENY_OAUTH="1")
             if case == "adaptive::responsive_window_matrix":
                 keys = Path(home) / "layout-gnupg"
                 keys.mkdir(mode=0o700)
@@ -541,6 +567,11 @@ def gtk_tests(home, address, profile, cli):
             else:
                 env["THURN_TEST_BLITZ_BIN"] = str(cli.with_name("thurn"))
             command = [binary, "--ignored", "--exact", case]
+            if case.endswith("prompt_retries_and_unlocks"):
+                # Create the vault first, then restart in the same profile to unlock it.
+                subprocess.run(command, env=env, check=True, timeout=90)
+                subprocess.run(command, env=env, check=True, timeout=90)
+                continue
             if case.endswith("signed_attachment_drag_after_scan"):
                 # A probe would stall for the handshake timeout. Catch even a fast or asynchronous probe.
                 with socket.create_server(("127.0.0.1", 0)) as clamd:

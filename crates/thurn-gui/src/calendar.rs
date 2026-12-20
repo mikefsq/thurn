@@ -519,9 +519,15 @@ fn new_subscription_updates_cfg() -> anyhow::Result<()> {
     w.new_subscription();
     let dlg = gtk::Window::list_toplevels().into_iter().find(|x|
         x.downcast_ref::<gtk::Window>().is_some_and(|w| w.title().as_deref() == Some("New Calendar Subscription"))).unwrap();
+    // Wait for the first allocation and move focus out of the entry before
+    // closing, as a real pointer click does. Otherwise the Wayland text input
+    // callback may arrive after the entry has been destroyed.
+    let subscribe = find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("Subscribe")).unwrap();
+    wait(|| subscribe.is_mapped() && subscribe.width() > 0);
     find(&dlg, &|e: &gtk::Entry| e.placeholder_text().is_some_and(|s| s.starts_with("webcal"))).unwrap().set_text(&url);
     find(&dlg, &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("Name")).unwrap().set_text("Test feed");
-    find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("Subscribe")).unwrap().emit_clicked();
+    subscribe.grab_focus();
+    subscribe.emit_clicked();
     wait(|| g.cfg().subscriptions.len() == 1 &&
         find(w.side_cals.upcast_ref(), &|l: &gtk::Label| l.text() == "Test feed").is_some());
     feed.join().unwrap()?;

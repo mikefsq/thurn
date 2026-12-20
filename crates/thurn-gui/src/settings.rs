@@ -2469,6 +2469,7 @@ impl Settings {
     fn setup_for(self: &Rc<Self>, parent: &impl IsA<gtk::Window>, initial: SetupType, mail: Option<String>) {
         let dlg = gtk::Window::builder().title("Add Account — thurn").transient_for(parent).modal(true)
             .destroy_with_parent(true).default_width(610).default_height(600).build();
+        crate::dialogs::dismiss_on_escape(&dlg);
         if !self.window.is_visible() {
             // A welcome action borrows the same editor without opening Settings underneath it.
             let weak = Rc::downgrade(self);
@@ -2558,7 +2559,7 @@ impl Settings {
         ];
         let mut labels = vec![];
         for (i, (l, w)) in rows.iter().enumerate() {
-            let label = gtk::Label::builder().label(*l).xalign(1.0).css_classes(["dim"]).build();
+            let label = crate::adaptive::caption(l, w);
             grid.attach(&label, 0, i as i32, 1, 1);
             grid.attach(w, 1, i as i32, 1, 1);
             labels.push(label);
@@ -2574,7 +2575,9 @@ impl Settings {
         grid.attach(&hint, 1, 26, 1, 1);
         let privacy = google_privacy_notice();
         grid.attach(&privacy, 0, 27, 2, 1);
-        let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let msg = gtk::Label::builder().xalign(0.0).wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(64)
+            .accessible_role(gtk::AccessibleRole::Status).build();
         let clam = gtk::CheckButton::with_label("Scan incoming attachments with the ClamAV daemon");
         clam.set_sensitive(false);
         if self.on_disk_config().is_some_and(|c| c.accounts.is_empty() && c.dav.is_empty() && c.local.is_empty()) {
@@ -2779,13 +2782,20 @@ impl Settings {
         let pending = Rc::new(RefCell::new(None::<thurn_core::oauth::Cancellation>));
         let current = pending.clone();
         let (active, status, form) = (pending.clone(), msg.clone(), stack.downgrade());
+        let retry = ok.downgrade();
         stop.connect_clicked(move |b| {
             if let Some(check) = active.take() { check.cancel(); }
             if let Some(form) = form.upgrade() { form.set_sensitive(true); }
-            status.set_text("Cancelled. You can try again or choose another account in your browser.");
+            let sign_in = b.label().as_deref() == Some("Cancel Sign-In");
+            status.set_text(if sign_in { "Sign-in cancelled. Try again to choose an account." } else { "Calendar check cancelled." });
             b.set_visible(false);
+            if let Some(button) = retry.upgrade() {
+                if sign_in { button.set_label("Retry Sign-In"); }
+                button.grab_focus();
+            }
         });
         let stop_check = stop.clone();
+        let previous = std::cell::Cell::new(0);
         kind.connect_selected_notify(move |k| {
             if let Some(check) = current.take() { check.cancel(); }
             let Some(pages) = pages.upgrade() else {return};
@@ -2794,6 +2804,7 @@ impl Settings {
             errors.clear();
             note.set_text("");
             stop_check.set_visible(false);
+            let last = previous.replace(k.selected() as usize);
             let (title, ty) = ACCOUNT_TYPES[k.selected() as usize];
             heading.set_text(title);
             back.set_visible(!fixed && ty != SetupType::Choose);
@@ -2807,7 +2818,13 @@ impl Settings {
             };
             pages.set_visible_child_name(page);
             if let Some(child) = pages.visible_child() {
-                if let Some(first) = child.downcast_ref::<gtk::Grid>().and_then(|grid| grid.child_at(1, 0)) {
+                if ty == SetupType::Choose && last != 0
+                    && let Some(button) = child.observe_children().iter::<glib::Object>().flatten()
+                        .filter_map(|w| w.downcast::<gtk::Button>().ok())
+                        .find(|b| b.label().as_deref() == Some(ACCOUNT_TYPES[last].0))
+                {
+                    button.grab_focus();
+                } else if let Some(first) = child.downcast_ref::<gtk::Grid>().and_then(|grid| grid.child_at(1, 0)) {
                     first.grab_focus();
                 } else {
                     child.child_focus(gtk::DirectionType::TabForward);
@@ -2840,12 +2857,14 @@ impl Settings {
         ok.connect_clicked(move |button| {
             let Some(s) = w.upgrade() else { return };
             feedback.clear();
-            msg.set_text("");
+            crate::dialogs::show_status(&msg, "", false);
             let addr = email.text().trim().to_string();
             if selected() == SetupType::Imap && imap.text().trim().is_empty() {
                 return feedback.show(&imap, "Enter the IMAP server.");
             }
-            if !addr.contains('@') { return feedback.show(&email, "Enter your email address."); }
+            if !accounts::valid_mailbox(&addr) {
+                return feedback.show(&email, "Enter one email address, such as me@example.com.");
+            }
             if selected() == SetupType::Jmap && jmap_url.text().trim().is_empty() {
                 return feedback.show(&jmap_url, "Enter the JMAP base URL.");
             }
@@ -2941,7 +2960,7 @@ impl Settings {
                 Ok(())
             })();
             if let Err(e) = result {
-                if !feedback.visible() { msg.set_text(&format!("{e:#}")); }
+                if !feedback.visible() { crate::dialogs::show_status(&msg, &format!("{e:#}"), true); }
                 return;
             }
             let Some(gui) = s.gui.upgrade() else { return };
@@ -2958,6 +2977,7 @@ impl Settings {
             if oauth || check_calendar {
                 stop.set_label(if oauth { "Cancel Sign-In" } else { "Stop Check" });
                 stop.set_visible(true);
+                stop.grab_focus();
                 if oauth {
                     msg.set_text(&format!("Waiting for your browser. Choose {addr} to continue. Wrong account? Cancel sign-in and try again."));
                 } else { msg.set_text("Checking JMAP calendar access…"); }
@@ -2997,8 +3017,12 @@ impl Settings {
                     stop.set_visible(false);
                     form.set_sensitive(true);
                     if oauth { button.set_label("Retry Sign-In"); }
+                    let detail = format!("{e:#}");
+                    let reason = if oauth && detail.contains("access_denied") && !detail.contains("AADSTS") {
+                        "Access was declined. Retry sign-in to grant access or choose a different account."
+                    } else { &detail };
+                    crate::dialogs::show_status(&msg, reason, true);
                     button.grab_focus();
-                    msg.set_text(&format!("{e:#}"));
                 }
             });
         });
@@ -3010,9 +3034,9 @@ impl Settings {
         let name = gtk::Entry::builder().placeholder_text("Local mail").hexpand(true).build();
         let directory = gtk::Entry::builder().placeholder_text("Maildir folder").hexpand(true).build();
         let browse = gtk::Button::with_label("Browse…");
-        grid.attach(&Self::field_label("Display name"), 0, 0, 1, 1);
+        grid.attach(&crate::adaptive::caption("Display name", &name), 0, 0, 1, 1);
         grid.attach(&name, 1, 0, 2, 1);
-        grid.attach(&Self::field_label("Maildir"), 0, 1, 1, 1);
+        grid.attach(&crate::adaptive::caption("Maildir", &directory), 0, 1, 1, 1);
         grid.attach(&directory, 1, 1, 1, 1);
         grid.attach(&browse, 2, 1, 1, 1);
         let create = gtk::CheckButton::with_label("Create a new Maildir");
@@ -3096,7 +3120,7 @@ impl Settings {
             ("Password", password.clone().upcast()),
         ];
         for (i, (l, w)) in rows.iter().enumerate() {
-            grid.attach(&gtk::Label::builder().label(*l).xalign(1.0).css_classes(["dim"]).build(), 0, i as i32, 1, 1);
+            grid.attach(&crate::adaptive::caption(l, w), 0, i as i32, 1, 1);
             grid.attach(w, 1, i as i32, 1, 1);
         }
         let (sources, checks) = self.invitation_sources();
@@ -3111,7 +3135,9 @@ impl Settings {
             .css_classes(["dim"])
             .build();
         grid.attach(&note, 0, 6, 2, 1);
-        let msg = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        let msg = gtk::Label::builder().xalign(0.0).wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(64)
+            .accessible_role(gtk::AccessibleRole::Status).build();
         grid.attach(&msg, 0, 7, 2, 1);
         let ok = gtk::Button::with_label(if caldav { "Add Calendar Account" } else { "Add Contacts Account" });
         ok.add_css_class("suggested-action");

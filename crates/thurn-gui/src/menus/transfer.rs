@@ -11,7 +11,9 @@ impl Gui {
         folders.sort_by_key(|f| (f.account.to_lowercase(), f.name.to_lowercase()));
         let dlg = gtk::Window::builder().title(title).transient_for(&self.window).modal(true).default_width(420).default_height(480).build();
         let filter = gtk::SearchEntry::builder().placeholder_text("Type to filter folders").build();
+        filter.update_property(&[gtk::accessible::Property::Label("Filter folders")]);
         let list = gtk::ListBox::new();
+        list.update_property(&[gtk::accessible::Property::Label("Destination folders")]);
         for (i, f) in folders.iter().enumerate() {
             let mut text = format!("{} — {}", f.name, self.account_label(&f.account));
             if let Some(n) = already.get(&f.id) { text.push_str(&format!(" · {n} already here")); }
@@ -41,8 +43,7 @@ impl Gui {
             if first.is_none() { hint.set_text(&format!("No folders match “{}”", entry.text())); }
             l2.select_row(first.as_ref());
         });
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        margins(&b, 8);
+        let b = crate::dialogs::dialog_panel();
         b.append(&filter);
         b.append(&empty);
         b.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());

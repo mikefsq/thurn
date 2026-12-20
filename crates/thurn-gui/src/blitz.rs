@@ -107,6 +107,15 @@ impl Reader {
         self.pane.prepare(message, input, bg, Box::new(done));
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn frame_ready(&self) -> bool { self.pane.frame_ready() }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn worker_pid(&self) -> u32 { self.pane.worker_pid() }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn kill_worker(&self) { self.pane.kill_worker(); }
+
     pub fn configure(&self, prefs: &ViewPrefs) {
         self.pane.set_width(prefs.reading_width);
         self.pane.scroll.set_kinetic_scrolling(prefs.smooth_scrolling);

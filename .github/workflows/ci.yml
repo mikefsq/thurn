@@ -56,12 +56,8 @@ jobs:
           components=()
           if [[ ${{ matrix.compiler }} == pin ]]; then components=(--component clippy,rustfmt); fi
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update "${components[@]}"
-          {
-            rustc -vV
-            cargo -V
-            dpkg-query -W libgtk-4-dev libglib2.0-dev libgpgme-dev libical-dev clang mold
-          } | tee "$RUNNER_TEMP/versions"
-          echo "hash=$(sha256sum "$RUNNER_TEMP/versions" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          hash=$(bash scripts/ci-cargo-cache.sh id ci)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/cargo-downloads
         with:
@@ -69,15 +65,11 @@ jobs:
 
       - name: Restore compiled dependencies
         id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/cargo-deps-cache
         with:
-          path: target/ci-deps
-          key: deps-v1-ci-ubuntu-24.04-${{ matrix.compiler }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/debian/build-deps.txt') }}
-          restore-keys: deps-v1-ci-ubuntu-24.04-${{ matrix.compiler }}-${{ steps.toolchain.outputs.hash }}-
-
-      - name: Use the restored dependencies
-        if: steps.cargo-cache.outputs.cache-matched-key != ''
-        run: bash scripts/ci-cargo-cache.sh restore
+          mode: restore
+          prefix: deps-v1-ci-ubuntu-24.04-${{ matrix.compiler }}
+          toolchain-hash: ${{ steps.toolchain.outputs.hash }}
 
       - name: Check the minimum Rust release
         if: matrix.compiler == 'minimum'
@@ -95,13 +87,9 @@ jobs:
         if: matrix.compiler == 'pin'
         run: cargo test --locked -p thurn-core --features graph-fixture --target-dir target/fixture
 
-      - name: Stage compiled dependencies
-        if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'
-        run: bash scripts/ci-cargo-cache.sh snapshot
-
       - name: Save compiled dependencies
         if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/cargo-deps-cache
         with:
-          path: target/ci-deps
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

@@ -425,6 +425,9 @@ impl Gui {
     }
 }
 
+#[cfg(all(test, target_os = "linux", feature = "blitz"))]
+mod performance;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -444,6 +447,19 @@ pub(crate) mod tests {
     }
 
     fn mailboxes(count: u32) -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
+        seeded_mailboxes(|db, folder| {
+            let raw = b"Subject: Test\r\n\r\nHello";
+            let headers = (1..=count)
+                .map(|uid| store::parse_header(uid, raw, Some(uid as i64), 50, store::SEEN))
+                .collect::<Vec<_>>();
+            db.insert_headers(folder, &headers)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn seeded_mailboxes(
+        seed: impl Fn(&Store, i64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
         let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
         assert!(home.is_absolute() && home.read_dir()?.next().is_none());
         let paths = Paths::discover()?;
@@ -474,12 +490,8 @@ password="unused"
         let db = Store::open(&paths)?;
         let first = db.upsert_folder("first", "INBOX", None, Some("inbox"), true)?;
         let second = db.upsert_folder("second", "INBOX", None, Some("inbox"), true)?;
-        let raw = b"Subject: Test\r\n\r\nHello";
         for folder in [first, second] {
-            let headers = (1..=count)
-                .map(|uid| store::parse_header(uid, raw, Some(uid as i64), 50, store::SEEN))
-                .collect::<Vec<_>>();
-            db.insert_headers(folder, &headers)?;
+            seed(&db, folder)?;
         }
         // Start with an existing thread order, as on a normal relaunch.
         drop(store::browse::Browse::new(Store::open_browser(&paths)?, &[first], true, None, &[])?);

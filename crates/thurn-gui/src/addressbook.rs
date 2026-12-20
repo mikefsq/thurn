@@ -874,14 +874,14 @@ impl AddressBook {
         let dialog = gtk::Window::builder()
             .title(if rename { "Rename Local Address Book" } else { "New Local Address Book" })
             .modal(true).transient_for(&self.window).destroy_with_parent(true).default_width(360).build();
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        panel.set_margin_top(16);
-        panel.set_margin_bottom(16);
-        panel.set_margin_start(16);
-        panel.set_margin_end(16);
+        let panel = crate::dialogs::dialog_panel();
         dialog.set_child(Some(&panel));
-        let name = gtk::Entry::builder().placeholder_text("Address book name").activates_default(true).build();
+        crate::dialogs::dismiss_on_escape(&dialog);
+        let name = gtk::Entry::new();
         if let Some(b) = &book { name.set_text(&b.name); }
+        let label = gtk::Label::builder().label("Address book name").xalign(0.).build();
+        label.set_mnemonic_widget(Some(&name));
+        panel.append(&label);
         panel.append(&name);
         panel.append(&gtk::Label::builder().label("Contacts stay on this computer.").xalign(0.0).css_classes(["dim"]).build());
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -889,9 +889,7 @@ impl AddressBook {
         let cancel = gtk::Button::with_label("Cancel");
         let ok = gtk::Button::with_label(if rename { "Rename" } else { "Create" });
         ok.add_css_class("suggested-action");
-        ok.set_sensitive(rename);
-        let button = ok.clone();
-        name.connect_changed(move |e| button.set_sensitive(!e.text().trim().is_empty()));
+        crate::dialogs::require_text(&name, &ok);
         actions.append(&cancel);
         actions.append(&ok);
         panel.append(&actions);
@@ -899,10 +897,11 @@ impl AddressBook {
         let win = dialog.downgrade();
         cancel.connect_clicked(move |_| { if let Some(w) = win.upgrade() { w.close(); } });
         let (weak, win) = (Rc::downgrade(self), dialog.downgrade());
+        let input = name.clone();
         ok.connect_clicked(move |_| {
             let Some(me) = weak.upgrade() else { return };
             let Some(g) = me.gui() else { return };
-            let title = name.text().trim().to_owned();
+            let title = input.text().trim().to_owned();
             let (paths, book, selected) = (g.paths.clone(), book.clone(), title.clone());
             if let Some(w) = win.upgrade() { w.close(); }
             me.run("Saving address book", move || {
@@ -919,6 +918,8 @@ impl AddressBook {
             });
         });
         dialog.present();
+        name.grab_focus();
+        name.select_region(0, -1);
     }
 
     fn delete_local_book(self: &Rc<Self>) {

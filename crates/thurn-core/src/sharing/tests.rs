@@ -90,6 +90,7 @@ fn automatic(s: &Settings) -> Rule {
 struct Bucket {
     data: std::collections::BTreeMap<String, (String, Vec<u8>)>,
     fail_upload: bool,
+    lose_ack: bool,
     fail_copy: bool,
     uploads: usize,
     copies: usize,
@@ -153,6 +154,9 @@ impl Bucket {
             assert_eq!(bytes, BYTES);
             self.uploads += 1;
             self.data.insert(path, (meta, bytes));
+            if std::mem::take(&mut self.lose_ack) {
+                return ("", String::new(), vec![]);
+            }
             return ok;
         }
         if method == "DELETE" {
@@ -190,6 +194,9 @@ async fn mock(
         ];
         r.read_exact(&mut bytes).await?;
         let (status, meta, body) = bucket.lock().unwrap().serve(&headers, bytes);
+        if status.is_empty() {
+            continue;
+        }
         r.get_mut().write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"tag\"\r\n{meta}Content-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
         if !headers.starts_with("HEAD ") {
             r.get_mut().write_all(&body).await?;
@@ -742,5 +749,68 @@ method="password"
     Accounts::save(&paths, s, "")?;
     assert!(update(123).is_err());
     assert_eq!(Accounts::load(&paths)?.rule("a"), Rule::off());
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_upload_response_and_editor_restart_reuse_one_object() -> Result<()> {
+    use crate::send::EditorCopy;
+    let (_dir, paths, cfg, mut s, mut d) = fixture()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    s.endpoint = format!("http://{}", listener.local_addr()?);
+    Accounts::save(&paths, s.clone(), "synthetic")?;
+    Accounts::set_rule(&paths, "a", automatic(&s))?;
+    let bucket = Arc::new(std::sync::Mutex::new(Bucket {
+        lose_ack: true,
+        ..Default::default()
+    }));
+    let server = tokio::spawn(mock(listener, bucket.clone()));
+    let file = paths.data_dir.join("Résumé & budget.xlsx");
+    fs::write(&file, BYTES)?;
+    d.shared.push(Pending::snapshot(&paths, &s, &file)?);
+    fs::remove_file(file)?;
+    let mut copy = EditorCopy::default();
+    copy.save(&paths, d.clone(), Default::default())?;
+    assert!(build(&paths, &d).await.is_err());
+    assert_eq!(bucket.lock().unwrap().uploads, 1);
+    drop((d, copy));
+    let mut copy = EditorCopy::pending(&paths)?.pop().unwrap();
+    let (d, _) = copy.open(&paths, &cfg)?;
+    assert_eq!(d.shared.len(), 1);
+    assert_eq!(fs::read(d.shared[0].path())?, BYTES);
+    let sent = build(&paths, &d).await?;
+    let link = sent_link(&paths, &sent.message);
+    assert_eq!(reqwest::get(link.url()).await?.bytes().await?, BYTES);
+    assert_eq!(bucket.lock().unwrap().uploads, 1);
+    copy.clear(&paths)?;
+    assert!(EditorCopy::pending(&paths)?.is_empty());
+    server.abort();
+    Ok(())
+}
+
+#[test]
+fn discard_after_account_removal_cleans_only_that_editors_files() -> Result<()> {
+    use crate::send::EditorCopy;
+    let (_dir, paths, mut cfg, storage, mut draft) = fixture()?;
+    let file = paths.data_dir.join("example.pdf");
+    fs::write(&file, BYTES)?;
+    draft.shared.push(Pending::snapshot(&paths, &storage, &file)?);
+    for _ in 0..2 {
+        EditorCopy::default().save(&paths, draft.clone(), Default::default())?;
+    }
+    drop(draft);
+    let mut copies = EditorCopy::pending(&paths)?;
+    let mut removed = copies.pop().unwrap();
+    let account = cfg.accounts.pop().unwrap();
+    assert!(removed.open(&paths, &cfg).is_err());
+    removed.clear(&paths)?;
+    assert_eq!(fs::read_dir(staging(&paths))?.count(), 1);
+    cfg.accounts.push(account);
+    let mut other = copies.pop().unwrap();
+    let (still_open, _) = other.open(&paths, &cfg)?;
+    assert_eq!(fs::read(still_open.shared[0].path())?, BYTES);
+    other.clear(&paths)?;
+    assert_eq!(fs::read_dir(staging(&paths))?.count(), 0);
+    assert_eq!(fs::read(file)?, BYTES);
     Ok(())
 }

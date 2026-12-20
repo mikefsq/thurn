@@ -42,7 +42,8 @@ pub fn check_new_account(paths: &Paths, spec: &Spec, cancellation: crate::oauth:
         cancellation.check()?;
         signin.cancellation = cancellation.clone();
         anyhow::ensure!(!signin.paste, "Account setup requires a loopback sign-in");
-        crate::oauth::open_browser(&signin.url);
+        crate::platform::launch::open_browser(&signin.url)
+            .context("Could not open your browser. Check your default browser and try signing in again.")?;
         let token = crate::oauth::exchange(acct, signin, None)?;
         cancellation.check()?;
         if spec.jmap_calendars && !spec.calendars_disabled && token.calendar_granted() { crate::send::block_on(crate::jmap_calendar::test_bearer(acct, token.bearer()))?; }

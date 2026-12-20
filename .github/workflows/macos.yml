@@ -14,21 +14,6 @@ env:
     adwaita-icon-theme gsettings-desktop-schemas shared-mime-info llvm
 
 jobs:
-  html-reader:
-    runs-on: macos-15
-    continue-on-error: true
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Check the Rust reader
-        shell: bash
-        run: |
-          read -r -a formulae <<< "$BREW_FORMULAE"
-          brew install "${formulae[@]}"
-          cargo check -p thurn-gui --locked
-
   security:
     if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/audit.yml
@@ -88,25 +73,18 @@ jobs:
         id: toolchain
         shell: bash
         run: |
-          pkg-config --atleast-version=4.12 gtk4
-          pkg-config --atleast-version=1.24.2 gpgme
-          versions=$( { rustc -vV; cargo -V; xcodebuild -version; brew list --versions gtk4 glib libical gpgme libgpg-error librsvg; } | tee "$RUNNER_TEMP/versions" | shasum -a 256)
-          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/versions"
-          echo "hash=${versions%% *}" >> "$GITHUB_OUTPUT"
+          hash=$(bash scripts/ci-cargo-cache.sh id macos 2>>"$GITHUB_STEP_SUMMARY")
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/cargo-downloads
 
       - name: Restore compiled dependencies
         id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/cargo-deps-cache
         with:
-          path: target/ci-deps
-          key: deps-v2-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
-          restore-keys: deps-v2-macos-15-${{ runner.arch }}-${{ steps.toolchain.outputs.hash }}-
-
-      - name: Use the restored dependencies, including partial matches
-        if: steps.cargo-cache.outputs.cache-matched-key != ''
-        run: bash scripts/ci-cargo-cache.sh restore
+          mode: restore
+          prefix: deps-v2-macos-15-${{ runner.arch }}
+          toolchain-hash: ${{ steps.toolchain.outputs.hash }}
 
       - name: Compile tests and release binaries on a cache miss
         env:
@@ -118,16 +96,12 @@ jobs:
           cargo test --locked --workspace --no-run
           RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --locked --workspace --release
 
-      - name: Stage updated compiled dependencies
-        if: steps.cargo-cache.outputs.cache-hit != 'true'
-        run: bash scripts/ci-cargo-cache.sh snapshot
-
       - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/cargo-deps-cache
         with:
-          path: target/ci-deps
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Test the workspace
         run: cargo test --locked --workspace --no-fail-fast

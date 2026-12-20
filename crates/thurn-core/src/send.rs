@@ -1,5 +1,8 @@
 //! Submit outgoing messages through SMTP, JMAP or Microsoft Graph and handle sent copies and reply flags.
 
+mod recovery;
+pub use recovery::{EditorCopy, unconfirmed_id};
+
 use crate::Paths;
 use crate::compose::{Built, Draft, DraftSource};
 use crate::config::{Account, Auth, Security};
@@ -212,15 +215,21 @@ async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Dr
     acct.require_mail()?;
     anyhow::ensure!(acct.name == draft.account, "draft belongs to account {}", draft.account);
     let built = crate::sharing::build(paths, draft).await?;
+    let previous = unconfirmed_id(paths, draft)?;
+    recovery::record(paths, draft, Some(&built.message_id)).context("Cannot record delivery attempt")?;
     let route = match transmit(acct, paths, &built).await {
         Ok(route) => route,
-        Err(e) if e.downcast_ref::<NotSent>().is_some() => return Err(e),
-        Err(e) if not_sent(&e) => return Err(e.context(NotSent)),
-        Err(e) => {
-            RECOVERY.lock().unwrap().entry(recovery_key(draft)).or_default().unconfirmed = Some(built.message_id);
-            return Err(e.context("Delivery unconfirmed. Check Sent or the outgoing server before sending it again"));
+        Err(e) if e.downcast_ref::<NotSent>().is_some() || not_sent(&e) => {
+            // A rejected retry cannot settle an earlier ambiguous attempt.
+            recovery::record(paths, draft, previous.as_deref())?;
+            return Err(e.context(NotSent));
         }
+        Err(e) => return Err(e.context("Delivery unconfirmed. Check Sent or the outgoing server before sending it again")),
     };
+    // Never turn a successful submission into a retryable failure.
+    if let Err(e) = recovery::record(paths, draft, None) {
+        log::warn!("Could not clear the delivery receipt: {e}");
+    }
     let mut notes: Vec<String> = Vec::new();
     if let Some(origin) = &draft.origin
         && let Err(e) = store.record_sent_action(origin, &acct.name, &built.message_id) {
@@ -296,7 +305,7 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
                     Ok(Some(path)) => {
                         if let Ok(raw) = std::fs::read(&path) {
                             let source = crate::store::outbox::saved_source(&recovery.account, &raw);
-                            let earlier = RECOVERY.lock().unwrap().entry(key.clone()).or_default().copy.replace((source, path));
+                            let earlier = RECOVERY.lock().unwrap().insert(key.clone(), (source, path));
                             if let Some(earlier) = earlier {
                                 discard_recovery(acct, paths, store, earlier).await;
                             }
@@ -347,7 +356,7 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
         }.await;
         if let Err(e) = cleanup { message.push_str(&format!(" Previous draft cleanup failed: {e:#}")); }
     }
-    let earlier = RECOVERY.lock().unwrap().remove(&key).and_then(|r| r.copy);
+    let earlier = RECOVERY.lock().unwrap().remove(&key);
     if let Some(earlier) = earlier {
         discard_recovery(acct, paths, store, earlier).await;
     }
@@ -369,21 +378,8 @@ fn keep_locally(paths: &Paths, draft: &Draft, why: anyhow::Error) -> String {
     }
 }
 
-/// Keep the outgoing Message-ID separate from the locally rebuilt recovery draft.
-#[derive(Default)]
-struct Recovery {
-    copy: Option<(DraftSource, PathBuf)>,
-    unconfirmed: Option<String>,
-}
-
-static RECOVERY: std::sync::Mutex<std::collections::BTreeMap<String, Recovery>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// A missing local copy is not evidence of non-delivery. Providers may rewrite
-/// Message-IDs, or the account may not have synchronized its Sent folder yet.
-pub fn unconfirmed_id(draft: &Draft) -> Option<String> {
-    RECOVERY.lock().unwrap().get(&recovery_key(draft))?.unconfirmed.clone()
-}
+type RecoveryCopies = std::collections::BTreeMap<String, (DraftSource, PathBuf)>;
+static RECOVERY: std::sync::Mutex<RecoveryCopies> = std::sync::Mutex::new(RecoveryCopies::new());
 
 /// The same composition ([`Draft::compose_id`]) in the same account. Edits
 /// keep the key; another editor with identical headers has its own.
@@ -470,7 +466,7 @@ mod tests {
     }
 
     /// Loopback SMTP fixture with plaintext transport.
-    fn local(port: u16) -> (Account, Built) {
+    fn local_draft(port: u16) -> (crate::config::Config, Draft) {
         let cfg: crate::config::Config = toml::from_str(&format!(
             r#"
             [[account]]
@@ -493,7 +489,35 @@ mod tests {
         let mut d = Draft::new(&cfg, "a").unwrap();
         d.to = crate::compose::parse_addrs("you@example.org");
         d.body = "hello".into();
+        (cfg, d)
+    }
+
+    fn local(port: u16) -> (Account, Built) {
+        let (cfg, d) = local_draft(port);
         (cfg.accounts[0].clone(), d.build().unwrap())
+    }
+
+    #[tokio::test]
+    async fn immediate_delivery_review_survives_reopening_and_a_refused_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths { data_dir: dir.path().into(), config_file: dir.path().join("config.toml") };
+        let (cfg, draft) = local_draft(fake_smtp(Script::DropAfterData).await);
+        let raw = draft.build_unchecked()?.sent_copy;
+        let mut store = Store::open(&paths)?;
+        send_draft(&cfg.accounts[0], &paths, &mut store, &draft).await.unwrap_err();
+        let id = unconfirmed_id(&paths, &draft)?.unwrap();
+        drop(store);
+        let reopened = Draft::edit_as_new(&cfg, "a", &raw, true)?;
+        assert_eq!(unconfirmed_id(&paths, &reopened)?.as_ref(), Some(&id));
+        let mut store = Store::open(&paths)?;
+        let (reject, _) = local(fake_smtp(Script::RefuseData).await);
+        assert!(send_draft(&reject, &paths, &mut store, &reopened).await.is_err());
+        assert_eq!(unconfirmed_id(&paths, &reopened)?, Some(id));
+        assert!(unconfirmed_id(&paths, &Draft::new(&cfg, "a")?)?.is_none());
+        let (ok, _) = local(fake_smtp(Script::Accept).await);
+        send_draft(&ok, &paths, &mut store, &reopened).await?;
+        assert!(unconfirmed_id(&paths, &reopened)?.is_none());
+        Ok(())
     }
 
     #[tokio::test]

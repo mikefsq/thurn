@@ -799,6 +799,14 @@ impl Draft {
     /// Reuse content and recipients for a new composition. Reopening a saved draft also preserves
     /// its reply target.
     pub fn edit_as_new(cfg: &Config, msg_account: &str, raw: &[u8], is_draft: bool) -> Result<Self> {
+        Self::edit_copy(cfg, msg_account, raw, is_draft, false)
+    }
+
+    pub(crate) fn recover_editor(cfg: &Config, account: &str, raw: &[u8]) -> Result<Self> {
+        Self::edit_copy(cfg, account, raw, true, true)
+    }
+
+    fn edit_copy(cfg: &Config, msg_account: &str, raw: &[u8], is_draft: bool, recovering: bool) -> Result<Self> {
         let opened = crate::crypto::open(raw);
         let shown = opened.display.as_deref().unwrap_or(raw);
         let msg = MessageParser::default().parse(shown).context("cannot parse the message")?;
@@ -813,6 +821,11 @@ impl Draft {
         }
         // Keep the original From when it belongs to a configured identity.
         let mine = addrs(msg.from()).into_iter().find(|a| is_me(cfg, &a.email));
+        if recovering {
+            let original = cfg.account(msg_account)?;
+            anyhow::ensure!(mine.as_ref().is_some_and(|a| original.is_me(&a.email)),
+                "Restore the original sending address before recovering this message.");
+        }
         let (account, from) = match mine {
             Some(a) => {
                 let acct = cfg.mail_accounts().find(|x| x.name == msg_account && x.is_me(&a.email)).or_else(|| cfg.mail_accounts().find(|x| x.is_me(&a.email)));
@@ -1084,6 +1097,27 @@ impl Draft {
     fn build_inner(&self, sending: bool) -> Result<Built> {
         let domain = self.from.email.rsplit_once('@').map(|(_, d)| d).unwrap_or("localhost");
         let message_id = format!("{}@{domain}", random_hex(16)?);
+        let make = self.mime_writer(sending, message_id.clone())?;
+        let recipients: Vec<String> = self.to.iter().chain(&self.cc).chain(&self.bcc).map(|a| a.email.clone()).collect();
+        let (mut message, mut sent_copy) = (make(false)?, make(true)?);
+        let mut sec = self.security.clone();
+        sec.sign &= sending;
+        let mut security_note = None;
+        if sec.sign || sec.encrypt {
+            let to = if sending { recipients.as_slice() } else { &[] };
+            let (m, s, note) = crate::crypto::seal(&sec, &self.from.email, to, !self.bcc.is_empty(), &message, &sent_copy)?;
+            (message, sent_copy, security_note) = (m, s, Some(note));
+        }
+        Ok(Built { message, sent_copy, message_id, envelope_from: self.from.email.clone(), recipients, security_note })
+    }
+
+    // Editor recovery needs only the Bcc-inclusive copy. Its entire contents
+    // (including headers) are protected together by the checkpoint writer.
+    pub(crate) fn editor_mime(&self) -> Result<Vec<u8>> {
+        self.mime_writer(false, format!("{}@localhost", random_hex(16)?))?(true)
+    }
+
+    fn mime_writer(&self, sending: bool, message_id: String) -> Result<impl Fn(bool) -> Result<Vec<u8>> + '_> {
         let now = jiff::Timestamp::now().as_second();
         // A saved draft records missing files instead of failing (sending
         // has checked that every file is there).
@@ -1098,7 +1132,7 @@ impl Draft {
             .chain(self.carried.iter().map(|c| Ok((c.name.clone(), c.content_type.clone(), c.data.clone()))))
             .collect::<Result<_>>()?;
 
-        let make = |with_bcc: bool| -> Result<Vec<u8>> {
+        Ok(move |with_bcc: bool| -> Result<Vec<u8>> {
             let mut m = message_builder(&self.from, sending && self.user_agent)
                 .subject(self.subject.clone())
                 .message_id(message_id.clone())
@@ -1157,18 +1191,7 @@ impl Draft {
                 m = m.attachment(ctype.clone(), name.clone(), data.clone());
             }
             Ok(m.write_to_vec()?)
-        };
-        let recipients: Vec<String> = self.to.iter().chain(&self.cc).chain(&self.bcc).map(|a| a.email.clone()).collect();
-        let (mut message, mut sent_copy) = (make(false)?, make(true)?);
-        let mut sec = self.security.clone();
-        sec.sign &= sending;
-        let mut security_note = None;
-        if sec.sign || sec.encrypt {
-            let to = if sending { recipients.as_slice() } else { &[] };
-            let (m, s, note) = crate::crypto::seal(&sec, &self.from.email, to, !self.bcc.is_empty(), &message, &sent_copy)?;
-            (message, sent_copy, security_note) = (m, s, Some(note));
-        }
-        Ok(Built { message, sent_copy, message_id, envelope_from: self.from.email.clone(), recipients, security_note })
+        })
     }
 }
 

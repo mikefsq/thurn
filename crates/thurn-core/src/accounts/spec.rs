@@ -66,6 +66,11 @@ pub struct Spec {
     pub client_secret: Option<String>,
 }
 
+/// Setup accepts a single mailbox, without display names or address lists.
+pub fn valid_mailbox(address: &str) -> bool {
+    address.parse::<lettre::Address>().is_ok()
+}
+
 impl Spec {
     /// Fill server settings from a preset (explicit values win).
     pub fn apply_preset(&mut self, p: Preset, client_id: Option<String>) -> Result<()> {
@@ -130,7 +135,7 @@ impl Spec {
         if self.name.is_empty() || (!self.graph_receive && self.jmap_url.is_none() && self.imap_host.is_empty()) {
             bail!("account needs a name and an IMAP host");
         }
-        if !self.email.contains('@') {
+        if !valid_mailbox(&self.email) {
             bail!("{:?} is not an email address", self.email);
         }
         let q = |s: &str| toml_edit::Value::from(s).to_string();

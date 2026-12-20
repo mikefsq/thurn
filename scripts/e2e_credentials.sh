@@ -77,9 +77,35 @@ has client_secret "$id"
 if has client_secret "$id"; then exit 1; fi
 "$CLI" account add user@outlook.com --name office --provider microsoft --client-id desktop-id --no-test
 id=$(python3 -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["account"][0]["id"])' "$config")
-for purpose in primary graph-m; do
-    printf '{"v":2,"account":"%s","purpose":"%s","token":{"access_token":"fixture","refresh_token":"fixture","expires_at":0}}' "$id" "$purpose" |
-        secret-tool store --label=Fixture application thurn kind oauth-v2 name "$id-$purpose"
+# Open a copy of a legacy profile twice. Exercise both old credential
+# locations using the private keyring, without contacting any provider.
+legacy="$HOME/legacy"
+mkdir -p "$legacy/data/tokens"
+cp "$config" "$legacy/config.toml"
+printf '%s' '{"access_token":"fixture","refresh_token":"fixture-refresh","expires_at":0}' >"$legacy/data/tokens/$id.json"
+chmod 600 "$legacy/data/tokens/$id.json"
+printf '%s' '{"access_token":"derived","refresh_token":"derived-refresh","expires_at":0}' |
+    secret-tool store --label=Fixture application thurn kind oauth name "$id.graph-m.json"
+cp -R "$legacy" "$HOME/upgrade"
+for pass in 1 2; do
+    THURN_HOME="$HOME/upgrade" THURN_KEYRING=1 "$CLI" calendar list >/dev/null 2>"$HOME/warnings"
+    # The intentionally malformed, ambiguous fixture above is left alone.
+    grep -Fq 'Could not migrate sign-in for work.graph-c' "$HOME/warnings"
+    has oauth work.graph-c.json
+    cmp "$config" "$HOME/upgrade/config.toml"
+    test -f "$legacy/data/tokens/$id.json"
+    test ! -e "$HOME/upgrade/data/tokens/$id.json"
+    if has oauth "$id.graph-m.json"; then exit 1; fi
+    for purpose in primary graph-m; do
+        secret-tool lookup application thurn kind oauth-v2 name "$id-$purpose" |
+            python3 -c 'import json,sys
+entry = json.load(sys.stdin)
+owner, purpose = sys.argv[1:]
+assert entry["v"] == 2 and entry["account"] == owner and entry["purpose"] == purpose
+expected = "fixture" if purpose == "primary" else "derived"
+assert entry["token"]["access_token"] == expected
+assert entry["token"]["refresh_token"] == expected + "-refresh"' "$id" "$purpose"
+    done
 done
 cp "$config" "$HOME/before"
 "$CLI" account list | grep -F 'Microsoft, signed in'

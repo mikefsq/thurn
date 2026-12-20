@@ -468,6 +468,7 @@ fn start_services(gui: &Rc<Gui>, provider: gtk::CssProvider, dev_run: bool) {
     gui.start_contacts_sync();
     gui.start_calendar_sync();
     gui.start_reminders();
+    if !dev_run { compose::Compose::offer_recovery(gui); }
     if !dev_run || demo_plain() {
         let g = Rc::downgrade(gui);
         glib::timeout_add_local_once(Duration::from_millis(800), move || {

@@ -89,8 +89,14 @@ pub(crate) fn stage(path: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
 }
 
 fn stage_in(dir: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
+    stage_parts(dir, &[data])
+}
+
+fn stage_parts(dir: &Path, parts: &[&[u8]]) -> io::Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(dir)?;
-    file.write_all(data)?;
+    for part in parts {
+        file.write_all(part)?;
+    }
     file.as_file().sync_all()?;
     Ok(file)
 }
@@ -98,10 +104,19 @@ fn stage_in(dir: &Path, data: &[u8]) -> io::Result<NamedTempFile> {
 /// Atomically replace the directory entry. Callers managing a recovery
 /// journal sync the parent separately before advancing its state.
 pub(crate) fn replace_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    publish_replacement(stage(path, data)?, path)
+}
+
+/// The caller has already created a private directory.
+pub(crate) fn replace_parts(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    publish_replacement(stage_parts(path.parent().ok_or(io::ErrorKind::InvalidInput)?, parts)?, path)
+}
+
+fn publish_replacement(file: NamedTempFile, path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    stage(path, data)?.persist(path)?;
+    file.persist(path)?;
     #[cfg(windows)]
-    move_file(&stage(path, data)?.into_temp_path(), path, true)?;
+    move_file(&file.into_temp_path(), path, true)?;
     Ok(())
 }
 

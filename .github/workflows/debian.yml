@@ -15,6 +15,7 @@ jobs:
       targets: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 
   build:
+    timeout-minutes: 90
     needs: security
     name: ${{ matrix.target }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -44,7 +45,7 @@ jobs:
             args: --ubuntu
             output: dist/ubuntu-26.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -71,9 +72,8 @@ jobs:
       - name: Identify the container toolchain
         id: toolchain
         run: |
-          docker run --rm "$THURN_DEB_IMAGE" sh -ec 'rustc -vV; cargo -V; cargo deb --version; dpkg-query -W' > "$RUNNER_TEMP/versions"
-          cat "$RUNNER_TEMP/versions"
-          echo "hash=$(sha256sum "$RUNNER_TEMP/versions" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          hash=$(docker run --rm -i "$THURN_DEB_IMAGE" bash -s -- id debian < scripts/ci-cargo-cache.sh)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/cargo-downloads
         with:
@@ -81,11 +81,12 @@ jobs:
 
       - name: Restore compiled dependencies
         id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/cargo-deps-cache
         with:
           path: target/deb-cache/target/ci-deps
-          key: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}
-          restore-keys: deps-v2-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.toolchain.outputs.hash }}-
+          mode: restore
+          prefix: deps-v2-${{ matrix.target }}-${{ matrix.arch }}
+          toolchain-hash: ${{ steps.toolchain.outputs.hash }}
 
       - name: Compile release binaries and tests on a cache miss
         env:
@@ -93,18 +94,15 @@ jobs:
           THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
           THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
         if: steps.cargo-cache.outputs.cache-hit != 'true'
-        run: |
-          # Keep the embedded build date identical across both container runs.
-          export THURN_BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
-          echo "THURN_BUILD_DATE=$THURN_BUILD_DATE" >> "$GITHUB_ENV"
-          scripts/build-deb.sh ${{ matrix.args }} --compile-only
+        run: scripts/build-deb.sh ${{ matrix.args }} --compile-only
 
       - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/cargo-deps-cache
         with:
           path: target/deb-cache/target/ci-deps
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
       - name: Build and test ${{ matrix.target }} packages
         env:

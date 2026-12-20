@@ -14,6 +14,18 @@ NAME=thurn-dovecot
 DIR=${THURN_TESTSERVER_DIR:-$HOME/.cache/thurn-testserver}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
+# Multi-architecture indexes (amd64 and arm64). Run scripts/e2e.sh on updates.
+DOVECOT_IMAGE=docker.io/dovecot/dovecot@sha256:8cc0936537b2e52b97963ce99665ca77f695871f389b7f6decc2e84399b81a2c
+MAILPIT_IMAGE=docker.io/axllent/mailpit@sha256:e8e223dffcee725fc0e54371980e4c640a8994bcc38426a381f71988ef0749ec
+RADICALE_IMAGE=docker.io/tomsquest/docker-radicale@sha256:e489999eac540f28aa22ffcac8efc629fcae9e678063ed6d8f1515d5a553331f
+STALWART_IMAGE=docker.io/stalwartlabs/mail-server@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f
+
+running() {
+    [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || return 1
+    image=$(docker image inspect -f '{{.Id}}' "$2" 2>/dev/null) || return 1
+    [ "$(docker inspect -f '{{.Image}}' "$1")" = "$image" ]
+}
+
 write_files() {
     mkdir -p "$DIR/vmail" "$DIR/home"
     # Maildir++ layout so the seeder can write folders as plain directories.
@@ -148,7 +160,7 @@ stalwart_user() {
 
 stalwart_up() {
     stalwart_config
-    if [ "$(docker inspect -f '{{.State.Running}}' thurn-stalwart 2>/dev/null)" != true ]; then
+    if ! running "thurn-stalwart" "$STALWART_IMAGE"; then
         docker rm -f thurn-stalwart >/dev/null 2>&1 || true
         # Rootless Podman needs the host UID mapped to write the fixture directory.
         set --
@@ -158,7 +170,7 @@ stalwart_up() {
         docker run -d --name thurn-stalwart --network thurn-net --restart unless-stopped "$@" --user "$(id -u):$(id -g)" \
             --sysctl net.ipv4.ip_unprivileged_port_start=143 \
             -p 127.0.0.1:31880:8080 -p 127.0.0.1:31243:143 -p 127.0.0.1:31587:587 \
-            -v "$DIR/stalwart:/opt/stalwart-mail" stalwartlabs/mail-server:v0.11.8 >/dev/null
+            -v "$DIR/stalwart:/opt/stalwart-mail" "$STALWART_IMAGE" >/dev/null
         for _ in $(seq 50); do
             curl -s -o /dev/null http://127.0.0.1:31880/.well-known/jmap && break
             sleep 0.2
@@ -192,7 +204,7 @@ TOML
 }
 
 radicale_up() {
-    [ "$(docker inspect -f '{{.State.Running}}' thurn-radicale 2>/dev/null)" = true ] && { radicale_books; return; }
+    running "thurn-radicale" "$RADICALE_IMAGE" && { radicale_books; return; }
     mkdir -p "$DIR/radicale/config" "$DIR/radicale/data"
     printf 'test:pass\nother:pass\n' > "$DIR/radicale/users"
     cat > "$DIR/radicale/config/config" <<'CONF'
@@ -212,7 +224,7 @@ CONF
     docker run -d --name thurn-radicale --restart unless-stopped \
         -p 127.0.0.1:31232:5232 \
         -v "$DIR/radicale/config:/config:ro" -v "$DIR/radicale/data:/data" \
-        tomsquest/docker-radicale:latest >/dev/null
+        "$RADICALE_IMAGE" >/dev/null
     for _ in $(seq 50); do
         curl -s -o /dev/null http://127.0.0.1:31232/ && break
         sleep 0.2
@@ -243,14 +255,14 @@ up() {
     radicale_up
     write_jmap_home
     write_files
-    if [ "$(docker inspect -f '{{.State.Running}}' thurn-smtp 2>/dev/null)" != true ]; then
+    if ! running "thurn-smtp" "$MAILPIT_IMAGE"; then
         docker rm -f thurn-smtp >/dev/null 2>&1 || true
         docker run -d --name thurn-smtp --network thurn-net --restart unless-stopped \
-            -p 127.0.0.1:31025:1025 -p 127.0.0.1:31080:8025 axllent/mailpit:latest >/dev/null
+            -p 127.0.0.1:31025:1025 -p 127.0.0.1:31080:8025 "$MAILPIT_IMAGE" >/dev/null
     fi
     ensure_relay_network thurn-smtp
     stalwart_up
-    if [ "$(docker inspect -f '{{.State.Running}}' $NAME 2>/dev/null)" = true ]; then
+    if running "$NAME" "$DOVECOT_IMAGE"; then
         return
     fi
     docker rm -f $NAME >/dev/null 2>&1 || true
@@ -265,7 +277,7 @@ up() {
         -p 127.0.0.1:31143:31143 \
         -v "$DIR/zz-test.conf:/etc/dovecot/conf.d/zz-test.conf:ro" \
         -v "$DIR/vmail:/srv/vmail" \
-        dovecot/dovecot:latest >/dev/null
+        "$DOVECOT_IMAGE" >/dev/null
     for _ in $(seq 50); do
         python3 -I -c "import socket; socket.create_connection(('127.0.0.1', 31143), 1).recv(10)" 2>/dev/null && return
         sleep 0.1

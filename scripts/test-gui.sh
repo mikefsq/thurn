@@ -19,6 +19,9 @@ EOF
 case "${1:-}" in
     ""|--blitz-tests) exec_test="sh scripts/test-blitz.sh" ;;
     --gtk-tests) exec_test='/usr/bin/python3 -I -u scripts/e2e_background.py --gtk-tests' ;;
+    --soak) export THURN_SOAK_CYCLES="${THURN_SOAK_CYCLES:-100}"
+        exec_test="sh scripts/test-performance.sh --soak" ;;
+    --performance) exec_test="sh scripts/test-performance.sh" ;;
     *) exit 2 ;;
 esac
 if command -v weston >/dev/null; then

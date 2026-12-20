@@ -195,9 +195,14 @@ impl CalendarWin {
 impl CalendarWin {
     pub(super) fn dialog(&self, title: &str, rows: &[(&str, gtk::Widget)], ok: &str) -> (gtk::Window, gtk::Button) {
         let dlg = gtk::Window::builder().title(title).transient_for(&self.window).modal(true).default_width(440).build();
-        let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).margin_start(14).margin_end(14).margin_top(14).margin_bottom(14).build();
+        crate::dialogs::dismiss_on_escape(&dlg);
+        let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).margin_start(16).margin_end(16).margin_top(16).margin_bottom(16).build();
         for (i, (l, w)) in rows.iter().enumerate() {
-            grid.attach(&gtk::Label::builder().label(*l).xalign(1.0).css_classes(["dim"]).build(), 0, i as i32, 1, 1);
+            if !l.is_empty() {
+                let label = crate::adaptive::caption(l, w);
+                label.set_wrap(false);
+                grid.attach(&label, 0, i as i32, 1, 1);
+            }
             w.set_hexpand(true);
             grid.attach(w, 1, i as i32, 1, 1);
         }
@@ -389,6 +394,9 @@ impl CalendarWin {
         let name = gtk::Entry::builder().placeholder_text("Name").build();
         let color = Self::color_button(palette(self.cals.borrow().len()));
         let (dlg, ok) = self.dialog("New Calendar", &[("Location", which.clone().upcast()), ("Name", name.clone().upcast()), ("Color", color.clone().upcast())], "Create Calendar");
+        crate::dialogs::require_text(&name, &ok);
+        dlg.set_default_widget(Some(&ok));
+        gtk::prelude::GtkWindowExt::set_focus(&dlg, Some(&name));
         let (w, d2, paths) = (Rc::downgrade(self), dlg.clone(), g.paths.clone());
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };
@@ -420,6 +428,8 @@ impl CalendarWin {
             ("", gtk::Label::builder().label("Read-only calendar · Auto-refresh").xalign(0.0).css_classes(["dim"]).build().upcast()),
         ];
         let (dlg, ok) = self.dialog("New Calendar Subscription", &rows, "Subscribe");
+        crate::dialogs::require_text(&url, &ok);
+        dlg.set_default_widget(Some(&ok));
         let (w, d2, paths) = (Rc::downgrade(self), dlg.clone(), g.paths.clone());
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };

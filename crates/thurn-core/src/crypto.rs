@@ -752,6 +752,30 @@ fn own_key(ctx: &mut Context, sec: &Security, from: &str) -> Result<gpgme::Key> 
     ctx.get_key(&fpr).with_context(|| format!("loading key {fpr}"))
 }
 
+/// Local editor records include unfinished headers, so protect the entire
+/// record instead of just the MIME entity used for outgoing mail.
+pub(crate) fn encrypt_editor(sec: &Security, from: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    let mut ctx = context(sec.protocol)?;
+    let key = own_key(&mut ctx, sec, from)?;
+    let mut flags = gpgme::EncryptFlags::ALWAYS_TRUST;
+    if sec.protocol == Protocol::Pgp {
+        flags |= gpgme::EncryptFlags::NO_COMPRESS;
+    }
+    let mut cipher = Vec::new();
+    ctx.encrypt_with_flags([&key], plain, &mut cipher, flags).context("Cannot encrypt the recovery copy")?;
+    // Never publish a record the bounded reader cannot reopen.
+    anyhow::ensure!(plain.len() <= output_limit(cipher.len()), "This draft is too large for encrypted recovery.");
+    Ok(cipher)
+}
+
+pub(crate) fn decrypt_editor(protocol: Protocol, cipher: &[u8]) -> Result<Vec<u8>> {
+    let mut ctx = context(protocol)?;
+    let (result, plain, exceeded) = capped_output(cipher, |out| ctx.decrypt(cipher, out));
+    if exceeded { return Err(too_large()); }
+    result.context("Cannot unlock the recovery copy. Check your decryption key.")?;
+    Ok(plain)
+}
+
 /// Every recipient's key, from the local keyring only. Missing keys are an
 /// error: the message is never sent in plain text by surprise.
 fn recipient_keys(ctx: &mut Context, p: Protocol, recipients: &[String]) -> Result<Vec<gpgme::Key>> {

@@ -99,17 +99,25 @@ pub(super) fn chooser(selection: &gtk::SingleSelection) -> gtk::Grid {
 // Reserve a row only while an error is visible. Query the live grid because
 // OAuth registration inserts extra fields between the original form rows.
 #[derive(Clone, Default)]
-pub(super) struct Feedback(Rc<RefCell<Option<gtk::Label>>>);
+pub(super) struct Feedback(Rc<RefCell<Option<FieldError>>>);
+
+struct FieldError {
+    message: gtk::Label,
+    field: glib::WeakRef<gtk::Widget>,
+}
 
 impl Feedback {
     pub fn visible(&self) -> bool {
         self.0.borrow().is_some()
     }
     pub fn clear(&self) {
-        if let Some(msg) = self.0.take()
-            && let Some(grid) = msg.parent().and_downcast::<gtk::Grid>()
-        {
-            grid.remove_row(grid.query_child(&msg).1);
+        let Some(error) = self.0.take() else { return };
+        if let Some(field) = error.field.upgrade() {
+            field.reset_state(gtk::AccessibleState::Invalid);
+            field.reset_relation(gtk::AccessibleRelation::ErrorMessage);
+        }
+        if let Some(grid) = error.message.parent().and_downcast::<gtk::Grid>() {
+            grid.remove_row(grid.query_child(&error.message).1);
         }
     }
 
@@ -129,7 +137,10 @@ impl Feedback {
             .build();
         grid.insert_row(row + 1);
         grid.attach(&msg, column, row + 1, width, 1);
-        self.0.replace(Some(msg));
+        let field = field.as_ref();
+        field.update_state(&[gtk::accessible::State::Invalid(gtk::AccessibleInvalidState::True)]);
+        field.update_relation(&[gtk::accessible::Relation::ErrorMessage(&[msg.upcast_ref()])]);
+        self.0.replace(Some(FieldError { message: msg, field: field.downgrade() }));
         field.grab_focus();
     }
 }
@@ -190,10 +201,22 @@ fn welcome_account_setup() -> anyhow::Result<()> {
         e.placeholder_text().as_deref() == Some("me@example.com")
     })
     .unwrap();
+    assert!(find(&dlg, &|l: &gtk::Label| l.text() == "Email"
+        && l.mnemonic_widget().as_ref() == Some(email.upcast_ref())).is_some());
     email.set_text("me@example.org");
     click(&dlg, "Add Account");
     let error = || find(&dlg, &|l: &gtk::Label| l.text() == "Enter the IMAP server.");
     assert!(error().is_some());
+    let focused = || gtk::prelude::GtkWindowExt::focus(dlg.downcast_ref::<gtk::Window>().unwrap()).unwrap();
+    let server = find(&dlg, &|e: &gtk::Entry| e.placeholder_text().as_deref() == Some("imap.example.com")).unwrap();
+    assert!(focused().is_ancestor(&server));
+    server.set_text("imap.example.org");
+    email.set_text("invalid@");
+    click(&dlg, "Add Account");
+    assert!(focused().is_ancestor(&email) && error().is_none());
+    email.set_text("me@example.org");
+    let before = std::fs::read(&g.paths.config_file).ok();
+    let mut last = "IMAP";
     for (label, action) in [
         ("Google", "Continue with Google"), ("Microsoft 365", "Continue with Microsoft"),
         ("Fastmail", "Continue with Fastmail"), ("Local Maildir", "Add Maildir"),
@@ -201,10 +224,37 @@ fn welcome_account_setup() -> anyhow::Result<()> {
         ("JMAP", "Add Account"), ("IMAP", "Add Account"),
     ] {
         click(&dlg, "Back");
+        assert_eq!(focused().downcast_ref::<gtk::Button>().unwrap().label().as_deref(), Some(last));
+        last = label;
         click(&dlg, label);
         assert!(find(&dlg, &|b: &gtk::Button| b.is_mapped() && b.label().as_deref() == Some(action)).is_some());
         assert!(error().is_none());
         assert_eq!(email.text(), "me@example.org");
+        // The isolated Linux runner intercepts the browser, denies consent and
+        // sends the state back through the real localhost callback.
+        if label == "Microsoft 365" && std::env::var_os("THURN_TEST_DENY_OAUTH").is_some() {
+            use thurn_core::secrets::{MasterPassword, open_vault};
+            open_vault(&g.paths, MasterPassword::new("temporary vault".into()), true)?;
+            let check = find(&dlg, &|b: &gtk::CheckButton| b.is_mapped()
+                && b.label().as_deref() == Some("Override OAuth registration")).unwrap();
+            check.set_active(true);
+            let id = find(&dlg, &|l: &gtk::Label| l.is_mapped() && l.text() == "Application ID").unwrap()
+                .mnemonic_widget().unwrap().downcast::<gtk::Entry>().unwrap();
+            id.set_text("fixture");
+            click(&dlg, action);
+            let failure = || find(&dlg, &|l: &gtk::Label| l.is_mapped()
+                && l.has_css_class("error") && !l.text().is_empty());
+            wait(|| failure().is_some());
+            let reason = failure().unwrap().text();
+            assert!(reason.starts_with("Access was declined"), "{reason}");
+            assert_eq!(focused().downcast_ref::<gtk::Button>().unwrap().label().as_deref(), Some("Retry Sign-In"));
+            click(&dlg, "Retry Sign-In");
+            click(&dlg, "Cancel Sign-In");
+            assert_eq!(email.text(), "me@example.org");
+            assert!(email.is_sensitive());
+            assert_eq!(std::fs::read(&g.paths.config_file).ok(), before);
+            assert!(g.cfg().accounts.is_empty());
+        }
     }
     click(&dlg, "Cancel");
     wait(|| g.windows.settings.borrow().is_none());

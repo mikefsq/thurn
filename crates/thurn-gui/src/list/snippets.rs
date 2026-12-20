@@ -17,11 +17,14 @@ pub(super) struct Snippets {
     scroll: glib::WeakRef<gtk::ScrolledWindow>,
     generation: Cell<u64>,
     queued: Cell<bool>,
+    #[cfg(test)]
+    reads: Cell<usize>,
 }
 
 pub(super) struct Excerpt {
     pub widget: gtk::Inscription,
     id: Cell<Option<i64>>,
+    row: glib::WeakRef<gtk::ListItem>,
     owner: Weak<Snippets>,
 }
 
@@ -58,7 +61,7 @@ impl Snippets {
         });
     }
 
-    pub fn cell(self: &Rc<Self>) -> Rc<Excerpt> {
+    pub fn cell(self: &Rc<Self>, row: &gtk::ListItem) -> Rc<Excerpt> {
         let widget = gtk::Inscription::builder()
             .wrap_mode(gtk::pango::WrapMode::WordChar)
             .text_overflow(gtk::InscriptionOverflow::EllipsizeEnd)
@@ -77,6 +80,7 @@ impl Snippets {
         let cell = Rc::new(Excerpt {
             widget,
             id: Cell::new(None),
+            row: row.downgrade(),
             owner,
         });
         cell.resize(self.lines.get());
@@ -132,15 +136,17 @@ impl Snippets {
         let Some(paths) = self.paths.borrow().clone() else {
             return;
         };
-        let mut ids = self.visible_missing();
+        let (ids, mut missing) = self.pending();
         if ids.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.reads.set(self.reads.get() + 1);
         let generation = self.generation.get();
         let Ok(Ok((texts, missing))) = gio::spawn_blocking(move || {
             let texts = Store::open_reader(&paths)?.snippets(&ids)?;
-            ids.retain(|id| !texts.contains_key(id));
-            anyhow::Ok((texts, ids))
+            missing.retain(|id| !texts.contains_key(id));
+            anyhow::Ok((texts, missing))
         })
         .await
         else {
@@ -176,26 +182,54 @@ impl Snippets {
         }
     }
 
-    fn visible_missing(&self) -> Vec<i64> {
+    // Reuse the GTK list's existing buffer of bound rows. When a visible
+    // excerpt is missing, read its neighbors in the same SQLite statement.
+    // Only the visible subset may ever cause a Maildir read.
+    fn pending(&self) -> (Vec<i64>, Vec<i64>) {
         let Some(scroll) = self.scroll.upgrade() else {
-            return Vec::new();
+            return Default::default();
         };
-        let mut ids: Vec<_> = self
-            .cells()
-            .iter()
-            .filter_map(|c| {
-                if !c.widget.is_mapped() || c.widget.text().is_some() {
-                    return None;
-                }
-                let id = c.id.get()?;
-                let bounds = c.widget.compute_bounds(&scroll)?;
-                (bounds.y() < scroll.height() as f32 && bounds.y() + bounds.height() > 0.)
-                    .then_some(id)
-            })
-            .collect();
+        let mut visible = Vec::new();
+        let mut nearby = Vec::new();
+        let mut first = u32::MAX;
+        let mut last = 0;
+        for c in self.cells() {
+            if c.widget.text().is_some() {
+                continue;
+            }
+            let (Some(id), Some(row)) = (c.id.get(), c.row.upgrade()) else {
+                continue;
+            };
+            let pos = row.position();
+            if pos == gtk::INVALID_LIST_POSITION {
+                continue;
+            }
+            if c.widget.is_mapped()
+                && c.widget
+                    .compute_bounds(&scroll)
+                    .is_some_and(|b| b.y() < scroll.height() as f32 && b.y() + b.height() > 0.)
+            {
+                first = first.min(pos);
+                last = last.max(pos);
+                visible.push(id);
+            } else {
+                nearby.push((pos, id));
+            }
+        }
+        if visible.is_empty() {
+            return Default::default();
+        }
+        let range = first.saturating_sub(24)..=last.saturating_add(24);
+        let mut ids = visible.clone();
+        ids.extend(
+            nearby
+                .into_iter()
+                .filter(|(p, _)| range.contains(p))
+                .map(|(_, id)| id),
+        );
         ids.sort_unstable();
         ids.dedup();
-        ids
+        (ids, visible)
     }
 }
 
@@ -210,6 +244,11 @@ impl super::MessageList {
         if self.view.is_mapped() {
             self.restore_scroll_rows(&self.lines(), offset);
         }
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "blitz"))]
+    pub(crate) fn snippet_reads(&self) -> usize {
+        self.snippets.reads.get()
     }
 
     #[cfg(test)]

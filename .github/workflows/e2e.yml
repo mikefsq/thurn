@@ -1,0 +1,56 @@
+name: Release recovery tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_HOME: ${{ github.workspace }}/target/ci-cargo
+      CARGO_TARGET_DIR: target/ci
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      THURN_TESTSERVER_DIR: ${{ github.workspace }}/target/thurn-testserver
+      THURN_TEST_GRAPH_STALL: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native and test dependencies
+        run: |
+          sudo apt-get update
+          grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends gnupg gpgsm dbus gnome-keyring libsecret-tools curl
+      - name: Identify the toolchain
+        id: toolchain
+        run: |
+          rustup toolchain install "$(scripts/rust-version.sh pin)" --profile minimal --no-self-update
+          hash=$(bash scripts/ci-cargo-cache.sh id ci)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cargo-downloads
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-deps-cache
+        with:
+          mode: restore
+          prefix: deps-v1-e2e-ubuntu-24.04
+          toolchain-hash: ${{ steps.toolchain.outputs.hash }}
+      - name: Start isolated test services
+        run: scripts/testserver.sh up
+      - name: Run production and fixture scenarios
+        run: scripts/e2e.sh --release
+      - name: Stop test services
+        if: always()
+        run: scripts/testserver.sh down
+      - if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/cargo-deps-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

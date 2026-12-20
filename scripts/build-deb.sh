@@ -7,7 +7,7 @@
 #   scripts/build-deb.sh --ubuntu --package-only   build for Ubuntu 26.04 LTS
 #   THURN_DEB_DIRTY=1 scripts/build-deb.sh   include uncommitted changes
 # CI uses --compile-only on cold or partial cache hits before --package-only.
-# Keep the same THURN_BUILD_DATE for both invocations to reuse the binaries.
+# Both invocations use the same commit timestamp unless SOURCE_DATE_EPOCH is set.
 set -eu
 run_e2e=yes
 compile_only=no
@@ -76,10 +76,11 @@ HASH=$(git rev-parse --short=12 HEAD)
 [ -n "${THURN_DEB_DIRTY:-}" ] && [ -n "$(git status --porcelain --untracked-files=no)" ] && HASH="$HASH+changes"
 TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo none)
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
-DATE=${THURN_BUILD_DATE:-$(date -u '+%Y-%m-%d %H:%M UTC')}
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+ROOT=$PWD
+. "$ROOT/packaging/version.sh"
+DATE=${THURN_BUILD_DATE:-$(date -u -d "@$SOURCE_DATE_EPOCH" '+%Y-%m-%d %H:%M UTC')}
 # Debian sorts a ~git snapshot before the corresponding release.
-DEBVER="$VERSION~git$(git log -1 --format=%cd --date=format:%Y%m%d%H%M).$(git rev-parse --short=7 HEAD)-$revision"
+DEBVER="$VERSION~git$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d%H%M).$(git rev-parse --short=7 HEAD)-$revision"
 # Hosted runners restore these directories on the host. Keep named volumes locally.
 registry_volume=thurn-deb-registry
 build_dir=/target
@@ -93,7 +94,7 @@ docker run --rm \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -e THURN_GIT_HASH="$HASH" -e THURN_GIT_TAG="$TAG" -e THURN_GIT_BRANCH="$BRANCH" -e THURN_BUILD_DATE="$DATE" \
     -e THURN_GOOGLE_CLIENT_ID -e THURN_GOOGLE_CLIENT_SECRET -e THURN_MICROSOFT_CLIENT_ID \
-    -e DEBVER="$DEBVER" \
+    -e SOURCE_DATE_EPOCH -e DEBVER="$DEBVER" \
     -v "$SRC":/src \
     -v "$WORK/packages":/out \
     -v "$registry_volume":/opt/cargo/registry \
@@ -118,7 +119,7 @@ docker run --rm \
         sh packaging/manpages.sh "$CARGO_TARGET_DIR/release" "$CARGO_TARGET_DIR/man"
         # Match the changelog version to the generated snapshot package.
         printf "thurn (%s) unstable; urgency=medium\n\n  * Built from %s (branch %s, tag %s).\n\n -- Thurn contributors <thurn@users.invalid>  %s\n" \
-            "$DEBVER" "$THURN_GIT_HASH" "$THURN_GIT_BRANCH" "$THURN_GIT_TAG" "$(date -R)" > packaging/debian/changelog
+            "$DEBVER" "$THURN_GIT_HASH" "$THURN_GIT_BRANCH" "$THURN_GIT_TAG" "$(date -u -R -d "@$SOURCE_DATE_EPOCH")" > packaging/debian/changelog
         cargo deb --no-build --locked -p thurn-gui --deb-version "$DEBVER" -o /out
         cargo deb --no-build --locked -p thurn --deb-version "$DEBVER" -o /out
         # cargo-deb strips its own copies. Verify the actual package contents.
@@ -126,6 +127,8 @@ docker run --rm \
         dpkg-deb -x /out/thurn_*.deb "$stage/gui"
         dpkg-deb -x /out/thurn-cli_*.deb "$stage/cli"
         python3 -I scripts/fixture.py check --expect production "$stage/gui/usr/bin/thurn" "$stage/cli/usr/bin/thurn-cli"
+        appstreamcli validate --no-net "$stage/gui/usr/share/metainfo/dev.thurn.Mail.metainfo.xml"
+        desktop-file-validate "$stage/gui/usr/share/applications/dev.thurn.Mail.desktop"
         rm -rf "$stage"
         lintian --fail-on error --no-tag-display-limit --suppress-tags appstream-metadata-validation-failed /out/*.deb
         chown "$HOST_UID:$HOST_GID" /out/*.deb

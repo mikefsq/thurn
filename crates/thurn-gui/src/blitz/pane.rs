@@ -371,6 +371,11 @@ impl Pane {
         self.canvas.ready()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn worker_pid(&self) -> u32 {
+        self.session.borrow().as_ref().unwrap().child.id()
+    }
+
     #[cfg(test)]
     pub fn kill_worker(&self) {
         self.session.borrow_mut().as_mut().unwrap().child.kill().unwrap();

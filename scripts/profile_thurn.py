@@ -27,10 +27,10 @@ def counters(path, names):
         return {}
 
 
-def find_thurn():
+def find_clients(names=(b"thurn\n",)):
     for path in PROC.glob("[0-9]*"):
         try:
-            if path.stat().st_uid == os.getuid() and (path / "comm").read_bytes() == b"thurn\n":
+            if path.stat().st_uid == os.getuid() and (path / "comm").read_bytes() in names:
                 yield int(path.name)
         except OSError:
             continue
@@ -88,51 +88,69 @@ def positive(value):
     return number
 
 
+def metrics(pid, previous, current, seconds):
+    start, ticks, main, io, mem, pss, app_pss, web_pss, renderers = current
+    _, old_ticks, old_main, old_io, *_ = previous
+    factor = 100 / (seconds * TICKS)
+    tree = sum(cpu - old_ticks.get(key, cpu) for key, cpu in ticks.items())
+
+    def disk(key):
+        if key in io and key in old_io:
+            return round((io[key] - old_io[key]) / 1048576, 3)
+
+    def mib(kib):
+        return round(kib / 1024, 2) if kib is not None else None
+
+    return [round((ticks[pid, start] - old_ticks[pid, start]) * factor, 2),
+            round((main - old_main) * factor, 2), round(tree * factor, 2),
+            mib(mem.get("VmRSS")), mib(mem.get("RssAnon")), mib(pss),
+            len(ticks), mem.get("Threads"), disk("read_bytes"), disk("write_bytes"),
+            mib(app_pss), mib(web_pss), renderers]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pid", type=int, help="Thurn PID (defaults to the only running instance)")
+    parser.add_argument("--thunderbird", type=int, metavar="PID",
+                        help="sample Thunderbird over the same intervals and append its CSV columns")
     parser.add_argument("--seconds", type=positive, default=30, help="sampling duration (default 30)")
     parser.add_argument("--interval", type=positive, default=2, help="sample period (default 2)")
     args = parser.parse_args()
-    pids = list(find_thurn())
+    pids = list(find_clients())
     if args.pid is None and len(pids) != 1:
         parser.error(f"found {len(pids)} Thurn processes, specify a running instance with --pid")
     pid = args.pid if args.pid is not None else pids[0]
     if pid not in pids:
         parser.error("expected a running Thurn desktop process owned by this user")
-    previous = sample(pid)
-    if not previous:
-        parser.error("cannot read the Thurn process")
+    clients = {"Thurn": pid}
+    if args.thunderbird is not None:
+        if args.thunderbird not in find_clients((b"thunderbird\n", b"thunderbird-bin\n")):
+            parser.error("expected a Thunderbird process owned by this user")
+        clients["Thunderbird"] = args.thunderbird
+    previous = {name: sample(p) for name, p in clients.items()}
+    for name, value in previous.items():
+        if not value:
+            parser.error(f"cannot read the {name} process")
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["seconds", "app_cpu_pct", "main_cpu_pct", "tree_cpu_pct",
-                     "app_rss_mib", "app_anon_mib", "tree_pss_mib", "processes",
-                     "app_threads", "app_read_mib", "app_write_mib",
-                     "app_pss_mib", "blitz_pss_mib", "blitz_renderers"])
+    columns = ["app_cpu_pct", "main_cpu_pct", "tree_cpu_pct", "app_rss_mib", "app_anon_mib",
+               "tree_pss_mib", "processes", "app_threads", "app_read_mib", "app_write_mib",
+               "app_pss_mib", "blitz_pss_mib", "blitz_renderers"]
+    header = ["seconds", *columns]
+    if args.thunderbird is not None:
+        header.extend("thunderbird_" + col for col in columns[:-2])
+    writer.writerow(header)
     first = last = time.monotonic()
     while last - first < args.seconds:
         time.sleep(max(0, min(last + args.interval, first + args.seconds) - time.monotonic()))
-        current = sample(pid)
-        if not current or current[0] != previous[0]:
-            print("Thurn exited", file=sys.stderr)
-            break
+        current = {name: sample(p) for name, p in clients.items()}
         now = time.monotonic()
-        start, ticks, gtk, io, mem, pss, app_pss, web_pss, renderers = current
-        _, old_ticks, old_gtk, old_io, *_ = previous
-        factor = 100 / ((now - last) * TICKS)
-        tree = sum(cpu - old_ticks.get(key, cpu) for key, cpu in ticks.items())
-
-        def disk(key):
-            if key in io and key in old_io:
-                return round((io[key] - old_io[key]) / 1048576, 3)
-
-        def mib(kib):
-            return round(kib / 1024, 2) if kib is not None else None
-
-        writer.writerow([round(now - first, 3), round((ticks[pid, start] - old_ticks[pid, start]) * factor, 2),
-                         round((gtk - old_gtk) * factor, 2), round(tree * factor, 2),
-                         mib(mem.get("VmRSS")), mib(mem.get("RssAnon")), mib(pss),
-                         len(ticks), mem.get("Threads"), disk("read_bytes"), disk("write_bytes"),
-                         mib(app_pss), mib(web_pss), renderers])
+        row = [round(now - first, 3)]
+        for name, p in clients.items():
+            if not current[name] or current[name][0] != previous[name][0]:
+                sys.exit(f"{name} exited")
+            values = metrics(p, previous[name], current[name], now - last)
+            row.extend(values if name == "Thurn" else values[:-2])
+        writer.writerow(row)
         sys.stdout.flush()
         previous, last = current, now
 

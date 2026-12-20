@@ -1,0 +1,40 @@
+name: Compiled Cargo dependencies
+description: Restore or save a dependency snapshot without running the application build.
+inputs:
+  mode: {description: restore or save, required: true}
+  prefix: {description: Platform and build variant, default: ''}
+  toolchain-hash: {description: Compiler and native package digest, default: ''}
+  path: {description: Dependency snapshot, default: target/ci-deps}
+  primary-key: {description: Exact key from restore, default: ''}
+outputs:
+  cache-hit:
+    description: Exact match
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-matched-key:
+    description: Exact or fallback match
+    value: ${{ steps.restore.outputs.cache-matched-key }}
+  cache-primary-key:
+    description: Key for a new snapshot
+    value: ${{ steps.restore.outputs.cache-primary-key }}
+runs:
+  using: composite
+  steps:
+    - id: restore
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'packaging/Dockerfile.debian', 'packaging/debian/build-deps.txt') }}
+        restore-keys: ${{ inputs.prefix }}-${{ inputs.toolchain-hash }}-
+    # MSYS2 and container builds move the snapshot in their own shell.
+    - if: inputs.mode == 'restore' && steps.restore.outputs.cache-matched-key != '' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'
+      shell: bash
+      run: bash scripts/ci-cargo-cache.sh restore
+    - if: inputs.mode == 'save' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'
+      shell: bash
+      run: bash scripts/ci-cargo-cache.sh snapshot
+    - if: inputs.mode == 'save'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.primary-key }}

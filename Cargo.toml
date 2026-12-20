@@ -28,7 +28,7 @@ rust-version = "1.96"
 publish = false
 version = "0.1.0"
 license = "GPL-3.0-or-later"
-authors = ["Thurn contributors"]
+authors = ["Thurn contributors <thurn@users.invalid>"]
 repository = "https://github.com/mikefsq/thurn"
 
 # Keep source locations in backtraces while reducing debug link time.

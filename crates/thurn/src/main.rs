@@ -697,6 +697,18 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, opts: &accounts_ui::Args)
         compose_ui::Decision::Abort => None,
     };
     if let Some((d, action)) = operation {
+        if !matches!(action, send::ComposeAction::Save) {
+            let previous = match send::unconfirmed_id(paths, &d) {
+                Ok(id) => id,
+                Err(e) => return Err(e).with_context(|| format!("Draft text retained in {}", editor_file.keep().display())),
+            };
+            if previous.is_some() && !compose_ui::ask(
+                "Delivery was unconfirmed. After checking Sent, send or schedule another copy? [y/N] ",
+            ).eq_ignore_ascii_case("y") {
+                eprintln!("Not sent. Draft text retained in {}", editor_file.keep().display());
+                return Ok(());
+            }
+        }
         let message = cfg.account(&d.account)
             .and_then(|account| send::block_on(send::finish(account, paths, &mut store, d, action)))
             .with_context(|| format!("Draft text retained in {}", editor_file.keep().display()))?;

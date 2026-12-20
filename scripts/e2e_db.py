@@ -2,6 +2,7 @@
 import fcntl
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -17,8 +18,8 @@ with tempfile.TemporaryDirectory() as tmp:
     config = home / "config.toml"
     database = home / "data/thurn.db"
 
-    def run(*args, answer="", error=False):
-        p = subprocess.run([CLI, *args], env=env, text=True, capture_output=True,
+    def run(*args, answer="", error=False, profile=home):
+        p = subprocess.run([CLI, *args], env=dict(env, THURN_HOME=str(profile)), text=True, capture_output=True,
                            input=answer, timeout=30)
         assert (p.returncode != 0) == error, (args, p.stdout, p.stderr)
         return p.stderr if error else p.stdout
@@ -45,6 +46,66 @@ with tempfile.TemporaryDirectory() as tmp:
         user = "me"
         url = "https://example.org/"
     """)
+    # Model two supported schema-7 revisions on copies of a populated profile.
+    # Both include a removed renderer setting and a saved search.
+    original = database.read_bytes()
+    settings = config.read_text() + """
+        [view]
+        html_renderer = "webkit"
+        mark_read_seconds = 4
+        [compose]
+        format = "rich"
+        [[search]]
+        name = "Important"
+        query = "is:flagged"
+    """
+    for revision in (1, 2):
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "copy"
+            shutil.copytree(home, copy)
+            (copy / "config.toml").write_text(settings)
+            db = sqlite3.connect(copy / "data/thurn.db")
+            db.executescript("""
+                INSERT INTO account_state VALUES ('disabled','cursor','keep');
+                INSERT INTO folders(account,name,dir) VALUES ('disabled','INBOX','disabled');
+                INSERT INTO messages(folder_id,uid,date,sender,recipients,subject,size,file)
+                  SELECT id,1,0,'a','b','keep me',1,'cur/one' FROM folders WHERE account='disabled';
+                DROP INDEX messages_dirty_flags;
+                DROP TRIGGER snippet_evicted;
+                DROP TABLE message_snippets;
+            """)
+            if revision == 1:
+                db.executescript("""
+                    ALTER TABLE events DROP COLUMN graph_versions;
+                    ALTER TABLE events DROP COLUMN jmap_json;
+                    ALTER TABLE cards DROP COLUMN seen;
+                    ALTER TABLE events DROP COLUMN seen;
+                """)
+            cookie = db.execute("PRAGMA schema_version").fetchone()[0]
+            db.execute("UPDATE meta SET value=? WHERE key='schema_revision'", (f"{revision}:{cookie}",))
+            db.commit()
+            db.close()
+            for restart in range(2):
+                assert "Lunch" in run("calendar", "show", "Lunch", profile=copy)
+                assert "robin@example.org" in run("contacts", "list", profile=copy)
+                assert (copy / "config.toml").read_text() == settings
+                db = sqlite3.connect(copy / "data/thurn.db")
+                assert db.execute("SELECT subject FROM messages").fetchall() == [("keep me",)]
+                assert db.execute("SELECT * FROM account_state WHERE account='disabled'").fetchall() == [
+                    ("disabled", "cursor", "keep")]
+                db.execute("SELECT graph_versions, jmap_json, seen FROM events")
+                db.execute("SELECT seen FROM cards")
+                db.execute("SELECT excerpt FROM message_snippets")
+                db.execute("SELECT folder_id FROM messages INDEXED BY messages_dirty_flags WHERE flags != synced_flags")
+                current = db.execute("SELECT value FROM meta WHERE key='schema_revision'").fetchone()[0]
+                if restart:
+                    assert current == upgraded
+                else:
+                    upgraded = current
+                    assert upgraded != f"{revision}:{cookie}"
+                db.close()
+        assert database.read_bytes() == original
+    print("Copied legacy profiles upgraded and reopened with mail, settings, calendars and contacts intact")
     message = home / "data/mail/former/cur/one"
     message.parent.mkdir(parents=True)
     message.write_text("Subject: Test\n\nKeep this file.")

@@ -85,9 +85,15 @@ fn local_collection_dialogs_without_mail() -> anyhow::Result<()> {
     ] {
         click(main, add);
         present(dialog);
-        find(&window(dialog), &|_: &gtk::Entry| true)
-            .unwrap()
-            .set_text("Offline");
+        let win = window(dialog);
+        let entry = find(&win, &|_: &gtk::Entry| true).unwrap();
+        let action = find(&win, &|b: &gtk::Button| b.label().as_deref() == Some(save)).unwrap();
+        assert!(find(&win, &|l: &gtk::Label| l.mnemonic_widget().as_ref() == Some(entry.upcast_ref())).is_some());
+        assert!(gtk::prelude::GtkWindowExt::focus(win.downcast_ref::<gtk::Window>().unwrap()).unwrap().is_ancestor(&entry));
+        entry.set_text("   ");
+        assert!(!action.is_sensitive());
+        entry.set_text("Offline");
+        assert!(action.is_sensitive() && entry.activates_default());
         click(dialog, save);
         let start = std::time::Instant::now();
         while find(&window(main), &|l: &gtk::Label| l.text() == "Offline").is_none() {

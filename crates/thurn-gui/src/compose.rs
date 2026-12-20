@@ -2,6 +2,7 @@
 //! security, attached or dropped files, drafts, and delayed sending with undo.
 
 mod quote;
+mod recovery;
 mod storage;
 mod share_blocks;
 use crate::Gui;
@@ -57,6 +58,7 @@ pub struct Compose {
     toggle: gtk::Button,
     audience: gtk::Label,
     pristine: RefCell<String>,
+    recovery: recovery::Autosave,
     state: Cell<SendState>,
     /// Address suggestions for To, Cc and Bcc.
     completion: Rc<crate::complete::AddressCompletion>,
@@ -313,6 +315,7 @@ impl Compose {
             message,
             toggle, audience,
             pristine: RefCell::new(String::new()),
+            recovery: Default::default(),
             state: Cell::new(SendState::Editing),
             completion,
         });
@@ -336,6 +339,7 @@ impl Compose {
         c.wire_attachments();
         c.wire_shortcuts();
         c.wire_close();
+        c.wire_recovery();
 
         // Focus the body for replies and the recipient for new messages.
         if kind.is_some() {
@@ -558,6 +562,7 @@ impl Compose {
     }
 
     fn forget(&self) {
+        self.clear_recovery();
         if let Some(g) = self.gui.upgrade() {
             g.send_queue.composers.borrow_mut().retain(|x| !std::ptr::eq(x.as_ref(), self));
         }
@@ -565,7 +570,7 @@ impl Compose {
 
     fn snapshot(&self) -> String {
         let d = self.collect();
-        format!("{}|{}|{}|{}|{}|{}|{:?}|{:?}", d.from, list(&d.to), list(&d.cc), list(&d.bcc), d.subject, d.body, d.security, (d.html, d.attachments, d.shared, d.unresolved, d.send_at, d.reply_to, d.priority))
+        format!("{:?}", (d.from, self.to.text(), self.cc.text(), self.bcc.text(), self.subject.text(), d.body, d.security, (d.html, d.attachments, d.shared, d.unresolved, d.send_at, self.reply_to.text(), d.priority, d.carried.iter().map(|a| &a.name).collect::<Vec<_>>())))
     }
 
     fn modified(&self) -> bool {
@@ -880,6 +885,7 @@ impl Compose {
     }
 
     fn show_attachments(self: &Rc<Self>) {
+        self.recovery.changed.set(true);
         self.attach_box.remove_all();
         let d = self.draft.borrow();
         #[derive(Clone,Copy)]
@@ -1019,8 +1025,12 @@ impl Compose {
     }
 
     fn review_delivery(self: &Rc<Self>, d: Draft, proceed: fn(&Rc<Self>, Draft)) {
-        let Some(id) = thurn_core::send::unconfirmed_id(&d) else { return proceed(self, d) };
-        self.review_retry(d, &id, proceed);
+        let Some(g) = self.gui.upgrade() else { return };
+        match thurn_core::send::unconfirmed_id(&g.paths, &d) {
+            Ok(Some(id)) => self.review_retry(d, &id, proceed),
+            Ok(None) => proceed(self, d),
+            Err(e) => self.say(&format!("Cannot check the previous delivery attempt. {e}"), true),
+        }
     }
 
     fn review_retry(self: &Rc<Self>, d: Draft, id: &str, proceed: fn(&Rc<Self>, Draft)) {
@@ -1103,6 +1113,7 @@ impl Compose {
 
     fn enqueue(self: &Rc<Self>, d: Draft) {
         let Some(g) = self.gui.upgrade() else { return };
+        self.checkpoint(true);
         self.state.set(SendState::Queued);
         self.window.set_visible(false);
         if !g.queue_send(d, self.clone()) { log::error!("Composer already has a pending send"); }
@@ -1145,11 +1156,8 @@ impl Compose {
         use jiff::{Timestamp, ToSpan, civil::Weekday};
         use thurn_core::calendar::Tz;
         let dlg = gtk::Window::builder().title("Send Later").transient_for(&self.window).modal(true).destroy_with_parent(true).build();
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        b.set_margin_start(12);
-        b.set_margin_end(12);
-        b.set_margin_top(12);
-        b.set_margin_bottom(12);
+        crate::dialogs::dismiss_on_escape(&dlg);
+        let b = crate::dialogs::dialog_panel();
         let note = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(48)
             .label("Thurn or its sync process must be running to send on time. Otherwise delivery starts at the next sync.").build();
         b.append(&note);
@@ -1183,11 +1191,14 @@ impl Compose {
         }
         b.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let cal = gtk::Calendar::new();
+        cal.update_property(&[gtk::accessible::Property::Label("Delivery date")]);
         b.append(&cal);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.append(&gtk::Label::new(Some("at")));
         let hour = gtk::SpinButton::with_range(0.0, 23.0, 1.0);
         let minute = gtk::SpinButton::with_range(0.0, 55.0, 5.0);
+        hour.update_property(&[gtk::accessible::Property::Label("Delivery hour")]);
+        minute.update_property(&[gtk::accessible::Property::Label("Delivery minute")]);
         // Advance the instant first so midnight and DST jumps carry the date too.
         let initial = next_send_time(now.timestamp()).to_zoned(now.time_zone().clone());
         if let Ok(date) = glib::DateTime::from_unix_local(initial.timestamp().as_second()) {

@@ -394,7 +394,9 @@ def main():
             paths = [path for path, _ in Mailbox.requests]
             assert paths[paths.index("saved-cursor"):] == ["saved-cursor", "child-cursor", "idle-1", "idle-2", "idle-3"], paths
             assert len(set(Mailbox.clients[-3:])) == 1, Mailbox.clients
-            assert not Mailbox.writes and not Mailbox.batches and before == version()
+            assert not Mailbox.writes and not Mailbox.batches, (Mailbox.writes, Mailbox.batches)
+            after = version()
+            assert before == after, (before, after, paths)
             wait_for(lambda: db.execute("select body_state from messages where subject='Quick delivery'").fetchone() == (1,))
             paths = [path for path, _ in Mailbox.requests]
             assert paths.count("mailFolders") == 1 and paths.count("child-cursor") == 2, paths

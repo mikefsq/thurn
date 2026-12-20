@@ -61,7 +61,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" scripts/ci-sbom.sh "${targets[@]}"
           git diff --exit-code -- Cargo.lock
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.targets
         with:
           name: sbom
@@ -109,7 +109,7 @@ jobs:
           python3 -I scripts/e2e_graph_mail.py
           scripts/test-gui.sh
           scripts/test-gui.sh --gtk-tests
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: security-tests

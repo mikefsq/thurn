@@ -2,8 +2,9 @@
 # Generate thurn(1) and thurn-cli(1). Usage: manpages.sh BIN_DIR OUT_DIR
 set -eu
 BIN=$1 OUT=$2
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-DATE=$(date -u +%Y-%m-%d)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/packaging/version.sh"
+DATE=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%d 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%d)
 esc() { sed -e 's/\\/\\e/g' -e 's/^\./\\\&./' -e "s/^'/\\\\\\&'/"; }
 files_and_environment() {
     echo '.SH FILES'

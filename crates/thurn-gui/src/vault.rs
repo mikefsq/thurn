@@ -31,12 +31,8 @@ async fn prompt(app: &gtk::Application, paths: Paths, create: bool) -> anyhow::R
         .modal(true)
         .resizable(false)
         .build();
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    let panel = crate::dialogs::dialog_panel();
     dialog.set_child(Some(&panel));
-    panel.set_margin_top(18);
-    panel.set_margin_bottom(18);
-    panel.set_margin_start(18);
-    panel.set_margin_end(18);
     let description = if create {
         "The system keyring is unavailable. A master password can protect saved passwords and sign-in tokens on this device. You’ll need it each time Thurn starts.\n\nExisting keyring entries stay there. You may need to sign in again. If the keyring is temporarily unavailable, skip setup and unlock it."
     } else {
@@ -50,25 +46,31 @@ async fn prompt(app: &gtk::Application, paths: Paths, create: bool) -> anyhow::R
             .max_width_chars(47)
             .build(),
     );
-    let field = |text| {
-        gtk::PasswordEntry::builder()
-            .placeholder_text(text)
+    let field = |text: &str| {
+        let entry = gtk::PasswordEntry::builder()
             .show_peek_icon(true)
             .hexpand(true)
-            .build()
+            .build();
+        let label = gtk::Label::builder().label(text).xalign(0.).build();
+        label.set_mnemonic_widget(Some(&entry));
+        panel.append(&label);
+        panel.append(&entry);
+        entry
     };
     let password = field(if create {
         "Master password (12 or more characters)"
     } else {
         "Master password"
     });
-    let confirm = field("Repeat master password");
-    panel.append(&password);
-    if create {
-        panel.append(&confirm);
-    }
+    let confirm = if create {
+        field("Repeat master password")
+    } else {
+        gtk::PasswordEntry::new()
+    };
     let status = gtk::Label::builder()
+        .accessible_role(gtk::AccessibleRole::Status)
         .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .max_width_chars(47)
         .xalign(0.0)
         .build();
@@ -113,8 +115,8 @@ async fn prompt(app: &gtk::Application, paths: Paths, create: bool) -> anyhow::R
             confirm.grab_focus();
         });
     }
+    password.grab_focus();
     let proceed = loop {
-        password.grab_focus();
         let pending = pending.clone();
         let response = gio::GioFuture::new(&dialog, move |window, _, reply| {
             pending.set(Some(reply));
@@ -127,7 +129,12 @@ async fn prompt(app: &gtk::Application, paths: Paths, create: bool) -> anyhow::R
         let secret = secrets::MasterPassword::new(password.text().to_string());
         if create && secret.as_str() != confirm.text().as_str() {
             confirm.set_text("");
-            status.set_label("The passwords don’t match. Try again.");
+            crate::dialogs::show_status(
+                &status,
+                "The passwords don’t match. Repeat the master password.",
+                true,
+            );
+            confirm.grab_focus();
             continue;
         }
         submit.grab_focus();
@@ -135,6 +142,7 @@ async fn prompt(app: &gtk::Application, paths: Paths, create: bool) -> anyhow::R
         confirm.set_text("");
         dialog.set_sensitive(false);
         dialog.set_deletable(false);
+        status.remove_css_class("error");
         status.set_label(if create {
             "Creating vault…"
         } else {
@@ -149,7 +157,8 @@ async fn prompt(app: &gtk::Application, paths: Paths, create: bool) -> anyhow::R
             Err(e) => {
                 dialog.set_sensitive(true);
                 dialog.set_deletable(true);
-                status.set_label(&format!("{e:#}"));
+                crate::dialogs::show_status(&status, &format!("{e:#}"), true);
+                password.grab_focus();
             }
         }
     };
@@ -208,6 +217,23 @@ mod tests {
                 }
             }
             assert!(!secrets::using_vault());
+            let retry = &entries[usize::from(create)];
+            let focus = gtk::prelude::GtkWindowExt::focus(&window).unwrap();
+            assert!(focus == *retry || focus.is_ancestor(retry));
+            assert!(
+                crate::local_pim_test::find(window.upcast_ref(), &|l: &gtk::Label| l
+                    .has_css_class("error"))
+                .is_some()
+            );
+            for e in &entries {
+                assert!(
+                    crate::local_pim_test::find(window.upcast_ref(), &|l: &gtk::Label| l
+                        .mnemonic_widget()
+                        .as_ref()
+                        == Some(e.upcast_ref()))
+                    .is_some()
+                );
+            }
             for field in entries {
                 field.set_text("temporary test password");
             }

@@ -297,7 +297,7 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
             top.append(&date);
             lines.append(&top);
             lines.append(&label.widget);
-            let excerpt = snippets.cell();
+            let excerpt = snippets.cell(li);
             lines.append(&excerpt.widget);
             row.append(&lines);
             (sender, date, folders.clone(), excerpt)

@@ -30,6 +30,7 @@ python3 -I -u scripts/e2e_send.py
 python3 -I -u scripts/e2e_accounts.py
 scripts/testserver.sh seed 2000 >/dev/null
 python3 -I -u scripts/e2e_jmap.py
+python3 -I -u scripts/e2e_recovery.py
 scripts/testserver.sh seed 2000 >/dev/null
 python3 -I -u scripts/e2e_actions.py
 python3 -I -u scripts/e2e_folders.py
@@ -39,6 +40,7 @@ python3 -I -u scripts/e2e_tags.py
 python3 -I -u scripts/e2e_partial.py
 scripts/testserver.sh seed 2000 >/dev/null
 python3 -I -u scripts/e2e_search.py
+GNUPGHOME=$(scripts/test_gnupg.sh) cargo test --locked -p thurn-core send::recovery::tests::protected_checkpoint -- --ignored --exact
 python3 -I -u scripts/e2e_crypto.py
 python3 -I -u scripts/e2e_quirks.py
 python3 -I -u scripts/e2e_render.py

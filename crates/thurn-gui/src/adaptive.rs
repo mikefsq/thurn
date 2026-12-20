@@ -204,6 +204,9 @@ fn responsive_window_matrix() -> anyhow::Result<()> {
         .unwrap()
         .upgrade()
         .unwrap();
+    // The reader publishes its header and controls after the first frame.
+    // Wait for the actual message before resizing all nine windows.
+    wait(|| message.pane().p.text_btn.is_mapped());
     g.open_mailto("mailto:test@example.org?subject=Test");
     let compose = g
         .send_queue
@@ -246,19 +249,24 @@ fn responsive_window_matrix() -> anyhow::Result<()> {
             g.interface_points.set(Some(pt));
             g.apply_text_sizes();
             for (width, height) in [(1100, 760), (1440, 900)] {
-                for (w, _) in &windows {
-                    w.set_default_size(width, height);
-                }
-                let start = std::time::Instant::now();
-                wait(|| start.elapsed().as_millis() >= 350);
-                assert_eq!(g.window.color().green() > 0.5, dark, "theme was not applied");
                 for (w, action) in &windows {
                     let case = format!("{action} {width}×{height} {pt}pt dark={dark}");
-                    // Window decorations vary with the theme. Detect a missed resize in either direction.
-                    assert!(
+                    // Wayland may suspend frame callbacks on fully covered windows.
+                    // Present each window and wait for its own layout before measuring.
+                    w.set_visible(false);
+                    w.set_default_size(width, height);
+                    w.present();
+                    let start = std::time::Instant::now();
+                    let resized = || {
                         w.is_mapped()
                             && (width - 60..=width).contains(&w.width())
-                            && (height - 60..=height).contains(&w.height()),
+                            && (height - 60..=height).contains(&w.height())
+                    };
+                    wait(|| start.elapsed().as_secs() >= 4
+                        || (resized() && (g.window.color().green() > 0.5) == dark));
+                    assert_eq!(g.window.color().green() > 0.5, dark, "theme was not applied");
+                    assert!(
+                        resized(),
                         "{case} got {}×{}",
                         w.width(),
                         w.height()
