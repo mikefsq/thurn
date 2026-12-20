@@ -326,7 +326,15 @@ fn responsive_windows() -> anyhow::Result<()> {
         }
     }
     size(g.window.upcast_ref(), 1020, 700);
+    thurn_core::store::local_pim::create_book(&g.paths, "People")?;
     let contacts = g.address_book();
+    size(&contacts.window, 1040, 695);
+    let save_visible = || find(contacts.window.upcast_ref(), &|b: &gtk::Button| {
+        b.is_mapped() && b.label().as_deref() == Some("Save")
+    }).is_some();
+    assert!(!save_visible());
+    button(&contacts.window, "New Contact").emit_clicked();
+    wait(save_visible);
     size(&contacts.window, 1040, 695);
     for label in ["Save", "Revert", "New Contact"] {
         let b = button(&contacts.window, label);

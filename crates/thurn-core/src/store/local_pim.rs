@@ -132,14 +132,18 @@ pub(crate) fn save_card(
 
 /// Commit the entire local import at once so a failed group import cannot orphan its members.
 pub fn import_cards(paths: &Paths, book: &Book, cards: Vec<Card>) -> Result<usize> {
+    import_reviewed_cards(paths, book, cards.into_iter().map(|c| (None, c)).collect())
+}
+
+pub(crate) fn import_reviewed_cards(paths: &Paths, book: &Book, cards: Vec<(Option<Entry>, Card)>) -> Result<usize> {
     ensure!(!cards.is_empty(), "No contacts in the file.");
     write(paths, |s| {
         let total = cards.len();
-        for mut card in cards {
+        for (old, mut card) in cards {
             if card.uid().is_empty() {
                 card.set_text("UID", &Uuid::new_v4().to_string());
             }
-            put_card(s, book, None, &card)?;
+            put_card(s, book, old.as_ref(), &card)?;
         }
         Ok(total)
     })

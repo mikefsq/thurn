@@ -72,6 +72,7 @@ struct Row {
 /// A kind of labeled value: its rows and an "add" button.
 struct Section {
     kind: &'static str,
+    container: gtk::Box,
     rows_box: gtk::Box,
     rows: RefCell<Vec<Row>>,
     hint: &'static str,
@@ -79,6 +80,10 @@ struct Section {
 
 pub struct ContactForm {
     pub widget: gtk::Box,
+    photo_col: gtk::Box,
+    birthday_row: gtk::Box,
+    notes: gtk::Box,
+    add_field: gtk::MenuButton,
     photo: gtk::Picture,
     photo_data: RefCell<Option<(Vec<u8>, String)>>,
     remove_photo: gtk::Button,
@@ -113,9 +118,28 @@ fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     b
 }
 
+// The menu offers only fields that are not already visible. Repeated
+// fields have their own + button once the section is open.
+fn offer(menu: &gtk::Box, title: &str, field: &impl IsA<gtk::Widget>, show: impl Fn() + 'static) {
+    let button = gtk::Button::builder().label(title).css_classes(["flat"]).build();
+    field.bind_property("visible", &button, "visible").invert_boolean().sync_create().build();
+    button.connect_clicked(move |b| {
+        if let Some(popover) = b.ancestor(gtk::Popover::static_type()).and_downcast::<gtk::Popover>() {
+            popover.popdown();
+        }
+        show();
+    });
+    menu.append(&button);
+}
+
 impl ContactForm {
     pub fn new(window: &gtk::Window) -> Rc<ContactForm> {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        let choices = gtk::ScrolledWindow::builder().child(&menu).propagate_natural_height(true)
+            .hscrollbar_policy(gtk::PolicyType::Never).max_content_height(310).build();
+        let popover = gtk::Popover::builder().child(&choices).build();
+        let add_field = gtk::MenuButton::builder().label("Add Field").popover(&popover).halign(gtk::Align::Start).build();
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let photo = gtk::Picture::builder().width_request(84).height_request(84).can_shrink(true).content_fit(gtk::ContentFit::Cover).build();
         photo.add_css_class("frame");
@@ -129,6 +153,8 @@ impl ContactForm {
         pb.set_halign(gtk::Align::Center);
         photo_col.append(&pb);
         top.append(&photo_col);
+        let (col, select) = (photo_col.clone(), choose.clone());
+        offer(&menu, "Photo", &photo_col, move || { col.set_visible(true); select.emit_clicked(); });
         let names = gtk::Grid::builder().row_spacing(4).column_spacing(6).hexpand(true).build();
         let parts = [entry("Prefix"), entry("First"), entry("Middle"), entry("Last"), entry("Suffix")];
         for p in [&parts[0], &parts[2], &parts[4]] {
@@ -143,11 +169,15 @@ impl ContactForm {
         let department = entry("Department");
         let job = entry("Job title");
         names.attach(&company, 0, 2, 2, 1);
-        names.attach(&department, 2, 2, 2, 1);
         names.attach(&job, 0, 3, 2, 1);
         let company_card = gtk::CheckButton::with_label("Company card");
         company_card.set_tooltip_text(Some("Display and sort by company name"));
-        names.attach(&company_card, 2, 3, 2, 1);
+        names.attach(&company_card, 2, 2, 2, 1);
+        names.attach(&department, 2, 3, 2, 1);
+        for (title, field) in [("Prefix", &parts[0]), ("Middle name", &parts[2]), ("Suffix", &parts[4]), ("Department", &department), ("Job title", &job)] {
+            let e = field.clone();
+            offer(&menu, title, field, move || { e.set_visible(true); e.grab_focus(); });
+        }
         top.append(&names);
         widget.append(&top);
         let nickname = entry("Nickname");
@@ -161,10 +191,16 @@ impl ContactForm {
         mg.attach(&phonetic_last, 1, 1, 1, 1);
         let more_names = gtk::Expander::builder().label("Nickname, maiden and phonetic names").child(&mg).build();
         widget.append(&more_names);
+        let (more, first) = (more_names.clone(), nickname.clone());
+        offer(&menu, "Other names", &more_names, move || {
+            more.set_visible(true);
+            more.set_expanded(true);
+            first.grab_focus();
+        });
         let mut sections = vec![];
         for (kind, title, hint) in [
-            ("TEL", "Phone", "number"),
             ("EMAIL", "Email", "address"),
+            ("TEL", "Phone", "number"),
             ("ADR", "Address", "street"),
             ("URL", "Web page", "https://…"),
             ("X-ABDATE", "Date", "2010-06-12"),
@@ -177,7 +213,8 @@ impl ContactForm {
             let add = icon_button("list-add-symbolic", &format!("Add {}", title.to_lowercase()));
             head.append(&add);
             let rows_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            let s = Rc::new(Section { kind, rows_box: rows_box.clone(), rows: RefCell::new(vec![]), hint });
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let s = Rc::new(Section { container: b.clone(), kind, rows_box: rows_box.clone(), rows: RefCell::new(vec![]), hint });
             let w = Rc::downgrade(&s);
             add.connect_clicked(move |_| {
                 if let Some(s) = w.upgrade() {
@@ -188,7 +225,7 @@ impl ContactForm {
                     }
                 }
             });
-            let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            offer(&menu, title, &b, move || add.emit_clicked());
             b.append(&head);
             b.append(&rows_box);
             widget.append(&b);
@@ -199,11 +236,18 @@ impl ContactForm {
         bb.append(&heading("Birthday"));
         bb.append(&birthday);
         widget.append(&bb);
+        let (row, date) = (bb.clone(), birthday.clone());
+        offer(&menu, "Birthday", &bb, move || { row.set_visible(true); date.grab_focus(); });
         let note = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).accepts_tab(false).top_margin(4).bottom_margin(4).left_margin(6).right_margin(6).build();
-        widget.append(&heading("Note"));
-        widget.append(&gtk::ScrolledWindow::builder().child(&note).min_content_height(66).has_frame(true).build());
+        let notes = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        notes.append(&heading("Note"));
+        notes.append(&gtk::ScrolledWindow::builder().child(&note).min_content_height(66).has_frame(true).build());
+        widget.append(&notes);
+        let (row, text) = (notes.clone(), note.clone());
+        offer(&menu, "Note", &notes, move || { row.set_visible(true); text.grab_focus(); });
+        widget.append(&add_field);
         let me = Rc::new(ContactForm {
-            widget,
+            widget, photo_col, birthday_row: bb, notes, add_field,
             photo,
             photo_data: RefCell::new(None),
             remove_photo: remove_photo.clone(),
@@ -227,8 +271,9 @@ impl ContactForm {
                 me.show_photo(None);
             }
         });
-        let (w, win) = (Rc::downgrade(&me), window.clone());
+        let (w, win) = (Rc::downgrade(&me), window.downgrade());
         choose.connect_clicked(move |_| {
+            let Some(win) = win.upgrade() else { return };
             let filter = gtk::FileFilter::new();
             filter.add_pixbuf_formats();
             filter.set_name(Some("Images"));
@@ -252,12 +297,14 @@ impl ContactForm {
 
     fn show_photo(&self, photo: Option<(Vec<u8>, String)>) {
         let tex = photo.as_ref().and_then(|(b, _)| gdk::Texture::from_bytes(&glib::Bytes::from(b)).ok());
+        self.photo_col.set_visible(photo.is_some());
         self.photo.set_paintable(tex.as_ref());
         self.remove_photo.set_sensitive(photo.is_some());
         *self.photo_data.borrow_mut() = photo;
     }
 
     fn add_row(s: &Rc<Section>, label: &str, value: &str, adr: Option<&Address>) {
+        s.container.set_visible(true);
         let pick = LabelPick::new(s.kind, label);
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         root.append(&pick.root);
@@ -286,11 +333,12 @@ impl ContactForm {
         root.append(&minus);
         s.rows_box.append(&root);
         let w = Rc::downgrade(s);
-        let r2 = root.clone();
+        let r2 = root.downgrade();
         minus.connect_clicked(move |_| {
-            if let Some(s) = w.upgrade() {
+            if let (Some(s), Some(r2)) = (w.upgrade(), r2.upgrade()) {
                 s.rows_box.remove(&r2);
                 s.rows.borrow_mut().retain(|r| r.root != r2);
+                s.container.set_visible(!s.rows.borrow().is_empty());
             }
         });
         s.rows.borrow_mut().push(Row { root, label: pick, value: value_e, more, old: adr.cloned() });
@@ -322,8 +370,10 @@ impl ContactForm {
         }
     }
 
-    pub fn load(&self, card: &Card, editable: bool) {
-        self.widget.set_sensitive(editable);
+    pub fn focus_name(&self) { self.parts[1].grab_focus(); }
+
+    pub fn load(&self, card: &Card, new: bool) {
+        self.add_field.popdown();
         self.show_photo(card.photo());
         for (e, v) in self.parts.iter().zip(Self::displayed_name_parts(card).iter()) {
             e.set_text(v);
@@ -338,7 +388,12 @@ impl ContactForm {
         self.department.set_text(&d);
         self.job.set_text(&card.text("TITLE"));
         self.company_card.set_active(card.is_company());
+        self.more_names.set_visible(self.more_names.is_expanded());
+        for field in [&self.parts[0], &self.parts[2], &self.parts[4], &self.department, &self.job] {
+            field.set_visible(!field.text().is_empty());
+        }
         for s in &self.sections {
+            s.container.set_visible(false);
             crate::dialogs::clear_box(&s.rows_box);
             s.rows.borrow_mut().clear();
             match s.kind {
@@ -358,7 +413,12 @@ impl ContactForm {
                     }
                 }
             }
+            if new && s.kind == "EMAIL" && s.rows.borrow().is_empty() {
+                Self::add_row(s, contact::labels(s.kind).first().copied().unwrap_or("other"), "", None);
+            }
         }
+        self.birthday_row.set_visible(!card.birthday().is_empty());
+        self.notes.set_visible(!card.text("NOTE").is_empty());
         self.birthday.set_text(&card.birthday());
         self.note.buffer().set_text(&card.text("NOTE"));
     }

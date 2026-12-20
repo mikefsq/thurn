@@ -7,12 +7,22 @@ use gtk::{gdk, glib};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+type MemberSource = Box<dyn Fn(&str) -> Vec<String>>;
+
 pub struct AddressCompletion {
+    member_source: RefCell<Option<MemberSource>>,
+    suggestions: RefCell<Vec<String>>,
     gui: Weak<Gui>,
     pub suggest: gtk::Popover,
     list: gtk::ListBox,
     /// Entry that owns the active suggestions.
     for_entry: RefCell<Option<gtk::Entry>>,
+}
+
+impl Drop for AddressCompletion {
+    fn drop(&mut self) {
+        if self.suggest.parent().is_some() { self.suggest.unparent(); }
+    }
 }
 
 impl AddressCompletion {
@@ -21,7 +31,7 @@ impl AddressCompletion {
         list.set_selection_mode(gtk::SelectionMode::Browse);
         let suggest = gtk::Popover::builder().child(&list).autohide(false).has_arrow(false).build();
         suggest.set_can_focus(false);
-        let me = Rc::new(AddressCompletion { gui: Rc::downgrade(gui), suggest, list: list.clone(), for_entry: RefCell::new(None) });
+        let me = Rc::new(AddressCompletion { member_source: Default::default(), suggestions: Default::default(), gui: Rc::downgrade(gui), suggest, list: list.clone(), for_entry: RefCell::new(None) });
         me.connect_list();
         me
     }
@@ -39,6 +49,12 @@ impl AddressCompletion {
         self.suggest.popdown();
     }
 
+    /// List members must already belong to the chosen address book.
+    pub fn attach_members(self: &Rc<Self>, entry: &gtk::Entry, source: impl Fn(&str) -> Vec<String> + 'static) {
+        self.member_source.replace(Some(Box::new(source)));
+        self.attach(entry);
+    }
+
     pub fn attach(self: &Rc<Self>, e: &gtk::Entry) {
         let w = Rc::downgrade(self);
         e.connect_changed(move |e| {
@@ -47,10 +63,11 @@ impl AddressCompletion {
             }
         });
         let keys = gtk::EventControllerKey::new();
-        let (w, ent) = (Rc::downgrade(self), e.clone());
-        keys.connect_key_pressed(move |_, key, _, _| match w.upgrade() {
-            Some(me) => me.key(&ent, key),
-            None => glib::Propagation::Proceed,
+        let (w, ent) = (Rc::downgrade(self), e.downgrade());
+        if self.member_source.borrow().is_some() { keys.set_propagation_phase(gtk::PropagationPhase::Capture); }
+        keys.connect_key_pressed(move |_, key, _, _| match (w.upgrade(), ent.upgrade()) {
+            (Some(me), Some(ent)) => me.key(&ent, key),
+            _ => glib::Propagation::Proceed,
         });
         e.add_controller(keys);
         let w = Rc::downgrade(self);
@@ -82,29 +99,35 @@ impl AddressCompletion {
 
     fn update(&self, e: &gtk::Entry) {
         let Some(g) = self.gui.upgrade() else { return };
-        let token = Self::token(e);
+        let token = if self.member_source.borrow().is_some() { e.text().trim().to_string() } else { Self::token(e) };
         self.list.remove_all();
         // GTK gives keyboard focus to the entry’s inner text widget.
         let typing = e.root().and_then(|r| r.focus()).is_some_and(|f| f == *e.upcast_ref::<gtk::Widget>() || f.is_ancestor(e));
-        let found: Vec<thurn_core::contacts::Contact> = if token.contains('<') || !typing {
+        let found: Vec<_> = if token.contains('<') || !typing {
             vec![]
+        } else if let Some(source) = self.member_source.borrow().as_ref() {
+            source(&token).into_iter().map(|s| (s.clone(), String::new(), s.clone(), s)).collect()
         } else {
-            g.contacts.get().map(|c| thurn_core::contacts::complete(&c, &token, 8).into_iter().cloned().collect()).unwrap_or_default()
+            g.contacts.get().map(|contacts| thurn_core::contacts::complete(&contacts, &token, 8).into_iter().map(|c| {
+                let how = if c.in_book && c.sent == 0 {
+                    "address book".to_string()
+                } else if c.sent > 0 {
+                    format!("you wrote {}×", c.sent)
+                } else {
+                    format!("wrote to you {}×", c.received)
+                };
+                (c.label(), how, c.insert_text(), c.email.clone())
+            }).collect()).unwrap_or_default()
         };
-        if found.is_empty() || (found.len() == 1 && found[0].email.eq_ignore_ascii_case(&token)) {
+        self.suggestions.borrow_mut().clear();
+        if found.is_empty() || (found.len() == 1 && found[0].3.eq_ignore_ascii_case(&token)) {
             self.hide();
             return;
         }
-        for c in &found {
-            let how = if c.in_book && c.sent == 0 {
-                "address book".to_string()
-            } else if c.sent > 0 {
-                format!("you wrote {}×", c.sent)
-            } else {
-                format!("wrote to you {}×", c.received)
-            };
+        for (label, how, insert, _) in found {
+            self.suggestions.borrow_mut().push(insert);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            row.append(&gtk::Label::builder().label(c.label()).xalign(0.0).hexpand(true).build());
+            row.append(&gtk::Label::builder().label(label).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(56).build());
             row.append(&gtk::Label::builder().label(how).css_classes(["dim"]).build());
             self.list.append(&row);
         }
@@ -142,16 +165,20 @@ impl AddressCompletion {
 
     /// Replace only the address fragment after the last comma.
     pub fn accept(&self, i: usize) {
-        let (Some(g), Some(e)) = (self.gui.upgrade(), self.for_entry.borrow().clone()) else { return };
+        let (Some(e), Some(insert)) = (self.for_entry.borrow().clone(), self.suggestions.borrow().get(i).cloned()) else { return };
+        if self.member_source.borrow().is_some() {
+            self.hide();
+            e.set_text(&insert);
+            e.emit_activate();
+            return;
+        }
         let text = e.text().to_string();
-        let token = Self::token(&e);
-        let Some(c) = g.contacts.get().and_then(|c| thurn_core::contacts::complete(&c, &token, 8).get(i).map(|c| (*c).clone())) else { return };
         let keep = match text.rfind(',') {
             Some(at) => format!("{}, ", text[..at].trim_end()),
             None => String::new(),
         };
         self.hide();
-        e.set_text(&format!("{keep}{}, ", c.insert_text()));
+        e.set_text(&format!("{keep}{insert}, "));
         e.set_position(-1);
     }
 }

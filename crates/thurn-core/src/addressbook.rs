@@ -1,6 +1,9 @@
 //! Sync CardDAV and Microsoft Graph address books to the local vCard index and write
 //! contact edits back to the server.
 
+mod import;
+pub use import::{CardImport, ImportOptions};
+
 use crate::config::{Account, Auth};
 use crate::store::{Store, local_pim};
 use crate::config::LOCAL_PIM;
