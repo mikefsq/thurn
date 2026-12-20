@@ -156,6 +156,38 @@ fn dav_label(d: &crate::config::Dav, kind: thurn_dav::Kind) -> String {
 }
 
 impl Step {
+    /// Fixed names for support reports. The UI label may include a host, bucket or URL.
+    pub fn service(&self) -> &'static str {
+        use StepKind::*;
+        match &self.kind {
+            Storage(_) => "File storage",
+            Receive(a) if a.receives_graph() => "Graph mail",
+            Receive(a) if a.is_jmap() => "JMAP mail",
+            Receive(_) => "IMAP",
+            Send(a) if a.is_jmap() && a.smtp.is_none() => "JMAP submission",
+            Send(_) | Known(Ok(_)) => "SMTP",
+            Known(Err(_)) => "Configuration",
+            Dav(_, _, thurn_dav::Kind::Contacts) => "CardDAV",
+            Dav(..) => "CalDAV",
+            JmapContacts(_) => "JMAP contacts",
+            JmapCalendars(_) => "JMAP calendars",
+            Graph(_, GraphCheck::Contacts) => "Graph contacts",
+            Graph(_, GraphCheck::Calendars) => "Graph calendars",
+            Graph(_, GraphCheck::Send) => "Graph send",
+        }
+    }
+
+    pub fn sign_in_account(&self) -> Option<&str> {
+        use StepKind::*;
+        let account = match &self.kind {
+            Dav(_, d, _) if d.oauth_account.is_some() => return d.oauth_account.as_deref(),
+            Dav(_, d, _) if d.password.is_some() || d.password_cmd.is_some() => return None,
+            Dav(a, ..) | Graph(a, _) | Send(a) | Receive(a) | JmapContacts(a) | JmapCalendars(a) => a,
+            Known(_) | Storage(_) => return None,
+        };
+        account.oauth_provider().map(|_| account.name.as_str())
+    }
+
     pub fn storage(&self) -> Option<&crate::sharing::Settings> {
         if let StepKind::Storage(s) = &self.kind { Some(s) } else { None }
     }
@@ -228,4 +260,26 @@ impl Step {
         };
         Check { account: self.account.clone(), what: self.what.clone(), millis: t.elapsed().as_millis(), result }
     }
+}
+
+#[test]
+fn sign_in_targets_the_account_that_owns_the_grant() {
+    let cfg: Config = toml::from_str(r#"
+        [[account]]
+        name = "work"
+        identity = [{address = "me@example.org"}]
+        imap = {host = "imap.gmail.com", user = "me@example.org"}
+        auth = {method = "oauth2", provider = "google"}
+        dav = {url = "https://example.org/contacts/", password_cmd = "unused"}
+        [[dav]]
+        name = "calendar"
+        kind = "caldav"
+        user = "me@example.org"
+        url = "https://apidata.googleusercontent.com/caldav/v2/"
+        oauth_account = "work"
+    "#).unwrap();
+    let steps = doctor_plan(&cfg);
+    assert_eq!(steps.iter().map(|s| (s.service(), s.sign_in_account())).collect::<Vec<_>>(), [
+        ("IMAP", Some("work")), ("SMTP", None), ("CardDAV", None), ("CalDAV", Some("work")),
+    ]);
 }

@@ -32,7 +32,10 @@ impl Compose {
         };
         let weak = Rc::downgrade(gui);
         glib::spawn_future_local(async move {
+            #[cfg(feature = "blitz")]
             let clean = crate::blitz::clean_quote(std::mem::take(&mut source.html)).await;
+            #[cfg(not(feature = "blitz"))]
+            let clean = None;
             let Some(gui) = weak.upgrade() else { return };
             // On timeout, rejection or worker failure, retain the readable text.
             let quote = clean.map(|html| {

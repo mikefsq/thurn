@@ -122,10 +122,11 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     add("doctor", Box::new(|g| g.connection_doctor()));
     add("accounts-export", Box::new(|g| g.export_accounts()));
     add("accounts-import", Box::new(|g| g.import_accounts()));
+    add("copy-diagnostics", Box::new(|g| g.copy_diagnostics(None)));
     add("open-log", Box::new(|g| open_path(&g.paths.log())));
     add("open-data", Box::new(|g| open_path(&g.paths.data_dir)));
     add("shortcuts", Box::new(|g| shortcuts_window(&g.window)));
-    add("about", Box::new(|g| about(&g.window)));
+    add("about", Box::new(about));
 
     // Resolve the target window when the action runs.
     let a = gio::SimpleAction::new("close-window", None);

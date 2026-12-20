@@ -204,6 +204,7 @@ pub struct Settings {
     sig_select: RefCell<Option<String>>,
     /// Restore the selected rule after rebuilding the tab.
     rule_select: std::cell::Cell<usize>,
+    reveal_identity: std::cell::Cell<Option<usize>>,
     rule_draft: RefCell<Option<thurn_core::config::Rule>>,
     account: RefCell<Option<String>>,
     after_sign_out: RefCell<Option<Account>>,
@@ -230,6 +231,48 @@ impl Settings {
                 s.page.set_current_page(Some(i));
             }
         }
+    }
+
+    /// Stage a fingerprint through the usual editor. Only Save writes to disk.
+    pub(crate) fn review_key(gui: &Rc<Gui>, key: String, index: usize, address: String, info: thurn_core::crypto::KeyInfo) {
+        Self::open(gui);
+        let Some(s) = gui.windows.settings.borrow().clone() else { return };
+        s.leave(move |s| {
+            let Some(cfg) = s.on_disk_config() else { return s.say("Reload settings and try again.", true) };
+            let identity = cfg.account(&key).ok().and_then(|a| a.identities.get(index));
+            if identity.is_none_or(|id| id.address != address) {
+                return s.say("The identity has changed. Select it again in Keys.", true);
+            }
+            s.reveal_identity.set(Some(index));
+            s.fill_list(Some(&key));
+            s.reveal_identity.take();
+            if s.account.borrow().as_deref() != Some(&key) { return; }
+            s.tab.replace(Some("Identities".into()));
+            s.restore_tab();
+            let field = if info.protocol == thurn_core::crypto::Protocol::Pgp { "pgp_key" } else { "smime_key" };
+            let index = index.to_string();
+            let fields = s.fields.borrow();
+            let entry = |k: &str| fields.iter().find(|f| f.path == ["identity", &index, k])
+                .and_then(|f| f.widget.downcast_ref::<gtk::Entry>());
+            if let Some(e) = entry(field) && entry("address").is_some_and(|a| a.text() == address) {
+                e.set_text(&info.fingerprint);
+                e.grab_focus();
+                s.say("Review the fingerprint and choose Save to assign it. Signing preferences are unchanged.", false);
+            } else { s.say("Could not find that identity. Check the account settings.", true); }
+        });
+    }
+
+    pub(crate) fn sign_in_connection(gui: &Rc<Gui>, key: String) {
+        Self::open(gui);
+        let Some(s) = gui.windows.settings.borrow().clone() else { return };
+        s.leave(move |s| {
+            let Some(cfg) = s.on_disk_config() else { return s.say("Reload the account settings and try again.", true) };
+            let Some(acct) = cfg.account(&key).ok().filter(|a| a.oauth_provider().is_some()) else {
+                return s.say("The account has changed. Run Connection Doctor again.", true);
+            };
+            s.fill_list(Some(&key));
+            s.sign_in(acct);
+        });
     }
 
     pub(crate) fn edit_connection(gui: &Rc<Gui>, key: String, storage: bool) {
@@ -345,6 +388,7 @@ impl Settings {
             sig_edit: RefCell::new(None),
             sig_select: RefCell::new(None),
             rule_select: std::cell::Cell::new(0),
+            reveal_identity: Default::default(),
             rule_draft: RefCell::default(),
             account: RefCell::new(None),
             after_sign_out: RefCell::new(None),
@@ -515,7 +559,7 @@ impl Settings {
         if !title.is_empty() {
             tab.append(&gtk::Label::builder().label(title).xalign(0.0).css_classes(["section-title"]).build());
         }
-        let grid = gtk::Grid::builder().row_spacing(4).column_spacing(10).margin_start(8).build();
+        let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).margin_start(8).build();
         tab.append(&grid);
         grid
     }
@@ -702,7 +746,14 @@ impl Settings {
                 d.upcast()
             }
         };
-        let l = Self::field_label(label);
+        let l = crate::adaptive::caption(label, &widget);
+        l.set_width_chars(10);
+        if let Some(check) = widget.downcast_ref::<gtk::CheckButton>()
+            && let Some(text) = check.last_child().and_downcast::<gtk::Label>()
+        {
+            text.set_wrap(true);
+            text.set_xalign(0.);
+        }
         grid.attach(&l, 0, row, 1, 1);
         grid.attach(&widget, 1, row, 1, 1);
         self.fields.borrow_mut().push(Field { path: p.iter().map(|s| s.to_string()).collect(), kind, widget, original, options, sources, label: label.to_string() });
@@ -842,12 +893,15 @@ impl Settings {
             self.field(&g, 0, "", "Message format", &["view", "default"], Kind::Choice(&["clean", "text"]), "Clean shows HTML as text. Text uses the plain text part when available.");
             #[cfg(feature = "blitz")]
             self.field(&g, 0, "", "HTML mail opens as", &["view", "default"], Kind::Choice(&["clean", "original", "text"]), "Clean uses your desktop theme. Original uses the sender’s layout. Text uses the plain text part when available.");
-            self.field(&g, 1, "", "Mark as read after (seconds)", &["view", "mark_read_seconds"],
+            self.field(&g, 1, "", "Reading width", &["view", "reading_width"],
+                Kind::LabeledChoice(&["standard", "narrow", "wide", "full"], &["Standard", "Narrow", "Wide", "Full width"]),
+                "Limit line length in Text and Clean. Original keeps the sender’s layout.");
+            self.field(&g, 2, "", "Mark as read after (seconds)", &["view", "mark_read_seconds"],
                 Kind::Seconds(cfg.view.mark_read_seconds), "The timer starts when the message appears. Use 0 for immediate marking.");
-            self.field(&g, 2, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
-            self.field(&g, 3, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
-            self.field(&g, 4, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
-            Self::account_detail(&g, 5, "", "The read timer starts when the message appears. Set it to 0 to mark it read immediately.");
+            self.field(&g, 3, "", "Scrolling", &["view", "smooth_scrolling"], Kind::CheckOn, "smooth");
+            self.field(&g, 4, "", "List lines per wheel step", &["view", "list_scroll_lines"], Kind::Number, "Example: 3. Leave blank for the GTK default.");
+            self.field(&g, 5, "", "Message lines per wheel step", &["view", "message_scroll_lines"], Kind::Number, "Examples: 3 or 0.5 lines. Leave blank for the default.");
+            Self::account_detail(&g, 6, "", "The read timer starts when the message appears. Set it to 0 to mark it read immediately.");
             let t = self.tab("Writing");
             let g = self.section(&t, "Writing");
             self.field(&g, 0, "", "New messages in", &["compose", "format"], Kind::Choice(&["plain", "rich"]), "Default format for new messages");
@@ -866,8 +920,10 @@ impl Settings {
             let t = self.tab(if cfg!(target_os = "linux") { "Notifications & Background" } else { "Notifications" });
             let g = self.section(&t, "Notifications");
             self.field(&g, 5, "", "New mail", &["view", "notify"], Kind::CheckOn, "Show desktop notifications");
+            self.field(&g, 6, "", "Privacy", &["view", "private_notifications"], Kind::Check, "Hide sender names and subjects in mail notifications");
+            g.child_at(1, 5).unwrap().bind_property("active", &g.child_at(1, 6).unwrap(), "sensitive").sync_create().build();
             #[cfg(all(unix, not(target_os = "macos")))]
-            self.field(&g, 6, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
+            self.field(&g, 7, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
             #[cfg(target_os = "linux")]
             {
                 let g = self.section(&t, "Background");
@@ -1109,7 +1165,8 @@ impl Settings {
         let mut arrows = vec![];
         let mut heads: Vec<gtk::Box> = vec![];
         // Edit and Remove act on the expanded identity.
-        let open: Rc<std::cell::Cell<Option<usize>>> = Rc::new(std::cell::Cell::new((acct.identities.len() == 1).then_some(0)));
+        let initial = self.reveal_identity.take().or_else(|| (acct.identities.len() == 1).then_some(0));
+        let open = Rc::new(std::cell::Cell::new(initial));
         let sigs = accounts::signature_names(&cfg);
         for (i, id) in acct.identities.iter().enumerate() {
             let i_s = i.to_string();
@@ -1120,7 +1177,7 @@ impl Settings {
             row.set_margin_start(8);
             row.set_margin_end(8);
             let head = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            let arrow = gtk::Label::new(Some(if acct.identities.len() == 1 { "▾" } else { "▸" }));
+            let arrow = gtk::Label::new(Some(if initial == Some(i) { "▾" } else { "▸" }));
             head.append(&arrow);
             arrows.push(arrow);
             head.append(&gtk::Label::builder().label(&id.address).ellipsize(gtk::pango::EllipsizeMode::Middle).xalign(0.0).css_classes(["account"]).build());
@@ -1139,7 +1196,7 @@ impl Settings {
             self.field(&grid, 5, name, "Using", &p("crypto"), Kind::Choice(&["pgp", "smime"]), "OpenPGP or S/MIME");
             self.field(&grid, 6, name, "OpenPGP key", &p("pgp_key"), Kind::Text, "Fingerprint (defaults to the key for this address)");
             self.field(&grid, 7, name, "S/MIME cert", &p("smime_key"), Kind::Text, "Fingerprint (defaults to lookup by address)");
-            let rev = gtk::Revealer::builder().child(&grid).reveal_child(acct.identities.len() == 1).build();
+            let rev = gtk::Revealer::builder().child(&grid).reveal_child(initial == Some(i)).build();
             row.append(&rev);
             reveals.push(rev);
             list.append(&row);
@@ -3464,6 +3521,10 @@ fn reply_format_settings() -> anyhow::Result<()> {
     Settings::open(&gui);
     let s = gui.windows.settings.borrow().clone().unwrap();
     s.list.select_row(s.list.row_at_index(0).as_ref());
+    let width = || s.fields.borrow().iter().find(|f| f.path == ["view", "reading_width"]).unwrap()
+        .widget.clone().downcast::<gtk::DropDown>().unwrap();
+    assert_eq!(width().selected(), 0);
+    width().set_selected(2);
     let field = |name: &str| {
         s.fields.borrow().iter().find(|f| f.path == ["compose", name]).unwrap()
             .widget.clone().downcast::<gtk::DropDown>().unwrap()
@@ -3479,11 +3540,39 @@ fn reply_format_settings() -> anyhow::Result<()> {
         s.save();
         let cfg = s.on_disk_config().unwrap();
         assert_eq!(cfg.compose.format, Format::Rich);
+        assert_eq!(cfg.view.reading_width, thurn_core::config::ReadingWidth::Wide);
+        assert_eq!(gui.cfg().view.reading_width, cfg.view.reading_width);
+        assert_eq!(width().selected(), 2);
         assert_eq!(cfg.compose.reply_format, value);
         assert_eq!(cfg.compose.reply_below_selection, index != 0);
         assert_eq!(below().is_active(), index != 0);
         assert_eq!(gui.cfg().compose.reply_format, value);
         assert_eq!(field("reply_format").selected(), index);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+fn notification_privacy_settings() -> anyhow::Result<()> {
+    let (_app, gui, ..) = crate::live::tests::test_mailboxes()?;
+    Settings::open(&gui);
+    let s = gui.windows.settings.borrow().clone().unwrap();
+    s.list.select_row(s.list.row_at_index(0).as_ref());
+    let check = |name: &str| s.fields.borrow().iter().find(|f| f.path == ["view", name]).unwrap()
+        .widget.clone().downcast::<gtk::CheckButton>().unwrap();
+    assert!(!check("private_notifications").is_active());
+    assert!(!check("private_notifications").is_sensitive());
+    check("notify").set_active(true);
+    assert!(check("private_notifications").is_sensitive());
+    check("private_notifications").set_active(true);
+    s.save();
+    assert!(s.on_disk_config().unwrap().view.private_notifications);
+    assert!(gui.cfg().view.private_notifications);
+    check("notify").set_active(false);
+    s.save();
+    assert!(check("private_notifications").is_active() && !check("private_notifications").is_sensitive());
+    s.window.close();
+    gui.window.close();
     Ok(())
 }

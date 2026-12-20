@@ -79,11 +79,34 @@ impl CalendarPrefs {
     }
 }
 
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadingWidth {
+    #[default]
+    Standard,
+    Narrow,
+    Wide,
+    Full,
+}
+
+impl ReadingWidth {
+    /// Approximate line length in a proportional body font.
+    pub fn columns(self) -> Option<i32> {
+        match self {
+            Self::Standard => Some(76),
+            Self::Narrow => Some(64),
+            Self::Wide => Some(86),
+            Self::Full => None,
+        }
+    }
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct ViewPrefs {
     /// HTML mail opens as: "clean" (default), "original" or "text".
     pub default: DefaultView,
+    pub reading_width: ReadingWidth,
     // Accept profiles saved while the experimental renderer selector existed.
     #[serde(rename = "html_renderer")]
     pub _legacy_renderer: Option<serde::de::IgnoredAny>,
@@ -96,6 +119,8 @@ pub struct ViewPrefs {
     pub list_scroll_lines: Option<f64>,
     /// A desktop notification for new mail in the inboxes (default on).
     pub notify: bool,
+    /// Show counts without senders or subjects in mail notifications.
+    pub private_notifications: bool,
     /// Show the All Inboxes unread count on the application icon.
     pub unread_badge: bool,
     /// Keep syncing and delivering reminders after the last window closes.
@@ -120,7 +145,7 @@ pub(super) fn yes() -> bool {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { default: DefaultView::Clean, _legacy_renderer: None, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, unread_badge: true,
+        ViewPrefs { default: DefaultView::Clean, reading_width: ReadingWidth::default(), _legacy_renderer: None, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, private_notifications: false, unread_badge: true,
             background: false, start_at_login: false, start_hidden: false, tray_events: false }
     }
 }

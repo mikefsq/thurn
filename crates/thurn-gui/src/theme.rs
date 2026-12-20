@@ -163,20 +163,23 @@ impl Gui {
 }
 
 #[cfg(feature = "blitz")]
-pub(super) fn link_color(widget: &impl IsA<gtk::Widget>, _bg: gtk::gdk::RGBA) -> gtk::gdk::RGBA {
+fn readable(fg: gdk::RGBA, bg: gdk::RGBA) -> gdk::RGBA {
+    let rgb = |c: gdk::RGBA| [c.red(), c.green(), c.blue()].map(|v| (v * 255.).round() as u8);
+    let [r, g, b] = crate::blitz::readable(rgb(fg), rgb(bg)).map(|c| f32::from(c) / 255.);
+    gdk::RGBA::new(r, g, b, 1.)
+}
+
+#[cfg(feature = "blitz")]
+pub(super) fn link_color(widget: &impl IsA<gtk::Widget>, bg: gtk::gdk::RGBA) -> gtk::gdk::RGBA {
     #[allow(deprecated)]
     let link = widget.style_context().lookup_color("theme_selected_bg_color").unwrap_or(gtk::gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
-    // The macOS GTK theme's selection background is too dark for link text
-    // against a dark message pane. Use a lighter blue for Clean view.
-    #[cfg(target_os = "macos")]
-    let link = if _bg.green() < 0.5 { gdk::RGBA::new(0.48, 0.74, 1.0, 1.0) } else { link };
-    link
+    readable(link, bg)
 }
 
 #[cfg(feature = "blitz")]
 /// Translate the GTK theme into CSS for Clean view.
 pub(super) fn theme_css(widget: &impl IsA<gtk::Widget>, bg: gtk::gdk::RGBA) -> String {
-    let fg = widget.color();
+    let fg = readable(widget.color(), bg);
     let link = link_color(widget, bg);
     let font = gtk::Settings::default().and_then(|s| s.gtk_font_name()).map(|f| gtk::pango::FontDescription::from_string(&f));
     let family = font.as_ref().and_then(|f| f.family()).map(|f| f.replace('"', "")).unwrap_or_else(|| "sans-serif".into());

@@ -1,19 +1,37 @@
 //! Use the width actually allocated by GTK, including the current theme and text size.
 use gtk::prelude::*;
 
+pub(crate) fn caption(text: &str, field: &impl IsA<gtk::Widget>) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(text)
+        .xalign(1.0)
+        .justify(gtk::Justification::Right)
+        .wrap(true)
+        .max_width_chars(18)
+        .css_classes(["dim"])
+        .build();
+    label.set_mnemonic_widget(Some(field));
+    label
+}
+
 // Keep secondary actions in their original positions at full width. The compact
 // menu invokes the same buttons, including their current label and sensitivity.
 pub(crate) fn toolbar(bar: &gtk::Box, secondary: &[(&gtk::Button, &str)]) -> gtk::ScrolledWindow {
     toolbar_with_menu(bar, secondary, None)
 }
 
-pub(crate) fn toolbar_with_menu(bar: &gtk::Box, secondary: &[(&gtk::Button, &str)], extras: Option<&gtk::Box>) -> gtk::ScrolledWindow {
+pub(crate) fn toolbar_with_menu(
+    bar: &gtk::Box,
+    secondary: &[(&gtk::Button, &str)],
+    extras: Option<&gtk::Box>,
+) -> gtk::ScrolledWindow {
     let items = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let popup = gtk::Popover::builder().child(&items).build();
     let more = gtk::MenuButton::builder()
         .label("More")
         .popover(&popup)
         .build();
+    more.update_property(&[gtk::accessible::Property::Label("More toolbar actions")]);
     let mut slots = Vec::new();
     for &(button, label) in secondary {
         let slot = gtk::Stack::builder().hhomogeneous(false).build();
@@ -52,7 +70,9 @@ pub(crate) fn toolbar_with_menu(bar: &gtk::Box, secondary: &[(&gtk::Button, &str
     }
     bar.insert_child_after(&more, Some(&slots.last().unwrap().0));
     let permanent = extras.is_some();
-    if let Some(extras) = extras { items.append(extras); }
+    if let Some(extras) = extras {
+        items.append(extras);
+    }
     more.set_visible(permanent);
     let scroll = gtk::ScrolledWindow::builder()
         .child(bar)
@@ -70,7 +90,9 @@ pub(crate) fn toolbar_with_menu(bar: &gtk::Box, secondary: &[(&gtk::Button, &str
         let mut needed = width(bar.upcast_ref());
         let collapsed = slots[0].0.visible_child_name().as_deref() == Some("space");
         if collapsed {
-            if !permanent { needed -= width(more.upcast_ref()) + bar.spacing(); }
+            if !permanent {
+                needed -= width(more.upcast_ref()) + bar.spacing();
+            }
             for (slot, button) in &slots {
                 needed += width(button.upcast_ref()) - width(slot.upcast_ref());
             }
@@ -80,6 +102,8 @@ pub(crate) fn toolbar_with_menu(bar: &gtk::Box, secondary: &[(&gtk::Button, &str
             return;
         }
         let focus = slots.iter().any(|(_, b)| b.has_focus());
+        let restore = !permanent && !compact && more.root().and_then(|r| r.focus())
+            .is_some_and(|w| w == more || w.is_ancestor(&more));
         if !compact {
             more.popdown();
         }
@@ -89,6 +113,10 @@ pub(crate) fn toolbar_with_menu(bar: &gtk::Box, secondary: &[(&gtk::Button, &str
         }
         if compact && focus {
             more.grab_focus();
+        } else if restore {
+            for (_, button) in &slots {
+                if button.is_sensitive() && button.grab_focus() { break; }
+            }
         }
     });
     scroll
@@ -148,4 +176,110 @@ pub(crate) fn fields(grid: &gtk::Grid, scroll: &gtk::ScrolledWindow) {
         let update = update.clone();
         adj.connect_changed(move |_| update());
     }
+}
+
+#[test]
+#[ignore = "requires isolated GTK, GNUPGHOME and an empty THURN_HOME"]
+fn responsive_window_matrix() -> anyhow::Result<()> {
+    use crate::{
+        live::tests::{test_mailboxes, wait},
+        local_pim_test::find,
+    };
+    let (_app, g, db, first, _) = test_mailboxes()?;
+    wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
+    db.store_body(
+        first,
+        200,
+        b"From: someone@example.org\r\nSubject: Test\r\n\r\nBody",
+    )?;
+    let id = db.ids_for_uids(first, &[200])?[0];
+    g.list.go_to(id);
+    wait(|| g.preview.account.is_mapped());
+    crate::msgwin::MessageWindow::open(&g, db.row(id)?.unwrap());
+    let message = g
+        .windows
+        .messages
+        .borrow()
+        .last()
+        .unwrap()
+        .upgrade()
+        .unwrap();
+    g.open_mailto("mailto:test@example.org?subject=Test");
+    let compose = g
+        .send_queue
+        .composers
+        .borrow()
+        .last()
+        .unwrap()
+        .window()
+        .clone();
+    let calendar = g.calendar_window();
+    let people = g.address_book();
+    g.activity_window();
+    g.connection_doctor();
+    assert!(std::env::var_os("GNUPGHOME").is_some());
+    g.keys_window();
+    crate::settings::Settings::open(&g);
+    let titled = |title: &str| {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.title().is_some_and(|s| s.starts_with(title)))
+            .unwrap_or_else(|| panic!("missing {title}"))
+    };
+    let windows = [
+        (g.window.clone().upcast::<gtk::Window>(), "win.compose"),
+        (message.window.clone(), "Text"),
+        (compose, "Send"),
+        (calendar.window.clone(), "Today"),
+        (people.window.clone(), "New Contact"),
+        (titled("Settings"), "Save"),
+        (titled("Activity"), "Clear"),
+        (titled("Connection Doctor"), "Start"),
+        (titled("Keys"), "Import…"),
+    ];
+    let settings = g.window.settings();
+    settings.set_gtk_theme_name(Some("Adwaita"));
+    for dark in [false, true] {
+        settings.set_gtk_application_prefer_dark_theme(dark);
+        for pt in [10, 14] {
+            g.interface_points.set(Some(pt));
+            g.apply_text_sizes();
+            for (width, height) in [(1100, 760), (1440, 900)] {
+                for (w, _) in &windows {
+                    w.set_default_size(width, height);
+                }
+                let start = std::time::Instant::now();
+                wait(|| start.elapsed().as_millis() >= 350);
+                assert_eq!(g.window.color().green() > 0.5, dark, "theme was not applied");
+                for (w, action) in &windows {
+                    let case = format!("{action} {width}×{height} {pt}pt dark={dark}");
+                    // Window decorations vary with the theme. Detect a missed resize in either direction.
+                    assert!(
+                        w.is_mapped()
+                            && (width - 60..=width).contains(&w.width())
+                            && (height - 60..=height).contains(&w.height()),
+                        "{case} got {}×{}",
+                        w.width(),
+                        w.height()
+                    );
+                    let button = find(w.upcast_ref(), &|b: &gtk::Button| {
+                        b.is_mapped()
+                            && (b.action_name().as_deref() == Some(*action)
+                                || b.label().as_deref() == Some(*action))
+                    })
+                    .unwrap_or_else(|| panic!("missing {case}"));
+                    let r = button.compute_bounds(w).unwrap();
+                    assert!(
+                        r.x() >= 0.
+                            && r.y() >= 0.
+                            && r.x() + r.width() <= w.width() as f32
+                            && r.y() + r.height() <= w.height() as f32,
+                        "{case} {r:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }

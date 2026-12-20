@@ -7,114 +7,19 @@ use thurn_core::crypto::{self, KeyInfo, Protocol};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub struct Entry {
-    pub at: jiff::Zoned,
-    pub text: String,
-    pub error: bool,
-}
-
-/// Keep the open Activity window’s list available for incoming entries.
-pub struct ActivityWindow {
-    window: gtk::Window,
-    list: gtk::ListBox,
-    cancel_scan: gtk::Button,
-}
-
-fn activity_row(e: &Entry) -> gtk::ListBoxRow {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    b.append(&gtk::Label::builder().label(e.at.strftime("%H:%M:%S").to_string()).css_classes(["dim"]).build());
-    let (account, text) = e.text.split_once(": ").unwrap_or(("", &e.text));
-    b.append(&gtk::Label::builder().label(account).width_chars(14).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build());
-    let t = gtk::Label::builder().label(text).xalign(0.0).hexpand(true).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).selectable(true).build();
-    if e.error {
-        t.add_css_class("error");
-    }
-    b.append(&t);
-    let r = gtk::ListBoxRow::new();
-    r.set_child(Some(&b));
-    r
-}
+mod activity;
+mod diagnostics;
+pub(crate) use diagnostics::{copy_button, failure, diagnostics_auth_error, DoctorReport};
+pub(crate) use activity::{ActivityWindow, Entry, PimBatch, Service};
 
 impl Gui {
-    /// Keep activity entries even when the Activity window is closed.
-    pub(crate) fn record_activity(&self, text: &str, error: bool) {
-        let e = Entry { at: jiff::Zoned::now(), text: text.to_string(), error };
-        if let Some(w) = self.windows.activity.borrow().as_ref() {
-            w.list.prepend(&activity_row(&e));
-            w.cancel_scan.set_visible(self.scan_cancellable());
-        }
-        let mut a = self.activity.borrow_mut();
-        a.push_back(e);
-        while a.len() > 1000 {
-            a.pop_front();
-        }
-    }
-
-    fn scan_cancellable(&self) -> bool {
-        self.manual_scan.borrow().as_ref().is_some_and(|stop| !stop.load(std::sync::atomic::Ordering::Acquire))
-    }
-
-    /// Show newest entries first and append updates while the window is open.
-    pub(crate) fn activity_window(self: &Rc<Self>) {
-        if let Some(w) = self.windows.activity.borrow().as_ref() {
-            w.window.present();
-            return;
-        }
-        let window = gtk::Window::builder().title("Activity — thurn").default_width(760).default_height(520).transient_for(&self.window).build();
-        let list = gtk::ListBox::new();
-        list.set_selection_mode(gtk::SelectionMode::None);
-        for e in self.activity.borrow().iter() {
-            list.prepend(&activity_row(e));
-        }
-        let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        b.set_margin_start(8);
-        b.set_margin_end(8);
-        b.set_margin_top(8);
-        b.set_margin_bottom(8);
-        b.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let clear = gtk::Button::with_label("Clear");
-        let log = gtk::Button::with_label("Open Log File");
-        bar.append(&clear);
-        bar.append(&log);
-        let cancel_scan = gtk::Button::with_label("Cancel ClamAV Scan");
-        cancel_scan.set_visible(self.scan_cancellable());
-        let weak = Rc::downgrade(self);
-        cancel_scan.connect_clicked(move |_| {
-            if let Some(gui) = weak.upgrade() { gui.cancel_scan(); }
-        });
-        bar.append(&cancel_scan);
-        b.append(&bar);
-        window.set_child(Some(&b));
-        let (g, l) = (Rc::downgrade(self), list.clone());
-        clear.connect_clicked(move |_| {
-            if let Some(g) = g.upgrade() {
-                g.activity.borrow_mut().clear();
-            }
-            l.remove_all();
-        });
-        let file = self.paths.log();
-        log.connect_clicked(move |_| {
-            let _ = gio::AppInfo::launch_default_for_uri(&gio::File::for_path(&file).uri(), None::<&gio::AppLaunchContext>);
-        });
-        let g = Rc::downgrade(self);
-        window.connect_close_request(move |_| {
-            if let Some(g) = g.upgrade() {
-                g.windows.activity.borrow_mut().take();
-            }
-            glib::Propagation::Proceed
-        });
-        window.present();
-        *self.windows.activity.borrow_mut() = Some(ActivityWindow { window, list, cancel_scan });
-    }
-
     pub(crate) fn keys_window(self: &Rc<Self>) {
         let window = gtk::Window::builder().title("Keys — thurn").default_width(820).default_height(560).transient_for(&self.window).build();
         let tabs = gtk::Notebook::new();
         let status = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["statusbar"]).build();
         for p in [Protocol::Pgp, Protocol::Smime] {
-            let page = KeyPage::new(self, &window, p, &status);
-            tabs.append_page(&page.root, Some(&gtk::Label::new(Some(if p == Protocol::Pgp { "OpenPGP" } else { "S/MIME" }))));
+            let (root, page) = KeyPage::build(self, &window, p, &status);
+            tabs.append_page(&root, Some(&gtk::Label::new(Some(if p == Protocol::Pgp { "OpenPGP" } else { "S/MIME" }))));
             page.fill();
             // Button callbacks own the tab state for the lifetime of the window.
         }
@@ -127,7 +32,7 @@ impl Gui {
 }
 
 struct KeyPage {
-    root: gtk::Box,
+    gui: std::rc::Weak<Gui>,
     list: gtk::ListBox,
     protocol: Protocol,
     keys: RefCell<Vec<KeyInfo>>,
@@ -144,17 +49,28 @@ fn grouped(fpr: &str) -> String {
 }
 
 impl KeyPage {
-    fn new(gui: &Rc<Gui>, window: &gtk::Window, protocol: Protocol, status: &gtk::Label) -> Rc<Self> {
+    fn build(gui: &Rc<Gui>, window: &gtk::Window, protocol: Protocol, status: &gtk::Label) -> (gtk::Box, Rc<Self>) {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
         root.set_margin_start(8);
         root.set_margin_end(8);
         root.set_margin_top(8);
+        let intro = gtk::Label::builder().xalign(0.).wrap(true).max_width_chars(75).build();
+        intro.set_text(if protocol == Protocol::Pgp {
+            "Import a public key to verify or encrypt mail. To sign, assign a private key to a sending identity."
+        } else {
+            "Import a certificate to verify or encrypt mail. Signing also requires the matching private key."
+        });
+        root.append(&intro);
         let list = gtk::ListBox::new();
         list.set_selection_mode(gtk::SelectionMode::Single);
         root.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build());
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let import = gtk::Button::with_label("Import…");
+        import.add_css_class("suggested-action");
+        let assign = gtk::Button::with_label("Assign to Identity…");
+        assign.set_tooltip_text(Some("Choose a usable signing key with a private part, then review it in Settings"));
         let export = gtk::Button::with_label(if protocol == Protocol::Pgp { "Export Public Key…" } else { "Export Certificate…" });
+        export.set_tooltip_text(Some("Exports only the public part. Your private key stays in GnuPG."));
         let lookup = gtk::Button::with_label("Look Up by Address…");
         lookup.set_tooltip_text(Some("Look up the key via WKD, then the keyserver"));
         lookup.set_visible(protocol == Protocol::Pgp);
@@ -162,7 +78,8 @@ impl KeyPage {
         delete.set_tooltip_text(Some("Delete a correspondent's key. Use gpg to delete your own keys."));
         let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
         refresh.set_tooltip_text(Some("Refresh the key list"));
-        for w in [import.upcast_ref::<gtk::Widget>(), export.upcast_ref(), lookup.upcast_ref(), delete.upcast_ref()] {
+        for w in [&export, &assign, &delete] { w.set_sensitive(false); }
+        for w in [&import, &lookup, &export, &delete] {
             bar.append(w);
         }
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -170,13 +87,30 @@ impl KeyPage {
         bar.append(&spacer);
         bar.append(&refresh);
         root.append(&bar);
-        let page = Rc::new(KeyPage { root, list, protocol, keys: RefCell::new(vec![]), status: status.clone() });
+        root.append(&assign);
+        assign.set_halign(gtk::Align::Start);
+        let page = Rc::new(KeyPage { gui: Rc::downgrade(gui), list, protocol, keys: RefCell::new(vec![]), status: status.clone() });
+        let (weak, ex, del, a) = (Rc::downgrade(&page), export.downgrade(), delete.downgrade(), assign.downgrade());
+        page.list.connect_row_selected(move |_, _| {
+            let (Some(ex), Some(del), Some(a)) = (ex.upgrade(), del.upgrade(), a.upgrade()) else { return };
+            let k = weak.upgrade().and_then(|p| p.selected());
+            ex.set_sensitive(k.is_some());
+            del.set_sensitive(k.as_ref().is_some_and(|k| !k.secret));
+            a.set_sensitive(k.as_ref().is_some_and(can_assign));
+        });
+        let (p, win) = (page.clone(), window.downgrade());
+        assign.connect_clicked(move |_| {
+            if let (Some(w), Some(k), Some(gui)) = (win.upgrade(), p.selected().filter(can_assign), p.gui.upgrade()) {
+                assign_key(&w, &gui, k);
+            }
+        });
 
         let p = page.clone();
         refresh.connect_clicked(move |_| p.fill());
-        let (p, w) = (page.clone(), window.clone());
+        let (p, w) = (page.clone(), window.downgrade());
         import.connect_clicked(move |_| {
-            let d = gtk::FileDialog::builder().title("Import Keys").build();
+            let Some(w) = w.upgrade() else { return };
+            let d = gtk::FileDialog::builder().title("Import into GnuPG").modal(true).build();
             let p2 = p.clone();
             d.open(Some(&w), None::<&gio::Cancellable>, move |f| {
                 let Some(path) = f.ok().and_then(|f| f.path()) else { return };
@@ -187,11 +121,13 @@ impl KeyPage {
                 p2.fill();
             });
         });
-        let (p, w) = (page.clone(), window.clone());
+        let (p, w) = (page.clone(), window.downgrade());
         export.connect_clicked(move |_| {
+            let Some(w) = w.upgrade() else { return };
             let Some(k) = p.selected() else { return p.say("choose a key first", false) };
-            let name = k.uids.first().and_then(|u| u.split('<').nth(1)).map(|a| a.trim_end_matches('>').to_string()).unwrap_or_else(|| k.fingerprint.clone());
-            let d = gtk::FileDialog::builder().title("Export").initial_name(format!("{name}.{}", if p.protocol == Protocol::Pgp { "asc" } else { "pem" })).build();
+            let ext = if p.protocol == Protocol::Pgp { "asc" } else { "pem" };
+            let d = gtk::FileDialog::builder().title("Export Public Material Only").modal(true)
+                .initial_name(format!("{}.{ext}", k.fingerprint)).build();
             let (p2, fpr) = (p.clone(), k.fingerprint.clone());
             d.save(Some(&w), None::<&gio::Cancellable>, move |f| {
                 let Some(path) = f.ok().and_then(|f| f.path()) else { return };
@@ -201,8 +137,9 @@ impl KeyPage {
                 }
             });
         });
-        let (p, w) = (page.clone(), window.clone());
+        let (p, w) = (page.clone(), window.downgrade());
         delete.connect_clicked(move |_| {
+            let Some(w) = w.upgrade() else { return };
             let Some(k) = p.selected() else { return p.say("choose a key first", false) };
             if k.secret {
                 return p.say("Use gpg to delete your own key.", true);
@@ -217,11 +154,13 @@ impl KeyPage {
                 p2.fill();
             });
         });
-        let (p, w, g) = (page.clone(), window.clone(), Rc::downgrade(gui));
+        let (p, w, g) = (page.clone(), window.downgrade(), Rc::downgrade(gui));
         lookup.connect_clicked(move |_| {
+            let Some(w) = w.upgrade() else { return };
             let Some(g) = g.upgrade() else { return };
             let (p2, server) = (p.clone(), g.cfg().keyserver().to_string());
-            crate::dialogs::ask_text(&w, "Look Up a Key", "An address (or a fingerprint):", "", "Look Up", move |what| {
+            let notice = format!("Enter an email address or fingerprint. GnuPG queries the email domain first and may send the address to {server}. Fingerprints go directly to that server. Matching keys are imported.");
+            crate::dialogs::ask_text(&w, "Look Up a Key", &notice, "", "Look Up", move |what| {
                 p2.say(&format!("asking for {what}…"), false);
                 let s = server.clone();
                 let p3 = Rc::downgrade(&p2);
@@ -238,7 +177,7 @@ impl KeyPage {
                 });
             });
         });
-        page
+        (root, page)
     }
 
     fn say(&self, text: &str, error: bool) { crate::dialogs::show_status(&self.status, text, error); }
@@ -257,9 +196,10 @@ impl KeyPage {
                 vec![]
             }
         };
-        if keys.is_empty() {
-            self.list.append(&gtk::Label::builder().label("No keys yet.").css_classes(["dim"]).margin_top(12).build());
-        }
+        let empty = if self.protocol == Protocol::Pgp { "No keys yet. Choose Import or look up an address." }
+            else { "No certificates yet. Choose Import to add one." };
+        self.list.set_placeholder(Some(&gtk::Label::builder().label(empty).wrap(true).css_classes(["dim"]).build()));
+        let cfg = self.gui.upgrade().map(|g| g.cfg());
         for k in &keys {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
             b.set_margin_top(4);
@@ -268,21 +208,7 @@ impl KeyPage {
             let name = gtk::Label::builder().label(k.uids.first().cloned().unwrap_or_default()).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
             name.add_css_class("account");
             head.append(&name);
-            let state = if k.revoked {
-                "revoked"
-            } else if k.expired {
-                "expired"
-            } else if k.disabled {
-                "disabled"
-            } else if k.secret {
-                "yours"
-            } else {
-                match k.validity.as_str() {
-                    "full" => "trusted",
-                    "marginal" => "marginally trusted",
-                    _ => "not certified",
-                }
-            };
+            let state = format!("{} · {}", key_state(k), if k.secret { "Private key available" } else { "Public only" });
             let st = gtk::Label::builder().label(state).css_classes(["dim"]).build();
             if k.revoked || k.expired || k.disabled {
                 st.add_css_class("warn");
@@ -303,8 +229,144 @@ impl KeyPage {
                 .build();
             fp.add_css_class("monospace");
             b.append(&fp);
+            if let Some(cfg) = &cfg {
+                let assigned: Vec<_> = identities(cfg, k).into_iter().filter(|id| id.assigned).map(|id| id.label).collect();
+                if !assigned.is_empty() {
+                    b.append(&gtk::Label::builder().label(format!("Assigned to {}", assigned.join(", "))).wrap(true).xalign(0.).build());
+                }
+            }
             self.list.append(&b);
         }
         *self.keys.borrow_mut() = keys;
+    }
+}
+
+fn can_assign(k: &KeyInfo) -> bool {
+    k.secret && k.can_sign && !k.revoked && !k.disabled && !k.expired
+}
+
+fn key_state(k: &KeyInfo) -> &'static str {
+    if k.revoked { return "Revoked"; }
+    if k.expired { return "Expired"; }
+    if k.disabled { return "Disabled"; }
+    match k.validity.as_str() {
+        "yours" => "Ultimate trust",
+        "full" => "Fully trusted",
+        "marginal" => "Marginal trust",
+        "never" => "Untrusted",
+        _ => "Trust unknown",
+    }
+}
+
+struct Identity {
+    account: String,
+    index: usize,
+    address: String,
+    label: String,
+    assigned: bool,
+}
+
+fn identities(cfg: &thurn_core::config::Config, k: &KeyInfo) -> Vec<Identity> {
+    let mut result = vec![];
+    for a in cfg.mail_accounts() {
+        for (index, id) in a.identities.iter().enumerate() {
+            let assigned = id.key_for(k.protocol).is_some_and(|s| s.replace(' ', "").eq_ignore_ascii_case(&k.fingerprint));
+            result.push(Identity { account: a.name.clone(), index, address: id.address.clone(),
+                label: format!("{} · {}", id.address, a.label()), assigned });
+        }
+    }
+    result
+}
+
+fn assign_key(parent: &gtk::Window, gui: &Rc<Gui>, key: KeyInfo) {
+    let items = identities(&gui.cfg(), &key);
+    if items.is_empty() {
+        return gtk::AlertDialog::builder().message("Add a sending identity in Settings first.").build().show(Some(parent));
+    }
+    let w = gtk::Window::builder().title("Assign a Signing Key").modal(true).transient_for(parent)
+        .destroy_with_parent(true).default_width(470).build();
+    let area = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10)
+        .margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
+    w.set_child(Some(&area));
+    let question = format!("Check that this key belongs to your sending address.\n{}\n{}",
+        key.uids.first().map_or("", String::as_str), grouped(&key.fingerprint));
+    area.append(&gtk::Label::builder().label(question).wrap(true).max_width_chars(54).selectable(true).xalign(0.).build());
+    let picker = gtk::DropDown::from_strings(&items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>());
+    picker.set_selected(gtk::INVALID_LIST_POSITION);
+    area.append(&picker);
+    area.append(&gtk::Label::builder().label("Save in Settings to replace the fingerprint for that identity. Signing preferences stay unchanged.").wrap(true).xalign(0.).build());
+    let bar = gtk::Box::builder().spacing(6).halign(gtk::Align::End).build();
+    let cancel = gtk::Button::with_label("Cancel");
+    let review = gtk::Button::with_label("Review in Settings…");
+    review.set_sensitive(false);
+    let b = review.downgrade();
+    picker.connect_selected_notify(move |p| if let Some(b) = b.upgrade() { b.set_sensitive(p.selected() != gtk::INVALID_LIST_POSITION); });
+    let window = w.downgrade();
+    cancel.connect_clicked(move |_| if let Some(w) = window.upgrade() { w.close(); });
+    let (window, gui) = (w.downgrade(), Rc::downgrade(gui));
+    review.connect_clicked(move |_| {
+        let (Some(gui), Some(id)) = (gui.upgrade(), items.get(picker.selected() as usize)) else { return };
+        if let Some(w) = window.upgrade() { w.close(); }
+        crate::settings::Settings::review_key(&gui, id.account.clone(), id.index, id.address.clone(), key.clone());
+    });
+    bar.append(&cancel);
+    bar.append(&review);
+    area.append(&bar);
+    w.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> KeyInfo {
+        KeyInfo {
+            protocol: Protocol::Pgp, fingerprint: "A012".repeat(10), uids: vec!["second@example.org".into()],
+            secret: true, created: 0, expires: None, validity: "full".into(), revoked: false,
+            expired: false, disabled: false, can_sign: true, can_encrypt: true,
+        }
+    }
+
+    #[test]
+    fn signing_requires_a_usable_private_key() {
+        let key = sample();
+        assert!(can_assign(&key));
+        assert_eq!(key_state(&key), "Fully trusted");
+        assert!(!can_assign(&KeyInfo { secret: false, ..sample() }));
+        assert!(!can_assign(&KeyInfo { can_sign: false, ..sample() }));
+        for (key, state) in [(KeyInfo { revoked: true, ..sample() }, "Revoked"),
+            (KeyInfo { expired: true, ..sample() }, "Expired"), (KeyInfo { disabled: true, ..sample() }, "Disabled")] {
+            assert_eq!(key_state(&key), state);
+            assert!(!can_assign(&key));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn review_signing_identity_before_saving() -> anyhow::Result<()> {
+        use crate::{compose::find_button, live::tests::{test_mailboxes, wait}, local_pim_test::find};
+        let (_app, gui, ..) = test_mailboxes()?;
+        let file = &gui.paths.config_file;
+        let before = std::fs::read(file)?;
+        let window = |name: &str| gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .find(|w| w.title().is_some_and(|s| s.starts_with(name))).unwrap();
+        assign_key(gui.window.upcast_ref(), &gui, sample());
+        let dialog = window("Assign a Signing Key");
+        let review = find_button(dialog.upcast_ref(), "Review in Settings…").unwrap();
+        assert!(!review.is_sensitive());
+        find(dialog.upcast_ref(), &|_: &gtk::DropDown| true).unwrap().set_selected(1);
+        assert!(review.is_sensitive());
+        review.emit_clicked();
+        let settings = window("Settings");
+        let fingerprint = sample().fingerprint;
+        wait(|| find(settings.upcast_ref(), &|e: &gtk::Entry| e.text() == fingerprint && e.is_mapped()).is_some());
+        assert_eq!(before, std::fs::read(file)?);
+        find_button(settings.upcast_ref(), "Save").unwrap().emit_clicked();
+        let saved = || thurn_core::config::Config::load_for_setup(file).unwrap();
+        wait(|| identities(&saved(), &sample())[1].assigned);
+        assert!(!identities(&saved(), &sample())[0].assigned);
+        settings.close();
+        gui.window.close();
+        Ok(())
     }
 }

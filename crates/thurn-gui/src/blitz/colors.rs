@@ -43,7 +43,7 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     a.max(b) / a.min(b)
 }
 
-fn readable(fg: Rgb, bg: Rgb) -> Rgb {
+pub(crate) fn readable(fg: Rgb, bg: Rgb) -> Rgb {
     let end = if luma(bg) > 0.179 { [0; 3] } else { [255; 3] };
     (0..10).map(|i| blend(fg, end, i as f32 / 10.)).find(|&c| contrast(c, bg) >= 4.5).unwrap_or(end)
 }
@@ -123,5 +123,16 @@ impl Surface {
             }
         }
         Self { before, after, link, painted }
+    }
+}
+
+#[test]
+fn low_contrast_colors_adjust_to_the_current_paper() {
+    for bg in [[255; 3], [32, 33, 36], [117; 3], [118; 3]] {
+        for fg in [bg, [52, 156, 240], [236, 155, 43]] {
+            let ink = readable(fg, bg);
+            assert!(contrast(ink, bg) >= 4.5);
+            if contrast(fg, bg) >= 4.5 { assert_eq!(ink, fg); }
+        }
     }
 }

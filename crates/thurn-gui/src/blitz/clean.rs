@@ -29,6 +29,12 @@ pub(super) fn document(doc: &HtmlDocument, theme: &str) -> Result<String> {
     if let Some(body) = doc.find_body_node() {
         append(body, false, false, 0, &mut out)?;
     }
+    // Only data tables and real preformatted blocks survive the Clean pass.
+    // Give them the whole pane, keeping ordinary paragraphs at the chosen measure.
+    if !theme.is_empty() && (out.contains("<table>") || out.contains("<pre>")) {
+        let style_end = out.find("</style>").unwrap();
+        out.insert_str(style_end, "body{max-width:none}");
+    }
     ensure!(out.len() <= MAX_PAGE);
     Ok(out)
 }

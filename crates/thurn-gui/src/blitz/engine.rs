@@ -162,8 +162,11 @@ impl Page {
     }
 
     fn plain(text: &str, css: &str) -> Self {
+        // Tabular plain text should have as much room as the window permits.
+        let aligned = text.contains('\t') || text.lines().filter(|line| line.contains("    ")).take(2).count() == 2;
+        let extra = if aligned { "body{max-width:none}" } else { "" };
         let html = format!(
-            "<!doctype html><meta charset=utf-8><style>body{{margin:8px 12px;line-height:1.4}}pre{{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}}{css}</style><body><pre>{}</pre>",
+            "<!doctype html><meta charset=utf-8><style>body{{margin:8px 12px;line-height:1.4}}pre{{margin:0;font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}}{css}{extra}</style><body><pre>{}</pre>",
             super::literal(text)
         );
         Self::parse(&html, DocumentConfig::default())
@@ -572,6 +575,34 @@ mod tests {
                     assert!(pixels.is_empty());
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reading_width_constrains_prose_and_allows_wide_content() -> Result<()> {
+        use thurn_core::config::ReadingWidth::*;
+        let measure = |html: &str, width, viewport, selector: &str| -> Result<_> {
+            let mut input = Input::html(html.into(), false, vec![]);
+            input.css = format!("body{{font-size:16px}}{}", crate::blitz::line_width_css(width));
+            let mut page = Page::new(input);
+            page.handle(Area { width: viewport, height: 300, x: 0, y: 0, scale: 1, zoom: 1. }, Event::Draw)?;
+            let id = page.doc.query_selector(selector).unwrap().unwrap();
+            Ok(page.doc.get_client_bounding_rect(id).unwrap().width)
+        };
+        let body = |width| measure("<p>Text</p>", width, 1200, "body");
+        for (text, width) in [("Paragraph", Narrow), ("a    b\nc    d", Full), ("a\tb", Full)] {
+            let mut page = Page::plain(text, &format!("body{{font-size:16px}}{}", crate::blitz::line_width_css(Narrow)));
+            page.handle(Area { width: 1200, height: 300, x: 0, y: 0, scale: 1, zoom: 1. }, Event::Draw)?;
+            let id = page.doc.query_selector("body").unwrap().unwrap();
+            assert_eq!(page.doc.get_client_bounding_rect(id).unwrap().width, body(width)?);
+        }
+        assert!(body(Narrow)? < body(Standard)? && body(Standard)? < body(Wide)? && body(Wide)? < body(Full)?);
+        assert!(measure("<p>Text</p>", Wide, 320, "body")? <= 320.);
+        for block in ["<pre>  a   b</pre>", "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"] {
+            let html = format!("<p>Intro</p>{block}");
+            assert_eq!(measure(&html, Narrow, 1200, "body")?, body(Full)?);
+            assert!(measure(&html, Narrow, 1200, "p")? <= body(Narrow)?);
         }
         Ok(())
     }

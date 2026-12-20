@@ -155,7 +155,7 @@ impl Gui {
         let paths = self.paths.clone();
         let stop = Arc::new(AtomicBool::new(false));
         self.manual_scan.replace(Some(stop.clone()));
-        self.record_activity(&format!("{title} started"), false);
+        self.scan_activity(format!("{title} started"), false, None);
         let weak = self.weak.clone();
         glib::spawn_future_local(async move {
             let heading = title.clone();
@@ -208,7 +208,7 @@ impl Gui {
                         {
                             return;
                         }
-                        g.record_activity(&text, p.blocked > 0 || p.failed > 0);
+                        g.scan_activity(text, p.blocked > 0 || p.failed > 0, p.total.map(|n| (p.scanned + p.failed + p.skipped, n)));
                         if first && let Some(id) = selected {
                             g.refresh_scanned_message(id);
                         }
@@ -233,8 +233,8 @@ impl Gui {
                 }
                 Err(e) => (format!("{title} failed · {e:#}"), true),
             };
-            g.record_activity(&text, error);
-            g.set_status(&text, error);
+            g.background_status(&text, error);
+            g.scan_activity(text, error, None);
             g.checks.notify();
             if let Some(id) = selected {
                 g.refresh_scanned_message(id);

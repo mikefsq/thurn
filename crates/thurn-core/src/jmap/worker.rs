@@ -106,9 +106,9 @@ pub(crate) async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, o
         *attempt = 0;
         if retry_at.is_some() {
             if once { bail!("JMAP body downloads pending retry"); }
-            ctx.status(format!("Mail checked. Offline downloads waiting to retry: {waiting}"));
+            ctx.checked(format!("Mail checked. Offline downloads waiting to retry: {waiting}"));
         } else {
-            ctx.status("up to date");
+            ctx.checked("up to date");
         }
         if once { return Ok(()); }
         if local_pending { continue; }

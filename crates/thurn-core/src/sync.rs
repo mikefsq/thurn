@@ -47,7 +47,15 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep, sleep_until};
 
 #[derive(Debug)]
+pub enum MailUpdate {
+    Checked(String),
+    Failed { detail: String, retry: Duration },
+    Download { folder: String, processed: usize, total: usize },
+}
+
+#[derive(Debug)]
 pub enum Event {
+    Mail(String, MailUpdate),
     Status(String),
     Error(String),
     Folders,
@@ -115,11 +123,18 @@ struct Handles {
 pub struct EventSender {
     tx: mpsc::Sender<Event>,
     wake: fn(),
+    reports: bool,
 }
 
 impl EventSender {
     pub fn notifying(tx: mpsc::Sender<Event>, wake: fn()) -> Self {
-        Self { tx, wake }
+        Self { tx, wake, reports: false }
+    }
+
+    /// Ask for structured mail activity instead of terminal status lines.
+    pub fn with_reports(mut self) -> Self {
+        self.reports = true;
+        self
     }
 
     pub fn send(&self, event: Event) -> Result<(), mpsc::SendError<Event>> {
@@ -391,6 +406,27 @@ impl Ctx {
         true
     }
 
+    pub(crate) fn checked(&self, message: impl Into<String>) {
+        if self.ev.reports {
+            self.send(Event::Mail(self.acct.name.clone(), MailUpdate::Checked(message.into())));
+        } else {
+            self.status(message.into());
+        }
+    }
+
+    /// Only scheduled sync failures have a retry deadline. Interactive commands do not.
+    pub(crate) fn retrying(&self, error: &anyhow::Error, once: bool, attempt: u32) -> Duration {
+        let retry = backoff(attempt);
+        if self.ev.reports && !once && self.network.online() {
+            log::warn!(account = self.acct.name.as_str(); "Mail sync: {error:#}");
+            let detail = crate::logging::diagnostic(&format!("{error:#}"));
+            self.send(Event::Mail(self.acct.name.clone(), MailUpdate::Failed { detail, retry }));
+        } else {
+            self.sync_failure(error, once, attempt);
+        }
+        retry
+    }
+
     pub(crate) fn sync_failure(&self, error: &anyhow::Error, once: bool, attempt: u32) {
         if !once && !self.network.online() { return; }
         if !once && network::interrupted(error) {
@@ -470,7 +506,13 @@ impl OfflineProgress {
     fn report(&mut self, ctx: &Ctx, name: &str) {
         if self.remaining == 0 || self.reported.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
             let total = self.processed + self.remaining;
-            ctx.status(format!("{name}: offline downloads · {} of {total} messages processed ({} remaining)", self.processed, self.remaining));
+            if ctx.ev.reports {
+                ctx.send(Event::Mail(ctx.acct.name.clone(), MailUpdate::Download {
+                    folder: name.into(), processed: self.processed, total,
+                }));
+            } else {
+                ctx.status(format!("{name}: offline downloads · {} of {total} messages processed ({} remaining)", self.processed, self.remaining));
+            }
             self.reported = Some(Instant::now());
         }
     }

@@ -2,6 +2,7 @@
 //! link metadata, interaction results and Clean HTML for the composer.
 mod clean;
 mod colors;
+pub(crate) use colors::readable;
 mod engine;
 mod pane;
 mod protocol;
@@ -16,6 +17,13 @@ pub(crate) use protocol::Input;
 use protocol::Mode;
 use std::rc::Rc;
 use thurn_core::config::ViewPrefs;
+
+fn line_width_css(width: thurn_core::config::ReadingWidth) -> String {
+    width.columns().map_or_else(String::new, |n| {
+        // Relative units follow the reader zoom. Keep the left edge aligned with the header.
+        format!("body,p,ul,ol{{max-width:{}em}}", n / 2)
+    })
+}
 
 impl Input {
     pub(crate) fn html(source: String, original: bool, inline: Vec<(String, String, Vec<u8>)>) -> Self {
@@ -100,6 +108,7 @@ impl Reader {
     }
 
     pub fn configure(&self, prefs: &ViewPrefs) {
+        self.pane.set_width(prefs.reading_width);
         self.pane.scroll.set_kinetic_scrolling(prefs.smooth_scrolling);
         self.pane.wheel.set(prefs.message_scroll_lines.unwrap_or_default());
     }

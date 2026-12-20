@@ -419,9 +419,27 @@ impl Gui {
     }
 }
 
+// GTK also displays the reader when the HTML worker cannot run. Its body font is monospace.
+pub(super) fn fit_reader(text: &gtk::TextView, width: thurn_core::config::ReadingWidth) {
+    if !text.is_mapped() { return; }
+    let margin = width.columns().map_or(12, |cols| {
+        let glyph = text.create_pango_layout(Some("0")).pixel_size().0;
+        (text.width() - text.left_margin() - cols * glyph).max(12)
+    });
+    if text.right_margin() != margin { text.set_right_margin(margin); }
+}
+
 /// Apply configured line steps to discrete wheel events and preserve touchpad scrolling.
 pub(crate) fn text_wheel(gui: &Rc<Gui>, text: &gtk::TextView) {
     let Some(sw) = text.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() else { return };
+    let (weak, body) = (gui.weak.clone(), text.downgrade());
+    sw.hadjustment().connect_page_size_notify(move |_| {
+        if let (Some(g), Some(t)) = (weak.upgrade(), body.upgrade()) { fit_reader(&t, g.cfg().view.reading_width); }
+    });
+    let weak = gui.weak.clone();
+    text.connect_map(move |t| {
+        if let Some(g) = weak.upgrade() { fit_reader(t, g.cfg().view.reading_width); }
+    });
     let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
     let (g, adj, t) = (Rc::downgrade(gui), sw.vadjustment(), text.clone());

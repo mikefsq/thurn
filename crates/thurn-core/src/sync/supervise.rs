@@ -70,8 +70,8 @@ impl Worker for Mail<'_> {
                 *attempt = 0;
                 return Some(Duration::ZERO);
             }
-            ctx.sync_failure(&e, self.once, *attempt);
-            if !self.once { return Some(backoff(*attempt)); }
+            let delay = ctx.retrying(&e, self.once, *attempt);
+            if !self.once { return Some(delay); }
         }
         ctx.send(Event::Done(ctx.acct.name.clone()));
         None

@@ -185,7 +185,7 @@ pub(crate) fn build(app: &gtk::Application) {
         Some("_Help"),
         &menu(&[
             section(&[("Keyboard Shortcuts", "win.shortcuts")]),
-            section(&[("Open Log File", "win.open-log"), ("Open Data Folder", "win.open-data"), ("Connection Doctor", "win.doctor")]),
+            section(&[("Copy Redacted Diagnostics", "win.copy-diagnostics"), ("Open Log File", "win.open-log"), ("Open Data Folder", "win.open-data"), ("Connection Doctor", "win.doctor")]),
             section(&[("About Thurn", "win.about")]),
         ]),
     );

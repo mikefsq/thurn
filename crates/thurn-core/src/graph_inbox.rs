@@ -1094,10 +1094,10 @@ async fn sync_once(
         && let Some(at) = store.graph_body_retry(account, policy.bodies.since(), policy.max_body_size)? {
         let wait = at.saturating_sub(jiff::Timestamp::now().as_second()).clamp(1, 3600) as u64;
         schedule.retry = Some(Instant::now() + Duration::from_secs(wait));
-        ctx.status("Mail checked. Offline downloads waiting to retry");
+        ctx.checked("Mail checked. Offline downloads waiting to retry");
     } else {
         schedule.retry = None;
-        ctx.status("up to date");
+        ctx.checked("up to date");
     }
     Ok(None)
 }
@@ -1119,9 +1119,9 @@ pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: b
                 session = None;
                 check = Check::Discover;
                 if connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
-                ctx.sync_failure(&e, once, attempt);
+                let delay = ctx.retrying(&e, once, attempt);
                 if !once {
-                    let retry_at = Instant::now() + sync::retry::backoff(attempt);
+                    let retry_at = Instant::now() + delay;
                     loop {
                         tokio::select! {
                             biased;

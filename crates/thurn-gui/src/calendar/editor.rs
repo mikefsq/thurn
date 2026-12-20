@@ -269,7 +269,7 @@ impl CalendarWin {
         if let Some((_, occurrence)) = &existing {
             links_section(&b, &g, occurrence);
         }
-        let grid = gtk::Grid::builder().row_spacing(6).column_spacing(8).build();
+        let grid = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
         let all_day = gtk::CheckButton::new();
         all_day.set_active(e.all_day);
         let (sd, st) = date_time(e.start);
@@ -472,7 +472,7 @@ impl CalendarWin {
         rows.push(("calendar", which.clone().upcast()));
         rows.push(("time zone", zone_dd.clone().upcast()));
         rows.push(("repeat", repeat_row.upcast()));
-        let extra = gtk::Grid::builder().row_spacing(6).column_spacing(8).build();
+        let extra = gtk::Grid::builder().row_spacing(8).column_spacing(12).build();
         let primary = rows.len();
         rows.push(("alert", alert_dd.clone().upcast()));
         rows.push(("show as", flags.upcast()));
@@ -498,7 +498,7 @@ impl CalendarWin {
         for (i, (l, w)) in rows.iter().enumerate() {
             let (grid, i) = if i < primary { (&grid, i) } else { (&extra, i - primary) };
             w.set_hexpand(true);
-            grid.attach(&gtk::Label::builder().label(*l).xalign(1.0).css_classes(["dim"]).build(), 0, i as i32, 1, 1);
+            grid.attach(&crate::adaptive::caption(l, w), 0, i as i32, 1, 1);
             grid.attach(w, 1, i as i32, 1, 1);
         }
         b.append(&grid);

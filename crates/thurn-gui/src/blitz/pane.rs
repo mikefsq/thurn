@@ -36,7 +36,8 @@ pub(super) struct Pane {
     pub hover: OnHover,
     pub selection: RefCell<Option<String>>,
     count: RefCell<Option<(String, Counter)>>,
-    clean: RefCell<Option<Input>>,
+    clean: RefCell<Option<(Input, gdk::RGBA)>>,
+    width: Cell<thurn_core::config::ReadingWidth>,
     original: Cell<Option<Palette>>,
     sender_colors: Cell<bool>,
     message: Cell<Option<i64>>,
@@ -60,6 +61,7 @@ impl Pane {
             selection: Default::default(),
             count: Default::default(),
             clean: Default::default(),
+            width: Default::default(),
             original: Cell::new(None),
             sender_colors: Cell::new(false),
             message: Cell::new(None),
@@ -168,11 +170,18 @@ impl Pane {
         }
         self.original.set((page.mode == Mode::Original).then(|| self.palette(bg)));
         let bg = (page.mode != Mode::Original).then_some(bg);
-        self.clean.replace(bg.filter(|_| page.fits()).map(|_| page.clone()));
+        self.clean.replace(bg.filter(|_| page.fits()).map(|bg| (page.clone(), bg)));
         self.fallback.take();
         self.selection.take();
         self.count.take();
         self.start(page, bg, Some(done));
+    }
+
+    pub fn set_width(self: &Rc<Self>, width: thurn_core::config::ReadingWidth) {
+        if self.width.replace(width) != width {
+            let bg = self.clean.borrow().as_ref().map(|(_, bg)| *bg);
+            if let Some(bg) = bg { self.refresh_theme(bg); }
+        }
     }
 
     pub fn refresh_theme(self: &Rc<Self>, bg: gdk::RGBA) {
@@ -183,7 +192,10 @@ impl Pane {
             }
             return;
         }
-        let page = self.clean.borrow().clone();
+        let page = self.clean.borrow_mut().as_mut().map(|(page, color)| {
+            *color = bg;
+            page.clone()
+        });
         if let Some(page) = page {
             self.selection.take();
             let done = self.session.borrow_mut().as_mut().and_then(|s| s.done.take());
@@ -210,6 +222,7 @@ impl Pane {
         let Ok((child, mut pipes)) = Pipes::launch() else { return self.fail(done, None) };
         if let Some(bg) = bg {
             page.css = crate::theme::theme_css(&self.scroll, bg);
+            page.css.push_str(&super::line_width_css(self.width.get()));
         }
         let (wake, rx) = async_channel::bounded(1);
         self.session.replace(Some(Session { child, wake, queue: VecDeque::new(), done }));

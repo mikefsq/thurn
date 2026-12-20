@@ -46,6 +46,7 @@ pub(super) fn build_ui(
 }
 
 struct Chrome {
+    sync: gtk::Button,
     sidebar: sidebar::Sidebar,
     window: gtk::ApplicationWindow,
     folders: folders::FolderPane,
@@ -86,20 +87,18 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
         b.update_property(&[gtk::accessible::Property::Label(label)]);
     });
     toolbar.append(&toggle);
-    for (icon, label, action, tip) in [
-        ("mail-send-receive-symbolic", "Get Messages", "win.sync", "Check all accounts now (F5)"),
-        ("mail-message-new-symbolic", "Write", "win.compose", "New message (Ctrl+N)"),
-    ] {
-        toolbar.append(&tool_button(icon, label, action, tip));
-    }
+    let sync = tool_button("mail-send-receive-symbolic", "Get Messages", "win.sync", "Check all accounts now (F5)");
+    let write = tool_button("mail-message-new-symbolic", "Write", "win.compose", "New message (Ctrl+N)");
+    write.remove_css_class("flat");
+    write.add_css_class("suggested-action");
+    toolbar.append(&sync);
+    toolbar.append(&write);
     toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-    for (icon, label, action, tip) in [
-        ("mail-reply-sender-symbolic", "Reply", "win.reply", "Ctrl+R"),
-        ("mail-reply-all-symbolic", "Reply All", "win.reply-all", "Ctrl+Shift+R"),
-        ("mail-forward-symbolic", "Forward", "win.forward", "Ctrl+L"),
-    ] {
-        toolbar.append(&tool_button(icon, label, action, tip));
-    }
+    let reply_all = tool_button("mail-reply-all-symbolic", "Reply All", "win.reply-all", "Ctrl+Shift+R");
+    let forward = tool_button("mail-forward-symbolic", "Forward", "win.forward", "Ctrl+L");
+    toolbar.append(&tool_button("mail-reply-sender-symbolic", "Reply", "win.reply", "Ctrl+R"));
+    toolbar.append(&reply_all);
+    toolbar.append(&forward);
     toolbar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     let archive = tool_button("folder-documents-symbolic", "Archive", "win.archive", "Ctrl+E");
     let junk = tool_button("mail-mark-junk-symbolic", "Spam", "win.junk", "Move to the Spam folder");
@@ -111,10 +110,12 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
         .tooltip_text("Example: from:alex has:attachment. To search other folders, use in:Archive or account:work.")
         .hexpand(true)
         .build();
+    search.update_property(&[gtk::accessible::Property::Label("Search messages")]);
     search.set_width_chars(6);
     let searchbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     searchbar.add_css_class("searchbar");
     let saved_btn = gtk::MenuButton::builder().label("★").tooltip_text("Saved searches").build();
+    saved_btn.update_property(&[gtk::accessible::Property::Label("Saved searches")]);
     searchbar.append(&saved_btn);
     searchbar.append(&search);
     let quick = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -130,6 +131,7 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
     ] {
         let t = gtk::ToggleButton::with_label(label);
         t.set_tooltip_text(Some(tip));
+        t.update_property(&[gtk::accessible::Property::Label(tip)]);
         quick.append(&t);
         let check = gtk::CheckButton::with_label(match term {
             "has:attachment" => "Has attachments",
@@ -279,13 +281,15 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
     workspace.add_named(&folders_paned, Some("mail"));
     let area = gtk::Overlay::builder().child(&workspace).vexpand(true).build();
     let sidebar = sidebar::Sidebar::new(&toolbar, &area);
-    root.append(&adaptive::toolbar(&toolbar, &[(&archive, "Archive"), (&junk, "Spam"), (&delete, "Delete")]));
+    root.append(&adaptive::toolbar(&toolbar, &[
+        (&reply_all, "Reply All"), (&forward, "Forward"), (&archive, "Archive"), (&junk, "Spam"), (&delete, "Delete"),
+    ]));
     root.append(&area);
     root.append(&pending);
     root.append(&statusbar);
     window.set_child(Some(&root));
 
-    Chrome { workspace, sidebar, window, folders, list, preview, search, toggles, status, scope, count, list_spinner, feedback, folders_paned, preview_paned, undo, undo_act, saved_btn,
+    Chrome { sync, workspace, sidebar, window, folders, list, preview, search, toggles, status, scope, count, list_spinner, feedback, folders_paned, preview_paned, undo, undo_act, saved_btn,
         #[cfg(target_os = "macos")] menubar }
 }
 
@@ -311,7 +315,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
     let (tx, rx) = mpsc::channel();
-    let tx = thurn_core::sync::EventSender::notifying(tx, dispatch::wake);
+    let tx = thurn_core::sync::EventSender::notifying(tx, dispatch::wake).with_reports();
     let store = Store::open(&paths)?;
     #[cfg(unix)]
     thurn_core::store::privacy::upgrade_in_background(&paths);
@@ -334,7 +338,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     let chrome = build_chrome(app, &st, &connectivity);
     #[cfg(target_os = "macos")]
     let menubar = chrome.menubar;
-    let Chrome { workspace, sidebar, window, folders, list, preview, search, toggles, status, scope, count, list_spinner, feedback, folders_paned, preview_paned, undo, undo_act, saved_btn, .. } = chrome;
+    let Chrome { sync, workspace, sidebar, window, folders, list, preview, search, toggles, status, scope, count, list_spinner, feedback, folders_paned, preview_paned, undo, undo_act, saved_btn, .. } = chrome;
     let checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
     let mark_dirty = {
         let dirty = checks_dirty.clone();
@@ -407,6 +411,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         #[cfg(feature = "blitz")]
         theme_timer: Cell::new(None),
         status_at: Cell::new(Instant::now()),
+        foreground_status: Cell::new(false),
         manual_scan: RefCell::default(),
         activity: RefCell::new(Default::default()),
         menu_state: Default::default(),
@@ -447,6 +452,12 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
             });
             html_api::Reader::new(on_link, on_hover)
         },
+    });
+    let weak = gui.weak.clone();
+    sync.connect_query_tooltip(move |_, _, _, _, tip| {
+        let Some(gui) = weak.upgrade() else { return false };
+        tip.set_text(Some(&gui.check_tooltip()));
+        true
     });
     Ok(Startup { gui, st, provider, sign_in_notices })
 }
@@ -905,6 +916,35 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
 }
 
 fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
+    for (folders, view) in [(true, gui.folders.view.upcast_ref::<gtk::Widget>()), (false, gui.list.view.upcast_ref())] {
+        let weak = gui.weak.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_name(Some("selection-menu"));
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |ctl, key, _, state| {
+            let mods = state & gtk::accelerator_get_default_mod_mask();
+            if !(key == gdk::Key::Menu && mods.is_empty() || key == gdk::Key::F10 && mods == gdk::ModifierType::SHIFT_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let (Some(g), Some(view)) = (weak.upgrade(), ctl.widget()) else { return glib::Propagation::Proceed };
+            let (pos, context) = if folders {
+                (Some(g.folders.selection.selected()), g.folders.context.borrow().clone())
+            } else {
+                (g.list.first_selected_pos(), g.list.context.borrow().clone())
+            };
+            let (Some(pos), Some(context)) = (pos.filter(|p| *p != gtk::INVALID_LIST_POSITION), context) else {
+                return glib::Propagation::Proceed;
+            };
+            let focus = gtk::prelude::GtkWindowExt::focus(&g.window);
+            if focus.as_ref().is_some_and(|w| w.ancestor(gtk::Popover::static_type()).is_some()) {
+                return glib::Propagation::Proceed;
+            }
+            let y = focus.and_then(|w| w.compute_bounds(&view)).map_or(12., |r| r.y() + r.height() / 2.);
+            context(pos, &view, 16., f64::from(y));
+            glib::Propagation::Stop
+        });
+        view.add_controller(keys);
+    }
     // Select the clicked message before dispatching its context-menu action.
     let menu = gio::Menu::new();
     use menus::section;
@@ -989,6 +1029,24 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
 
 fn install_find_bar(gui: &Rc<Gui>) {
     let f = &gui.preview.find_entry;
+    let previous = glib::WeakRef::<gtk::Widget>::new();
+    let weak = gui.weak.clone();
+    gui.preview.find_bar.connect_visible_notify(move |bar| {
+        let Some(g) = weak.upgrade() else { return };
+        let focus = gtk::prelude::GtkWindowExt::focus(&g.window);
+        if bar.is_visible() {
+            previous.set(focus.as_ref());
+        } else {
+            #[cfg(feature = "blitz")]
+            g.html.find("", |_| {});
+            if focus.as_ref().is_none_or(|w| w.is_ancestor(bar))
+                && !previous.upgrade().is_some_and(|w| w.is_mapped() && w.grab_focus())
+            {
+                g.list.view.grab_focus();
+            }
+            previous.set(None);
+        }
+    });
     let g = Rc::downgrade(gui);
     f.connect_search_changed(move |_| {
         if let Some(g) = g.upgrade() {
@@ -1033,12 +1091,19 @@ fn install_find_bar(gui: &Rc<Gui>) {
         glib::Propagation::Proceed
     });
     f.add_controller(keys);
+    let escape = gtk::EventControllerKey::new();
+    escape.connect_key_pressed(move |controller, key, _, _| {
+        if key == gdk::Key::Escape && let Some(bar) = controller.widget() {
+            bar.set_visible(false);
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    gui.preview.find_bar.add_controller(escape);
     let g = Rc::downgrade(gui);
     f.connect_stop_search(move |_| {
         if let Some(g) = g.upgrade() {
             g.preview.find_bar.set_visible(false);
-            #[cfg(feature = "blitz")]
-            g.html.find("", |_| {});
         }
     });
 }
@@ -1123,6 +1188,58 @@ fn first_run(gui: &Rc<Gui>, archive: Option<anyhow::Result<String>>, show_mail: 
             Err(e) => ("Could not convert mail to a local archive", format!("{e:#}")),
         };
         gtk::AlertDialog::builder().message(title).detail(detail).build().show(Some(window));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK and an empty THURN_HOME"]
+fn keyboard_mail_navigation() -> anyhow::Result<()> {
+    use crate::{live::tests::{test_mailboxes, wait}, local_pim_test::find};
+    let (_app, g, db, first, _) = test_mailboxes()?;
+    wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400);
+    let key = |w: &gtk::Widget, name: &str, key: gdk::Key, mods: gdk::ModifierType| {
+        let keys = w.observe_controllers().iter::<glib::Object>().flatten()
+            .filter_map(|o| o.downcast::<gtk::EventControllerKey>().ok())
+            .find(|c| c.name().as_deref() == Some(name)).unwrap();
+        keys.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &mods])
+    };
+    let show_menu = |w: &gtk::Widget| {
+        assert!(key(w, "selection-menu", gdk::Key::F10, gdk::ModifierType::SHIFT_MASK));
+        let menu = find(w, &|p: &gtk::Popover| p.is_visible()).unwrap();
+        menu.popdown();
+        wait(|| !menu.is_mapped());
+    };
+    db.store_body(first, 200, b"Subject: Test\r\n\r\nBody")?;
+    g.list.go_to(db.ids_for_uids(first, &[200])?[0]);
+    wait(|| g.preview.account.is_mapped());
+    let forward = find(g.window.upcast_ref(), &|b: &gtk::Button| b.action_name().as_deref() == Some("win.forward")).unwrap();
+    let more = find(g.window.upcast_ref(), &|b: &gtk::MenuButton| b.label().as_deref() == Some("More")
+        && b.parent().is_some_and(|p| p.has_css_class("toolbar"))).unwrap();
+    g.window.set_default_size(760, 760);
+    wait(|| more.is_mapped() && !forward.is_mapped());
+    let popup = more.popover().unwrap();
+    for title in ["Reply All", "Forward", "Archive", "Spam", "Delete"] {
+        assert!(find(popup.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some(title)).is_some());
+    }
+    g.window.set_default_size(1440, 900);
+    wait(|| forward.is_mapped() && !more.is_mapped());
+    g.list.view.grab_focus();
+    show_menu(g.list.view.upcast_ref());
+    g.search.grab_focus();
+    let previous = gtk::prelude::GtkWindowExt::focus(&g.window);
+    assert!(previous.is_some());
+    g.find_open();
+    assert!(g.preview.find_bar.is_visible());
+    g.preview.find_entry.emit_by_name::<()>("stop-search", &[]);
+    assert_eq!(gtk::prelude::GtkWindowExt::focus(&g.window), previous);
+    assert!(g.folders.select_folder(first));
+    let folders = g.folders.view.upcast_ref();
+    show_menu(folders);
+    for (arrow, order) in [(gdk::Key::Down, ["second", "first"]), (gdk::Key::Up, ["first", "second"])] {
+        assert!(key(folders, "reorder-account", arrow, gdk::ModifierType::ALT_MASK));
+        assert_eq!(*g.folders.account_order.borrow(), order);
+        assert_eq!(g.folders.selected().unwrap().folder, Some(first));
     }
     Ok(())
 }

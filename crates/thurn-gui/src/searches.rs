@@ -31,6 +31,14 @@ impl Gui {
         self.html.set_zoom(self.zoom.get());
     }
 
+    pub(super) fn fit_text_readers(&self) {
+        let width = self.cfg().view.reading_width;
+        crate::display::fit_reader(&self.preview.text, width);
+        for w in self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade) {
+            crate::display::fit_reader(&w.pane().p.text, width);
+        }
+    }
+
     pub(super) fn apply_text_sizes(&self) {
         let zoom = (self.zoom.get() * 100.0).round_ties_even();
         // Leave the desktop font untouched until the user chooses a size.
@@ -48,7 +56,10 @@ impl Gui {
         // calculation from that frame so Pango sees the new font.
         let weak = self.weak.clone();
         self.list.view.add_tick_callback(move |_, _| {
-            if let Some(g) = weak.upgrade() { g.list.refit(); }
+            if let Some(g) = weak.upgrade() {
+                g.list.refit();
+                g.fit_text_readers();
+            }
             glib::ControlFlow::Break
         });
     }

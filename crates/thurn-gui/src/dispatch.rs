@@ -83,13 +83,14 @@ impl Gui {
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(6) && let Ok(ev) = self.rx.try_recv() {
             match ev {
+                Event::Mail(key, update) => self.mail_activity(key, update),
                 Event::Status(s) => {
                     self.record_activity(&s, false);
-                    self.set_status(&s, false)
+                    self.background_status(&s, false)
                 }
                 Event::Error(e) => {
                     self.record_activity(&e, true);
-                    self.set_status(&e, true)
+                    self.background_status(&e, true)
                 }
                 Event::Folders => {
                     self.folder_state.dirty.set(true);

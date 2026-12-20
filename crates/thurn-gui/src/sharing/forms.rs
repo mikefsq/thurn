@@ -16,15 +16,15 @@ pub(crate) struct Form {
 impl Form {
     pub fn new(initial: &Settings) -> Self {
         let grid = gtk::Grid::builder()
-            .row_spacing(10)
+            .row_spacing(8)
             .column_spacing(12)
-            .margin_start(18)
-            .margin_end(18)
-            .margin_top(18)
-            .margin_bottom(18)
+            .margin_start(16)
+            .margin_end(16)
+            .margin_top(16)
+            .margin_bottom(16)
             .build();
         let add = |row, title: &str, w: &gtk::Widget| {
-            let label = gtk::Label::builder().label(title).xalign(1.0).build();
+            let label = crate::adaptive::caption(title, w);
             grid.attach(&label, 0, row, 1, 1);
             grid.attach(w, 1, row, 1, 1);
         };

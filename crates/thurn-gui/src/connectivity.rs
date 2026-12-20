@@ -179,6 +179,9 @@ impl Refresh {
         self.running.set(true);
         true
     }
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.due.get().map(|due| due.saturating_duration_since(std::time::Instant::now()))
+    }
     pub fn finish(&self, retry: bool) {
         self.running.set(false);
         if self.due.get().is_some() {

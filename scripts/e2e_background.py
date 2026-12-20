@@ -472,6 +472,11 @@ def gtk_tests(home, address, profile, cli):
         "settings::loopback_sign_in_error_and_no_answer",
         "context_menus_enable_expected_actions",
         "registered_actions_match_the_menu_contract",
+        "settings::notification_privacy_settings",
+        "tools::diagnostics::activity_and_diagnostics",
+        "adaptive::responsive_window_matrix",
+        "ui::keyboard_mail_navigation",
+        "tools::tests::review_signing_identity_before_saving",
         "layout::mail_layouts_keep_selection_and_search",
         "layout::account_colors_follow_messages",
         "layout::reset_columns_keeps_mail_context",
@@ -522,6 +527,10 @@ def gtk_tests(home, address, profile, cli):
         assert f"{case}: test" in available, case
         with tempfile.TemporaryDirectory(dir=home) as profile:
             env = gtk_env(profile, address)
+            if case == "adaptive::responsive_window_matrix":
+                keys = Path(home) / "layout-gnupg"
+                keys.mkdir(mode=0o700)
+                env["GNUPGHOME"] = str(keys)
             if case.startswith(("live::tests::junk_", "live::tests::training_", "live::tests::not_spam_")):
                 env["PATH"] = profile + os.pathsep + env["PATH"]
             if case.endswith("editor_and_closed_jobs_release_widgets"):

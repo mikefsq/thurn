@@ -32,6 +32,29 @@ fn relocate(order: &mut Vec<String>, source: &str, target: &str, after: bool) ->
     true
 }
 
+// Skip expanded children and the pinned unified and saved-search roots.
+fn adjacent_account(selection: &gtk::SingleSelection, down: bool) -> Option<Destination> {
+    let account = |pos| {
+        let node = node_of(&selection.item(pos)?)?;
+        if node.depth != 0 {
+            return None;
+        }
+        node.key.first().filter(|s| !s.is_empty()).cloned()
+    };
+    let pos = selection.selected();
+    let source = account(pos)?;
+    let target = if down {
+        (pos + 1..selection.n_items()).find_map(account)
+    } else {
+        (0..pos).rev().find_map(account)
+    }?;
+    Some(Destination::Account {
+        source,
+        target,
+        after: down,
+    })
+}
+
 impl FolderPane {
     pub fn move_account(&self, source: &str, target: &str, after: bool) -> bool {
         let mut order: Vec<_> = self
@@ -58,6 +81,32 @@ impl FolderPane {
     // Use a local gesture so account and search names never become drag payloads for
     // other apps or for the message filing targets on these same rows.
     pub(crate) fn enable_sidebar_drag(&self, on_move: impl Fn(Destination) + 'static) {
+        let on_move = Rc::new(on_move);
+        let via_keys = on_move.clone();
+        let selection = self.selection.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.set_name(Some("reorder-account"));
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(move |controller, key, _, state| {
+            use gtk::gdk::{Key, ModifierType};
+            if state & gtk::accelerator_get_default_mod_mask() != ModifierType::ALT_MASK
+                || !matches!(key, Key::Up | Key::Down)
+            {
+                return glib::Propagation::Proceed;
+            }
+            let down = key == Key::Down;
+            let Some(dest) = adjacent_account(&selection, down) else {
+                return glib::Propagation::Proceed;
+            };
+            via_keys(dest);
+            if let Some(view) = controller.widget().and_downcast::<gtk::ListView>()
+                && selection.selected() != gtk::INVALID_LIST_POSITION
+            {
+                view.scroll_to(selection.selected(), gtk::ListScrollFlags::FOCUS, None);
+            }
+            glib::Propagation::Stop
+        });
+        self.view.add_controller(keys);
         let gesture = gtk::GestureDrag::new();
         gesture.set_name(Some("sidebar-drag"));
         gesture.set_propagation_phase(gtk::PropagationPhase::Capture);

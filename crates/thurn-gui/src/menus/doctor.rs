@@ -11,21 +11,25 @@ impl Gui {
         start.add_css_class("suggested-action");
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.append(&status);
+        let report = Rc::new(RefCell::new(crate::tools::DoctorReport::default()));
+        bar.append(&crate::tools::copy_button(self, Some(report.clone())));
         bar.append(&start);
         let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
         margins(&b, 10);
         b.append(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).build());
         b.append(&bar);
         window.set_child(Some(&b));
-        type Line = (gtk::Label, gtk::Label, gtk::Label);
+        type Line = (gtk::Label, gtk::Label, gtk::Label, Option<gtk::Button>);
         let lines: Rc<RefCell<Vec<Line>>> = Default::default();
         let fill = {
+            let report = report.clone();
             let (list, lines, status, w) = (list.clone(), lines.clone(), status.clone(), Rc::downgrade(self));
             move || {
                 let Some(g) = w.upgrade() else { return Vec::new() };
                 list.remove_all();
                 let cfg = g.cfg();
                 let plan = thurn_core::accounts::full_doctor_plan(&cfg, &g.paths);
+                report.borrow_mut().reset(&plan);
                 let mut v = vec![];
                 for step in &plan {
                     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -48,9 +52,19 @@ impl Gui {
                     edit.connect_clicked(move |_| {
                         if let Some(g) = weak.upgrade() { settings::Settings::edit_connection(&g, key.clone(), storage); }
                     });
+                    let sign_in = step.sign_in_account().map(|key| {
+                        let b = gtk::Button::builder().label("Sign In…").visible(false).valign(gtk::Align::Start).build();
+                        b.set_tooltip_text(Some(&format!("Sign in as {}", cfg.account_label(key))));
+                        let (weak, key) = (Rc::downgrade(&g), key.to_owned());
+                        b.connect_clicked(move |_| {
+                            if let Some(g) = weak.upgrade() { settings::Settings::sign_in_connection(&g, key.clone()); }
+                        });
+                        row.append(&b);
+                        b
+                    });
                     row.append(&edit);
                     list.append(&row);
-                    v.push((mark, what, detail));
+                    v.push((mark, what, detail, sign_in));
                 }
                 *lines.borrow_mut() = v;
                 status.set_text(&if plan.is_empty() { "no accounts to check".to_string() } else { format!("{} checks ready", plan.len()) });
@@ -74,6 +88,7 @@ impl Gui {
             start2.set_label("Checking…");
             let paths = g.paths.clone();
             let (start3, status3, lines3) = (start2.clone(), status.clone(), lines.clone());
+            let report = report.clone();
             let alive = window_weak.clone();
             let label = status3.clone();
             crate::jobs::run_streaming("doctor", 8, move |tx| {
@@ -90,7 +105,7 @@ impl Gui {
                 if !alive.upgrade().is_some_and(|w| w.is_visible()) { return false; }
                 match ev {
                     Ev::Start(i) => {
-                        if let Some((mark, _, detail)) = lines3.borrow().get(i) {
+                        if let Some((mark, _, detail, _)) = lines3.borrow().get(i) {
                             mark.set_label("…");
                             detail.set_text("connecting…");
                             detail.remove_css_class("error");
@@ -98,7 +113,8 @@ impl Gui {
                         status3.set_text(&format!("checking {} of {}…", i + 1, lines3.borrow().len()));
                     }
                     Ev::Done(i, c, skipped) => {
-                        if let Some((mark, what, detail)) = lines3.borrow().get(i) {
+                        report.borrow_mut().finish(i, &c, skipped);
+                        if let Some((mark, what, detail, sign_in)) = lines3.borrow().get(i) {
                             if skipped {
                                 mark.set_label("–");
                                 detail.set_text(&format!("Skipped · {}", c.result.unwrap_or_default()));
@@ -112,6 +128,7 @@ impl Gui {
                             match &c.result {
                                 Ok(t) => detail.set_text(t),
                                 Err(e) => {
+                                    if let Some(b) = sign_in { b.set_visible(crate::tools::diagnostics_auth_error(e)); }
                                     detail.set_text(e);
                                     detail.remove_css_class("dim");
                                 }

@@ -69,7 +69,7 @@ fn list(v: &[Addr]) -> String {
 }
 
 fn labelled(grid: &gtk::Grid, row: i32, label: &str, w: &impl IsA<gtk::Widget>) -> gtk::Label {
-    let l = gtk::Label::builder().label(label).xalign(1.0).css_classes(["dim"]).build();
+    let l = crate::adaptive::caption(label, w);
     grid.attach(&l, 0, row, 1, 1);
     grid.attach(w, 1, row, 1, 1);
     l
@@ -183,7 +183,7 @@ impl Compose {
         let headers = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let to_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         to_row.append(&to);
-        let grid = gtk::Grid::builder().row_spacing(4).column_spacing(8).margin_start(10).margin_end(10).margin_top(8).margin_bottom(6).build();
+        let grid = gtk::Grid::builder().row_spacing(6).column_spacing(12).margin_start(12).margin_end(12).margin_top(8).margin_bottom(8).build();
         labelled(&grid, 0, "From", &from_row);
         labelled(&grid, 1, "To", &to_row);
         for (row, name, field) in [(2, "Cc", &cc), (3, "Bcc", &bcc), (4, "Reply-To", &reply_to)] {
@@ -230,15 +230,7 @@ impl Compose {
             Some(r) => (Some(r.original), r.quote),
             None => (None, None),
         };
-        let title = match (kind, &original) {
-            (Some(ReplyKind::All), _) => "Reply All",
-            (Some(ReplyKind::List), _) => "Reply to List",
-            (Some(ReplyKind::Sender), _) => "Reply",
-            (None, Some(_)) => "Forward",
-            (None, None) if draft.replaces.is_some() => "Edit Draft",
-            (None, None) => "New Message",
-        };
-        let window = gtk::Window::builder().title(format!("{title} — thurn")).default_width(900).default_height(720).build();
+        let window = gtk::Window::builder().default_width(900).default_height(720).build();
         // Keep the application alive while a compose window remains open.
         window.set_application(gui.window.application().as_ref());
 
@@ -335,6 +327,7 @@ impl Compose {
                 if let Some(c) = w.upgrade() { action(&c); }
             });
         }
+        c.update_window_title();
         c.update_schedule_buttons();
         if let Some(at) = c.draft.borrow().send_at {
             c.say(&format!("Scheduled for {}", fmt_when(at)), false);
@@ -666,6 +659,7 @@ impl Compose {
         d.account = acct.clone();
         d.from = addr.clone();
         drop(d);
+        self.update_window_title();
         self.richen_signature();
         self.apply_sender_security();
     }
@@ -750,6 +744,18 @@ impl Compose {
         self.update_security_visibility();
     }
 
+    pub(crate) fn update_window_title(&self) {
+        let title = match (self.kind.get(), &self.original) {
+            (Some(ReplyKind::All), _) => "Reply All",
+            (Some(ReplyKind::List), _) => "Reply to List",
+            (Some(ReplyKind::Sender), _) => "Reply",
+            (None, Some(_)) => "Forward",
+            (None, None) if self.draft.borrow().replaces.is_some() => "Edit Draft",
+            (None, None) => "New Message",
+        };
+        self.window.set_title(Some(&format!("{title} — {} — thurn", self.draft_account())));
+    }
+
     fn draft_account(&self) -> String {
         let d = self.draft.borrow();
         self.gui.upgrade().map_or_else(|| d.account.clone(), |g| g.account_label(&d.account))
@@ -803,7 +809,7 @@ impl Compose {
                 }
                 self.kind.set(Some(other));
                 self.update_toggle();
-                self.window.set_title(Some(if other == ReplyKind::All { "Reply All — thurn" } else { "Reply — thurn" }));
+                self.update_window_title();
             }
             Err(e) => self.say(&format!("{e:#}"), true),
         }
@@ -1540,6 +1546,7 @@ fn compose_controls_preserve_edits() -> anyhow::Result<()> {
     let draft = Draft::reply(&g.cfg(), "first", None, raw, ReplyKind::All)?;
     let original = OriginalMessage { account: "first".into(), folder_role: None, raw: raw.to_vec() };
     let c = Compose::open(&g, draft, Some(quote::Response { original, quote: None }), Some(ReplyKind::All));
+    assert_eq!(c.window.title().as_deref(), Some("Reply All — first — thurn"));
     assert!(c.audience.get_visible() && c.audience.text().contains("2 recipients"));
     c.to.set_text("edit@example.org");
     assert!(c.audience.text().contains("changed"));
@@ -1550,6 +1557,7 @@ fn compose_controls_preserve_edits() -> anyhow::Result<()> {
     c.toggle_reply_all();
     click_dialog("Replace Recipients");
     wait(|| c.kind.get() == Some(ReplyKind::Sender));
+    assert_eq!(c.window.title().as_deref(), Some("Reply — first — thurn"));
     assert_eq!(c.bcc.text(), "private@example.org");
     assert!(c.to.text().contains("sender@example.org") && c.cc.text().is_empty());
     let buf = c.editor.view.buffer();

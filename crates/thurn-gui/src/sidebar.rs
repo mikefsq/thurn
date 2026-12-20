@@ -43,12 +43,14 @@ pub(super) struct Sidebar {
 }
 
 fn icon(name: &str, tip: &str) -> gtk::Button {
-    gtk::Button::builder()
+    let button = gtk::Button::builder()
         .icon_name(name)
         .tooltip_text(tip)
         .css_classes(["flat"])
         .focus_on_click(false)
-        .build()
+        .build();
+    button.update_property(&[gtk::accessible::Property::Label(tip)]);
+    button
 }
 
 fn note(text: &str) -> gtk::Label {
@@ -169,6 +171,9 @@ impl Sidebar {
         self.active.set(None);
         self.cancel();
         self.panel.set_visible(false);
+        for b in self.buttons.iter().chain(&self.tabs) {
+            b.update_state(&[gtk::accessible::State::Expanded(Some(false))]);
+        }
         for b in &self.buttons {
             b.remove_css_class("suggested-action");
         }
@@ -294,6 +299,7 @@ impl Gui {
                 s.title.set_text(title);
             }
             for b in s.buttons.get(i).into_iter().chain([&s.tabs[i]]) {
+                b.update_state(&[gtk::accessible::State::Expanded(Some(kind == tab))]);
                 if kind == tab {
                     b.add_css_class("suggested-action");
                 } else {

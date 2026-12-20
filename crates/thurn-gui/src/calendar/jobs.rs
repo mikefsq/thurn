@@ -120,17 +120,11 @@ impl Gui {
             crate::jobs::run("calendar-sync", move || {
                 let mut out = vec![];
                 let mut retry = false;
+                let mut batch = crate::tools::PimBatch::default();
                 for a in cal::accounts(&cfg) {
                     if !network.online() { retry = true; break; }
-                    match thurn_core::send::block_on(network.read(cal::sync(&a, &paths))) {
-                        Ok(sync) if sync.pending_pages > 0 || sync.changes > 0 => {
-                            retry |= sync.pending_pages > 0;
-                            out.push((format!("{}: calendar: {sync}", a.label()), false));
-                        }
-                        Ok(_) => {}
-                        Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
-                        Err(e) => out.push((format!("{}: calendar: {e:#}", a.label()), true)),
-                    }
+                    let result = thurn_core::send::block_on(network.read(cal::sync(&a, &paths)));
+                    retry |= batch.add(a.name, result);
                 }
                 if network.online() && let Ok(now) = Config::load(&paths.config_file)
                     && !now.subscriptions.is_empty()
@@ -153,15 +147,16 @@ impl Gui {
                     }
                     elsewhere = invite::answered_elsewhere(&now, &paths).unwrap_or_default();
                 }
-                Ok((out, elsewhere, retry))
+                Ok((out, elsewhere, retry, batch))
             }, move |result| {
                 let Some(g) = w.upgrade() else { return };
-                let (lines, elsewhere, retry) = result.unwrap_or_else(|e| (vec![(e, true)], vec![], false));
+                let (mut lines, elsewhere, retry, batch) = result.unwrap_or_else(|e| (vec![(e, true)], vec![], false, Default::default()));
                 g.calendar_sync.finish(retry);
                 if retry && check_invites { g.invite_check_due.set(true); }
                 for (l, err) in &lines {
                     g.record_activity(l, *err);
                 }
+                batch.finish(&g, crate::tools::Service::Calendar, &mut lines);
                 let win = g.windows.calendar.borrow().clone();
                 if let Some(win) = win {
                     win.reload();

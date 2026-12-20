@@ -39,10 +39,14 @@ pub(super) async fn run_syncer(
     ctx.send(Event::Folders);
     link.recover_moves(ctx, &mut store).await?;
     push_local(ctx, &mut link, &mut store).await?;
+    // An intentionally unsubscribed folder makes the archive inventory incomplete,
+    // but it isn't a failed mail check.
+    let mut checked_all = true;
     for (id, name) in &folders {
-        complete &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
+        checked_all &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
     }
-    store.record_inventory(&ctx.acct, complete, folders.iter().map(|(id, _)| *id))?;
+    store.record_inventory(&ctx.acct, complete && checked_all, folders.iter().map(|(id, _)| *id))?;
+    if folders.is_empty() && !once { ctx.checked("up to date"); }
     // The cursor bounds each pass even if a requested UID has just been expunged.
     let mut backfill: VecDeque<_> = folders.iter().cloned().map(|(id, name)| (id, name, i64::MAX)).collect();
     let mut next_poll = Instant::now() + ctx.acct.sync.poll_interval;
@@ -71,18 +75,20 @@ pub(super) async fn run_syncer(
         if full {
             (folders, complete) = list_folders(&mut link, &mut store, &ctx.acct).await?;
             ctx.send(Event::Folders);
+            checked_all = true;
             for (id, name) in &folders {
-                complete &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
+                checked_all &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, true).await?;
                 if !backfill.iter().any(|(i, _, _)| i == id) {
                     backfill.push_back((*id, name.clone(), i64::MAX));
                 }
             }
-            store.record_inventory(&ctx.acct, complete, folders.iter().map(|(id, _)| *id))?;
+            store.record_inventory(&ctx.acct, complete && checked_all, folders.iter().map(|(id, _)| *id))?;
+            if folders.is_empty() && !once { ctx.checked("up to date"); }
             next_poll = Instant::now() + ctx.acct.sync.poll_interval;
         } else {
             for name in wanted.into_iter().filter_map(|k| if let Kick::Folder(n) = k { Some(n) } else { None }) {
                 if let Some((id, name)) = folders.iter().find(|(_, n)| *n == name) {
-                    sync_folder_isolated(ctx, &mut link, &mut store, *id, name, false).await?;
+                    checked_all &= sync_folder_isolated(ctx, &mut link, &mut store, *id, name, false).await?;
                     if !backfill.iter().any(|(i, _, _)| i == id) {
                         backfill.push_front((*id, name.clone(), i64::MAX));
                     }
@@ -108,7 +114,7 @@ pub(super) async fn run_syncer(
             } else if next > 0 {
                 backfill.push_back((id, name, next));
             } else if backfill.is_empty() && !once {
-                ctx.status("up to date");
+                if checked_all { ctx.checked("up to date"); } else { ctx.status("Some folders could not be checked"); }
             }
             continue;
         }

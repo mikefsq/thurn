@@ -1397,26 +1397,24 @@ impl Gui {
         let paths = self.paths.clone();
         let weak = Rc::downgrade(self);
         crate::jobs::run("contact-sync", move || {
-            let mut lines = Vec::new();
+            let mut batch = crate::tools::PimBatch::default();
             let mut retry = false;
             for a in accounts {
                 if !network.online() { retry = true; break; }
-                match thurn_core::send::block_on(network.read(ab::sync(&a, &paths))) {
-                    Ok(sync) if sync.pending_pages > 0 || sync.changes > 0 => {
-                        retry |= sync.pending_pages > 0;
-                        lines.push((format!("{}: address book: {sync}", a.label()), false));
-                    }
-                    Ok(_) => {}
-                    Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
-                    Err(e) => lines.push((format!("{}: address book: {e:#}", a.label()), true)),
-                }
+                let result = thurn_core::send::block_on(network.read(ab::sync(&a, &paths)));
+                retry |= batch.add(a.name, result);
             }
-            Ok((lines, retry))
+            Ok((batch, retry))
         }, move |result| {
             let Some(g) = weak.upgrade() else { return };
-            let (lines, retry) = result.unwrap_or_else(|e| (vec![(e, true)], false));
+            let mut lines = vec![];
+            let (batch, retry) = result.unwrap_or_else(|e| {
+                g.record_activity(&e, true);
+                lines.push((e, true));
+                (Default::default(), false)
+            });
             g.contact_sync.finish(retry);
-            for (line, error) in &lines { g.record_activity(line, *error); }
+            batch.finish(&g, crate::tools::Service::Contacts, &mut lines);
             if let Some(book) = g.windows.address_book.borrow().as_ref() {
                 book.reload();
                 book.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));

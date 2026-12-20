@@ -104,7 +104,9 @@ pub struct ContactForm {
 }
 
 fn entry(placeholder: &str) -> gtk::Entry {
-    gtk::Entry::builder().placeholder_text(placeholder).tooltip_text(placeholder).hexpand(true).build()
+    let entry = gtk::Entry::builder().placeholder_text(placeholder).tooltip_text(placeholder).hexpand(true).build();
+    entry.update_property(&[gtk::accessible::Property::Label(placeholder)]);
+    entry
 }
 
 fn heading(text: &str) -> gtk::Label {
@@ -114,6 +116,7 @@ fn heading(text: &str) -> gtk::Label {
 fn icon_button(icon: &str, tip: &str) -> gtk::Button {
     let b = gtk::Button::from_icon_name(icon);
     b.set_tooltip_text(Some(tip));
+    b.update_property(&[gtk::accessible::Property::Label(tip)]);
     b.add_css_class("flat");
     b
 }
@@ -155,7 +158,7 @@ impl ContactForm {
         top.append(&photo_col);
         let (col, select) = (photo_col.clone(), choose.clone());
         offer(&menu, "Photo", &photo_col, move || { col.set_visible(true); select.emit_clicked(); });
-        let names = gtk::Grid::builder().row_spacing(4).column_spacing(6).hexpand(true).build();
+        let names = gtk::Grid::builder().row_spacing(6).column_spacing(12).hexpand(true).build();
         let parts = [entry("Prefix"), entry("First"), entry("Middle"), entry("Last"), entry("Suffix")];
         for p in [&parts[0], &parts[2], &parts[4]] {
             p.set_width_chars(6);
@@ -184,7 +187,7 @@ impl ContactForm {
         let maiden = entry("Maiden name");
         let phonetic_first = entry("Phonetic first name");
         let phonetic_last = entry("Phonetic last name");
-        let mg = gtk::Grid::builder().row_spacing(4).column_spacing(6).margin_top(4).build();
+        let mg = gtk::Grid::builder().row_spacing(6).column_spacing(12).margin_top(4).build();
         mg.attach(&nickname, 0, 0, 1, 1);
         mg.attach(&maiden, 1, 0, 1, 1);
         mg.attach(&phonetic_first, 0, 1, 1, 1);

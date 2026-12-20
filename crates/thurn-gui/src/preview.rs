@@ -589,20 +589,26 @@ impl Preview {
         let find_bar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         find_bar.add_css_class("find-bar");
         find_bar.set_visible(false);
-        let find_entry = gtk::SearchEntry::builder().placeholder_text("Find in this message").width_chars(30).build();
+        let find_entry = gtk::SearchEntry::builder().placeholder_text("Find in this message").width_chars(8).hexpand(true).build();
+        find_entry.update_property(&[gtk::accessible::Property::Label("Find in this message")]);
         let find_prev = gtk::Button::from_icon_name("go-up-symbolic");
         find_prev.set_tooltip_text(Some("Previous (Shift+Enter)"));
         let find_next = gtk::Button::from_icon_name("go-down-symbolic");
         find_next.set_tooltip_text(Some("Next (Enter)"));
-        let find_note = gtk::Label::builder().css_classes(["dim"]).hexpand(true).xalign(0.0).build();
+        let find_note = gtk::Label::builder().css_classes(["dim"]).ellipsize(gtk::pango::EllipsizeMode::End).xalign(0.0).build();
         let find_close = gtk::Button::from_icon_name("window-close-symbolic");
         find_close.add_css_class("flat");
+        for (button, name) in [(&find_prev, "Previous match"), (&find_next, "Next match"), (&find_close, "Close Find")] {
+            button.update_property(&[gtk::accessible::Property::Label(name)]);
+        }
         find_close.set_tooltip_text(Some("Close (Escape)"));
         for w in [find_entry.upcast_ref::<gtk::Widget>(), find_prev.upcast_ref(), find_next.upcast_ref(), find_note.upcast_ref(), find_close.upcast_ref()] {
             find_bar.append(w);
         }
-        let fb = find_bar.clone();
-        find_close.connect_clicked(move |_| fb.set_visible(false));
+        let fb = find_bar.downgrade();
+        find_close.connect_clicked(move |_| {
+            if let Some(bar) = fb.upgrade() { bar.set_visible(false); }
+        });
 
         // The split pane can be shorter than the combined headers and controls.
         // Give those rows their measured height and scroll the preview when necessary.

@@ -108,9 +108,12 @@ const SHORTCUT: gdk::ModifierType = gdk::ModifierType::CONTROL_MASK;
 const CSS: &str = r#"
 /* Breeze uses padding to offset negative margins on the title-bar buttons. */
 :not(windowcontrols) > button, entry, togglebutton { border-radius: 2px; min-height: 24px; padding: 1px 8px; }
-text > placeholder { font-style: italic; opacity: 0.65; }
+text > placeholder { font-style: italic; opacity: 0.8; }
 .toolbar { padding: 3px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }
-.toolbar button { padding: 1px 6px; }
+.toolbar button { padding: 2px 6px; }
+.toolbar button.suggested-action { font-weight: bold; padding: 2px 10px; }
+button:focus-visible, checkbutton:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+button:disabled, checkbutton:disabled { color: mix(@theme_bg_color, @theme_fg_color, 0.55); }
 .searchbar { padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, 0.12); }
 .folders { padding-top: 5px; }
 .folders row { min-height: 0; padding: 4px 6px; }
@@ -141,17 +144,18 @@ columnview.messages button.message-flag:not(.marked):focus-visible { opacity: 0.
 columnview.messages .priority-high { color: #ef5350; font-weight: bold; }
 columnview.messages row:selected .priority-high { color: inherit; }
 .unread { font-weight: bold; }
-.dim { opacity: 0.6; }
+.dim, .dim-label { opacity: 0.8; }
+row:selected .dim, row:selected .dim-label, .folders row:selected .count { opacity: 1; color: inherit; }
 .thread-arrow { -gtk-icon-size: 1.15em; min-width: 1.4em; }
 .monospace { font-family: monospace; }
-.warn { color: @warning_color; }
-.bad, columnview.flags-hidden .flagged { color: @error_color; }
-.newsender { color: @theme_selected_bg_color; }
+.warn { color: mix(@warning_color, @theme_fg_color, 0.55); }
+.bad, columnview.flags-hidden .flagged { color: mix(@error_color, @theme_fg_color, 0.4); }
+.newsender { color: mix(@theme_selected_bg_color, @theme_fg_color, 0.4); }
 row:selected .newsender, row:selected .warn, row:selected .bad, columnview.flags-hidden row:selected .flagged { color: inherit; }
 .msg-header { padding: 8px 12px 6px 12px; }
 .msg-header .sender, .links .link-host { font-weight: bold; }
 .msg-header .subject { font-size: 1.3em; font-weight: bold; margin-top: 4px; }
-.verified { color: @success_color; }
+.verified { color: mix(@success_color, @theme_fg_color, 0.4); }
 .banner { padding: 3px 12px; }
 .banner.notice { background: alpha(currentColor, 0.06); }
 .banner.good { background: alpha(@success_color, 0.18); }
@@ -159,7 +163,7 @@ row:selected .newsender, row:selected .warn, row:selected .bad, columnview.flags
 .banner.bad { background: alpha(@error_color, 0.30); color: inherit; }
 .invite-bar { padding: 6px 12px; background: alpha(#3b82f6, 0.14); border-top: 1px solid alpha(#3b82f6, 0.35); }
 .msg-tools { padding: 3px 12px; border-top: 1px solid alpha(currentColor, 0.12); border-bottom: 1px solid alpha(currentColor, 0.12); }
-menubutton.warn > button { color: @warning_color; }
+menubutton.warn > button { color: mix(@warning_color, @theme_fg_color, 0.55); }
 .attach-bar { padding: 3px 12px; border-bottom: 1px solid alpha(currentColor, 0.12); }
 .attachments { padding: 4px 0; }
 .attachment { padding: 3px 8px; border: 1px solid alpha(currentColor, 0.2); }
@@ -197,7 +201,7 @@ columnview.messages > header > button:not(:first-child), .column-grip {
     background-image: linear-gradient(#0a84ff, #0a84ff);
     background-size: 3px 55%;
 }
-.statusbar.error { color: @error_color; }
+.statusbar.error { color: mix(@error_color, @theme_fg_color, 0.4); }
 .links { padding: 8px; }
 .conversation { padding: 6px 12px 12px 12px; border-top: 1px solid alpha(currentColor, 0.15); }
 .conv-title { font-weight: bold; opacity: 0.8; margin: 4px 0; }
@@ -314,6 +318,7 @@ struct Gui {
     pub(crate) menu_state: menus::State,
     /// Time the status display independently of the activity history.
     status_at: Cell<Instant>,
+    foreground_status: Cell<bool>,
     /// the message pane's measured background color (Clean is drawn on it)
     #[cfg(feature = "blitz")]
     pane_bg: Cell<Option<gdk::RGBA>>,
@@ -351,6 +356,17 @@ impl Gui {
     }
 
     fn set_status(&self, text: &str, error: bool) {
+        self.foreground_status.set(true);
+        self.display_status(text, error);
+    }
+
+    fn background_status(&self, text: &str, error: bool) {
+        if !self.status.text().is_empty() && (self.foreground_status.get() || self.status.has_css_class("error")) { return; }
+        self.foreground_status.set(false);
+        self.display_status(text, error);
+    }
+
+    fn display_status(&self, text: &str, error: bool) {
         dialogs::show_status(&self.status, text, error);
         self.status_at.set(Instant::now());
         self.wake_at(self.status_at.get() + Duration::from_secs(if error { 15 } else { 5 }));
@@ -455,7 +471,7 @@ fn registered_actions_match_the_menu_contract() -> anyhow::Result<()> {
         "about accounts-export accounts-import activity add-sender address-book apply-rules archive",
         "block browser cal-export cal-import calendar calendar-activity col-account col-account-color col-attach",
         "col-date col-flag col-from col-mailbox col-priority col-size col-status col-tags col-to",
-        "compose copy default-body-view delete doctor edit-copy edit-cut edit-new edit-paste",
+        "compose copy copy-diagnostics default-body-view delete doctor edit-copy edit-cut edit-new edit-paste",
         "edit-redo edit-select-all edit-undo empty-junk empty-trash export-pdf find find-message",
         "find-next find-prev flag-color folder-delete folder-new folder-next folder-pane folder-prev",
         "folder-read folder-rename folders-collapse folders-expand forward forward-attached from-template go-back go-folder",

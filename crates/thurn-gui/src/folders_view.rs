@@ -146,15 +146,12 @@ impl Gui {
         let since = jiff::Timestamp::now().as_second() - 86_400;
         let Ok(new) = self.store.new_inbox_mail(upto, max, since, self.launched, &self.synced_inboxes) else { return };
         self.notified_upto.set(max);
-        let Some((id, sender, subject)) = new.first() else { return };
+        // Re-read preferences after the debounce, including changes made while the timer ran.
+        let cfg = self.cfg();
+        if !cfg.view.notify { return; }
+        let Some((id, _, _)) = new.first() else { return };
         let Some(app) = self.window.application() else { return };
-        let (title, body) = if new.len() == 1 {
-            (format!("New mail from {sender}"), subject.to_string())
-        } else {
-            let count = if new.len() == 51 { "More than 50".into() } else { new.len().to_string() };
-            let names: Vec<&str> = new.iter().take(4).map(|(_, s, _)| s.as_str()).collect();
-            (format!("{count} new messages"), format!("From {}{}", names.join(", "), if new.len() > 4 { ", …" } else { "" }))
-        };
+        let (title, body) = mail_alert(&new, cfg.view.private_notifications);
         notify(&app, &format!("mail-{id}"), &title, &body, Some(*id));
     }
 
@@ -197,4 +194,26 @@ impl Gui {
         let label = self.account_label(&f.account);
         if f.special.as_deref() == Some("inbox") { label } else { format!("{label}/{}", f.name) }
     }
+}
+
+fn mail_alert(new: &[(i64, String, String)], private: bool) -> (String, String) {
+    if let [(_, sender, subject)] = new {
+        return if private { ("New mail".into(), String::new()) }
+            else { (format!("New mail from {sender}"), subject.clone()) };
+    }
+    let count = if new.len() == 51 { "More than 50".into() } else { new.len().to_string() };
+    let body = if private { String::new() } else {
+        let names: Vec<_> = new.iter().take(4).map(|(_, s, _)| s.as_str()).collect();
+        format!("From {}{}", names.join(", "), if new.len() > 4 { ", …" } else { "" })
+    };
+    (format!("{count} new messages"), body)
+}
+
+#[test]
+fn private_mail_notifications_hide_details_including_digests() {
+    let batch = vec![(1, "Sender".to_owned(), "Subject".to_owned()); 51];
+    assert_eq!(mail_alert(&batch[..1], false), ("New mail from Sender".into(), "Subject".into()));
+    assert_eq!(mail_alert(&batch[..1], true), ("New mail".into(), String::new()));
+    assert_eq!(mail_alert(&batch[..2], true), ("2 new messages".into(), String::new()));
+    assert_eq!(mail_alert(&batch, true), ("More than 50 new messages".into(), String::new()));
 }

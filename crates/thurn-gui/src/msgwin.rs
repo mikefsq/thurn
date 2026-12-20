@@ -44,8 +44,14 @@ impl MessageWindow {
         });
     }
 
+    pub(crate) fn update_window_title(&self, gui: &Gui) {
+        let subject = if self.row.subject.trim().is_empty() { "(No subject)" } else { &self.row.subject };
+        let title = gui.account_of(self.row.folder_id).map_or_else(|| subject.to_string(), |id| format!("{subject} — {}", gui.account_label(&id)));
+        self.window.set_title(Some(&title));
+    }
+
     fn open_with(gui: &Rc<Gui>, row: Row, conversation: bool, follow_selection: bool) -> Rc<Self> {
-        let window = gtk::Window::builder().title(&row.subject).default_width(900).default_height(800).build();
+        let window = gtk::Window::builder().default_width(900).default_height(800).build();
         window.set_application(gui.window.application().as_ref());
         let preview = preview::Preview::standalone();
         #[cfg(feature = "blitz")]
@@ -84,6 +90,7 @@ impl MessageWindow {
             original: Cell::new(gui.default_view().choice().1),
             conversation,
         });
+        w.update_window_title(gui);
         w.install_actions(gui);
         if w.row.id >= 0 {
             // With no reading pane, explicit activation is the first time

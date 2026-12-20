@@ -217,6 +217,9 @@ impl Gui {
                 w.pane().html.configure(&cfg.view);
             }
         }
+        if old.view.reading_width != cfg.view.reading_width {
+            self.fit_text_readers();
+        }
         if old.view.smooth_scrolling != cfg.view.smooth_scrolling {
             self.set_smooth_scrolling(cfg.view.smooth_scrolling);
         }
@@ -242,6 +245,10 @@ impl Gui {
             self.preview.refresh_account(&cfg);
             for w in self.windows.messages.borrow().iter().filter_map(std::rc::Weak::upgrade) {
                 w.pane().p.refresh_account(&cfg);
+                w.update_window_title(self);
+            }
+            for composer in self.send_queue.composers.borrow().iter() {
+                composer.update_window_title();
             }
             menus::refresh_accounts(self);
             if mailbox_set {
@@ -660,6 +667,7 @@ password="unused"
         cfg.accounts[0].display_name = Some("Work & Travel".into());
         g.refresh_settings(cfg, false);
         assert_eq!(separate.text(), "Work & Travel");
+        assert!(w.window.title().unwrap().ends_with(" — Work & Travel"));
         assert_eq!(g.preview.account.text(), "second");
         w.window.close();
         wait(|| g.rows.load.borrow().is_none());

@@ -112,6 +112,9 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         ("win.go-forward", &["<Alt>Right"], "Forward"),
         ("win.folder-prev", &["<Control>bracketleft"], "Previous folder"),
         ("win.folder-next", &["<Control>bracketright"], "Next folder"),
+        ("", &["Shift+F10"], "Open folder or message menu"),
+        ("", &["Alt+↑ / Alt+↓"], "Move selected account up / down"),
+        ("", &["F8"], "Focus pane divider"),
         ("", &["N / P"], "Next / previous unread"),
         ("", &["F / B or ] / ["], "Next / previous message"),
     ]),
@@ -188,6 +191,15 @@ fn every_menu_action_is_registered() -> anyhow::Result<()> {
             assert!(crate::local_pim_test::find(&help, &|l: &gtk::Label| l.text().to_uppercase().contains("⌘N")).is_some());
         }
     }
+    let search = crate::local_pim_test::find(&help, &|_: &gtk::SearchEntry| true).unwrap();
+    let visible = |s: &str| crate::local_pim_test::find(&help, &|l: &gtk::Label| l.text() == s).unwrap().get_visible();
+    search.set_text("REPLY all");
+    crate::live::tests::wait(|| !visible("New message"));
+    assert!(visible("Reply all"));
+    search.set_text("no-match-here");
+    crate::live::tests::wait(|| visible("No matching shortcuts"));
+    search.set_text("");
+    crate::live::tests::wait(|| visible("New message"));
     help.downcast::<gtk::Window>().unwrap().close();
     Ok(())
 }

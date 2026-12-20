@@ -5,9 +5,14 @@ pub(super) fn shortcuts_window(parent: &gtk::ApplicationWindow) {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
     margins(&b, 14);
     let grid = gtk::Grid::builder().row_spacing(3).column_spacing(18).build();
+    let search = gtk::SearchEntry::builder().placeholder_text("Search shortcuts by action or key").build();
+    b.append(&search);
+    let mut groups = vec![];
     let mut row = 0;
     for (title, keys) in SHORTCUTS {
-        grid.attach(&gtk::Label::builder().label(*title).xalign(0.0).css_classes(["heading"]).margin_top(if row == 0 { 0 } else { 10 }).build(), 0, row, 2, 1);
+        let heading = gtk::Label::builder().label(*title).xalign(0.0).css_classes(["heading"]).margin_top(if row == 0 { 0 } else { 10 }).build();
+        grid.attach(&heading, 0, row, 2, 1);
+        let mut lines = vec![];
         row += 1;
         for &(action, keys, what) in *keys {
             let k = shortcut_keys(keys).iter().map(|key| {
@@ -20,17 +25,42 @@ pub(super) fn shortcuts_window(parent: &gtk::ApplicationWindow) {
                 }
                 (*key).to_string()
             }).collect::<Vec<_>>().join(" / ");
-            grid.attach(&gtk::Label::builder().label(&k).xalign(0.0).css_classes(["monospace"]).build(), 0, row, 1, 1);
-            grid.attach(&gtk::Label::builder().label(what).xalign(0.0).build(), 1, row, 1, 1);
+            let key = gtk::Label::builder().label(&k).xalign(0.).css_classes(["monospace"]).build();
+            let label = gtk::Label::builder().label(what).xalign(0.).wrap(true).build();
+            grid.attach(&key, 0, row, 1, 1);
+            grid.attach(&label, 1, row, 1, 1);
+            lines.push((format!("{title} {what} {k} {}", keys.join(" ")).to_lowercase(), key, label));
             row += 1;
         }
+        groups.push((heading, lines));
     }
-    b.append(&grid);
-    w.set_child(Some(&gtk::ScrolledWindow::builder().child(&b).build()));
+    let none = gtk::Label::builder().label("No matching shortcuts").visible(false).build();
+    let empty = none.clone();
+    search.connect_search_changed(move |search| {
+        let query = search.text().to_lowercase();
+        let mut found = false;
+        for (heading, lines) in &groups {
+            let mut any = false;
+            for (text, key, label) in lines {
+                let show = query.split_whitespace().all(|q| text.contains(q));
+                key.set_visible(show);
+                label.set_visible(show);
+                any |= show;
+            }
+            heading.set_visible(any);
+            found |= any;
+        }
+        empty.set_visible(!found);
+    });
+    b.append(&none);
+    b.append(&gtk::ScrolledWindow::builder().child(&grid).vexpand(true).build());
+    w.set_child(Some(&b));
     w.present();
+    search.grab_focus();
 }
 
-pub(super) fn about(parent: &gtk::ApplicationWindow) {
+pub(super) fn about(gui: &Rc<Gui>) {
+    let parent = &gui.window;
     let dialog = gtk::AboutDialog::builder()
         .transient_for(parent)
         .modal(true)
@@ -60,6 +90,10 @@ pub(super) fn about(parent: &gtk::ApplicationWindow) {
         env!("CARGO_PKG_REPOSITORY"), crate::PRIVACY_URL,
     ));
     body.append(&links);
+    let copy = crate::tools::copy_button(gui, None);
+    copy.set_halign(gtk::Align::Center);
+    copy.set_margin_bottom(12);
+    body.append(&copy);
     dialog.set_child(Some(&body));
     // The app bundle and uninstalled builds have no desktop icon theme entry.
     let svg = glib::Bytes::from_static(include_bytes!("../../../../packaging/dev.thurn.Mail.svg"));

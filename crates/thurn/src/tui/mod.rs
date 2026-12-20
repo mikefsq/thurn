@@ -239,7 +239,7 @@ impl App {
                     }
                     Event::Body(id) => { self.soft(|a| a.body_ready(id)); }
                     Event::Found(ids) => { self.soft(|a| a.merge_found(ids)); }
-                    Event::Done(_) => {}
+                    Event::Done(_) | Event::Mail(..) => {}
                 }
             }
             // Throttle list redraws to twice a second during sync and check-result refreshes to

@@ -25,13 +25,14 @@ if command -v weston >/dev/null; then
     # Headless Weston has no input seat for popup grabs or the clipboard.
     # Give Weston a virtual X display for the GTK suite. Thurn stays on Wayland.
     if [ "${1:-}" = --gtk-tests ]; then
-        set -- xvfb-run -a
+        # Leave room for the 1440×900 window tests and compositor decorations.
+        set -- xvfb-run -a -s "-screen 0 1920x1200x24 -nolisten tcp"
     else
         set --
     fi
     dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- "$@" sh -ec '
         if [ -n "${DISPLAY:-}" ]; then
-            weston --backend=x11 --renderer=pixman --socket=thurn-test --idle-time=0 &
+            weston --backend=x11 --width=1800 --height=1120 --renderer=pixman --socket=thurn-test --idle-time=0 &
         else
             weston --backend=headless --socket=thurn-test --idle-time=0 &
         fi
