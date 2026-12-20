@@ -220,6 +220,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).context("not an email address")?;
     let default_name = domain.split('.').next().unwrap_or("mail").to_string();
     let mut spec = Spec {
+        tasks_enabled: args.has("tasks").then_some(true),
         enable_clamd: false,
         name: ask_or("name", "Account display name", &default_name)?.trim().to_owned(),
         email: email.clone(),
@@ -273,9 +274,14 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
             spec.password = Some(rpassword::prompt_password("Apple app-specific password: ")?);
         }
         anyhow::ensure!(spec.password.is_some() || spec.password_cmd.is_some(), "Supply the Apple app-specific password via --password-cmd or the interactive prompt.");
+    } else if matches!(preset,Some(Preset::Google|Preset::Microsoft)) {
+        anyhow::ensure!(spec.dav_user.is_none(),"--dav-user requires iCloud");
+        if args.has("contacts") || args.has("calendars") || spec.mail_disabled {
+            spec.preset_services=Some(accounts::PresetServices{contacts:args.has("contacts"),calendars:args.has("calendars")});
+        }
     } else {
-        anyhow::ensure!(!spec.mail_disabled && !args.has("contacts") && !args.has("calendars") && spec.dav_user.is_none(),
-            "--no-mail, --contacts, --calendars and --dav-user require --provider icloud");
+        anyhow::ensure!((!spec.mail_disabled || args.has("tasks")) && !args.has("contacts") && !args.has("calendars") && spec.dav_user.is_none(),
+            "Select supported services for this provider. --dav-user requires iCloud.");
     }
     let fastmail = preset == Some(Preset::Fastmail);
     spec.graph_receive = preset == Some(Preset::Microsoft) && protocol.as_deref().is_none_or(|p| p == "graph");
@@ -331,6 +337,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
             id = Some(ask("Microsoft application ID", ""));
         }
         spec.apply_preset(p, id)?;
+        anyhow::ensure!(p!=Preset::Google || !args.has("tasks") || spec.oauth.is_some(),"Google Tasks requires Google sign-in.");
     }
     if !jmap && !spec.graph_receive && spec.imap_host.is_empty() {
         spec.imap_host = ask_or("imap-host", "IMAP server", "")?;
@@ -448,7 +455,7 @@ pub fn cli(profile: crate::Profile, rest: &[String]) -> Result<()> {
     let tail = rest.get(1..).unwrap_or_default();
     let args = match sub {
         "add" => parse_args(tail, &["email", "name", "display-name", "user", "dav-user", "provider", "client-id", "client-secret",
-            "incoming", "jmap-url", "carddav-url", "caldav-url", "auth", "password", "password-cmd", "imap-host", "smtp-host", "imap-port", "smtp-port", "imap-security", "smtp-security"], &["no-test", "jmap-calendars", "contacts", "calendars", "no-mail"], 1)?,
+            "incoming", "jmap-url", "carddav-url", "caldav-url", "auth", "password", "password-cmd", "imap-host", "smtp-host", "imap-port", "smtp-port", "imap-security", "smtp-security"], &["no-test", "jmap-calendars", "contacts", "calendars", "tasks", "no-mail"], 1)?,
         "add-local" => parse_args(tail, &[], &["create"], 2)?,
         "add-dav" => parse_args(tail, &["password", "password-cmd", "oauth-account"], &[], 4)?,
         "remove" | "rm" => parse_args(tail, &[], &["purge", "force"], 1)?,

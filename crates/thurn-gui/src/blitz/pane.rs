@@ -350,9 +350,9 @@ impl Pane {
         let texture = gdk::MemoryTexture::new(
             w as i32,
             h as i32,
-            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            gdk::MemoryFormat::R8g8b8,
             &glib::Bytes::from_owned(pixels),
-            w as usize * 4,
+            w as usize * 3,
         );
         let extent = (r.extent.0.max(a.width), r.extent.1.max(a.height));
         self.canvas.put(a, texture, extent, reset, self.area(), r.fixed);
@@ -369,6 +369,16 @@ impl Pane {
     #[cfg(test)]
     pub fn frame_ready(&self) -> bool {
         self.canvas.ready()
+    }
+
+    #[cfg(test)]
+    pub fn cache_ready(&self) -> bool {
+        self.canvas.ready() && self.canvas.next(self.area()).is_none()
+    }
+
+    #[cfg(test)]
+    pub fn cached_view(&self) -> bool {
+        self.canvas.covers(self.area())
     }
 
     #[cfg(all(test, target_os = "linux"))]

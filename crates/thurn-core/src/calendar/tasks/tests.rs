@@ -221,3 +221,29 @@ fn rewriting_refuses_malformed_or_concatenated_resources() {
         assert!(ical::parse_for_edit(&invalid).is_none());
     }
 }
+
+#[tokio::test]
+async fn moving_a_local_tree_keeps_identity_and_rolls_back_collisions()->Result<()>{
+    let dir=tempfile::tempdir()?;
+    let paths=Paths{data_dir:dir.path().into(),config_file:dir.path().join("config.toml")};
+    let cfg:Config=toml::from_str("")?;
+    let account=cfg.pim_account(LOCAL_PIM)?;
+    let store=Store::open(&paths)?;
+    for n in ["A","B"]{local_pim::create_calendar(&paths,n,"")?;}
+    let lists=calendars(&store)?;
+    let (a,b)=(&lists[0],&lists[1]);
+    let read=|c:&Calendar|->Result<_>{Ok(tasks(from_ref(c),&lookup(&store,from_ref(c),Lookup::Tasks)?))};
+    create_task(&account,&paths,a,"parent",None).await?;
+    let parent=read(a)?.remove(0);
+    add_task(&account,&paths,a,&TaskEdit{title:Some("child".into()),parent:Some(Some(parent.binding.clone())),..Default::default()}).await?;
+    let child=read(a)?.remove(1);
+    store.put_event(b.id,"duplicate","1",&resource(&item(&child.binding.uid,"")))?;
+    assert!(move_local_tasks(&paths,a,b,&parent).is_err());
+    assert_eq!(read(a)?.len(),2);
+    store.delete_event(b.id,"duplicate")?;
+    move_local_tasks(&paths,a,b,&parent)?;
+    let after=read(b)?;
+    assert!(read(a)?.is_empty());
+    assert_eq!((after[0].binding.id,after[1].binding.id,after[1].depth),(parent.binding.id,child.binding.id,1));
+    Ok(())
+}

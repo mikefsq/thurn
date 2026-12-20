@@ -17,7 +17,7 @@ use std::{
 };
 
 pub(crate) const KIND: &str = "oauth-v2";
-const PURPOSES: [&str; 8] = ["primary", "graph-", "graph-c", "graph-k", "graph-kc", "graph-s", "graph-m", "graph-t"];
+const PURPOSES: [&str; 9] = ["primary", "graph-d", "graph-", "graph-c", "graph-k", "graph-kc", "graph-s", "graph-m", "graph-t"];
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Key {

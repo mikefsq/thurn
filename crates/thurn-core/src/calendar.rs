@@ -13,6 +13,8 @@ use thurn_dav::{Client, Kind};
 use jiff::{SignedDuration, Timestamp, ToSpan, civil};
 mod access;
 pub use access::*;
+mod management;
+pub use management::*;
 mod discovery;
 pub use discovery::*;
 mod subscriptions;
@@ -32,7 +34,11 @@ mod ics;
 pub use ics::*;
 
 mod zone;
-pub use crate::jmap_calendar::{Access, Share, Sharing, sharing, change_share, subscribe};
+pub use crate::jmap_calendar::{set_provider_default, Access, Share, Sharing, find_shared, membership};
+mod permissions;
+pub use permissions::*;
+mod google;
+pub use google::google_membership;
 pub mod collections;
 pub mod input;
 mod backend;
@@ -140,11 +146,38 @@ pub fn calendars(store: &Store) -> Result<Vec<Calendar>> {
 }
 
 pub fn visible_calendars(store: &Store, cfg: &Config) -> Result<Vec<Calendar>> {
+    Ok(configured_calendars(store,cfg)?.into_iter().filter(Calendar::active).collect())
+}
+
+/// Include paused lists for management, but never offer a disabled service.
+pub fn configured_calendars(store:&Store,cfg:&Config)->Result<Vec<Calendar>>{
     let enabled = accounts(cfg);
-    let mut visible: Vec<_> = calendars(store)?.into_iter().filter(|c| {
-        if !c.active() { return false; }
-        c.is_local() || if c.is_subscription() { subscription(cfg, c).is_some() } else { enabled.iter().any(|a| a.name == c.account) }
-    }).collect();
+    let all = calendars(store)?;
+    let mut visible = Vec::new();
+    for mut c in all.iter().cloned() {
+        if c.is_subscription() {
+            if subscription(cfg,&c).is_none() { continue; }
+        } else if !c.is_local() {
+            let Some(a) = enabled.iter().find(|a| a.name == c.account) else { continue };
+            let service = if c.details.service == Service::Unknown {Service::CalDav} else {c.details.service};
+            let tasks = c.has_tasks() && task_service(a)==Some(service);
+            let events = a.calendars_enabled() && c.has_events() && (c.details.service == Service::Unknown || match Backend::of(a,None){
+                Backend::Jmap=>service==Service::Jmap, Backend::Graph=>service==Service::Graph,
+                Backend::CalDav=>service==Service::CalDav, Backend::Local=>false
+            });
+            match (events,tasks) {
+                (false,false)=>continue,
+                (true,false)=>c.components=vec!["VEVENT".into()],
+                (false,true)=>{
+                    if let Some(j) = all.iter().find(|j| j.details.cal_dav_url.as_ref()
+                        .is_some_and(|url| j.shared_task_list(url,&all)==Some(c.task_list_id()))) { c.name=j.name.clone(); }
+                    c.components=vec!["VTODO".into()];
+                }
+                _=>{}
+            }
+        }
+        visible.push(c);
+    }
     // Adding local storage must not change the default destination.
     visible.sort_by_key(|c| (c.is_local(), c.details.primary == Some(false), c.details.default_calendar != Some(true)));
     Ok(visible)
@@ -166,12 +199,16 @@ pub fn lookup(store: &Store, calendars: &[Calendar], query: Lookup<'_>) -> Resul
     let mut objects = Vec::new();
     for cal in calendars {
         let graph = crate::graph_calendar::is_graph(cal);
-        for o in store.calendar_matches(cal.id, &query)? {
+        if matches!(query, Lookup::Tasks) && !cal.has_tasks() {continue;}
+        for mut o in store.calendar_matches(cal.id, &query)? {
+            if !cal.has_events() { o.ical.children.retain(|c| c.name!="VEVENT"); }
+
             // Explicit resource URLs still address the exact stored object.
             if graph && !matches!(query, Lookup::Url(_)) && !matches!(query, Lookup::Key(k) if k == o.url)
                 && crate::graph_calendar::hidden_import(store, &o)? { continue; }
             objects.push(o);
         }
+        if matches!(query, Lookup::Tasks){tasks::queue::overlay(store,cal,&mut objects)?;}
     }
     Ok(objects)
 }
@@ -180,6 +217,7 @@ pub fn calendar_objects(store: &Store, calendars: &[Calendar]) -> Result<Vec<Obj
     let mut objects = Vec::new();
     for calendar in calendars {
         visit_calendar_objects(store, calendar, |o| objects.push(o))?;
+        tasks::queue::overlay(store,calendar,&mut objects)?;
     }
     Ok(objects)
 }
@@ -212,7 +250,9 @@ pub(crate) fn objects_in(store: &Store, calendar: Option<i64>) -> Result<Vec<Obj
 /// and archive conversion still read all original resources via objects_in.
 pub fn visit_calendar_objects(store: &Store, cal: &Calendar, mut visit: impl FnMut(Object)) -> Result<()> {
     let graph = crate::graph_calendar::is_graph(cal);
-    visit_objects(store, Some(cal.id), |o| {
+    visit_objects(store, Some(cal.id), |mut o| {
+        if !cal.has_events() { o.ical.children.retain(|c| c.name!="VEVENT"); }
+
         if !graph || !crate::graph_calendar::hidden_import(store, &o)? {
             visit(o);
         }
@@ -235,7 +275,7 @@ fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Obj
 /// Accounts with calendars: mail accounts with theirs turned on, and
 /// calendars (CalDAV) accounts of their own.
 pub fn accounts(cfg: &Config) -> Vec<Account> {
-    let mut v: Vec<Account> = cfg.accounts.iter().filter(|a| a.cal.as_ref().is_some_and(|d| d.enabled != Some(false))).cloned().collect();
+    let mut v: Vec<Account> = cfg.accounts.iter().filter(|a| a.calendars_enabled() || a.tasks_enabled()).cloned().collect();
     for d in cfg.dav.iter().filter(|d| d.kind == crate::config::DavKind::Caldav && d.enabled != Some(false)) {
         if let Ok(a) = cfg.pim_account(&d.name) {
             v.push(a);

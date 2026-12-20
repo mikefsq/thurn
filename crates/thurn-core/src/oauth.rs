@@ -150,6 +150,7 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
             let mut ep = endpoints(*provider, tenant);
             if *provider == Provider::Microsoft && !acct.mail_enabled {
                 let mut scopes = graph_scopes(acct);
+                if acct.tasks_enabled() { scopes.push(GRAPH_TASKS); }
                 if !scopes.is_empty() { scopes.push("offline_access"); }
                 ep.scope = scopes.join(" ");
             } else if acct.receives_graph() {
@@ -349,11 +350,11 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
     if fastmail {
         url += "&prompt=consent";
         let mut resources = Vec::new();
-        if acct.is_jmap() || (acct.jmap_contacts() && contacts_on(acct)) || (acct.jmap_calendars() && calendars_on(acct)) { resources.push("https://api.fastmail.com/jmap/session"); }
-        if acct.imap.is_some() { resources.push("imap.fastmail.com"); }
-        if acct.smtp.is_some() { resources.push("smtp.fastmail.com"); }
+        if (acct.is_jmap() && acct.mail_enabled) || (acct.jmap_contacts() && contacts_on(acct)) || (acct.jmap_calendars() && calendars_on(acct)) { resources.push("https://api.fastmail.com/jmap/session"); }
+        if acct.mail_enabled && acct.imap.is_some() { resources.push("imap.fastmail.com"); }
+        if acct.mail_enabled && acct.smtp.is_some() { resources.push("smtp.fastmail.com"); }
         if contacts_on(acct) && !acct.jmap_contacts() { resources.push("https://carddav.fastmail.com"); }
-        if calendars_on(acct) && !acct.jmap_calendars() { resources.push("https://caldav.fastmail.com"); }
+        if (calendars_on(acct) && !acct.jmap_calendars()) || acct.tasks_enabled() { resources.push("https://caldav.fastmail.com"); }
         for resource in resources { url += &format!("&resource={}", pct(resource)); }
     } else {
         // Google may otherwise return no refresh token after a previous consent.
@@ -396,6 +397,7 @@ pub fn finish(acct: &Account, paths: &Paths, s: SignIn, pasted: Option<&str>) ->
 
 #[derive(Clone, Default)]
 struct Denied {
+    tasks: bool,
     contacts: bool,
     calendar: bool,
 }
@@ -424,7 +426,12 @@ impl Token {
                 (GRAPH_CONTACTS, GRAPH_CALENDARS)
             }
         };
-        self.denied = Denied { contacts: missing(contacts), calendar: missing(calendar) };
+        let tasks = match provider {
+            Provider::Google => missing(GOOGLE_TASKS),
+            Provider::Microsoft => missing(GRAPH_TASKS),
+            Provider::Fastmail => missing(calendar),
+        };
+        self.denied = Denied { tasks, contacts: missing(contacts), calendar: missing(calendar) };
         Ok(())
     }
 
@@ -440,13 +447,16 @@ impl Token {
         let file = crate::accounts::ConfigEdit::lock(&paths.config_file)?;
         let held = store_key::lock(paths)?;
         held.sign_in(acct, self.clone())?;
+        let tasks = self.denied.tasks && acct.tasks_enabled();
         let warning = match (self.denied.contacts, self.denied.calendar) {
+            (false,false) if tasks => "Tasks were turned off. Enable Tasks in Settings and sign in again to grant access.",
+            _ if tasks => "Tasks and other services denied access were turned off. Enable them in Settings and sign in again.",
             (true, true) => "Contacts and Calendar were turned off. Enable them in Settings and sign in again to grant access.",
             (true, false) => "Contact sync was turned off. Enable Contacts in Settings and sign in again to grant access.",
             (false, true) => "Calendar was turned off. Enable Calendar in Settings and sign in again to grant access.",
             _ => return Ok(None),
         };
-        file.disable_denied(&acct.name, self.denied.contacts, self.denied.calendar)?;
+        file.disable_denied(&acct.name, self.denied.contacts, self.denied.calendar, tasks)?;
         log::warn!("{warning}");
         Ok(Some(warning))
     }
@@ -521,6 +531,13 @@ pub fn authorize(acct: &Account, paths: &Paths, paste: bool) -> Result<()> {
     Ok(())
 }
 
+const GRAPH_TASKS: &str = "https://graph.microsoft.com/Tasks.ReadWrite";
+const GOOGLE_TASKS: &str = "https://www.googleapis.com/auth/tasks";
+
+pub(crate) async fn graph_tasks_token(acct:&Account, paths:&Paths) -> Result<String> {
+    graph_token_for(acct,paths,vec![GRAPH_TASKS],"tasks",None).await
+}
+
 const GRAPH_CONTACTS: &str = "https://graph.microsoft.com/Contacts.ReadWrite";
 const GRAPH_CALENDARS: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
 static REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -559,14 +576,16 @@ fn consent_scope(acct: &Account, cfg: &OAuthCfg, config: &crate::config::Config)
             if !acct.mail_enabled { return s; }
             // Request Mail.Send only for Graph submission. Tenant policy may block unnecessary scopes.
             if acct.receives_graph() && !acct.sends_through_graph() { s += &format!(" {SMTP_SEND}"); }
+            if acct.tasks_enabled() { s += &format!(" {GRAPH_TASKS}"); }
             let send = acct.sends_through_graph().then_some(GRAPH_MAIL_SEND);
             for g in graph_scopes(acct).into_iter().chain(send) {
                 s += &format!(" {g}");
             }
         }
         Auth::Oauth2 { provider: Provider::Fastmail, .. } => {
+            if !acct.mail_enabled { s = "offline_access".into(); }
             if contacts_on(acct) { s += " urn:ietf:params:oauth:scope:contacts"; }
-            if calendars_on(acct) { s += " urn:ietf:params:oauth:scope:calendars"; }
+            if calendars_on(acct) || acct.tasks_enabled() { s += " urn:ietf:params:oauth:scope:calendars"; }
         }
         Auth::Oauth2 { provider: Provider::Google, .. } => {
             // A DAV account can also use this registration for its own sign-in.
@@ -582,6 +601,7 @@ fn consent_scope(acct: &Account, cfg: &OAuthCfg, config: &crate::config::Config)
             if calendars_on(acct) || linked(crate::config::DavKind::Caldav) || config.accounts.iter().any(|a| a.cal.as_ref().is_some_and(uses)) {
                 scopes.push("https://www.googleapis.com/auth/calendar");
             }
+            if acct.tasks_enabled() { scopes.push(GOOGLE_TASKS); }
             s = scopes.join(" ");
         }
         _ => {}
@@ -617,6 +637,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
         let tag: String = scopes
             .iter()
             .map(|s| match *s {
+                GRAPH_TASKS => 'd',
                 GRAPH_CONTACTS => 'k',
                 GRAPH_MAIL_SEND => 's',
                 GRAPH_MAIL_RW => 'm',

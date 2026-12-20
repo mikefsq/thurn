@@ -189,7 +189,7 @@ fn microsoft_setup_enables_only_the_selected_services() {
                 };
                 spec.apply_preset(Preset::Microsoft, Some("test-client".into())).unwrap();
                 if !(mail || contacts || calendars) {
-                    assert!(spec.to_toml().unwrap_err().to_string().contains("Choose Mail, Contacts, or Calendars"));
+                    assert!(spec.to_toml().unwrap_err().to_string().contains("Choose Mail, Contacts, Calendars or Tasks"));
                     continue;
                 }
                 let cfg = validate_text(&spec.to_toml().unwrap()).unwrap();
@@ -280,6 +280,14 @@ fn fastmail_native_calendar_uses_jmap_resource_for_either_mail_protocol() {
         assert!(resources.iter().any(|r| r == "https://api.fastmail.com/jmap/session"));
         assert!(!resources.iter().any(|r| r == "https://caldav.fastmail.com"));
         assert!(doctor_plan(&cfg).iter().any(|step| matches!(step.kind, StepKind::JmapCalendars(_))));
+        let mut hybrid=a.clone();
+        hybrid.tasks_enabled=Some(true);
+        assert_eq!(crate::calendar::task_service(&hybrid),Some(crate::calendar::Service::CalDav));
+        let signin=crate::oauth::begin(&hybrid,false,&cfg).unwrap();
+        let url=reqwest::Url::parse(&signin.url).unwrap();
+        for endpoint in ["https://api.fastmail.com/jmap/session","https://caldav.fastmail.com"]{
+            assert!(url.query_pairs().any(|(k,v)|k=="resource" && v==endpoint));
+        }
     }
 }
 
@@ -328,4 +336,30 @@ fn fastmail_jmap_credentials_and_dav_choices() {
     s.password_cmd = Some("get-token".into());
     let cfg = validate_text(&s.to_toml().unwrap()).unwrap();
     assert!(matches!(&cfg.accounts[0].auth, crate::config::Auth::Token { token_cmd: Some(cmd), .. } if cmd == "get-token"));
+}
+
+#[test]
+fn task_only_setup_requests_only_tasks() {
+    for (provider,permission) in [(Preset::Microsoft,"Tasks.ReadWrite"),(Preset::Google,"googleapis.com/auth/tasks")] {
+        let mut spec = Spec {
+            name:"work".into(),email:"me@example.org".into(),mail_disabled:true,tasks_enabled:Some(true),
+            graph_receive:provider==Preset::Microsoft,graph_send:provider==Preset::Microsoft,
+            client_secret:(provider==Preset::Google).then(||"fixture".into()),
+            preset_services:Some(PresetServices{contacts:false,calendars:false}),..Default::default()
+        };
+        spec.apply_preset(provider,Some("client".into())).unwrap();
+        let mut cfg=validate_text(&spec.to_toml().unwrap()).unwrap();
+        if let crate::config::Auth::Oauth2{client_secret,client_secret_stored,..}=&mut cfg.accounts[0].auth {
+            *client_secret=spec.client_secret.clone();
+            *client_secret_stored=false;
+        }
+        assert_eq!(cfg.mail_accounts().count(),0);
+        assert!(crate::addressbook::accounts(&cfg).is_empty());
+        let a=&crate::calendar::accounts(&cfg)[0];
+        assert!(a.tasks_enabled() && !a.calendars_enabled());
+        let url=reqwest::Url::parse(&crate::oauth::begin(a,false,&cfg).unwrap().url).unwrap();
+        let scope=url.query_pairs().find(|(k,_)|k=="scope").unwrap().1;
+        assert!(scope.contains(permission),"{scope}");
+        for s in ["Mail.","mail.google","Calendars.","Contacts.","carddav","auth/calendar"]{assert!(!scope.contains(s),"{scope}");}
+    }
 }

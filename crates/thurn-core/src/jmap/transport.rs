@@ -26,6 +26,8 @@ pub(crate) struct CalendarAccount {
     pub principal: Option<String>,
     pub owner: Option<String>,
     pub may_create: Option<bool>,
+    pub may_create_task_list: Option<bool>,
+    pub unsupported_task_version: bool,
 }
 
 fn calendar_accounts(raw: &Value) -> std::collections::HashMap<String, CalendarAccount> {
@@ -34,7 +36,12 @@ fn calendar_accounts(raw: &Value) -> std::collections::HashMap<String, CalendarA
     let accounts = &raw["accounts"];
     accounts.as_object().into_iter().flatten().filter_map(|(id, data)| {
         let caps = &data["accountCapabilities"];
-        caps.get(CAL)?;
+        const TASKS:&str="urn:ietf:params:jmap:tasks";
+        caps.get(CAL).or_else(||caps.get(TASKS))?;
+        // The draft has no mandatory version field. Reject explicitly
+        // incompatible versions and validate the required shape on each read.
+        let unsupported_task_version = [&raw["capabilities"][TASKS], &caps[TASKS]].iter()
+            .any(|cap|cap.get("version").is_some_and(|v|v!="07" && v!="draft-ietf-jmap-tasks-07"));
         let owner = &caps["urn:ietf:params:jmap:principals:owner"];
         let directory = owner["accountIdForPrincipal"].as_str()
             .or_else(|| caps.get(PRINCIPALS).map(|_| id.as_str()))
@@ -44,6 +51,7 @@ fn calendar_accounts(raw: &Value) -> std::collections::HashMap<String, CalendarA
             directory: directory.map(str::to_owned), principal: principal.map(str::to_owned),
             owner: owner["principalId"].as_str().filter(|_| owner["accountIdForPrincipal"].is_string()).map(str::to_owned),
             may_create: caps[CAL]["mayCreateCalendar"].as_bool(),
+            may_create_task_list:caps[TASKS]["mayCreateTaskList"].as_bool(), unsupported_task_version,
         }))
     }).collect()
 }
@@ -123,6 +131,36 @@ impl Client {
 
     pub(crate) fn calendar_account(&self, id: &str) -> CalendarAccount {
         self.cache.snapshot.read().unwrap().calendars.get(id).cloned().unwrap_or_default()
+    }
+
+    /// A Principal/get account is valid only for this calendar lookup.
+    /// Never import server URLs, other capabilities or primary mappings.
+    pub(crate) fn directory_calendar(&self, directory: &str, principal: &str, id: &str, account: &Value) -> Result<Self> {
+        const CAP: &str = "urn:ietf:params:jmap:calendars";
+        const DIR: &str = "urn:ietf:params:jmap:principals";
+        let snapshot = self.cache.snapshot.read().unwrap();
+        let session = &snapshot.session;
+        anyhow::ensure!(!snapshot.stale && session.account(id).is_none() && session.capability(CAP).is_some()
+            && session.account(directory).is_some_and(|a| a.capability(DIR).is_some())
+            && !id.is_empty() && !id.contains(':') && account["accountCapabilities"][CAP].is_object(),
+            "Calendar directory changed. Search again.");
+        if let Some(owner) = account["accountCapabilities"].get("urn:ietf:params:jmap:principals:owner") {
+            anyhow::ensure!(owner["principalId"] == principal && owner["accountIdForPrincipal"] == directory, "Unexpected directory owner");
+        }
+        let mut raw = serde_json::to_value(&**session)?;
+        raw["accounts"][id] = serde_json::json!({"name": account["name"], "isPersonal":false,
+            "isReadOnly":account["isReadOnly"], "accountCapabilities":{(CAP):{}}});
+        let mut calendars = snapshot.calendars.clone();
+        calendars.insert(id.into(), CalendarAccount {
+            directory: Some(directory.into()), owner: Some(principal.into()),
+            principal: calendars.values().find(|c| c.directory.as_deref() == Some(directory)).and_then(|c| c.principal.clone()),
+            may_create: Some(false), ..Default::default()
+        });
+        let mut scoped = self.clone();
+        scoped.cache = Arc::new(Cache { snapshot: RwLock::new(Snapshot {
+            session: Arc::new(serde_json::from_value(raw)?), calendars, stale: false,
+        }), refresh: Mutex::new(()) });
+        Ok(scoped)
     }
 
     pub fn session(&self) -> Arc<Session> {

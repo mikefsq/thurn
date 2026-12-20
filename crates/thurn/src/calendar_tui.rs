@@ -376,7 +376,11 @@ impl CalendarView {
         if w.is_empty() {
             return self.say("no calendar to add to (turn calendars on in the account settings, then sync)", true);
         }
-        let default = self.cfg.calendar.default_calendar.as_ref().and_then(|d| w.iter().position(|&i| self.cals[i].name.eq_ignore_ascii_case(d))).unwrap_or(0);
+        let dest = match cal::CollectionKind::Events.destination(&self.cfg, &self.cals) {
+            Ok(c) => c,
+            Err(e) => return self.say(e.to_string(), true),
+        };
+        let default = w.iter().position(|&i| self.cals[i].id == dest.id).unwrap();
         let day = if self.mode == Mode::Month { self.anchor } else { self.occ.get(self.sel).map(|o| o.start.date()).unwrap_or(today()) };
         let start = Time::new((Tz::LOCAL.now().datetime().hour() + 1).min(23), 0, 0, 0).unwrap();
         let len = SignedDuration::from_mins(self.cfg.calendar.default_minutes.unwrap_or(60));
@@ -607,8 +611,9 @@ impl CalendarView {
                     if title.is_empty() {
                         return;
                     }
-                    let Some(c) = self.cals.iter().find(|c| c.can_create_task()).cloned() else {
-                        return self.say("none of your calendars takes tasks", true);
+                    let c = match cal::CollectionKind::Tasks.destination(&self.cfg, &self.cals) {
+                        Ok(c) => c.clone(),
+                        Err(e) => return self.say(e.to_string(), true),
                     };
                     self.run("Adding the task", move |cfg, paths| {
                         block_on(cal::create_task(&cfg.pim_account(&c.account)?, &paths, &c, &title, None))?;
@@ -850,7 +855,7 @@ impl CalendarView {
             if i == t.sel {
                 style = style.add_modifier(Modifier::REVERSED);
             }
-            let text = format!(" [{}] {}{due}", if task.cancelled { "cancelled" } else if task.done { "x" } else { " " }, task.summary);
+            let text = format!(" {}[{}] {}{due}", "  ".repeat(task.depth.min(32)), if task.cancelled { "cancelled" } else if task.done { "x" } else { " " }, task.summary);
             lines.push(Line::styled(text.chars().take(w).collect::<String>(), style));
         }
         if lines.is_empty() {
@@ -859,6 +864,10 @@ impl CalendarView {
         lines.push(Line::raw(""));
         match &t.adding {
             Some(text) => {
+                let target = cal::CollectionKind::Tasks.destination(&self.cfg, &self.cals)
+                    .map(|c| format!(" New tasks in {} ({})", c.name, c.account))
+                    .unwrap_or_else(|e| e.to_string());
+                lines.push(Line::raw(target));
                 // Show the end of the title so the insertion point stays visible.
                 let room = w.saturating_sub(40).max(10);
                 let n = text.chars().count();

@@ -26,7 +26,7 @@ pub(crate) async fn test_bearer(acct: &Account, token: &str) -> Result<()> {
 }
 
 mod sharing;
-pub use sharing::{Access, Share, Sharing, change_share, sharing, subscribe};
+pub use sharing::{Access, Share, Sharing, change_share, sharing, find_shared, membership};
 
 pub(crate) async fn test(acct: &Account, paths: &Paths) -> Result<usize> {
     Ok(browse(acct, paths).await?.len())
@@ -98,6 +98,7 @@ fn for_url(acct: &Account, client: &crate::jmap::Client, url: &str) -> Result<Co
 
 async fn for_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<CollectionApi> {
     ensure!(acct.name == cal.account, "Calendar account changed");
+    calendar_id(cal)?;
     let client = crate::jmap::session(acct, paths).await?;
     for_url(acct, &client, &cal.url)
 }
@@ -114,7 +115,7 @@ fn details(api: &CollectionApi, cal: &Value) -> Details {
     let account = api.client.calendar_account(&api.account);
     let owned = account.owner.as_ref().zip(account.principal.as_ref()).map(|(o, p)| o == p);
     Details {
-        service: Service::Jmap, remote_account: Some(api.account.clone()),
+        service: Service::Jmap, cal_dav_url:cal["calDavUrl"].as_str().map(str::to_owned), remote_account: Some(api.account.clone()),
         owner: account.owner, principal: account.principal, owned,
         rights: rights::effective(api.read_only(), cal, account.may_create),
         default_calendar: cal["isDefault"].as_bool(), subscribed: cal["isSubscribed"].as_bool(),
@@ -411,13 +412,15 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
     // Keep subscription and access metadata even when no events can be read.
     // Discard stale bodies and the cursor, so resubscribing starts a full sync.
     let list = array(&calendars, "list")?;
-    if !list.iter().any(|c| readable(c) && c["isSubscribed"] != false) {
+    let paused: HashSet<_> = store.calendars()?.into_iter().filter(|c| c.account == acct.name && !c.sync_enabled)
+        .map(|c| c.url).collect();
+    if !list.iter().any(|c| readable(c) && c["isSubscribed"] != false
+        && !paused.contains(&format!("{prefix}{}", c["id"].as_str().unwrap_or_default()))) {
         return store.transaction(|s| {
             ensure!(s.state(&acct.name, &state_key)? == previous, "Concurrent calendar sync; retry");
             let mut keep = Vec::new();
             for cal in list {
                 let (id, _) = s.discover_calendar(&acct.name, &available(scope, cal)?, cal["color"].as_str().unwrap_or(""))?;
-                s.clear_calendar_events(id)?;
                 keep.push(id);
             }
             retain_calendars(s, &acct.name, scope, keep)?;
@@ -430,13 +433,18 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
         None => api.call("CalendarEvent/get", json!({"ids":[]})).await?,
     };
     let state = field(&head, "state")?;
+    // Some servers update membership or privileges without advancing the calendar state.
+    let mut visibility: Vec<_> = list.iter().map(|c| (&c["id"], &c["isSubscribed"], &c["myRights"])).collect();
+    visibility.sort_by_key(|row| row.0.as_str());
+    let access = crate::store::digest(&serde_json::to_vec(&visibility)?);
     let stamp = json!([
         api.account,
         cal_state,
         state,
         api.read_only(),
         PROJECTION_VERSION,
-        scope.owner, scope.shared, api.client.calendar_account(&api.account)
+        scope.owner, scope.shared, api.client.calendar_account(&api.account), access,
+        list.iter().map(|c| &c["isVisible"]).collect::<Vec<_>>()
     ])
     .to_string();
     if previous.as_ref() == Some(&stamp) {
@@ -451,6 +459,7 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
     if let Some(checkpoint) = &checkpoint
         && checkpoint[0] == api.account
         && checkpoint[1] == cal_state
+        && (checkpoint[8].is_null() || checkpoint[8] == access)
         && let Some(old) = checkpoint[2].as_str()
     {
         if old == state {
@@ -498,7 +507,6 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
             let calendar = available(scope, cal)?;
             let (id, enabled) = s.discover_calendar(&acct.name, &calendar, cal["color"].as_str().unwrap_or(""))?;
             let inactive = !calendar.subscribed || !readable(cal);
-            if inactive { s.clear_calendar_events(id)?; }
             if inactive || !enabled {
                 paused.push(id);
                 unsubscribed.insert(key);
@@ -659,8 +667,6 @@ async fn set(
     }
     if kind == "CalendarEvent" {
         args["sendSchedulingMessages"] = json!(false);
-    } else if kind == "Calendar" && op == "destroy" {
-        args["onDestroyRemoveEvents"] = json!(true);
     }
     let result = api.call(&format!("{kind}/set"), args).await?;
     crate::jmap::collections::set_result(&result, kind, op, key)
@@ -821,59 +827,67 @@ pub(crate) async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Ob
     Ok(())
 }
 
-pub(crate) async fn change_calendar(
-    acct: &Account,
-    paths: &Paths,
-    cal: Option<&Calendar>,
-    name: &str,
-    color: &str,
-    destroy: bool,
-) -> Result<()> {
-    let api = match cal {
-        Some(cal) => {
-            ensure!(
-                !destroy || !cal.delegated,
-                "Cannot delete someone else's calendar"
-            );
-            for_calendar(acct, paths, cal).await?
-        }
-        None => CollectionApi::connect(acct, paths, CALENDARS).await?,
-    };
-    let mut data = json!({});
-    if !name.is_empty() {
-        data["name"] = json!(name);
-    }
-    if !color.is_empty() {
-        data["color"] = json!(color);
-    }
-    let op = if destroy {
-        "destroy"
-    } else if cal.is_some() {
-        "update"
-    } else {
-        "create"
-    };
-    let key = cal.map(calendar_id).transpose()?.unwrap_or("calendar");
+fn creatable(scope: &Scope) -> bool {
+    let api = &scope.api;
+    !api.read_only() && api.client.calendar_account(&api.account).may_create.unwrap_or(!scope.shared)
+}
+
+pub(crate) async fn creation_targets(acct: &Account, paths: &Paths) -> Result<Vec<(String, String)>> {
+    let client = crate::jmap::session(acct, paths).await?;
+    Ok(scopes(acct, &client)?.into_iter().filter(creatable).map(|s| (s.api.account, s.owner)).collect())
+}
+
+pub(crate) async fn create_calendar(acct: &Account, paths: &Paths, target: Option<&str>, name: &str, color: &str) -> Result<String> {
+    let client = crate::jmap::session(acct, paths).await?;
+    let scope = scopes(acct, &client)?.into_iter()
+        .find(|s| target.map_or(!s.shared, |id| id == s.api.account))
+        .context("Calendar account no longer available")?;
+    ensure!(!scope.api.read_only(), "JMAP account is read only");
+    ensure!(creatable(&scope), "Cannot create calendars in this account");
+    let api = &scope.api;
+    let page = api.call("Calendar/get", json!({"ids":[]})).await?;
+    let mut data = json!({"name":name});
+    if !color.is_empty() { data["color"] = json!(color); }
+    let id = set(api, "Calendar", "create", "calendar", data, Some(field(&page, "state")?)).await?;
+    Ok(format!("{}{id}", scope.prefix()))
+}
+
+pub(crate) async fn change_calendar(acct: &Account, paths: &Paths, cal: &Calendar,
+    name: &str, color: &str, destroy: Option<bool>) -> Result<()> {
+    let api = for_calendar(acct, paths, cal).await?;
     ensure!(!api.read_only(), "JMAP account is read only");
-    let state = if let Some(cal) = cal {
-        let (remote, state) = sharing::get_calendar(&api, &cal.url).await?;
-        let current = details(&api, &remote);
-        if destroy {
-            ensure!(current.owned == Some(true) && current.owner == cal.details.owner &&
-                current.rights.delete == Some(true) && current.default_calendar == Some(false),
-                "Cannot delete a shared, protected or default calendar");
-        } else {
-            ensure!(current.rights.properties == Some(true), "Calendar properties are read only");
-        }
-        Some(state)
+    let (remote, state) = sharing::get_calendar(&api, &cal.url).await?;
+    let current = details(&api, &remote);
+    let key = calendar_id(cal)?;
+    if let Some(remove) = destroy {
+        ensure!(!cal.delegated && current.owned == Some(true) && current.owner == cal.details.owner &&
+            current.rights.delete == Some(true) && current.default_calendar == Some(false),
+            "Cannot delete a shared, protected or default calendar");
+        let result = api.call("Calendar/set", json!({"destroy":[key], "ifInState":state,
+            "onDestroyRemoveEvents":remove})).await?;
+        crate::jmap::collections::set_result(&result, "Calendar", "destroy", key)?;
     } else {
-        ensure!(api.client.calendar_account(&api.account).may_create != Some(false), "Cannot create calendars in this account");
-        None
-    };
-    set(&api, "Calendar", op, key, data, state.as_deref()).await?;
-    sync_with(acct, paths, &api.client)
-        .await
-        .context("Calendar changed on the server, but refreshing the local copy failed")?;
+        ensure!(current.rights.properties == Some(true), "Calendar properties are read only");
+        let mut data = json!({});
+        if !name.is_empty() { data["name"] = json!(name); }
+        if !color.is_empty() { data["color"] = json!(color); }
+        set(&api, "Calendar", "update", key, data, Some(&state)).await?;
+    }
+    sync_with(acct, paths, &api.client).await.context("Calendar changed on the server, but refreshing the local copy failed")?;
+    Ok(())
+}
+
+pub async fn set_provider_default(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
+    let api = for_calendar(acct, paths, cal).await?;
+    let (remote, state) = sharing::get_calendar(&api, &cal.url).await?;
+    let current = details(&api, &remote);
+    ensure!(!api.read_only() && current.subscribed == Some(true) && current.rights.add == Some(true)
+        && current.rights.read == Some(true), "Choose a subscribed, writable calendar");
+    api.call("Calendar/set", json!({"ifInState":state, "onSuccessSetIsDefault":calendar_id(cal)?})).await?;
+    // The server may silently ignore a default change.
+    let (updated, _) = sharing::get_calendar(&api, &cal.url).await?;
+    ensure!(updated["isDefault"] == true, "The server did not change its default calendar");
+    sync_with(acct, paths, &api.client).await.context("Provider default changed. Refresh failed.")?;
     Ok(())
 }
 

@@ -86,6 +86,9 @@ impl Gui {
         side_btns.append(&new_cal);
         side_btns.append(&new_sub);
         side.append(&side_btns);
+        let manage = gtk::Button::with_label("Manage Calendars and Lists…");
+        manage.add_css_class("flat");
+        side.append(&manage);
         let mini = gtk::Calendar::new();
         mini.add_css_class("mini");
         side.append(&mini);
@@ -99,15 +102,21 @@ impl Gui {
         let new_task = gtk::Entry::builder().placeholder_text("New task (Enter)").build();
 
         let task_lists = gtk::DropDown::from_strings(&[]);
-        task_lists.set_tooltip_text(Some("Default list for new tasks"));
+        task_lists.set_tooltip_text(Some("Show all tasks or choose a list"));
+        let task_destination = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(27)
+            .wrap_mode(gtk::pango::WrapMode::WordChar).css_classes(["dim","caption"]).build();
+        let manage_tasks = gtk::Button::with_label("Manage Calendars and Lists…");
+        manage_tasks.add_css_class("flat");
         task_lists.set_visible(false);
         tasks.append(&task_lists);
+        tasks.append(&task_destination);
         tasks.append(&new_task);
         let tasks_list = gtk::ListBox::new();
         tasks_list.set_selection_mode(gtk::SelectionMode::None);
         tasks.append(&gtk::ScrolledWindow::builder().child(&tasks_list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build());
         let tasks_done = gtk::CheckButton::with_label("Show done and cancelled");
         tasks.append(&tasks_done);
+        tasks.append(&manage_tasks);
         tasks.set_visible(false);
         let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         middle.append(&body);
@@ -173,6 +182,9 @@ impl Gui {
             tasks_done: tasks_done.clone(),
             task_lists: task_lists.clone(),
             task_list_ids: Default::default(),
+            task_scope: Default::default(),
+            updating_lists: Default::default(),
+            task_destination,
             tasks_btn: tasks_btn.clone(),
             new_task: new_task.clone(),
         });
@@ -228,10 +240,24 @@ impl Gui {
             }
         });
         let w = Rc::downgrade(&me);
+        for b in [manage, manage_tasks] {
+            let weak = w.clone();
+            b.connect_clicked(move |_| if let Some(me) = weak.upgrade() { me.manage_collections(); });
+        }
+        let weak = w.clone();
+        task_lists.connect_selected_notify(move |d| {
+            let Some(me) = weak.upgrade() else { return };
+            if me.updating_lists.get() { return; }
+            let selected = d.selected();
+            if selected == 0 { me.task_scope.set(None); }
+            else if let Some(id) = me.task_list_ids.borrow().get((selected - 1) as usize) {
+                me.task_scope.set(Some(*id));
+            } else { return; }
+            me.fill_tasks();
+        });
         new_task.connect_activate(move |e| {
             if let Some(me) = w.upgrade() {
                 me.add_task(&e.text());
-                e.set_text("");
             }
         });
         let w = Rc::downgrade(&me);

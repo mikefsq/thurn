@@ -57,7 +57,9 @@ pub struct Share {
     pub can_reshare: bool,
     pub can_delete: bool,
     pub identified: bool,
-    id: String,
+    pub editable: bool,
+    pub removable: bool,
+    pub(crate) id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -69,10 +71,9 @@ pub struct Sharing {
     pub rights: Rights,
     pub owner: String,
     pub access: Access,
-    state: String,
-    account: String,
-    url: String,
-    remote: String,
+    pub(crate) state: String,
+    pub(crate) source: Calendar,
+    pub(crate) remote: String,
 }
 
 pub(super) async fn get_calendar(api: &CollectionApi, url: &str) -> Result<(Value, String)> {
@@ -111,7 +112,7 @@ async fn people(api: &CollectionApi, ids: &[String]) -> Result<HashMap<String, V
         for person in array(&page, "list")? {
             let id = field(person, "id")?.to_owned();
             ensure!(chunk.contains(&id), "Unexpected sharing directory response");
-            result.insert(id, person.clone());
+            ensure!(result.insert(id, person.clone()).is_none(), "Duplicate sharing principal");
         }
     }
     Ok(result)
@@ -135,7 +136,8 @@ pub async fn sharing(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<Sh
     let mut shares = vec![];
     let mut has_directory = false;
     let account = client.calendar_account(&api.account);
-    let listed = data["shareWith"].is_object() || (may_share && data.get("shareWith") == Some(&Value::Null));
+    let listed = may_share && (data["shareWith"].is_object() || data.get("shareWith") == Some(&Value::Null));
+    let may_share = listed && account.principal.is_some() && account.owner.is_some();
     if listed {
         let empty = serde_json::Map::new();
         let entries = match &data["shareWith"] {
@@ -154,13 +156,16 @@ pub async fn sharing(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<Sh
         for (id, rights) in entries {
             if !others(id) { continue; }
             let person = names.get(id);
+            let simple = simple_grant(rights);
             shares.push(Share {
+                editable: simple && person.is_some_and(|p| p["type"] == "individual"),
+                removable: simple && person.is_some_and(|p| p["type"] == "individual"),
                 name: person.and_then(|p| p["name"].as_str()).unwrap_or(id).into(),
                 email: person
                     .and_then(|p| p["email"].as_str())
                     .unwrap_or_default()
                     .into(),
-                access: Access::from_rights(rights),
+                access: if simple { Access::from_rights(rights) } else { Access::Custom },
                 can_reshare: rights["mayShare"] == true,
                 can_delete: rights["mayDelete"] == true,
                 identified: person.is_some_and(|p| p["name"].as_str().is_some_and(|s| !s.is_empty()) || p["email"].as_str().is_some_and(|s| !s.is_empty())),
@@ -169,6 +174,8 @@ pub async fn sharing(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<Sh
         }
     }
     shares.sort_by_key(|p| p.name.to_lowercase());
+    let mut source = cal.clone();
+    source.details = details(&api, &data);
     Ok(Sharing {
         people: shares, listed,
         rights: rights::effective(api.read_only(), &data, account.may_create),
@@ -177,8 +184,7 @@ pub async fn sharing(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<Sh
         owner,
         access: Access::from_rights(&data["myRights"]),
         state,
-        account: acct.name.clone(),
-        url: cal.url.clone(),
+        source,
         remote: api.account,
     })
 }
@@ -194,6 +200,7 @@ async fn resolve(api: &CollectionApi, email: &str) -> Result<String> {
         .iter()
         .map(|v| v.as_str().map(str::to_owned).context("Invalid person"))
         .collect::<Result<Vec<_>>>()?;
+    ensure!(ids.len() < 50 && result["total"].as_u64().is_none_or(|n| n == ids.len() as u64), "Narrow the directory search");
     let matches: Vec<_> = people(api, &ids)
         .await?
         .into_iter()
@@ -211,11 +218,33 @@ async fn resolve(api: &CollectionApi, email: &str) -> Result<String> {
     Ok(matches.into_iter().next().unwrap().0)
 }
 
+fn simple_grant(rights: &Value) -> bool {
+    let access = Access::from_rights(rights);
+    let Ok(standard) = access.rights() else { return false };
+    rights.as_object().is_some_and(|map| map.iter().all(|(key, v)| match key.as_str() {
+        "mayUpdatePrivate" | "mayReadFreeBusy" => v.is_boolean(),
+        _ => standard.get(key) == Some(v),
+    })
+        && (access != Access::Edit || (rights["mayWriteOwn"] == true && rights["mayRSVP"] == true)))
+}
+
+fn grant_value(access: Option<Access>, current: &Value) -> Result<Value> {
+    let Some(access) = access else { return Ok(Value::Null) };
+    let mut rights = access.rights()?;
+    if current.is_object() {
+        for key in ["mayReadFreeBusy", "mayUpdatePrivate"] {
+            if let Some(value) = current.get(key) {
+                rights[key] = value.clone();
+            } else {
+                rights.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
+    Ok(rights)
+}
+
 fn patch(id: &str, access: Option<Access>, existing: &Value) -> Result<Value> {
-    let value = match access {
-        Some(a) => a.rights()?,
-        None => Value::Null,
-    };
+    let value = grant_value(access, &existing[id])?;
     let key = id.replace('~', "~0").replace('/', "~1");
     Ok(if existing.is_null() {
         ensure!(
@@ -239,23 +268,29 @@ pub async fn change_share(
     access: Option<Access>,
 ) -> Result<()> {
     ensure!(
-        original.may_share && original.listed && acct.name == original.account && acct.jmap_calendars(),
+        original.may_share && original.listed && acct.name == original.source.account && acct.jmap_calendars(),
         "You cannot manage this calendar's sharing"
     );
     let client = crate::jmap::session(acct, paths).await?;
-    let api = for_url(acct, &client, &original.url)?;
+    let api = for_url(acct, &client, &original.source.url)?;
     ensure!(api.account == original.remote, "Calendar account changed");
-    let (data, state) = get_calendar(&api, &original.url).await?;
+    let (data, state) = get_calendar(&api, &original.source.url).await?;
     ensure!(
-        state == original.state && data["myRights"]["mayShare"] == true,
+        !api.read_only() && state == original.state && data["myRights"]["mayShare"] == true,
         "Calendar permissions changed. Reopen Sharing."
     );
-    let existing = &data["shareWith"];
+    let existing = data.get("shareWith").filter(|v| v.is_null() || v.is_object())
+        .context("Sharing list unavailable. Reopen Sharing.")?;
     let id = if let Some(person) = person {
         ensure!(
-            existing.get(&person.id).is_some() && original.people.iter().any(|p| p.id == person.id && p.identified),
+            simple_grant(&existing[&person.id]) && original.people.iter().any(|p| p.id == person.id && p.identified && p.editable),
             "This person no longer has access"
         );
+        let dir = directory(acct, &api)?;
+        let people = people(&dir, std::slice::from_ref(&person.id)).await?;
+        let current = people.get(&person.id).context("Recipient unavailable. Reopen Sharing.")?;
+        ensure!(current["type"] == "individual" && current["email"].as_str().unwrap_or_default() == person.email
+            && current["name"].as_str().unwrap_or(&person.id) == person.name, "Recipient changed. Reopen Sharing.");
         person.id.clone()
     } else {
         let email = email.trim();
@@ -278,9 +313,12 @@ pub async fn change_share(
         id
     };
     let account = client.calendar_account(&api.account);
-    ensure!(account.principal.as_ref() != Some(&id) && account.owner.as_ref() != Some(&id), "Cannot change owner or your own access");
-    if let Some(role) = access {
-        for (key, value) in role.rights()?.as_object().unwrap() {
+    ensure!(account.owner == original.source.details.owner && account.principal == original.source.details.principal,
+        "Calendar account changed. Reopen Sharing.");
+    ensure!(account.principal.as_ref().is_some_and(|p| *p != id) && account.owner.as_ref().is_some_and(|o| *o != id), "Cannot change owner or your own access");
+    let requested = grant_value(access, &existing[&id])?;
+    if let Some(rights) = requested.as_object() {
+        for (key, value) in rights {
             ensure!(value != true || existing[&id][key] == true || data["myRights"][key] == true, "You cannot grant {key}");
         }
     }
@@ -288,52 +326,121 @@ pub async fn change_share(
         &api,
         "Calendar",
         "update",
-        source(&original.url)?.1,
+        source(&original.source.url)?.1,
         patch(&id, access, existing)?,
         Some(&state),
     )
     .await?;
+    let (updated, _) = get_calendar(&api, &original.source.url).await.context("Refresh to verify this permission change")?;
+    let acl = updated.get("shareWith").context("Sharing list unavailable after update")?;
+    let confirmed = if access.is_some() {
+        requested.as_object().unwrap().iter().all(|(key, v)| acl[&id][key] == *v || (v == false && acl[&id].get(key).is_none()))
+            && simple_grant(&acl[&id])
+    } else {
+        (acl.is_null() || acl.is_object()) && acl.get(&id).is_none()
+    };
+    ensure!(confirmed, "Server did not confirm this permission change. Reopen Sharing.");
     Ok(())
 }
 
-pub async fn subscribe(
-    acct: &Account,
-    paths: &Paths,
-    calendar: &crate::calendar::AvailableCalendar,
-) -> Result<()> {
-    ensure!(
-        acct.jmap_calendars(),
-        "This account syncs all available calendars automatically"
-    );
-    let client = crate::jmap::session(acct, paths).await?;
-    let api = for_url(acct, &client, &calendar.url)?;
-    let (data, state) = get_calendar(&api, &calendar.url).await?;
-    ensure!(
-        readable(&data)
-            && data["name"] == calendar.name
-            && client
-                .session()
-                .account(&api.account)
-                .is_some_and(|a| a.name() == calendar.owner),
-        "The calendar changed. Browse again."
-    );
-    if data["isSubscribed"] == false {
-        set(
-            &api,
-            "Calendar",
-            "update",
-            source(&calendar.url)?.1,
-            json!({"isSubscribed":true}),
-            Some(&state),
-        )
-        .await?;
+// Resolve a share by exact email, or revalidate a selected account by ID.
+// No principal IDs or addresses are guessed from the account label.
+async fn outside(acct: &Account, client: &crate::jmap::Client, email: Option<&str>, target: Option<&str>) -> Result<Vec<Scope>> {
+    let primary = CollectionApi::from_session(acct, client, CALENDARS)?;
+    let dir = directory(acct, &primary)?;
+    let filter = match email {
+        Some(email) => json!({"email":email}),
+        None => json!({"accountIds":[target.context("Missing account")?]}),
+    };
+    let result = dir.call("Principal/query", json!({"filter":filter, "limit":50})).await?;
+    let ids = array(&result, "ids")?;
+    ensure!(ids.len() < 50, "Narrow the search");
+    let mut found = vec![];
+    let mut seen = HashSet::new();
+    for batch in ids.chunks(dir.page().await?) {
+        let result = dir.call("Principal/get", json!({"ids":batch, "properties":["id","email","accounts"]})).await?;
+        for person in array(&result, "list")? {
+            let principal = field(person, "id")?;
+            ensure!(batch.iter().any(|id| id == principal), "Unexpected directory response");
+            if email.is_some_and(|addr| !person["email"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(addr))) { continue; }
+            for (id, account) in person["accounts"].as_object().into_iter().flatten() {
+                if target.is_some_and(|t| id != t) || client.session().account(id).is_some()
+                    || !account["accountCapabilities"][CALENDARS].is_object() { continue; }
+                ensure!(seen.insert(id.clone()) && found.len() < 50, "Ambiguous calendar directory");
+                let scoped = client.directory_calendar(&dir.account, principal, id, account)?;
+                let api = CollectionApi::for_account(acct, &scoped, CALENDARS, id.clone())?;
+                found.push(Scope { api, owner:field(account, "name")?.into(), shared:true });
+            }
+        }
     }
+    Ok(found)
+}
+
+pub async fn find_shared(acct: &Account, paths: &Paths, email: &str) -> Result<Vec<AvailableCalendar>> {
+    ensure!(acct.jmap_calendars() && email.contains('@') && !email.contains(char::is_whitespace), "Enter an email address");
+    let client = crate::jmap::session(acct, paths).await?;
+    let scopes = outside(acct, &client, Some(email), None).await
+        .context("Directory unavailable. Use your provider’s calendar settings to add shared calendars.")?;
+    let mut result = vec![];
+    for scope in scopes {
+        let page = scope.api.call("Calendar/get", json!({})).await?;
+        for c in array(&page, "list")?.iter().filter(|c| readable(c)) {
+            result.push(available(&scope, c)?);
+        }
+    }
+    Ok(result)
+}
+
+pub async fn membership(acct: &Account, paths: &Paths, calendar: &AvailableCalendar, join: bool) -> Result<()> {
+    ensure!(acct.jmap_calendars() && calendar.details.service == Service::Jmap, "Choose a JMAP calendar");
+    let client = crate::jmap::session(acct, paths).await?;
+    let (target, id) = source(&calendar.url)?;
+    let mut accounts = scopes(acct, &client)?;
+    if join && client.session().account(target).is_none() {
+        accounts.extend(outside(acct, &client, None, Some(target)).await?);
+    }
+    let scope = accounts.into_iter().find(|s| s.api.account == target).context("Account unavailable. Browse again.")?;
+    let api = &scope.api;
+    let (data, state) = get_calendar(api, &calendar.url).await?;
+    ensure!(!api.read_only() && readable(&data) && data["name"] == calendar.name && scope.owner == calendar.owner
+        && calendar.details.remote_account.as_deref() == Some(target) && calendar.details.owner == details(api, &data).owner,
+        "Calendar or permissions changed. Browse again.");
+    if data["isSubscribed"] != join {
+        ensure!(data["isSubscribed"] == !join, "Subscription state unavailable");
+        set(api, "Calendar", "update", id, json!({"isSubscribed":join}), Some(&state)).await?;
+    }
+    // The last unsubscribe may remove a secondary account from the session.
+    let refreshed = crate::jmap::session(acct, paths).await.context("Refresh your account to verify subscription")?;
+    ensure!(client.session().username() == refreshed.session().username()
+        && CollectionApi::from_session(acct, &client, CALENDARS)?.account == CollectionApi::from_session(acct, &refreshed, CALENDARS)?.account,
+        "JMAP account changed");
+    if refreshed.session().account(target).is_some() {
+        let api = for_url(acct, &refreshed, &calendar.url)?;
+        let (current, _) = get_calendar(&api, &calendar.url).await?;
+        ensure!(current["isSubscribed"] == join, "Server did not confirm subscription change");
+    } else {
+        ensure!(scope.shared && !join, "Shared account is missing. Check your provider’s calendar settings.");
+    }
+    sync_with(acct, paths, &refreshed).await.context("Subscription changed. Refresh the calendar list.")?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_grants_are_protected_and_private_settings_survive() -> Result<()> {
+        for extra in ["mayDelete", "mayShare", "mayWriteOwn", "mayRSVP", "unknown"] {
+            assert!(!simple_grant(&json!({"mayReadItems":true, (extra):true})));
+        }
+        let r = json!({"mayReadItems":true, "mayUpdatePrivate":false});
+        assert!(simple_grant(&r));
+        let next = grant_value(Some(Access::Edit), &r)?;
+        assert_eq!(next["mayUpdatePrivate"], false);
+        assert!(next.get("mayReadFreeBusy").is_none() && simple_grant(&next));
+        Ok(())
+    }
 
     #[test]
     fn permissions_target_one_principal_and_never_grant_administration() -> Result<()> {

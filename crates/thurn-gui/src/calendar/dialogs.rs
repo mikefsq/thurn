@@ -315,6 +315,7 @@ impl CalendarWin {
                 .map(|r| format!("{account} · {r}")).unwrap_or(account);
             let source = match d.service {
                 cal::Service::Jmap => "JMAP", cal::Service::Graph => "Microsoft 365",
+                cal::Service::GoogleTasks=>"Google Tasks",cal::Service::GraphTasks=>"Microsoft To Do",cal::Service::JmapTasks=>"JMAP Tasks",
                 cal::Service::CalDav => "CalDAV", _ => "Sync to refresh",
             };
             let mut info = |title, text: &str| rows.push((title, gtk::Label::builder().label(text)
@@ -323,9 +324,7 @@ impl CalendarWin {
             info("Service", source);
             if let Some(home) = &d.home { info("Home", home); }
             info("Owner", if d.owned == Some(true) { "You" } else { d.owner.as_deref().unwrap_or("Unknown") });
-            info("Contents", match (c.has_events(), c.has_tasks()) {
-                (true, true) => "Events and tasks", (true, _) => "Events", (_, true) => "Tasks", _ => "Unknown"
-            });
+            info("Contents", c.contents());
             info("Your access", &d.access_label());
             if let Some(subscribed) = d.subscribed { info("Subscription", if subscribed { "Subscribed" } else { "Not subscribed" }); }
             info("Sync", if c.sync_enabled { "Enabled on this device" } else { "Paused on this device" });
@@ -372,11 +371,12 @@ impl CalendarWin {
     pub(super) fn calendar_delete(self: &Rc<Self>, c: &Calendar) {
         let (msg, detail, button) = if c.is_subscription() {
             (format!("Unsubscribe from {}?", c.name), "Stop refreshing this read-only feed and remove its events from Thurn. The publisher’s calendar stays unchanged.".to_string(), "Unsubscribe")
-        } else if c.is_local() {
-            (format!("Delete the local calendar {}?", c.name), "This permanently deletes its events and tasks from this computer. Export the calendar first to keep a copy.".to_owned(), "Delete")
         } else {
-            (format!("Delete the calendar {}?", c.name), format!("This deletes all {} from {} on the server for everyone using this calendar on every device.",
-                if c.has_tasks() { "events and tasks" } else { "events" }, self.account_label(&c.account)), "Delete")
+            let kind = if c.has_tasks() && !c.has_events() { "task list" } else { "calendar" };
+            let where_ = if c.is_local() { "on this computer" } else { "on the server for everyone using it on every device" };
+            (format!("Delete the {kind} {}?", self.calendar_label(c)),
+                format!("This permanently deletes its {} {where_}. Export first to keep a copy.", c.contents().to_lowercase()),
+                "Delete with Contents")
         };
         let ask = gtk::AlertDialog::builder().message(msg).detail(detail).buttons(["Cancel", button]).cancel_button(0).default_button(0).build();
         let (w, c2) = (Rc::downgrade(self), c.clone());
@@ -395,20 +395,21 @@ impl CalendarWin {
             } else {
                 let Ok(acct) = g.cfg().pim_account(&c2.account) else { return };
                 me.run("Deleting", move || {
-                    thurn_core::send::block_on(cal::delete_calendar(&acct, &paths, &c2)).map(|_| format!("Deleted {}", c2.name)).map_err(|e| format!("{e:#}"))
+                    thurn_core::send::block_on(cal::delete_calendar(&acct, &paths, &c2, true)).map(|_| format!("Deleted {}", c2.name)).map_err(|e| format!("{e:#}"))
                 });
             }
         });
     }
 
     pub(super) fn new_calendar(self: &Rc<Self>) {
-        self.calendar_dialog(false);
+        self.calendar_dialog(false, cal::CollectionKind::Events);
     }
 
-    pub(super) fn calendar_dialog(self: &Rc<Self>, local: bool) {
+    pub(super) fn calendar_dialog(self: &Rc<Self>, local: bool, kind: cal::CollectionKind) {
         let Some(g) = self.gui() else { return };
         let cfg = g.cfg();
-        let mut accts: Vec<String> = cal::accounts(&cfg).into_iter().map(|a| a.name).collect();
+        let task = kind == cal::CollectionKind::Tasks;
+        let mut accts: Vec<String> = cal::accounts(&cfg).into_iter().filter(|a| cal::supports_creation(a, kind)).map(|a| a.name).collect();
         if local { accts.clear(); }
         accts.push(thurn_core::config::LOCAL_PIM.to_owned());
         let labels: Vec<_> = accts.iter().map(|key| g.account_label(key)).collect();
@@ -416,22 +417,87 @@ impl CalendarWin {
         let which = gtk::DropDown::from_strings(&refs);
         let name = gtk::Entry::builder().placeholder_text("Name").build();
         let color = Self::color_button(palette(self.cals.borrow().len()));
-        let (dlg, ok) = self.dialog("New Calendar", &[("Location", which.clone().upcast()), ("Name", name.clone().upcast()), ("Color", color.clone().upcast())], "Create Calendar");
-        crate::dialogs::require_text(&name, &ok);
+        let targets = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let (dlg, ok) = self.dialog(if task { "New Task List" } else { "New Calendar" },
+            &[("Location", which.clone().upcast()), ("", targets.clone().upcast()), ("Name", name.clone().upcast()), ("Color", color.clone().upcast())],
+            if task { "Create List" } else { "Create Calendar" });
         dlg.set_default_widget(Some(&ok));
         gtk::prelude::GtkWindowExt::set_focus(&dlg, Some(&name));
-        let (w, d2, paths) = (Rc::downgrade(self), dlg.clone(), g.paths.clone());
+        // A missing selection during discovery must not send a create to a different home.
+        let selected = Rc::new(RefCell::new(None::<Option<String>>));
+        let ready = {
+            let (ok, name, selected) = (ok.downgrade(), name.downgrade(), selected.clone());
+            move || if let (Some(ok), Some(name)) = (ok.upgrade(), name.upgrade()) {
+                ok.set_sensitive(selected.borrow().is_some() && !name.text().trim().is_empty());
+            }
+        };
+        let changed = ready.clone();
+        name.connect_changed(move |_| changed());
+        let load = {
+            let (paths, accts, cfg, selected) = (g.paths.clone(), accts.clone(), cfg.clone(), selected.clone());
+            move |which: &gtk::DropDown| {
+                selected.take();
+                ready();
+                crate::dialogs::clear_box(&targets);
+                let Some(key) = accts.get(which.selected() as usize) else { return };
+                let Ok(account) = cfg.pim_account(key) else { return };
+                if key == thurn_core::config::LOCAL_PIM || graph_calendar::uses_graph(&account) || cal::google_dav(&account)
+                    || (kind==cal::CollectionKind::Tasks && cal::task_service(&account).is_some_and(cal::Service::native_tasks)) {
+                    selected.replace(Some(None));
+                    ready();
+                    return;
+                }
+                let status = gtk::Label::builder().label("Finding writable locations…").wrap(true).max_width_chars(38).build();
+                targets.append(&status);
+                let (paths, ready, selected, status) = (paths.clone(), ready.clone(), selected.clone(), status.downgrade());
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(move || thurn_core::send::block_on(cal::creation_targets_for(&account, &paths,kind))).await;
+                    let Some(status) = status.upgrade() else { return };
+                    let Some(targets) = status.parent().and_downcast::<gtk::Box>() else { return };
+                    let choices = match result {
+                        Ok(Ok(v)) if !v.is_empty() => v,
+                        Ok(Err(e)) => return status.set_text(&e.to_string()),
+                        _ => return status.set_text("No writable location found."),
+                    };
+                    status.set_text("Calendar home or provider account");
+                    let names: Vec<_> = choices.iter().map(|(_, label)| label.as_str()).collect();
+                    let picker = gtk::DropDown::from_strings(&names);
+                    picker.set_sensitive(choices.len() > 1);
+                    targets.append(&picker);
+                    selected.replace(Some(Some(choices[0].0.clone())));
+                    ready();
+                    picker.connect_selected_notify(move |d| {
+                        selected.replace(choices.get(d.selected() as usize).map(|(id,_)| Some(id.clone())));
+                        ready();
+                    });
+                });
+            }
+        };
+        load(&which);
+        which.connect_selected_notify(load);
+        let (w, d2, paths) = (Rc::downgrade(self), dlg.downgrade(), g.paths.clone());
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };
             let n = name.text().trim().to_string();
-            if n.is_empty() {
-                return;
-            }
+            let Some(target) = selected.borrow().clone() else { return };
             let Ok(acct) = cfg.pim_account(&accts[which.selected() as usize]) else { return };
             let (paths, c) = (paths.clone(), hex(&color.rgba()));
-            d2.close();
-            me.run("Making the calendar", move || {
-                thurn_core::send::block_on(cal::create_calendar(&acct, &paths, &n, &c)).map(|_| format!("Made {n}")).map_err(|e| format!("{e:#}"))
+            if let Some(d) = d2.upgrade() { d.close(); }
+            let created = std::sync::Arc::new(std::sync::OnceLock::new());
+            let id = created.clone();
+            let after: AfterSave = Some(Box::new(move |me| {
+                if task {
+                    me.task_scope.set(id.get().copied());
+                    me.show_tasks(false);
+                    me.fill_tasks();
+                }
+            }));
+            me.run_job("Creating collection", None, after, false, move || {
+                let result = thurn_core::send::block_on(cal::create_collection(&acct, &paths, kind, target.as_deref(), &n, &c));
+                result.map(|cal| {
+                    let _ = created.set(cal.task_list_id());
+                    format!("Created {} · {}", cal.name, cal.contents())
+                }).map_err(|e| format!("{e:#}"))
             });
         });
         dlg.present();

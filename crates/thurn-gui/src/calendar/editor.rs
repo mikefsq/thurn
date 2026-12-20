@@ -44,22 +44,28 @@ impl CalendarWin {
 pub(super) struct EditorCalendars {
     pub(super) which: gtk::DropDown,
     pub(super) original: Option<i64>,
-    pub(super) ids: RefCell<Vec<i64>>,
+    pub(super) ids: RefCell<Vec<(i64, cal::TaskListId)>>,
 }
 
 impl EditorCalendars {
     pub(super) fn selected(&self) -> Option<i64> {
+        self.selection().map(|(id, _)| id)
+    }
+
+    fn selection(&self) -> Option<(i64, cal::TaskListId)> {
         self.ids.borrow().get(self.which.selected() as usize).copied()
     }
 
     pub(super) fn update(&self, g: &Gui, calendars: &[Calendar], preferred: Option<i64>) {
         let choices: Vec<_> = calendars.iter().filter(|c| Some(c.id) == self.original || (c.can_add() && c.has_events())).collect();
-        let ids: Vec<_> = choices.iter().map(|c| c.id).collect();
+        let ids: Vec<_> = choices.iter().map(|c| (c.id, c.task_list_id())).collect();
         if ids == *self.ids.borrow() { return; }
-        let selected = preferred.and_then(|id| ids.iter().position(|i| *i == id)).unwrap_or(0);
+        let previous = self.selection();
+        let selected = ids.iter().position(|i| Some(i.0) == preferred && previous.is_none_or(|old| old == *i))
+            .map_or(gtk::INVALID_LIST_POSITION, |i| i as u32);
         let names: Vec<_> = choices.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.display_label(), g.account_label(&c.account)) }).collect();
         self.which.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
-        self.which.set_selected(selected as u32);
+        self.which.set_selected(selected);
         *self.ids.borrow_mut() = ids;
     }
 }
@@ -463,7 +469,10 @@ impl CalendarWin {
         let original = existing.as_ref().map(|(_, o)| o.calendar);
         let picker = Rc::new(EditorCalendars { which: which.clone(), original, ids: RefCell::default() });
         let cals = self.cals.borrow();
-        let preferred = original.or_else(|| self.prefs.borrow().default_calendar.as_ref().and_then(|d| cals.iter().find(|c| c.name.eq_ignore_ascii_case(d)).map(|c| c.id)));
+        let preferred = original.or_else(|| match cal::CollectionKind::Events.destination(&g.cfg(), &cals) {
+            Ok(c) => Some(c.id),
+            Err(e) => { self.status.set_text(&e.to_string()); None }
+        });
         picker.update(&g, &cals, preferred);
         drop(cals);
         *self.editor_calendars.borrow_mut() = Some(picker.clone());
@@ -965,7 +974,7 @@ impl EditorActions<'_> {
             let decide = move |scope: Scope| {
                 let send_to = people.as_ref().filter(|(_, _, l)| scope == Scope::Series && !l.is_empty()).map(|(_, from, list)| {
                     let names = list.iter().map(|a| a.email.as_str()).collect::<Vec<_>>().join(", ");
-                    let source = picker.selected().and_then(|id| me.calendar(id)).filter(graph_calendar::is_graph)
+                    let source = picker.selection().and_then(|(id, key)| me.calendar(id).filter(|c| c.task_list_id() == key)).filter(graph_calendar::is_graph)
                         .map(|c| format!("Microsoft 365 ({})", me.account_label(&c.account))).unwrap_or_else(|| from.email.clone());
                     format!("From {source}\nTo {names}\nSave Only skips the invitation email. Your provider may send meeting updates.")
                 });
@@ -1084,7 +1093,7 @@ pub(super) fn save_event(
     paths: &thurn_core::Paths,
     after: AfterSave,
 ) {
-    let chosen = picker.selected().and_then(|id| me.calendar(id));
+    let chosen = picker.selection().and_then(|(id, key)| me.calendar(id).filter(|c| c.task_list_id() == key));
     let calendar = match &ex {
         Some((o, _)) => me.calendar(o.calendar),
         None => chosen.clone(),

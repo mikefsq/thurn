@@ -3,11 +3,11 @@ use super::*;
 impl CalendarWin {
     /// Runs a server call on a thread, then reloads from the cache.
     pub(super) fn run(self: &Rc<Self>, what: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
-        self.run_job(what, None, false, job);
+        self.run_job(what, None, None, false, job);
     }
 
     pub(super) fn run_config(self: &Rc<Self>, what: &str, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
-        self.run_job(what, None, true, job);
+        self.run_job(what, None, None, true, job);
     }
 
     // Only dismiss the editor which submitted this operation, and only on success.
@@ -18,17 +18,17 @@ impl CalendarWin {
     pub(super) fn run_edit_then(self: &Rc<Self>, what: &str, after: AfterSave, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         let Some(form) = self.editor.child().filter(|w| w.is_sensitive()) else { return };
         form.set_sensitive(false);
-        self.run_job(what, Some((form, after)), false, job);
+        self.run_job(what, Some(form), after, false, job);
     }
 
     pub(super) fn current(&self) -> bool {
         self.gui().is_some_and(|g| g.windows.calendar.borrow().as_deref().is_some_and(|w| std::ptr::eq(w,self)))
     }
 
-    pub(super) fn run_job(self: &Rc<Self>, what: &str, form: Option<(gtk::Widget, AfterSave)>, config_changed: bool, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    pub(super) fn run_job(self: &Rc<Self>, what: &str, form: Option<gtk::Widget>, after: AfterSave, config_changed: bool, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         if self.jobs.begin_or_queue() {
             let what = what.to_owned();
-            self.jobs.enqueue(Box::new(move |me| me.run_job(&what, form, config_changed, job)));
+            self.jobs.enqueue(Box::new(move |me| me.run_job(&what, form, after, config_changed, job)));
             return;
         }
         if self.current() { self.status.set_text(&format!("{what}…")); }
@@ -56,19 +56,18 @@ impl CalendarWin {
                 if reload && !me.current() && let Some(win) = g.windows.calendar.borrow().clone() { win.reload(); }
             }
             if me.current() {
-                let mut resume = None;
-                if let Some((form, after)) = form {
+                let mut resume = after.filter(|_| result.is_ok());
+                if let Some(form) = form {
                     form.set_sensitive(true);
                     if result.is_ok() && me.editor.child().as_ref() == Some(&form) {
                         dismiss_editor(&me.editor);
-                        resume = after;
-                    }
+                    } else { resume = None; }
                 }
                 if reload { me.reload(); }
                 me.status.set_text(result.as_deref().unwrap_or_default());
                 if let Some(next) = resume { next(&me); }
                 if let Err(e) = result {
-                    gtk::AlertDialog::builder().message("The calendar was not changed").detail(&e).build().show(Some(&me.window));
+                    gtk::AlertDialog::builder().message("Calendar operation failed").detail(&e).build().show(Some(&me.window));
                 }
             }
             me.jobs.complete(&me);

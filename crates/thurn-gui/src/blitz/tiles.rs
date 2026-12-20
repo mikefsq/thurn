@@ -1,5 +1,7 @@
 //! Keep the visible page and its neighbors in GTK. The layout viewport in
 //! Blitz stays the same size, even when painting beyond the visible area.
+//! Opaque RGB frames save a quarter of the pixel storage without reducing
+//! lookahead or increasing the number of paints during scrolling.
 use super::protocol::Area;
 use gtk::{gdk, glib, graphene::Rect, prelude::*, subclass::prelude::*};
 use std::cell::RefCell;
@@ -96,8 +98,7 @@ mod imp {
                 if partial {
                     snap.push_clip(&Rect::new(rect.x(), 0., rect.width(), tiles.anchor as f32));
                 }
-                // Sender colors assume a white canvas when the HTML is transparent.
-                snap.append_color(&gdk::RGBA::WHITE, &rect);
+                // The worker has already composited transparency over white.
                 snap.append_texture(texture, &rect);
                 if partial {
                     snap.pop();
@@ -156,6 +157,15 @@ impl Canvas {
     pub fn ready(&self) -> bool {
         !self.imp().tiles.borrow().frames.is_empty() && self.width() > 8 && self.height() > 8
     }
+
+    #[cfg(test)]
+    pub fn covers(&self, view: Area) -> bool {
+        let tiles = self.imp().tiles.borrow();
+        (view.y..view.y + view.height).all(|y| tiles.frames.iter().any(|(a, _)| {
+            let end = if a.y == 0 && tiles.anchor != 0 { tiles.anchor } else { a.y + a.height };
+            (a.y..end).contains(&y)
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +195,28 @@ mod tests {
             }
         }
         assert_eq!(paints, 8);
+    }
+
+    #[test]
+    fn hidpi_scroll_edges_stay_prefetched() {
+        for scale in [1, 2, 3, 4] {
+            let mut tiles = Tiles::default();
+            let initial = Area { scale, ..VIEW };
+            tiles.put(initial, (), EXTENT, true, initial);
+            for step in (0..=90).chain((0..90).rev()) {
+                let view = Area { y: step * 24, ..initial };
+                for edge in [view.y, view.y + view.height - 1] {
+                    assert!(
+                        tiles.frames.iter().any(|(a, _)| (a.y..a.y + a.height).contains(&edge)),
+                        "unpainted edge at scale {scale}, y={}, edge={edge}", view.y
+                    );
+                }
+                while let Some(a) = tiles.next(view) {
+                    tiles.put(a, (), EXTENT, false, view);
+                }
+                assert!(tiles.frames.len() <= 6);
+            }
+        }
     }
 
     #[test]

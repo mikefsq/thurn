@@ -57,7 +57,7 @@ impl ConfigEdit {
 
     // Include services borrowing this sign-in, but never change another
     // provider's settings or a service using its own explicit password.
-    pub(crate) fn disable_denied(&self, owner: &str, contacts: bool, calendar: bool) -> Result<()> {
+    pub(crate) fn disable_denied(&self, owner: &str, contacts: bool, calendar: bool, tasks: bool) -> Result<()> {
         let mut doc = self.document()?;
         for section in ["account", "dav"] {
             let Some(entries) = doc.get_mut(section).and_then(|a| a.as_array_of_tables_mut()) else { continue };
@@ -70,6 +70,7 @@ impl ConfigEdit {
                     continue;
                 }
                 let own = account_key(entry) == Some(owner);
+                if own && tasks { entry["tasks_enabled"] = toml_edit::value(false); }
                 for (name, denied) in [("dav", contacts), ("cal", calendar)] {
                     if denied && let Some(d) = entry.get_mut(name).and_then(|v| v.as_table_like_mut())
                         && (linked(d) || own && !["oauth_account", "password", "password_cmd"].iter().any(|k| d.contains_key(k))) {

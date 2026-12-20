@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::{SignedDuration, civil::{DateTime, Time}};
 use thurn_core::Paths;
-use thurn_core::calendar::{self, Calendar, Edit, Repeat, Tz};
+use thurn_core::calendar::{self, Calendar, CollectionKind, Edit, Repeat, Tz};
 use thurn_core::config::Config;
 use thurn_core::send::block_on;
 use thurn_core::store::Store;
@@ -16,11 +16,38 @@ fn parse_time(s: &str) -> Result<DateTime> {
     calendar::input::typed_datetime(s, Tz::LOCAL.now().date()).ok_or_else(|| anyhow!("{s}: give a date like 2026-12-03 or 2026-12-03 14:00"))
 }
 
+fn task_fields(opts:&crate::accounts_ui::Args, store:&Store, cal:&Calendar) -> Result<calendar::TaskEdit> {
+    use calendar::TaskDate;
+    let date = |d:String| -> Result<_> { Ok(match d.as_str() {
+        "-" => None,
+        _ if d.len() == 10 => Some(TaskDate::Day(d.parse()?)),
+        _ => Some(TaskDate::Time {local:parse_time(&d)?,zone:None}),
+    }) };
+    let parent = opts.get("parent").map(|key| -> Result<_> {
+        if key == "-" { return Ok(None); }
+        let lists = std::slice::from_ref(cal);
+        let mut found = calendar::tasks(lists,&calendar::lookup(store,lists,calendar::Lookup::Tasks)?).into_iter()
+            .filter(|t| t.binding.uid == key || t.summary.eq_ignore_ascii_case(&key));
+        let first = found.next().context("No such parent in this list")?;
+        anyhow::ensure!(found.next().is_none(),"Ambiguous parent. Specify its UID.");
+        Ok(Some(first.binding))
+    }).transpose()?;
+    Ok(calendar::TaskEdit {
+        title:opts.get("title"), notes:opts.get("notes"), parent,
+        categories:opts.get("categories").map(|s| if s=="-"{vec![]}else{s.split(',').map(str::to_owned).collect()}),
+        reminder:opts.get("reminder").map(|s| if s=="-"{Ok(None)}else{s.parse().map(Some)}).transpose()?,
+        priority:opts.get("priority").map(|s| s.parse()).transpose()?,
+        order:opts.get("order").map(|s| s.parse()).transpose()?,
+        planned:opts.get("planned").map(|s| if s == "-" { Ok(None) } else { s.parse().map(Some) }).transpose()?,
+        start:opts.get("start").map(date).transpose()?, deadline:opts.get("due").map(date).transpose()?,
+    })
+}
+
 fn pick(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<Calendar> {
-    let mut cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().filter(|c| (c.can_add() && c.has_events()) || name.is_some());
+    let cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?;
     match name {
         Some(n) => crate::select::one_calendar(cfg, cals, n),
-        None => cals.next().ok_or_else(|| anyhow!("Create a calendar with thurn-cli calendar new-local NAME or sync a calendar account.")),
+        None => CollectionKind::Events.destination(cfg, &cals).cloned(),
     }
 }
 
@@ -62,17 +89,26 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
     let opts = match command {
         None | Some("sync") => parse(&[], &["force"], 0, 1)?,
         Some("sharing") => parse(&[], &[], 2, 2)?,
-        Some("browse") => parse(&[], &[], 1, 1)?,
+        Some("browse") => parse(&["email"], &[], 1, 1)?,
+        Some("pause" | "resume") => parse(&[], &[], 1, 1)?,
+        Some("join") => parse(&["email"], &[], 2, 2)?,
+        Some("leave") => parse(&[], &["confirm"], 2, 2)?,
         Some("show") => parse(&["calendar"], &[], 1, 1)?,
-        Some("tasks") => parse(&[], &["all"], 0, 0)?,
-        Some("task-add") => parse(&["calendar", "due"], &[], 1, 1)?,
-        Some("task-done") => parse(&["calendar"], &["undo"], 1, 1)?,
+        Some("task-queue") => parse(&["discard","show"],&[],0,0)?,
+        Some("tasks") => parse(&["calendar"], &["all"], 0, 0)?,
+        Some("task-add" | "task-edit") => parse(&["calendar", "due","start","planned","notes","parent","order","priority","title","categories","reminder"], &["offline"], 1, 1)?,
+        Some("task-move") => parse(&["calendar","to"],&[],1,1)?,
+        Some("task-delete") => parse(&["calendar"],&["offline"],1,1)?,
+        Some("task-done") => parse(&["calendar"], &["undo","offline"], 1, 1)?,
         Some("import") => parse(&["calendar"], &[], 1, 1)?,
         Some("export") => parse(&[], &[], 1, 2)?,
         Some("subscribe") => parse(&["color", "refresh"], &[], 2, 2)?,
-        Some("unsubscribe" | "delete-calendar") => parse(&[], &[], 1, 1)?,
-        Some("new-local") => parse(&["color"], &[], 1, 1)?,
-        Some("new-calendar") => parse(&["color"], &[], 2, 2)?,
+        Some("unsubscribe" | "homes" | "default-calendar" | "default-task-list" | "provider-default") => parse(&[], &[], 1, 1)?,
+        Some("delete-calendar") => parse(&[], &["remove-contents"], 1, 1)?,
+        Some("rename-calendar") => parse(&[], &[], 2, 2)?,
+        Some("new-local") => parse(&["color"], &["mixed"], 1, 1)?,
+        Some("new-task-list") => parse(&["color", "home"], &[], 1, 2)?,
+        Some("new-calendar") => parse(&["color", "home"], &[], 2, 2)?,
         Some("agenda") => parse(&["tz"], &["alerts"], 0, 2)?,
         Some("add") => parse(&["alert", "calendar", "location", "repeat", "tz"], &["all-day"], 2, 3)?,
         Some("edit") => parse(&["title", "location", "alert", "on", "following"], &["overwrite"], 1, 1)?,
@@ -93,7 +129,7 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
     if command == Some("move") && !opts.flags.contains_key("to") {
         return Err(crate::UsageError("--to CALENDAR".into()).into());
     }
-    let (ref cfg, ref paths) = profile.settings(matches!(command, Some("new-local" | "subscribe")))?;
+    let (ref cfg, ref paths) = profile.settings(matches!(command, Some("new-local" | "new-task-list" | "subscribe")))?;
     match command {
         Some("sharing") => {
             let a = cfg.pim_account(cfg.account_key(opts.arg(0, "calendar account")?)?)?;
@@ -113,11 +149,52 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        Some("browse") => {
+        Some("homes") => {
+            let a = cfg.pim_account(cfg.account_key(&p[0])?)?;
+            for (key, label) in block_on(calendar::creation_targets(&a, paths))? {
+                println!("{label}  {key}");
+            }
+            Ok(())
+        }
+        Some("pause" | "resume") => {
+            let store = Store::open(paths)?;
+            let cal = crate::select::one_calendar(cfg, calendar::calendars(&store)?, &p[0])?;
+            let acct = cfg.pim_account(&cal.account)?;
+            let resume = command == Some("resume");
+            store.set_calendar_sync(&cal, resume)?;
+            if resume { block_on(calendar::sync(&acct, paths))?; }
+            println!("{} · {} on this device", cal.name, if resume { "Sync enabled" } else { "Sync paused" });
+            Ok(())
+        }
+        Some("leave") => {
+            let a = cfg.pim_account(cfg.account_key(&p[0])?)?;
+            let cals = calendar::calendars(&Store::open(paths)?)?;
+            let c = crate::select::one_calendar(cfg, cals.into_iter().filter(|c| c.account == a.name), &p[1])?;
+            anyhow::ensure!(opts.has("confirm"), "Use --confirm to unsubscribe on all devices. A shared account may disappear. Add it again through your provider or Browse.");
+            block_on(calendar::change_membership(&a, paths, &c, false))?;
+            println!("Unsubscribed from {}", c.name);
+            Ok(())
+        }
+        Some("browse" | "join") => {
             let a = cfg.pim_account(cfg.account_key(opts.arg(0, "calendar account")?)?)?;
-            for c in block_on(calendar::browse(&a, paths))? {
-                println!("{} [{}] {} · {}", c.name, c.owner, if c.subscribed { "subscribed" } else { "available" },
-                    c.details.access_label());
+            if command == Some("join") && calendar::google_dav(&a) {
+                return block_on(calendar::google_membership(&a, paths, &p[1], true));
+            }
+            let rows = match opts.get("email") {
+                Some(email) => block_on(calendar::find_shared(&a, paths, &email))?,
+                None => block_on(calendar::browse(&a, paths))?,
+            };
+            if command == Some("join") {
+                let mut found = rows.iter().filter(|c| c.name == p[1] || c.url == p[1]);
+                let c = found.next().context("No matching shared calendar")?;
+                anyhow::ensure!(found.next().is_none(), "Ambiguous calendar. Use its URL.");
+                block_on(calendar::membership(&a, paths, c, true))?;
+                println!("Subscribed to {}", c.name);
+                return Ok(());
+            }
+            for c in rows {
+                println!("{} [{}] {} · {} · {} · {}", c.name, c.owner, if c.subscribed { "subscribed" } else { "available" },
+                    c.contents(), c.details.access_label(), c.url);
             }
             Ok(())
         }
@@ -156,12 +233,16 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             if failed { bail!("some calendars did not sync") } else { Ok(()) }
         }
         Some("list") => {
-            for c in calendar::visible_calendars(&Store::open(paths)?, cfg)? {
+            let store = Store::open(paths)?;
+            for c in calendar::configured_calendars(&store,cfg)?.iter().filter(|c| !c.sync_enabled) {
+                println!("{} [{}] (sync paused) {}", c.name, cfg.account_label(&c.account), c.url);
+            }
+            for c in calendar::visible_calendars(&store, cfg)? {
                 let ro = if c.readonly { " (read only)" } else { "" };
                 let acct = if c.is_subscription() { "subscription" } else { cfg.account_label(&c.account) };
                 let remote = c.remote_label().map(|s| format!(" · {s}")).unwrap_or_default();
                 let default = if c.details.default_calendar == Some(true) { " (account default)" } else { "" };
-                println!("{} [{acct}{remote}]{ro}{default} {}", c.name, c.url);
+                println!("{} [{acct}{remote}]{ro}{default} · {} {}", c.name, c.contents(), c.url);
             }
             Ok(())
         }
@@ -178,10 +259,25 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             crate::terminal::export(&record.ical.to_string());
             Ok(())
         }
+        Some("task-queue") => {
+            let store=Store::open(paths)?;
+            if let Some(id)=opts.get("discard") { return store.discard_task_operation(&id); }
+            let ops=store.task_operations(None)?;
+            if let Some(id)=opts.get("show"){
+                let op=ops.iter().find(|op|op.id==id).context("Unknown task operation")?;
+                println!("{}",op.draft.as_ref().or(op.original.as_ref()).unwrap());
+            }else{
+                for op in ops {println!("{}  {}  {}  {}  {}",op.id,cfg.account_label(&op.account),op.state,op.action(),op.uid);}
+            }
+            Ok(())
+        }
         Some("tasks") => {
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
             let all = opts.has("all");
+            let cals = if let Some(n) = opts.get("calendar") {
+                vec![crate::select::one_calendar(cfg, cals.into_iter().filter(|c| c.has_tasks()), &n)?]
+            } else { cals };
             for t in calendar::tasks(&cals, &calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?).into_iter().filter(|t| all || !(t.done || t.cancelled)) {
                 let list = cals.iter().find(|c| c.id == t.calendar).map(|c| c.name.as_str()).unwrap_or("");
                 let due = match t.due() {
@@ -189,24 +285,26 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                     Some(d) => format!(" (due {})", d.strftime("%a %Y-%m-%d")),
                     None => String::new(),
                 };
-                println!("[{}] {}{due} [{list}]", if t.cancelled { "cancelled" } else if t.done { "x" } else { " " }, t.summary);
+                println!("{}[{}] {}{due} [{list}]", "  ".repeat(t.depth.min(32)), if t.cancelled { "cancelled" } else if t.done { "x" } else { " " }, t.summary);
             }
             Ok(())
         }
         Some("task-add") => {
             let title = &p[0];
-            let due = opts.get("due").map(|d| parse_time(&d).map(|t| t.date())).transpose()?;
             let store = Store::open(paths)?;
-            let lists: Vec<Calendar> = calendar::visible_calendars(&store, cfg)?.into_iter().filter(|c| c.can_create_task()).collect();
+            let lists = calendar::visible_calendars(&store, cfg)?;
             let cal = match opts.get("calendar") {
-                Some(n) => crate::select::one_calendar(cfg, lists, &n)?,
-                None => lists.into_iter().next().ok_or_else(|| anyhow!("no calendar here takes tasks"))?,
+                Some(n) => crate::select::one_calendar(cfg, lists.into_iter().filter(Calendar::can_create_task), &n)?,
+                None => CollectionKind::Tasks.destination(cfg, &lists)?.clone(),
             };
-            block_on(calendar::create_task(&cfg.pim_account(&cal.account)?, paths, &cal, title, due))?;
+            let mut edit = task_fields(&opts,&store,&cal)?;
+            edit.title = Some(title.clone());
+            let id=block_on(calendar::create_or_queue(&cfg.pim_account(&cal.account)?, paths, &cal, &edit,opts.has("offline")))?;
+            if opts.has("offline") && !cal.is_local(){println!("Queued task {id}");return Ok(())}
             println!("added task {title} to {}", cal.name);
             Ok(())
         }
-        Some("task-done") => {
+        Some("task-done" | "task-edit" | "task-delete" | "task-move") => {
             let title = &p[0];
             let store = Store::open(paths)?;
             let mut cals = calendar::visible_calendars(&store, cfg)?;
@@ -214,19 +312,31 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                 cals = vec![crate::select::one_calendar(cfg, cals, &name)?];
             }
             let objs = calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?;
-            let mut matches = calendar::tasks(&cals, &objs).into_iter().filter(|t| t.summary.eq_ignore_ascii_case(title));
+            let mut matches = calendar::tasks(&cals, &objs).into_iter().filter(|t| t.summary.eq_ignore_ascii_case(title) || &t.binding.uid == title);
             let t = matches.next().ok_or_else(|| anyhow!("no task called {title:?}"))?;
             anyhow::ensure!(matches.next().is_none(), "Multiple tasks called {title:?}. Use --calendar ACCOUNT/NAME or select the task in Calendar.");
             let cal = cals.iter().find(|c| c.id == t.calendar).ok_or_else(|| anyhow!("its list is gone; sync"))?;
-            let undo = opts.has("undo");
-            block_on(calendar::change_task(&cfg.pim_account(&cal.account)?, paths, cal, &t, calendar::TaskChange::SetDone(!undo)))?;
-            println!("{} {title}", if undo { "reopened" } else { "done:" });
+            if command==Some("task-move"){
+                let dest=pick(cfg,paths,Some(&opts.get("to").context("Choose --to LIST")?))?;
+                return calendar::move_local_tasks(paths,cal,&dest,&t);
+            }
+            let account = cfg.pim_account(&cal.account)?;
+            let edit=(command==Some("task-edit")).then(||task_fields(&opts,&store,cal)).transpose()?;
+            let undo=opts.has("undo");
+            let change=if command==Some("task-delete"){calendar::TaskChange::Delete}else{calendar::TaskChange::SetDone(!undo)};
+            block_on(calendar::update_task(&account,paths,cal,&t,change,edit.as_ref(),opts.has("offline")))?;
+            if opts.has("offline") && !cal.is_local(){println!("Queued change to {title}");}
+            else if command==Some("task-done"){println!("{} {title}",if undo{"reopened"}else{"done:"});}
             Ok(())
         }
         Some("import") => {
             let file = &p[0];
             let text = std::fs::read_to_string(file)?;
-            let cal = pick(cfg, paths, opts.get("calendar").or(cfg.calendar.default_calendar.clone()).as_deref())?;
+            let cal = if opts.get("calendar").is_none() && calendar::parse_ical(&text).is_some_and(|root|
+                root.children_named("VEVENT").next().is_none() && root.children_named("VTODO").next().is_some()) {
+                let cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?;
+                CollectionKind::Tasks.destination(cfg, &cals)?.clone()
+            } else { pick(cfg, paths, opts.get("calendar").as_deref())? };
             let n = block_on(calendar::import_ics(cfg, paths, &cal, &text))?;
             println!("imported {n} {} into {}", if cal.is_local() { "items" } else { "events" }, cal.name);
             Ok(())
@@ -258,24 +368,30 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             println!("unsubscribed from {name}");
             Ok(())
         }
-        Some("new-local") => {
-            let name = opts.arg(0, "calendar name")?;
-            let acct = cfg.pim_account(thurn_core::config::LOCAL_PIM)?;
-            block_on(calendar::create_calendar(&acct, paths, name, opts.get("color").as_deref().unwrap_or("")))?;
-            println!("Created local calendar {name}");
+        Some("new-local" | "new-calendar" | "new-task-list") => {
+            let (key, name) = if p.len() == 1 { (thurn_core::config::LOCAL_PIM, &p[0]) }
+                else { (cfg.account_key(&p[0])?, &p[1]) };
+            let kind = if command == Some("new-task-list") { CollectionKind::Tasks }
+                else if opts.has("mixed") { CollectionKind::Mixed } else { CollectionKind::Events };
+            let c = block_on(calendar::create_collection(&cfg.pim_account(key)?, paths, kind,
+                opts.get("home").as_deref(), name, opts.get("color").as_deref().unwrap_or("")))?;
+            println!("Created {} [{}] · {}", c.name, cfg.account_label(key), c.contents());
             Ok(())
         }
-        Some("new-calendar") => {
-            let (Some(acct), Some(name)) = (p.first(), p.get(1)) else { return Err(crate::usage("calendar")) };
-            block_on(calendar::create_calendar(&cfg.pim_account(cfg.account_key(acct)?)?, paths, name, opts.get("color").as_deref().unwrap_or("")))?;
-            println!("made calendar {name}");
-            Ok(())
-        }
-        Some("delete-calendar") => {
-            let name = &p[0];
-            let c = pick(cfg, paths, Some(name))?;
-            block_on(calendar::delete_calendar(&cfg.pim_account(&c.account)?, paths, &c))?;
-            println!("deleted calendar {name}");
+        Some("default-calendar" | "default-task-list" | "provider-default" | "rename-calendar" | "delete-calendar") => {
+            let c = pick(cfg, paths, Some(&p[0]))?;
+            let acct = cfg.pim_account(&c.account)?;
+            match command {
+                Some("default-calendar") => CollectionKind::Events.set_default(paths, &c)?,
+                Some("default-task-list") => CollectionKind::Tasks.set_default(paths, &c)?,
+                Some("provider-default") => block_on(calendar::set_provider_default(&acct, paths, &c))?,
+                Some("rename-calendar") => {
+                    anyhow::ensure!(!p[1].trim().is_empty(), "Enter a new name");
+                    block_on(calendar::set_calendar(&acct, paths, &c, p[1].trim(), ""))?;
+                }
+                _ => block_on(calendar::delete_calendar(&acct, paths, &c, opts.has("remove-contents")))?,
+            }
+            println!("{} · {} [{}]", command.unwrap(), c.name, cfg.account_label(&c.account));
             Ok(())
         }
         Some("agenda") => {
@@ -330,7 +446,7 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                 Some(x) if x.to_ascii_uppercase().starts_with("FREQ=") => Repeat::Custom(x.to_ascii_uppercase()),
                 Some(x) => bail!("--repeat {x}: never, daily, weekly, monthly, yearly, or a rule like FREQ=WEEKLY;BYDAY=MO,WE"),
             };
-            let cal = pick(cfg, paths, opts.get("calendar").or(cfg.calendar.default_calendar.clone()).as_deref())?;
+            let cal = pick(cfg, paths, opts.get("calendar").as_deref())?;
             let acct = &cfg.pim_account(&cal.account)?;
             let alert = match opts.get("alert") {
                 Some(m) => calendar::Alert::Before(m.parse().map_err(|_| anyhow!("--alert MINUTES (before the start)"))?),

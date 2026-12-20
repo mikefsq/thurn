@@ -45,6 +45,16 @@ strip = true
 lto = "thin"
 codegen-units = 4
 
+# Optimized local builds with faster edit/build cycles than release.
+[profile.dev-fast]
+inherits = "release"
+opt-level = 2
+incremental = true
+lto = "off"
+codegen-units = 16
+debug = "line-tables-only"
+strip = "none"
+
 # Optimized binaries with source locations for sampled profiles.
 [profile.profiling]
 inherits = "release"

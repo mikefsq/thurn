@@ -91,7 +91,7 @@ const MICROSOFT_SEND_ROUTES: [&str; 2] = ["Graph", "SMTP"];
 fn google_privacy_notice() -> gtk::Label {
     let notice = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(60).build();
     notice.set_markup(&format!(
-        "Thurn syncs directly with Google. It saves a copy of the mail, calendars and contacts you choose to sync on this device.\n\
+        "Thurn syncs directly with Google. It saves a copy of the mail, calendars, tasks and contacts you choose to sync on this device.\n\
          Thurn follows Google’s <a href=\"https://developers.google.com/terms/api-services-user-data-policy#limited-use\">Limited Use requirements</a>. \
          <a href=\"{PRIVACY_URL}\">Privacy Statement</a>"
     ));
@@ -125,6 +125,7 @@ enum Kind {
     Dir,
     /// Store event calendar selections as account/name.
     Calendar,
+    Destination(thurn_core::calendar::CollectionKind),
     Choice(&'static [&'static str]),
     LabeledChoice(&'static [&'static str], &'static [&'static str]),
 }
@@ -523,9 +524,11 @@ impl Settings {
             let dot = gtk::Label::new(None);
             dot.set_markup(&format!("<span foreground=\"{}\">●</span>", cfg.account_color(&a.name)));
             let services = if a.mail_enabled { a.server() } else {
-                match (a.dav.as_ref().is_some_and(|d| d.enabled != Some(false)), a.cal.as_ref().is_some_and(|d| d.enabled != Some(false))) {
-                    (true, true) => "Contacts and calendars", (true, false) => "Contacts", (false, true) => "Calendars", _ => "Mail disabled",
-                }.into()
+                let mut services=Vec::new();
+                if a.dav.as_ref().is_some_and(|d| d.enabled != Some(false)){services.push("Contacts");}
+                if a.calendars_enabled(){services.push("Calendars");}
+                if a.tasks_enabled(){services.push("Tasks");}
+                if services.is_empty(){"Mail disabled".into()}else{services.join(" · ")}
             };
             let row = Self::account_row(&a.name, cfg.account_label(&a.name), &services, Some(dot.upcast()));
             row.add_css_class(if a.mail_enabled { "mail-group" } else { "pim-group" });
@@ -692,8 +695,25 @@ impl Settings {
                 which.set_selected(at.map_or(0, |i| i as u32 + 1));
                 which.upcast()
             }
-            Kind::Calendar => {
+            Kind::Destination(dest) => {
                 let cals = &data.calendars;
+                let gui = self.gui.upgrade();
+                let mut names = vec!["Automatic".to_string()];
+                for c in cals.iter().filter(|c| dest.writable(c)) {
+                    options.push(c.preference_key());
+                    names.push(format!("{} ({})", c.display_label(), gui.as_ref().map_or_else(|| c.account.clone(), |g| g.account_label(&c.account))));
+                }
+                if let Some(o) = &original && !options.contains(o) {
+                    options.push(o.clone());
+                    names.push(if o.starts_with("id:") { "Unavailable — choose another".into() } else { format!("{o} (by name)") });
+                }
+                let d = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+                d.set_selected(options.iter().position(|key| Some(key) == original.as_ref()).map_or(0, |i| i as u32 + 1));
+                d.set_tooltip_text(Some(hint));
+                d.upcast()
+            }
+            Kind::Calendar => {
+                let cals: Vec<_> = data.calendars.iter().filter(|c| c.has_events()).collect();
                 options = cals.iter().map(|c| format!("{}/{}", c.account, c.name)).collect();
                 let mut shown = vec!["Ask (the last one used)".to_string()];
                 let gui = self.gui.upgrade();
@@ -883,11 +903,13 @@ impl Settings {
             Err(e) => return self.say(&format!("Could not read settings: {e:#}"), true),
         };
         let mut data = FormData { values, ..Default::default() };
-        if cfg.accounts.iter().any(|a| a.name == name) && let Some(gui) = self.gui.upgrade() {
-            data.folders = gui.store.selectable_folder_names(name).unwrap_or_default();
-            data.signatures = accounts::signature_names(&cfg);
+        if let Some(gui) = self.gui.upgrade() {
+            if cfg.accounts.iter().any(|a| a.name == name) {
+                data.folders = gui.store.selectable_folder_names(name).unwrap_or_default();
+                data.signatures = accounts::signature_names(&cfg);
+            }
             data.calendars = thurn_core::calendar::visible_calendars(&gui.store, &cfg).unwrap_or_default();
-            data.calendars.retain(|c| c.can_add() && c.has_events());
+            data.calendars.retain(|c| c.can_add());
         }
         self.data.replace(data);
         let local = cfg.local.iter().find(|l| l.name == name);
@@ -987,17 +1009,18 @@ impl Settings {
             let g = self.section(&t, "Calendar");
             self.field(&g, 0, "", "Time zones", &["calendar", "timezone_support"], Kind::Check, "Show the time zone selector");
             self.field(&g, 1, "", "Week starts", &["calendar", "week_start"], Kind::Choice(&["monday", "sunday"]), "");
-            self.field(&g, 10, "", "Times", &["calendar", "time_format"], Kind::Choice(&["24h", "12h"]), "24h: 14:30 · 12h: 2:30 PM");
+            self.field(&g, 13, "", "Times", &["calendar", "time_format"], Kind::Choice(&["24h", "12h"]), "24h: 14:30 · 12h: 2:30 PM");
             self.field(&g, 2, "", "Working day from", &["calendar", "day_start"], Kind::Port, "hour, e.g. 8");
             self.field(&g, 3, "", "Working day until", &["calendar", "day_end"], Kind::Port, "hour, e.g. 18");
-            self.field(&g, 4, "", "New events in", &["calendar", "default_calendar"], Kind::Text, "Calendar name (default: first calendar)");
-            self.field(&g, 5, "", "New events last", &["calendar", "default_minutes"], Kind::Port, "minutes (default 60)");
-            self.field(&g, 6, "", "New event reminder", &["calendar", "default_alert"], Kind::Port, "minutes before (empty: no alert)");
-            self.field(&g, 7, "", "Alerts", &["calendar", "reminders"], Kind::CheckOn, "as desktop notifications");
+            self.field(&g, 4, "", "New events in", &["calendar", "default_calendar"], Kind::Destination(thurn_core::calendar::CollectionKind::Events), "Default calendar for new events in Thurn");
+            self.field(&g, 5, "", "New tasks in", &["calendar", "default_task_list"], Kind::Destination(thurn_core::calendar::CollectionKind::Tasks), "Default list for All Tasks");
+            self.field(&g, 6, "", "New events last", &["calendar", "default_minutes"], Kind::Port, "minutes (default 60)");
+            self.field(&g, 7, "", "New event reminder", &["calendar", "default_alert"], Kind::Port, "minutes before (empty: no alert)");
+            self.field(&g, 8, "", "Alerts", &["calendar", "reminders"], Kind::CheckOn, "as desktop notifications");
             self.field(&g, 12, "", "Privacy", &["calendar", "private_reminders"], Kind::Check, "Hide event titles and locations in notifications and the tray");
             self.field(&g, 11, "", "Default alert", &["calendar", "notify_minutes"], Kind::Port, "Minutes before event (blank to disable)");
-            self.field(&g, 8, "", "Sync every", &["calendar", "sync_minutes"], Kind::Port, "minutes (default 15)");
-            self.field(&g, 9, "", "Invitation mail", &["calendar", "auto_apply"], Kind::Check, "apply changes from confirmed senders automatically");
+            self.field(&g, 9, "", "Sync every", &["calendar", "sync_minutes"], Kind::Port, "minutes (default 15)");
+            self.field(&g, 10, "", "Invitation mail", &["calendar", "auto_apply"], Kind::Check, "apply changes from confirmed senders automatically");
             let t = self.tab("Privacy & Security");
             let g = self.section(&t, "Mail filters");
             self.field(&g, 0, "", "ClamAV mode", &["filters", "virus"],
@@ -1386,6 +1409,19 @@ impl Settings {
             self.field(&g, 5, name, "Allowed origins", &["cal", "allowed_origins"], Kind::List, "Additional trusted origins, comma separated");
         }
 
+        if !google_password {
+            let tasks = self.section(&t, "Tasks");
+            self.field(&tasks, 0, name, "Use", &["tasks_enabled"], if acct.tasks_enabled() { Kind::CheckOn } else { Kind::Check }, "tasks");
+            let note = if microsoft { "Microsoft To Do · Save and sign in again to grant Tasks access." }
+                else if kind == AcctType::Gmail { "Google Tasks · Save and sign in again to grant Tasks access." }
+                else if acct.fastmail_server() { "CalDAV tasks · Save and sign in again or enter a separate app password." }
+                else if acct.is_jmap() && (acct.jmap_calendars() || acct.cal.is_none()) { "Requires JMAP Tasks support on the server." }
+                else { "Uses the CalDAV connection above. Upgraded Apple Reminders are separate." };
+            Self::account_detail(&tasks, 1, "Service", note);
+            if acct.fastmail_server() && acct.jmap_calendars() {
+                self.field(&tasks, 2, name, "App password", &["cal", "password"], Kind::Secret, "Optional CalDAV password");
+            }
+        }
         if !google_password && !acct.jmap_calendars() {
             self.field(&g, 6, name, "Invitations from", &["cal", "mail_accounts"], Kind::MailAccounts, "");
         }
@@ -1584,7 +1620,7 @@ impl Settings {
                     selected.sort();
                     (prior != selected).then_some(Value::List(selected))
                 }
-                Kind::Folder | Kind::Signature | Kind::Calendar | Kind::OAuthAccount => {
+                Kind::Folder | Kind::Signature | Kind::Calendar | Kind::Destination(_) | Kind::OAuthAccount => {
                     let i = f.widget.downcast_ref::<gtk::DropDown>().map(|d| d.selected() as usize).unwrap_or(0);
                     let v = i.checked_sub(1).and_then(|i| f.options.get(i)).cloned();
                     match (&v, &f.original) {
@@ -2560,6 +2596,7 @@ impl Settings {
         let use_mail = gtk::CheckButton::with_label("Mail");
         let use_contacts = gtk::CheckButton::with_label("Contacts");
         let use_calendars = gtk::CheckButton::with_label("Calendars");
+        let use_tasks = gtk::CheckButton::with_label("Tasks");
         let apple_contacts = gtk::CheckButton::with_label("Contacts");
         let apple_calendars = gtk::CheckButton::with_label("Calendars");
         let ms_contacts = gtk::CheckButton::with_label("Contacts");
@@ -2567,7 +2604,7 @@ impl Settings {
         ms_contacts.set_active(true);
         ms_calendars.set_active(true);
         use_mail.set_active(true);
-        for check in [&use_mail, &use_contacts, &use_calendars, &ms_contacts, &ms_calendars, &apple_contacts, &apple_calendars] { services.append(check); }
+        for check in [&use_mail, &use_contacts, &use_calendars, &ms_contacts, &ms_calendars, &apple_contacts, &apple_calendars, &use_tasks] { services.append(check); }
         let (sources, source_checks) = self.invitation_sources();
         let contacts_protocols = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let native_contacts = gtk::CheckButton::with_label("JMAP");
@@ -2678,6 +2715,7 @@ impl Settings {
             let (google_contacts, google_calendars) = (use_contacts.clone(), use_calendars.clone());
             let (source_label, sources) = (labels[17].clone(), sources.clone());
             let (mail, ms_contacts, ms_calendars) = (use_mail.clone(), ms_contacts.clone(), ms_calendars.clone());
+            let tasks = use_tasks.clone();
             let ms_routes = [labels[14].clone().upcast::<gtk::Widget>(), ms_receive.clone().upcast(), labels[15].clone().upcast(), ms_send.clone().upcast()];
             let ms_override = registration.toggle.clone();
             let google_override = google_registration.toggle.clone();
@@ -2697,7 +2735,7 @@ impl Settings {
                 email.set_visible(!apple_only);
                 sender_label.set_visible(!apple_only);
                 name.set_visible(!apple_only);
-                let show_apple = apple_only || icloud && (apple_contacts.is_active() || apple_calendars.is_active());
+                let show_apple = apple_only || icloud && (apple_contacts.is_active() || apple_calendars.is_active() || tasks.is_active());
                 let fallback = email.text();
                 apple_user.set_placeholder_text(Some(if !apple_only { "Defaults to your iCloud Mail address" }
                     else if fallback.trim().is_empty() { "Apple Account email address" } else { fallback.trim() }));
@@ -2750,6 +2788,10 @@ impl Settings {
                 mode_label.set_visible(google);
                 let google_sign_in = google && google_mode.selected() == 0;
                 privacy.set_visible(google_sign_in);
+                tasks.set_visible(!google || google_sign_in);
+                tasks.set_tooltip_text(Some(if icloud { "CalDAV tasks only. Upgraded Apple Reminders use another service." }
+                    else if fast { "Uses CalDAV. A JMAP token requires a separate app password." }
+                    else { "Sync task lists for this account" }));
                 let show_sources = sources.is_sensitive() && match preset {
                     Some(accounts::Preset::ICloud) => apple_calendars.is_active(),
                     Some(accounts::Preset::Microsoft) => ms_calendars.is_active(),
@@ -2810,7 +2852,7 @@ impl Settings {
             fa.set_model(Some(&gtk::StringList::new(&["Sign in with Fastmail", label])));
             fa.set_selected(selected);
         });
-        for check in [&use_mail, &ms_calendars, &use_calendars, &apple_contacts, &apple_calendars] {
+        for check in [&use_mail, &ms_calendars, &use_calendars, &apple_contacts, &apple_calendars, &use_tasks] {
             let update = update.clone();
             check.connect_toggled(move |_| update());
         }
@@ -2983,6 +3025,7 @@ impl Settings {
                 email: addr.clone(),
                 enable_clamd: clam.is_active() && use_mail.is_active(),
                 mail_disabled: !use_mail.is_active(),
+                tasks_enabled: Some(use_tasks.get_visible() && use_tasks.is_active()),
                 display_name: Some(name.text().trim().to_string()).filter(|n| !apple_only && !n.is_empty()),
                 imap_host: imap.text().trim().to_string(),
                 smtp_host: smtp.text().trim().to_string(),
@@ -3025,7 +3068,7 @@ impl Settings {
                 }
                 if preset == Some(accounts::Preset::ICloud) {
                     spec.preset_services = Some(accounts::PresetServices { contacts: apple_contacts.is_active(), calendars: apple_calendars.is_active() });
-                    if !apple_only && (apple_contacts.is_active() || apple_calendars.is_active()) && !login.trim().is_empty() {
+                    if !apple_only && (apple_contacts.is_active() || apple_calendars.is_active() || use_tasks.is_active()) && !login.trim().is_empty() {
                         spec.dav_user = Some(login.trim().to_owned());
                     }
                 }
@@ -3724,5 +3767,36 @@ fn notification_privacy_settings() -> anyhow::Result<()> {
     assert!(!gui.cfg().view.notify && gui.cfg().compose.undo_delay().is_zero());
     s.window.close();
     gui.window.close();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+fn calendar_destinations() -> anyhow::Result<()> {
+    use thurn_core::calendar::{create_collection, CollectionKind::{Events, Tasks}};
+    let (_app, gui, _db, ..) = crate::live::tests::test_mailboxes()?;
+    let acct = gui.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
+    let create = |kind, name| thurn_core::send::block_on(create_collection(&acct, &gui.paths, kind, None, name, ""));
+    let calendar = create(Events, "Appointments")?;
+    let list = create(Tasks, "Errands")?;
+    Settings::open(&gui);
+    let s = gui.windows.settings.borrow().clone().unwrap();
+    s.list.select_row(s.list.row_at_index(0).as_ref());
+    let field = |name: &str| s.fields.borrow().iter().find(|f| f.path == ["calendar", name]).unwrap()
+        .widget.clone().downcast::<gtk::DropDown>().unwrap();
+    for name in ["default_calendar", "default_task_list"] {
+        let d = field(name);
+        assert_eq!(d.model().unwrap().n_items(), 2);
+        d.set_selected(1);
+    }
+    s.save();
+    let cfg = s.on_disk_config().unwrap();
+    assert_eq!(cfg.calendar.default_calendar, Some(calendar.preference_key()));
+    assert_eq!(cfg.calendar.default_task_list, Some(list.preference_key()));
+    assert_eq!(field("default_task_list").selected(), 1);
+    field("default_task_list").set_selected(0);
+    s.save();
+    assert!(gui.cfg().calendar.default_task_list.is_none());
+    assert_eq!(gui.cfg().calendar.default_calendar, cfg.calendar.default_calendar);
     Ok(())
 }

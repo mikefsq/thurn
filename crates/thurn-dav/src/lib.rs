@@ -261,7 +261,7 @@ impl Client {
             }
             let resp = req.send().await.with_context(|| format!("{method} {url}"))?;
             let status = resp.status();
-            if method != Method::DELETE && status.is_redirection()
+            if method != Method::DELETE && method != Method::POST && status.is_redirection()
                 && let Some(loc) = resp.headers().get("location").and_then(|l| l.to_str().ok())
             {
                 url = url.join(loc)?;
@@ -566,19 +566,59 @@ impl Client {
         Ok(self.url(&c)?.join(&format!("{safe}.{}", kind.extension()))?.to_string())
     }
 
-    /// A new calendar in the user's (first) calendar home; its URL.
-    pub async fn make_calendar(&self, name: &str, color: &str) -> Result<String> {
-        let home = self.homes(Kind::Calendars).await?.into_iter().next().context("no calendar home")?;
-        let (rows, mut home) = self.propfind(home, "0", "<d:current-user-privilege-set/>").await?;
-        let parent = rows.iter().find(|r| home.join(&r.href).is_ok_and(|u| same_resource(&home, &u))).context("Missing calendar home")?;
-        let rights = Privileges::from_response(parent);
-        anyhow::ensure!(rights.status != Some(403) && rights.allows("bind") != Some(false), "Cannot create calendars in this home");
+    /// Request the DAV ACL and CalendarServer sharing extension. Only this
+    /// collection is queried and mutation never replaces an entire ACL.
+    pub async fn calendar_permissions(&self, href: &str) -> Result<String> {
+        let url = self.url(href)?;
+        let body = r#"<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:prop><d:acl/><cs:invite/><cs:allowed-sharing-modes/></d:prop></d:propfind>"#;
+        let reply = self.send("PROPFIND", url.clone(), Some("0"), Some(body.into()), &[]).await?;
+        check(&reply)?;
+        anyhow::ensure!(same_resource(&url, &reply.url), "Calendar location changed");
+        Ok(reply.body)
+    }
+
+    pub async fn change_calendar_invite(&self, href: &str, person: &str, write: Option<bool>) -> Result<()> {
+        let href_xml = format!("<d:href>{}</d:href>", xml::escape(person));
+        let action = match write {
+            Some(edit) => format!("<cs:set>{href_xml}{}</cs:set>", if edit { "<cs:read-write/>" } else { "" }),
+            None => format!("<cs:remove>{href_xml}</cs:remove>"),
+        };
+        let body = format!(r#"<cs:share xmlns:cs="http://calendarserver.org/ns/" xmlns:d="DAV:">{action}</cs:share>"#);
+        let reply = self.send("POST", self.url(href)?, None, Some(body), &[]).await?;
+        check(&reply)?;
+        if reply.status == StatusCode::MULTI_STATUS { check_multistatus(&reply)?; }
+        Ok(())
+    }
+
+    /// Discover writable homes independently of whether they contain calendars yet.
+    pub async fn calendar_homes(&self) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for home in self.homes(Kind::Calendars).await? {
+            let (rows, home) = self.propfind(home, "0", "<d:current-user-privilege-set/>").await?;
+            let parent = rows.iter().find(|r| home.join(&r.href).is_ok_and(|u| same_resource(&home, &u))).context("Missing calendar home")?;
+            let rights = Privileges::from_response(parent);
+            if matches!(rights.status, None | Some(404)) && rights.allows("bind") != Some(false) {
+                out.push(home.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn make_calendar(&self, selected: Option<&str>, name: &str, color: &str, component: &str) -> Result<String> {
+        anyhow::ensure!(matches!(component, "VEVENT" | "VTODO"), "Invalid calendar component");
+        let homes = self.calendar_homes().await?;
+        let mut home = match (selected, homes.as_slice()) {
+            (Some(key), _) if homes.iter().any(|h| h == key) => self.url(key)?,
+            (None, [only]) => self.url(only)?,
+            (_, []) => anyhow::bail!("No writable calendar home"),
+            _ => anyhow::bail!("Choose a current writable calendar home"),
+        };
         if !home.path().ends_with('/') { home.path_segments_mut().map_err(|_| anyhow!("Invalid home"))?.push(""); }
         let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let url = home.join(&format!("{id}/"))?;
         let color = if color.is_empty() { String::new() } else { format!("<ic:calendar-color>{}</ic:calendar-color>", xml::escape(color)) };
         let body = format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><cal:mkcalendar xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav" xmlns:ic="http://apple.com/ns/ical/"><d:set><d:prop><d:displayname>{}</d:displayname>{color}<cal:supported-calendar-component-set><cal:comp name="VEVENT"/></cal:supported-calendar-component-set></d:prop></d:set></cal:mkcalendar>"#,
+            r#"<?xml version="1.0" encoding="utf-8"?><cal:mkcalendar xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav" xmlns:ic="http://apple.com/ns/ical/"><d:set><d:prop><d:displayname>{}</d:displayname>{color}<cal:supported-calendar-component-set><cal:comp name="{component}"/></cal:supported-calendar-component-set></d:prop></d:set></cal:mkcalendar>"#,
             xml::escape(name)
         );
         let r = self.send("MKCALENDAR", url.clone(), None, Some(body), &[]).await?;

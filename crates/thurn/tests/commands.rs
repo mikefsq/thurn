@@ -262,7 +262,7 @@ fn task_done_requires_one_title_within_the_selected_list() {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str], code| invoke(dir.path(), args, code);
     for name in ["Work", "Home"] {
-        run(&["calendar", "new-local", name], 0);
+        run(&["calendar", "new-task-list", name], 0);
         run(&["calendar", "task-add", "Same", "--calendar", name], 0);
     }
     assert!(run(&["calendar", "task-done", "same"], 1).contains("Multiple tasks"));

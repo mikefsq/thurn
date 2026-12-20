@@ -13,6 +13,7 @@ from test_paths import CLI
 
 CORE = "urn:ietf:params:jmap:core"
 CAL = "urn:ietf:params:jmap:calendars"
+TASKS = "urn:ietf:params:jmap:tasks"
 MAIL = "urn:ietf:params:jmap:mail"
 PRINCIPALS = "urn:ietf:params:jmap:principals"
 
@@ -37,6 +38,11 @@ class Server(QuietHandler):
             accounts["schedule"]["accountCapabilities"][PRINCIPALS + ":owner"] = dict(accountIdForPrincipal="directory", principalId="me")
             if self.server.forbid_create:
                 accounts["schedule"]["accountCapabilities"][CAL]["mayCreateCalendar"] = False
+        if hasattr(self.server, "todo"):
+            caps[TASKS] = {}
+            primary[TASKS] = "todo"
+            accounts["todo"] = dict(name="tasks", isPersonal=True, isReadOnly=False,
+                                    accountCapabilities={TASKS: {"mayCreateTaskList": True}} if self.server.dual else {})
         if self.server.shared:
             accounts["team"] = dict(name="Team", isPersonal=False, isReadOnly=False, accountCapabilities={CAL: {}})
         self.reply(dict(capabilities=caps, accounts=accounts, primaryAccounts=primary, username="test",
@@ -54,23 +60,57 @@ class Server(QuietHandler):
         self.reply(dict(methodResponses=responses, sessionState="session"))
 
     def call(self, request, method, args, tag):
+        if args["accountId"] == "todo":
+            self.server.calls.append(method)
+            assert TASKS in request["using"] and self.server.dual
+            result = dict(accountId="todo", state=str(self.server.task_version))
+            if method == "TaskList/get":
+                result["list"] = [dict(id="one", name="Inbox", isDefault=True,
+                                       myRights=dict(mayReadItems=True, mayWrite=True))]
+            elif method == "Task/get":
+                result["list"] = [self.server.todo] if "a" in args["ids"] else []
+            elif method == "Task/query":
+                result.update(queryState="q", ids=[] if args["position"] else ["a"], position=args["position"])
+            elif method == "Task/changes":
+                result.update(oldState=args["sinceState"], newState=result["state"], hasMoreChanges=False,
+                              created=[], updated=["a"], destroyed=[])
+            elif method == "Task/set":
+                assert args["ifInState"] == result["state"]
+                assert args["update"] == {"a": {"progress": "completed"}}
+                self.server.todo["progress"] = "completed"
+                self.server.task_version += 1
+                result.update(updated={"a": None}, newState=str(self.server.task_version))
+            else:
+                raise AssertionError(method)
+            return [method, result, tag]
         if args["accountId"] == "directory":
             assert PRINCIPALS in request["using"]
             if self.server.no_directory:
                 return ["error", {"type": "unknownMethod"}, tag]
             if method == "Principal/get":
+                remote = dict(name="Team", isPersonal=False, isReadOnly=False, accountCapabilities={CAL:{}})
                 result = dict(accountId="directory", list=[dict(id=i, name="Alex", email="alex@example.org",
-                                                               type="individual") for i in args["ids"]])
+                    accounts={"team":remote}, type="individual") for i in args["ids"]])
             else:
                 assert method == "Principal/query"
                 result = dict(accountId="directory", ids=["person"])
             return [method, result, tag]
         if args["accountId"] == "team":
-            assert self.server.shared and CAL in request["using"]
+            assert (self.server.shared or self.server.outside) and CAL in request["using"]
             result = dict(accountId="team", state="same")
             if method == "Calendar/get":
-                result["list"] = [dict(id="Work", name="Team calendar", isSubscribed=self.server.subscribed, isDefault=True, myRights={"mayReadItems": True, "mayWriteOwn": True, "mayDelete": True}),
+                result["list"] = [dict(id="Work", name="Team calendar", isSubscribed=self.server.subscribed, isDefault=True,
+                                       isVisible=self.server.visible, myRights={"mayReadItems": True, "mayWriteOwn": True, "mayDelete": True}),
                                   dict(id="Other", name="Optional", isSubscribed=False, myRights={"mayReadItems": True})]
+                if "ids" in args:
+                    result["list"] = [c for c in result["list"] if c["id"] in args["ids"]]
+            elif method == "Calendar/set":
+                assert args["ifInState"] == "same" and args["accountId"] == "team"
+                join = args["update"]["Work"]["isSubscribed"]
+                assert args["update"] == {"Work":{"isSubscribed":join}}
+                if not self.server.ignore_subscription:
+                    self.server.shared = self.server.subscribed = join
+                result.update(updated={"Work":None})
             elif method == "CalendarEvent/get":
                 assert self.server.subscribed
                 result["list"] = [dict(id="series", uid="team", title="Shared event", calendarIds={"Work": True},
@@ -85,19 +125,33 @@ class Server(QuietHandler):
         s.calls.append(method)
         result = dict(accountId="schedule", state=str(s.version))
         if method == "Calendar/get":
+            if getattr(s, "fail_refresh", False):
+                s.fail_refresh = False
+                return ["error", {"type": "serverFail"}, tag]
             result.update(state=s.books, list=[
-                dict(id=x, name=s.names[x], isDefault=x == "Work", isSubscribed=x != "Home" or not s.hide_home,
+                dict(id=x, name=s.names[x], isDefault=x == getattr(s, "default_id", "Work"), isSubscribed=x != "Home" or not s.hide_home,
                      myRights=s.rights.get(x, {"mayReadItems": True, "mayShare": True, "mayDelete": True, "mayWriteAll": x != "Home" or not s.home_readonly}),
                      shareWith=s.shares) for x in args.get("ids", s.names)])
         elif method == "ParticipantIdentity/get":
             result["list"] = [dict(id="p", calendarAddress="mailto:test@example.org")]
         elif method == "Calendar/set":
+            assert args["ifInState"] == s.books
             if "create" in args:
                 s.names["extra"] = args["create"]["calendar"]["name"]
+                s.fail_refresh = True
                 result["created"] = {"calendar": {"id": "extra"}}
+            elif "onSuccessSetIsDefault" in args:
+                if not s.ignore_default:
+                    s.default_id = args["onSuccessSetIsDefault"]
+                    result["updated"] = {s.default_id: {"isDefault": True}}
+            elif "update" in args:
+                s.names["extra"] = args["update"]["extra"]["name"]
+                result["updated"] = {"extra": None}
             else:
-                assert args["ifInState"] == s.books
-                assert args["destroy"] == ["extra"] and args["onDestroyRemoveEvents"] is True
+                assert args["destroy"] == ["extra"]
+                if not args["onDestroyRemoveEvents"]:
+                    result["notDestroyed"] = {"extra": {"type": "calendarHasEvent"}}
+                    return [method, result, tag]
                 del s.names["extra"]
                 result["destroyed"] = ["extra"]
             s.books += "*"
@@ -157,7 +211,8 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
         assert (r.returncode == 0) == success, out
         return out
 
-    server.shared = False
+    server.shared = server.outside = server.ignore_subscription = False
+    server.visible = True
     server.rights = {}
     server.forbid_create = False
     server.no_directory = False
@@ -347,8 +402,9 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     assert "person" in run("calendar", "sharing", "local", "Work")
     server.shares = {"me": {"mayReadItems": True}}
     assert "No other grants reported" in run("calendar", "sharing", "local", "Work")
-    server.shares = None
     server.rights["Work"] = {"mayReadItems": True, "mayShare": False}
+    assert "Sharing list unavailable" in run("calendar", "sharing", "local", "Work")
+    server.shares = None
     assert "Sharing list unavailable" in run("calendar", "sharing", "local", "Work")
     server.rights.clear()
     run("calendar", "add", "Writable series", "2026-10-20 09:00", "--tz", "Europe/Paris",
@@ -413,13 +469,34 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     run("calendar", "edit", "Updated series", "--following", "2026-11-03", "--title", "Successor")
     assert server.events["successor"]["title"] == "Successor"
     run("calendar", "delete", "Successor")
+    server.calls.clear()
+    assert "schedule" in run("calendar", "homes", "local")
+    run("calendar", "new-calendar", "local", "Wrong", "--home", "nonexistent", success=False)
+    run("calendar", "new-task-list", "local", "No VTODO", success=False)
+    assert "Calendar/set" not in server.calls
+    run("calendar", "new-calendar", "local", "Another", success=False)
+    assert "extra" in server.names and not server.fail_refresh
     run("calendar", "new-calendar", "local", "Another")
+    assert server.calls.count("Calendar/set") == 1
     server.rights["extra"] = {"mayReadItems": True, "mayWriteAll": True, "mayDelete": False}
     server.calls.clear()
     run("calendar", "delete-calendar", "Another", success=False)
     assert "Calendar/set" not in server.calls
     server.rights.clear()
-    run("calendar", "delete-calendar", "Another")
+    run("calendar", "rename-calendar", "Another", "Renamed")
+    run("calendar", "default-calendar", "Work")
+    config = next(Path(home).rglob("config.toml"))
+    local_default = config.read_bytes()
+    server.ignore_default = True
+    run("calendar", "provider-default", "Renamed", success=False)
+    server.ignore_default = False
+    run("calendar", "provider-default", "Renamed")
+    assert server.default_id == "extra" and config.read_bytes() == local_default
+    run("calendar", "delete-calendar", "Renamed", "--remove-contents", success=False)
+    run("calendar", "provider-default", "Work")
+    run("calendar", "delete-calendar", "Renamed", success=False)
+    assert server.names["extra"] == "Renamed"
+    run("calendar", "delete-calendar", "Renamed", "--remove-contents")
     server.rights["Home"] = {"mayReadItems": True, "mayWriteOwn": True}
     item["participants"] = {"p": {"isOwner": True, "calendarAddress": "mailto:test@example.org"}}
     server.version += 1
@@ -428,4 +505,68 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     run("calendar", "delete", "Updated series")
     assert "ParticipantIdentity/get" in server.calls
     assert not server.events
+
+    # The server omits the owner until a directory-backed subscription succeeds.
+    server.no_directory = False
+    server.subscribed = server.shared = False
+    server.outside = True
+    email = ["--email", "alex@example.org"]
+    assert "Team calendar" not in run("calendar", "browse", "local")
+    assert "Team calendar" in run("calendar", "browse", "local", *email)
+    assert "Team calendar" not in run("calendar", "browse", "local", "--email", "wrong@example.org")
+    run("calendar", "join", "local", "Team calendar", *email)
+    assert server.shared and server.subscribed
+    run("calendar", "pause", "Team calendar")
+    run("calendar", "sync")
+    assert "sync paused" in run("calendar", "list")
+    run("calendar", "show", "team", success=False)
+    run("calendar", "leave", "local", "Team calendar", success=False)
+    assert server.subscribed
+    server.ignore_subscription = True
+    run("calendar", "leave", "local", "Team calendar", "--confirm", success=False)
+    server.ignore_subscription = False
+    run("calendar", "leave", "local", "Team calendar", "--confirm")
+    assert not server.shared and "Team calendar" not in run("calendar", "list")
+    server.visible = False
+    run("calendar", "join", "local", "Team calendar", *email)
+    assert "sync paused" in run("calendar", "list")
+    run("calendar", "resume", "Team calendar")
+    assert "Shared event" in run("calendar", "show", "team")
+    with sqlite3.connect(database) as db:
+        _, meta, visible = db.execute(team).fetchone()
+        # The local hide set before the owner disappeared is still in effect.
+        assert not visible and not json.loads(meta)["server_visible"]
+        assert db.execute("SELECT count(*) FROM account_state WHERE key LIKE 'calendar.since.%' AND CAST(value AS INTEGER)>0").fetchone()[0]
+    server.visible = True
+    run("calendar", "sync")
+    with sqlite3.connect(database) as db:
+        _, meta, visible = db.execute(team).fetchone()
+        assert not visible and json.loads(meta)["server_visible"]
+    server.no_directory = True
+    run("calendar", "browse", "local", *email, success=False)
+    assert "Team calendar" in run("calendar", "browse", "local")
+    server.task_version = 1
+    server.todo = {"id": "a", "uid": "task-uid", "taskListIds": {"one": True}, "title": "Check list",
+                   "@type": "Task", "progress": "needs-action", "example.org:extra": 42}
+    server.dual = False
+    cfg = Path(home) / "config.toml"
+    cfg.write_text(cfg.read_text().replace("\n[[account]]\n", "\n[[account]]\ntasks_enabled = true\n", 1))
+    error = run("calendar", "sync", success=False)
+    assert "advertise" in error, error
+    server.dual = True
+    run("calendar", "sync")
+    assert "Check list" in run("calendar", "tasks")
+    run("calendar", "task-done", "Check list")
+    assert "[x] Check list" in run("calendar", "tasks", "--all")
+    assert server.todo["example.org:extra"] == 42
+    print("PASS JMAP Tasks dual capabilities, scoped snapshot, conditional patch and changes")
+    server.calls.clear()
+    cfg.write_text(cfg.read_text().replace("\ntasks_enabled = true\n", "\ntasks_enabled = true\nmail_enabled = false\n")
+                   .replace("\n[account.cal]\n", "\n[account.cal]\nenabled = false\n"))
+    server.todo["title"] = "Tasks alone"
+    server.task_version += 1
+    run("calendar", "sync")
+    assert "Task/changes" in server.calls and all(m.startswith("Task") for m in server.calls), server.calls
+    assert "[x] Tasks alone" in run("calendar", "tasks", "--all")
+    print("PASS JMAP task-only sync with mail and event calendars disabled")
 print("PASS: JMAP calendar setup, recurring events, time zones, writes, stale edits, read-only access, changes and recovery")

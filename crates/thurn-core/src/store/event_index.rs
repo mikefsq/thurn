@@ -27,6 +27,24 @@ CREATE INDEX IF NOT EXISTS components_by_uid ON event_components(calendar,uid,ki
 CREATE INDEX IF NOT EXISTS components_by_title ON event_components(calendar,summary,kind);
 CREATE INDEX IF NOT EXISTS components_by_organizer ON event_components(calendar,organizer);
 CREATE INDEX IF NOT EXISTS components_by_time ON event_components(calendar,kind,recurring,ends,starts);
+CREATE TABLE IF NOT EXISTS task_ops (
+    op TEXT PRIMARY KEY, account TEXT NOT NULL, list_id TEXT NOT NULL,
+    task_uid TEXT NOT NULL, address TEXT NOT NULL, revision TEXT NOT NULL,
+    original TEXT, draft TEXT, state TEXT NOT NULL, lease INTEGER NOT NULL DEFAULT 0,
+    CHECK(original IS NOT NULL OR draft IS NOT NULL)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS task_in_flight ON task_ops(list_id,address) WHERE state IN ('pending','sending');
+CREATE INDEX IF NOT EXISTS task_ops_by_account ON task_ops(account,list_id);
+CREATE TABLE IF NOT EXISTS task_index (
+    event_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, calendar INTEGER NOT NULL,
+    parent_uid TEXT, status TEXT NOT NULL, starts TEXT, due TEXT, planned TEXT, sort_order INTEGER,
+    PRIMARY KEY(event_id,ordinal),
+    FOREIGN KEY(event_id,ordinal) REFERENCES event_components(event_id,ordinal) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS tasks_by_parent ON task_index(calendar,parent_uid,sort_order);
+CREATE INDEX IF NOT EXISTS tasks_by_state ON task_index(calendar,status,due);
+CREATE INDEX IF NOT EXISTS tasks_by_start ON task_index(calendar,starts);
+CREATE INDEX IF NOT EXISTS tasks_by_plan ON task_index(calendar,planned);
 CREATE TABLE IF NOT EXISTS pending_event_index (
     event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE
 );
@@ -95,6 +113,14 @@ pub(super) fn flush(db: &Connection) -> Result<()> {
                 component.get("RRULE").is_some() || component.get("RDATE").is_some(),
                 component.get("RECURRENCE-ID").and_then(calendar::when_of),
             ])?;
+            if component.name == "VTODO" {
+                let value = |key| component.get(key).map(|p| p.value.clone());
+                db.prepare_cached("INSERT INTO task_index VALUES (?,?,?,?,?,?,?,?,?)")?.execute(params![
+                    id,i as i64,cal,calendar::task_parent(component),calendar::task_status(component),
+                    value("DTSTART"),value("DUE"),value("X-THURN-PLANNED-V1"),
+                    component.text("X-APPLE-SORT-ORDER").parse::<i64>().ok()
+                ])?;
+            }
         }
     }
     if changed {
@@ -137,7 +163,7 @@ impl Store {
                  UNION ALL SELECT event_id FROM event_components WHERE calendar=?1 AND summary=?2
                  UNION ALL SELECT id FROM events WHERE calendar=?1 AND url=?2"
             }
-            Lookup::Tasks => "SELECT event_id FROM event_components WHERE calendar=?1 AND kind='VTODO'",
+            Lookup::Tasks => "SELECT event_id FROM task_index WHERE calendar=?1",
             Lookup::Range(..) => {
                 "SELECT event_id FROM event_components WHERE calendar=?1 AND kind='VEVENT'
                       AND recurring=0 AND ends>=?2 AND starts<?3
@@ -226,6 +252,34 @@ mod tests {
         format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n{props}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         )
+    }
+
+    #[test]
+    fn task_migration_and_interrupted_delivery_are_recoverable()->Result<()> {
+        let (_tmp,paths,store,cal)=profile()?;
+        let data="BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:k\nSUMMARY:old\nRELATED-TO:parent\nDUE;VALUE=DATE:20270101\nEND:VTODO\nEND:VCALENDAR";
+        store.put_event(cal,"task","r1",data)?;
+        store.db.execute_batch("DROP TABLE task_index; DELETE FROM migrations WHERE name='task-index-v1'")?;
+        drop(store);
+        let store=Store::open(&paths)?;
+        let c=calendar::calendars(&store)?.remove(0);
+        assert_eq!(store.db.query_row("SELECT parent_uid FROM task_index WHERE status='open' AND due='20270101'",[],|r|r.get::<_,String>(0))?,"parent");
+        let o=store.task_source(cal,"task","r1","k")?;
+        let op=store.enqueue_task(&c,"k",Some(&o),Some(&data.replace("old","new")))?;
+        assert!(store.claim_task(&op)?);
+        assert!(!Store::open(&paths)?.claim_task(&op)?);
+        assert!(store.discard_task_operation(&op).is_err());
+        store.db.execute("UPDATE task_ops SET lease=0",[])?;
+        store.drop_calendars("a",&[])?;
+        drop(store);
+        let store=Store::open(&paths)?;
+        let work=store.task_operations(None)?.remove(0);
+        assert_eq!(work.state,"uncertain");
+        assert!(work.draft.unwrap().contains("SUMMARY:new"));
+        assert!(!store.claim_task(&op)?);
+        store.discard_task_operation(&op)?;
+        assert!(store.task_operations(None)?.is_empty());
+        Ok(())
     }
 
     #[test]

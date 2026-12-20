@@ -44,6 +44,19 @@ fn live_reader_switch() -> anyhow::Result<()> {
     wait(|| ready(w.pane().p));
     for h in [&g.html, w.pane().html] {
         wait(|| h.pane.frame_ready() && h.pane.scroll.vadjustment().upper() > 1500.);
+        wait(|| h.pane.cache_ready());
+        let idle = std::time::Instant::now();
+        wait(|| idle.elapsed() >= std::time::Duration::from_millis(1300));
+        let page = h.pane.scroll.vadjustment().page_size();
+        // A page-sized burst must remain covered even before GTK can process
+        // the resumed worker's reply. Check both directions in both readers.
+        for direction in [1., -1.] {
+            for _ in 0..4 {
+                h.pane.scroll_by(direction * page / 4.);
+                assert!(h.pane.cached_view(), "blank viewport row after idle scroll");
+            }
+            wait(|| h.pane.cache_ready());
+        }
         let count = Rc::new(Cell::new(0));
         let n = count.clone();
         h.find("alpha", move |v| n.set(v));
@@ -113,7 +126,7 @@ fn live_reader_switch() -> anyhow::Result<()> {
         wait(|| h.pane.canvas.corner() == pixel(dark));
         h.pane.scroll.vadjustment().set_value(180.);
         p.colors.button.emit_clicked();
-        wait(|| h.pane.canvas.corner() == Some([0; 4]));
+        wait(|| h.pane.canvas.corner() == Some([255; 4]));
         h.refresh_theme(light);
         assert_eq!(p.colors.button.label().as_deref(), Some("☾"));
         p.colors.button.emit_clicked();
@@ -223,7 +236,14 @@ fn offline_worker() -> anyhow::Result<()> {
         let (accepted, _) = pipes.initialize(page)?;
         assert!(accepted);
         let (_, pixels) = pipes.transact(area, &Event::Draw)?;
-        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p != &pixels[..4]), "worker painted a blank page");
+        assert_eq!(pixels.len(), (area.width * area.height * 3) as usize);
+        assert!(pixels.as_chunks::<3>().0.iter().any(|p| p != &pixels[..3]), "worker painted a blank page");
+        if mode == protocol::Mode::Original {
+            // An idle/resume cycle must preserve the document and RGB framing.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let (_, resumed) = pipes.transact(area, &Event::Draw)?;
+            assert_eq!(resumed, pixels);
+        }
         let (reply, _) = pipes.transact(area, &Event::All)?;
         assert!(
             reply.selection.as_deref().is_some_and(|s| s.contains("Offline check")),

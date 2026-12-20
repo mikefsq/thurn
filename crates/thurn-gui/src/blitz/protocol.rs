@@ -1,5 +1,5 @@
 //! One renderer per document. The parent determines all texture dimensions.
-//! Bound the document, text fallback, interaction messages and packed RGBA pixels.
+//! Bound the document, text fallback, interaction messages and packed RGB pixels.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -276,7 +276,7 @@ impl Pipes {
         if reply.unchanged {
             ensure!(matches!(event, Event::Begin(..) | Event::Extend(..)));
         } else if !matches!(event, Event::Hover(..) | Event::Click(..)) {
-            pixels.resize((w * h * 4) as usize, 0);
+            pixels.resize((w * h * 3) as usize, 0);
             self.1.read_exact(&mut pixels)?;
         }
         Ok((reply, pixels))

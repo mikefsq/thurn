@@ -1,0 +1,211 @@
+"""Exercise calendar access changes on an isolated Graph fixture."""
+import os
+import json
+import sqlite3
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fixture
+from e2e_lib import QuietHandler, run, serve
+
+
+class Graph(QuietHandler):
+    def do_GET(self):
+        assert self.headers["Authorization"] == "Bearer fixture"
+        path = urlsplit(self.path).path
+        self.server.calls.append(path)
+        if path == "/v1.0/me/todo/lists":
+            rows = [dict(id="work", displayName="Errands", isOwner=True, wellknownListName="none")]
+            rows.extend(self.server.extra_lists)
+        elif path == "/v1.0/me/todo/lists/extra/tasks/delta":
+            link = f"http://127.0.0.1:{self.server.server_port}{path}?cursor=2"
+            return self.reply({"value": self.server.extra_tasks, "@odata.deltaLink": link})
+        elif path.startswith("/v1.0/me/todo/lists/work/tasks/delta"):
+            link = f"http://127.0.0.1:{self.server.server_port}/v1.0/me/todo/lists/work/tasks/delta"
+            if self.server.expire and "cursor" in self.path:
+                self.server.expire = False
+                return self.send(410)
+            if self.server.broken:
+                return self.reply({"value": [{"id": "first", "@removed": {}}]})
+            return self.reply({"value": self.server.tasks, "@odata.deltaLink": link + "?cursor=1"})
+        elif path == "/v1.0/me/calendars":
+            rows = self.server.calendars
+        elif path == "/v1.0/me/calendars/owner/calendarPermissions":
+            if self.server.forbidden:
+                return self.send(403, {"error": {"code": "ErrorAccessDenied"}})
+            rows = [dict(id="alex", emailAddress={"address": "alex@example.org"}, role="read",
+                         isRemovable=True, allowedRoles=["read", "write"]),
+                    dict(id="delegated", emailAddress={"address": "assistant@example.org"},
+                         role="delegateWithPrivateEventAccess", isRemovable=True)]
+        elif path.endswith(("/events", "/calendarView")):
+            rows = []
+        else:
+            return self.send(404)
+        self.reply({"value": rows})
+
+    def do_POST(self):
+        assert self.headers["Authorization"] == "Bearer fixture"
+        fields = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1.0/me/todo/lists":
+            item = dict(fields, id="extra", isOwner=True, wellknownListName="none")
+            self.server.extra_lists.append(item)
+        else:
+            assert self.path == "/v1.0/me/todo/lists/extra/tasks"
+            self.server.creates += 1
+            if self.server.interrupt:
+                if self.server.accept:
+                    self.server.extra_tasks.append({**fields, "id": "third", "@odata.etag": "v1"})
+                self.server.interrupt.set()
+                self.server.release.wait(15)
+                return
+            item = {**fields, "id": "second", "@odata.etag": "v1"}
+            self.server.extra_tasks.append(item)
+        self.send(201, item)
+
+    def do_DELETE(self):
+        assert self.headers["Authorization"] == "Bearer fixture"
+        if self.path == "/v1.0/me/todo/lists/extra":
+            self.server.extra_lists.pop()
+        else:
+            assert self.path == "/v1.0/me/todo/lists/extra/tasks/second"
+            assert self.headers["If-Match"] == self.server.extra_tasks[0]["@odata.etag"]
+            self.server.extra_tasks[:] = [{"id": "second", "@removed": {}}]
+        self.send(204)
+
+    def do_PATCH(self):
+        assert self.headers["Authorization"] == "Bearer fixture"
+        fields = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1.0/me/todo/lists/extra":
+            self.server.extra_lists[0].update(fields)
+            return self.reply(self.server.extra_lists[0])
+        if self.path == "/v1.0/me/todo/lists/extra/tasks/second":
+            assert fields == {"title": "Proofread"}
+            item = self.server.extra_tasks[0]
+        else:
+            assert self.path == "/v1.0/me/todo/lists/work/tasks/first"
+            assert fields.keys() == {"status"}
+            item = self.server.tasks[0]
+        if self.headers["If-Match"] != item["@odata.etag"]:
+            return self.send(412)
+        item.update(fields)
+        item["@odata.etag"] += "x"
+        self.reply(item)
+
+
+with fixture.fixture_profile() as home, serve(Graph) as server:
+    binary = fixture.fixture_cli()
+    cfg = Path(home) / "config.toml"
+    cfg.write_text('''[[account]]
+name = "o365"
+tasks_enabled = true
+[[account.identity]]
+address = "me@o365.example"
+name = "Me"
+[account.graph]
+receive = true
+[account.auth]
+method = "oauth2"
+provider = "microsoft"
+[account.cal]
+''')
+    cfg.chmod(0o600)
+    env = fixture.environment(home, server.server_port)
+
+    def calendar(*args):
+        code, out = run(home, "calendar", *args, cli=binary, env=env)
+        assert code == 0, out
+        return out
+
+    server.broken = server.expire = False
+    server.tasks = [{"id": "first", "title": "Milk", "status": "notStarted", "@odata.etag": "v1",
+                     "checklistItems": [{"displayName": "Oat"}]}]
+    server.creates, server.interrupt = 0, None
+    server.extra_lists, server.extra_tasks = [], []
+    server.calls = []
+    server.forbidden = False
+    server.calendars = [
+        dict(id="owner", name="Mine", owner={"address": "me@o365.example"}, canEdit=True, canShare=True),
+        dict(id="other", name="Team", owner={"address": "other@example.org"}, canEdit=False, canShare=False),
+    ]
+    calendar("sync")
+    out = calendar("sharing", "o365", "Mine")
+    assert "alex@example.org" in out and "View Only" in out and "Custom Access" in out, out
+    server.calls.clear()
+    assert "Sharing list unavailable" in calendar("sharing", "o365", "Team")
+    assert not any(url.endswith("/calendarPermissions") for url in server.calls)
+    server.forbidden = True
+    out = calendar("sharing", "o365", "Mine")
+    assert "Your access" in out and "Sharing list unavailable" in out, out
+    calendar("pause", "Team")
+    server.calls.clear()
+    calendar("sync")
+    assert not any("/other/" in url for url in server.calls)
+    server.calendars.pop()
+    calendar("sync")
+    assert "Team" not in calendar("list")
+    assert "Milk" in calendar("tasks")
+    calendar("task-done", "Milk")
+    assert "[x] Milk" in calendar("tasks", "--all")
+    server.tasks[0]["@odata.etag"] = "v3"
+    code, out = run(home, "calendar", "task-done", "Milk", "--undo", cli=binary, env=env)
+    assert code != 0 and server.tasks[0]["status"] == "completed", out
+    server.broken = True
+    code, out = run(home, "calendar", "sync", cli=binary, env=env)
+    assert code != 0 and "Milk" in calendar("tasks", "--all"), out
+    server.broken = False
+    server.expire = True
+    server.tasks = []
+    calendar("sync")
+    assert not server.expire
+    assert "[conflict edit] Milk" in calendar("tasks", "--all")
+    operation = calendar("task-queue").split()[0]
+    assert "SUMMARY:Milk" in calendar("task-queue", "--show", operation)
+    calendar("task-queue", "--discard", operation)
+    assert "Milk" not in calendar("tasks", "--all")
+    assert "Mine" in calendar("list") and "Errands" in calendar("list")
+    calendar("new-task-list", "o365", "Later")
+    calendar("rename-calendar", "Later", "Projects")
+    assert "Projects" in calendar("list") and "Later" not in calendar("list")
+    calendar("task-add", "Draft", "--calendar", "Projects")
+    calendar("task-edit", "Draft", "--title", "Proofread")
+    assert "Proofread" in calendar("tasks")
+    calendar("task-delete", "Proofread")
+    assert "Proofread" not in calendar("tasks", "--all")
+    # Stop the sending process with its POST in flight. A second process
+    # must neither take over its claim nor replay an ambiguous creation.
+    for accepted in (False, True):
+        server.accept = accepted
+        server.interrupt, server.release = threading.Event(), threading.Event()
+        before = server.creates
+        with subprocess.Popen([binary, "calendar", "task-add", "Interrupted", "--calendar", "Projects"],
+                              env=env) as client:
+            try:
+                assert server.interrupt.wait(10), "create did not reach the fixture"
+                op, _, state, *_ = calendar("task-queue").split()
+                assert state == "sending"
+                assert run(home, "calendar", "task-queue", "--discard", op, cli=binary, env=env)[0] != 0
+            finally:
+                client.kill()
+                client.wait(timeout=5)
+                server.release.set()
+        server.interrupt = None
+        # Advance just the claim expiry, without a five-minute sleep.
+        with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+            assert db.execute("UPDATE task_ops SET lease=0 WHERE op=?", (op,)).rowcount == 1
+        calendar("sync")
+        assert "uncertain" in calendar("task-queue")
+        assert "SUMMARY:Interrupted" in calendar("task-queue", "--show", op)
+        assert server.creates == before + 1
+        calendar("task-queue", "--discard", op)
+        assert calendar("tasks").count("Interrupted") == int(accepted)
+    print("PASS interrupted task creates before and after acceptance, no duplicate POST on restart")
+    calendar("delete-calendar", "Projects", "--remove-contents")
+    out = calendar("list")
+    assert not server.extra_lists and "Projects" not in out and "Errands" in out and "Mine" in out, out
+    print("PASS Graph task list and task creation, rename and deletion")
+    print("PASS Graph task edits, 412 conflict, partial delta, expired cursor and cache isolation")
+    print("PASS Graph permissions, restricted lists, paused sync and revoked access")

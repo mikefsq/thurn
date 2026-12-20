@@ -25,6 +25,8 @@ pub struct Account {
     pub display_name: Option<String>,
     #[serde(default = "yes")]
     pub mail_enabled: bool,
+    /// Missing on older profiles. Preserve existing DAV task access only.
+    pub tasks_enabled: Option<bool>,
     /// Maildir ownership passed to a separate local archive. Keep PIM credentials.
     #[serde(default)]
     pub mail_archived: bool,
@@ -287,7 +289,7 @@ fn glob(pat: &str, s: &str) -> bool {
 impl Account {
     fn empty(name: &str) -> Self {
         Self {
-            name: name.to_owned(), display_name: None, mail_enabled: false, mail_archived: false,
+            name: name.to_owned(), display_name: None, mail_enabled: false, tasks_enabled: None, mail_archived: false,
             identities: vec![], imap: None, jmap: None, smtp: None, graph: None,
             auth: Auth::Password { password_cmd: None, password: None },
             sync: Default::default(), trusted_auth: None, color: None, folders: Default::default(),
@@ -324,6 +326,15 @@ impl Account {
 
     pub fn jmap_contacts(&self) -> bool {
         self.dav.as_ref().is_some_and(|d| d.jmap)
+    }
+
+    pub fn calendars_enabled(&self) -> bool {
+        self.cal.as_ref().is_some_and(|d| d.enabled != Some(false))
+    }
+
+    pub fn tasks_enabled(&self) -> bool {
+        self.tasks_enabled.unwrap_or_else(|| self.calendars_enabled() && !self.jmap_calendars()
+            && !crate::graph_calendar::uses_graph(self) && !crate::calendar::google_dav(self))
     }
 
     pub fn jmap_calendars(&self) -> bool {

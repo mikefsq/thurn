@@ -9,26 +9,14 @@ impl Backend {
     pub(super) fn of(acct: &Account, cal: Option<&Calendar>) -> Self {
         if cal.map_or(acct.name == LOCAL_PIM, Calendar::is_local) { Self::Local }
         else if cal.map_or_else(|| crate::graph_calendar::uses_graph(acct), crate::graph_calendar::is_graph) { Self::Graph }
-        else if acct.jmap_calendars() { Self::Jmap }
+        else if acct.jmap_calendars() && !cal.is_some_and(|c| c.details.service==Service::CalDav) { Self::Jmap }
         else { Self::CalDav }
-    }
-
-    pub(super) async fn create_collection(self, acct: &Account, paths: &Paths, name: &str, color: &str) -> Result<()> {
-        match self {
-            Backend::Local => return local_pim::create_calendar(paths, name, color),
-            Backend::Jmap => return crate::jmap_calendar::change_calendar(acct, paths, None, name, color, false).await,
-            Backend::Graph => return crate::graph_calendar::create_calendar(acct, paths, name).await,
-            Backend::CalDav => {}
-        }
-        let c = client(acct, paths).await?;
-        c.make_calendar(name, color).await?;
-        sync(acct, paths).await.map(|_| ())
     }
 
     pub(super) async fn rename_collection(self, acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
         match self {
             Backend::Local => return local_pim::set_calendar(paths, cal, name, color),
-            Backend::Jmap => return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), name, color, false).await,
+            Backend::Jmap => return crate::jmap_calendar::change_calendar(acct, paths, cal, name, color, None).await,
             Backend::Graph => return crate::graph_calendar::rename_calendar(acct, paths, cal, name, color).await,
             Backend::CalDav => {}
         }
@@ -40,10 +28,10 @@ impl Backend {
         Ok(())
     }
 
-    pub(super) async fn delete_collection(self, acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
+    pub(super) async fn delete_collection(self, acct: &Account, paths: &Paths, cal: &Calendar, remove_contents: bool) -> Result<()> {
         match self {
             Backend::Local => return local_pim::delete_calendar(paths, cal),
-            Backend::Jmap => return crate::jmap_calendar::change_calendar(acct, paths, Some(cal), "", "", true).await,
+            Backend::Jmap => return crate::jmap_calendar::change_calendar(acct, paths, cal, "", "", Some(remove_contents)).await,
             Backend::Graph => return crate::graph_calendar::delete_calendar(acct, paths, cal).await,
             Backend::CalDav => {}
         }
@@ -144,8 +132,26 @@ pub(super) async fn insert_dav(acct: &Account, paths: &Paths, cal: &Calendar, ro
     Ok(url)
 }
 
+pub(super) fn task_dav(acct:&Account) -> Result<Account> {
+    anyhow::ensure!(task_service(acct)==Some(Service::CalDav),"This operation requires CalDAV");
+    let mut a=acct.clone();
+    let fastmail = acct.fastmail_server();
+    let d=a.cal.get_or_insert_with(Default::default);
+    if fastmail && (d.jmap || d.url.is_none()) {
+        d.url=thurn_dav::preset("fastmail.com",Kind::Calendars);
+        d.jmap=false;
+    }
+    anyhow::ensure!(!d.jmap && d.url.is_some(),"Configure a CalDAV server for tasks");
+    d.enabled=Some(true);
+    Ok(a)
+}
+
 pub(crate) async fn client(acct: &Account, paths: &Paths) -> Result<Client> {
-    anyhow::ensure!(!acct.jmap_calendars(), "This operation requires CalDAV");
+    let dav_account;
+    let acct = if acct.jmap_calendars() || !acct.calendars_enabled() {
+        dav_account=task_dav(acct)?;
+        &dav_account
+    } else {acct};
     let Some(dav) = &acct.cal else { bail!("account {} has no calendars turned on", acct.name) };
     crate::dav_client::client_for(acct, paths, dav, Kind::Calendars).await
 }

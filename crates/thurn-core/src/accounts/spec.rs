@@ -46,6 +46,7 @@ pub struct Spec {
     pub jmap_contacts: bool,
     pub jmap_calendars: bool,
     pub mail_disabled: bool,
+    pub tasks_enabled: Option<bool>,
     pub contacts_disabled: bool,
     pub calendars_disabled: bool,
     pub carddav_url: Option<String>,
@@ -110,7 +111,7 @@ impl Spec {
                 contacts: self.carddav_url.is_some() && !self.contacts_disabled,
                 calendars: self.caldav_url.is_some() && !self.calendars_disabled,
             });
-            anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars, "Choose Mail, Contacts, or Calendars.");
+            anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars || self.tasks_enabled == Some(true), "Choose Mail, Contacts, Calendars or Tasks.");
             if self.carddav_url.is_none() { self.carddav_url = thurn_dav::preset("icloud.com", thurn_dav::Kind::Contacts); }
             if self.caldav_url.is_none() { self.caldav_url = thurn_dav::preset("icloud.com", thurn_dav::Kind::Calendars); }
             self.contacts_disabled = !services.contacts;
@@ -180,8 +181,9 @@ impl Spec {
         let mut t = format!("\n[[account]]\nid = \"{}\"\ndisplay_name = {}\n", key, q(self.name.trim()));
         if let Some(services) = self.preset_services {
             anyhow::ensure!(matches!(self.oauth, Some((crate::config::Provider::Microsoft | crate::config::Provider::Google, _))), "Sign in with the provider to use its contacts or calendars.");
-            anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars, "Choose Mail, Contacts, or Calendars.");
+            anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars || self.tasks_enabled == Some(true), "Choose Mail, Contacts, Calendars or Tasks.");
         }
+        if let Some(on) = self.tasks_enabled { t += &format!("tasks_enabled = {on}\n"); }
         if self.mail_disabled { t += "mail_enabled = false\n"; }
         t += &format!("\n[[account.identity]]\naddress = {}\n", q(&self.email));
         if let Some(n) = &self.display_name {

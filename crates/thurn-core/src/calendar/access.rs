@@ -12,6 +12,7 @@ pub enum Service {
     CalDav,
     Jmap,
     Graph,
+    GoogleTasks, GraphTasks, JmapTasks,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +37,7 @@ pub struct Rights {
 #[serde(default)]
 pub struct Details {
     pub service: Service,
+    pub cal_dav_url: Option<String>,
     pub remote_account: Option<String>,
     pub account_label: Option<String>,
     pub primary: Option<bool>,
@@ -182,7 +184,7 @@ impl Calendar {
     }
     pub fn can_delete(&self) -> bool {
         self.is_local()
-            || (!self.delegated
+            || (self.active() && !self.delegated
                 && self.details.owned == Some(true)
                 && self.details.default_calendar != Some(true)
                 && (self.details.service == Service::CalDav || self.details.default_calendar == Some(false))

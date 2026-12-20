@@ -125,7 +125,7 @@ pub fn is_graph(cal: &Calendar) -> bool {
     cal.url.starts_with(&base())
 }
 
-async fn graph(acct: &Account, paths: &Paths) -> Result<Graph> {
+pub(crate) async fn graph(acct: &Account, paths: &Paths) -> Result<Graph> {
     Graph::new(crate::oauth::graph_token(acct, paths).await?)
 }
 
@@ -447,7 +447,7 @@ fn graph_calendar(acct: &Account, c: &Value) -> Result<calendar::AvailableCalend
     })
 }
 
-async fn current_calendar(g: &Graph, acct: &Account, cal: &Calendar) -> Result<calendar::Details> {
+pub(crate) async fn current_calendar(g: &Graph, acct: &Account, cal: &Calendar) -> Result<calendar::Details> {
     anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
     let rows = all(g, format!("{}/me/calendars?$top=100", base())).await?;
     for row in rows {
@@ -515,7 +515,7 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
             store.set_calendar_state(id, "", "")
         })?;
     }
-    store.drop_calendars(&acct.name, &keep)?;
+    store.prune_service(&acct.name, crate::calendar::Service::Graph, keep)?;
     Ok(changed)
 }
 
@@ -1078,10 +1078,10 @@ pub(crate) async fn cancel(acct: &Account, paths: &Paths, cal: &Calendar, o: &Ob
     Ok(())
 }
 
-pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str) -> Result<()> {
+pub(crate) async fn create_calendar(acct: &Account, paths: &Paths, name: &str) -> Result<String> {
     let g = graph(acct, paths).await?;
-    g.call(Operation::Post, &format!("{}/me/calendars", base()), Some(&json!({"name": name})), None).await?;
-    sync(acct, paths).await.map(|_| ())
+    let result = g.call(Operation::Post, &format!("{}/me/calendars", base()), Some(&json!({"name": name})), None).await?;
+    Ok(graph_calendar(acct, &result.1)?.url)
 }
 
 /// Choose the closest Graph palette color for the supplied RGB value.

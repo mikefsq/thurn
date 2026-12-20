@@ -172,33 +172,54 @@ impl CalendarWin {
     pub(super) fn fill_tasks(self: &Rc<Self>) {
         let l = &self.tasks_list;
         l.remove_all();
-        let hidden = self.hidden.borrow().clone();
         let today = self.today();
         let show_done = self.tasks_done.is_active();
-        // Preserve the writable task list selected for new tasks.
-        let lists: Vec<Calendar> = self.cals.borrow().iter().filter(|c| c.can_create_task()).cloned().collect();
-        let ids: Vec<i64> = lists.iter().map(|c| c.id).collect();
-        let was = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
-        let names: Vec<_> = lists.iter().map(|c| self.calendar_label(c)).collect();
-        self.task_lists.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
-        self.task_lists.set_selected(was.and_then(|w| ids.iter().position(|i| *i == w)).unwrap_or(0) as u32);
-        self.task_lists.set_visible(!lists.is_empty());
-        self.task_lists.set_sensitive(lists.len() > 1);
-        self.new_task.set_visible(!lists.is_empty());
+        let Some(g) = self.gui() else { return };
+        let cals = self.cals.borrow();
+        let lists: Vec<_> = cals.iter().filter(|c| c.has_tasks() && c.tasks_visible(&g.store).unwrap_or(false)).collect();
+        let ids: Vec<_> = lists.iter().map(|c| c.task_list_id()).collect();
+        let mut names = vec!["All Tasks".to_owned()];
+        names.extend(lists.iter().map(|c| self.calendar_label(c)));
+        let scope = self.task_scope.get();
+        let selected = scope.map_or(0, |id| ids.iter().position(|i| *i == id).map_or_else(|| {
+            names.push("List unavailable".to_owned());
+            names.len() - 1
+        }, |i| i + 1));
+        self.updating_lists.set(true);
+        let unchanged = self.task_lists.model().and_downcast::<gtk::StringList>().is_some_and(|model| {
+            model.n_items() as usize == names.len() && names.iter().enumerate().all(|(i, name)| model.string(i as u32).as_deref() == Some(name.as_str()))
+        });
+        if !unchanged {
+            self.task_lists.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
+        }
+        self.task_lists.set_selected(selected as u32);
+        self.updating_lists.set(false);
+        self.task_lists.set_visible(!lists.is_empty() || scope.is_some());
         *self.task_list_ids.borrow_mut() = ids;
-        if lists.is_empty() {
-            l.append(&gtk::Label::builder().label("No writable calendar supports tasks.")
-                .wrap(true).max_width_chars(26).css_classes(["dim"]).margin_top(10).build());
-            let add = gtk::Button::with_label("Create Local Calendar…");
+        match self.task_target(&g, &cals) {
+            Ok(c) => {
+                self.task_destination.set_text(&format!("New tasks in {}", self.calendar_label(c)));
+                self.new_task.set_visible(true);
+            }
+            Err(e) => {
+                self.task_destination.set_text(&e.to_string());
+                self.new_task.set_visible(false);
+            }
+        }
+        if !cals.iter().any(Calendar::can_create_task) {
+            let add = gtk::Button::with_label("Create Local Task List…");
             let weak = Rc::downgrade(self);
-            add.connect_clicked(move |_| if let Some(me) = weak.upgrade() { me.calendar_dialog(true); });
+            add.connect_clicked(move |_| if let Some(me) = weak.upgrade() { me.calendar_dialog(true, cal::CollectionKind::Tasks); });
             l.append(&add);
         }
-        let in_sidebar = |id: i64| self.cals.borrow().iter().any(|c| c.id == id && c.has_events());
-        for t in cal::tasks(&self.cals.borrow(), &self.task_objects.borrow()).into_iter().filter(|t| !(hidden.contains(&t.calendar) && in_sidebar(t.calendar)) && (show_done || !(t.done || t.cancelled))) {
+        let visible: Vec<_> = lists.into_iter().filter(|c| scope.is_none_or(|id| c.task_list_id() == id)).cloned().collect();
+        let tasks = cal::tasks(&visible, &self.task_objects.borrow());
+        drop(cals);
+        for t in tasks.into_iter().filter(|t| show_done || !(t.done || t.cancelled)) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row.set_margin_top(2);
             row.set_margin_bottom(2);
+            row.set_margin_start((t.depth.min(8)*14) as i32);
             let check = gtk::CheckButton::new();
             check.set_active(t.done);
             let Some(list) = self.calendar(t.calendar) else { continue };
@@ -266,19 +287,26 @@ impl CalendarWin {
         });
     }
 
-    /// A new task, from the Tasks panel's entry (into the list picked under it).
+    fn task_target<'a>(&self, g: &Gui, cals: &'a [Calendar]) -> anyhow::Result<&'a Calendar> {
+        let c = if let Some(id) = self.task_scope.get() {
+            let c = cals.iter().find(|c| c.task_list_id() == id)
+                .ok_or_else(|| anyhow::anyhow!("List unavailable. Choose another list."))?;
+            anyhow::ensure!(c.can_create_task(), "Read only. Choose a writable list to add tasks.");
+            c
+        } else { cal::CollectionKind::Tasks.destination(&g.cfg(), cals)? };
+        anyhow::ensure!(c.tasks_visible(&g.store)?, "List hidden. Show it or choose another list.");
+        Ok(c)
+    }
+
     pub(super) fn add_task(self: &Rc<Self>, title: &str) {
         let title = title.trim().to_string();
-        if title.is_empty() {
-            return;
-        }
+        if title.is_empty() { return; }
         let Some(g) = self.gui() else { return };
-        let picked = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
-        let cals = self.cals.borrow().clone();
-        let Some(calendar) = cals.iter().find(|c| Some(c.id) == picked && c.can_create_task()).cloned() else {
-            self.status.set_text("Choose a writable task list first.");
-            return;
+        let calendar = match self.task_target(&g, &self.cals.borrow()) {
+            Ok(c) => c.clone(),
+            Err(e) => return self.status.set_text(&e.to_string()),
         };
+        self.new_task.set_text("");
         let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
         let paths = g.paths.clone();
         self.run("Adding the task", move || {

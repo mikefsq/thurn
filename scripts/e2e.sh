@@ -51,6 +51,7 @@ python3 -I -u scripts/e2e_jmap_contacts.py
 python3 -I -u scripts/e2e_jmap_calendars.py
 python3 -I -u scripts/e2e_invites.py
 python3 -I -u scripts/e2e_graph_mail.py
+python3 -I -u scripts/e2e_calendar_permissions.py
 python3 -I -u scripts/e2e_graph.py
 python3 -I -u scripts/e2e_dav_accounts.py
 python3 -I -u scripts/e2e_rules.py

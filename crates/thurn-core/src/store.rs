@@ -39,6 +39,7 @@ pub(crate) use downloads::Incoming;
 mod sent_actions;
 mod header_backfill;
 mod event_index;
+mod task_ops;
 
 macro_rules! action_bits {
     () => { "(EXISTS(SELECT 1 FROM sent_actions a WHERE a.source_account=f.account AND a.source_id=m.message_id AND a.kind=1)
@@ -1471,11 +1472,61 @@ impl Store {
         Ok(())
     }
 
+    // A session may temporarily omit the entire owner account. Keep device
+    // preferences and the reminder cutoff independent of transient row IDs.
+    fn collection_key(url: &str, field: &str) -> String {
+        format!("calendar.{field}.{}", digest(url.as_bytes()))
+    }
+
+    pub fn calendar_reminders_since(&self, cal: &crate::calendar::Calendar) -> Result<i64> {
+        Ok(self.state(&cal.account, &Self::collection_key(&cal.url, "since"))?
+            .map_or(i64::MIN, |s| s.parse().unwrap_or(i64::MAX)))
+    }
+
+    pub fn set_calendar_sync(&self, cal: &crate::calendar::Calendar, enabled: bool) -> Result<()> {
+        anyhow::ensure!(!cal.is_subscription() && !cal.is_local(), "Choose a server calendar or task list");
+        self.transaction(|s| {
+            let n = s.db.execute("UPDATE calendars SET sync_enabled=?4 WHERE id=?1 AND account=?2 AND url=?3 AND sync_enabled=?5",
+                params![cal.id,cal.account,cal.url,enabled,cal.sync_enabled])?;
+            anyhow::ensure!(n == 1, "Calendar changed. Refresh and try again.");
+            if enabled == cal.sync_enabled { return Ok(()); }
+            s.set_state(&cal.account, &Self::collection_key(&cal.url, "paused"), (!enabled).then_some("1"))?;
+            if enabled {
+                s.set_state(&cal.account, &Self::collection_key(&cal.url, "since"), Some(&jiff::Timestamp::now().as_second().to_string()))?;
+            }
+            // JMAP advances one cursor per owner even when just one list is paused.
+            if let Some(owner) = &cal.details.remote_account {
+                s.set_state(&cal.account, &format!("jmap.calendar.snapshot:{owner}"), None)?;
+            }
+            s.events_changed();
+            Ok(())
+        })
+    }
+
     pub(crate) fn discover_calendar(&self, account: &str, cal: &crate::calendar::AvailableCalendar, color: &str) -> Result<(i64, bool)> {
         self.transaction(|s| {
             let id = s.upsert_calendar(account, &cal.url, &cal.name, color, cal.readonly, cal.delegated)?;
-            let enabled = s.db.query_row("UPDATE calendars SET components=?2, details=?3 WHERE id=?1 RETURNING sync_enabled",
-                params![id, cal.components.join(","), serde_json::to_string(&cal.details)?], |r| r.get(0))?;
+            let hidden = Self::collection_key(&cal.url, "hidden");
+            if s.state(account, &hidden)?.is_some() {
+                s.set_calendar_visible(id, false)?;
+                s.set_state(account, &hidden, None)?;
+            }
+            let enabled = s.state(account, &Self::collection_key(&cal.url, "paused"))?.is_none();
+            s.db.execute("UPDATE calendars SET components=?2, details=?3, sync_enabled=?4 WHERE id=?1",
+                params![id, cal.components.join(","), serde_json::to_string(&cal.details)?, enabled])?;
+            let key = Self::collection_key(&cal.url, "since");
+            let inactive = !cal.subscribed || cal.details.rights.read == Some(false)
+                || (cal.details.service == crate::calendar::Service::Jmap && cal.details.rights.read != Some(true));
+            if inactive {
+                // Never leave a continuation or a "current" ctag pointing at an empty cache.
+                s.set_dav_progress(thurn_dav::Kind::Calendars, id, &DavState::default())?;
+                if s.db.execute("DELETE FROM events WHERE calendar=?1", [id])? > 0 { s.events_changed(); }
+            }
+            if inactive != (s.state(account, &key)?.as_deref() == Some("inactive")) {
+                let cutoff = if inactive { "inactive".into() } else { jiff::Timestamp::now().as_second().to_string() };
+                s.set_state(account, &key, Some(&cutoff))?;
+                s.events_changed();
+            }
             Ok((id, enabled))
         })
     }
@@ -1499,20 +1550,31 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn clear_calendar_events(&self, calendar: i64) -> Result<()> {
-        if self.db.execute("DELETE FROM events WHERE calendar=?1", [calendar])? > 0 {
-            self.events_changed();
-        }
-        Ok(())
+    /// Forgets the account's calendars other than `keep` (with their events).
+    pub(crate) fn prune_service(&self, account:&str, service:crate::calendar::Service, mut keep:Vec<i64>) -> Result<()> {
+        self.transaction(|s| {
+            keep.extend(s.calendars()?.into_iter().filter(|c| c.account == account && c.details.service != service).map(|c| c.id));
+            s.drop_calendars(account,&keep)
+        })
     }
 
-    /// Forgets the account's calendars other than `keep` (with their events).
     pub fn drop_calendars(&self, account: &str, keep: &[i64]) -> Result<()> {
         let keep: Vec<String> = keep.iter().map(i64::to_string).collect();
-        if self.db.execute(&format!("DELETE FROM calendars WHERE account = ?1 AND id NOT IN ({})", keep.join(",")), [account])? > 0 {
-            self.events_changed();
-        }
-        Ok(())
+        self.transaction(|s| {
+            let condition = format!("account = ?1 AND id NOT IN ({})", keep.join(","));
+            let mut stmt = s.db.prepare(&format!("SELECT url,visible FROM calendars WHERE {condition}"))?;
+            for row in stmt.query_map([account], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?)))? {
+                let (url, visible) = row?;
+                if account != crate::config::LOCAL_PIM && account != crate::calendar::SUBSCRIPTIONS {
+                    s.set_state(account, &Self::collection_key(&url, "since"), Some("inactive"))?;
+                    s.set_state(account, &Self::collection_key(&url, "hidden"), (!visible).then_some("1"))?;
+                }
+            }
+            if s.db.execute(&format!("DELETE FROM calendars WHERE {condition}"), [account])? > 0 {
+                s.events_changed();
+            }
+            Ok(())
+        })
     }
 
     /// Cached events and tasks, optionally filtered by calendar.

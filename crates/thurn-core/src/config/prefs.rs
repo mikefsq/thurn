@@ -46,8 +46,9 @@ pub struct CalendarPrefs {
     /// this interval.
     pub day_start: Option<u32>,
     pub day_end: Option<u32>,
-    /// Default calendar name for new events.
+    /// Account-scoped collection IDs. Older files can contain a calendar name.
     pub default_calendar: Option<String>,
+    pub default_task_list: Option<String>,
     /// Default event duration in minutes (60).
     pub default_minutes: Option<i64>,
     /// Default reminder lead time in minutes. Unset disables the reminder.

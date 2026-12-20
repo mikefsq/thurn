@@ -78,18 +78,25 @@ pub fn delete_book(paths: &Paths, book: &Book) -> Result<()> {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn create_calendar(paths: &Paths, title: &str, color: &str) -> Result<()> {
+    create_collection(paths, title, color, "VEVENT,VTODO").map(drop)
+}
+
+pub(crate) fn create_collection(paths: &Paths, title: &str, color: &str, components: &str) -> Result<String> {
     write(paths, |s| {
         let title = name(s, "calendars", None, title)?;
+        let url = format!("local:{}", Uuid::new_v4());
         let id = s.upsert_calendar(
             LOCAL_PIM,
-            &format!("local:{}", Uuid::new_v4()),
+            &url,
             &title,
             color,
             false,
             false,
         )?;
-        s.set_calendar_components(id, "VEVENT,VTODO")
+        s.set_calendar_components(id, components)?;
+        Ok(url)
     })
 }
 

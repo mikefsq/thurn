@@ -52,10 +52,12 @@ fn upcoming(
         .into_iter()
         .filter(|c| !c.is_subscription())
     {
+        let cutoff = store.calendar_reminders_since(&calendar)?;
         cal::visit_calendar_objects(&store, &calendar, |object| {
             for (o, trigger) in
                 cal::due_reminders(&object, &calendar.account, cfg, fallback, lo, hi)
             {
+                if trigger.instant.as_second() <= cutoff { continue; }
                 let instance = o.instance.unwrap_or(o.start.instant.as_second());
                 queue.push(AlertItem {
                     key: (o.calendar, o.url, o.uid, instance, trigger.instant.as_second()),

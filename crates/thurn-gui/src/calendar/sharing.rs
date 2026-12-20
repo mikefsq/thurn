@@ -26,7 +26,7 @@ pub(super) fn person_icon() -> gtk::DrawingArea {
     icon
 }
 
-fn label(text: &str) -> gtk::Label {
+pub(super) fn label(text: &str) -> gtk::Label {
     gtk::Label::builder()
         .label(text)
         .xalign(0.0)
@@ -35,7 +35,7 @@ fn label(text: &str) -> gtk::Label {
         .build()
 }
 
-fn details(name: &str, note: &str) -> gtk::Box {
+pub(super) fn details(name: &str, note: &str) -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
     column.set_hexpand(true);
     let title = label(name);
@@ -47,7 +47,7 @@ fn details(name: &str, note: &str) -> gtk::Box {
     column
 }
 
-fn panel(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
+pub(super) fn panel(parent: &gtk::Window, title: &str) -> (gtk::Window, gtk::Box) {
     let dialog = gtk::Window::builder()
         .title(title)
         .modal(true)
@@ -110,6 +110,24 @@ fn load<T: Send + 'static>(
             Err(_) => body.append(&label("The calendar request was interrupted.")),
         }
     });
+}
+
+fn provider_action(body: &gtk::Box, account: &Account) {
+    let link = if account.fastmail_server() {
+        ("https://app.fastmail.com/settings/calendar?sessionpicker=1", "Add people or recover shares in Fastmail")
+    } else if account.icloud_server() {
+        ("https://www.icloud.com/calendar/", "Manage invitations in iCloud Calendar")
+    } else if thurn_core::graph_calendar::uses_graph(account) {
+        ("https://outlook.office.com/calendar/", "Accept or add shared calendars in Outlook")
+    } else if cal::google_dav(account) {
+        ("https://calendar.google.com/calendar/syncselect", "Choose calendars for Google sync")
+    } else {
+        body.append(&label("Missing a shared calendar? Accept the invitation with your provider, then refresh."));
+        return;
+    };
+    let button = gtk::LinkButton::with_label(link.0, link.1);
+    button.set_halign(gtk::Align::Start);
+    body.append(&button);
 }
 
 impl CalendarWin {
@@ -184,25 +202,60 @@ impl CalendarWin {
         rows
     }
 
-    fn browse(self: &Rc<Self>, key: &str) {
+    pub(super) fn browse(self: &Rc<Self>, key: &str) {
+        self.browse_shared(key, None);
+    }
+
+    fn browse_shared(self: &Rc<Self>, key: &str, email: Option<String>) {
         let Some(g) = self.gui() else { return };
         let Ok(acct) = g.cfg().pim_account(key) else {
             return;
         };
         let (dialog, body) = panel(
             &self.window,
-            &format!("Browse Calendars — {}", self.account_label(key)),
+            &format!("Browse Calendars and Lists — {}", self.account_label(key)),
         );
         let (paths, weak, id) = (g.paths.clone(), Rc::downgrade(self), key.to_owned());
+        let provider = acct.clone();
+        let search = email.is_some();
         load(
             &dialog,
             &body,
-            move || block_on(cal::browse(&acct, &paths)),
+            move || match email {
+                Some(email) => block_on(cal::find_shared(&acct, &paths, &email)),
+                None => block_on(cal::browse(&acct, &paths)),
+            },
             move |dialog, body, found| {
                 let Some(me) = weak.upgrade() else { return };
-                if found.is_empty() {
-                    body.append(&label("This account has no available event calendars."));
+                provider_action(body, &provider);
+                if !search && (provider.jmap_calendars() || cal::google_dav(&provider)) {
+                    let google = cal::google_dav(&provider);
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    let entry = gtk::Entry::builder().hexpand(true).placeholder_text(if google { "Shared Google calendar ID" } else { "Owner’s email address" }).build();
+                    let button = gtk::Button::with_label(if google { "Subscribe" } else { "Find Shared Calendars" });
+                    row.append(&entry);
+                    row.append(&button);
+                    body.append(&row);
+                    let (weak, dlg, id) = (weak.clone(), dialog.downgrade(), id.clone());
+                    let provider = provider.clone();
+                    button.connect_clicked(move |_| {
+                        let Some(me) = weak.upgrade() else { return };
+                        let text = entry.text().trim().to_owned();
+                        if text.is_empty() { return; }
+                        if let Some(d) = dlg.upgrade() { d.close(); }
+                        if google {
+                            let Some(g) = me.gui() else { return };
+                            let (a, paths) = (provider.clone(), g.paths.clone());
+                            me.run("Adding Google calendar", move || block_on(cal::google_membership(&a, &paths, &text, true))
+                                .map(|_| "Added Google calendar".to_owned()).map_err(|e| format!("{e:#}")));
+                        } else { me.browse_shared(&id, Some(text)); }
+                    });
                 }
+                if found.is_empty() {
+                    body.append(&label(if search { "No additional calendars found. Check the provider’s sharing settings." }
+                        else { "This account has no available calendars or task lists." }));
+                }
+                let cached = me.gui().and_then(|g| cal::calendars(&g.store).ok()).unwrap_or_default();
                 for c in found {
                     let saved = me
                         .cals
@@ -213,22 +266,39 @@ impl CalendarWin {
                     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
                     let account = if c.owner.is_empty() { "Unknown" } else { &c.owner };
                     let title = if c.details.service == cal::Service::Jmap { "Account" } else { "Owner" };
-                    row.append(&details(&c.name, &format!("{title} · {account} · {}", c.details.access_label())));
+                    row.append(&details(&c.name, &format!("{} · {title} · {account} · {}", c.contents(), c.details.access_label())));
+                    let paused = cached.iter().any(|s| s.account == id && s.url == c.url && !s.sync_enabled);
                     let visible = saved
                         .as_ref()
-                        .is_some_and(|s| !me.hidden.borrow().contains(&s.id));
+                        .is_some_and(|s| (!s.has_events() || !me.hidden.borrow().contains(&s.id))
+                            && (!s.has_tasks() || me.gui().is_some_and(|g| s.tasks_visible(&g.store).unwrap_or(false))));
+                    if let Some(key) = c.google_subscription(&provider) {
+                        let remove = gtk::Button::builder().label("Unsubscribe…").valign(gtk::Align::Center).build();
+                        let (weak, dlg, acct, name) = (weak.clone(), dialog.downgrade(), provider.clone(), c.name.clone());
+                        remove.connect_clicked(move |_| {
+                            let Some(me) = weak.upgrade() else { return };
+                            if let Some(d) = dlg.upgrade() { d.close(); }
+                            let Some(g) = me.gui() else { return };
+                            let (paths, a, key) = (g.paths.clone(), acct.clone(), key.clone());
+                            me.confirm_membership(format!("{} ({})", name, a.label()), false, move ||
+                                block_on(cal::google_membership(&a, &paths, &key, false)));
+                        });
+                        row.append(&remove);
+                    }
                     let action = gtk::Button::builder()
                         .valign(gtk::Align::Center)
                         .label(if !c.subscribed {
                             "Subscribe"
+                        } else if paused {
+                            "Sync paused"
                         } else if saved.is_none() {
-                            "Add"
+                            "Sync"
                         } else if !visible {
                             "Show"
                         } else {
                             "Added"
                         })
-                        .sensitive(!visible || !c.subscribed)
+                        .sensitive((!paused && !visible) || !c.subscribed)
                         .build();
                     let (weak, d, key) = (weak.clone(), dialog.downgrade(), id.clone());
                     action.connect_clicked(move |_| {
@@ -241,19 +311,22 @@ impl CalendarWin {
                             d.close();
                         }
                         let _ = g.store.set_state(&key, COLLAPSED, None);
-                        if let Some(s) = &saved {
-                            me.show_calendar(s.id, true);
+                        if c.subscribed && let Some(s) = &saved {
+                            if s.has_events() { me.show_calendar(s.id, true); }
+                            if s.has_tasks() {
+                                if let Err(e) = s.show_tasks(&g.store, true) { return me.status.set_text(&e.to_string()); }
+                                me.fill_tasks();
+                            }
                             me.fill_side();
                             me.redraw();
-                            if c.subscribed {
-                                return;
-                            }
+                            return;
                         }
                         let (paths, c) = (g.paths.clone(), c.clone());
                         me.run("Adding calendar", move || {
                             block_on(async {
                                 if !c.subscribed {
-                                    cal::subscribe(&acct, &paths, &c).await?;
+                                    cal::membership(&acct, &paths, &c, true).await?;
+                                    return Ok(format!("Subscribed to {}", c.name));
                                 }
                                 let outcome = cal::sync(&acct, &paths).await?;
                                 let store = thurn_core::store::Store::open(&paths)?;
@@ -262,7 +335,8 @@ impl CalendarWin {
                                         .calendars()?
                                         .iter()
                                         .any(|r| r.account == acct.name && r.url == c.url),
-                                    "The server did not return this calendar during sync."
+                                    if cal::google_dav(&acct) { "Enable this calendar in Google’s calendar sync settings, then refresh." }
+                                    else { "The server did not return this calendar during sync." }
                                 );
                                 Ok::<_, anyhow::Error>(format!("Added {} ({outcome})", c.name))
                             })
@@ -283,7 +357,7 @@ impl CalendarWin {
         };
         let (dialog, body) = panel(&self.window, &format!("Sharing — {}", calendar.name));
         let (paths, weak, c) = (g.paths.clone(), Rc::downgrade(self), calendar.clone());
-        let fastmail = acct.fastmail_server();
+        let provider = acct.clone();
         let source = c.clone();
         load(
             &dialog,
@@ -293,6 +367,10 @@ impl CalendarWin {
                 let Some(me) = weak.upgrade() else { return };
                 let access = cal::Details { rights: list.rights.clone(), ..Default::default() }.access_label();
                 body.append(&details(&c.name, &format!("Account · {}\nYour access · {access}", list.owner)));
+                if c.has_tasks() && c.has_events() {
+                    body.append(&label("Sharing this collection grants access to both events and tasks."));
+                }
+                provider_action(body, &provider);
                 if !list.listed {
                     body.append(&label("The sharing list is unavailable. Check sharing in your provider’s settings."));
                     return;
@@ -317,7 +395,7 @@ impl CalendarWin {
                         note.push_str(&format!("\n{}", person.email));
                     }
                     row.append(&details(&person.name, &note));
-                    if !list.may_share || !person.identified {
+                    if !list.may_share || !person.identified || !(person.editable || person.removable) {
                         body.append(&row);
                         continue;
                     }
@@ -328,6 +406,7 @@ impl CalendarWin {
                     let pop = gtk::Popover::new();
                     let items = gtk::Box::new(gtk::Orientation::Vertical, 2);
                     for access in [Some(cal::Access::View), Some(cal::Access::Edit), None] {
+                        if (access.is_some() && !person.editable) || (access.is_none() && !person.removable) { continue; }
                         let action = gtk::Button::builder()
                             .label(access.map_or("Remove Access", cal::Access::label))
                             .css_classes(["flat"])
@@ -335,11 +414,7 @@ impl CalendarWin {
                         if access.is_none() {
                             action.add_css_class("error");
                         }
-                        action.set_sensitive(
-                            access != Some(person.access)
-                                || person.can_reshare
-                                || person.can_delete,
-                        );
+                        action.set_sensitive(access != Some(person.access));
                         let (w, d, l, p, c, pop) = (
                             Rc::downgrade(&me),
                             dialog.downgrade(),
@@ -405,16 +480,6 @@ impl CalendarWin {
                 } else {
                     body.append(&label("Name lookup is unavailable. Use the calendar provider’s settings to confirm identities or add people by email."));
                 }
-                if fastmail {
-                    body.append(&gtk::LinkButton::with_label(
-                        "https://app.fastmail.com/settings/calendar?sessionpicker=1",
-                        if has_directory {
-                            "Manage sharing in Fastmail"
-                        } else {
-                            "Add people in Fastmail…"
-                        },
-                    ));
-                }
             },
         );
     }
@@ -446,27 +511,24 @@ impl CalendarWin {
         let confirm = gtk::AlertDialog::builder()
             .message(question)
             .detail(format!("Owner · {}\nYour access · {}\n{}", list.owner, list.access.label(),
-                if person
-                    .as_ref()
-                    .is_some_and(|p| p.can_reshare || p.can_delete)
-                {
-                    "This also removes permission to share or delete the calendar."
-                } else {
-                    "This changes calendar access on the server."
-                },
+                if c.has_events() && c.has_tasks() { "This changes access to events and tasks for this person." }
+                else { "This changes access on the server. Your provider may notify this person." },
             ))
             .buttons(["Cancel", if access.is_none() { "Remove" } else { "Share" }])
             .cancel_button(0)
             .default_button(0)
             .build();
         let (weak, d, paths) = (Rc::downgrade(self), dialog.downgrade(), g.paths.clone());
+        let selected = c.clone();
         confirm.choose(Some(dialog), gio::Cancellable::NONE, move |r| {
             let (Ok(1), Some(me), Some(d)) = (r, weak.upgrade(), d.upgrade()) else {
                 return;
             };
             d.close();
             let original = (*list).clone();
-            me.run("Updating calendar sharing", move || {
+            let (weak, selected) = (Rc::downgrade(&me), selected.clone());
+            let after: AfterSave = Some(Box::new(move |_| if let Some(me) = weak.upgrade() { me.sharing(&selected); }));
+            me.run_job("Updating calendar sharing", None, after, false, move || {
                 block_on(cal::change_share(
                     &acct,
                     &paths,

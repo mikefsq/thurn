@@ -14,6 +14,18 @@ pub struct AvailableCalendar {
     pub delegated: bool,
 }
 
+impl AvailableCalendar {
+    pub fn contents(&self) -> &'static str {
+        let unrestricted = self.details.service == Service::CalDav && self.components.is_empty()
+            && self.details.component_status == Some(404);
+        let has = |kind: &str| unrestricted || self.components.iter().any(|c| c.eq_ignore_ascii_case(kind));
+        match (has("VEVENT"), has("VTODO")) {
+            (true, true) => "Events and tasks", (true, false) => "Events",
+            (false, true) => "Tasks", _ => "Unknown contents",
+        }
+    }
+}
+
 pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalendar>> {
     if Backend::of(acct, None) == Backend::Jmap {
         return crate::jmap_calendar::browse(acct, paths).await;
@@ -23,20 +35,33 @@ pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalend
     }
     let c = client(acct, paths).await?;
     let (found, _) = discover(&c, acct).await?;
-    Ok(found.iter().filter(|col| col.components.is_empty() ||
-        col.components.iter().any(|x| x.eq_ignore_ascii_case("VEVENT")))
-        .map(|col| dav_calendar(acct, col)).collect())
+    let mut rows = found.iter().filter(|col| col.components.is_empty() ||
+        col.components.iter().any(|x| x.eq_ignore_ascii_case("VEVENT") || x.eq_ignore_ascii_case("VTODO")))
+        .filter_map(|col| dav_calendar(acct, col)).collect();
+    if google_dav(acct) && let Ok(api) = google::Api::new(acct, paths).await {
+        // CalendarList is supplemental. CalDAV still works if the REST API is disabled.
+        if let Err(e) = api.browse(&mut rows).await { log::warn!("Google CalendarList unavailable: {e}"); }
+    }
+    Ok(rows)
 }
 
-fn dav_calendar(acct: &Account, col: &thurn_dav::Collection) -> AvailableCalendar {
+fn dav_calendar(acct: &Account, col: &thurn_dav::Collection) -> Option<AvailableCalendar> {
     let details = Details::dav(col);
+    let mut components = col.components.clone();
+    if google_dav(acct) {
+        if components.is_empty() && matches!(details.component_status, None | Some(404)) {
+            components.push("VEVENT".into());
+        }
+        components.retain(|x| !x.eq_ignore_ascii_case("VTODO"));
+        if components.is_empty() { return None; }
+    }
     let owner = if details.owned == Some(true) { acct.label().into() }
         else { details.owner.clone().unwrap_or_default() };
-    AvailableCalendar {
+    Some(AvailableCalendar {
         name: col.name.clone(), url: col.url.clone(), owner, readonly: !col.writable,
         subscribed: true, may_share: details.rights.share == Some(true),
-        components: col.components.clone(), delegated: col.delegated, details,
-    }
+        components, delegated: col.delegated, details,
+    })
 }
 
 pub(super) async fn current(c: &Client, acct: &Account, cal: &Calendar) -> Result<Details> {
@@ -52,11 +77,29 @@ pub(super) async fn current(c: &Client, acct: &Account, cal: &Calendar) -> Resul
 
 /// Synchronize one account. Large collections can continue on a later pass.
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
-    sync_collections(acct, paths, false).await
+    sync_services(acct, paths, false).await
 }
 
 pub(crate) async fn sync_for_archive(acct: &Account, paths: &Paths) -> Result<usize> {
-    sync_collections(acct, paths, true).await?.complete()
+    sync_services(acct, paths, true).await?.complete()
+}
+
+async fn sync_services(acct:&Account,paths:&Paths,archiving:bool)->Result<crate::SyncOutcome> {
+    let service = task_service(acct);
+    let dav_tasks = service == Some(Service::CalDav);
+    let mut outcome = if acct.calendars_enabled() {
+        sync_collections(acct,paths,archiving,false).await?
+    } else { crate::SyncOutcome::default() };
+    if dav_tasks && (!acct.calendars_enabled() || acct.jmap_calendars()) {
+        let dav = backend::task_dav(acct)?;
+        let more = sync_collections(&dav,paths,archiving,true).await.context("CalDAV task sync failed. Check task access or the DAV app password.")?;
+        outcome.changes += more.changes;
+        outcome.pending_pages += more.pending_pages;
+    } else if let Some(s) = service.filter(|s| s.native_tasks()) {
+        outcome.changes += tasks::native::sync(acct,paths,s).await.context("Task sync failed. Check Tasks permissions and sign in again if needed.")?;
+    }
+    if service.is_some() && !archiving {tasks::queue::flush(acct,paths).await?;}
+    Ok(outcome)
 }
 
 async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collection>, Result<()>)> {
@@ -85,7 +128,7 @@ async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collecti
     Ok((found, delegated.map(|_| ())))
 }
 
-async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Result<crate::SyncOutcome> {
+async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool, only_tasks:bool) -> Result<crate::SyncOutcome> {
     if Backend::of(acct, None) == Backend::Jmap { return crate::jmap_calendar::sync(acct, paths).await.map(Into::into); }
     if Backend::of(acct, None) == Backend::Graph {
         return crate::graph_calendar::sync(acct, paths).await.map(Into::into);
@@ -103,7 +146,10 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Res
             continue;
         }
         let color = col.color.chars().take(7).collect::<String>();
-        let cal = dav_calendar(acct, &col);
+        let Some(cal) = dav_calendar(acct, &col) else { continue };
+        let supports = |name:&str| cal.components.iter().any(|x| x.eq_ignore_ascii_case(name)) ||
+            (cal.components.is_empty() && cal.details.component_status == Some(404));
+        if only_tasks && !supports("VTODO") || !only_tasks && !acct.tasks_enabled() && !supports("VEVENT") { continue; }
         let (id, enabled) = store.discover_calendar(&acct.name, &cal, &color)?;
         keep.push(id);
         if !enabled || cal.details.rights.read == Some(false) {
@@ -112,7 +158,7 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Res
         }
         crate::dav_sync::collection(&c, &store, Kind::Calendars, id, &col, &mut outcome).await?;
     }
-    store.drop_calendars(&acct.name, &keep)?;
+    store.prune_service(&acct.name, Service::CalDav, keep)?;
     Ok(outcome)
 }
 
@@ -131,19 +177,23 @@ pub(super) fn keep_delegated(cached: &[crate::store::CalendarRow], account: &str
 
 
 pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str, color: &str) -> Result<()> {
-    Backend::of(acct, None).create_collection(acct, paths, name, color).await
+    create_collection(acct, paths, CollectionKind::Events, None, name, color).await.map(drop)
 }
 
 /// Empty fields leave the existing name or color unchanged.
 pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
     anyhow::ensure!(acct.name == cal.account && !cal.is_subscription(), "Calendar account changed");
+    if cal.details.service.native_tasks() { return tasks::native::change_list(acct,paths,cal,Some(name)).await; }
     Backend::of(acct, Some(cal)).rename_collection(acct, paths, cal, name, color).await
 }
 
 /// Deletion removes the collection and its contents on the server.
-pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
+pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar, remove_contents: bool) -> Result<()> {
     anyhow::ensure!(acct.name == cal.account && !cal.is_subscription(), "Calendar account changed");
-    Backend::of(acct, Some(cal)).delete_collection(acct, paths, cal).await
+    anyhow::ensure!(remove_contents || cal.details.service == Service::Jmap,
+        "Confirm deletion of the collection and its contents with --remove-contents");
+    if cal.details.service.native_tasks() { return tasks::native::change_list(acct,paths,cal,None).await; }
+    Backend::of(acct, Some(cal)).delete_collection(acct, paths, cal, remove_contents).await
 }
 
 #[cfg(test)]

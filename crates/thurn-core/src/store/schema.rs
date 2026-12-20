@@ -6,7 +6,7 @@ use super::*;
 /// The first supported database format. Only empty databases start at version zero.
 pub(super) const SCHEMA_VERSION: i64 = 7;
 // Bump for additive changes to the schema or data migrations within this version.
-pub(super) const SCHEMA_REVISION: i64 = 7;
+pub(super) const SCHEMA_REVISION: i64 = 8;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -472,6 +472,8 @@ pub(super) fn update_schema(db: &Connection) -> Result<()> {
         db.execute_batch("ALTER TABLE events ADD COLUMN jmap_json TEXT")?;
     }
     db.execute_batch(event_index::SCHEMA)?;
+    once("task-index-v1", "INSERT OR IGNORE INTO pending_event_index SELECT event_id FROM event_components WHERE kind='VTODO';
+        DELETE FROM event_components WHERE event_id IN (SELECT event_id FROM pending_event_index)")?;
     once("event-components-v1", "INSERT OR IGNORE INTO pending_event_index SELECT id FROM events")?;
     event_index::flush(db)?;
     // Rebuild per-address responses on sync because several identities can receive the same

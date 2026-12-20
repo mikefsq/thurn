@@ -79,6 +79,8 @@ pub fn review_import(store: &Store, cal: &Calendar, mut root: Component) -> Resu
             Some("cannot add items")
         } else if !found.is_empty() && !cal.can_edit() {
             Some("cannot replace items")
+        } else if (task && !cal.has_tasks()) || (!task && !cal.has_events()) {
+            Some("unsupported item type")
         } else if task && !cal.is_local() {
             Some("tasks import locally only")
         } else if items.iter().any(|e| e.name != items[0].name || !instances.insert(e.get("RECURRENCE-ID").map(|p| p.value.as_str())))
@@ -121,7 +123,10 @@ async fn import_root(cfg: &Config, paths: &Paths, cal: &Calendar, mut root: Comp
         bail!("{} is read only", cal.name);
     }
     let acct = cfg.pim_account(&cal.account)?;
+    anyhow::ensure!(cal.has_events() || root.children_named("VEVENT").next().is_none(), "Choose an event calendar for this import");
+    anyhow::ensure!(cal.has_tasks() || root.children_named("VTODO").next().is_none(), "Choose a task list for this import");
     if cal.is_local() { return local_pim::import_calendar(paths, cal, root, expected); }
+    anyhow::ensure!(root.children_named("VTODO").next().is_none(), "Choose a local task list to import tasks");
     let mut n = 0;
     for uid in import_uids(&mut root) {
         let mut one = Component::calendar();

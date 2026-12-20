@@ -32,7 +32,10 @@ pub struct TaskBinding {
 impl TaskBinding {
     pub(super) fn from_component(list: TaskListId, url: &str, task: &Component) -> Self {
         let uid = task.text("UID");
-        let mut id = Uuid::new_v5(&list.id, uid.as_bytes());
+        // A local move retains the binding in the storage address. The
+        // address is never derived from an imported VTODO property.
+        let mut id = url.strip_prefix("local-task:").and_then(|key|key.parse::<Uuid>().ok())
+            .unwrap_or_else(||Uuid::new_v5(&list.id, uid.as_bytes()));
         let recurrence_id = task.get("RECURRENCE-ID").cloned();
         if let Some(r) = &recurrence_id {
             id = Uuid::new_v5(&id, r.param("TZID").unwrap_or_default().as_bytes());
@@ -56,6 +59,7 @@ impl Calendar {
             Service::Feed => "feed",
             Service::Jmap => "jmap",
             Service::Graph => "graph",
+            Service::GoogleTasks => "google-tasks", Service::GraphTasks => "graph-tasks", Service::JmapTasks => "jmap-tasks",
             Service::Local => "local",
         };
         TaskListId::new(&self.account, service, self.details.remote_account.as_deref().unwrap_or_default(), &self.url)

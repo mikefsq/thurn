@@ -416,16 +416,133 @@ pub(super) fn run() -> Result<()> {
     let Some(mut page) = Page::prepare(Input::read(&mut input)?, &mut out)? else { return Ok(()) };
     loop {
         let (area, event) = serde_json::from_slice(&read_bytes(&mut input, 65536)?)?;
-        let (reply, pixels) = page.handle(area, event)?;
+        let (reply, mut pixels) = page.handle(area, event)?;
+        opaque_rgb(&mut pixels);
         write_bytes(&mut out, &serde_json::to_vec(&reply)?, MAX_REPLY)?;
         out.write_all(&pixels)?;
         out.flush()?;
+        drop(pixels);
+        release_when_idle();
     }
+}
+
+fn release_when_idle() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // Requests and replies are serialized: stdin has no buffered next
+        // request when a reply finishes. Input wakes poll immediately, so
+        // active scrolling retains allocator pages for the next tile.
+        // Trim once after a quiet second, then block in the ordinary read.
+        let mut input = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+        // SAFETY: input is one initialized pollfd. malloc_trim only releases
+        // unused allocator pages in this isolated worker, not live tiles,
+        // the document, or the GUI's allocations.
+        unsafe {
+            if libc::poll(&mut input, 1, 1000) == 0 {
+                libc::malloc_trim(0);
+            }
+        }
+    }
+}
+
+/// GTK has always composited the premultiplied frame over a white canvas.
+/// Do that in place before IPC: neither the pipe nor the scroll cache needs
+/// the alpha channel, and conversion needs no second frame-sized allocation.
+fn opaque_rgb(pixels: &mut Vec<u8>) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: checked the required CPU feature; the helper bounds every
+        // load/store against the original RGBA allocation before truncating.
+        unsafe { opaque_rgb_ssse3(pixels) };
+        return;
+    }
+    opaque_rgb_portable(pixels);
+}
+
+fn opaque_rgb_portable(pixels: &mut Vec<u8>) {
+    // Vello's premultiplied channels are <= alpha, so adding the white
+    // contribution cannot carry between these three byte lanes.
+    let rgb = |p: u32| (p & 0x00ff_ffff) + (255 - (p >> 24)) * 0x0001_0101;
+    let count = pixels.len() / 4;
+    // Pack four pixels at a time. Reading the complete group first makes
+    // overlapping in-place writes safe and avoids per-channel copies.
+    for i in 0..count / 4 {
+        let src = &pixels[16 * i..16 * i + 16];
+        let [a, b, c, d] = [0, 4, 8, 12].map(|j| rgb(u32::from_le_bytes(src[j..j + 4].try_into().unwrap())));
+        let packed = [a | (b << 24), (b >> 8) | (c << 16), (c >> 16) | (d << 8)];
+        for (j, word) in packed.into_iter().enumerate() {
+            pixels[12 * i + 4 * j..12 * i + 4 * j + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    for i in (count / 4 * 4)..count {
+        let [r, g, b, a]: [u8; 4] = pixels[4 * i..4 * i + 4].try_into().unwrap();
+        let white = 255 - a;
+        pixels[3 * i..3 * i + 3].copy_from_slice(&[
+            r.saturating_add(white), g.saturating_add(white), b.saturating_add(white),
+        ]);
+    }
+    pixels.truncate(count * 3);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn opaque_rgb_ssse3(pixels: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+    let count = pixels.len() / 4;
+    let alpha = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15);
+    let rgb = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    for i in 0..count / 4 {
+        // SAFETY: each load is a complete four-pixel group. The 16-byte
+        // store starts at 12*i <= 16*i, so it fits the original allocation
+        // and cannot overwrite the next unread group. Its four surplus
+        // bytes are overwritten by the next group/tail or truncated.
+        unsafe {
+            let rgba = _mm_loadu_si128(pixels.as_ptr().add(16 * i).cast());
+            let white = _mm_xor_si128(_mm_shuffle_epi8(rgba, alpha), _mm_set1_epi8(-1));
+            let packed = _mm_shuffle_epi8(_mm_adds_epu8(rgba, white), rgb);
+            _mm_storeu_si128(pixels.as_mut_ptr().add(12 * i).cast(), packed);
+        }
+    }
+    for i in (count / 4 * 4)..count {
+        let [r, g, b, a]: [u8; 4] = pixels[4 * i..4 * i + 4].try_into().unwrap();
+        let white = 255 - a;
+        pixels[3 * i..3 * i + 3].copy_from_slice(&[
+            r.saturating_add(white), g.saturating_add(white), b.saturating_add(white),
+        ]);
+    }
+    pixels.truncate(count * 3);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_frames_preserve_white_canvas_compositing() {
+        let mut rgba = Vec::new();
+        let mut expected = Vec::new();
+        for alpha in 0..=255u8 {
+            for color in 0..=alpha {
+                rgba.extend_from_slice(&[color, alpha, 0, alpha]);
+                expected.extend_from_slice(&[color + (255 - alpha), 255, 255 - alpha]);
+            }
+        }
+        let mut portable = rgba.clone();
+        opaque_rgb_portable(&mut portable);
+        assert_eq!(portable, expected);
+        let allocation = rgba.as_ptr();
+        opaque_rgb(&mut rgba);
+        assert_eq!(rgba, expected);
+        assert_eq!(rgba.as_ptr(), allocation, "conversion must not allocate a second frame");
+        for count in 0..8 {
+            let mut tail = [20, 40, 60, 128].repeat(count);
+            let mut portable = tail.clone();
+            opaque_rgb(&mut tail);
+            opaque_rgb_portable(&mut portable);
+            assert_eq!(tail, [147, 167, 187].repeat(count));
+            assert_eq!(tail, portable);
+        }
+    }
 
     #[test]
     fn selecting_words_lines_and_crossing_paragraph_gaps() -> Result<()> {

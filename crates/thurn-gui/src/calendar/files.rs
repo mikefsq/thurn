@@ -62,11 +62,16 @@ impl CalendarWin {
             if events.is_empty() { return error("The calendar file contains no events or tasks to import.") }
             let preview = gtk::Label::builder().label(events.join("\n")).selectable(true).xalign(0.0).wrap(true).max_width_chars(60).build();
             let scroll = gtk::ScrolledWindow::builder().child(&preview).max_content_height(240).propagate_natural_height(true).build();
-            let cals: Vec<Calendar> = me.cals.borrow().iter().filter(|c| c.can_add() && c.has_events() && (events_only > 0 || c.is_local())).cloned().collect();
+            let cals: Vec<Calendar> = me.cals.borrow().iter().filter(|c| c.can_add()
+                && ((events_only > 0 && c.has_events()) || (tasks > 0 && c.is_local() && c.has_tasks()))).cloned().collect();
             let names: Vec<String> = cals.iter().map(|c| format!("{} ({})", c.name, me.account_label(&c.account))).collect();
             let which = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            let Some(g) = me.gui() else { return };
+            let kind = if events_only == 0 { cal::CollectionKind::Tasks } else { cal::CollectionKind::Events };
+            let selected = kind.destination(&g.cfg(), &cals).ok().and_then(|c| cals.iter().position(|x| x.id == c.id));
+            which.set_selected(selected.map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
             let target: gtk::Widget = if cals.is_empty() {
-                gtk::Label::builder().label(if tasks > 0 { "Create a local calendar to import tasks." } else { "Create a calendar first." }).xalign(0.0).build().upcast()
+                gtk::Label::builder().label(if tasks > 0 { "Create a local task list to import tasks." } else { "Create a calendar first." }).xalign(0.0).build().upcast()
             } else { which.clone().upcast() };
             let summary = gtk::Label::builder().xalign(0.).selectable(true).wrap(true)
                 .wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(52).build();
@@ -88,7 +93,10 @@ impl CalendarWin {
                     plan.take();
                     let index = generation.get() + 1;
                     generation.set(index);
-                    let Some(cal) = cals.get(dd.selected() as usize).cloned() else { return };
+                    let Some(cal) = cals.get(dd.selected() as usize).cloned() else {
+                        if !cals.is_empty() { summary.set_text("Default unavailable. Choose a destination."); }
+                        return;
+                    };
                     summary.set_text("Checking the selected calendar…");
                     let (root, paths, generation) = (root.clone(), g.paths.clone(), generation.clone());
                     let (summary, ok, plan) = (summary.clone(), ok.clone(), plan.clone());

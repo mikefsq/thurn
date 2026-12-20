@@ -16,6 +16,7 @@ mod window;
 mod shots;
 
 mod sharing;
+mod management;
 use crate::Gui;
 use jiff::{SignedDuration, Timestamp, ToSpan, civil::{Date, DateTime, Time}};
 use gtk::prelude::*;
@@ -120,9 +121,12 @@ pub struct CalendarWin {
     copied: RefCell<Option<Occurrence>>,
     tasks_list: gtk::ListBox,
     tasks_done: gtk::CheckButton,
-    /// Select the destination collection when multiple writable task lists exist.
+    /// None is All Tasks. A missing scoped list must never redirect a write.
     task_lists: gtk::DropDown,
-    task_list_ids: RefCell<Vec<i64>>,
+    task_scope: Cell<Option<cal::TaskListId>>,
+    task_list_ids: RefCell<Vec<cal::TaskListId>>,
+    task_destination: gtk::Label,
+    updating_lists: Cell<bool>,
     /// The Tasks button and the new-task entry (for the menus).
     tasks_btn: gtk::ToggleButton,
     new_task: gtk::Entry,
@@ -277,6 +281,7 @@ impl CalendarWin {
             self.zone_selector.set_visible(prefs.timezone_support);
             if !prefs.timezone_support { self.zone_selector.set_selected(0); }
         }
+        if old.default_task_list != prefs.default_task_list && !collections { self.fill_tasks(); }
         if collections {
             self.reload();
         } else if old.week_start != prefs.week_start || old.time_format != prefs.time_format
@@ -644,12 +649,12 @@ fn calendar_workflow() -> anyhow::Result<()> {
     w.show_tasks(true);
     wait(|| w.body.is_mapped());
     assert!(!w.new_task.get_visible());
-    let add = find(w.tasks_list.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Create Local Calendar…")).unwrap();
+    let add = find(w.tasks_list.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Create Local Task List…")).unwrap();
     add.emit_clicked();
     click_dialog("Cancel");
     let acct = g.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
     for name in ["Team", "Other"] {
-        thurn_core::send::block_on(cal::create_calendar(&acct, &g.paths, name, ""))?;
+        thurn_core::send::block_on(cal::create_collection(&acct, &g.paths, cal::CollectionKind::Mixed, None, name, ""))?;
     }
     let day = w.today();
     let stamp = day.strftime("%Y%m%d");
@@ -757,6 +762,83 @@ fn calendar_import_review() -> anyhow::Result<()> {
     button("Import").unwrap().emit_clicked();
     wait(|| !w.jobs.busy());
     assert!(cal::export_ics(&db, &cals[1])?.contains("Existing"));
+    w.window.close();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn calendar_management() -> anyhow::Result<()> {
+    use crate::{live::tests::{test_mailboxes, wait}, local_pim_test::find};
+    let (_app, g, db, ..) = test_mailboxes()?;
+    let acct = g.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
+    let both = thurn_core::send::block_on(cal::create_collection(&acct, &g.paths, cal::CollectionKind::Mixed, None, "Both", ""))?;
+    let w = g.calendar_window();
+    w.show_tasks(true);
+    wait(|| w.body.is_mapped());
+    let dialog = |title: &str| gtk::Window::list_toplevels().into_iter().find(|win|
+        win.downcast_ref::<gtk::Window>().is_some_and(|win| win.title().as_deref() == Some(title) && win.is_visible())).unwrap();
+    w.manage_collections();
+    let dlg = dialog("Manage Calendars and Lists");
+    let check = |title: &str| find(&dlg, &|b: &gtk::CheckButton| b.label().as_deref() == Some(title)).unwrap();
+    check("Show events").set_active(false);
+    assert!(!cal::calendars(&db)?[0].visible && both.tasks_visible(&db)?);
+    check("Show tasks").set_active(false);
+    check("Show events").set_active(true);
+    assert!(cal::calendars(&db)?[0].visible && !both.tasks_visible(&db)?);
+    check("Show tasks").set_active(true);
+    find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("New Task List…")).unwrap().emit_clicked();
+    let dlg = dialog("New Task List");
+    find(&dlg, &|_: &gtk::Entry| true).unwrap().set_text("Errands");
+    let create = find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("Create List")).unwrap();
+    assert!(create.is_sensitive());
+    create.emit_clicked();
+    wait(|| !w.jobs.busy());
+    let list = cal::calendars(&db)?.into_iter().find(|c| c.name == "Errands").unwrap();
+    assert!(list.has_tasks() && !list.has_events());
+    assert_eq!(w.task_scope.get(), Some(list.task_list_id()));
+    assert!(w.task_destination.text().contains("Errands"));
+    w.add_task("Pick up groceries");
+    wait(|| !w.jobs.busy());
+    assert!(cal::export_ics(&db, &list)?.contains("Pick up groceries"));
+    w.task_lists.set_selected(0);
+    assert!(w.task_scope.get().is_none());
+    w.task_lists.set_selected(1);
+    assert_eq!(w.task_scope.get(), Some(w.task_list_ids.borrow()[0]));
+    w.window.close();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn calendar_sync_controls() -> anyhow::Result<()> {
+    use crate::{live::tests::{test_mailboxes, wait}, local_pim_test::find};
+    let (_app, g, db, ..) = test_mailboxes()?;
+    let id = db.upsert_calendar("first", "https://example.org/home/list/", "Project", "", false, false)?;
+    let mut cfg = (*g.cfg()).clone();
+    cfg.accounts[0].cal = Some(Default::default());
+    cfg.calendar.default_calendar = Some(cal::calendars(&db)?[0].preference_key());
+    *g.cfg.borrow_mut() = std::sync::Arc::new(cfg);
+    let w = g.calendar_window();
+    wait(|| w.body.is_mapped());
+    let manage = || {
+        w.manage_collections();
+        gtk::Window::list_toplevels().into_iter().find(|win| win.downcast_ref::<gtk::Window>()
+            .is_some_and(|win| win.title().as_deref() == Some("Manage Calendars and Lists") && win.is_visible())).unwrap()
+    };
+    let dlg = manage();
+    assert!(find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("Pause Sync…")).is_some());
+    assert!(find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("Unsubscribe…")).is_none());
+    let check = find(&dlg, &|b: &gtk::CheckButton| b.label().as_deref() == Some("Show events")).unwrap();
+    check.set_active(false);
+    assert!(w.hidden.borrow().contains(&id) && w.cals.borrow().len() == 1);
+    dlg.downcast::<gtk::Window>().unwrap().close();
+    db.set_calendar_sync(&cal::calendars(&db)?[0], false)?;
+    w.reload();
+    assert!(w.cals.borrow().is_empty());
+    let dlg = manage();
+    assert!(find(&dlg, &|b: &gtk::Button| b.label().as_deref() == Some("Resume Sync")).is_some());
+    assert!(find(&dlg, &|b: &gtk::Label| b.text().contains("Default event calendar unavailable")).is_some());
     w.window.close();
     Ok(())
 }

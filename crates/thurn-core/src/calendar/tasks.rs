@@ -1,11 +1,34 @@
 //! One task service for the calendar sidebar, terminal UI and CLI.
 use super::*;
 use anyhow::ensure;
+pub(super) mod native;
+pub(super) mod queue;
+pub use queue::*;
+mod outline;
+pub use outline::*;
 mod identity;
 pub use identity::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TaskProvider { Local, CalDav }
+enum TaskProvider { Local, CalDav, Native(Service) }
+
+pub fn task_service(a:&Account) -> Option<Service> {
+    use crate::config::Provider;
+    if a.name == LOCAL_PIM {return Some(Service::Local)}
+    if !a.tasks_enabled() {return None}
+    Some(match a.oauth_provider() {
+        Some(Provider::Google) if google_dav(a) => Service::GoogleTasks,
+        Some(Provider::Microsoft) if a.cal.as_ref().is_none_or(|c| c.url.is_none()) => Service::GraphTasks,
+        _ if a.fastmail_server() => Service::CalDav,
+        _ if a.jmap_calendars() || (a.jmap.is_some() && a.cal.as_ref().is_none_or(|c| c.url.is_none())) => Service::JmapTasks,
+        _ => Service::CalDav,
+    })
+}
+
+impl Service {
+    pub fn native_tasks(self)->bool { matches!(self,Service::GraphTasks|Service::GoogleTasks|Service::JmapTasks) }
+}
+
 
 impl Calendar {
     fn task_provider(&self) -> Option<TaskProvider> {
@@ -17,6 +40,7 @@ impl Calendar {
             return None;
         }
         match self.details.service {
+            s if s.native_tasks() && explicit => Some(TaskProvider::Native(s)),
             Service::CalDav if explicit || (self.components.is_empty() && self.details.component_status == Some(404)) => Some(TaskProvider::CalDav),
             // Older cached collections have no discovery details.
             Service::Unknown if explicit && (self.url.starts_with("https://") || self.url.starts_with("http://")) => Some(TaskProvider::CalDav),
@@ -30,9 +54,9 @@ impl Calendar {
     fn task_writer(&self, acct: &Account) -> Result<TaskProvider> {
         ensure!(acct.name == self.account, "Task account changed");
         if !self.is_local() {
-            let connection = acct.cal.as_ref().filter(|c| c.enabled != Some(false))
-                .context("The task connection is disabled.")?;
-            ensure!(!connection.jmap, "Tasks are not supported on JMAP calendars without a separate task connection");
+            ensure!(!acct.jmap_calendars() || acct.tasks_enabled(),"Tasks are not supported on JMAP calendars without a separate task connection");
+            let service = task_service(acct).context("The task connection is disabled.")?;
+            ensure!(self.details.service == service || (self.details.service == Service::Unknown && service == Service::CalDav),"Task service changed");
         }
         self.task_provider().context("This list does not support task edits")
     }
@@ -73,6 +97,12 @@ pub struct Task {
     pub done: bool,
     pub cancelled: bool,
     pub priority: u8,
+    pub depth: usize,
+    pub parent: Option<String>,
+    pub order: Option<i64>,
+    position:String,
+    pub categories: Vec<String>,
+    pub alarms: Vec<Component>,
     blocked: Option<&'static str>,
     shared_resource: bool,
 }
@@ -91,6 +121,11 @@ fn state(t: &Component) -> (bool, bool) {
     let complete = status("COMPLETED") || t.all("COMPLETED").any(|p| !p.value.trim().is_empty())
         || t.all("PERCENT-COMPLETE").any(|p| p.value.trim().parse::<u8>() == Ok(100));
     (complete && !cancelled, cancelled)
+}
+
+pub(crate) fn task_parent(t:&Component) -> Option<String> { outline::parent(t) }
+pub(crate) fn task_status(t:&Component) -> &'static str {
+    match state(t) { (true,_)=>"completed", (_,true)=>"cancelled", _=>"open" }
 }
 
 impl Task {
@@ -134,7 +169,7 @@ pub enum TaskChange { SetDone(bool), Delete }
 /// across the whole list, including detached exceptions in separate resources.
 pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
     use std::collections::HashMap;
-    let lists: HashMap<_, _> = calendars.iter().map(|c| (c.id, c.task_list_id())).collect();
+    let lists: HashMap<_, _> = calendars.iter().filter(|c|c.has_tasks()).map(|c| (c.id, c.task_list_id())).collect();
     let mut out = Vec::new();
     let mut seen = HashMap::new();
     for o in objects {
@@ -151,10 +186,16 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
                 summary: Some(t.text("SUMMARY")).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "(no title)".into()),
                 description: t.text("DESCRIPTION"),
                 start: t.get("DTSTART").and_then(TaskDate::read),
-                planned: None,
+                planned: t.get("X-THURN-PLANNED-V1").and_then(TaskDate::read).and_then(|d| if let TaskDate::Day(day) = d { Some(day) } else { None }),
+                depth: 0, parent: outline::parent(t),
+                position:t.text("X-THURN-POSITION"),
+                order: t.text("X-APPLE-SORT-ORDER").parse().ok(),
+                categories: t.all("CATEGORIES").map(Prop::text).collect(),
+                alarms: t.children_named("VALARM").cloned().collect(),
                 deadline: t.get("DUE").and_then(TaskDate::read),
                 done, cancelled, shared_resource,
-                blocked: (t.all("UID").count() != 1).then_some(AMBIGUOUS),
+                blocked: o.url.starts_with("pending:").then_some("Pending change. Review it with calendar task-queue.").or_else(|| (t.all("UID").count() != 1).then_some(AMBIGUOUS))
+                    .or_else(|| t.get("X-THURN-READONLY").map(|_| "Edit this task in its native app.")),
                 priority: t.text("PRIORITY").parse().unwrap_or(0),
             });
         }
@@ -165,10 +206,20 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
         else if count != 1 || t.binding.uid.trim().is_empty() { t.blocked = Some(AMBIGUOUS); }
     }
     out.sort_by_cached_key(|t| (t.done || t.cancelled, t.due().map(|d| d.instant.as_second()).unwrap_or(i64::MAX), t.summary.to_lowercase()));
+    outline::outline(&mut out);
     out
 }
 
 pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary: &str, due: Option<Date>) -> Result<String> {
+    add_task(acct,paths,cal,&TaskEdit {title:Some(summary.into()), deadline:due.map(|d| Some(TaskDate::Day(d))),..Default::default()}).await
+}
+
+pub async fn add_task(acct:&Account, paths:&Paths, cal:&Calendar, edit:&TaskEdit) -> Result<String> {
+    create_or_queue(acct,paths,cal,edit,false).await
+}
+
+pub async fn create_or_queue(acct:&Account,paths:&Paths,cal:&Calendar,edit:&TaskEdit,offline:bool)->Result<String>{
+    ensure!(edit.title.is_some(),"Enter a task title");
     let provider = cal.task_writer(acct)?;
     cal.require_add(true)?;
     let current = calendars(&Store::open_reader(paths)?)?.into_iter()
@@ -178,18 +229,16 @@ pub async fn create_task(acct: &Account, paths: &Paths, cal: &Calendar, summary:
     let uid = crate::ids::new_uid();
     let mut t = Component::new("VTODO");
     t.set_text("UID", &uid);
-    t.set_text("SUMMARY", summary.trim());
+    edit.apply(&Store::open_reader(paths)?,cal,&mut t)?;
     t.set_raw("DTSTAMP", &[], &stamp_now());
     t.set_raw("CREATED", &[], &stamp_now());
     t.set_raw("STATUS", &[], "NEEDS-ACTION");
-    if let Some(d) = due {
-        t.set_raw("DUE", &[("VALUE", "DATE")], &d.strftime("%Y%m%d").to_string());
-    }
     let mut root = Component::calendar();
     root.children.push(t);
     match provider {
+
         TaskProvider::Local => local_pim::save_event(paths, cal, None, &root),
-        TaskProvider::CalDav => backend::insert_dav(acct, paths, cal, &mut root, &uid, false).await,
+        _ => queue::submit(acct,paths,cal,&uid,None,Some(&root),offline).await,
     }
 }
 
@@ -220,12 +269,12 @@ fn set_completion(t: &mut Component, done: bool) -> Result<()> {
 }
 
 /// A missing replacement means the selected task was the last item.
-fn replacement(cal: &Calendar, o: &Object, task: &Task, change: TaskChange) -> Result<Option<Component>> {
+fn checked_root(cal: &Calendar, o: &Object, task: &Task, change: TaskChange) -> Result<Component> {
     task.check_change(cal, change)?;
-    let mut root = o.ical.clone();
+    let root = o.ical.clone();
     let mut matches = root.children.iter().enumerate()
         .filter(|(_, c)| c.name == "VTODO" && c.all("UID").any(|u| u.text() == task.binding.uid));
-    let (i, t) = matches.next().context("Task no longer exists")?;
+    let (_, t) = matches.next().context("Task no longer exists")?;
     ensure!(matches.next().is_none() && t.all("UID").count() == 1, AMBIGUOUS);
     ensure!(!recurring(t), RECURRING);
     ensure!(TaskBinding::from_component(cal.task_list_id(), &o.url, t) == task.binding
@@ -236,6 +285,12 @@ fn replacement(cal: &Calendar, o: &Object, task: &Task, change: TaskChange) -> R
         ensure!(!root.children.iter().any(|c| c.get("ORGANIZER").is_some() || c.get("ATTENDEE").is_some()),
             "Edit scheduled tasks in the provider’s calendar to avoid sending unintended updates.");
     }
+    Ok(root)
+}
+
+fn replacement(cal: &Calendar, o: &Object, task: &Task, change: TaskChange) -> Result<Option<Component>> {
+    let mut root = checked_root(cal,o,task,change)?;
+    let i = root.children.iter().position(|t| t.name == "VTODO" && t.text("UID") == task.binding.uid).unwrap();
     match change {
         TaskChange::SetDone(done) => set_completion(&mut root.children[i], done)?,
         TaskChange::Delete => {
@@ -248,6 +303,14 @@ fn replacement(cal: &Calendar, o: &Object, task: &Task, change: TaskChange) -> R
 }
 
 pub async fn change_task(acct: &Account, paths: &Paths, cal: &Calendar, task: &Task, change: TaskChange) -> Result<()> {
+    update_task(acct,paths,cal,task,change,None,false).await
+}
+
+pub async fn edit_task(acct:&Account,paths:&Paths,cal:&Calendar,task:&Task,edit:&TaskEdit) -> Result<()> {
+    update_task(acct,paths,cal,task,TaskChange::SetDone(task.done),Some(edit),false).await
+}
+
+pub async fn update_task(acct:&Account, paths:&Paths, cal:&Calendar, task:&Task, change:TaskChange, edit:Option<&TaskEdit>,offline:bool) -> Result<()> {
     task.check_change(cal, change)?;
     let provider = cal.task_writer(acct)?;
     let (current, o) = {
@@ -257,19 +320,51 @@ pub async fn change_task(acct: &Account, paths: &Paths, cal: &Calendar, task: &T
         let o = store.task_source(current.id, &task.binding.provider_id, &task.revision, &task.binding.uid)?;
         (current, o)
     };
-    let root = replacement(&current, &o, task, change)?;
+    let root = if let Some(edit) = edit {
+        let mut root = checked_root(&current,&o,task,change)?;
+        let item = root.children.iter_mut().find(|t| t.name == "VTODO" && t.text("UID") == task.binding.uid).unwrap();
+        edit.apply(&Store::open_reader(paths)?,&current,item)?;
+        Some(root)
+    } else { replacement(&current, &o, task, change)? };
     match (provider, root) {
         (TaskProvider::Local, Some(root)) => local_pim::save_event(paths, &current, Some(&o), &root).map(drop),
         (TaskProvider::Local, None) => local_pim::delete_event(paths, &current, &o),
-        (TaskProvider::CalDav, None) => Backend::CalDav.remove(acct, paths, &current, &o).await,
-        (TaskProvider::CalDav, Some(root)) => {
-            let c = client(acct, paths).await?;
-            if change == TaskChange::Delete { backend::check_remove(&c, acct, &current).await?; }
-            let data = root.to_string();
-            let etag = c.put(Kind::Calendars, &o.url, &data, Some(&o.etag)).await?;
-            store_after_put(&c, paths, &current, &o.url, etag, &data).await
-        }
+        (_,root) => queue::submit(acct,paths,&current,&task.binding.uid,Some(&o),root.as_ref(),offline).await.map(drop),
     }
+}
+
+
+
+/// The source subtree and destination are checked in the same transaction.
+/// Never split a resource containing other objects just to perform a move.
+pub fn move_local_tasks(paths:&Paths,from:&Calendar,to:&Calendar,root:&Task)->Result<()>{
+    ensure!(from.is_local() && to.is_local() && from.id!=to.id,"Choose two distinct local lists");
+    to.require_add(true)?;
+    let store=Store::open(paths)?;
+    store.transaction(|s|{
+        let current=calendars(s)?;
+        for c in [from,to] {
+            ensure!(current.iter().any(|k|k.id==c.id && k.task_list_id()==c.task_list_id() && k.has_tasks()),"List changed");
+        }
+        let lists=std::slice::from_ref(from);
+        let rows=tasks(lists,&lookup(s,lists,Lookup::Tasks)?);
+        let index=rows.iter().position(|t|t.binding==root.binding && t.revision==root.revision).context("Task changed")?;
+        let branch=&rows[index..];
+        let mut moved=std::collections::HashSet::new();
+        for (i,t) in branch.iter().enumerate(){
+            if i>0 && t.depth<=branch[0].depth{break}
+            t.check_change(from,TaskChange::Delete)?;
+            ensure!(!t.shared_resource,"Cannot move a task sharing a resource");
+            let mut o=s.task_source(from.id,&t.binding.provider_id,&t.revision,&t.binding.uid)?;
+            if i==0 && t.parent.is_some(){
+                let item=o.ical.children.iter_mut().find(|c|c.name=="VTODO").context("Missing task")?;
+                TaskEdit{parent:Some(None),..Default::default()}.apply(s,from,item)?;
+            }
+            ensure!(moved.insert(&t.binding.uid),"Repeated task in tree");
+            s.move_task_row(to.id,&o,&t.binding)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

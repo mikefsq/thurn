@@ -90,7 +90,7 @@ Accounts and keys
   thurn-cli account add [EMAIL] [OPTIONS]  Prompt for missing account details in a terminal
     --name ACCOUNT_LABEL  --display-name SENDER_NAME  --user USER  --provider microsoft|google|fastmail|icloud|other
     iCloud uses an Apple app-specific password. Add --contacts and/or --calendars to sync them.
-    --no-mail uses just the selected iCloud services with your Apple Account email address.
+    --no-mail skips mail. Use --contacts, --calendars or --tasks to choose services.
     --dav-user APPLE_ACCOUNT overrides the iCloud Mail address for those services.
     --incoming imap|jmap|graph  --jmap-url HTTPS_BASE_URL  --auth password|token|oauth
     --carddav-url BASE_URL  --caldav-url BASE_URL | --jmap-calendars (experimental)
@@ -138,17 +138,29 @@ Contacts
 Calendars and tasks
   thurn-cli dav calendars [ACCOUNT]        List calendars on the DAV server
   thurn-cli calendar [sync [ACCOUNT]] | list
-  thurn-cli calendar browse ACCOUNT         List available server calendars
+  thurn-cli calendar browse ACCOUNT [--email EMAIL]   List available calendars or find a JMAP share
+  thurn-cli calendar pause NAME | resume NAME         Change sync on this device only
+  thurn-cli calendar join ACCOUNT NAME_OR_ID [--email EMAIL]
+  thurn-cli calendar leave ACCOUNT NAME --confirm    Unsubscribe on all devices, keep access
   thurn-cli calendar sharing ACCOUNT NAME   List calendar sharing permissions
   thurn-cli calendar show TITLE|UID|URL [--calendar NAME]   Print the cached event or task as iCalendar
   thurn-cli calendar agenda [DATE] [DAYS] [--tz ZONE]  Default: seven days starting today
   thurn-cli calendar subscribe NAME URL [--color #rrggbb] [--refresh 1d]
     Subscribe to a read-only webcal:// or https:// feed.
   thurn-cli calendar unsubscribe NAME
-  thurn-cli calendar new-local NAME [--color C]   Create a calendar on this computer
-  thurn-cli calendar new-calendar ACCOUNT NAME [--color C] | delete-calendar NAME
+  thurn-cli calendar new-local NAME [--color C] [--mixed]   Create a calendar on this computer
+  thurn-cli calendar homes ACCOUNT | new-calendar ACCOUNT NAME [--color C] [--home ID]
+  thurn-cli calendar new-task-list [ACCOUNT] NAME [--color C] [--home ID]
+  thurn-cli calendar rename-calendar NAME NEW_NAME | delete-calendar NAME [--remove-contents]
+  thurn-cli calendar default-calendar NAME | default-task-list NAME | provider-default NAME
   thurn-cli calendar import FILE.ics [--calendar NAME] | export NAME [FILE.ics]
-  thurn-cli calendar tasks [--all] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--calendar LIST] [--undo]
+  thurn-cli calendar task-edit TITLE [--title NEW] | task-delete TITLE [--calendar LIST]
+  thurn-cli calendar task-move TITLE --to LIST [--calendar LIST]  (local subtree)
+  thurn-cli calendar task-queue [--show ID | --discard ID]
+    Add --offline to queue a remote task change for the next sync.
+    task-add and task-edit accept --notes TEXT --priority 0..9 --parent TITLE --order N
+    --categories A,B --reminder RFC3339 --start DATE --due DATE --planned DATE. Use - to clear a date or parent.
+  thurn-cli calendar tasks [--all] [--calendar LIST] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--calendar LIST] [--undo]
   thurn-cli calendar add TITLE START [END] [--all-day] [--alert MIN] [--repeat daily|weekly|monthly|yearly|RULE]
     [--calendar NAME] [--location L] [--tz America/New_York]
     Quote dates with spaces, such as "2026-12-03 14:00". Times default to the local time zone.

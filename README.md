@@ -40,6 +40,18 @@ cargo build --release --locked --workspace
 
 Run `./target/release/thurn` for the desktop app or `./target/release/thurn-cli` for the terminal reader. Use `./target/release/thurn-cli --help` to list commands.
 
+For optimized local development builds with incremental compilation and LTO disabled:
+
+```sh
+cargo build --profile dev-fast --locked --workspace
+./target/dev-fast/thurn
+```
+
+The first build populates a separate cache in `target/dev-fast`; subsequent edits
+can reuse incremental compilation results. This profile uses optimization level 2,
+16 code-generation units, and line-table debug information. Use `--release` for
+shipping binaries and final performance measurements.
+
 To build and install both applications for your user (requires Python 3 as well
 as the build dependencies above):
 
