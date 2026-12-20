@@ -154,3 +154,83 @@ async fn interrupted_push_catches_up_after_reconnecting_without_a_new_event() ->
     assert!(!events.try_iter().any(|ev| matches!(ev, Event::Error(_) | Event::Status(_))));
     Ok(())
 }
+
+#[tokio::test]
+async fn calendar_push_is_scoped_and_optional() -> Result<()> {
+    let cap = crate::jmap_calendar::CALENDARS;
+    for (enabled, advertised, refused) in [
+        (true, true, false),
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let (_dir, mut ctx, _store, _, _, events) = crate::sync::maildir_tests::fixture();
+        let (paths, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let port = mock_server(
+            move |method, path| {
+                assert_eq!(method, "EventSource");
+                let path = path.as_str().unwrap();
+                paths.send(path.to_owned()).unwrap();
+                if refused && path.contains("Calendar") {
+                    return Err("400 Bad Request");
+                }
+                let mut states = String::new();
+                if path.contains("Calendar") {
+                    for changed in [json!({"team":{"Calendar":"1"}}), json!({"a":{"CalendarEvent":"2"}})] {
+                        states += &format!(
+                            "event: state\ndata: {}\n\n",
+                            json!({"@type":"StateChange","changed":changed})
+                        );
+                    }
+                }
+                states += &format!(
+                    "event: state\ndata: {}\n\n",
+                    json!({"@type":"StateChange","changed":{"a":{"Email":"3","Calendar":"4"}}})
+                );
+                Ok(json!(states))
+            },
+            move |path, v| {
+                assert_eq!(path, "/jmap/session");
+                if advertised {
+                    v["capabilities"][cap] = json!({});
+                    v["accounts"]["a"]["accountCapabilities"][cap] = json!({});
+                    v["primaryAccounts"][cap] = json!("a");
+                }
+                v["eventSourceUrl"] = json!(format!("{}?types={{types}}", v["eventSourceUrl"].as_str().unwrap()));
+            },
+        )
+        .await;
+        ctx.acct = account(port);
+        ctx.acct.cal = Some(crate::config::Dav {
+            jmap: true,
+            enabled: Some(enabled),
+            ..Default::default()
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pusher(&ctx, &tx, &mut 0, &mut false, PUSH_IDLE).await?;
+        if enabled && advertised {
+            assert_eq!(requests.try_recv()?, "/e?types=Email,Mailbox,Calendar,CalendarEvent");
+        }
+        if !enabled || !advertised || refused {
+            assert_eq!(requests.try_recv()?, "/e?types=Email,Mailbox");
+        }
+        assert!(requests.try_recv().is_err());
+        assert_eq!(rx.try_recv()?, Kick::All);
+        assert!(rx.try_recv().is_err());
+        let hints = events
+            .try_iter()
+            .filter(|e| matches!(e,Event::Calendar(a) if a=="a"))
+            .count();
+        assert_eq!(
+            hints,
+            if !enabled {
+                0
+            } else if advertised && !refused {
+                3
+            } else {
+                1
+            }
+        );
+    }
+    Ok(())
+}

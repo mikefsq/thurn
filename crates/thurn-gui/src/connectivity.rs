@@ -158,11 +158,25 @@ impl Gui {
 pub(crate) struct Refresh {
     running: Cell<bool>,
     due: Cell<Option<std::time::Instant>>,
+    accounts: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 impl Refresh {
     pub fn running(&self) -> bool { self.running.get() }
+    // Empty means a full refresh. Push must never narrow a pending manual
+    // refresh or periodic reconciliation.
+    pub fn request_for(&self, account: String) {
+        if self.due.get().is_none() || !self.accounts.borrow().is_empty() {
+            self.accounts.borrow_mut().insert(account);
+            self.wake();
+        }
+    }
+    pub fn take_accounts(&self) -> std::collections::HashSet<String> { self.accounts.take() }
     pub fn request(&self) {
+        self.accounts.borrow_mut().clear();
+        self.wake();
+    }
+    fn wake(&self) {
         self.due.set(Some(std::time::Instant::now()));
         crate::dispatch::wake();
     }
@@ -184,6 +198,7 @@ impl Refresh {
     }
     pub fn finish(&self, retry: bool) {
         self.running.set(false);
+        if retry { self.accounts.borrow_mut().clear(); }
         if self.due.get().is_some() {
             crate::dispatch::wake();
         } else if retry {
@@ -205,4 +220,21 @@ pub(crate) fn refresh_status(lines: &[(String, bool)], retry: bool, online: bool
         return "Sync will resume shortly";
     }
     "Up to date"
+}
+
+#[test]
+fn calendar_push_never_narrows_a_full_refresh() {
+    let refresh = Refresh::default();
+    refresh.request_for("one".into());
+    refresh.request_for("two".into());
+    refresh.request_for("one".into());
+    assert!(refresh.start());
+    assert_eq!(refresh.take_accounts().len(), 2);
+    refresh.request_for("two".into());
+    refresh.request();
+    refresh.request_for("one".into());
+    assert!(!refresh.start());
+    refresh.finish(false);
+    assert!(refresh.start());
+    assert!(refresh.take_accounts().is_empty());
 }

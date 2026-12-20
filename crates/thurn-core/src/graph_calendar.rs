@@ -492,21 +492,24 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
         let mut remaining: std::collections::HashMap<_, _> = store.events(Some(id))?
             .into_iter().map(|h| (h.url, (h.etag, h.data, h.graph_versions))).collect();
         let mut updates = Vec::new();
-        for e in events.iter().filter(|e| s(e, "type") != "occurrence" && s(e, "type") != "exception") {
-            let series_id = s(e, "id");
-            let (root, versions) = project(e, &view, lo, hi);
+        // Consume each response after projection instead of retaining its JSON
+        // through the database commit alongside the converted event.
+        for e in events.into_iter().filter(|e| s(e, "type") != "occurrence" && s(e, "type") != "exception") {
+            let series_id = s(&e, "id");
+            let (root, versions) = project(&e, &view, lo, hi);
             let versions = serde_json::to_string(&versions)?;
             let obj_url = format!("{b}/me/events/{series_id}");
             let data = root.to_string();
-            let etag = s(e, "@odata.etag");
+            let etag = s(&e, "@odata.etag");
             if !remaining.remove(&obj_url).is_some_and(|(tag, old, v)| tag == etag && old == data && v.as_ref() == Some(&versions)) {
-                updates.push((obj_url, etag, data, versions));
+                updates.push((obj_url, etag.to_owned(), data, versions));
             }
         }
+        drop(view);
         // Publish both sides of an invitation match and their UID index together.
         store.transaction(|store| {
             for (url, etag, data, versions) in updates {
-                store.put_versioned_event(id, &url, etag, &data, Some(&versions))?;
+                store.put_versioned_event(id, &url, &etag, &data, Some(&versions))?;
                 changed += 1;
             }
             for url in remaining.keys() {

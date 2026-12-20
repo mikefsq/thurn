@@ -65,6 +65,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "--start", "2027-02-01 11:30", "--planned", "2027-02-02", "--priority", "3")
     cal("task-add", "Second step", "--parent", "Follow up", "--order", "8")
     cal("task-edit", "Follow up", "--parent", "First step", error=True)
+    cal("task-delete", "Follow up", error=True)
+    assert "Missing parent" not in cal("tasks")
     cal("task-edit", "First step", "--title", "Review", "--notes", "Keep the notes")
     tree = cal("tasks")
     assert "Follow up [Office]\n  [ ] Review [Office]\n  [ ] Second step" in tree, tree

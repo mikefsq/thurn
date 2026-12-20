@@ -4,12 +4,13 @@
 use crate::Gui;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 type MemberSource = Box<dyn Fn(&str) -> Vec<String>>;
 
 pub struct AddressCompletion {
+    generation: Cell<u64>,
     member_source: RefCell<Option<MemberSource>>,
     suggestions: RefCell<Vec<String>>,
     gui: Weak<Gui>,
@@ -31,7 +32,7 @@ impl AddressCompletion {
         list.set_selection_mode(gtk::SelectionMode::Browse);
         let suggest = gtk::Popover::builder().child(&list).autohide(false).has_arrow(false).build();
         suggest.set_can_focus(false);
-        let me = Rc::new(AddressCompletion { member_source: Default::default(), suggestions: Default::default(), gui: Rc::downgrade(gui), suggest, list: list.clone(), for_entry: RefCell::new(None) });
+        let me = Rc::new(AddressCompletion { generation: Cell::new(0), member_source: Default::default(), suggestions: Default::default(), gui: Rc::downgrade(gui), suggest, list: list.clone(), for_entry: RefCell::new(None) });
         me.connect_list();
         me
     }
@@ -46,6 +47,7 @@ impl AddressCompletion {
     }
 
     fn hide(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         self.suggest.popdown();
     }
 
@@ -97,28 +99,41 @@ impl AddressCompletion {
         self.suggest.is_visible()
     }
 
-    fn update(&self, e: &gtk::Entry) {
+    fn update(self: &Rc<Self>, e: &gtk::Entry) {
         let Some(g) = self.gui.upgrade() else { return };
-        let token = if self.member_source.borrow().is_some() { e.text().trim().to_string() } else { Self::token(e) };
+        self.hide();
         self.list.remove_all();
-        // GTK gives keyboard focus to the entry’s inner text widget.
+        self.suggestions.borrow_mut().clear();
+        let generation = self.generation.get();
+        let token = if self.member_source.borrow().is_some() { e.text().trim().to_string() } else { Self::token(e) };
         let typing = e.root().and_then(|r| r.focus()).is_some_and(|f| f == *e.upcast_ref::<gtk::Widget>() || f.is_ancestor(e));
-        let found: Vec<_> = if token.contains('<') || !typing {
-            vec![]
-        } else if let Some(source) = self.member_source.borrow().as_ref() {
-            source(&token).into_iter().map(|s| (s.clone(), String::new(), s.clone(), s)).collect()
-        } else {
-            g.contacts.get().map(|contacts| thurn_core::contacts::complete(&contacts, &token, 8).into_iter().map(|c| {
-                let how = if c.in_book && c.sent == 0 {
-                    "address book".to_string()
-                } else if c.sent > 0 {
-                    format!("you wrote {}×", c.sent)
-                } else {
-                    format!("wrote to you {}×", c.received)
-                };
-                (c.label(), how, c.insert_text(), c.email.clone())
-            }).collect()).unwrap_or_default()
-        };
+        if token.contains('<') || !typing { return; }
+        if let Some(source) = self.member_source.borrow().as_ref() {
+            let found = source(&token).into_iter().map(|s| (s.clone(), String::new(), s.clone(), s)).collect();
+            self.present(e, &token, found);
+            return;
+        }
+        if token.chars().count() < 2 { return; }
+        let (weak, entry, book, query) = (Rc::downgrade(self), e.downgrade(), g.contacts.clone(), token.clone());
+        glib::spawn_future_local(async move {
+            let result = gtk::gio::spawn_blocking(move || book.query(&query, 8)).await;
+            let (Some(me), Some(e)) = (weak.upgrade(), entry.upgrade()) else { return };
+            if me.generation.get() != generation || Self::token(&e) != token { return; }
+            let found = match result {
+                Ok(Ok(contacts)) => contacts.into_iter().map(|c| {
+                    let how = if c.in_book && c.sent == 0 { "address book".to_string() }
+                        else { format!("you wrote {}×", c.sent) };
+                    (c.label(), how, c.insert_text(), c.email)
+                }).collect(),
+                Ok(Err(e)) => { log::warn!("address completion: {e:#}"); vec![] },
+                Err(_) => vec![],
+            };
+            me.present(&e, &token, found);
+        });
+    }
+
+    fn present(&self, e: &gtk::Entry, token: &str, found: Vec<(String,String,String,String)>) {
+        self.list.remove_all();
         self.suggestions.borrow_mut().clear();
         if found.is_empty() || (found.len() == 1 && found[0].3.eq_ignore_ascii_case(&token)) {
             self.hide();
@@ -141,10 +156,10 @@ impl AddressCompletion {
         }
         self.suggest.popup();
         e.grab_focus_without_selecting();
-        e.set_position(-1);
     }
 
     fn key(&self, e: &gtk::Entry, key: gdk::Key) -> glib::Propagation {
+        if key == gdk::Key::Escape && !self.is_visible() { self.hide(); }
         if !self.is_visible() || self.for_entry.borrow().as_ref() != Some(e) {
             return glib::Propagation::Proceed;
         }
@@ -181,4 +196,43 @@ impl AddressCompletion {
         e.set_text(&format!("{keep}{insert}, "));
         e.set_position(-1);
     }
+}
+
+#[test]
+#[ignore = "requires isolated GTK"]
+fn database_completion_tracks_latest_entry_and_previous_recipients() -> anyhow::Result<()> {
+    use crate::live::tests::{test_mailboxes, wait};
+    let (app, gui, store, ..) = test_mailboxes()?;
+    let sent = store.upsert_folder("first", "Sent", None, Some("sent"), true)?;
+    let raw = b"From: Incoming Only <incoming@example.org>\r\nTo: Alice <alice@example.org>, Bob <bob@example.org>\r\n\r\n";
+    store.insert_headers(sent, &[thurn_core::store::parse_header(1, raw, Some(100), 200, 0)])?;
+    let ready = gui.contacts.reload(&gui.paths);
+    wait(|| ready.try_recv().is_ok());
+    let entry = gtk::Entry::new();
+    let window = gtk::Window::builder().application(&app).child(&entry).build();
+    let completion = AddressCompletion::new(&gui);
+    completion.attach(&entry);
+    window.present();
+    entry.grab_focus();
+    wait(|| entry.is_mapped());
+    entry.set_text("al");
+    wait(|| completion.is_visible());
+    assert_eq!(&*completion.suggestions.borrow(), &["Alice <alice@example.org>"]);
+    entry.set_text("bo");
+    entry.set_text("al");
+    wait(|| completion.is_visible());
+    assert_eq!(&*completion.suggestions.borrow(), &["Alice <alice@example.org>"]);
+    completion.accept(0);
+    assert_eq!(entry.text(), "Alice <alice@example.org>, ");
+    assert!(!completion.is_visible());
+    entry.set_text("inc");
+    entry.set_text("bo");
+    wait(|| completion.is_visible());
+    assert_eq!(&*completion.suggestions.borrow(), &["Bob <bob@example.org>"]);
+    completion.key(&entry, gdk::Key::Escape);
+    assert!(!completion.is_visible());
+    entry.set_text("a");
+    assert!(!completion.is_visible());
+    window.close();
+    Ok(())
 }

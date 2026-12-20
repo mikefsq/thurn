@@ -9,7 +9,7 @@ use thurn_core::sync::CalendarWatch;
 #[cfg(not(windows))]
 type CalendarWatch = gio::FileMonitor;
 
-type Key = (i64, String, String, i64, i64);
+type Key = (i64, String, String, i64, i64, Option<String>);
 
 struct AlertItem {
     key: Key,
@@ -53,6 +53,16 @@ fn upcoming(
         .filter(|c| !c.is_subscription())
     {
         let cutoff = store.calendar_reminders_since(&calendar)?;
+        for task in cal::task_alerts(&store, &calendar, since, end)? {
+            if task.at.as_second() <= cutoff { continue; }
+            let start = Tz::LOCAL.display(task.at);
+            queue.push(AlertItem {
+                key: (calendar.id, String::new(), String::new(), 0, task.at.as_second(), Some(task.id)),
+                trigger: task.at, start, end: start, all_day: false, private: task.private,
+                summary: task.summary, location: String::new(),
+            });
+        }
+        if !calendar.has_events() { continue; }
         cal::visit_calendar_objects(&store, &calendar, |object| {
             for (o, trigger) in
                 cal::due_reminders(&object, &calendar.account, cfg, fallback, lo, hi)
@@ -60,7 +70,7 @@ fn upcoming(
                 if trigger.instant.as_second() <= cutoff { continue; }
                 let instance = o.instance.unwrap_or(o.start.instant.as_second());
                 queue.push(AlertItem {
-                    key: (o.calendar, o.url, o.uid, instance, trigger.instant.as_second()),
+                    key: (o.calendar, o.url, o.uid, instance, trigger.instant.as_second(), None),
                     trigger: trigger.instant,
                     start: o.start,
                     end: o.end,
@@ -81,11 +91,12 @@ impl Gui {
     // Keep calendar details in memory only, never in the system notification ID.
     pub(crate) fn open_notification(self: &Rc<Self>, id: i64) {
         if id >= 0 { return self.show_message(id); }
-        let w = self.calendar_window();
         let targets = self.reminders.targets.borrow();
-        let Some((_, (calendar, url, uid, instance, _), start)) = targets.iter().find(|t| t.0 == id) else {
-            return w.status.set_text("This reminder has expired.");
+        let Some((_, (calendar, url, uid, instance, _, task), start)) = targets.iter().find(|t| t.0 == id) else {
+            return self.calendar_window().status.set_text("This reminder has expired.");
         };
+        if let Some(task) = task { return self.tasks_window().reveal(task); }
+        let w = self.calendar_window();
         let event = (|| {
             let c = w.calendar(*calendar)?;
             let objects = cal::lookup(&self.store, &[c], cal::Lookup::Url(url)).ok()?;
@@ -228,7 +239,9 @@ impl Gui {
             }
             if let Some(app) = self.window.application() {
                 let mins = o.start.instant.duration_since(now).as_mins();
-                let when = if o.all_day {
+                let when = if o.key.5.is_some() {
+                    format!("Task reminder · {}", o.start.strftime(hm()))
+                } else if o.all_day {
                     format!("{} (all day)", o.start.strftime("%a %-d %b"))
                 } else if mins <= 0 {
                     format!("now · {}–{}", o.start.strftime(hm()), o.end.strftime(hm()))
@@ -307,7 +320,7 @@ mod tests {
             let trigger = Timestamp::from_second(second).unwrap();
             let start = Tz::LOCAL.display(trigger);
             AlertItem {
-                key: (1, String::new(), String::new(), second, second),
+                key: (1, String::new(), String::new(), second, second, None),
                 trigger, start, end: start, all_day: false, private: false,
                 summary: String::new(), location: String::new(),
             }

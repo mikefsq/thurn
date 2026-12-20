@@ -64,6 +64,19 @@ fn dav_calendar(acct: &Account, col: &thurn_dav::Collection) -> Option<Available
     })
 }
 
+/// A newly created task list is in the user's DAV home. Discover just that
+/// list without refreshing unrelated JMAP events or draining the edit queue.
+pub(super) async fn discover_created_list(acct: &Account, paths: &Paths, store: &Store, url: &str) -> Result<()> {
+    let client = client(acct, paths).await?;
+    let collections = client.collections(Kind::Calendars).await?;
+    let mut matches = collections.iter().filter(|c| c.url.trim_end_matches('/') == url.trim_end_matches('/'));
+    let col = matches.next().context("Created task list not returned by CalDAV discovery")?;
+    anyhow::ensure!(matches.next().is_none(), "Ambiguous CalDAV task list");
+    let cal = dav_calendar(acct, col).context("Missing task list details")?;
+    store.discover_calendar(&acct.name, &cal, &col.color.chars().take(7).collect::<String>())?;
+    Ok(())
+}
+
 pub(super) async fn current(c: &Client, acct: &Account, cal: &Calendar) -> Result<Details> {
     anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
     let (found, delegated) = discover(c, acct).await?;
@@ -96,9 +109,15 @@ async fn sync_services(acct:&Account,paths:&Paths,archiving:bool)->Result<crate:
         outcome.changes += more.changes;
         outcome.pending_pages += more.pending_pages;
     } else if let Some(s) = service.filter(|s| s.native_tasks()) {
-        outcome.changes += tasks::native::sync(acct,paths,s).await.context("Task sync failed. Check Tasks permissions and sign in again if needed.")?;
+        let mut refreshed = std::collections::HashSet::new();
+        let result = tasks::native::sync(acct,paths,s,&[],&mut refreshed).await;
+        if !archiving && outcome.pending_pages == 0 && !refreshed.is_empty() {
+            tasks::queue::flush(acct,paths,Some(&refreshed)).await?;
+        }
+        outcome.changes += result.context("Task sync failed")?;
+        return Ok(outcome);
     }
-    if service.is_some() && !archiving && outcome.pending_pages==0 {tasks::queue::flush(acct,paths).await?;}
+    if service.is_some() && !archiving && outcome.pending_pages==0 {tasks::queue::flush(acct,paths,None).await?;}
     Ok(outcome)
 }
 
@@ -134,9 +153,10 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool, only_t
         return crate::graph_calendar::sync(acct, paths).await.map(Into::into);
     }
     let c = client(acct, paths).await?;
-    let (mut found, delegated) = discover(&c, acct).await?;
     let store = Store::open(paths)?;
-    let mut keep = if delegated.is_err() { keep_delegated(&store.calendars()?, &acct.name, &mut found) } else { vec![] };
+    let cached = store.calendars()?;
+    let (mut found, delegated) = discover(&c, acct).await?;
+    let mut keep = if delegated.is_err() { keep_delegated(&cached, &acct.name, &mut found) } else { vec![] };
     if archiving && !keep.is_empty() {
         anyhow::bail!("Could not refresh shared calendars. Try again when they are available.");
     }
@@ -158,8 +178,24 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool, only_t
         }
         crate::dav_sync::collection(&c, &store, Kind::Calendars, id, &col, &mut outcome).await?;
     }
-    store.prune_service(&acct.name, Service::CalDav, keep)?;
+    prune_dav(&store, &acct.name, cached, keep)?;
     Ok(outcome)
+}
+
+// A task list created while discovery was in flight cannot appear in that
+// response. Only prune DAV collections that existed before the request.
+fn prune_dav(store: &Store, account: &str, cached: Vec<crate::store::CalendarRow>, mut keep: Vec<i64>) -> Result<()> {
+    let before: std::collections::HashSet<_> = cached.into_iter()
+        .filter(|c| c.account == account && c.details.service == Service::CalDav)
+        .map(|c| (c.id, c.url)).collect();
+    store.transaction(|s| {
+        for c in s.calendars()? {
+            if c.account == account && (c.details.service != Service::CalDav || !before.contains(&(c.id, c.url))) {
+                keep.push(c.id);
+            }
+        }
+        s.drop_calendars(account, &keep)
+    })
 }
 
 /// Keep cached delegation information if discovery fails so a partial listing cannot remove shared

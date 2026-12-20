@@ -114,11 +114,18 @@ pub(crate) async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, o
         if local_pending { continue; }
         let wait = retry_at.map(|t| Duration::from_secs((t - jiff::Timestamp::now().as_second()).max(0) as u64))
             .unwrap_or(ctx.acct.sync.poll_interval);
-        tokio::select! {
-            _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),
-            kick = kicks.recv() => if kick.is_none() { return Ok(()) },
-            _ = sleep_until(next_poll.min(Instant::now() + wait)) => {}
-        }
+        let keep_running = crate::sync::cache::wait(async {
+            tokio::select! {
+                _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),
+                kick = kicks.recv() => if kick.is_none() { return Ok(false); },
+                _ = sleep_until(next_poll.min(Instant::now() + wait)) => {}
+            }
+            Ok(true)
+        }, || {
+            store.release_idle_memory();
+            remote.release_idle_memory();
+        }).await?;
+        if !keep_running { return Ok(()); }
     }
 }
 
@@ -135,12 +142,14 @@ const MAX_PUSH_EVENT: usize = 4 << 20;
 
 pub(crate) async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt: &mut u32, connected: &mut bool, idle: Duration) -> Result<()> {
     let client = connect(&ctx.acct, &ctx.paths).await?;
-    let mut stream = tokio::time::timeout(transport::TIMEOUT, client.events())
+    let calendars = ctx.acct.calendars_enabled() && ctx.acct.jmap_calendars();
+    let mut stream = tokio::time::timeout(transport::TIMEOUT, client.events(calendars))
         .await.context("JMAP push connection timed out")??;
     let started = Instant::now();
     if std::mem::replace(connected, true) {
         log::info!(account = ctx.acct.name.as_str(); "JMAP push reconnected, checking for missed mail");
         if kick.send(Kick::All).is_err() { return Ok(()); }
+        if calendars { ctx.send(Event::Calendar(ctx.acct.name.clone())); }
     }
     let mut parser = jmap_client::event_source::parser::EventParser::default();
     // The parser holds everything since the last complete event.
@@ -168,8 +177,13 @@ pub(crate) async fn run_pusher(ctx: &Ctx, kick: &UnboundedSender<Kick>, attempt:
             }
             Err(jmap_client::Error::Transport(_)) => break,
             Err(error) => return Err(error.into()),
-            Ok(PushNotification::StateChange(_)) => {
-                if kick.send(Kick::All).is_err() { return Ok(()); }
+            Ok(PushNotification::StateChange(changes)) => {
+                use jmap_client::DataType;
+                if calendars && (changes.has_type(DataType::Calendar) || changes.has_type(DataType::CalendarEvent)) {
+                    ctx.send(Event::Calendar(ctx.acct.name.clone()));
+                }
+                if (changes.has_type(DataType::Email) || changes.has_type(DataType::Mailbox))
+                    && kick.send(Kick::All).is_err() { return Ok(()); }
             }
             Ok(_) => {}
         }

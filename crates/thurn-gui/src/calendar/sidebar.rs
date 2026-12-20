@@ -215,6 +215,7 @@ impl CalendarWin {
         let visible: Vec<_> = lists.into_iter().filter(|c| scope.is_none_or(|id| c.task_list_id() == id)).cloned().collect();
         let tasks = cal::tasks(&visible, &self.task_objects.borrow());
         drop(cals);
+        let parents: HashSet<_> = tasks.iter().filter_map(|t| Some((t.calendar, t.parent.clone()?))).collect();
         for t in tasks.into_iter().filter(|t| show_done || !(t.done || t.cancelled)) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row.set_margin_top(2);
@@ -236,6 +237,9 @@ impl CalendarWin {
                 if t.cancelled { format!("Cancelled · {}", glib::markup_escape_text(&t.summary)) } else if t.done { format!("<s>{}</s>", glib::markup_escape_text(&t.summary)) } else { glib::markup_escape_text(&t.summary).to_string() }
             ));
             text.append(&title);
+            if let Some(action) = t.pending_action() {
+                text.append(&gtk::Label::builder().xalign(0.0).label(format!("Pending {action}")).build());
+            }
             if let Some(d) = t.due() {
                 let late = !t.done && !t.cancelled && d.date() < today;
                 let when = if t.due_has_time() { d.strftime(&format!("%a %-d %b {}", hm())).to_string() } else { d.strftime("%a %-d %b").to_string() };
@@ -243,7 +247,11 @@ impl CalendarWin {
                 l2.set_markup(&if late { format!("<span foreground=\"#e5484d\">due {when}</span>") } else { format!("<span alpha=\"60%\">due {when}</span>") });
                 text.append(&l2);
             }
-            row.append(&text);
+            let open = gtk::Button::builder().child(&text).hexpand(true).css_classes(["flat"]).tooltip_text("Open in Tasks").build();
+            let weak = Rc::downgrade(&g);
+            let id = t.binding.id.to_string();
+            open.connect_clicked(move |_| if let Some(g) = weak.upgrade() { g.tasks_window().reveal(&id); });
+            row.append(&open);
             let (w, t2) = (Rc::downgrade(self), t.clone());
             check.connect_toggled(move |c| {
                 let Some(me) = w.upgrade() else { return };
@@ -254,14 +262,17 @@ impl CalendarWin {
                 l.append(&row);
                 continue;
             }
+            let has_children = parents.contains(&(t.calendar, t.binding.uid.clone()));
             let menu = gtk::GestureClick::new();
             menu.set_button(3);
             let (w, r2) = (Rc::downgrade(self), row.downgrade());
             menu.connect_pressed(move |_, _, x, y| {
                 let (Some(me), Some(row)) = (w.upgrade(), r2.upgrade()) else { return };
                 let task = t.clone();
-                me.menu(row.upcast_ref(), x, y, vec![("Delete Task", Box::new(move |me: &Rc<CalendarWin>| {
-                    me.change_task(task.clone(), cal::TaskChange::Delete);
+                me.menu(row.upcast_ref(), x, y, vec![(if has_children { "Manage Subtree…" } else { "Delete Task" }, Box::new(move |me: &Rc<CalendarWin>| {
+                    if has_children {
+                        if let Some(g) = me.gui() { g.tasks_window().reveal(&task.binding.id.to_string()); }
+                    } else { me.change_task(task.clone(), cal::TaskChange::Delete); }
                 }) as Box<dyn Fn(&Rc<CalendarWin>)>)]);
             });
             row.add_controller(menu);
@@ -276,13 +287,21 @@ impl CalendarWin {
         let (Some(g), Some(calendar)) = (self.gui(), self.calendar(task.calendar)) else { return };
         let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
         let paths = g.paths.clone();
+        let cfg = g.cfg();
         let (action, result) = match change {
             cal::TaskChange::SetDone(true) => ("Saving", "Done:"),
             cal::TaskChange::SetDone(false) => ("Saving", "Reopened"),
             cal::TaskChange::Delete => ("Deleting", "Deleted"),
         };
         self.run(action, move || {
-            thurn_core::send::block_on(cal::change_task(&acct, &paths, &calendar, &task, change))
+            if calendar.is_local() {
+                let store = thurn_core::store::Store::open_reader(&paths).map_err(|e| e.to_string())?;
+                let workflow = cal::Workflow::read(&store, &calendar, &task).map_err(|e| e.to_string())?;
+                let item = cal::TaskItem { task: task.clone(), workflow };
+                cal::save_tasks(&paths, &cfg, &[cal::TaskAction::Change(Box::new(item), change)]).map(drop)
+            } else {
+                thurn_core::send::block_on(cal::change_task(&acct, &paths, &calendar, &task, change))
+            }
                 .map(|_| format!("{result} {}", task.summary)).map_err(|e| format!("{e:#}"))
         });
     }

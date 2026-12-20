@@ -7,7 +7,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 struct Speller {
     dict: spellbook::Dictionary,
@@ -15,10 +15,18 @@ struct Speller {
 }
 
 type Dictionary = Rc<RefCell<Speller>>;
-type Load = futures_util::future::Shared<futures_util::future::LocalBoxFuture<'static, Option<Dictionary>>>;
+type Loading = futures_util::future::LocalBoxFuture<'static, Option<Dictionary>>;
+type Load = futures_util::future::Shared<Loading>;
+
+struct CachedDictionary {
+    own: PathBuf,
+    lang: String,
+    loaded: Weak<RefCell<Speller>>,
+    pending: Option<futures_util::future::WeakShared<Loading>>,
+}
 
 thread_local! {
-    static SPELLER: RefCell<Option<(PathBuf, String, Load)>> = const { RefCell::new(None) };
+    static SPELLER: RefCell<Option<CachedDictionary>> = const { RefCell::new(None) };
 }
 
 /// Default to the locale without its encoding suffix (e.g. en_US).
@@ -129,15 +137,32 @@ pub fn attach(view: &gtk::TextView, data_dir: &Path, setting: Option<&str>) {
     });
 }
 
+// Editors own the dictionary. The cache only shares live dictionaries and in-flight
+// loads, so closing the last editor also releases the dictionary without a timer.
 fn dictionary(own: PathBuf, lang: String) -> Load {
     use futures_util::FutureExt;
     SPELLER.with_borrow_mut(|slot| {
-        if let Some((dir, l, job)) = slot && dir == &own && l == &lang { return job.clone(); }
+        if let Some(cache) = slot && cache.own == own && cache.lang == lang {
+            if let Some(sp) = cache.loaded.upgrade() {
+                return futures_util::future::ready(Some(sp)).boxed_local().shared();
+            }
+            if let Some(job) = cache.pending.as_ref().and_then(|job| job.upgrade()) {
+                return job;
+            }
+        }
         let (dir, l) = (own.clone(), lang.clone());
         let job = async move {
-            gio::spawn_blocking(move || crate::profile::timed("gtk_dictionary", || load(&dir, &l))).await.ok().flatten().map(|s| Rc::new(RefCell::new(s)))
+            let (load_dir, load_lang) = (dir.clone(), l.clone());
+            let sp = gio::spawn_blocking(move || crate::profile::timed("gtk_dictionary", || load(&load_dir, &load_lang)))
+                .await.ok().flatten().map(|s| Rc::new(RefCell::new(s)));
+            SPELLER.with_borrow_mut(|slot| {
+                if let Some(cache) = slot && cache.own == dir && cache.lang == l {
+                    cache.loaded = sp.as_ref().map(Rc::downgrade).unwrap_or_default();
+                }
+            });
+            sp
         }.boxed_local().shared();
-        *slot = Some((own, lang, job.clone()));
+        *slot = Some(CachedDictionary { own, lang, loaded: Weak::new(), pending: job.downgrade() });
         job
     })
 }
@@ -202,8 +227,9 @@ fn install(view: &gtk::TextView, sp: Dictionary) {
     let click = gtk::GestureClick::new();
     click.set_button(3);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let (v, sp3) = (view.clone(), sp.clone());
+    let (v, sp3) = (view.downgrade(), sp.clone());
     click.connect_pressed(move |_, _, x, y| {
+        let Some(v) = v.upgrade() else { return };
         let (bx, by) = v.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
         let menu = gio::Menu::new();
         *target.borrow_mut() = None;
@@ -287,4 +313,52 @@ mod tests {
         d.add("thurn").unwrap();
         assert!(d.check("thurn"));
     }
+
+    #[test]
+    fn dictionaries_share_in_flight_and_release_after_last_owner() {
+        let dir = std::env::temp_dir().join(format!("thurn-dict-lifetime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("test.aff"), "SET UTF-8\n").unwrap();
+        std::fs::write(dir.join("test.dic"), "1\nhello\n").unwrap();
+        let context = glib::MainContext::new();
+        let a = dictionary(dir.clone(), "test".into());
+        let b = dictionary(dir.clone(), "test".into());
+        let (a, b) = context.block_on(async { futures_util::join!(a, b) });
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert!(Rc::ptr_eq(&a, &b));
+        let weak = Rc::downgrade(&a);
+        drop(a);
+        assert!(weak.upgrade().is_some());
+        drop(b);
+        assert!(weak.upgrade().is_none(), "cache must not own completed dictionaries");
+        std::fs::write(dir.join("personal.txt"), "thurn\n").unwrap();
+        let reloaded = load_now(dir.clone());
+        assert!(reloaded.borrow().dict.check("thurn"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK"]
+    fn closing_editors_releases_views_buffers_and_dictionary() {
+        gtk::init().unwrap();
+        let sp = Rc::new(RefCell::new(Speller {
+            dict: spellbook::Dictionary::new("SET UTF-8\n", "1\nhello\n").unwrap(),
+            personal: std::env::temp_dir().join("unused-personal.txt"),
+        }));
+        let dict = Rc::downgrade(&sp);
+        let first = gtk::TextView::new();
+        let second = gtk::TextView::new();
+        install(&first, sp.clone());
+        install(&second, sp.clone());
+        let (view, buf) = (first.downgrade(), first.buffer().downgrade());
+        first.buffer().set_text("hello"); // Also exercise the pending debounce.
+        drop(sp);
+        drop(first);
+        assert!(view.upgrade().is_none(), "gesture must not keep its owning view alive");
+        assert!(buf.upgrade().is_none());
+        assert!(dict.upgrade().is_some(), "the second editor still needs the dictionary");
+        drop(second);
+        crate::live::tests::wait(|| dict.upgrade().is_none());
+    }
+
 }

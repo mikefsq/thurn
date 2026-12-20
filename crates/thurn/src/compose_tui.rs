@@ -210,8 +210,7 @@ impl ComposeView {
     fn update_suggestions(&mut self) {
         self.suggest = match self.typed() {
             Some(t) => {
-                let contacts = self.contacts.get();
-                let found: Vec<Contact> = thurn_core::contacts::complete(contacts.as_deref().map_or(&[][..], Vec::as_slice), &t, 8).into_iter().cloned().collect();
+                let found: Vec<Contact> = self.contacts.query(&t, 8).unwrap_or_else(|e| { log::warn!("address completion: {e:#}"); vec![] });
                 if found.len() == 1 && found[0].email.eq_ignore_ascii_case(&t) { vec![] } else { found }
             }
             None => vec![],

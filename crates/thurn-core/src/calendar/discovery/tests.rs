@@ -1,6 +1,27 @@
 use super::keep_delegated;
 
 #[test]
+fn discovery_cannot_prune_a_list_created_while_it_was_running() -> anyhow::Result<()> {
+    let (_dir, ctx, store, ..) = crate::sync::maildir_tests::fixture();
+    let add = |url: &str| {
+        let col = thurn_dav::Collection { url: url.into(), components: vec!["VTODO".into()], ..Default::default() };
+        store.discover_calendar("test", &super::dav_calendar(&ctx.acct, &col).unwrap(), "")
+    };
+    add("/removed/")?;
+    let before = store.calendars()?;
+    let (created, _) = add("/created/")?;
+    store.set_state("test", "calendar.created.one", Some("/removed"))?;
+    store.set_state("other", "calendar.created.one", Some("/removed"))?;
+    store.set_state("test", "calendar.created.two", Some("/created/"))?;
+    super::prune_dav(&store, "test", before, vec![])?;
+    assert_eq!(store.calendars()?.iter().map(|c| c.id).collect::<Vec<_>>(), [created]);
+    assert!(store.state("test", "calendar.created.one")?.is_none());
+    assert!(store.state("other", "calendar.created.one")?.is_some());
+    assert!(store.state("test", "calendar.created.two")?.is_some());
+    Ok(())
+}
+
+#[test]
 fn failed_delegate_discovery_keeps_cached_delegated_calendars() {
     let row = |id, account: &str, url: &str, delegated| crate::store::CalendarRow {
         id, account: account.into(), url: url.into(), name: String::new(), color: String::new(), ctag: String::new(),

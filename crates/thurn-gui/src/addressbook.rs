@@ -102,6 +102,7 @@ pub struct AddressBook {
     entries: RefCell<Vec<Entry>>,
     /// Collected from your mail, most used first.
     collected: RefCell<Vec<Contact>>,
+    collected_generation: Cell<u64>,
     editing: RefCell<Editing>,
     pristine_form: RefCell<Option<Vec<String>>>,
     shown_book: Cell<i32>,
@@ -188,14 +189,18 @@ impl AddressBook {
     async fn read_book(self: &Rc<Self>) -> anyhow::Result<()> {
         let Some(g) = self.gui() else { return Ok(()) };
         let (cfg, paths) = (g.cfg(), g.paths.clone());
-        let (books, entries) = gio::spawn_blocking(move || {
+        self.collected_generation.set(self.collected_generation.get().wrapping_add(1));
+        let generation = self.collected_generation.get();
+        let query = self.search.text().to_string();
+        let (books, entries, collected) = gio::spawn_blocking(move || {
             let timer = crate::profile::Timer::start();
             let store = thurn_core::store::Store::open_reader(&paths)?;
             let books = ab::books(&store, &cfg)?;
             let mut entries = ab::entries(&store, &books)?;
             entries.sort_by_key(|e| (e.card.name().to_lowercase(), e.id));
             timer.record("gtk_load_contacts", entries.len());
-            anyhow::Ok((books, entries))
+            let collected = store.collected_contacts(&query, MAX_COLLECTED + 1)?;
+            anyhow::Ok((books, entries, collected))
         }).await.map_err(|_| anyhow::anyhow!("Contact worker interrupted"))??;
         if !self.current() || self.again.get() { return Ok(()); }
         // Rows point into the old vectors. Capture identities before replacing them.
@@ -203,11 +208,9 @@ impl AddressBook {
         let destination = self.destination_id().and_then(|id| self.books.borrow().iter().find(|b| b.id == id).cloned());
         *self.books.borrow_mut() = books;
         *self.entries.borrow_mut() = entries;
-        *self.collected.borrow_mut() = g
-            .contacts
-            .get()
-            .map(|all| all.iter().filter(|c| !c.in_book && c.members.is_empty() && c.offered()).cloned().collect())
-            .unwrap_or_default();
+        if self.collected_generation.get() == generation {
+            *self.collected.borrow_mut() = collected;
+        }
         // Restore the selected book after the list is rebuilt.
         self.rebuilding_lists.set(true);
         let selected = self.pick();
@@ -244,10 +247,42 @@ impl AddressBook {
         }
         self.refresh_people(true, &selected_people);
         self.refresh_members();
-        if g.contacts.get().is_none() {
+        if !g.contacts.ready() {
             self.status.set_text("Collecting addresses from your mail…");
         }
         Ok(())
+    }
+
+    fn reload_collected(self: &Rc<Self>) {
+        let Some(g) = self.gui() else { return };
+        self.collected_generation.set(self.collected_generation.get().wrapping_add(1));
+        let generation = self.collected_generation.get();
+        let (paths, query, weak) = (g.paths.clone(), self.search.text().to_string(), Rc::downgrade(self));
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || thurn_core::store::Store::open_reader(&paths)?.collected_contacts(&query, MAX_COLLECTED + 1)).await;
+            let Some(me) = weak.upgrade() else { return };
+            if !me.current() || me.collected_generation.get() != generation { return; }
+            match result {
+                Ok(Ok(contacts)) => {
+                    if *me.collected.borrow() == contacts { return; }
+                    let selected = me.selected_items().into_iter().map(|i| me.person_key(i)).collect::<Vec<_>>();
+                    let rows = &me.people.rows;
+                    let start = (0..rows.n_items()).find(|&i| matches!(item_of(&rows.item(i).unwrap()), Item::Collected(_)))
+                        .unwrap_or(rows.n_items());
+                    *me.collected.borrow_mut() = contacts;
+                    if matches!(me.pick(), Pick::All | Pick::Collected) {
+                        let replacement: Vec<_> = (0..me.collected.borrow().len()).map(|i| glib::BoxedAnyObject::new(Item::Collected(i))).collect();
+                        me.rebuilding_lists.set(true);
+                        rows.splice(start, rows.n_items() - start, &replacement);
+                        me.rebuilding_lists.set(false);
+                    }
+                    me.refresh_people(false, &[]);
+                    if !selected.is_empty() { me.select_people(&selected); }
+                }
+                Ok(Err(e)) => me.status.set_text(&format!("Could not load collected addresses: {e:#}")),
+                Err(_) => me.status.set_text("Contact worker interrupted"),
+            }
+        });
     }
 
     fn pick(&self) -> Pick {
@@ -419,7 +454,9 @@ impl AddressBook {
                 parts.push(format!("{n_cards} contacts"));
             }
             if matches!(pick, Pick::All | Pick::Collected) {
-                parts.push(format!("{} collected addresses", n_collected));
+                parts.push(if n_collected > MAX_COLLECTED as u32 {
+                    format!("more than {MAX_COLLECTED} collected addresses")
+                } else { format!("{n_collected} collected addresses") });
             }
             let mut text = parts.join(", ");
             if n_collected > MAX_COLLECTED as u32 {
@@ -702,6 +739,7 @@ impl AddressBook {
         glib::spawn_future_local(async move {
             let result = crate::jobs::work("contacts", job).await.and_then(|r| r);
             if let Some(g) = me.gui() {
+                g.engine.pim_sync_finished();
                 if let Err(e) = &result { g.set_status(e, true); }
                 g.reload_contacts();
             }
@@ -861,6 +899,7 @@ impl AddressBook {
             if let Err(e) = g.store.forget_addresses(&emails) {
                 return g.set_status(&format!("{e:#}"), true);
             }
+            me.collected_generation.set(me.collected_generation.get().wrapping_add(1));
             me.collected.borrow_mut().retain(|c| !emails.contains(&c.email));
             me.show(Editing::Nothing);
             me.fill_people();
@@ -1159,6 +1198,7 @@ impl Widgets {
             picks: Default::default(),
             entries: Default::default(),
             collected: Default::default(),
+            collected_generation: Cell::new(0),
             editing: RefCell::new(Editing::Nothing),
             pristine_form: RefCell::default(),
             shown_book: Cell::new(0),
@@ -1249,6 +1289,7 @@ impl Widgets {
                 me.saved_match.set(None);
                 me.people.restore.take();
                 me.refresh_people(false, &[]);
+                me.reload_collected();
             }
         });
         let on = |b: &gtk::Button, f: fn(&Rc<AddressBook>)| {
@@ -1330,7 +1371,7 @@ impl Gui {
         }
         let me = Widgets::build_window(self).wire();
         *self.windows.address_book.borrow_mut() = Some(me.clone());
-        if self.contacts.get().is_none() {
+        if !self.contacts.ready() {
             self.reload_contacts();
         }
         me.reload();
@@ -1409,6 +1450,7 @@ impl Gui {
         }, move |result| {
             let Some(g) = weak.upgrade() else { return };
             let mut lines = vec![];
+            g.engine.pim_sync_finished();
             let (batch, retry) = result.unwrap_or_else(|e| {
                 g.record_activity(&e, true);
                 lines.push((e, true));

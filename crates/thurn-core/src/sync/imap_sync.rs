@@ -125,15 +125,19 @@ pub(super) async fn run_syncer(
             let _ = link.c.session.logout().await;
             return Ok(());
         }
-        tokio::select! {
-            _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),
-            k = kicks.recv() => match k {
-                Some(kick) => pending.push(kick),
-                None => return Ok(()),
-            },
-            _ = sleep_until(next_poll) => {}
-            _ = sleep(Duration::from_secs(600)) => { link.c.session.noop().await?; }
-        }
+        let keep_running = cache::wait(async {
+            tokio::select! {
+                _ = connection.changed() => anyhow::bail!(crate::sync::network::NetworkChanged),
+                k = kicks.recv() => match k {
+                    Some(kick) => pending.push(kick),
+                    None => return Ok(false),
+                },
+                _ = sleep_until(next_poll) => {}
+                _ = sleep(Duration::from_secs(600)) => { link.c.session.noop().await?; }
+            }
+            Ok(true)
+        }, || store.release_idle_memory()).await?;
+        if !keep_running { return Ok(()); }
     }
 }
 

@@ -26,6 +26,8 @@ class Graph(QuietHandler):
             if self.server.refused:
                 return self.send(403)
             rows = [dict(id=t["id"], extensions=t.get("extensions", [])) for t in self.server.extra_tasks if "@removed" not in t]
+        elif path == "/v1.0/me/todo/lists/extra/tasks/third":
+            return self.reply(dict(self.server.extra_tasks[-1], extensions=[]))
         elif path == "/v1.0/me/todo/lists/extra/tasks/child":
             return self.reply(self.server.extra_tasks[-1])
         elif path == "/v1.0/me/todo/lists/extra/tasks/delta":
@@ -58,6 +60,11 @@ class Graph(QuietHandler):
     def do_POST(self):
         assert self.headers["Authorization"] == "Bearer fixture"
         fields = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1.0/me/todo/lists/extra/tasks/third/extensions":
+            item = self.server.extra_tasks[-1]
+            assert self.headers["If-Match"] == item["@odata.etag"] and "extensions" not in item
+            item["extensions"] = [fields]
+            return self.send(201, fields)
         if self.path == "/v1.0/me/todo/lists":
             item = dict(fields, id="extra", isOwner=True, wellknownListName="none")
             self.server.extra_lists.append(item)
@@ -92,6 +99,13 @@ class Graph(QuietHandler):
         if self.path == "/v1.0/me/todo/lists/extra":
             self.server.extra_lists[0].update(fields)
             return self.reply(self.server.extra_lists[0])
+        if self.path == "/v1.0/me/todo/lists/extra/tasks/child":
+            item = self.server.extra_tasks[-1]
+            assert self.headers["If-Match"] == item["@odata.etag"]
+            assert fields == {"body": {"contentType": "text", "content": "Offline notes"}}
+            item.update(fields)
+            item["@odata.etag"] = "v2"
+            return self.reply(item)
         if self.path.endswith("/child/extensions/Microsoft.OutlookServices.OpenTypeExtension.dev.thurn.task.v1"):
             assert self.headers["If-Match"] == self.server.extra_tasks[-1]["@odata.etag"]
             self.server.extra_tasks[-1]["extensions"] = [fields]
@@ -163,6 +177,9 @@ provider = "microsoft"
     calendar("sync")
     assert "Team" not in calendar("list")
     assert "Milk" in calendar("tasks")
+    calendar("task-done", "Milk", "--offline")
+    calendar("task-done", "Milk", "--undo", "--offline")
+    assert not calendar("task-queue") and server.tasks[0]["status"] == "notStarted"
     calendar("task-done", "Milk")
     assert "[x] Milk" in calendar("tasks", "--all")
     server.tasks[0]["@odata.etag"] = "v3"
@@ -192,7 +209,13 @@ provider = "microsoft"
     assert "FREQ=MONTHLY" in calendar("tasks")
     calendar("task-edit", "Draft", "--repeat", "none")
     assert "FREQ=" not in calendar("tasks")
-    calendar("task-edit", "Draft", "--title", "Proofread")
+    calendar("task-edit", "Draft", "--title", "Proofread", "--offline")
+    server.broken = True
+    code, out = run(home, "calendar", "sync", cli=binary, env=env)
+    assert code and "Errands" in out, out
+    assert not calendar("task-queue") and server.extra_tasks[0]["title"] == "Proofread"
+    server.broken = False
+    print("PASS a failed Graph list reports an error without blocking unrelated queued edits")
     assert "Proofread" in calendar("tasks")
     calendar("task-delete", "Proofread")
     assert "Proofread" not in calendar("tasks", "--all")
@@ -235,11 +258,45 @@ provider = "microsoft"
     out = calendar("tasks", "--ids")
     assert "  [ ] Child" in out, out
     stable = next(line.split()[0] for line in out.splitlines() if "Child" in line)
+    calendar("task-edit", "Child", "--notes", "Offline notes", "--offline")
+    calendar("task-edit", "Child", "--order", "1", "--offline")
+    calendar("sync")
+    assert not calendar("task-queue") and server.extra_tasks[-1]["body"]["content"] == "Offline notes"
     server.quiet = True
-    calendar("task-edit", "Child", "--order", "1")
     ext = server.extra_tasks[-1]["extensions"][0]
     assert ext["sortOrder"] == "1" and ext["parentKey"], ext
+    # Reconstruct from a new database with only the fixture account settings.
+    with fixture.fixture_profile() as fresh:
+        other_cfg = Path(fresh) / "config.toml"
+        other_cfg.touch(mode=0o600)
+        other_cfg.write_text(cfg.read_text())
+        for args in [("sync",), ("task-hierarchy", "Projects", "--enable"), ("tasks", "--ids")]:
+            code, out = run(fresh, "calendar", *args, cli=binary, env=fixture.environment(fresh, server.server_port))
+            assert code == 0, out
+        assert stable in out and "  [ ] Child" in out, out
+    # A missing extension target must remain visible until repaired. This
+    # change does not advance the delta feed or the task revision.
+    original_parent = ext["parentKey"]
+    parent = server.extra_tasks[-2]
+    assert parent["extensions"][0]["taskKey"] == original_parent
+    parent["id"] = "new-parent-id"
+    server.extra_tasks.insert(0, {"id": "third", "@removed": {}})
+    server.quiet = False
+    calendar("sync")
+    assert "  [ ] Child" in calendar("tasks")
+    server.quiet = True
+    print("PASS a formerly unextended Graph parent retains children across an ID change")
+    ext["parentKey"] = "11111111-2222-4333-8444-555555555555"
+    calendar("sync")
+    assert "Child (Missing parent)" in calendar("tasks")
+    calendar("task-edit", "Child", "--parent", "-")
+    ext = server.extra_tasks[-1]["extensions"][0]
+    assert ext["parentKey"] == "" and ext["sortOrder"] == "1"
+    print("PASS Graph hierarchy from fresh profile and explicit missing-parent repair")
     # A second client changes only the extension, without advancing the delta feed.
+    ext["parentKey"] = original_parent
+    calendar("sync")
+    assert "  [ ] Child" in calendar("tasks")
     ext["parentKey"] = ""
     calendar("sync")
     assert "  [ ] Child" not in calendar("tasks")

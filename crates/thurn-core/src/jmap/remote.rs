@@ -20,6 +20,7 @@ pub(crate) struct JmapRemote {
 }
 
 impl JmapRemote {
+    pub(super) fn release_idle_memory(&mut self) { self.index.release_idle_memory(); }
     pub(crate) async fn connect(acct: &Account, paths: &Paths) -> Result<Self> {
         let client = connect(acct, paths).await?;
         let api = collections::CollectionApi::from_session(acct, &client, "urn:ietf:params:jmap:mail")?;

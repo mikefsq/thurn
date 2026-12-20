@@ -171,8 +171,12 @@ pub fn configured_calendars(store:&Store,cfg:&Config)->Result<Vec<Calendar>>{
                 (false,false)=>continue,
                 (true,false)=>c.components=vec!["VEVENT".into()],
                 (false,true)=>{
-                    if let Some(j) = all.iter().find(|j| j.details.cal_dav_url.as_ref()
-                        .is_some_and(|url| j.shared_task_list(url,&all)==Some(c.task_list_id()))) { c.name=j.name.clone(); }
+                    if a.calendars_enabled() && a.jmap_calendars() && service == Service::CalDav {
+                        let id = c.task_list_id();
+                        let mut aliases = all.iter().filter(|j| j.active() && j.account == c.account
+                            && j.details.cal_dav_url.as_ref().is_some_and(|url| j.shared_task_list(url,&all)==Some(id)));
+                        if let (Some(j), None) = (aliases.next(), aliases.next()) { c.name=j.name.clone(); }
+                    }
                     c.components=vec!["VTODO".into()];
                 }
                 _=>{}
@@ -183,6 +187,14 @@ pub fn configured_calendars(store:&Store,cfg:&Config)->Result<Vec<Calendar>>{
     // Adding local storage must not change the default destination.
     visible.sort_by_key(|c| (c.is_local(), c.details.primary == Some(false), c.details.default_calendar != Some(true)));
     Ok(visible)
+}
+
+// Mixed DAV collections may also supply events via JMAP. A filtered-out
+// event must not leave an empty second result for the same UID or title.
+fn project_resource(cal: &Calendar, o: &mut Object) -> bool {
+    if cal.has_events() { return true; }
+    o.ical.children.retain(|c| c.name != "VEVENT");
+    o.ical.children_named("VTODO").next().is_some()
 }
 
 /// Narrow the resources to parse before expanding events or opening an editor.
@@ -202,9 +214,16 @@ pub fn lookup(store: &Store, calendars: &[Calendar], query: Lookup<'_>) -> Resul
     let mut objects = Vec::new();
     for cal in calendars {
         let graph = crate::graph_calendar::is_graph(cal);
-        if matches!(query, Lookup::Tasks) && !cal.has_tasks() {continue;}
+        match query {
+            Lookup::Tasks | Lookup::TaskUid(_) if !cal.has_tasks() => continue,
+            Lookup::Uid(_) | Lookup::Title(_) | Lookup::Range(..) if !cal.has_events() => continue,
+            _ => {}
+        }
         for mut o in store.calendar_matches(cal.id, &query)? {
-            if !cal.has_events() { o.ical.children.retain(|c| c.name!="VEVENT"); }
+            if !project_resource(cal, &mut o) { continue; }
+            if let Lookup::Key(key) = query && !cal.has_events() && o.url != key
+                && !o.ical.children_named("VTODO").any(|t| t.text("UID") == key || t.text("SUMMARY").eq_ignore_ascii_case(key))
+            { continue; }
 
             // Explicit resource URLs still address the exact stored object.
             if graph && !matches!(query, Lookup::Url(_)) && !matches!(query, Lookup::Key(k) if k == o.url)
@@ -254,7 +273,7 @@ pub(crate) fn objects_in(store: &Store, calendar: Option<i64>) -> Result<Vec<Obj
 pub fn visit_calendar_objects(store: &Store, cal: &Calendar, mut visit: impl FnMut(Object)) -> Result<()> {
     let graph = crate::graph_calendar::is_graph(cal);
     visit_objects(store, Some(cal.id), |mut o| {
-        if !cal.has_events() { o.ical.children.retain(|c| c.name!="VEVENT"); }
+        if !project_resource(cal, &mut o) { return Ok(()); }
 
         if !graph || !crate::graph_calendar::hidden_import(store, &o)? {
             visit(o);

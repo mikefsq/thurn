@@ -256,7 +256,7 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
     statusbar.append(&list_spinner);
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let menubar = gtk::PopoverMenuBar::from_model(app.menubar().as_ref());
+    let menubar = menus::menubar(app.menubar().as_ref());
     marks::color_flags(menubar.upcast_ref());
     #[cfg(target_os = "macos")]
     menubar.set_visible(!st.hide_menu_bar);
@@ -966,7 +966,7 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
     let organize = gio::Menu::new();
     organize.append_submenu(Some("Tag"), tag_menu);
     organize.append_section(None, &marks::menu());
-    organize.append_section(None, &section(&[("Create Rule from Message…", "clicked.rule-from-message"),
+    organize.append_section(None, &section(&[("Create Task from Message…", "clicked.task-from-message"), ("Create Rule from Message…", "clicked.rule-from-message"),
         ("Mute Thread", "win.mute"), ("Block Sender…", "win.block")]));
     menu.append_submenu(Some("Organize"), &organize);
     let message_scans = gio::Menu::new();
@@ -991,6 +991,14 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
         }
     });
     clicked.add_action(&rule);
+    let task = gio::SimpleAction::new("task-from-message", None);
+    let (row, weak) = (target.clone(), Rc::downgrade(gui));
+    task.connect_activate(move |_, _| {
+        if let (Some(g), Some(row)) = (weak.upgrade(), row.borrow().as_ref()) {
+            g.task_from_message(row);
+        }
+    });
+    clicked.add_action(&task);
     let toggle = gio::SimpleAction::new("vip", None);
     let (addr, weak) = (Rc::new(RefCell::new(String::new())), Rc::downgrade(gui));
     let selected = addr.clone();
@@ -1007,6 +1015,7 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
         }
         let row = g.list.row_at(pos);
         rule.set_enabled(row.is_some());
+        task.set_enabled(row.is_some());
         flags.remove_all();
         if let Some(address) = row.as_ref().and_then(|r| g.store.sender_addr(r.id).ok().flatten())
             && thurn_core::accounts::valid_mailbox(&address) {

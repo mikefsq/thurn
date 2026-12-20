@@ -92,6 +92,7 @@ impl Gui {
                     self.record_activity(&e, true);
                     self.background_status(&e, true)
                 }
+                Event::Calendar(account) => self.calendar_sync.request_for(account),
                 Event::Folders => {
                     self.folder_state.dirty.set(true);
                     if self.store.change_seq().is_ok_and(|seq| seq != self.rows.seq.get()) { self.rows.dirty.set(true); self.checks.notify(); }

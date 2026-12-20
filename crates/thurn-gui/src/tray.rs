@@ -279,6 +279,7 @@ impl Tray {
         };
         add(1, 0, &mail, Target::Action(Action::Mail));
         add(2, 0, "Calendar", Target::Action(Action::Calendar));
+        add(30, 0, "Tasks", Target::Action(Action::Tasks));
         add(3, 0, "Contacts", Target::Action(Action::Contacts));
         add(4, 0, "", Target::Separator);
         add(5, 0, "New Message…", Target::Action(Action::Compose));

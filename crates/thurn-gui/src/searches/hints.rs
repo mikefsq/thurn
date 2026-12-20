@@ -194,18 +194,6 @@ fn hints(g: &Gui, token: &str) -> Vec<Hint> {
                 add(v, v);
             }
         }
-        "from" | "from-address" | "to" => {
-            if let Some(book) = g.contacts.get() {
-                for c in thurn_core::contacts::complete(&book, &value, 8) {
-                    if !c.email.is_empty() && !c.email.contains('"') {
-                        rows.push(Hint {
-                            label: c.name.clone().unwrap_or_else(|| c.email.clone()),
-                            term: format!("{key}:{}", literal(&c.email)),
-                        });
-                    }
-                }
-            }
-        }
         _ => {}
     }
     rows.retain(|h| !h.term.eq_ignore_ascii_case(token) || h.term.ends_with(':'));
@@ -213,6 +201,7 @@ fn hints(g: &Gui, token: &str) -> Vec<Hint> {
 }
 
 struct Helpers {
+    generation: Cell<u64>,
     gui: Weak<Gui>,
     pop: gtk::Popover,
     list: gtk::ListBox,
@@ -249,6 +238,7 @@ impl Gui {
             .build();
         pop.set_parent(&self.search);
         let h = Rc::new(Helpers {
+            generation: Cell::new(0),
             gui: Rc::downgrade(self),
             pop,
             list,
@@ -343,6 +333,7 @@ impl Gui {
 
 impl Helpers {
     fn close(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(id) = self.pending.take() {
             id.remove();
         }
@@ -365,7 +356,7 @@ impl Helpers {
         self.pending.replace(Some(id));
     }
 
-    fn show(&self) {
+    fn show(self: &Rc<Self>) {
         let Some(g) = self.gui.upgrade() else { return };
         let entry = &g.search;
         if !entry.is_mapped()
@@ -376,7 +367,37 @@ impl Helpers {
         }
         let q = entry.text();
         let range = current(&q, entry.position());
-        let options = hints(&g, &q[range.clone()]);
+        self.generation.set(self.generation.get().wrapping_add(1));
+        let generation = self.generation.get();
+        let token = &q[range.clone()];
+        if let Some((key, value)) = token.split_once(':')
+            && matches!(key.to_ascii_lowercase().as_str(), "from" | "from-address" | "to") {
+            self.pop.popdown();
+            self.choices.borrow_mut().clear();
+            let (key, value) = (key.to_ascii_lowercase(), value.trim_matches('"').to_owned());
+            let (weak, book, text, position) = (Rc::downgrade(self), g.contacts.clone(), q.to_string(), entry.position());
+            glib::spawn_future_local(async move {
+                let result = gtk::gio::spawn_blocking(move || book.query(&value, 8)).await;
+                let Some(me) = weak.upgrade() else { return };
+                let Some(g) = me.gui.upgrade() else { return };
+                if me.generation.get() != generation || g.search.text() != text || g.search.position() != position { return; }
+                let contacts = match result {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => { log::warn!("search completion: {e:#}"); vec![] },
+                    Err(_) => vec![],
+                };
+                let options = contacts.into_iter().filter(|c| !c.email.is_empty() && !c.email.contains('"')).map(|c| Hint {
+                    label: c.name.unwrap_or_else(|| c.email.clone()),
+                    term: format!("{key}:{}", literal(&c.email)),
+                }).filter(|h| !h.term.eq_ignore_ascii_case(&text[range.clone()])).collect();
+                me.present(options, range);
+            });
+            return;
+        }
+        self.present(hints(&g, token), range);
+    }
+
+    fn present(&self, options: Vec<Hint>, range: Range<usize>) {
         self.range.replace(range);
         self.calendar.set(false);
         if options.is_empty() {
@@ -485,7 +506,7 @@ impl Helpers {
         }
     }
 
-    fn apply(&self, term: &str) {
+    fn apply(self: &Rc<Self>, term: &str) {
         let Some(g) = self.gui.upgrade() else { return };
         let entry = &g.search;
         let range = self.range.borrow().clone();

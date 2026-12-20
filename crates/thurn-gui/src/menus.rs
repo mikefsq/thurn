@@ -1,6 +1,8 @@
 //! Desktop menus and dialogs, including Connection Doctor, Keyboard Shortcuts, and
 //! About.
 
+mod lazy;
+pub(crate) use lazy::menubar;
 mod model;
 pub(crate) use model::*;
 mod actions;

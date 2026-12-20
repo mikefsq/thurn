@@ -116,6 +116,10 @@ impl Gui {
         tasks.append(&gtk::ScrolledWindow::builder().child(&tasks_list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build());
         let tasks_done = gtk::CheckButton::with_label("Show done and cancelled");
         tasks.append(&tasks_done);
+        let open_tasks = gtk::Button::with_label("Open Tasks…");
+        let weak = Rc::downgrade(self);
+        open_tasks.connect_clicked(move |_| if let Some(g) = weak.upgrade() { g.tasks_window(); });
+        tasks.append(&open_tasks);
         tasks.append(&manage_tasks);
         tasks.set_visible(false);
         let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);

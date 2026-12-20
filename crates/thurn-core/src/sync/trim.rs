@@ -1,4 +1,4 @@
-//! Share one quiet period and cooldown across browsing and offline downloads.
+//! Share one quiet period and cooldown across browsing, composers, PIM sync and downloads.
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -14,6 +14,8 @@ struct Work {
     bytes: usize,
     messages: usize,
     browsed: bool,
+    composer_closed: bool,
+    pim_sync_finished: bool,
 }
 
 #[derive(Default)]
@@ -34,8 +36,12 @@ impl Burst {
         self.work.bytes = self.work.bytes.saturating_add(work.bytes);
         self.work.messages = self.work.messages.saturating_add(work.messages);
         self.work.browsed |= work.browsed;
+        self.work.composer_closed |= work.composer_closed;
+        self.work.pim_sync_finished |= work.pim_sync_finished;
         if self.scheduled
             || (!self.work.browsed
+                && !self.work.composer_closed
+                && !self.work.pim_sync_finished
                 && self.work.bytes < MIN_BYTES
                 && self.work.messages < MIN_MESSAGES)
         {
@@ -79,7 +85,7 @@ impl Activity {
         self.record(Work {
             messages,
             bytes,
-            browsed: false,
+            ..Work::default()
         });
     }
 
@@ -90,6 +96,14 @@ impl Activity {
         });
     }
 
+    pub(super) fn composer_closed(&self) {
+        self.record(Work { composer_closed: true, ..Work::default() });
+    }
+
+    pub(super) fn pim_sync_finished(&self) {
+        self.record(Work { pim_sync_finished: true, ..Work::default() });
+    }
+
     fn record(&self, work: Work) {
         let Some(mut deadline) = self.state.lock().unwrap().record(Instant::now(), work) else {
             return;
@@ -97,7 +111,7 @@ impl Activity {
         let state = self.state.clone();
         // GTK calls us outside the Tokio runtime. Use the engine's handle.
         self.runtime.spawn(async move {
-            let Work { messages, bytes, browsed } = loop {
+            let Work { messages, bytes, browsed, composer_closed, pim_sync_finished } = loop {
                 tokio::time::sleep_until(deadline).await;
                 match state.lock().unwrap().take_if_idle(Instant::now()) {
                     Ok(totals) => break totals,
@@ -109,7 +123,7 @@ impl Activity {
                 // SAFETY: malloc_trim is thread-safe and accepts a padding size in bytes.
                 let released = unsafe { libc::malloc_trim(0) } != 0;
                 log::debug!(
-                    "malloc_trim after {messages} messages ({bytes} bytes), browsed={browsed}, released={released}, elapsed={:?}",
+                    "malloc_trim after {messages} messages ({bytes} bytes), browsed={browsed}, composer_closed={composer_closed}, pim_sync_finished={pim_sync_finished}, released={released}, elapsed={:?}",
                     start.elapsed()
                 );
             });
@@ -125,7 +139,7 @@ mod tests {
         Work {
             messages,
             bytes,
-            browsed: false,
+            ..Work::default()
         }
     }
 
@@ -167,6 +181,26 @@ mod tests {
     }
 
     #[test]
+    fn pim_jobs_coalesce_and_reschedule_after_an_earlier_trim() {
+        let mut burst = Burst::default();
+        let t = Instant::now();
+        let finished = || Work { pim_sync_finished: true, ..Work::default() };
+        assert_eq!(burst.record(t, browsing()), Some(t + QUIET));
+        assert_eq!(burst.take_if_idle(t + QUIET), Ok(browsing()));
+        // Calendar/tasks finish after browsing already trimmed. Contacts finish
+        // later, near the cooldown: all must use one timer and a fresh quiet period.
+        assert_eq!(burst.record(t + QUIET * 2, finished()), Some(t + QUIET + COOLDOWN));
+        let contacts = t + COOLDOWN + QUIET / 2;
+        assert_eq!(burst.record(contacts, finished()), None);
+        assert_eq!(burst.take_if_idle(t + QUIET + COOLDOWN), Err(contacts + QUIET));
+        assert_eq!(burst.take_if_idle(contacts + QUIET), Ok(finished()));
+        // A zero-change or failed sync still has response buffers to release.
+        let later = contacts + COOLDOWN * 2;
+        assert_eq!(burst.record(later, finished()), Some(later + QUIET));
+        assert_eq!(burst.take_if_idle(later + QUIET), Ok(finished()));
+    }
+
+    #[test]
     fn browsing_alone_trims_once_after_the_last_preview() {
         let mut burst = Burst::default();
         let t = Instant::now();
@@ -205,4 +239,25 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn closing_composers_shares_browsing_and_download_cooldown() {
+        let mut burst = Burst::default();
+        let t = Instant::now();
+        let closed = || Work { composer_closed: true, ..Work::default() };
+        assert_eq!(burst.record(t, closed()), Some(t + QUIET));
+        // Closing another editor moves the same timer; it does not trim inline.
+        assert_eq!(burst.record(t + QUIET / 2, closed()), None);
+        let later = t + QUIET + QUIET / 2;
+        assert_eq!(burst.take_if_idle(t + QUIET), Err(later));
+        assert_eq!(burst.take_if_idle(later), Ok(closed()));
+        assert_eq!(burst.record(later, browsing()), Some(later + COOLDOWN));
+        assert_eq!(burst.record(later + COOLDOWN - QUIET / 2, closed()), None);
+        assert_eq!(burst.record(later + COOLDOWN, downloads(1, 1)), None);
+        assert_eq!(burst.take_if_idle(later + COOLDOWN), Err(later + COOLDOWN + QUIET));
+        assert_eq!(burst.take_if_idle(later + COOLDOWN + QUIET), Ok(Work {
+            browsed: true, composer_closed: true, ..downloads(1, 1)
+        }));
+    }
+
 }

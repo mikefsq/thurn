@@ -49,11 +49,11 @@ pub(super) async fn google(g: &google::Api, path: &str, since: Option<&str>) -> 
                 q.append_pair("pageToken", t);
             }
         }
-        let page = g
+        let mut page = g
             .request("GET", &format!("{path}?{}", url.query().unwrap()), None, None)
             .await?;
-        if let Some(items) = page.get("items") {
-            rows.extend(items.as_array().context("Invalid Google task page")?.iter().cloned());
+        if page.get("items").is_some() {
+            rows.extend(crate::jmap::collections::take_array(&mut page, "items")?);
         } else {
             ensure!(
                 page["kind"]
@@ -113,7 +113,7 @@ pub(super) async fn graph(g: &Graph, id: &str, cursor: &str) -> Result<(Batch, S
     let mut seen = HashSet::new();
     for _ in 0..5000 {
         ensure!(seen.insert(url.clone()), "Repeated Graph task page");
-        let page = match g.mail_delta_page(&url).await {
+        let mut page = match g.mail_delta_page(&url).await {
             Err(e) if !batch.full && e.downcast_ref::<reqwest::StatusCode>() == Some(&reqwest::StatusCode::GONE) => {
                 batch = Batch {
                     full: true,
@@ -125,7 +125,7 @@ pub(super) async fn graph(g: &Graph, id: &str, cursor: &str) -> Result<(Batch, S
             }
             other => other?,
         };
-        batch.collect(array(&page, "value")?.clone())?;
+        batch.collect(crate::jmap::collections::take_array(&mut page, "value")?)?;
         if let Some(next) = page["@odata.nextLink"].as_str() {
             url = next.into();
         } else {
@@ -168,7 +168,7 @@ pub(super) async fn jmap(j: &CollectionApi, start: &str) -> Result<(Batch, Strin
                 return Ok((batch, next.into()));
             }
             for chunk in ids.into_iter().collect::<Vec<_>>().chunks(j.page().await?) {
-                let got = j.call("Task/get", json!({"ids":chunk})).await?;
+                let mut got = j.call("Task/get", json!({"ids":chunk})).await?;
                 let items = array(&got, "list")?;
                 ensure!(
                     got["state"] == next
@@ -176,7 +176,7 @@ pub(super) async fn jmap(j: &CollectionApi, start: &str) -> Result<(Batch, Strin
                         && chunk.iter().all(|id| items.iter().any(|v| v["id"] == *id)),
                     "Tasks changed during sync"
                 );
-                batch.collect(items.clone())?;
+                batch.collect(crate::jmap::collections::take_array(&mut got, "list")?)?;
             }
             return Ok((batch, next.into()));
         }
@@ -218,13 +218,17 @@ pub(super) fn apply(store: &Store, r: &CalendarRow, key: &str, batch: &Batch, ne
         }
         for (id, item) in &batch.rows {
             if r.details.service == JmapTasks {
-                let lists = item["taskListIds"]
-                    .as_object()
-                    .context("Unsupported JMAP task format")?;
-                ensure!(
-                    !lists.is_empty() && lists.values().all(|v| v == true),
-                    "Invalid task memberships"
-                );
+                let memberships = item["taskListIds"].as_object();
+                let Some(lists) = memberships.filter(|m| !m.is_empty() && m.values().all(|v| v == true)) else {
+                    // An unassignable task must never erase an earlier copy
+                    // or poison a different list in the shared JMAP snapshot.
+                    ensure!(
+                        !memberships.is_some_and(|m| m.contains_key(key))
+                            && s.calendar_matches(r.id, &Lookup::Url(id))?.is_empty(),
+                        "Invalid task memberships"
+                    );
+                    continue;
+                };
                 if !lists.contains_key(key) {
                     removed.insert(id.clone());
                     continue;

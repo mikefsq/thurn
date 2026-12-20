@@ -814,7 +814,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     }
     // Evaluate the outer headers as received.
     {
-        let history = thurn_core::checks::History::from_contacts(&thurn_core::contacts::load(&store, &cfg)?);
+        let history = thurn_core::checks::History::for_store(&store, &cfg)?;
         for f in thurn_core::checks::get(&store, &cfg, &history, id, &raw)?.findings {
             let mark = match f.level {
                 0 => "[ok]  ",

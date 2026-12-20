@@ -247,22 +247,25 @@ impl Client {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    pub(super) async fn events(&self) -> jmap_client::Result<reqwest::Response> {
+    pub(super) async fn events(&self, calendars: bool) -> jmap_client::Result<reqwest::Response> {
         let session = self.current().await?;
         check_access(&session, MAIL, &self.account, "Email/get")?;
-        let url = session
-            .event_source_url()
-            .replace("{types}", "Email,Mailbox")
+        let url = session.event_source_url()
             .replace("{closeafter}", "no")
             .replace("{ping}", &super::PING.to_string());
-        Jmap::handle_error(
-            self.http
-                .get(url)
-                .header(header::ACCEPT, "text/event-stream")
-                .send()
-                .await?,
-        )
-        .await
+        let subscribe = |types| self.http.get(url.replace("{types}", types))
+            .header(header::ACCEPT, "text/event-stream").send();
+        let cap = crate::jmap_calendar::CALENDARS;
+        if calendars && url.contains("{types}") && session.capability(cap).is_some()
+            && session.accounts().any(|id| session.account(id).is_some_and(|a| a.capability(cap).is_some()))
+        {
+            let response = subscribe("Email,Mailbox,Calendar,CalendarEvent").await?;
+            // A server may support calendars without supporting their push types.
+            if !matches!(response.status().as_u16(), 400 | 403 | 422) {
+                return Jmap::handle_error(response).await;
+            }
+        }
+        Jmap::handle_error(subscribe("Email,Mailbox").await?).await
     }
 }
 

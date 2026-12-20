@@ -59,8 +59,8 @@ pub(super) async fn mock_server(
                 let _ = sock.get_mut().write_all(http.as_bytes()).await;
                 continue;
             }
-            if head.starts_with("GET /e ") {
-                let bytes = match answer("EventSource", &Value::Null) {
+            if head.starts_with("GET /e ") || head.starts_with("GET /e?") {
+                let bytes = match answer("EventSource", &json!(head.split_whitespace().nth(1))) {
                     Ok(bytes) => bytes,
                     Err(status) => {
                         let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");

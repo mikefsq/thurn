@@ -64,6 +64,19 @@ pub struct Compose {
     completion: Rc<crate::complete::AddressCompletion>,
 }
 
+impl Drop for Compose {
+    fn drop(&mut self) {
+        let gui = self.gui.clone();
+        // Run after the editor fields and callbacks are dropped. A canceled close,
+        // pending send/undo or other remaining owner must not trigger cleanup yet.
+        glib::idle_add_local_once(move || {
+            if let Some(gui) = gui.upgrade() {
+                gui.engine.composer_closed();
+            }
+        });
+    }
+}
+
 const SECURITY: [&str; 5] = ["Not signed or encrypted", "Signed", "Signed and encrypted", "Encrypted when every recipient has a key", "Encrypted"];
 
 fn list(v: &[Addr]) -> String {
@@ -1698,5 +1711,30 @@ fn undo_staggered_sends() -> anyhow::Result<()> {
         wait(|| sending.state.get() == SendState::Editing);
         held.done();
     }
+    Ok(())
+}
+
+
+#[test]
+#[ignore = "requires isolated GTK and an empty THURN_HOME"]
+fn trim_follows_editor_release_not_close_attempt() -> anyhow::Result<()> {
+    use crate::live::tests::{click_dialog, test_mailboxes, wait};
+    let (_app, g, ..) = test_mailboxes()?;
+    g.open_mailto("mailto:test@example.org");
+    let c = g.send_queue.composers.borrow().last().unwrap().clone();
+    wait(|| !c.pristine.borrow().is_empty());
+    c.subject.set_text("Keep this draft");
+    c.close();
+    click_dialog("Keep Writing");
+    wait(|| c.state.get() == SendState::Editing);
+    assert_eq!(g.engine.closed_composers.get(), 0);
+    c.close();
+    click_dialog("Discard");
+    wait(|| g.send_queue.composers.borrow().is_empty());
+    assert_eq!(g.engine.closed_composers.get(), 0, "a remaining owner still retains editor memory");
+    let editor = Rc::downgrade(&c);
+    drop(c);
+    wait(|| g.engine.closed_composers.get() == 1);
+    assert!(editor.upgrade().is_none());
     Ok(())
 }

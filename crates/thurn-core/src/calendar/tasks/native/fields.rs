@@ -64,7 +64,17 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
             }
             t.set_text("DESCRIPTION", v["body"]["content"].as_str().unwrap_or_default());
             for (name, key) in [("DUE", "dueDateTime"), ("DTSTART", "startDateTime")] {
-                outline::date(&mut t, name, &graph_time(&v[key])?)?;
+                // To Do encodes a calendar deadline as midnight in a
+                // dateTimeTimeZone. Never shift that day into the viewer's zone.
+                let value = match graph_time(&v[key])? {
+                    Some(TaskDate::Time { local, .. })
+                        if name == "DUE" && local.time() == jiff::civil::Time::midnight() =>
+                    {
+                        Some(TaskDate::Day(local.date()))
+                    }
+                    other => other,
+                };
+                outline::date(&mut t, name, &value)?;
             }
             for category in v["categories"]
                 .as_array()
@@ -222,16 +232,24 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
         data["previous"] = json!(p.text().strip_prefix("id:").context("Invalid sibling")?);
         data["parent"] = json!(outline::parent(t));
     }
-    if s == GraphTasks && (changed("RELATED-TO") || changed("X-APPLE-SORT-ORDER")) {
+    let parent_changed = old
+        .into_iter()
+        .flat_map(|o| o.all("RELATED-TO"))
+        .ne(t.all("RELATED-TO"));
+    if s == GraphTasks && (parent_changed || changed("X-THURN-GRAPH-PARENT") || changed("X-APPLE-SORT-ORDER")) {
+        ensure!(
+            outline::invalid_parent(t, true).is_none(),
+            "Resolve the missing parent before reordering"
+        );
         data["tree"] = json!({"parent":outline::parent(t),"order":t.get("X-APPLE-SORT-ORDER").map(Prop::text),
             "key":t.text("X-THURN-GRAPH-KEY"),"uid":t.text("UID")});
-    } else if changed("RELATED-TO") {
+    } else if parent_changed {
         data["parent"] = json!(outline::parent(t));
     }
     if changed("PRIORITY") {
         data["priority"] = json!(t.text("PRIORITY").parse::<u8>()?);
     }
-    if changed("STATUS") && old.is_some() {
+    if changed("STATUS") && (old.is_some() || state(t).0) {
         let done = state(t).0;
         if s == JmapTasks {
             data["progress"] = json!(if done { "completed" } else { "needs-action" });
@@ -279,7 +297,11 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
             continue;
         };
         let (local, tz, day) = match date {
-            TaskDate::Day(d) => (d.at(0, 0, 0, 0), None, true),
+            TaskDate::Day(d) => (
+                d.at(0, 0, 0, 0),
+                (s == GraphTasks && name == "DUE").then(|| "UTC".into()),
+                true,
+            ),
             TaskDate::Time { local, zone } => (local, zone, false),
         };
         let value = local.strftime("%Y-%m-%dT%H:%M:%S").to_string();
@@ -306,6 +328,5 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
             data["timeZone"] = json!(tz);
         }
     }
-    ensure!(data != json!({}), "No task changes");
     Ok(data)
 }

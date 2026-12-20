@@ -47,6 +47,7 @@ mod bulk;
 mod calact;
 mod jobs;
 mod calendar;
+mod tasks;
 mod vcalendar;
 mod vault;
 mod complete;
@@ -278,6 +279,7 @@ fn popup_at(pop: &impl IsA<gtk::Popover>, from: &gtk::Widget, to: &impl IsA<gtk:
 pub(crate) type GuiAction = Box<dyn Fn(&Rc<Gui>)>;
 #[derive(Default)]
 struct Windows {
+    tasks: RefCell<Option<Rc<tasks::TaskWindow>>>,
     settings: RefCell<Option<Rc<settings::Settings>>>,
     calendar: RefCell<Option<Rc<calendar::CalendarWin>>>,
     address_book: RefCell<Option<Rc<addressbook::AddressBook>>>,
@@ -520,7 +522,7 @@ fn registered_actions_match_the_menu_contract() -> anyhow::Result<()> {
         "rule-from-message rules run-rules-folder save-attachments save-messages saved-search-new",
         "scan-account scan-cancel scan-folder scan-message scheduled select-thread send-again set-priority",
         "settings shortcuts sort source stored-files subscriptions sync sync-account sync-folder tag-0 tag-1 tag-2",
-        "tag-3 tag-4 tag-5 tasks threads threads-collapse threads-expand today toggle-flag",
+        "tag-3 tag-4 tag-5 task-from-message tasks threads threads-collapse threads-expand today toggle-flag",
         "toggle-read undo zoom-in zoom-out zoom-reset",
     ].join(" "));
     app.activate_action("main-window", None);
@@ -590,6 +592,7 @@ Organize >
       []
         Use Original Priority | win.set-priority::original
   []
+    Create Task from Message… | clicked.task-from-message
     Create Rule from Message… | clicked.rule-from-message
     Mute Thread | win.mute
     Block Sender… | win.block

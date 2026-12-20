@@ -26,7 +26,7 @@ pub async fn set_task_hierarchy(a: &Account, p: &Paths, c: &Calendar, enabled: b
         s.set_state(&a.name, &key, enabled.then_some("1"))?;
         s.set_calendar_state(c.id, "", "")
     })?;
-    if let Err(err) = sync(a, p, GraphTasks).await {
+    if let Err(err) = refresh(a, p, GraphTasks, &[c]).await {
         store.set_state(&a.name, &key, previous.as_deref())?;
         store.set_calendar_state(c.id, "", "")?;
         return Err(err.context("Could not switch Microsoft To Do hierarchy"));
@@ -130,6 +130,60 @@ pub(super) fn project(v: &Value, t: &mut Component) -> Result<()> {
     Ok(())
 }
 
+async fn parent_key(g: &Graph, p: &Paths, c: &Calendar, uid: &str) -> Result<String> {
+    let store = Store::open_reader(p)?;
+    let obj = store
+        .calendar_matches(c.id, &Lookup::Url(uid))?
+        .pop()
+        .context("Parent removed")?;
+    let t = obj.ical.children_named("VTODO").next().context("Parent missing")?;
+    let saved = t.text("X-THURN-GRAPH-KEY");
+    let key = if saved.is_empty() {
+        ensure!(t.get("X-THURN-READONLY").is_none(), "Parent cannot be edited");
+        // Persist the legacy derived key before publishing any child
+        // reference. This also preserves links made by older clients.
+        let list = c.url.splitn(4, ':').nth(3).context("Missing task list")?;
+        let path = format!("{}{TODO}/{}/tasks/{}", base(), segment(list)?, segment(uid)?);
+        let current = g
+            .call(
+                Operation::Get,
+                &format!("{path}?$expand=extensions($filter=id%20eq%20'{ID}')"),
+                None,
+                None,
+            )
+            .await?
+            .1;
+        ensure!(
+            current["id"] == uid && current["@odata.etag"] == obj.etag,
+            "Parent changed. Sync again."
+        );
+        if let Some(ext) = extension(&current)? {
+            field(ext, "taskKey")?.to_owned()
+        } else {
+            let key = fallback(uid).to_string();
+            let ext = json!({"@odata.type":"microsoft.graph.openTypeExtension","extensionName":NAME,
+                        "version":1,"taskKey":key,"parentKey":"","sortOrder":""});
+            let saved = g
+                .call(
+                    Operation::Post,
+                    &format!("{path}/extensions"),
+                    Some(&ext),
+                    Some(&obj.etag),
+                )
+                .await?
+                .1;
+            ensure!(
+                saved["taskKey"] == key && saved["version"] == 1,
+                "Could not confirm parent identity"
+            );
+            key
+        }
+    } else {
+        saved.parse::<Uuid>()?.to_string()
+    };
+    Ok(key)
+}
+
 pub(super) async fn write(
     g: &Graph,
     p: &Paths,
@@ -156,26 +210,23 @@ pub(super) async fn write(
             field(&tree, "uid")?.parse()?
         };
         let parent = if let Some(uid) = tree["parent"].as_str() {
-            let store = Store::open_reader(p)?;
-            let obj = store
-                .calendar_matches(c.id, &Lookup::Url(uid))?
-                .pop()
-                .context("Parent removed")?;
-            let t = obj.ical.children_named("VTODO").next().context("Parent missing")?;
-            t.text("X-THURN-GRAPH-KEY")
-                .parse()
-                .unwrap_or_else(|_| fallback(uid))
-                .to_string()
+            parent_key(g, p, c, uid).await?
         } else {
             String::new()
         };
         let ext = json!({"@odata.type":"microsoft.graph.openTypeExtension","extensionName":NAME,
             "version":1,"taskKey":key.to_string(),"parentKey":parent,"sortOrder":tree["order"].as_str().unwrap_or_default()});
         if let Some(o) = old {
-            ensure!(
-                data == Some(json!({})),
-                "Change Microsoft task hierarchy separately from other fields"
-            );
+            // An offline rename and a later indent may share one draft.
+            // Chain the two conditional writes using the returned revision.
+            let updated;
+            let revision = if data != Some(json!({})) {
+                updated = g.call(Operation::Patch, url, data.as_ref(), tag).await?.1;
+                ensure!(updated["id"] == o.url, "Microsoft task changed during update");
+                field(&updated, "@odata.etag")?
+            } else {
+                &o.etag
+            };
             let item = g
                 .call(
                     Operation::Get,
@@ -186,7 +237,7 @@ pub(super) async fn write(
                 .await?
                 .1;
             ensure!(
-                item["id"] == o.url && item["@odata.etag"] == o.etag,
+                item["id"] == o.url && item["@odata.etag"] == revision,
                 "Task changed before hierarchy update"
             );
             let t = o.ical.children_named("VTODO").next().context("Task missing")?;
@@ -202,7 +253,7 @@ pub(super) async fn write(
                 ensure!(t.get("X-THURN-GRAPH-KEY").is_none(), "Task hierarchy changed");
                 (Operation::Post, format!("{url}/extensions"))
             };
-            g.call(op, &path, Some(&ext), tag).await?;
+            g.call(op, &path, Some(&ext), Some(revision)).await?;
             return Ok(o.url.clone());
         }
         data.as_mut().unwrap()["extensions"] = json!([ext]);

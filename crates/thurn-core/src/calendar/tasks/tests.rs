@@ -25,6 +25,19 @@ fn object(parts: &str) -> Object {
 }
 
 #[test]
+fn tied_positions_use_the_remote_uid_across_fresh_profiles() {
+    let child = |uid, relation| object(&item(uid, &format!("RELATED-TO{relation}:root\nX-APPLE-SORT-ORDER:-7")));
+    let objects = [child("z", ""), object(&item("root", "")), child("a", ";RELTYPE=PARENT")];
+    for name in ["first", "other", "reinstalled"] {
+        let mut list = dav();
+        list.account = name.into();
+        let rows = tasks(&[list], &objects);
+        assert_eq!(rows.iter().map(|t| (t.binding.uid.as_str(), t.depth)).collect::<Vec<_>>(),
+            [("root", 0), ("a", 1), ("z", 1)]);
+    }
+}
+
+#[test]
 fn identity_scopes_moves_and_mixed_collection_aliases() -> Result<()> {
     let a = dav();
     let mut b = a.clone();
@@ -245,5 +258,58 @@ async fn moving_a_local_tree_keeps_identity_and_rolls_back_collisions()->Result<
     let after=read(b)?;
     assert!(read(a)?.is_empty());
     assert_eq!((after[0].binding.id,after[1].binding.id,after[1].depth),(parent.binding.id,child.binding.id,1));
+    Ok(())
+}
+
+#[test]
+fn broken_links_stay_visible_and_only_cycle_members_are_detached() {
+    let mut objects = [
+        ("leaf", "RELATED-TO:b"), ("b", "RELATED-TO:c"), ("c", "RELATED-TO:a"), ("a", "RELATED-TO:b"),
+        ("self", "RELATED-TO:self"), ("orphan", "RELATED-TO:gone"),
+        ("multiple", "RELATED-TO:a\nRELATED-TO:b"), ("empty", "RELATED-TO:"),
+        ("dup", ""), ("dup", ""), ("ambiguous", "RELATED-TO:dup"),
+    ].map(|(id, fields)| object(&item(id, fields)));
+    for _ in 0..2 {
+        let rows = tasks(&[dav()], &objects);
+        assert_eq!(rows.len(), objects.len());
+        for row in &rows {
+            let id = row.binding.uid.as_str();
+            assert_eq!(row.depth, usize::from(id == "leaf"));
+            assert_eq!(row.hierarchy_issue, match id {
+                "leaf" => None,
+                "self" => Some("Task is its own parent"),
+                "orphan" => Some("Missing parent"),
+                "multiple" => Some("Multiple parents"),
+                "empty" => Some("Empty parent ID"),
+                "dup" => Some("Missing or duplicate task ID"),
+                "ambiguous" => Some("Ambiguous parent ID"),
+                _ => Some("Parent cycle"),
+            });
+            assert_eq!(row.check_change(&dav(), Delete).is_err(), id == "dup");
+        }
+        objects.reverse();
+    }
+}
+
+#[test]
+fn explicit_repair_replaces_only_parent_links_and_can_be_undone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths { data_dir: dir.path().into(), config_file: dir.path().join("config.toml") };
+    let cfg: Config = toml::from_str("")?;
+    let store = Store::open(&paths)?;
+    local_pim::create_calendar(&paths, "Tasks", "")?;
+    let lists = calendars(&store)?;
+    let c = &lists[0];
+    let raw = resource(&item("bad", "RELATED-TO:bad\nRELATED-TO;RELTYPE=PARENT:missing\nRELATED-TO;RELTYPE=SIBLING:other\nX-EXTRA:keep"));
+    store.put_event(c.id, "local:broken", "v1", &raw)?;
+    let row = task_items(&store, &lists)?.remove(0);
+    let edit = TaskEdit { parent: Some(None), ..Default::default() };
+    let receipt = save_tasks(&paths, &cfg, &[TaskAction::Edit(Box::new(row), edit, Workflow::default())])?;
+    let after = task_items(&store, &lists)?.remove(0);
+    assert!(after.task.hierarchy_issue.is_none() && after.task.parent.is_none());
+    let saved = store.events(Some(c.id))?.remove(0).data;
+    assert!(saved.contains("RELATED-TO;RELTYPE=SIBLING:other") && saved.contains("X-EXTRA:keep"));
+    receipt.undo_local(&paths)?;
+    assert_eq!(task_items(&store, &lists)?[0].task.hierarchy_issue, Some("Multiple parents"));
     Ok(())
 }

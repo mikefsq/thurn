@@ -21,6 +21,7 @@ mod interactive;
 pub(crate) use interactive::*;
 
 pub(crate) mod body_batch;
+pub(crate) mod cache;
 pub(crate) mod transfer;
 mod local;
 mod moves;
@@ -59,6 +60,8 @@ pub enum Event {
     Status(String),
     Error(String),
     Folders,
+    /// A JMAP calendar hint. Reconcile with the server before trusting it.
+    Calendar(String),
     Changed(i64),
     /// The body of this message is now available locally.
     Body(i64),
@@ -324,6 +327,23 @@ impl Engine {
         }
     }
 
+    /// Return freed editor/dictionary pages after the shared quiet period.
+    pub fn composer_closed(&self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(activity) = &self.activity {
+            activity.composer_closed();
+        }
+    }
+
+    /// Calendar, contact and task jobs have released their temporary responses,
+    /// including when a sync failed. Return unused pages after the shared quiet period.
+    pub fn pim_sync_finished(&self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(activity) = &self.activity {
+            activity.pim_sync_finished();
+        }
+    }
+
     /// A user request may interrupt backoff. Push, automatic refresh and
     /// post-edit reconciliation share the kick queue but cannot bypass it.
     pub fn check_now(&self, account: Option<&str>, folder: Option<&str>) {
@@ -585,6 +605,7 @@ pub(crate) fn mirror_folders<'a>(
 
 pub(crate) struct RemoteIndex { store: Store, account: String }
 impl RemoteIndex {
+    pub(crate) fn release_idle_memory(&mut self) { self.store.release_idle_memory(); }
     pub(crate) fn new(store: Store, acct: &Account) -> Self { Self { store, account: acct.name.clone() } }
     pub(crate) fn mailbox(&self, folder: &str) -> Result<(i64, String)> {
         self.store

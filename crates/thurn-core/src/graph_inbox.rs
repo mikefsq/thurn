@@ -1139,20 +1139,30 @@ pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: b
             }
         }
         if once { ctx.send(Event::Done(ctx.acct.name.clone())); return; }
-        check = tokio::select! {
-            biased;
-            _ = connection.changed() => {
-                session = None;
-                Check::Discover
+        enum Wait { NetworkChanged, Check(Check), Closed }
+        let wake = sync::cache::wait(async {
+            tokio::select! {
+                biased;
+                _ = connection.changed() => Wait::NetworkChanged,
+                _ = sleep_until(schedule.deadline()) => Wait::Check(schedule.next(Instant::now())),
+                k = kicks.recv() => {
+                    let Some(kick) = k else { return Wait::Closed; };
+                    let mut wake = Wakeups::default();
+                    wake.add(kick);
+                    wake.drain(&mut kicks);
+                    Wait::Check(if wake.check { Check::Discover } else { Check::Local })
+                }
             }
-            _ = sleep_until(schedule.deadline()) => schedule.next(Instant::now()),
-            k = kicks.recv() => {
-                let Some(kick) = k else { return };
-                let mut wake = Wakeups::default();
-                wake.add(kick);
-                wake.drain(&mut kicks);
-                if wake.check { Check::Discover } else { Check::Local }
+        }, || {
+            if let Some(session) = session.as_mut() {
+                session.store.release_idle_memory();
+                session.remote.index.release_idle_memory();
             }
+        }).await;
+        check = match wake {
+            Wait::NetworkChanged => { session = None; Check::Discover }
+            Wait::Check(check) => check,
+            Wait::Closed => return,
         };
     }
 }

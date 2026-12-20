@@ -415,7 +415,7 @@ impl CalendarWin {
         let labels: Vec<_> = accts.iter().map(|key| g.account_label(key)).collect();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let which = gtk::DropDown::from_strings(&refs);
-        let name = gtk::Entry::builder().placeholder_text("Name").build();
+        let name = gtk::Entry::builder().placeholder_text("Name").activates_default(true).build();
         let color = Self::color_button(palette(self.cals.borrow().len()));
         let targets = gtk::Box::new(gtk::Orientation::Vertical, 4);
         let (dlg, ok) = self.dialog(if task { "New Task List" } else { "New Calendar" },

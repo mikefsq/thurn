@@ -161,13 +161,13 @@ pub(crate) fn build(app: &gtk::Application) {
         &section(&[("Archive   (A)", "win.archive"), ("Move To…", "win.move"), ("Copy To…", "win.copy"), ("Move Again", "win.move-again"), ("Delete", "win.delete")]),
     );
     message.append_section(None, &section(&[("Mute Thread   (K)", "win.mute"), ("Block Sender…", "win.block"), ("Add Sender to Address Book", "win.add-sender")]));
-    message.append_section(None, &section(&[("Create Rule from Message…", "win.rule-from-message"), ("Apply Rules", "win.apply-rules")]));
+    message.append_section(None, &section(&[("Create Task from Message…", "win.task-from-message"), ("Create Rule from Message…", "win.rule-from-message"), ("Apply Rules", "win.apply-rules")]));
     bar.append_submenu(Some("_Message"), &message);
 
     bar.append_submenu(
         Some("_Tools"),
         &menu(&[
-            section(&[("Address Book", "win.address-book"), ("Calendar", "win.calendar"), ("Stored Files…", "win.stored-files")]),
+            section(&[("Address Book", "win.address-book"), ("Calendar", "win.calendar"), ("Tasks", "win.tasks"), ("Stored Files…", "win.stored-files")]),
             section(&[("Rules…", "win.rules"), ("Run Rules on Folder", "win.run-rules-folder")]),
             section(&[("OpenPGP and S/MIME Keys…", "win.keys")]),
             section(&[("Activity", "win.activity"), ("Connection Doctor", "win.doctor")]),

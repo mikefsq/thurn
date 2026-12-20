@@ -109,6 +109,17 @@ fn alarms(e: &Component) -> Vec<Trigger> {
     }).collect()
 }
 
+/// Only explicit task alarms. Relative alarms require the named anchor.
+pub(super) fn task_triggers(t: &Component) -> impl Iterator<Item = Timestamp> + '_ {
+    alarms(t).into_iter().filter_map(|alarm| match alarm {
+        Trigger::Absolute(w) => Some(in_tz(w, Tz::LOCAL).instant),
+        Trigger::Relative { offset, from_end } => {
+            let base = when(t.get(if from_end { "DUE" } else { "DTSTART" })?)?;
+            Some(in_tz(base, Tz::LOCAL).checked_add(offset)?.instant)
+        }
+    })
+}
+
 fn is_meeting_link(raw: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(raw) else { return false };
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() { return false; }

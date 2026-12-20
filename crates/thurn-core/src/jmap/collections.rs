@@ -171,19 +171,19 @@ impl CollectionApi {
             }
             last_id = ids.last().and_then(Value::as_str).map(str::to_owned);
             ensure!(ids.len() <= self.page().await?, "JMAP page limit changed during query; retry sync");
-            let page = self
+            let mut page = self
                 .call(&format!("{kind}/get"), json!({"ids":ids}))
                 .await?;
             ensure!(
                 field(&page, "state")? == state,
                 "Collection changed during sync; retry sync"
             );
-            for item in array(&page, "list")? {
+            for item in take_array(&mut page, "list")? {
                 ensure!(
-                    pending.remove(field(item, "id")?),
+                    pending.remove(field(&item, "id")?),
                     "Unexpected object in JMAP response"
                 );
-                objects.push(item.clone());
+                objects.push(item);
             }
             ensure!(
                 pending.is_empty(),
@@ -196,6 +196,13 @@ impl CollectionApi {
 
 pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().with_context(|| format!("Missing JMAP {k}"))
+}
+
+/// Transfer a validated response array without cloning its object bodies.
+pub(crate) fn take_array(v: &mut Value, k: &str) -> Result<Vec<Value>> {
+    let items = v.get_mut(k).and_then(Value::as_array_mut)
+        .with_context(|| format!("Missing {k} array"))?;
+    Ok(std::mem::take(items))
 }
 
 pub(crate) fn array<'a>(v: &'a Value, k: &str) -> Result<&'a Vec<Value>> {

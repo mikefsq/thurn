@@ -27,7 +27,7 @@ fn task_fields(opts:&crate::accounts_ui::Args, store:&Store, cal:&Calendar) -> R
         if key == "-" { return Ok(None); }
         let lists = std::slice::from_ref(cal);
         let mut found = calendar::tasks(lists,&calendar::lookup(store,lists,calendar::Lookup::Tasks)?).into_iter()
-            .filter(|t| t.binding.uid == key || t.summary.eq_ignore_ascii_case(&key) || (t.binding.provider_id.starts_with("pending:") && t.summary.strip_prefix("[pending create] ").is_some_and(|s|s.eq_ignore_ascii_case(&key))));
+            .filter(|t| t.binding.uid == key || t.summary.eq_ignore_ascii_case(&key));
         let first = found.next().context("No such parent in this list")?;
         anyhow::ensure!(found.next().is_none(),"Ambiguous parent. Specify its UID.");
         Ok(Some(first.binding))
@@ -308,7 +308,9 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                 };
                 let id=if opts.has("ids"){format!("{} ",t.binding.id)}else{String::new()};
                 let repeat=t.repeat_rule.as_deref().map(|s|format!(" (repeats {s})")).unwrap_or_default();
-                println!("{id}{}[{}] {}{due}{repeat} [{list}]", "  ".repeat(t.depth.min(32)), if t.cancelled { "cancelled" } else if t.done { "x" } else { " " }, t.summary);
+                let issue = t.hierarchy_issue.map(|s| format!(" ({s})")).unwrap_or_default();
+                let pending = t.pending_action().map(|v| format!("[pending {v}] ")).unwrap_or_default();
+                println!("{id}{}[{}] {pending}{}{due}{repeat}{issue} [{list}]", "  ".repeat(t.depth.min(32)), if t.cancelled { "cancelled" } else if t.done { "x" } else { " " }, t.summary);
             }
             Ok(())
         }

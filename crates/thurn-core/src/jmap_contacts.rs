@@ -77,9 +77,9 @@ async fn sync_with(acct: &Account, paths: &Paths, c: &CollectionApi) -> Result<u
             book_ids.insert(id, local);
         }
         let mut changed = 0;
-        for card in &cards {
-            let id = field(card, "id")?;
-            let etag = revision(card);
+        for card in cards {
+            let id = field(&card, "id")?;
+            let etag = revision(&card);
             let books = card["addressBookIds"]
                 .as_object()
                 .context("Missing contact memberships")?;
@@ -93,7 +93,7 @@ async fn sync_with(acct: &Account, paths: &Paths, c: &CollectionApi) -> Result<u
                     .context("Unknown contact address book; retry sync")?;
                 if missing.get_mut(&local).unwrap().remove(id).as_ref() != Some(&etag) {
                     if data.is_none() {
-                        data = Some(as_vcard(card)?);
+                        data = Some(as_vcard(&card)?);
                     }
                     s.put_card(local, id, &etag, data.as_deref().unwrap())?;
                     changed += 1;

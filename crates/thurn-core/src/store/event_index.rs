@@ -275,6 +275,41 @@ mod tests {
     }
 
     #[test]
+    fn flat_tasks_and_events_remain_editable_after_task_index_migration() -> Result<()> {
+        use calendar::{TaskAction, TaskChange, task_items};
+        let (_tmp, paths, store, _) = profile()?;
+        let cfg = toml::from_str("")?;
+        let cal = store.upsert_calendar(crate::config::LOCAL_PIM, "local:old", "Old", "", false, false)?;
+        store.set_calendar_components(cal, "VEVENT,VTODO")?;
+        let raw = event("meeting", "SUMMARY:Meeting\r\nDTSTART:20270101T100000Z");
+        let flat = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:flat\nSUMMARY:Project: Inbox\nDUE;VALUE=DATE:20270101\nEND:VTODO\nEND:VCALENDAR";
+        store.put_event(cal, "local:event", "before", &raw)?;
+        store.put_event(cal, "local:task", "first", flat)?;
+        store.db.execute_batch("DROP TABLE task_index; DELETE FROM migrations WHERE name='task-index-v1'")?;
+        drop(store);
+        let s = Store::open(&paths)?;
+        let lists = calendar::calendars(&s)?;
+        let before = task_items(&s, &lists)?.remove(0);
+        assert_eq!(before.task.summary, "Project: Inbox");
+        assert!(!before.workflow.project && before.task.parent.is_none());
+        assert_eq!(before.task.deadline, Some(calendar::TaskDate::Day("2027-01-01".parse()?)));
+        let id = before.id();
+        let receipt = calendar::save_tasks(&paths, &cfg, &[TaskAction::Change(Box::new(before), TaskChange::SetDone(true))])?;
+        drop(s);
+        let reopened = Store::open(&paths)?;
+        let rows = task_items(&reopened, &lists)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id(), id);
+        assert!(rows[0].task.done);
+        receipt.undo_local(&paths)?;
+        assert!(!task_items(&reopened, &lists)?[0].task.done);
+        assert_eq!(reopened.calendar_matches(cal, &Lookup::Uid("meeting"))?.len(), 1);
+        let original = reopened.events(Some(cal))?.into_iter().find(|r| r.url == "local:event").unwrap();
+        assert_eq!((original.etag.as_str(), original.data), ("before", raw));
+        Ok(())
+    }
+
+    #[test]
     fn task_migration_and_interrupted_delivery_are_recoverable()->Result<()> {
         let (_tmp,paths,store,cal)=profile()?;
         let data="BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:k\nSUMMARY:old\nRELATED-TO:parent\nDUE;VALUE=DATE:20270101\nEND:VTODO\nEND:VCALENDAR";

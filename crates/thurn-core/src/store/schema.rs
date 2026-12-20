@@ -6,7 +6,7 @@ use super::*;
 /// The first supported database format. Only empty databases start at version zero.
 pub(super) const SCHEMA_VERSION: i64 = 7;
 // Bump for additive changes to the schema or data migrations within this version.
-pub(super) const SCHEMA_REVISION: i64 = 9;
+pub(super) const SCHEMA_REVISION: i64 = 10;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -638,6 +638,7 @@ pub(super) fn update_schema(db: &Connection) -> Result<()> {
     if !has("sent_actions", "recorded")? {
         sent_actions::upgrade_legacy_index(db)?;
     }
+    db.execute_batch(contact_index::SCHEMA)?;
     db.execute_batch(outbox::SCHEMA)?;
     if !has("outbox", "retry_at")? {
         db.execute_batch("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")?;

@@ -136,63 +136,125 @@ impl Api {
     }
 }
 
-pub(in crate::calendar) async fn sync(a: &Account, p: &Paths, s: Service) -> Result<usize> {
+/// A partial sync can still deliver changes for fully refreshed lists.
+/// Targeted refreshes after a write must not depend on an unrelated list.
+async fn refresh(a: &Account, p: &Paths, s: Service, targets: &[&Calendar]) -> Result<()> {
+    sync(a, p, s, targets, &mut HashSet::new()).await.map(drop)
+}
+
+pub(in crate::calendar) async fn sync(
+    a: &Account,
+    p: &Paths,
+    s: Service,
+    targets: &[&Calendar],
+    refreshed: &mut HashSet<i64>,
+) -> Result<usize> {
     let api = Api::connect(a, p, s).await?;
     let store = Store::open(p)?;
     let mut lists = Vec::new();
     let mut keep = vec![];
     let mut seen = HashSet::new();
-    for item in api.lists().await? {
-        let mut list = api.describe(s, &item)?;
+    let mut failure = None;
+    let mut complete = true;
+    let items = api.lists().await?;
+    let duplicates: HashSet<_> = items
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .filter(|id| !seen.insert(*id))
+        .collect();
+    for item in &items {
+        let description = if item["id"].as_str().is_some_and(|id| duplicates.contains(id)) {
+            Err(anyhow::anyhow!("Repeated task list"))
+        } else {
+            api.describe(s, item)
+        };
+        let mut list = match description {
+            Ok(l) => l,
+            Err(e) => {
+                complete = false;
+                if targets.is_empty() || targets.iter().any(|c| api.list(c).ok() == item["id"].as_str()) {
+                    failure.get_or_insert(e);
+                }
+                continue;
+            }
+        };
         if s == GraphTasks {
             list.details.task_extensions = store.state(&a.name, &graph_tree::setting(&list.url))?.is_some();
         }
-        ensure!(seen.insert(list.url.clone()), "Repeated task list");
         let (id, enabled) = store.discover_calendar(&a.name, &list, "")?;
         keep.push(id);
-        if enabled && list.subscribed && list.details.rights.read == Some(true) {
+        if enabled
+            && list.subscribed
+            && list.details.rights.read == Some(true)
+            && (targets.is_empty() || targets.iter().any(|c| c.id == id))
+        {
             let row = store
                 .calendars()?
                 .into_iter()
                 .find(|c| c.id == id)
                 .context("Task list disappeared")?;
-            lists.push((row, field(&item, "id")?.to_owned()));
+            lists.push((row, field(item, "id")?.to_owned()));
         }
+    }
+    // A malformed discovery response is never authority to prune a list.
+    if complete {
+        store.prune_service(&a.name, s, keep)?;
     }
     let mut n = 0;
-    if let Api::Jmap(j) = &api {
-        if !lists.is_empty() {
-            let cursor = &lists[0].0.token;
-            let start = if lists.iter().all(|(r, _)| r.token == *cursor) {
-                cursor
-            } else {
-                ""
-            };
-            let (batch, next) = changes::jmap(j, start).await?;
-            store.transaction(|db| {
-                for (r, key) in &lists {
-                    n += changes::apply(db, r, key, &batch, &next)?;
-                }
-                Ok(())
-            })?;
-        }
+    let shared = if let Api::Jmap(j) = &api
+        && !lists.is_empty()
+    {
+        let cursor = &lists[0].0.token;
+        let start = if lists.iter().all(|(r, _)| r.token == *cursor) {
+            cursor
+        } else {
+            ""
+        };
+        Some(changes::jmap(j, start).await?)
     } else {
-        for (r, key) in lists {
-            let (batch, next) = match &api {
-                Api::Google(g) => changes::google_tasks(g, &key, &r.token).await?,
-                Api::Graph(g) => {
-                    let (mut batch, next) = changes::graph(g, &key, &r.token).await?;
-                    if r.details.task_extensions {
-                        graph_tree::expand(g, &store, &r, &key, &mut batch).await?;
+        None
+    };
+    for (r, key) in lists {
+        let result: Result<usize> = async {
+            let fetched;
+            let (batch, next) = if let Some(page) = &shared {
+                page
+            } else {
+                fetched = match &api {
+                    Api::Google(g) => changes::google_tasks(g, &key, &r.token).await?,
+                    Api::Graph(g) => {
+                        let (mut batch, next) = changes::graph(g, &key, &r.token).await?;
+                        if r.details.task_extensions {
+                            graph_tree::expand(g, &store, &r, &key, &mut batch).await?;
+                        }
+                        (batch, next)
                     }
-                    (batch, next)
-                }
-                _ => unreachable!(),
+                    Api::Jmap(_) => unreachable!(),
+                };
+                &fetched
             };
-            n += changes::apply(&store, &r, &key, &batch, &next)?;
+            // Each list and its cursor commit together. Divergent JMAP cursors
+            // force a fresh account snapshot on the next pass.
+            changes::apply(&store, &r, &key, batch, next)
+        }
+        .await;
+        match result {
+            Ok(count) => {
+                n += count;
+                refreshed.insert(r.id);
+            }
+            Err(e) => {
+                failure.get_or_insert(e.context(format!("Could not sync task list {}", r.name)));
+            }
         }
     }
-    store.prune_service(&a.name, s, keep)?;
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    ensure!(
+        targets.iter().all(|c| refreshed.contains(&c.id)),
+        "Task list unavailable after write"
+    );
     Ok(n)
 }
 
@@ -309,7 +371,7 @@ pub(in crate::calendar) async fn change_list(a: &Account, p: &Paths, c: &Calenda
             jmap_set(j, "TaskList", Some(key), name.map(|n| json!({"name":n})), &state).await?;
         }
     }
-    sync(a, p, c.details.service)
+    refresh(a, p, c.details.service, &[])
         .await
         .context("List changed. Sync again to refresh it.")?;
     Ok(())
@@ -336,6 +398,7 @@ pub(super) async fn write(
     let patch = new
         .map(|r| fields::patch(c.details.service, old.map(|o| &o.ical), r))
         .transpose()?;
+    ensure!(patch.as_ref() != Some(&json!({})), "No task changes");
     let key = match &api {
         Api::Google(g) => {
             let mut path = format!("lists/{part}/tasks{suffix}");
@@ -353,18 +416,26 @@ pub(super) async fn write(
                 }
                 let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
                 if let Some(id) = id {
-                    ensure!(
-                        data.as_ref() == Some(&json!({})),
-                        "Move a Google task separately from editing its fields"
-                    );
-                    let live = g.request("GET", &path, None, None).await?;
-                    ensure!(
-                        live["etag"].as_str() == tag,
-                        "Google task changed. Refresh before moving."
-                    );
-                    g.request("POST", &format!("{path}/move{query}"), None, tag).await?;
+                    let live = if data.as_ref() == Some(&json!({})) {
+                        let live = g.request("GET", &path, None, None).await?;
+                        ensure!(
+                            live["etag"].as_str() == tag,
+                            "Google task changed. Refresh before moving."
+                        );
+                        live
+                    } else {
+                        g.request("PATCH", &path, data, tag).await?
+                    };
+                    ensure!(live["id"] == id, "Google task identity changed");
+                    g.request(
+                        "POST",
+                        &format!("{path}/move{query}"),
+                        None,
+                        Some(field(&live, "etag")?),
+                    )
+                    .await?;
                     Store::open(p)?.task_receipt(op_id, id)?;
-                    sync(a, p, c.details.service)
+                    refresh(a, p, c.details.service, &[c])
                         .await
                         .context("Task moved. Refresh the list.")?;
                     return Ok(id.to_owned());
@@ -419,10 +490,39 @@ pub(super) async fn write(
         }
     };
     Store::open(p)?.task_receipt(op_id, &key)?;
-    sync(a, p, c.details.service)
+    refresh(a, p, c.details.service, &[c])
         .await
         .context("Task changed on the server. Sync again to refresh.")?;
     Ok(key)
+}
+
+pub(super) fn same_fields(s: Service, base: &Component, draft: &Component) -> bool {
+    fields::patch(s, Some(base), draft).is_ok_and(|v| v == json!({}))
+}
+
+/// Compare only the fields in the intended patch. Server-generated times,
+/// extension IDs and reminders can differ from our local VTODO projection.
+pub(super) fn matches_write(c: &Calendar, op: &TaskOperation, draft: &Component, now: &Component) -> Result<bool> {
+    let base = op
+        .original
+        .as_deref()
+        .and_then(ical::parse_for_edit)
+        .context("Missing original task")?;
+    let s = c.details.service;
+    let expected = fields::patch(s, Some(&base), draft)?;
+    let Some(t) = now.children_named("VTODO").next() else {
+        return Ok(false);
+    };
+    if t.text("UID") != op.uid || expected.get("previous").is_some() {
+        return Ok(false);
+    }
+    let Ok(mut actual) = fields::patch(s, Some(&base), now) else {
+        return Ok(false);
+    };
+    if let Some(tree) = actual.get_mut("tree") {
+        tree["key"] = expected["tree"]["key"].clone();
+    }
+    Ok(expected == actual)
 }
 
 async fn google_move(g: &google::Api, list: &str, dest: &str, id: &str, tag: &str) -> Result<String> {
@@ -470,7 +570,7 @@ pub(super) async fn transfer(
         _ => bail!("No safe move operation for this task provider"),
     };
     Store::open(p)?.task_receipt(op, &id)?;
-    sync(a, p, from.details.service)
+    refresh(a, p, from.details.service, &[from, to])
         .await
         .context("Task moved. Sync again to refresh.")?;
     Ok(id)
@@ -479,6 +579,30 @@ pub(super) async fn transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_graph_parent_is_preserved_until_explicit_repair() -> Result<()> {
+        let v = json!({"id":"child","title":"Child","@odata.etag":"v1",
+            "_thurnTree":{"taskKey":"70bf09b6-79ce-46f7-b627-762476278471",
+            "parentKey":"392f8499-fe34-4266-841c-6e37ab2eb9ab","resolved":null,"sortOrder":"12"}});
+        let (_, base) = fields::project(GraphTasks, &v)?;
+        assert_eq!(outline::invalid_parent(&base.children[0], true), Some("Missing parent"));
+        let mut local = base.clone();
+        local.children[0].set_text("SUMMARY", "Edited");
+        assert_eq!(
+            fields::patch(GraphTasks, Some(&base), &local)?,
+            json!({"title":"Edited"})
+        );
+        let mut local = base.clone();
+        local.children[0].set_text("X-APPLE-SORT-ORDER", "5");
+        assert!(fields::patch(GraphTasks, Some(&base), &local).is_err());
+        let mut local = base.clone();
+        local.children[0].remove("X-THURN-GRAPH-PARENT");
+        let patch = fields::patch(GraphTasks, Some(&base), &local)?;
+        assert!(patch["tree"]["parent"].is_null());
+        assert_eq!(patch["tree"]["order"], "12");
+        Ok(())
+    }
 
     #[test]
     fn patch_leaves_provider_fields_untouched() -> Result<()> {
@@ -520,6 +644,54 @@ mod tests {
         let mut edit = root.clone();
         edit.children[0].set_raw("DUE", &[], "20270110T091000");
         assert!(fields::patch(GoogleTasks, Some(&root), &edit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn graph_midnight_deadline_is_a_calendar_day_but_reminders_and_timed_deadlines_are_instants() -> Result<()> {
+        let mut item = json!({"id":"one","title":"Trip","isReminderOn":true,
+            "dueDateTime":{"dateTime":"2027-03-09T00:00:00.0000000","timeZone":"Pacific Standard Time"},
+            "reminderDateTime":{"dateTime":"2027-03-09T00:00:00","timeZone":"UTC"}});
+        let (_, r) = fields::project(GraphTasks, &item)?;
+        let t = &r.children[0];
+        assert_eq!(
+            TaskDate::read(t.get("DUE").unwrap()),
+            Some(TaskDate::Day("2027-03-09".parse()?))
+        );
+        assert_eq!(t.children[0].text("TRIGGER"), "20270309T000000Z");
+        let patch = fields::patch(GraphTasks, None, &r)?;
+        assert_eq!(
+            patch["dueDateTime"],
+            json!({"dateTime":"2027-03-09T00:00:00","timeZone":"UTC"})
+        );
+        item["dueDateTime"]["dateTime"] = json!("2027-03-09T13:30:00");
+        let (_, r) = fields::project(GraphTasks, &item)?;
+        assert!(matches!(
+            TaskDate::read(r.children[0].get("DUE").unwrap()),
+            Some(TaskDate::Time { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn completed_before_first_sync_and_reverted_before_sync() -> Result<()> {
+        let mut root = Component::calendar();
+        let mut t = Component::new("VTODO");
+        t.set_text("UID", "offline");
+        t.set_text("SUMMARY", "New");
+        t.set_text("STATUS", "NEEDS-ACTION");
+        root.children.push(t);
+        let mut draft = root.clone();
+        set_completion(&mut draft.children[0], true)?;
+        for service in [GraphTasks, GoogleTasks, JmapTasks] {
+            let data = fields::patch(service, None, &draft)?;
+            assert_eq!(data[if service == JmapTasks { "progress" } else { "status" }], "completed");
+            assert!(!same_fields(service, &root, &draft));
+        }
+        set_completion(&mut draft.children[0], false)?;
+        for service in [GraphTasks, GoogleTasks, JmapTasks] {
+            assert!(same_fields(service, &root, &draft));
+        }
         Ok(())
     }
 
@@ -627,6 +799,56 @@ mod tests {
             let mut next = r.clone();
             next.children[0].set_text("SUMMARY", "Only title");
             assert_eq!(fields::patch(service, Some(&r), &next)?, json!({"title":"Only title"}));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn google_fresh_and_incremental_profiles_agree_on_hierarchy() -> Result<()> {
+        let api = Api::Google(google::Api::connect("http://127.0.0.1:1/", "fixture".into())?);
+        let list = api.describe(GoogleTasks, &json!({"id":"list","title":"Tasks"}))?;
+        let child = json!({"id":"child","title":"Child","parent":"root","position":"0002","etag":"v1"});
+        let first = json!({"id":"other","title":"Other","parent":"root","position":"0001","etag":"v1"});
+        let root = json!({"id":"root","title":"Project","etag":"v1"});
+        for incremental in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let paths = Paths {
+                data_dir: dir.path().into(),
+                config_file: dir.path().join("config.toml"),
+            };
+            let s = Store::open(&paths)?;
+            s.discover_calendar("test", &list, "")?;
+            let lists = calendars(&s)?;
+            let apply = |items: &[&Value], full, cursor| -> Result<()> {
+                let batch = changes::Batch {
+                    full,
+                    rows: items
+                        .iter()
+                        .map(|v| (v["id"].as_str().unwrap().into(), (*v).clone()))
+                        .collect(),
+                    ..Default::default()
+                };
+                changes::apply(&s, &s.calendars()?.remove(0), "list", &batch, cursor)?;
+                Ok(())
+            };
+            if incremental {
+                apply(&[&child], true, "first")?;
+                assert_eq!(task_items(&s, &lists)?[0].task.hierarchy_issue, Some("Missing parent"));
+                apply(&[&first, &root], false, "second")?;
+            } else {
+                apply(&[&root, &child, &first], true, "second")?;
+            }
+            let rows = task_items(&Store::open_reader(&paths)?, &lists)?;
+            assert!(
+                rows.iter()
+                    .all(|r| r.task.hierarchy_issue.is_none() && !r.workflow.project)
+            );
+            assert_eq!(
+                rows.iter()
+                    .map(|r| (r.task.summary.as_str(), r.task.depth))
+                    .collect::<Vec<_>>(),
+                [("Project", 0), ("Other", 1), ("Child", 1)]
+            );
         }
         Ok(())
     }

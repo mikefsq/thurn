@@ -164,6 +164,7 @@ impl Report {
 /// Local message history used to evaluate senders.
 #[derive(Default)]
 pub struct History {
+    indexed: bool,
     /// Known recipient addresses grouped by lowercase display name.
     pub names: HashMap<String, Vec<String>>,
     /// Sites (example.com) you correspond with.
@@ -173,6 +174,14 @@ pub struct History {
 }
 
 impl History {
+    /// Resolve only the relationships needed by each message from SQLite.
+    pub fn database() -> Self { Self { indexed: true, ..Self::default() } }
+
+    pub fn for_store(store: &crate::store::Store, cfg: &crate::config::Config) -> anyhow::Result<Self> {
+        store.refresh_contacts(cfg, false)?;
+        Ok(Self::database())
+    }
+
     pub fn from_contacts(contacts: &[crate::contacts::Contact]) -> Self {
         let mut h = History::default();
         for c in contacts {
@@ -233,7 +242,7 @@ fn label(site: &str) -> &str {
 }
 
 /// Letters that look alike, folded together (rn→m, 0→o, Cyrillic а→a…).
-fn skeleton(s: &str) -> String {
+pub(crate) fn skeleton(s: &str) -> String {
     let mut out = String::new();
     for c in s.to_lowercase().chars() {
         out.push(match c {
@@ -858,6 +867,15 @@ pub fn evaluate_parsed(store: &crate::store::Store, cfg: &crate::config::Config,
         },
         None => Seen::default(),
     };
+    let relevant;
+    let history = if history.indexed {
+        if !store.contact_index_ready()? { store.refresh_contacts(cfg, false)?; }
+        let sender = msg.and_then(|m| m.header("From")).and_then(addr_of);
+        let reply = msg.and_then(|m| m.header("Reply-To")).and_then(addr_of);
+        relevant = store.sender_history(sender.as_ref().and_then(|(n,_)| n.as_deref()),
+            sender.as_ref().map_or("", |(_,a)| a.as_str()), reply.as_ref().map(|(_,a)| a.as_str()))?;
+        &relevant
+    } else { history };
     let mut report = msg.map(|msg| check_parsed(msg, &trust, history, seen)).unwrap_or_default();
     for f in crate::filters::findings(store, id, cfg.filters.virus, msg)? {
         report.level = report.level.max(f.level);

@@ -148,7 +148,12 @@ pub async fn create_collection(acct: &Account, paths: &Paths, kind: CollectionKi
         url
     };
     if backend != Backend::Local {
-        sync(acct, paths).await.context("Created on server. Refresh failed. Retry to refresh this collection.")?;
+        let refresh = if tasks == Some(Service::CalDav) {
+            discovery::discover_created_list(acct, paths, &store, &url).await
+        } else {
+            sync(acct, paths).await.map(drop)
+        };
+        refresh.context("Created on server. Refresh failed. Retry to refresh this collection.")?;
     }
     let c = calendars(&store)?.into_iter().find(|c| c.account == acct.name && (c.url.trim_end_matches('/') == url.trim_end_matches('/')
         || (google_dav(acct) && google::id(&url).is_ok_and(|key| google::id(&c.url).ok() == Some(key)))))

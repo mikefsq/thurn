@@ -25,9 +25,9 @@ pub fn demo(gui: &Rc<Gui>, dir: std::path::PathBuf) {
             snapshot(&c.window, &d.join("compose-1-reply.png"));
             c.cc.grab_focus();
             c.cc.set_text("ali");
-            let n = g.contacts.get().map(|v| v.len());
-            let m: Vec<String> = g.contacts.get().map(|v| thurn_core::contacts::complete(&v, "ali", 8).iter().map(|x| x.email.clone()).collect()).unwrap_or_default();
-            eprintln!("demo: contacts {n:?}, 'ali' -> {m:?}, suggestions shown {}", c.completion.is_visible());
+            let ready = g.contacts.ready();
+            let m: Vec<String> = g.contacts.query("ali", 8).unwrap_or_default().into_iter().map(|x| x.email).collect();
+            eprintln!("demo: contacts ready={ready}, 'ali' -> {m:?}, suggestions shown {}", c.completion.is_visible());
         })),
         (900, Box::new(|g, d| {
             let c = g.send_queue.composers.borrow().last().cloned().unwrap();

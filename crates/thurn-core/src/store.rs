@@ -81,8 +81,8 @@ mod test_util;
 
 mod remote_folders;
 mod imap_ids;
-mod history;
-pub(crate) use history::MailHistory;
+mod contact_index;
+mod cache;
 
 use crate::Paths;
 use crate::compose::{DraftSchedule, Priority, draft_schedule};
@@ -412,6 +412,9 @@ impl Store {
         self.db.progress_handler(2048, Some(move || cancelled.load(std::sync::atomic::Ordering::Relaxed)))?;
         Ok(())
     }
+
+    #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn memory_test_connection(&self) -> &Connection { &self.db }
 
     pub fn open(paths: &Paths) -> Result<Self> {
         Self::open_index(paths, true)
@@ -1568,6 +1571,10 @@ impl Store {
             for row in stmt.query_map([account], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?)))? {
                 let (url, visible) = row?;
                 if account != crate::config::LOCAL_PIM && account != crate::calendar::SUBSCRIPTIONS {
+                    // A background sync can discover a successful create after
+                    // its own refresh failed. Don't reuse that URL after removal.
+                    s.db.execute("DELETE FROM account_state WHERE account=?1 AND key GLOB 'calendar.created.*'
+                        AND rtrim(value,'/')=rtrim(?2,'/')", params![account, url])?;
                     s.set_state(account, &Self::collection_key(&url, "since"), Some("inactive"))?;
                     s.set_state(account, &Self::collection_key(&url, "hidden"), (!visible).then_some("1"))?;
                 }

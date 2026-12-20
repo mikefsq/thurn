@@ -38,7 +38,14 @@ impl Graph {
     }
 
     pub async fn list(&self, folder: &str) -> Result<Vec<Stored>> {
-        Ok(self.pages(format!("{folder}?$top=500&$select={SELECT}")).await?.iter().filter_map(stored).collect())
+        let mut contacts = Vec::new();
+        // Keep only the vCard projection between pages. Return it only after
+        // the whole listing succeeds, so a partial fetch cannot prune contacts.
+        self.visit_pages(format!("{folder}?$top=500&$select={SELECT}"), |items| {
+            contacts.extend(items.into_iter().filter_map(|item| stored(&item)));
+            Ok(false)
+        }).await?;
+        Ok(contacts)
     }
 
     pub async fn create(&self, folder: &str, card: &Card) -> Result<Stored> {

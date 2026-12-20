@@ -8,6 +8,7 @@ use super::*;
 pub(super) enum Action {
     Mail,
     Calendar,
+    Tasks,
     Contacts,
     Compose,
     Event,
@@ -25,6 +26,7 @@ impl Action {
         }
         Some(match arg {
             "--mail" => Self::Mail,
+            "--tasks" => Self::Tasks,
             "--calendar" => Self::Calendar,
             "--contacts" => Self::Contacts,
             "--compose" => Self::Compose,
@@ -80,6 +82,7 @@ impl Gui {
     pub(super) fn launch(self: &Rc<Self>, action: Action) {
         match action {
             Action::Mail => self.window.present(),
+            Action::Tasks => { self.tasks_window(); }
             Action::Calendar => {
                 self.calendar_window();
             }
@@ -198,6 +201,7 @@ impl Gui {
             );
             return;
         }
+        if let Some(tasks) = self.windows.tasks.borrow().clone() && tasks.prevent_quit() { return; }
         let calendar = self.windows.calendar.borrow().clone();
         if let Some(calendar) = calendar.filter(|c| c.has_event_edits()) {
             calendar.window.present();

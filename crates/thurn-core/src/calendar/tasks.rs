@@ -10,6 +10,8 @@ pub use queue::*;
 mod outline;
 pub use outline::*;
 mod identity;
+mod workspace;
+pub use workspace::*;
 pub use identity::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +104,7 @@ pub struct Task {
     pub priority: u8,
     pub depth: usize,
     pub parent: Option<String>,
+    pub hierarchy_issue: Option<&'static str>,
     pub order: Option<i64>,
     position:String,
     pub categories: Vec<String>,
@@ -147,20 +150,51 @@ impl Task {
 
     pub fn due_has_time(&self) -> bool { matches!(self.deadline, Some(TaskDate::Time { .. })) }
 
+    pub fn can_edit_series(&self, cal:&Calendar) -> bool {
+        cal.details.service == Service::GraphTasks && self.repeat_rule.is_some()
+            && self.blocked == Some("Edit this task in its native app.")
+            && self.for_edit(cal, Some(&TaskEdit { repeat: Some("none".into()), ..Default::default() }))
+                .is_ok_and(|task| task.check_change(cal, TaskChange::SetDone(self.done)).is_ok())
+    }
+
+    // Only an explicit whole-series rule change may lift the Graph guard.
+    // Completion, deletion and ordinary edits remain protected.
+    fn for_edit(&self, cal:&Calendar, edit:Option<&TaskEdit>) -> Result<std::borrow::Cow<'_, Self>> {
+        if cal.details.service==Service::GraphTasks && self.repeat_rule.is_some()
+            && let Some(fields)=edit && fields.repeat.is_some() {
+            ensure!(*fields==TaskEdit { repeat: fields.repeat.clone(), ..Default::default() }
+                && self.blocked==Some("Edit this task in its native app."), "Change the series rule separately");
+            let mut series=self.clone();
+            series.blocked=None;
+            Ok(std::borrow::Cow::Owned(series))
+        } else { Ok(std::borrow::Cow::Borrowed(self)) }
+    }
+
+    pub fn pending_action(&self) -> Option<&str> {
+        self.binding.provider_id.strip_prefix("pending:")?;
+        self.revision.strip_prefix("pending:")?.split_once(':').map(|p|p.0)
+    }
+
+    pub fn check_edit(&self, cal: &Calendar) -> Result<()> {
+        self.check_access(cal, false)
+    }
+
     pub fn check_change(&self, cal: &Calendar, change: TaskChange) -> Result<()> {
+        self.check_access(cal, change == TaskChange::Delete)?;
+        ensure!(change == TaskChange::Delete || !self.cancelled, CANCELLED);
+        Ok(())
+    }
+
+    fn check_access(&self, cal: &Calendar, deleting: bool) -> Result<()> {
         ensure!(cal.id == self.calendar && cal.task_list_id() == self.binding.list, "Task list changed");
         ensure!(cal.has_tasks(), "This list does not support task edits");
         if let Some(reason) = self.blocked { bail!(reason); }
         ensure!(!self.revision.trim().is_empty() && self.revision.trim() != "*", "Missing task revision. Sync the list before editing.");
-        match change {
-            TaskChange::SetDone(_) => {
-                ensure!(!self.cancelled, CANCELLED);
-                ensure!(cal.allowed(cal.details.rights.edit), "You cannot edit tasks in this list.");
-            }
-            TaskChange::Delete => {
-                ensure!(cal.allowed(cal.details.rights.remove), "You cannot remove tasks from this list.");
-                ensure!(!self.shared_resource || cal.allowed(cal.details.rights.edit), "Removing one task from this resource also requires edit access.");
-            }
+        if deleting {
+            ensure!(cal.allowed(cal.details.rights.remove), "You cannot remove tasks from this list.");
+            ensure!(!self.shared_resource || cal.allowed(cal.details.rights.edit), "Removing one task from this resource also requires edit access.");
+        } else {
+            ensure!(cal.allowed(cal.details.rights.edit), "You cannot edit tasks in this list.");
         }
         Ok(())
     }
@@ -173,11 +207,11 @@ pub enum TaskChange { SetDone(bool), Delete }
 /// across the whole list, including detached exceptions in separate resources.
 pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
     use std::collections::HashMap;
-    let lists: HashMap<_, _> = calendars.iter().filter(|c|c.has_tasks()).map(|c| (c.id, c.task_list_id())).collect();
+    let lists: HashMap<_, _> = calendars.iter().filter(|c|c.has_tasks()).map(|c| (c.id, (c.task_list_id(), c.details.service == Service::GraphTasks))).collect();
     let mut out = Vec::new();
     let mut seen = HashMap::new();
     for o in objects {
-        let Some(&list) = lists.get(&o.calendar) else { continue };
+        let Some(&(list, graph)) = lists.get(&o.calendar) else { continue };
         let shared_resource = o.ical.children.iter().filter(|c| c.name != "VTIMEZONE").count() > 1;
         for t in o.ical.children_named("VTODO") {
             let binding = TaskBinding::in_object(list, o, t);
@@ -191,19 +225,19 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
                 description: t.text("DESCRIPTION"),
                 start: t.get("DTSTART").and_then(TaskDate::read),
                 planned: t.get("X-THURN-PLANNED-V1").and_then(TaskDate::read).and_then(|d| if let TaskDate::Day(day) = d { Some(day) } else { None }),
-                depth: 0, parent: outline::parent(t),
+                depth: 0, parent: outline::parent(t), hierarchy_issue: outline::invalid_parent(t, graph),
                 position:t.text("X-THURN-POSITION"),
                 order: t.text("X-APPLE-SORT-ORDER").parse().ok(),
                 categories: t.all("CATEGORIES").map(Prop::text).collect(),
                 alarms: t.children_named("VALARM").cloned().collect(),
                 repeat_rule:t.get("RRULE").map(|p|p.value.clone()).or_else(||{
-                    if calendars.iter().any(|c|c.id==o.calendar && c.details.service==Service::GraphTasks){
+                    if graph {
                         t.get("X-THURN-GRAPH-REPEAT").and_then(|p|serde_json::from_str(&p.text()).ok()).as_ref().and_then(crate::graph_calendar::rrule_of)
                     }else{None}
                 }),
                 deadline: t.get("DUE").and_then(TaskDate::read),
                 done, cancelled, shared_resource,
-                blocked: o.url.starts_with("pending:").then_some("Pending change. Review it with calendar task-queue.").or_else(|| (t.all("UID").count() != 1).then_some(AMBIGUOUS))
+                blocked: (o.url.starts_with("pending:") && o.etag.is_empty()).then_some("Pending change. Review it with calendar task-queue.").or_else(|| (t.all("UID").count() != 1).then_some(AMBIGUOUS))
                     .or_else(|| t.get("X-THURN-READONLY").map(|_| "Edit this task in its native app.")),
                 priority: t.text("PRIORITY").parse().unwrap_or(0),
             });
@@ -228,27 +262,31 @@ pub async fn add_task(acct:&Account, paths:&Paths, cal:&Calendar, edit:&TaskEdit
 }
 
 pub async fn create_or_queue(acct:&Account,paths:&Paths,cal:&Calendar,edit:&TaskEdit,offline:bool)->Result<String>{
-    ensure!(edit.title.is_some(),"Enter a task title");
     let provider = cal.task_writer(acct)?;
     cal.require_add(true)?;
     let current = calendars(&Store::open_reader(paths)?)?.into_iter()
         .find(|c| c.id == cal.id && c.task_list_id() == cal.task_list_id()).context("Task list changed")?;
     current.require_add(true)?;
     let cal = &current;
+    let (uid,root) = new_task_resource(&Store::open_reader(paths)?,cal,edit)?;
+    match provider {
+        TaskProvider::Local => local_pim::save_event(paths, cal, None, &root),
+        _ => queue::submit(acct,paths,cal,&uid,None,Some(&root),offline).await,
+    }
+}
+
+fn new_task_resource(store:&Store, cal:&Calendar,edit:&TaskEdit)->Result<(String,Component)>{
+    ensure!(edit.title.is_some(),"Enter a task title");
     let uid = crate::ids::new_uid();
     let mut t = Component::new("VTODO");
     t.set_text("UID", &uid);
-    edit.apply(&Store::open_reader(paths)?,cal,&mut t)?;
+    edit.apply(store,cal,&mut t)?;
     t.set_raw("DTSTAMP", &[], &stamp_now());
     t.set_raw("CREATED", &[], &stamp_now());
     t.set_raw("STATUS", &[], "NEEDS-ACTION");
     let mut root = Component::calendar();
     root.children.push(t);
-    match provider {
-
-        TaskProvider::Local => local_pim::save_event(paths, cal, None, &root),
-        _ => queue::submit(acct,paths,cal,&uid,None,Some(&root),offline).await,
-    }
+    Ok((uid,root))
 }
 
 fn set_completion(t: &mut Component, done: bool) -> Result<()> {
@@ -279,7 +317,7 @@ fn set_completion(t: &mut Component, done: bool) -> Result<()> {
 
 /// A missing replacement means the selected task was the last item.
 fn checked_root(cal: &Calendar, o: &Object, task: &Task, change: TaskChange) -> Result<Component> {
-    task.check_change(cal, change)?;
+    task.check_access(cal, change == TaskChange::Delete)?;
     let root = o.ical.clone();
     let mut matches = root.children.iter().enumerate()
         .filter(|(_, c)| c.name == "VTODO" && c.all("UID").any(|u| u.text() == task.binding.uid));
@@ -320,27 +358,15 @@ pub async fn edit_task(acct:&Account,paths:&Paths,cal:&Calendar,task:&Task,edit:
 }
 
 pub async fn update_task(acct:&Account, paths:&Paths, cal:&Calendar, task:&Task, change:TaskChange, edit:Option<&TaskEdit>,offline:bool) -> Result<()> {
-    // Only an explicit whole-series rule change may lift the Graph
-    // recurrence guard. A checkbox or an ordinary edit cannot do so.
-    let mut series;
-    let task=if cal.details.service==Service::GraphTasks && task.repeat_rule.is_some()
-        && let Some(fields)=edit && fields.repeat.is_some(){
-        ensure!(fields.title.is_none() && fields.notes.is_none() && fields.categories.is_none() && fields.reminder.is_none()
-            && fields.start.is_none() && fields.deadline.is_none() && fields.priority.is_none() && fields.planned.is_none()
-            && fields.order.is_none() && fields.parent.is_none() && task.blocked==Some("Edit this task in its native app."),
-            "Change the series rule separately");
-        series=task.clone();
-        series.blocked=None;
-        &series
-    }else{task};
-    task.check_change(cal, change)?;
+    let checked = task.for_edit(cal, edit)?;
+    let task = checked.as_ref();
+    if edit.is_some() { task.check_edit(cal)?; } else { task.check_change(cal, change)?; }
     let provider = cal.task_writer(acct)?;
     let (current, o) = {
         let store = Store::open_reader(paths)?;
         let current = calendars(&store)?.into_iter().find(|c| c.id == cal.id).context("Task list was removed")?;
         ensure!(current.task_writer(acct)? == provider, "Task service changed");
-        let mut o = store.task_source(current.id, &task.binding.provider_id, &task.revision, &task.binding.uid)?;
-        store.bind_tasks(&current,std::slice::from_mut(&mut o))?;
+        let o = store.editable_task(&current, task)?;
         (current, o)
     };
     let root = if let Some(edit) = edit {
@@ -350,8 +376,16 @@ pub async fn update_task(acct:&Account, paths:&Paths, cal:&Calendar, task:&Task,
         Some(root)
     } else { replacement(&current, &o, task, change)? };
     match (provider, root) {
-        (TaskProvider::Local, Some(root)) => local_pim::save_event(paths, &current, Some(&o), &root).map(drop),
-        (TaskProvider::Local, None) => local_pim::delete_event(paths, &current, &o),
+        (TaskProvider::Local, root) => local_pim::write(paths, |s| {
+            if edit.is_none() && change == TaskChange::Delete {
+                ensure!(!s.has_task_children(current.id, &task.binding.uid)?,
+                    "This task has children. Move or delete them first.");
+            }
+            match root {
+                Some(r) => local_pim::put(s, &current, Some(&o), &r).map(drop),
+                None => local_pim::remove(s, &current, &o),
+            }
+        }),
         (_,root) => queue::submit(acct,paths,&current,&task.binding.uid,Some(&o),root.as_ref(),offline).await.map(drop),
     }
 }
@@ -361,9 +395,12 @@ pub async fn update_task(acct:&Account, paths:&Paths, cal:&Calendar, task:&Task,
 /// The source subtree and destination are checked in the same transaction.
 /// Never split a resource containing other objects just to perform a move.
 pub fn move_local_tasks(paths:&Paths,from:&Calendar,to:&Calendar,root:&Task)->Result<()>{
+    local_pim::write(paths,|s|move_local_tree(s,from,to,root,&mut TaskReceipt::default()))
+}
+
+fn move_local_tree(store:&Store,from:&Calendar,to:&Calendar,root:&Task,receipt:&mut TaskReceipt)->Result<()>{
     ensure!(from.is_local() && to.is_local() && from.id!=to.id,"Choose two distinct local lists");
     to.require_add(true)?;
-    let store=Store::open(paths)?;
     store.transaction(|s|{
         let current=calendars(s)?;
         for c in [from,to] {
@@ -379,12 +416,17 @@ pub fn move_local_tasks(paths:&Paths,from:&Calendar,to:&Calendar,root:&Task)->Re
             t.check_change(from,TaskChange::Delete)?;
             ensure!(!t.shared_resource,"Cannot move a task sharing a resource");
             let mut o=s.task_source(from.id,&t.binding.provider_id,&t.revision,&t.binding.uid)?;
+            let before=o.clone();
             if i==0 && t.parent.is_some(){
                 let item=o.ical.children.iter_mut().find(|c|c.name=="VTODO").context("Missing task")?;
                 TaskEdit{parent:Some(None),..Default::default()}.apply(s,from,item)?;
             }
             ensure!(moved.insert(&t.binding.uid),"Repeated task in tree");
             s.move_task_row(to.id,&o,&t.binding)?;
+            let url=format!("local-task:{}",t.binding.id);
+            let after=local_pim::revision(s,to,&url)?.context("Missing moved task")?;
+            receipt.local.push((from.clone(),before.url.clone(),Some(before),None));
+            receipt.local.push((to.clone(),url,None,Some(after)));
         }
         Ok(())
     })

@@ -295,6 +295,7 @@ impl CalendarWin {
     pub(crate) fn reload(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
         let cfg = g.cfg();
+        g.refresh_tasks();
         let cals = cal::visible_calendars(&g.store, &cfg).unwrap_or_default();
         if self.editor.is_visible() && !self.has_event_edits() && let Some(picker) = { let p = self.editor_calendars.borrow(); p.clone() } {
             if picker.original.is_some_and(|id| !cals.iter().any(|c| c.id == id)) {

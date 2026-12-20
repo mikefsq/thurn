@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use thurn_dav::ical::Component;
 
-const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
+pub(crate) const CALENDARS: &str = "urn:ietf:params:jmap:calendars";
 const STATE: &str = "jmap.calendar.snapshot";
 // Bump when the same JSCalendar object produces a different local VCALENDAR.
 const PROJECTION_VERSION: u32 = 1;
@@ -293,18 +293,18 @@ async fn fetch_events(
     while !pending.is_empty() {
         let chunk = &pending[..pending.len().min(api.page().await?)];
         pending = &pending[chunk.len()..];
-        let page = api.call("CalendarEvent/get", json!({"ids": chunk})).await?;
+        let mut page = api.call("CalendarEvent/get", json!({"ids": chunk})).await?;
         ensure!(
             field(&page, "state")? == current,
             "Calendar events changed during sync; retry"
         );
         let mut expected: HashSet<&str> = chunk.iter().map(String::as_str).collect();
-        for event in array(&page, "list")? {
+        for event in crate::jmap::collections::take_array(&mut page, "list")? {
             ensure!(
-                expected.remove(field(event, "id")?),
+                expected.remove(field(&event, "id")?),
                 "Unexpected event in CalendarEvent/get"
             );
-            updates.events.push(event.clone());
+            updates.events.push(event);
         }
         ensure!(expected.is_empty(), "Incomplete CalendarEvent/get; retry");
     }
@@ -398,6 +398,17 @@ fn retain_calendars(store: &Store, account: &str, scope: &Scope, mut keep: Vec<i
 }
 
 async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usize> {
+    // The GUI and CLI can refresh the same owner concurrently. Re-fetch only
+    // that owner's reads if another writer committed a different snapshot.
+    for _ in 0..3 {
+        if let Some(changed) = sync_scope_once(acct, store, scope).await? {
+            return Ok(changed);
+        }
+    }
+    anyhow::bail!("Concurrent calendar sync; retry")
+}
+
+async fn sync_scope_once(acct: &Account, store: &Store, scope: &Scope) -> Result<Option<usize>> {
     let api = &scope.api;
     let prefix = scope.prefix();
     let state_key = scope.state_key();
@@ -417,7 +428,9 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
     if !list.iter().any(|c| readable(c) && c["isSubscribed"] != false
         && !paused.contains(&format!("{prefix}{}", c["id"].as_str().unwrap_or_default()))) {
         return store.transaction(|s| {
-            ensure!(s.state(&acct.name, &state_key)? == previous, "Concurrent calendar sync; retry");
+            if s.state(&acct.name, &state_key)? != previous {
+                return Ok(None);
+            }
             let mut keep = Vec::new();
             for cal in list {
                 let (id, _) = s.discover_calendar(&acct.name, &available(scope, cal)?, cal["color"].as_str().unwrap_or(""))?;
@@ -425,7 +438,7 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
             }
             retain_calendars(s, &acct.name, scope, keep)?;
             s.set_state(&acct.name, &state_key, None)?;
-            Ok(0)
+            Ok(Some(0))
         });
     }
     let head = match head {
@@ -434,8 +447,9 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
     };
     let state = field(&head, "state")?;
     // Some servers update membership or privileges without advancing the calendar state.
-    let mut visibility: Vec<_> = list.iter().map(|c| (&c["id"], &c["isSubscribed"], &c["myRights"])).collect();
-    visibility.sort_by_key(|row| row.0.as_str());
+    let mut sorted: Vec<_> = list.iter().collect();
+    sorted.sort_by_key(|c| c["id"].as_str());
+    let visibility: Vec<_> = sorted.iter().map(|c| (&c["id"], &c["isSubscribed"], &c["myRights"])).collect();
     let access = crate::store::digest(&serde_json::to_vec(&visibility)?);
     let stamp = json!([
         api.account,
@@ -444,11 +458,15 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
         api.read_only(),
         PROJECTION_VERSION,
         scope.owner, scope.shared, api.client.calendar_account(&api.account), access,
-        list.iter().map(|c| &c["isVisible"]).collect::<Vec<_>>()
+        sorted.iter().map(|c| (&c["isVisible"], &c["calDavUrl"])).collect::<Vec<_>>()
     ])
     .to_string();
-    if previous.as_ref() == Some(&stamp) {
-        return Ok(0);
+    let current = store.state(&acct.name, &state_key)?;
+    if current.as_ref() == Some(&stamp) {
+        return Ok(Some(0));
+    }
+    if current != previous {
+        return Ok(None);
     }
 
     // Earlier snapshots have just the three state tokens and optionally the read-only flag.
@@ -493,10 +511,10 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
     };
 
     store.transaction(|s| {
-        ensure!(
-            s.state(&acct.name, &state_key)? == previous,
-            "Concurrent calendar sync; retry"
-        );
+        let current = s.state(&acct.name, &state_key)?;
+        if current != previous {
+            return Ok((current.as_ref() == Some(&stamp)).then_some(0));
+        }
         let mut locals = HashMap::new();
         let mut paused = Vec::new();
         let mut missing = HashMap::new();
@@ -517,14 +535,14 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
                 missing.insert(id, s.dav_etags(thurn_dav::Kind::Calendars, id)?);
             }
         }
-        for event in &updates.events {
-            let key = field(event, "id")?;
+        for event in updates.events.drain(..) {
+            let key = field(&event, "id")?;
             let memberships = event["calendarIds"]
                 .as_object()
                 .context("Missing calendar memberships")?;
             let mut ical = None;
             let raw = event.to_string();
-            let etag = revision(event);
+            let etag = revision(&event);
             for (cal, member) in memberships {
                 ensure!(member == &Value::Bool(true), "Invalid calendar membership");
                 if unsubscribed.contains(cal.as_str()) {
@@ -538,7 +556,7 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
                 }
                 if ical.is_none() {
                     ical = Some(
-                        as_ical(event)
+                        as_ical(&event)
                             .with_context(|| format!("Converting calendar event {key}"))?,
                     );
                 }
@@ -565,7 +583,7 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
         paused.extend(locals.into_values());
         retain_calendars(s, &acct.name, scope, paused)?;
         s.set_state(&acct.name, &state_key, Some(&stamp))?;
-        Ok(changed)
+        Ok(Some(changed))
     })
 }
 

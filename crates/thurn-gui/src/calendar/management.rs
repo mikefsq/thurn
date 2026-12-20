@@ -4,7 +4,7 @@ use cal::CollectionKind::{Events, Tasks};
 use sharing::{details, label, panel};
 
 impl CalendarWin {
-    pub(super) fn manage_collections(self: &Rc<Self>) {
+    pub(crate) fn manage_collections(self: &Rc<Self>) {
         let Some(g) = self.gui() else { return };
         let cfg = g.cfg();
         let (dialog, body) = panel(&self.window, "Manage Calendars and Lists");

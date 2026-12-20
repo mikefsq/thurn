@@ -86,7 +86,9 @@ async fn run(source: &impl SyncSource, store: &Store, kind: Kind, id: i64, col: 
         return Ok(());
     }
     let start = std::time::Instant::now();
-    for pages in 1.. {
+    let mut collisions = 0;
+    let mut pages = 0;
+    loop {
         let previous = Snapshot { state, etags: store.dav_etags(kind, id)? };
         let token = &previous.state.token;
         let mut delta = source.step((!token.is_empty()).then_some(token)).await?;
@@ -105,7 +107,16 @@ async fn run(source: &impl SyncSource, store: &Store, kind: Kind, id: i64, col: 
             .map(|(url, _)| url.clone()).collect();
         let (items, vanished) = source.fetch(&want).await?;
         let more = delta.truncated;
-        outcome.changes += apply(store, kind, id, &col.ctag, previous, Changes { delta, items, vanished, cont })?;
+        let Some(changed) = apply(store, kind, id, &col.ctag, previous, Changes { delta, items, vanished, cont })? else {
+            // Re-read from the winning cursor. Never reuse the fetched bodies
+            // or the removals calculated against the old local ETags.
+            collisions += 1;
+            ensure!(collisions < 3, "Collection changed locally during DAV sync. Retry the sync.");
+            state = store.dav_state(kind, id)?;
+            continue;
+        };
+        pages += 1;
+        outcome.changes += changed;
         if !more { break; }
         if pages >= budget || start.elapsed().as_secs() >= 300 {
             outcome.pending_pages += pages;
@@ -116,7 +127,7 @@ async fn run(source: &impl SyncSource, store: &Store, kind: Kind, id: i64, col: 
     Ok(())
 }
 
-fn apply(store: &Store, kind: Kind, id: i64, ctag: &str, previous: Snapshot, changes: Changes) -> Result<usize> {
+fn apply(store: &Store, kind: Kind, id: i64, ctag: &str, previous: Snapshot, changes: Changes) -> Result<Option<usize>> {
     let Changes { delta, items, vanished, cont } = changes;
     let mut gone: HashSet<_> = delta.gone.into_iter().chain(vanished).collect();
     // Only complete replacement listings can prune by comparing this page alone.
@@ -127,10 +138,19 @@ fn apply(store: &Store, kind: Kind, id: i64, ctag: &str, previous: Snapshot, cha
         gone.extend(previous.etags.keys().filter(|url| !listed.contains(url)).cloned());
     }
     store.transaction(|s| {
-        ensure!(
-            s.dav_state(kind, id)? == previous.state && s.dav_etags(kind, id)? == previous.etags,
-            "Collection changed locally during DAV sync. Retry the sync."
-        );
+        let current = s.dav_state(kind, id)?;
+        if current != previous.state {
+            if !delta.truncated && !current.listing && current.cont.is_empty() && !current.token.is_empty()
+                && delta.token.as_ref() == Some(&current.token) {
+                return Ok(Some(0));
+            }
+            // A reset can mean access was revoked. Rediscover privileges first.
+            ensure!(current != DavState::default(), "DAV collection reset during sync. Refresh the account.");
+            return Ok(None);
+        }
+        if s.dav_etags(kind, id)? != previous.etags {
+            return Ok(None);
+        }
         let mut n = items.len();
         for item in items {
             match kind {
@@ -157,7 +177,7 @@ fn apply(store: &Store, kind: Kind, id: i64, ctag: &str, previous: Snapshot, cha
         state.cont = cont;
         state.ctag = if delta.truncated { String::new() } else { ctag.into() };
         s.set_dav_progress(kind, id, &state)?;
-        Ok(n)
+        Ok(Some(n))
     })
 }
 
@@ -232,7 +252,7 @@ mod tests {
             assert_eq!(store.dav_state(kind, a)?, DavState { ctag: "c0".into(), token: "s0".into(), ..Default::default() });
             assert_eq!(store.dav_etags(kind, a)?, HashMap::from([("/shared/old".into(), "old".into())]));
             db.execute_batch("DROP TRIGGER fail_sync")?;
-            assert_eq!(commit()?, 2);
+            assert_eq!(commit()?, Some(2));
             assert_eq!(store.dav_state(kind, a)?, DavState { ctag: "c1".into(), token: "s1".into(), ..Default::default() });
             assert_eq!(store.dav_etags(kind, a)?, HashMap::from([("/shared/new".into(), "new".into())]));
             assert_eq!(store.dav_etags(kind, b)?, HashMap::from([("/shared/old".into(), "old".into())]));
@@ -279,6 +299,41 @@ mod tests {
 #[cfg(test)]
 mod recovery {
     use super::*;
+
+    #[tokio::test]
+    async fn overlapping_refresh_discards_stale_deletes_and_resumes_from_winner() -> Result<()> {
+        struct Race<'a> { writer: &'a Store, id: i64, same: bool }
+        impl SyncSource for Race<'_> {
+            async fn step(&self, token: Option<&str>) -> Result<Delta> {
+                if token == Some("old") {
+                    self.writer.put_event(self.id, "task", "edited", "keep")?;
+                    self.writer.set_calendar_state(self.id, "current", "winner")?;
+                    let token = if self.same { "winner" } else { "stale" };
+                    return Ok(Delta { token: Some(token.into()), gone: vec!["task".into()], ..Default::default() });
+                }
+                assert!(!self.same);
+                assert_eq!(token, Some("winner"));
+                Ok(Delta { token: Some("next".into()), ..Default::default() })
+            }
+            async fn listing(&self) -> Result<Delta> { unreachable!() }
+            async fn fetch(&self, urls: &[String]) -> Result<(Vec<Item>, Vec<String>)> {
+                assert!(urls.is_empty());
+                Ok((vec![], vec![]))
+            }
+        }
+        let (_dir, ctx, store, ..) = crate::sync::maildir_tests::fixture();
+        let writer = Store::open(&ctx.paths)?;
+        let id = store.upsert_calendar("test", "/tasks/", "Tasks", "", false, false)?;
+        for same in [true, false] {
+            store.set_calendar_state(id, "before", "old")?;
+            let mut result = SyncOutcome::default();
+            run(&Race { writer: &writer, id, same }, &store, Kind::Calendars, id, &Collection::default(), 1, &mut result).await?;
+            assert_eq!(result.complete()?, 0);
+            assert_eq!(store.dav_state(Kind::Calendars, id)?.token, if same { "winner" } else { "next" });
+            assert_eq!(store.dav_etags(Kind::Calendars, id)?["task"], "edited");
+        }
+        Ok(())
+    }
 
     struct Page<'a> {
         from: Option<&'a str>,

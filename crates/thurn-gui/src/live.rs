@@ -15,6 +15,8 @@ pub(super) struct LiveSync {
     again: Cell<bool>,
     #[cfg(test)]
     starts: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) closed_composers: Cell<usize>,
     pending: RefCell<Vec<(String, Cmd)>>,
 }
 
@@ -27,6 +29,8 @@ impl LiveSync {
             again: Cell::new(false),
             #[cfg(test)]
             starts: Cell::new(0),
+            #[cfg(test)]
+            closed_composers: Cell::new(0),
             pending: Default::default(),
         }
     }
@@ -68,9 +72,22 @@ impl LiveSync {
     pub(super) fn available(&self) -> bool {
         self.current.borrow().is_some()
     }
+    pub(super) fn composer_closed(&self) {
+        #[cfg(test)]
+        self.closed_composers.set(self.closed_composers.get() + 1);
+        if let Some(engine) = self.current.borrow().as_ref() {
+            engine.composer_closed();
+        }
+    }
+
     pub(super) fn browsed(&self) {
         if let Some(e) = self.current.borrow().as_ref() {
             e.browsed();
+        }
+    }
+    pub(super) fn pim_sync_finished(&self) {
+        if let Some(engine) = self.current.borrow().as_ref() {
+            engine.pim_sync_finished();
         }
     }
     pub(super) fn check_now(&self, account: Option<&str>, folder: Option<&str>) {
@@ -284,6 +301,7 @@ impl Gui {
         // Subscription jobs already update the cache. A rename needs one
         // sidebar refresh, without another trip to the server.
         let collections = calendars || old.subscriptions != cfg.subscriptions;
+        if collections || old.calendar != cfg.calendar || reconnect { self.refresh_tasks(); }
         if (collections || old.calendar != cfg.calendar)
             && let Some(w) = self.windows.calendar.borrow().as_ref()
         {

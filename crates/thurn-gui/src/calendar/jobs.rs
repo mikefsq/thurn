@@ -37,6 +37,7 @@ impl CalendarWin {
             let result = crate::jobs::work("calendar", job).await.and_then(|r| r);
             let mut reload = !config_changed;
             if let Some(g) = me.gui() {
+                g.engine.pim_sync_finished();
                 // The file write can succeed even when the subsequent feed fetch fails.
                 if config_changed {
                     let before = g.cfg();
@@ -109,6 +110,7 @@ impl Gui {
         {
             let g = self.clone();
             let (cfg, paths) = (g.cfg(), g.paths.clone());
+            let accounts = g.calendar_sync.take_accounts();
             if cal::accounts(&cfg).is_empty() && cfg.subscriptions.is_empty() {
                 g.calendar_sync.finish(false);
                 return;
@@ -121,11 +123,12 @@ impl Gui {
                 let mut retry = false;
                 let mut batch = crate::tools::PimBatch::default();
                 for a in cal::accounts(&cfg) {
+                    if !accounts.is_empty() && !accounts.contains(&a.name) { continue; }
                     if !network.online() { retry = true; break; }
                     let result = thurn_core::send::block_on(network.read(cal::sync(&a, &paths)));
                     retry |= batch.add(a.name, result);
                 }
-                if network.online() && let Ok(now) = Config::load(&paths.config_file)
+                if accounts.is_empty() && network.online() && let Ok(now) = Config::load(&paths.config_file)
                     && !now.subscriptions.is_empty()
                 {
                     match thurn_core::send::block_on(network.read(cal::sync_subscriptions(&now, &paths, false))) {
@@ -149,6 +152,9 @@ impl Gui {
                 Ok((out, elsewhere, retry, batch))
             }, move |result| {
                 let Some(g) = w.upgrade() else { return };
+                // This job also reconciles native tasks and queued task edits.
+                // Its worker has dropped response bodies on both success and failure.
+                g.engine.pim_sync_finished();
                 let (mut lines, elsewhere, retry, batch) = result.unwrap_or_else(|e| (vec![(e, true)], vec![], false, Default::default()));
                 g.calendar_sync.finish(retry);
                 if retry && check_invites { g.invite_check_due.set(true); }
@@ -157,6 +163,10 @@ impl Gui {
                 }
                 batch.finish(&g, crate::tools::Service::Calendar, &mut lines);
                 let win = g.windows.calendar.borrow().clone();
+                if win.is_none() { g.refresh_tasks(); }
+                if let Some(tasks) = g.windows.tasks.borrow().as_ref() {
+                    tasks.sync_status(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
+                }
                 if let Some(win) = win {
                     win.reload();
                     win.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));

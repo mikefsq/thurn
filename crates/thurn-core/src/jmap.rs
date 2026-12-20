@@ -17,6 +17,8 @@ pub use submit::*;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
+mod calendar_tests;
+#[cfg(test)]
 mod submit_tests;
 #[cfg(test)]
 mod mail_sync_tests;

@@ -156,7 +156,7 @@ pub(super) fn check(profile: crate::Profile, args: &[String]) -> Result<()> {
             break;
         }
     }
-    let history = thurn_core::checks::History::from_contacts(&thurn_core::contacts::load(&store, &cfg)?);
+    let history = thurn_core::checks::History::for_store(&store, &cfg)?;
     let mut checked = 0;
     loop {
         let n = thurn_core::checks::backfill(&store, &cfg, &history, 500)?;

@@ -209,7 +209,7 @@ impl MessageWindow {
                 "links" | "source" | "headers" | "print" | "save-messages" |
                 "forward-attached" | "edit-new" | "redirect" | "add-sender" | "toggle-read" | "toggle-flag" | "flag-color" | "set-priority" |
                 "move" | "move-again" | "mute" | "block" | "copy" | "send-again" | "save-attachments" |
-                "export-pdf" | "select-thread" | "open-window" | "open-conversation" | "rule-from-message" | "apply-rules"
+                "export-pdf" | "select-thread" | "open-window" | "open-conversation" | "rule-from-message" | "task-from-message" | "apply-rules"
             );
             if !message_action {
                 group.add_action(&main);
@@ -230,6 +230,7 @@ impl MessageWindow {
                     return;
                 }
                 match name.as_str() {
+                    "task-from-message" => g.task_from_message(&row),
                     "reply" | "reply-all" | "reply-list" | "forward" => g.compose_for_row(&name, Some(row), &w.pane()),
                     "flag-color" | "set-priority" => {
                         if let Some(mark) = crate::marks::parse(&name, arg)

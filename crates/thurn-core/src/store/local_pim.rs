@@ -25,7 +25,7 @@ pub fn has_collections(store: &Store) -> Result<bool> {
     )?)
 }
 
-fn write<T>(paths: &Paths, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+pub(crate) fn write<T>(paths: &Paths, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
     let store = Store::open_index(paths, false)?;
     store.db.pragma_update(None, "synchronous", "FULL")?;
     store.transaction(f)
@@ -199,7 +199,14 @@ pub(crate) fn delete_card(paths: &Paths, e: &Entry) -> Result<()> {
     })
 }
 
-fn put(s: &Store, cal: &Calendar, old: Option<&Object>, root: &Component) -> Result<String> {
+/// Absence must be distinguished from an unreadable resource when undoing a deletion.
+pub(crate) fn revision(s: &Store, cal: &Calendar, url: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(s.db.query_row("SELECT etag FROM events WHERE calendar=?1 AND url=?2",
+        params![cal.id, url], |row| row.get(0)).optional()?)
+}
+
+pub(crate) fn put(s: &Store, cal: &Calendar, old: Option<&Object>, root: &Component) -> Result<String> {
     let etag = Uuid::new_v4().to_string();
     let data = root.to_string();
     if let Some(o) = old {
@@ -244,7 +251,7 @@ pub(crate) fn save_event(
     write(paths, |s| put(s, cal, old, root))
 }
 
-fn remove(s: &Store, cal: &Calendar, o: &Object) -> Result<()> {
+pub(crate) fn remove(s: &Store, cal: &Calendar, o: &Object) -> Result<()> {
     ensure!(
         o.calendar == cal.id
             && s.db.execute(

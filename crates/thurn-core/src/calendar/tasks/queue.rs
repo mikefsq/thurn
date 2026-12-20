@@ -39,8 +39,8 @@ impl TaskHistory {
     }
 }
 
-/// No automatic replay after sending. A crash between acceptance and the
-/// local acknowledgement is indistinguishable from a lost response.
+/// On lease expiry, compare the refreshed provider snapshot to the base
+/// and draft before considering another conditional request.
 pub struct TaskOperation {
     pub id: String,
     pub account: String,
@@ -58,6 +58,26 @@ pub struct TaskOperation {
 }
 
 impl TaskOperation {
+    pub(crate) fn cancels(&self, c: &Calendar, draft: Option<&str>) -> bool {
+        if draft.is_none() {
+            return self.original.is_none();
+        }
+        // Toggling completion twice leaves local timestamps but no native
+        // patch. Cancel that draft instead of queuing an empty PATCH.
+        c.details.service.native_tasks()
+            && self.original.as_deref().and_then(ical::parse_for_edit)
+                .zip(draft.and_then(ical::parse_for_edit))
+                .is_some_and(|(base, next)| native::same_fields(c.details.service, &base, &next))
+    }
+
+    // Use a different revision for every draft. Never pass this synthetic
+    // revision to a provider or replace the base used for a three-way merge.
+    pub(crate) fn draft_revision(&self) -> Option<String> {
+        let raw = self.draft.as_ref()?;
+        (self.state == "pending" && self.destination.is_none() && self.receipt.is_none())
+            .then(|| format!("pending:{}:{}", self.action(), crate::store::digest(raw.as_bytes())))
+    }
+
     pub fn action(&self) -> &'static str {
         if self.destination.is_some() {
             "move"
@@ -84,6 +104,7 @@ pub(in crate::calendar) fn overlay(store: &Store, c: &Calendar, objects: &mut Ve
             continue;
         };
         ical.children.retain(|t| t.name == "VTODO" && t.text("UID") == op.uid);
+        let removed = ical.children.is_empty() || op.action() == "delete";
         if ical.children.is_empty()
             && let Some(mut base) = op.original.as_ref().and_then(|raw| parse_ical(raw))
         {
@@ -91,16 +112,24 @@ pub(in crate::calendar) fn overlay(store: &Store, c: &Calendar, objects: &mut Ve
             ical = base;
         }
         let Some(t) = ical.children.first_mut() else { continue };
-        t.set_text(
-            "SUMMARY",
-            &format!("[{} {}] {}", op.state, op.action(), t.text("SUMMARY")),
-        );
-        t.set_text("X-THURN-READONLY", "TRUE");
+        let revision = op.draft_revision().filter(|_| !removed);
+        if revision.is_none() {
+            t.set_text(
+                "SUMMARY",
+                &format!("[{} {}] {}", op.state, op.action(), t.text("SUMMARY")),
+            );
+            t.set_text("X-THURN-READONLY", "TRUE");
+        }
+        let mut task_key = None;
+        if removed || !matches!(op.state.as_str(), "pending" | "sending") {
+            t.children.retain(|c| c.name != "VALARM");
+        }
         if matches!(op.state.as_str(), "pending" | "sending") {
             for o in objects
                 .iter_mut()
                 .filter(|o| o.calendar == c.id && o.url == op.address && o.etag == op.revision)
             {
+                task_key = o.task_key.clone();
                 o.ical.children.retain(|t| t.name != "VTODO" || t.text("UID") != op.uid);
             }
         } else {
@@ -108,10 +137,10 @@ pub(in crate::calendar) fn overlay(store: &Store, c: &Calendar, objects: &mut Ve
             t.set_text("UID", &format!("pending-{}", op.id));
         }
         objects.push(Object {
-            task_key: None,
+            task_key,
             calendar: c.id,
             url: format!("pending:{}", op.id),
-            etag: String::new(),
+            etag: revision.unwrap_or_default(),
             ical,
             id: -1,
             graph: Default::default(),
@@ -137,21 +166,62 @@ pub(super) async fn submit(
     send(a, p, c, &id).await
 }
 
-pub(in crate::calendar) async fn flush(a: &Account, p: &Paths) -> Result<()> {
+pub(in crate::calendar) async fn flush(
+    a: &Account,
+    p: &Paths,
+    refreshed: Option<&std::collections::HashSet<i64>>,
+) -> Result<()> {
     let store = Store::open(p)?;
-    let ops = store.task_operations(None)?;
+    let mut ops = store.task_operations(None)?;
+    ops.retain(|op| op.account == a.name);
     if ops.is_empty() {
         return Ok(());
     }
     let lists = calendars(&store)?;
     let mut first = None;
-    for op in ops.into_iter().filter(|op| op.account == a.name) {
+    // A later offline edit can make an older draft depend on a newly
+    // created parent. Deliver it after its prerequisite in the same pass.
+    let mut waiting = std::collections::HashMap::<String, Vec<TaskOperation>>::new();
+    let mut ready = std::collections::VecDeque::new();
+    for op in ops {
+        if let Some(parent) = op.prerequisite.clone() {
+            waiting.entry(parent).or_default().push(op);
+        } else {
+            ready.push_back(op);
+        }
+    }
+    while let Some(op) = ready.pop_front() {
+        if let Some(children) = waiting.remove(&op.id) {
+            ready.extend(children);
+        }
         let Some(c) = lists.iter().find(|c| {
             c.account == a.name && c.active() && c.task_list_id().id.to_string() == op.list && c.task_writer(a).is_ok()
         }) else {
             continue;
         };
-        if matches!(op.state.as_str(), "uncertain" | "review") {
+        if let Some(ok) = refreshed
+            && (!ok.contains(&c.id)
+                || op.destination.as_ref().is_some_and(|dest| {
+                    !lists
+                        .iter()
+                        .any(|d| d.task_list_id().id.to_string() == *dest && ok.contains(&d.id))
+                }))
+        {
+            continue;
+        }
+        if op.state == "uncertain" && op.destination.is_none() && op.original.is_some() && op.receipt.is_none() {
+            match recover_write(&store, c, &op) {
+                Ok(true) => {
+                    if let Err(e) = send(a, p, c, &op.id).await {
+                        first.get_or_insert(e);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        } else if matches!(op.state.as_str(), "uncertain" | "review") {
             // Reconcile only a saved receipt or a server-visible, client-assigned UID.
             // A matching title or similar content is never sufficient.
             let Some(dest) = destination(&store, a, &op).ok() else {
@@ -196,6 +266,48 @@ pub(in crate::calendar) async fn flush(a: &Account, p: &Paths) -> Result<()> {
         }
     }
     first.map_or(Ok(()), Err)
+}
+
+// Called only after a complete pull. A changed revision must never be
+// rebased and resent here: it may be the result of our own interrupted PUT.
+fn recover_write(store: &Store, c: &Calendar, op: &TaskOperation) -> Result<bool> {
+    let mut conflict = false;
+    let retry = store.transaction(|s| {
+        let current = s.calendar_matches(c.id, &Lookup::Url(&op.address))?.pop();
+        let unchanged = current
+            .as_ref()
+            .is_some_and(|o| o.etag == op.revision && op.original.as_ref() == Some(&o.ical.to_string()));
+        if unchanged {
+            return s.recover_claim(&op.id, "pending");
+        }
+        let accepted = match (&current, op.draft.as_deref()) {
+            (None, None) => s.calendar_matches(c.id, &Lookup::TaskUid(&op.uid))?.is_empty(),
+            (Some(o), Some(raw)) => {
+                let draft = ical::parse_for_edit(raw).context("Invalid interrupted task edit")?;
+                if c.details.service.native_tasks() {
+                    native::matches_write(c, op, &draft, &o.ical)?
+                } else if draft.children_named("VTODO").any(|t| t.text("UID") == op.uid) {
+                    same_create(&draft, &o.ical, &op.uid)
+                } else {
+                    !o.ical.children_named("VTODO").any(|t| t.text("UID") == op.uid)
+                }
+            }
+            _ => false,
+        };
+        if accepted {
+            if s.recover_claim(&op.id, "review")? {
+                confirm(s, c, op, &op.address)?;
+            }
+        } else {
+            conflict = s.recover_claim(&op.id, "conflict")?;
+        }
+        Ok(false)
+    })?;
+    ensure!(
+        !conflict,
+        "Task changed during an interrupted write. Review the saved change."
+    );
+    Ok(retry)
 }
 
 fn same_create(a: &Component, b: &Component, uid: &str) -> bool {
@@ -279,9 +391,7 @@ pub(super) async fn send(a: &Account, p: &Paths, c: &Calendar, id: &str) -> Resu
     let store = Store::open(p)?;
     let op = store.transaction(|s| {
         let op = s
-            .task_operations(Some(c))?
-            .into_iter()
-            .find(|op| op.id == id)
+            .task_operation(Some(c), id)?
             .context("Task operation no longer pending")?;
         ensure!(
             op.account == a.name && s.claim_task(id)?,
@@ -292,9 +402,7 @@ pub(super) async fn send(a: &Account, p: &Paths, c: &Calendar, id: &str) -> Resu
     let result = deliver(a, p, c, &op).await;
     if let Ok(key) = result {
         let fresh = store
-            .task_operations(Some(c))?
-            .into_iter()
-            .find(|row| row.id == op.id)
+            .task_operation(Some(c), &op.id)?
             .context("Task operation changed")?;
         let accepted = destination(&store, a, &fresh).and_then(|dest| confirm(&store, &dest, &fresh, &key));
         if accepted.is_err() {
@@ -308,10 +416,7 @@ pub(super) async fn send(a: &Account, p: &Paths, c: &Calendar, id: &str) -> Resu
         .downcast_ref::<reqwest::StatusCode>()
         .map(|s| u32::from(s.as_u16()))
         .or_else(|| crate::sync::retry::http_status(&e));
-    let receipt = store
-        .task_operations(Some(c))?
-        .into_iter()
-        .any(|v| v.id == id && v.receipt.is_some());
+    let receipt = store.task_operation(Some(c), id)?.is_some_and(|v| v.receipt.is_some());
     if !receipt && (status == Some(429) || e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect())) {
         store.postpone_task(id, e.downcast_ref::<RetryTask>().map_or(0, |r| r.0))?;
         return Err(e.context("Task queued for retry"));
@@ -380,6 +485,12 @@ async fn deliver(a: &Account, p: &Paths, c: &Calendar, op: &TaskOperation) -> Re
         .is_none_or(|r| !r.children_named("VTODO").any(|t| t.text("UID") == op.uid));
     if deleting {
         ensure!(c.can_remove(), "Task removal no longer permitted");
+        // Inspect the confirmed graph, not the optimistic queue overlay. A
+        // failed child promotion or a late remote child must stop this delete.
+        ensure!(
+            !Store::open_reader(p)?.has_task_children(c.id, &op.uid)?,
+            "Task children changed or are still syncing. Resolve them before deleting the parent."
+        );
     }
     if old.is_some() && root.is_some() {
         ensure!(c.allowed(c.details.rights.edit), "Task editing no longer permitted");
@@ -446,12 +557,17 @@ async fn deliver(a: &Account, p: &Paths, c: &Calendar, op: &TaskOperation) -> Re
 /// provider snapshot may be written back to make history look consistent.
 pub async fn undo_task_change(a: &Account, p: &Paths, id: &str) -> Result<()> {
     let store = Store::open(p)?;
+    let (c, op) = queue_undo(&store, a, id)?;
+    send(a, p, &c, &op).await.map(drop)
+}
+
+pub(super) fn queue_undo(store: &Store, a: &Account, id: &str) -> Result<(Calendar, String)> {
     let entry = store
         .task_history()?
         .into_iter()
         .find(|h| h.id == id && h.account == a.name)
         .context("No such task change")?;
-    let lists = calendars(&store)?;
+    let lists = calendars(store)?;
     let list = |key: &str| {
         lists
             .iter()
@@ -511,7 +627,7 @@ pub async fn undo_task_change(a: &Account, p: &Paths, id: &str) -> Result<()> {
         s.link_task_undo(&op, id)?;
         Ok(op)
     })?;
-    send(a, p, c, &op).await.map(drop)
+    Ok((c.clone(), op))
 }
 
 // Only rebase an unsent edit on a freshly synced resource. Reject any
@@ -532,7 +648,7 @@ fn merge(uid: &str, base: &Component, draft: &Component, remote: &Component) -> 
             .children
             .iter()
             .any(|t| t.get("ORGANIZER").is_some() || t.get("ATTENDEE").is_some())
-            && !state(c).1
+            && (!state(c).1 || state(a).1)
             && c.get("X-THURN-READONLY").is_none(),
         "Task changed. Review before retrying."
     );
@@ -560,6 +676,7 @@ fn merge(uid: &str, base: &Component, draft: &Component, remote: &Component) -> 
             "RELATED-TO",
             "X-APPLE-SORT-ORDER",
             "X-THURN-POSITION",
+            "X-THURN-GRAPH-PARENT",
             "X-THURN-PREVIOUS-V1",
         ],
         &["X-THURN-PLANNED-V1"],

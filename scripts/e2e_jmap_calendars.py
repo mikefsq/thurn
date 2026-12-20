@@ -3,6 +3,8 @@ import json
 import sqlite3
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import sys
 from pathlib import Path
@@ -57,6 +59,10 @@ class Server(QuietHandler):
             assert calls[1][1]["ids"] == [] and calls[0][2] != calls[1][2]
             self.server.pairs += 1
         responses = [self.call(request, *call) for call in calls]
+        if getattr(self.server, "hold", None) == calls[0][0]:
+            self.server.hold = None
+            self.server.ready.set()
+            assert self.server.resume.wait(12)
         self.reply(dict(methodResponses=responses, sessionState="session"))
 
     def call(self, request, method, args, tag):
@@ -64,17 +70,20 @@ class Server(QuietHandler):
             self.server.calls.append(method)
             assert TASKS in request["using"] and self.server.dual
             result = dict(accountId="todo", state=str(self.server.task_version))
+            todos = [self.server.todo, *self.server.children]
+            ids = [t["id"] for t in todos]
             if method == "TaskList/get":
                 result["list"] = [dict(id="one", name="Inbox", isDefault=True,
                                        myRights=dict(mayReadItems=True, mayWrite=True)),
                                   dict(id="two", name="Deferred", myRights=dict(mayReadItems=True, mayWrite=True))]
             elif method == "Task/get":
-                result["list"] = [self.server.todo] if "a" in args["ids"] else []
+                result["list"] = [t for t in todos if t["id"] in args["ids"]]
             elif method == "Task/query":
-                result.update(queryState="q", ids=[] if args["position"] else ["a"], position=args["position"])
+                pos = args["position"]
+                result.update(queryState="q", ids=ids[pos:pos + args["limit"]], position=pos)
             elif method == "Task/changes":
                 result.update(oldState=args["sinceState"], newState=result["state"], hasMoreChanges=False,
-                              created=[], updated=["a"], destroyed=[])
+                              created=[], updated=ids, destroyed=[])
             elif method == "Task/set":
                 assert args["ifInState"] == result["state"]
                 update = args["update"]["a"]
@@ -206,9 +215,9 @@ class Server(QuietHandler):
         return [method, result, tag]
 
 
-with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as server:
-    def run(*args, success=True):
-        r = subprocess.run([CLI, *args], env=profile_env(home),
+with tempfile.TemporaryDirectory() as home, serve(Server) as server:
+    def run(*args, success=True, profile=home):
+        r = subprocess.run([CLI, *args], env=profile_env(profile),
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         out = r.stdout + r.stderr
         assert (r.returncode == 0) == success, out
@@ -246,6 +255,34 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     assert "2 events in 2 calendars" in run("calendar", "sync")
     assert server.pairs == 1
     assert "read only" in run("calendar", "list")
+
+    # Hold one response until another process has committed to the same
+    # profile. Exercise equivalent snapshots, a newer winner, and a stale
+    # empty listing that must never prune the newly readable calendars.
+    for race in ("same", "newer", "empty"):
+        server.books += "*"
+        server.ready, server.resume = Event(), Event()
+        server.hold = "Calendar/get" if race == "empty" else "CalendarEvent/query"
+        if race == "empty":
+            server.names = {}
+        pairs = server.pairs
+        with ThreadPoolExecutor(1) as worker:
+            first = worker.submit(run, "calendar", "sync")
+            try:
+                assert server.ready.wait(10), race
+                if race != "same":
+                    server.books += "*"
+                    server.names = {"Work":race, "Home":"Home"}
+                run("calendar", "sync")
+            finally:
+                server.resume.set()
+            assert "0 changes" in first.result()
+        assert server.pairs - pairs == (2 if race == "same" else 3)
+        assert server.names["Work"] + " [" in run("calendar", "list")
+    server.names["Work"] = "Work"
+    server.books = "books"
+    run("calendar", "sync")
+    print("PASS overlapping JMAP calendar sync across processes")
     # IDs and sync states are scoped to each JMAP account. Discover a new
     # owner even when the primary account is unchanged, then revoke access.
     server.shared = True
@@ -477,6 +514,17 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     run("calendar", "new-calendar", "local", "Wrong", "--home", "nonexistent", success=False)
     run("calendar", "new-task-list", "local", "No VTODO", success=False)
     assert "Calendar/set" not in server.calls
+    # A background refresh discovers the server-side create after the
+    # foreground refresh failed. Removing it must also forget its receipt.
+    run("calendar", "new-calendar", "local", "Another", success=False)
+    run("calendar", "sync", "local")
+    with sqlite3.connect(database) as db:
+        pending = "SELECT value FROM account_state WHERE key GLOB 'calendar.created.*'"
+        assert db.execute(pending).fetchall() == [("jmap-account:schedule:extra",)]
+    run("calendar", "delete-calendar", "Another", "--remove-contents")
+    with sqlite3.connect(database) as db:
+        assert not db.execute(pending).fetchone()
+    server.calls.clear()
     run("calendar", "new-calendar", "local", "Another", success=False)
     assert "extra" in server.names and not server.fail_refresh
     run("calendar", "new-calendar", "local", "Another")
@@ -548,6 +596,7 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     server.no_directory = True
     run("calendar", "browse", "local", *email, success=False)
     assert "Team calendar" in run("calendar", "browse", "local")
+    server.children = []
     server.task_version = 1
     server.todo = {"id": "a", "uid": "task-uid", "taskListIds": {"one": True}, "title": "Check list",
                    "@type": "Task", "progress": "needs-action", "example.org:extra": 42}
@@ -559,7 +608,15 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     server.dual = True
     run("calendar", "sync")
     assert "Check list" in run("calendar", "tasks")
-    run("calendar", "task-done", "Check list")
+    run("calendar", "task-done", "Check list", "--offline")
+    server.children = [{"id": "bad", "uid": "bad", "taskListIds": {"two": True}, "title": "Broken", "due": "invalid"}]
+    server.task_version += 1
+    assert "Deferred" in run("calendar", "sync", success=False)
+    assert not run("calendar", "task-queue") and server.todo["progress"] == "completed"
+    server.children = []
+    server.task_version += 1
+    run("calendar", "sync")
+    print("PASS malformed JMAP list leaves healthy list writable and recovers on the next snapshot")
     assert "[x] Check list" in run("calendar", "tasks", "--all")
     assert server.todo["example.org:extra"] == 42
     print("PASS JMAP Tasks dual capabilities, scoped snapshot, conditional patch and changes")
@@ -585,4 +642,17 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     assert server.todo["description"] == "External notes" and server.todo["title"] == "Local title"
     assert server.todo["example.org:extra"] == 42
     print("PASS JMAP stable moves, reversal and disjoint offline merge")
+    server.children = [{"@type": "Task", "id": "b", "uid": "child-uid", "title": "Nested",
+                        "taskListIds": {"one": True}, "relatedTo": {"task-uid": {"relation": {"parent": True}}}}]
+    server.task_version += 1
+    run("calendar", "sync")
+    outline = run("calendar", "tasks", "--all")
+    assert "  [ ] Nested" in outline, outline
+    with tempfile.TemporaryDirectory() as fresh:
+        other_cfg = Path(fresh) / "config.toml"
+        other_cfg.touch(mode=0o600)
+        other_cfg.write_text(cfg.read_text())
+        run("calendar", "sync", profile=fresh)
+        assert run("calendar", "tasks", "--all", profile=fresh) == outline
+    print("PASS JMAP hierarchy beneath completed parent from incremental and fresh sync")
 print("PASS: JMAP calendar setup, recurring events, time zones, writes, stale edits, read-only access, changes and recovery")

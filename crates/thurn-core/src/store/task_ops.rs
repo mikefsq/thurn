@@ -5,6 +5,43 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
 impl Store {
+    pub(crate) fn has_task_children(&self, calendar: i64, uid: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_index WHERE calendar=? AND parent_uid=?)",
+            params![calendar, uid],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn editable_task(&self, c: &Calendar, t: &crate::calendar::Task) -> Result<Object> {
+        let b = &t.binding;
+        let mut o = if let Some(id) = b.provider_id.strip_prefix("pending:") {
+            let op = self
+                .task_operation(Some(c), id)?
+                .filter(|op| op.uid == b.uid && op.draft_revision().as_ref() == Some(&t.revision))
+                .context("Task changed or is syncing. Refresh the list.")?;
+            let ical = op
+                .draft
+                .as_deref()
+                .and_then(thurn_dav::ical::parse_for_edit)
+                .context("Invalid draft")?;
+            Object {
+                calendar: c.id,
+                url: op.address,
+                etag: t.revision.clone(),
+                ical,
+                task_key: None,
+                id: -1,
+                graph: Default::default(),
+            }
+        } else {
+            self.task_source(c.id, &b.provider_id, &t.revision, &b.uid)?
+        };
+        self.bind_tasks(c, std::slice::from_mut(&mut o))?;
+        o.url.clone_from(&b.provider_id);
+        Ok(o)
+    }
+
     pub(crate) fn enqueue_task(
         &self,
         c: &Calendar,
@@ -19,6 +56,17 @@ impl Store {
                 .and_then(crate::calendar::task_parent)
         });
         self.transaction(|s| {
+            if let Some(o) = old && let Some(id) = o.url.strip_prefix("pending:") {
+                let op = s.task_operation(Some(c), id)?
+                    .filter(|op| op.uid == uid && op.draft_revision().as_ref() == Some(&o.etag))
+                    .context("Task changed or is syncing. Refresh the list.")?;
+                if op.cancels(c, draft) && !s.is_task_undo(id)? {
+                    s.discard_task_operation(id)?;
+                } else {
+                    s.replace_pending(id, draft, parent.as_deref())?;
+                }
+                return Ok(id.into());
+            }
             let (url, revision, original) = if let Some(o) = old {
                 s.task_source(c.id, &o.url, &o.etag, uid)?;
                 (o.url.as_str(), o.etag.as_str(), Some(o.ical.to_string()))
@@ -38,31 +86,84 @@ impl Store {
         })
     }
 
+    pub(crate) fn restore_pending(&self, op: &TaskOperation, cancelled: bool) -> Result<()> {
+        if cancelled {
+            self.db.execute(
+                "INSERT INTO task_ops(op,account,list_id,task_uid,address,revision,original,draft,state)
+                VALUES(?,?,?,?,?,?,?,?,'pending')",
+                params![op.id, op.account, op.list, op.uid, op.address, op.revision, op.original, op.draft],
+            )?;
+            self.db.execute("INSERT INTO task_delivery(op) VALUES(?)", [&op.id])?;
+        }
+        let parent = op
+            .draft
+            .as_deref()
+            .and_then(thurn_dav::ical::parse_for_edit)
+            .and_then(|r| {
+                r.children_named("VTODO")
+                    .find(|t| t.text("UID") == op.uid)
+                    .and_then(crate::calendar::task_parent)
+            });
+        self.replace_pending(&op.id, op.draft.as_deref(), parent.as_deref())
+    }
+
+    fn replace_pending(&self, id: &str, draft: Option<&str>, parent: Option<&str>) -> Result<()> {
+        ensure!(
+            self.db.execute(
+                "UPDATE task_ops SET draft=? WHERE op=? AND state='pending'",
+                params![draft, id]
+            )? == 1,
+            "Task is being synced. Try again."
+        );
+        self.db.execute(
+            "UPDATE task_delivery SET prerequisite=(SELECT p.op FROM task_ops p
+            JOIN task_ops t ON p.list_id=t.list_id WHERE t.op=?1 AND p.task_uid=?2 AND p.original IS NULL
+            AND p.state IN ('pending','sending') AND p.op<>?1) WHERE op=?1",
+            params![id, parent],
+        )?;
+        self.events_changed();
+        Ok(())
+    }
+
     pub fn task_operations(&self, list: Option<&Calendar>) -> Result<Vec<TaskOperation>> {
-        let mut q = self.db.prepare_cached(
-            "SELECT t.op,account,list_id,task_uid,address,revision,original,draft,
+        self.read_operations(list, None)
+    }
+
+    pub(crate) fn task_operation(&self, list: Option<&Calendar>, id: &str) -> Result<Option<TaskOperation>> {
+        Ok(self.read_operations(list, Some(id))?.pop())
+    }
+
+    fn read_operations(&self, list: Option<&Calendar>, id: Option<&str>) -> Result<Vec<TaskOperation>> {
+        let select = "SELECT t.op,account,list_id,task_uid,address,revision,original,draft,
             CASE WHEN state='sending' AND lease<=unixepoch() THEN 'uncertain' ELSE state END
              , d.destination,d.prerequisite,COALESCE(d.retry_at,0),d.receipt
-            FROM task_ops t LEFT JOIN task_delivery d ON d.op=t.op WHERE (?1 IS NULL OR list_id=?1) ORDER BY t.rowid",
-        )?;
-        Ok(q.query_map([list.map(|c| c.task_list_id().id.to_string())], |r| {
-            Ok(TaskOperation {
-                id: r.get(0)?,
-                account: r.get(1)?,
-                list: r.get(2)?,
-                uid: r.get(3)?,
-                address: r.get(4)?,
-                revision: r.get(5)?,
-                original: r.get(6)?,
-                draft: r.get(7)?,
-                state: r.get(8)?,
-                destination: r.get(9)?,
-                prerequisite: r.get(10)?,
-                retry_at: r.get(11)?,
-                receipt: r.get(12)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+            FROM task_ops t LEFT JOIN task_delivery d ON d.op=t.op WHERE (?1 IS NULL OR list_id=?1)";
+        let suffix = if id.is_some() {
+            " AND t.op=?2"
+        } else {
+            " AND ?2 IS NULL ORDER BY t.rowid"
+        };
+        let mut q = self.db.prepare_cached(&format!("{select}{suffix}"))?;
+        Ok(
+            q.query_map(params![list.map(|c| c.task_list_id().id.to_string()), id], |r| {
+                Ok(TaskOperation {
+                    id: r.get(0)?,
+                    account: r.get(1)?,
+                    list: r.get(2)?,
+                    uid: r.get(3)?,
+                    address: r.get(4)?,
+                    revision: r.get(5)?,
+                    original: r.get(6)?,
+                    draft: r.get(7)?,
+                    state: r.get(8)?,
+                    destination: r.get(9)?,
+                    prerequisite: r.get(10)?,
+                    retry_at: r.get(11)?,
+                    receipt: r.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        )
     }
 
     pub(crate) fn task_ready(&self, id: &str) -> Result<bool> {
@@ -71,6 +172,17 @@ impl Store {
             [id],
             |r| r.get(0),
         )?)
+    }
+
+    pub(crate) fn recover_claim(&self, id: &str, state: &str) -> Result<bool> {
+        let changed = self.db.execute(
+            "UPDATE task_ops SET state=? WHERE op=? AND state='sending' AND lease<=unixepoch()",
+            params![state, id],
+        )? == 1;
+        if changed {
+            self.events_changed();
+        }
+        Ok(changed)
     }
 
     pub(crate) fn claim_task(&self, id: &str) -> Result<bool> {

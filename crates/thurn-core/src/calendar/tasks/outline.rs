@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct TaskEdit {
     pub title: Option<String>,
     pub repeat: Option<String>,
@@ -59,23 +59,77 @@ fn is_parent(p: &Prop) -> bool {
 pub(super) fn parent(t: &Component) -> Option<String> {
     let mut parents = t.props.iter().filter(|p| is_parent(p));
     let key = parents.next()?.text();
-    (!key.is_empty() && parents.next().is_none()).then_some(key)
+    (!key.trim().is_empty() && parents.next().is_none()).then_some(key)
+}
+
+pub(super) fn invalid_parent(t: &Component, graph: bool) -> Option<&'static str> {
+    let mut parents = t.props.iter().filter(|p| is_parent(p));
+    let Some(first) = parents.next() else {
+        // Graph keeps the stable key even when the parent is not in this snapshot.
+        return (graph && !t.text("X-THURN-GRAPH-PARENT").is_empty()).then_some("Missing parent");
+    };
+    if parents.next().is_some() {
+        Some("Multiple parents")
+    } else {
+        first.text().trim().is_empty().then_some("Empty parent ID")
+    }
 }
 
 pub(super) fn outline(rows: &mut Vec<Task>) {
     let mut ids = HashMap::new();
+    let mut stable = HashSet::new();
+    let mut duplicates = HashSet::new();
     for (i, t) in rows.iter().enumerate() {
         let key = (t.binding.list, t.binding.uid.clone());
-        ids.entry(key).and_modify(|v| *v = None).or_insert(Some(i));
+        let index = (t.blocked != Some(AMBIGUOUS)).then_some(i);
+        ids.entry(key).and_modify(|v| *v = None).or_insert(index);
+        if !stable.insert(t.binding.id) {
+            duplicates.insert(t.binding.id);
+        }
+    }
+    for t in rows.iter().filter(|t| duplicates.contains(&t.binding.id)) {
+        ids.insert((t.binding.list, t.binding.uid.clone()), None);
+    }
+    // Break only the display edges. Never rewrite a resource on receipt:
+    // the missing parent may be on the next page of a sync.
+    let mut links = vec![None; rows.len()];
+    for (i, t) in rows.iter_mut().enumerate() {
+        if duplicates.contains(&t.binding.id) || t.blocked == Some(AMBIGUOUS) {
+            t.blocked = Some(AMBIGUOUS);
+            t.hierarchy_issue = Some("Missing or duplicate task ID");
+        } else if let Some(uid) = &t.parent {
+            match ids.get(&(t.binding.list, uid.clone())) {
+                None => t.hierarchy_issue = Some("Missing parent"),
+                Some(None) => t.hierarchy_issue = Some("Ambiguous parent ID"),
+                Some(Some(p)) if *p == i => t.hierarchy_issue = Some("Task is its own parent"),
+                Some(Some(p)) => links[i] = Some(*p),
+            }
+        }
+    }
+    // Each node has at most one outgoing edge. Find every member of each
+    // cycle in linear time, without detaching ordinary children of the cycle.
+    let mut visited = vec![None; rows.len()];
+    for start in 0..rows.len() {
+        let mut next = Some(start);
+        while let Some(i) = next {
+            if let Some(origin) = visited[i] {
+                if origin == start {
+                    let mut cursor = i;
+                    while let Some(k) = links[cursor].take() {
+                        rows[cursor].hierarchy_issue = Some("Parent cycle");
+                        cursor = k;
+                    }
+                }
+                break;
+            }
+            visited[i] = Some(start);
+            next = links[i];
+        }
     }
     let mut children = vec![Vec::new(); rows.len()];
     let mut roots = Vec::new();
-    for (i, t) in rows.iter().enumerate() {
-        let p = t
-            .parent
-            .as_ref()
-            .and_then(|uid| ids.get(&(t.binding.list, uid.clone())).copied().flatten());
-        if let Some(p) = p {
+    for (i, link) in links.into_iter().enumerate() {
+        if let Some(p) = link {
             children[p].push(i);
         } else {
             roots.push(i);
@@ -84,6 +138,7 @@ pub(super) fn outline(rows: &mut Vec<Task>) {
     for group in children.iter_mut().chain(std::iter::once(&mut roots)) {
         // Keep unrelated lists in the existing deadline order. Within each
         // list, use the complete provider position, including leading zeros.
+        // Equal positions must sort alike even when local account IDs differ.
         let mut ordered: HashMap<_, Vec<usize>> = HashMap::new();
         for &i in group.iter() {
             ordered.entry(rows[i].binding.list).or_default().push(i);
@@ -93,7 +148,13 @@ pub(super) fn outline(rows: &mut Vec<Task>) {
                 .iter()
                 .any(|&i| rows[i].order.is_some() || !rows[i].position.is_empty())
             {
-                indices.sort_by_key(|&i| (rows[i].order.unwrap_or(i64::MAX), &rows[i].position, rows[i].binding.id));
+                indices.sort_by_key(|&i| {
+                    (
+                        rows[i].order.unwrap_or(i64::MAX),
+                        &rows[i].position,
+                        &rows[i].binding.uid,
+                    )
+                });
             }
             indices.reverse();
         }
@@ -101,10 +162,9 @@ pub(super) fn outline(rows: &mut Vec<Task>) {
             *i = ordered.get_mut(&rows[*i].binding.list).unwrap().pop().unwrap();
         }
     }
-    // Iterative, including disconnected cyclic components, so malicious depth
-    // cannot overflow the stack or hide tasks.
+    // Iterative so deeply nested lists cannot overflow the stack.
     let mut taken: Vec<_> = rows.drain(..).map(Some).collect();
-    for root in roots.into_iter().chain(0..taken.len()) {
+    for root in roots {
         let mut stack = vec![(root, 0)];
         while let Some((i, depth)) = stack.pop() {
             if let Some(mut row) = taken[i].take() {
@@ -265,8 +325,12 @@ impl TaskEdit {
         }
         if let Some(parent) = &self.parent {
             ensure!(cap.hierarchy, "This list does not support subtasks");
-            ensure!(t.props.iter().filter(|p| is_parent(p)).count() <= 1, "Ambiguous parent");
+            // Only an explicit parent edit replaces invalid parent fields.
+            // Preserve CHILD, SIBLING and vendor relationships.
             t.props.retain(|p| !is_parent(p));
+            if c.details.service == Service::GraphTasks {
+                t.remove("X-THURN-GRAPH-PARENT");
+            }
             if let Some(binding) = parent {
                 ensure!(binding.list == c.task_list_id(), "Parent must be in the same task list");
                 let lists = std::slice::from_ref(c);
@@ -290,12 +354,10 @@ impl TaskEdit {
                 while let Some(key) = next {
                     ensure!(key != uid && seen.insert(key), "Task hierarchy would contain a cycle");
                     let target = by_uid.get(key).context("Parent was removed")?;
+                    ensure!(target.hierarchy_issue.is_none(), "Repair the parent hierarchy first");
                     ensure!(
-                        (target.blocked.is_none()
-                            || (target.binding.provider_id.starts_with("pending:")
-                                && target.summary.starts_with("[pending create] ")
-                                && all.iter().filter(|r| r.binding.uid == key).count() == 1))
-                            && (key != binding.uid || target.binding == *binding),
+                        target.blocked.is_none()
+                            && (key != binding.uid || target.binding.id == binding.id),
                         "Parent changed or is ambiguous"
                     );
                     next = target.parent.as_deref();

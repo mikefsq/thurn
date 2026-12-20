@@ -23,7 +23,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     let window = gui.window.clone();
     let add = |name: &str, f: crate::GuiAction| crate::add_action(&window, gui, name, f);
     add("new-event", Box::new(|g| g.calendar_window().new_event_now()));
-    add("new-task", Box::new(|g| g.calendar_window().show_tasks(true)));
+    add("new-task", Box::new(|g| g.tasks_window().capture(false, None, None)));
     add("scheduled", Box::new(|g| g.scheduled_messages()));
     add("open-file", Box::new(|g| g.open_file_dialog()));
     add("save-attachments", Box::new(|g| g.save_all_attachments()));
@@ -109,7 +109,11 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
         let ids = g.selected_ids(false);
         g.apply_rules(ids, "the selected messages");
     }));
-    add("tasks", Box::new(|g| g.calendar_window().show_tasks(false)));
+    add("tasks", Box::new(|g| { g.tasks_window(); }));
+    add("task-from-message", Box::new(|g| {
+        if let Some(row) = g.list.selected() { g.task_from_message(&row); }
+        else { g.set_status("Select a message first.", false); }
+    }));
     add("cal-import", Box::new(|g| g.calendar_window().import()));
     add("cal-export", Box::new(|g| g.calendar_window().export()));
     add("rules", Box::new(|g| settings::Settings::open_rules(g, None)));

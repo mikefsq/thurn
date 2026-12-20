@@ -18,7 +18,7 @@ dev-shots = []
 graph-fixture = ["thurn-core/graph-fixture"]
 default = ["blitz"]
 blitz = ["thurn-render/blitz", "dep:blitz-html", "dep:blitz-dom", "dep:blitz-paint", "dep:blitz-traits", "dep:parley", "dep:stylo",
-    "dep:anyrender", "dep:anyrender_vello_cpu", "dep:image", "dep:serde", "dep:serde_json", "dep:libc", "dep:regex", "dep:data-url"]
+    "dep:anyrender", "dep:anyrender_vello_cpu", "dep:image", "dep:libc", "dep:regex", "dep:data-url"]
 
 [dependencies]
 parley = { version = "0.14", default-features = false, features = ["std"], optional = true }
@@ -30,8 +30,8 @@ blitz-traits = { version = "=0.3.0-beta.8", optional = true }
 anyrender = { version = "0.16", optional = true }
 anyrender_vello_cpu = { version = "0.20", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { workspace = true, optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
 libc = { workspace = true, optional = true }
 regex = { version = "1", optional = true }
 data-url = { version = "0.3", optional = true }
