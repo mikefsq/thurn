@@ -280,7 +280,7 @@ fn folder_and_transfer_scope() -> anyhow::Result<()> {
         g.folders.node_at(pos).is_some_and(|n| n.folder == Some(second))).unwrap();
     let popup = || {
         g.folders.context.borrow().as_ref().unwrap()(pos, g.folders.view.upcast_ref(), 0., 0.);
-        find(g.folders.view.upcast_ref(), &|p: &gtk::PopoverMenu| p.is_visible()).unwrap()
+        crate::local_pim_test::wait_for_popup(g.folders.view.upcast_ref())
     };
     popup().popdown();
     let pop = popup();

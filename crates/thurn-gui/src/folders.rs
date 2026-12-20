@@ -1,4 +1,4 @@
-//! Display All Inboxes, Searches and each account's folder tree with role icons and unread counts.
+//! Display smart mailboxes, searches and each account's folders with icons and counts.
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -64,6 +64,7 @@ fn icon_for(n: &Node) -> &'static str {
     if n.key.is_empty() {
         return "folder-download-symbolic";
     }
+    if crate::vip::node(&n.key).is_some() { return "starred-symbolic"; }
     if crate::searches::tree::is_search(&n.key) {
         return match n.special.as_deref() {
             Some("search-folder") => "folder-symbolic",
@@ -139,7 +140,13 @@ impl FolderPane {
         let roots = root.clone();
         let space_account = move |expander: &gtk::TreeExpander| {
             if expander.is_mapped() && let Some(row) = expander.parent() {
-                let first = expander.list_row().is_some_and(|r| r.depth() == 0 && (r.item() == roots.item(1) || r.item() == roots.item(2)));
+                let first = expander.list_row().is_some_and(|r| {
+                    if r.depth() != 0 { return false; }
+                    let first_account = roots.iter::<glib::BoxedAnyObject>().flatten()
+                        .find(|item| item.borrow::<Node>().key.first().is_some_and(|k| !k.is_empty()));
+                    node_of(r.upcast_ref()).is_some_and(|n| crate::searches::tree::is_search(&n.key))
+                        || r.item() == first_account.map(|item| item.upcast())
+                });
                 row.set_margin_top(if first { 8 } else { 0 });
             }
         };
@@ -153,6 +160,7 @@ impl FolderPane {
             let name = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
             let count = gtk::Label::builder().xalign(1.0).css_classes(["count"]).build();
             row.append(&icon);
+            row.append(&gtk::Label::new(None)); // Colored flag glyph
             setup_labels.borrow_mut().push(CountLabels { item: item.downgrade(), name: name.clone(), count: count.clone() });
             row.append(&name);
             row.append(&count);
@@ -244,7 +252,15 @@ impl FolderPane {
                 bar.add_css_class(&acct_class(&node.key[0]));
             }
             let icon = bar.next_sibling().and_downcast::<gtk::Image>().unwrap();
-            let name = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let flag = icon.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let name = flag.next_sibling().and_downcast::<gtk::Label>().unwrap();
+            let flagged = crate::flagged::node(&node.key);
+            icon.set_visible(flagged.is_none());
+            flag.set_visible(flagged.is_some());
+            if let Some(crate::View::Flagged(color)) = flagged {
+                flag.set_markup(&format!(r#"<span foreground="{}" size="larger">⚑</span>"#,
+                    crate::marks::color_hex(color.unwrap_or_default())));
+            }
             let count = name.next_sibling().and_downcast::<gtk::Label>().unwrap();
             icon.set_icon_name(Some(icon_for(&node)));
             let role = if node.key.is_empty() { Some("inbox") } else if node.depth == 0 { None } else { node.special.as_deref() };
@@ -271,8 +287,8 @@ impl FolderPane {
         }
     }
 
-    pub fn has_unified_children(&self) -> bool {
-        self.structure.borrow().first().is_some_and(|n| n.has_children)
+    pub fn has_children(&self, key: &[String]) -> bool {
+        self.children.borrow().contains_key(key)
     }
 
     /// Keys of folded nodes, to remember them.
@@ -399,7 +415,7 @@ impl FolderPane {
                     return;
                 }
                 let ancestor = if n.key.is_empty() {
-                    key.first().is_some_and(String::is_empty) && !crate::searches::tree::is_search(key)
+                    matches!(key, [a, role] if a.is_empty() && crate::Unified::child(role).is_some())
                 } else { key.starts_with(&n.key) };
                 if ancestor && n.has_children && !row.is_expanded() {
                     row.set_expanded(true);

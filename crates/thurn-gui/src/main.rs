@@ -9,6 +9,9 @@ mod rows;
 use rows::*;
 mod folders_view;
 mod unified;
+mod vip;
+mod flagged;
+mod brand;
 use unified::{Unified, INBOX};
 mod display;
 pub(crate) use display::*;
@@ -154,6 +157,7 @@ row:selected .dim, row:selected .dim-label, .folders row:selected .count { opaci
 row:selected .newsender, row:selected .warn, row:selected .bad, columnview.flags-hidden row:selected .flagged { color: inherit; }
 .msg-header { padding: 8px 12px 6px 12px; }
 .msg-header .sender, .links .link-host { font-weight: bold; }
+.msg-header .brand-logo { border-radius: 50%; }
 .msg-header .subject { font-size: 1.3em; font-weight: bold; margin-top: 4px; }
 .verified { color: mix(@success_color, @theme_fg_color, 0.4); }
 .banner { padding: 3px 12px; }
@@ -212,6 +216,8 @@ columnview.messages > header > button:not(:first-child), .column-grip {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum View {
     Unified(Unified),
+    Vip(i64),
+    Flagged(Option<store::FlagColor>),
     Folder(i64),
 }
 
@@ -231,10 +237,42 @@ fn context_popover(menu: &gio::Menu, parent: &impl IsA<gtk::Widget>) -> gtk::Pop
     pop
 }
 
+// GTK wraps each menu (including submenus) in an automatic scroller. Ask
+// for the whole menu after rebuilding its model, before GTK places it.
+fn size_context_menu(widget: &gtk::Widget) {
+    if let Some(menu) = widget.downcast_ref::<gtk::PopoverMenu>()
+        && let Some(scroll) = menu.child().and_downcast::<gtk::ScrolledWindow>()
+    {
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
+        scroll.set_propagate_natural_height(true);
+    }
+    let mut child = widget.first_child();
+    while let Some(w) = child {
+        size_context_menu(&w);
+        child = w.next_sibling();
+    }
+}
+
 fn popup_at(pop: &impl IsA<gtk::Popover>, from: &gtk::Widget, to: &impl IsA<gtk::Widget>, x: f64, y: f64) {
+    let pop = pop.as_ref();
     let at = from.compute_point(to, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap_or(gtk::graphene::Point::new(0.0, 0.0));
+    // Side placement lets the compositor slide the menu vertically at either edge.
+    pop.set_position(gtk::PositionType::Right);
+    pop.set_valign(gtk::Align::Start);
     pop.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32, at.y() as i32, 1, 1)));
-    pop.popup();
+    if pop.is::<gtk::PopoverMenu>() {
+        size_context_menu(pop.upcast_ref());
+        // GTK inserts section separators at idle. Opening sooner can leave the
+        // Wayland surface smaller than the menu and GTK dismisses it on layout.
+        let pop = pop.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(pop) = pop.upgrade() && pop.parent().is_some_and(|p| p.is_mapped()) {
+                pop.popup();
+            }
+        });
+    } else {
+        pop.popup();
+    }
 }
 
 pub(crate) type GuiAction = Box<dyn Fn(&Rc<Gui>)>;
@@ -573,6 +611,7 @@ More >
 []
   Mark Folder Read | folder.read
   Subscriptions… | folder.subscriptions
+  Account Settings… | folder.settings
 []
 []
   Expand All Folders | win.folders-expand
@@ -599,19 +638,43 @@ More >
         find().unwrap().emit_by_name::<()>("pressed", &[&1i32, &2f64, &2f64]);
         let popup = || local_pim_test::find(view, &|p: &gtk::PopoverMenu| p.is_mapped());
         wait(|| popup().is_some());
+        let menu = popup().unwrap();
+        let height = || menu.measure(gtk::Orientation::Vertical, -1).1;
+        let opening = height();
+        let settled = Rc::new(std::cell::Cell::new(false));
+        let ready = settled.clone();
+        glib::idle_add_local_once(move || ready.set(true));
+        wait(|| settled.get());
+        assert!(menu.is_mapped() && opening > 0 && height() == opening, "menu changed size or closed after opening");
+        assert!(local_pim_test::find(menu.upcast_ref(), &|s: &gtk::ScrolledWindow| {
+            s.policy() != (gtk::PolicyType::Never, gtk::PolicyType::External) || !s.propagates_natural_height()
+        }).is_none(), "context menu can display scrollbars or clip items");
         let expected = if commands.contains(&"reply") {
             MESSAGE_MENU
         } else {
             FOLDER_MENU
         };
         let mut items = Vec::new();
-        menu_items(&popup().unwrap().menu_model().unwrap(), "", &mut items);
+        menu_items(&menu.menu_model().unwrap(), "", &mut items);
         assert_eq!(items.join("\n"), expected.trim_end());
         for name in commands {
             assert!(g.window.is_action_enabled(name), "disabled {name}");
         }
-        popup().unwrap().popdown();
+        menu.popdown();
         wait(|| popup().is_none());
     }
+    // The menu's account can differ from the current mailbox.
+    let selected = g.folders.selected();
+    let pos = (0..g.folders.selection.n_items()).find(|&pos|
+        g.folders.node_at(pos).is_some_and(|n| n.key == ["second"])).unwrap();
+    let view = g.folders.view.upcast_ref::<gtk::Widget>();
+    g.folders.context.borrow().as_ref().unwrap()(pos, view, 5., f64::from(view.height() - 1));
+    let menu = local_pim_test::wait_for_popup(view);
+    gtk::prelude::WidgetExt::activate_action(&menu, "folder.settings", None)?;
+    menu.popdown();
+    wait(|| gtk::Window::list_toplevels().iter().any(|window|
+        local_pim_test::find(window, &|r: &gtk::ListBoxRow| r.is_mapped() && r.has_css_class("mail-group")
+            && r.is_selected() && r.widget_name() == "second").is_some()));
+    assert_eq!(g.folders.selected(), selected);
     Ok(())
 }

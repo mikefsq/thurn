@@ -473,6 +473,7 @@ def gtk_tests(home, address, profile, cli):
         "context_menus_enable_expected_actions",
         "registered_actions_match_the_menu_contract",
         "settings::notification_privacy_settings",
+        "vip::vip_mailbox_and_sender_menu",
         "tools::diagnostics::activity_and_diagnostics",
         "adaptive::responsive_window_matrix",
         "ui::keyboard_mail_navigation",

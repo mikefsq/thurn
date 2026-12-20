@@ -7,7 +7,7 @@ use crate::sync::Remote;
 use crate::{Paths, maildir, send, store};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use crate::platform::{filesystem, permissions};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     answer_account TEXT, answer_folder TEXT, answer_id TEXT,
     sent_id TEXT, route TEXT, file_sent INTEGER NOT NULL DEFAULT 0,
     filed INTEGER NOT NULL DEFAULT 0, answered INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER NOT NULL DEFAULT 0,
     UNIQUE(parent_account, parent_digest), PRIMARY KEY(account, draft_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS outbox_due ON outbox(account,state,send_at);
@@ -141,8 +142,8 @@ impl Store {
 
     fn claim(&self, account: &str, key: &str) -> Result<bool> {
         Ok(self.db.execute(
-            "UPDATE outbox SET state='claimed' WHERE account=?1 AND draft_id=?2 AND state='scheduled'
-               AND send_at<=?3 AND EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id=m.folder_id
+            "UPDATE outbox SET state='claimed',retry_at=0 WHERE account=?1 AND draft_id=?2 AND state='scheduled'
+               AND send_at<=?3 AND retry_at<=?3 AND EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id=m.folder_id
                WHERE f.account=outbox.account AND f.special='drafts' AND m.message_id=outbox.draft_id
                AND m.sha256=outbox.digest AND m.body_state=1)",
             params![account, key, jiff::Timestamp::now().as_second()],
@@ -218,7 +219,7 @@ impl Store {
     }
 
     /// Taking this lock must not discard anything before the deletion commits.
-    pub(super) fn lock_outbox_for_removal(&self, paths: &Paths, account: &str) -> Result<File> {
+    pub(super) fn lock_outbox_for_removal(&self, paths: &Paths, account: &str) -> Result<store::AccountLock> {
         lock_account(&private_dir(paths)?, account)?.context("An outbox operation is in progress. Try again after it finishes.")
     }
 
@@ -260,34 +261,16 @@ pub(crate) fn saved_source(account: &str, raw: &[u8]) -> DraftSource {
     }
 }
 
-/// Earliest Unix retry time for each account and Message-ID after confirmed failure.
-static RETRY: std::sync::Mutex<std::collections::BTreeMap<(String, String), i64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
 const RETRY_AFTER: i64 = 5 * 60;
 
 /// Claimed jobs need recovery, accepted jobs still need filing. Review and
 /// uncertain jobs require explicit user action.
 pub(crate) fn next_due(store: &Store, account: &str) -> Result<Option<i64>> {
-    let mut q = store.db.prepare(
-        "SELECT draft_id,state,send_at FROM outbox WHERE account=?1 AND state IN ('scheduled','claimed','accepted')",
-    )?;
-    let mut rows = q.query([account])?;
-    let mut next: Option<i64> = None;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? != "scheduled" { return Ok(Some(0)); }
-        let key = (account.to_owned(), row.get::<_, String>(0)?);
-        let retry = crate::store::lock(&RETRY).get(&key).copied().unwrap_or(0);
-        let at = row.get::<_, i64>(2)?.max(retry);
-        next = Some(next.map_or(at, |t| t.min(at)));
-    }
-    Ok(next)
-}
-
-fn retry_wait(account: &str, key: &str) -> bool {
-    let now = jiff::Timestamp::now().as_second();
-    let mut retry = crate::store::lock(&RETRY);
-    retry.retain(|_, at| *at > now);
-    retry.contains_key(&(account.to_string(), key.to_string()))
+    Ok(store.db.query_row(
+        "SELECT min(CASE WHEN state='scheduled' THEN max(send_at,retry_at) ELSE 0 END)
+         FROM outbox WHERE account=?1 AND state IN ('scheduled','claimed','accepted')",
+        [account], |r| r.get(0),
+    )?)
 }
 
 fn private_dir(paths: &Paths) -> Result<PathBuf> {
@@ -308,9 +291,13 @@ fn staged(dir: &Path, account: &str, key: &str) -> PathBuf {
     dir.join(sha_hex(format!("{account}\0{key}").as_bytes()))
 }
 
+type Notices = Vec<Result<String, String>>;
+
+/// None means another worker holds the account lock. An empty batch means we
+/// acquired the lock but had nothing to report.
 /// Commit the claim before contacting the server. After a crash, the account lock allows
 /// cleanup while the unresolved claim prevents resubmission.
-pub(crate) async fn process(cfg: &Config, acct: &Account, paths: &Paths, network: &crate::sync::network::Network) -> Result<Vec<Result<String, String>>> {
+pub(crate) async fn process(cfg: &Config, acct: &Account, paths: &Paths, network: &crate::sync::network::Network) -> Result<Option<Notices>> {
     process_jobs(cfg, acct, paths, || network.online(), send::transmit).await
 }
 
@@ -320,8 +307,8 @@ async fn process_with(
     acct: &Account,
     paths: &Paths,
     transmit: impl AsyncFn(&Account, &Paths, &Built) -> Result<send::Route>,
-) -> Result<Vec<Result<String, String>>> {
-    process_jobs(cfg, acct, paths, || true, transmit).await
+) -> Result<Notices> {
+    process_jobs(cfg, acct, paths, || true, transmit).await?.context("Outbox busy")
 }
 
 async fn process_jobs(
@@ -330,10 +317,10 @@ async fn process_jobs(
     paths: &Paths,
     online: impl Fn() -> bool,
     transmit: impl AsyncFn(&Account, &Paths, &Built) -> Result<send::Route>,
-) -> Result<Vec<Result<String, String>>> {
+) -> Result<Option<Notices>> {
     let dir = private_dir(paths)?;
     let Some(_lock) = lock_account(&dir, &acct.name)? else {
-        return Ok(vec![]);
+        return Ok(None);
     };
     let mut store = Store::open(paths)?;
     store.db.pragma_update(None, "synchronous", "FULL")?;
@@ -348,7 +335,7 @@ async fn process_jobs(
     let jobs = {
         let mut q = store.db.prepare(
             "SELECT draft_id,digest,state,send_at FROM outbox WHERE account=?1 AND
-            (state='accepted' OR (state='scheduled' AND send_at<=?2)) ORDER BY send_at",
+            (state='accepted' OR (state='scheduled' AND send_at<=?2 AND retry_at<=?2)) ORDER BY send_at",
         )?;
         q.query_map(params![acct.name, jiff::Timestamp::now().as_second()], |r| {
             Ok((
@@ -370,9 +357,6 @@ async fn process_jobs(
         };
         let result = async {
             if state == "scheduled" {
-                if retry_wait(&acct.name, &key) {
-                    return Ok(());
-                }
                 let Some(id) = store.source_draft(&source)? else { return Ok(()) };
                 let Some(raw) = store.load_body(id)? else { return Ok(()) };
                 if !store.claim(&acct.name, &key)? {
@@ -410,12 +394,13 @@ async fn process_jobs(
                         if files.try_exists()? {
                             fs::remove_dir_all(&files)?;
                         }
+                        // Publish the deadline with the state transition. The original
+                        // send_at must continue to match the signed-off draft bytes.
                         store.db.execute(
-                            "UPDATE outbox SET state='scheduled' WHERE account=?1 AND draft_id=?2 AND state='claimed'",
-                            params![acct.name, key],
+                            "UPDATE outbox SET state='scheduled',retry_at=?3
+                             WHERE account=?1 AND draft_id=?2 AND state='claimed'",
+                            params![acct.name, key, jiff::Timestamp::now().as_second() + RETRY_AFTER],
                         )?;
-                        crate::store::lock(&RETRY)
-                            .insert((acct.name.clone(), key.clone()), jiff::Timestamp::now().as_second() + RETRY_AFTER);
                         return Err(e.context("Not sent. Trying again in five minutes"));
                     }
                     Err(e) => {
@@ -448,7 +433,7 @@ async fn process_jobs(
             notes.push(Err(format!("Outbox {key}: {e:#}")));
         }
     }
-    Ok(notes)
+    Ok(Some(notes))
 }
 
 async fn prepare(store: &mut Store, cfg: &Config, paths: &Paths, source: &DraftSource, raw: &[u8], at: i64, files: &Path) -> Result<(Built, Option<crate::compose::MessageOrigin>)> {
@@ -645,7 +630,7 @@ password="unused"
     }
 
     async fn process(cfg: &Config, acct: &Account, paths: &Paths) -> Result<Vec<Result<String, String>>> {
-        super::process(cfg, acct, paths, &crate::sync::network::Network::new(true)).await
+        super::process(cfg, acct, paths, &crate::sync::network::Network::new(true)).await?.context("Outbox busy")
     }
 
     #[tokio::test]
@@ -688,10 +673,8 @@ password="unused"
         store.register_schedule(&d, &built).unwrap();
         assert_eq!(next_due(&store, "a").unwrap(), Some(100));
         assert_eq!(next_due(&store, "other").unwrap(), None);
-        let key = ("a".to_string(), built.message_id);
-        crate::store::lock(&RETRY).insert(key.clone(), jiff::Timestamp::now().as_second() + 300);
-        assert!(next_due(&store, "a").unwrap().unwrap() > 100);
-        crate::store::lock(&RETRY).remove(&key);
+        store.db.execute("UPDATE outbox SET retry_at=400", []).unwrap();
+        assert_eq!(next_due(&store, "a").unwrap(), Some(400));
         for (state, due) in [("claimed", Some(0)), ("accepted", Some(0)), ("review", None), ("uncertain", None)] {
             store.db.execute("UPDATE outbox SET state=?1", [state]).unwrap();
             assert_eq!(next_due(&store, "a").unwrap(), due);
@@ -755,8 +738,11 @@ password="unused"
             tokio::task::yield_now().await;
             Ok(send::Route::Smtp)
         };
-        let (first, second) = tokio::join!(process_with(&cfg, acct, &paths, &accept), process_with(&cfg, acct, &paths, &accept));
-        let notices: Vec<_> = first.unwrap().into_iter().chain(second.unwrap()).collect();
+        let worker = || process_jobs(&cfg, acct, &paths, || true, &accept);
+        let (first, second) = tokio::join!(worker(), worker());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first.is_none(), second.is_none(), "exactly one worker should see a busy lock");
+        let notices = first.or(second).unwrap();
         assert!(
             notices
                 .iter()
@@ -1087,6 +1073,49 @@ password="unused"
     }
 
     #[tokio::test]
+    #[ignore = "subprocess for retry_deadline_survives_sender_exit"]
+    async fn transient_failure_in_child() -> Result<()> {
+        let data_dir = PathBuf::from(std::env::var_os("THURN_OUTBOX_TEST").context("Missing test profile")?);
+        let paths = Paths { config_file: data_dir.join("config.toml"), data_dir };
+        let cfg = fixture().2;
+        let notes = process_with(&cfg, &cfg.accounts[0], &paths,
+            async |_, _, _| Err(anyhow::anyhow!("451 temporary failure").context(send::NotSent))).await?;
+        assert!(matches!(notes.as_slice(), [Err(e)] if e.contains("Trying again")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_deadline_survives_sender_exit() -> Result<()> {
+        let (_dir, paths, cfg, mut store, folder) = fixture();
+        let raw = fs::read(send::postpone(&store, &draft(&cfg))?.unwrap())?;
+        let id = index(&mut store, folder, &raw);
+        let key = store.row(id)?.unwrap().message_id.unwrap();
+        let before = jiff::Timestamp::now().as_second();
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", "store::outbox::tests::transient_failure_in_child"])
+            .env("THURN_OUTBOX_TEST", &paths.data_dir).status()?;
+        assert!(status.success());
+        let due = next_due(&store, "a")?.unwrap();
+        assert!((before + RETRY_AFTER..=jiff::Timestamp::now().as_second() + RETRY_AFTER).contains(&due));
+        drop(store);
+        let store = Store::open(&paths)?;
+        assert_eq!(next_due(&store, "a")?, Some(due));
+        assert!(!store.claim("a", &key)?);
+        let calls = std::cell::Cell::new(0);
+        let accept = async |_: &Account, _: &Paths, _: &Built| {
+            calls.set(calls.get() + 1);
+            Ok(send::Route::Smtp)
+        };
+        assert!(process_with(&cfg, &cfg.accounts[0], &paths, &accept).await?.is_empty());
+        assert_eq!(calls.get(), 0);
+        store.db.execute("UPDATE outbox SET retry_at=unixepoch()-1", [])?;
+        process_with(&cfg, &cfg.accounts[0], &paths, &accept).await?;
+        assert_eq!(calls.get(), 1);
+        assert_eq!(store.row(id)?.unwrap().draft_schedule, Some(DraftSchedule::Accepted));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unsent_transmit_failure_returns_to_the_schedule_with_backoff() {
         let (_dir, paths, cfg, mut store, folder) = fixture();
         let raw = fs::read(send::postpone(&store, &draft(&cfg)).unwrap().unwrap()).unwrap();
@@ -1099,7 +1128,7 @@ password="unused"
             Err(anyhow::anyhow!("could not resolve the server").context(send::NotSent))
         };
         let deferred = process_jobs(&cfg, &cfg.accounts[0], &paths, || false, &offline).await.unwrap();
-        assert!(deferred.is_empty());
+        assert!(deferred.unwrap().is_empty());
         assert_eq!(calls.get(), 0);
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         for _ in 0..2 {
@@ -1111,16 +1140,16 @@ password="unused"
         assert!(!files.exists());
         // A prolonged outage must never exhaust the retries for a confirmed unsent message.
         for attempt in 2..=20 {
-            crate::store::lock(&RETRY).remove(&("a".to_string(), key.clone()));
+            store.db.execute("UPDATE outbox SET retry_at=0", []).unwrap();
             process_with(&cfg, &cfg.accounts[0], &paths, &offline).await.unwrap();
             assert_eq!(calls.get(), attempt);
             assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         }
-        crate::store::lock(&RETRY).remove(&("a".to_string(), key.clone()));
+        store.db.execute("UPDATE outbox SET retry_at=0", []).unwrap();
         let notes = process(&cfg, &cfg.accounts[0], &paths).await.unwrap();
         assert!(notes.iter().all(|n| n.as_ref().is_err_and(|e| e.contains("Trying again"))), "{notes:?}");
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
-        crate::store::lock(&RETRY).remove(&("a".to_string(), key.clone()));
+        store.db.execute("UPDATE outbox SET retry_at=0", []).unwrap();
         let accept = async |_: &Account, _: &Paths, _: &Built| Ok(send::Route::Smtp);
         process_with(&cfg, &cfg.accounts[0], &paths, &accept).await.unwrap();
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Accepted));

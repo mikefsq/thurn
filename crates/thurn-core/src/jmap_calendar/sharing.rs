@@ -1,6 +1,5 @@
 //! Server-side JMAP calendar subscriptions and per-principal sharing.
 use super::*;
-use crate::jmap::Client;
 
 const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 
@@ -57,6 +56,7 @@ pub struct Share {
     pub access: Access,
     pub can_reshare: bool,
     pub can_delete: bool,
+    pub identified: bool,
     id: String,
 }
 
@@ -65,6 +65,8 @@ pub struct Sharing {
     pub people: Vec<Share>,
     pub may_share: bool,
     pub has_directory: bool,
+    pub listed: bool,
+    pub rights: Rights,
     pub owner: String,
     pub access: Access,
     state: String,
@@ -73,7 +75,7 @@ pub struct Sharing {
     remote: String,
 }
 
-async fn get_calendar(api: &CollectionApi, url: &str) -> Result<(Value, String)> {
+pub(super) async fn get_calendar(api: &CollectionApi, url: &str) -> Result<(Value, String)> {
     let id = source(url)?.1;
     let page = api.call("Calendar/get", json!({"ids":[id]})).await?;
     let calendar = array(&page, "list")?
@@ -83,8 +85,9 @@ async fn get_calendar(api: &CollectionApi, url: &str) -> Result<(Value, String)>
     Ok((calendar.clone(), field(&page, "state")?.into()))
 }
 
-fn directory(acct: &Account, client: &Client) -> Result<CollectionApi> {
-    CollectionApi::from_session(acct, client, PRINCIPALS)
+fn directory(acct: &Account, api: &CollectionApi) -> Result<CollectionApi> {
+    let dir = api.client.calendar_account(&api.account).directory.context("No sharing directory")?;
+    CollectionApi::for_account(acct, &api.client, PRINCIPALS, dir)
         .context("Your sign-in does not provide access to the sharing directory")
 }
 
@@ -131,21 +134,25 @@ pub async fn sharing(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<Sh
     let may_share = !api.read_only() && data["myRights"]["mayShare"] == true;
     let mut shares = vec![];
     let mut has_directory = false;
-    if may_share {
+    let account = client.calendar_account(&api.account);
+    let listed = data["shareWith"].is_object() || (may_share && data.get("shareWith") == Some(&Value::Null));
+    if listed {
         let empty = serde_json::Map::new();
         let entries = match &data["shareWith"] {
             Value::Null => &empty,
             Value::Object(map) => map,
             _ => anyhow::bail!("Invalid calendar sharing list"),
         };
-        let ids = entries.keys().cloned().collect::<Vec<_>>();
-        let names = match directory(acct, &client) {
+        let others = |id: &str| account.principal.as_deref() != Some(id) && account.owner.as_deref() != Some(id);
+        let ids = entries.keys().filter(|id| others(id)).cloned().collect::<Vec<_>>();
+        let names = match directory(acct, &api) {
             Ok(api) => people(&api, &ids).await.ok(),
             Err(_) => None,
         };
         has_directory = names.is_some();
         let names = names.unwrap_or_default();
         for (id, rights) in entries {
+            if !others(id) { continue; }
             let person = names.get(id);
             shares.push(Share {
                 name: person.and_then(|p| p["name"].as_str()).unwrap_or(id).into(),
@@ -156,13 +163,15 @@ pub async fn sharing(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<Sh
                 access: Access::from_rights(rights),
                 can_reshare: rights["mayShare"] == true,
                 can_delete: rights["mayDelete"] == true,
+                identified: person.is_some_and(|p| p["name"].as_str().is_some_and(|s| !s.is_empty()) || p["email"].as_str().is_some_and(|s| !s.is_empty())),
                 id: id.clone(),
             });
         }
     }
     shares.sort_by_key(|p| p.name.to_lowercase());
     Ok(Sharing {
-        people: shares,
+        people: shares, listed,
+        rights: rights::effective(api.read_only(), &data, account.may_create),
         may_share,
         has_directory,
         owner,
@@ -230,7 +239,7 @@ pub async fn change_share(
     access: Option<Access>,
 ) -> Result<()> {
     ensure!(
-        original.may_share && acct.name == original.account && acct.jmap_calendars(),
+        original.may_share && original.listed && acct.name == original.account && acct.jmap_calendars(),
         "You cannot manage this calendar's sharing"
     );
     let client = crate::jmap::session(acct, paths).await?;
@@ -244,7 +253,7 @@ pub async fn change_share(
     let existing = &data["shareWith"];
     let id = if let Some(person) = person {
         ensure!(
-            existing.get(&person.id).is_some() && original.people.iter().any(|p| p.id == person.id),
+            existing.get(&person.id).is_some() && original.people.iter().any(|p| p.id == person.id && p.identified),
             "This person no longer has access"
         );
         person.id.clone()
@@ -261,13 +270,20 @@ pub async fn change_share(
             original.has_directory,
             "This server cannot look up people by email."
         );
-        let id = resolve(&directory(acct, &client)?, email).await?;
+        let id = resolve(&directory(acct, &api)?, email).await?;
         ensure!(
             existing.get(&id).is_none(),
             "This person already has access. Edit their permission instead."
         );
         id
     };
+    let account = client.calendar_account(&api.account);
+    ensure!(account.principal.as_ref() != Some(&id) && account.owner.as_ref() != Some(&id), "Cannot change owner or your own access");
+    if let Some(role) = access {
+        for (key, value) in role.rights()?.as_object().unwrap() {
+            ensure!(value != true || existing[&id][key] == true || data["myRights"][key] == true, "You cannot grant {key}");
+        }
+    }
     set(
         &api,
         "Calendar",

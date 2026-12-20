@@ -219,7 +219,7 @@ fn welcome_account_setup() -> anyhow::Result<()> {
     let mut last = "IMAP";
     for (label, action) in [
         ("Google", "Continue with Google"), ("Microsoft 365", "Continue with Microsoft"),
-        ("Fastmail", "Continue with Fastmail"), ("Local Maildir", "Add Maildir"),
+        ("Fastmail", "Continue with Fastmail"), ("iCloud", "Add Account"), ("Local Maildir", "Add Maildir"),
         ("CalDAV", "Add Calendar Account"), ("CardDAV", "Add Contacts Account"),
         ("JMAP", "Add Account"), ("IMAP", "Add Account"),
     ] {
@@ -230,6 +230,30 @@ fn welcome_account_setup() -> anyhow::Result<()> {
         assert!(find(&dlg, &|b: &gtk::Button| b.is_mapped() && b.label().as_deref() == Some(action)).is_some());
         assert!(error().is_none());
         assert_eq!(email.text(), "me@example.org");
+        if label == "iCloud" {
+            let apple = || find(&dlg, &|l: &gtk::Label| l.is_mapped() && l.text() == "Apple Account");
+            assert!(apple().is_none());
+            let mail = find(&dlg, &|b: &gtk::CheckButton| b.is_mapped() && b.label().as_deref() == Some("Mail")).unwrap();
+            for service in ["Contacts", "Calendars"] {
+                let check = find(&dlg, &|b: &gtk::CheckButton| b.is_mapped() && b.label().as_deref() == Some(service)).unwrap();
+                assert!(!check.is_active());
+                check.set_active(true);
+                assert!(apple().is_some());
+                mail.set_active(false);
+                assert!(!email.is_mapped() && check.is_active());
+                let login = apple().unwrap().mnemonic_widget().unwrap().downcast::<gtk::Entry>().unwrap();
+                assert_eq!(login.placeholder_text().as_deref(), Some("me@example.org"));
+                login.set_text("apple@example.org");
+                mail.set_active(true);
+                assert!(email.is_mapped());
+                assert_eq!(email.text(), "me@example.org");
+                login.set_text("");
+                check.set_active(false);
+                assert!(apple().is_none());
+            }
+            click(&dlg, "Add Account");
+            assert!(find(&dlg, &|l: &gtk::Label| l.text() == "Enter your Apple app-specific password.").is_some());
+        }
         // The isolated Linux runner intercepts the browser, denies consent and
         // sends the state back through the real localhost callback.
         if label == "Microsoft 365" && std::env::var_os("THURN_TEST_DENY_OAUTH").is_some() {
@@ -269,6 +293,15 @@ fn welcome_account_setup() -> anyhow::Result<()> {
                 == Some(page))
             .is_some()
         );
+        if page != "local" {
+            let provider = find(&dlg, &|d: &gtk::DropDown| d.is_mapped()).unwrap();
+            let url = find(&dlg, &|e: &gtk::Entry| e.is_mapped()
+                && e.placeholder_text().is_some_and(|p| p.starts_with("base URL"))).unwrap();
+            provider.set_selected(2);
+            assert_eq!(url.text(), if page == "calendars" { "https://caldav.icloud.com/" } else { "https://contacts.icloud.com/" });
+            provider.set_selected(0);
+            assert!(url.text().is_empty());
+        }
         click(&dlg, "Cancel");
         wait(|| g.windows.settings.borrow().is_none());
     }

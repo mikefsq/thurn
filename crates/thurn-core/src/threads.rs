@@ -144,6 +144,7 @@ mod tests {
             latest_sent_action: None,
             has_body: true,
             check: 0,
+            vip: false,
             new_sender: false,
             attachment: false,
             flag_color: Default::default(),

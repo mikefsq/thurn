@@ -1,0 +1,223 @@
+use super::*;
+use TaskChange::{Delete, SetDone};
+use std::slice::from_ref;
+
+fn dav() -> Calendar {
+    Calendar {
+        id: 1, account: "work".into(), url: "https://dav.example/123/".into(), name: "Inbox".into(),
+        color: String::new(), readonly: false, delegated: false, visible: true, sync_enabled: true,
+        components: vec!["VEVENT".into(), "VTODO".into()],
+        details: Details { service: Service::CalDav, ..Default::default() },
+    }
+}
+
+fn resource(parts: &str) -> String {
+    format!("BEGIN:VCALENDAR\nVERSION:2.0\n{parts}\nEND:VCALENDAR\n")
+}
+
+fn item(uid: &str, fields: &str) -> String {
+    format!("BEGIN:VTODO\nUID:{uid}\nSUMMARY:Test\n{fields}\nEND:VTODO")
+}
+
+fn object(parts: &str) -> Object {
+    Object { id: 5, calendar: 1, graph: Default::default(), url: "https://dav.example/123/a.ics".into(),
+        etag: "\"old\"".into(), ical: parse_ical(&resource(parts)).unwrap() }
+}
+
+#[test]
+fn identity_scopes_moves_and_mixed_collection_aliases() -> Result<()> {
+    let a = dav();
+    let mut b = a.clone();
+    b.account = "personal".into();
+    let mut o = object(&item("same", ""));
+    let selected = |c: &Calendar, o: &Object| tasks(from_ref(c), from_ref(o)).remove(0);
+    let task = selected(&a, &o);
+    assert_ne!(a.task_list_id(), b.task_list_id());
+    assert_ne!(task.binding.id, selected(&b, &o).binding.id);
+    assert!(task.binding.moved(b.task_list_id(), "new".into()).is_err());
+    o.etag = "\"new\"".into();
+    let refreshed = selected(&a, &o);
+    assert_eq!(task.binding, refreshed.binding);
+    assert_ne!(task.revision, refreshed.revision);
+    let mut dest = a.clone();
+    dest.url.push_str("another/");
+    let moved = task.binding.moved(dest.task_list_id(), "different-id".into())?;
+    assert_eq!(task.binding.id, moved.id);
+    assert_ne!(task.binding.provider_id, moved.provider_id);
+    assert_ne!(task.binding.list, moved.list);
+    let mut jmap = a.clone();
+    jmap.details.service = Service::Jmap;
+    jmap.url = "jmap-account:primary:not-123".into();
+    assert!(!jmap.has_tasks());
+    assert_ne!(a.task_list_id(), jmap.task_list_id());
+    assert_eq!(jmap.shared_task_list("https://dav.example/123", &[a.clone(), b.clone()]), Some(a.task_list_id()));
+    assert_eq!(jmap.shared_task_list(&a.url, &[b]), None);
+    assert_eq!(jmap.shared_task_list(&a.url, &[a.clone(), a.clone()]), None);
+    assert_eq!(jmap.shared_task_list("https://other.example/123", &[a]), None);
+    Ok(())
+}
+
+#[test]
+fn task_support_is_discovered_separately_from_events() {
+    let mut c = dav();
+    c.components = vec!["VTODO".into()];
+    assert!(c.can_create_task() && !c.has_events());
+    c.components.clear();
+    assert!(!c.has_tasks());
+    c.details.component_status = Some(404);
+    assert!(c.has_tasks());
+    c.details.component_status = Some(403);
+    assert!(!c.has_tasks());
+    c.details.component_status = Some(404);
+    for service in [Service::Graph, Service::Jmap, Service::Feed, Service::Unknown] {
+        c.details.service = service;
+        assert!(!c.has_tasks());
+    }
+}
+
+#[test]
+fn defer_planning_and_deadline_are_distinct() {
+    let task = |fields| tasks(&[dav()], &[object(&item("task", fields))]).remove(0);
+    let t = task("DTSTART:20261219T090000\nDUE;VALUE=DATE:20261220");
+    assert_eq!(t.start, Some(TaskDate::Time { local: civil::date(2026, 12, 19).at(9, 0, 0, 0), zone: None }));
+    assert_eq!(t.deadline, Some(TaskDate::Day(civil::date(2026, 12, 20))));
+    assert_eq!(t.planned, None);
+    let t = task("DUE;TZID=Europe/Paris:20261220T113000");
+    assert_eq!(t.deadline, Some(TaskDate::Time { local: civil::date(2026, 12, 20).at(11, 30, 0, 0), zone: Some("Europe/Paris".into()) }));
+    assert!(t.start.is_none() && t.planned.is_none());
+}
+
+#[test]
+fn completion_indicators_reopen_and_cancellation() -> Result<()> {
+    for fields in [
+        "STATUS:COMPLETED", "COMPLETED:20261220T090000Z", "PERCENT-COMPLETE:100",
+        "STATUS:IN-PROCESS\nCOMPLETED:20261220T090000Z\nPERCENT-COMPLETE:25",
+        "STATUS:NEEDS-ACTION\nPERCENT-COMPLETE:100", "STATUS:COMPLETED\nPERCENT-COMPLETE:0",
+    ] {
+        let mut t = ical::parse(&item("t", fields)).unwrap();
+        assert_eq!(state(&t), (true, false), "{fields}");
+        set_completion(&mut t, false)?;
+        assert_eq!(state(&t), (false, false));
+        assert_eq!(t.text("STATUS"), "NEEDS-ACTION");
+        assert!(t.get("COMPLETED").is_none());
+        assert_eq!(t.text("PERCENT-COMPLETE"), "0");
+        set_completion(&mut t, true)?;
+        assert_eq!(t.text("STATUS"), "COMPLETED");
+        assert_eq!(t.text("PERCENT-COMPLETE"), "100");
+        let stamp = t.text("COMPLETED");
+        assert!(stamp.ends_with('Z') && parse_stamp(&stamp, Tz::UTC).is_some());
+        assert_eq!(stamp, t.text("DTSTAMP"));
+        assert_eq!(stamp, t.text("LAST-MODIFIED"));
+    }
+    let o = object(&item("t", "STATUS:CANCELLED\nCOMPLETED:20261220T090000Z\nPERCENT-COMPLETE:100"));
+    let c = dav();
+    let t = tasks(from_ref(&c), from_ref(&o)).remove(0);
+    assert!(t.cancelled && !t.done);
+    for done in [true, false] {
+        assert_eq!(replacement(&c, &o, &t, SetDone(done)).unwrap_err().to_string(), CANCELLED);
+    }
+    assert!(replacement(&c, &o, &t, Delete)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn edit_and_remove_are_distinct_rights() {
+    let mut c = dav();
+    let o = object(&item("a", ""));
+    let t = tasks(from_ref(&c), from_ref(&o)).remove(0);
+    c.details.rights = Rights { edit: Some(false), remove: Some(true), rsvp: Some(true), write_own: Some(true), ..Default::default() };
+    assert!(c.can_update());
+    assert!(replacement(&c, &o, &t, SetDone(true)).is_err());
+    assert!(replacement(&c, &o, &t, Delete).unwrap().is_none());
+    let two = object(&format!("{}\n{}", item("a", ""), item("b", "")));
+    assert!(replacement(&c, &two, &t, Delete).is_err());
+    c.details.rights.edit = Some(true);
+    c.details.rights.remove = Some(false);
+    assert!(replacement(&c, &o, &t, SetDone(true)).is_ok());
+    assert!(replacement(&c, &o, &t, Delete).is_err());
+    c.details.rights.read = Some(false);
+    assert!(replacement(&c, &o, &t, SetDone(true)).is_err());
+}
+
+#[test]
+fn series_detached_instances_and_ambiguous_ids_are_protected() {
+    let c = dav();
+    let master = item("x", "DTSTART:20261220T080000Z\nRRULE:FREQ=DAILY");
+    let exception = item("x", "RECURRENCE-ID;TZID=Europe/Berlin:20261221T090000");
+    let full = format!("{master}\n{exception}");
+    let both = tasks(from_ref(&c), &[object(&full)]);
+    assert_ne!(both[0].binding.id, both[1].binding.id);
+    for parts in [master, exception, full, item("x", "RDATE:20261220T080000Z"),
+        format!("{}\n{}", item("x", ""), item("x", "")), item("", ""), item("x", "UID:y")] {
+        let o = object(&parts);
+        for t in tasks(from_ref(&c), from_ref(&o)) {
+            for change in [SetDone(true), SetDone(false), Delete] {
+                assert!(replacement(&c, &o, &t, change).is_err(), "{parts}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_changes_preserve_every_other_component_and_check_the_selected_revision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths { data_dir: dir.path().into(), config_file: dir.path().join("config.toml") };
+    let cfg: Config = toml::from_str("")?;
+    let acct = cfg.pim_account(LOCAL_PIM)?;
+    let store = Store::open(&paths)?;
+    local_pim::create_calendar(&paths, "Tasks", "")?;
+    let cals = calendars(&store)?;
+    let c = &cals[0];
+    let parts = format!("BEGIN:VTIMEZONE\nTZID:Vendor\nBEGIN:STANDARD\nTZOFFSETTO:+0200\nEND:STANDARD\nEND:VTIMEZONE\n{}\n{}\nBEGIN:VEVENT\nUID:event\nSUMMARY:Meeting\nEND:VEVENT",
+        item("other", "RRULE:FREQ=DAILY\nATTENDEE;CN=Pat:mailto:p@example.org"),
+        item("target", "DTSTART;TZID=Vendor:20261219T090000\nDUE;VALUE=DATE:20261220\nRELATED-TO:parent\nRELATED-TO;RELTYPE=PARENT:p\nRELATED-TO;RELTYPE=CHILD:c\nRELATED-TO;RELTYPE=SIBLING:s\nRELATED-TO;RELTYPE=X-DEPENDS:x\nX-APPLE-SORT-ORDER:-2\nX-EXTRA;X-CUSTOM=\"a:b\":preserve\nSTATUS;X-KEEP=yes:IN-PROCESS\nPERCENT-COMPLETE;X-KEEP=yes:12\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT5M\nEND:VALARM"));
+    let data = resource(&parts);
+    assert_ne!(parse_ical(&data), ical::parse(&data), "fixture must exercise zone normalization");
+    store.put_event(c.id, "local:item", "original", &data)?;
+    let read = || -> Result<Task> {
+        Ok(tasks(&cals, &lookup(&store, &cals, Lookup::Tasks)?).into_iter().find(|t| t.binding.uid == "target").unwrap())
+    };
+    let stored = || ical::parse(&store.events(Some(c.id)).unwrap()[0].data).unwrap();
+    let t = read()?;
+    let detached = resource(&item("target", "RECURRENCE-ID:20261220T090000Z"));
+    store.put_event(c.id, "local:detached", "v1", &detached)?;
+    assert!(change_task(&acct, &paths, c, &t, Delete).await.unwrap_err().to_string().contains("multiple resources"));
+    store.delete_event(c.id, "local:detached")?;
+    change_task(&acct, &paths, c, &t, SetDone(true)).await?;
+    let mut expected = ical::parse(&data).unwrap();
+    let mut saved = stored();
+    let changed = &mut saved.children[2];
+    assert_eq!(state(changed), (true, false));
+    for key in ["DTSTAMP", "LAST-MODIFIED", "COMPLETED"] {
+        assert!(changed.text(key).ends_with('Z'));
+        changed.remove(key);
+    }
+    for key in ["STATUS", "PERCENT-COMPLETE"] {
+        let p = changed.props.iter_mut().find(|p| p.name == key).unwrap();
+        assert_eq!(p.param("X-KEEP"), Some("yes"));
+        p.value.clone_from(&expected.children[2].get(key).unwrap().value);
+    }
+    assert_eq!(saved, expected);
+    assert!(change_task(&acct, &paths, c, &t, Delete).await.is_err());
+    let reopened = read()?;
+    change_task(&acct, &paths, c, &reopened, SetDone(false)).await?;
+    assert!(!read()?.done);
+    change_task(&acct, &paths, c, &read()?, Delete).await?;
+    expected.children.remove(2);
+    assert_eq!(stored(), expected);
+    let url = create_task(&acct, &paths, c, "Alone", None).await?;
+    let task = tasks(&cals, &lookup(&store, &cals, Lookup::Url(&url))?).remove(0);
+    change_task(&acct, &paths, c, &task, Delete).await?;
+    assert!(lookup(&store, &cals, Lookup::Url(&url))?.is_empty());
+    assert_eq!(stored(), expected);
+    Ok(())
+}
+
+#[test]
+fn rewriting_refuses_malformed_or_concatenated_resources() {
+    let data = resource(&item("a", ""));
+    for invalid in [format!("{data}{data}"), data.replace("END:VTODO", "END:VEVENT"),
+        data.replace("SUMMARY:Test", "bad line")] {
+        assert!(ical::parse_for_edit(&invalid).is_none());
+    }
+}

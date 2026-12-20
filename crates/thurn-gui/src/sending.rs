@@ -10,10 +10,6 @@ pub(super) struct SendQueue {
     pub(super) quit_after_compose: Cell<bool>,
 }
 
-/// Keep the full undo period even when quitting.
-pub(super) const UNDO_SEND: Duration = Duration::from_secs(10);
-
-
 pub(super) struct Pending {
     pub(super) due: Instant,
     row: gtk::Box,
@@ -209,6 +205,11 @@ impl Gui {
     /// Send after a few seconds, so it can still be undone.
     pub(super) fn queue_send(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) -> bool {
         if self.send_queue.pending.borrow().iter().any(|p| Rc::ptr_eq(&p.window, &window)) { return false; }
+        let delay = self.cfg().compose.undo_delay();
+        if delay.is_zero() {
+            self.submit_pending(draft, window);
+            return true;
+        }
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.add_css_class("statusbar");
         let subject = if draft.subject.trim().is_empty() { "(No subject)" } else { &draft.subject };
@@ -227,9 +228,20 @@ impl Gui {
         });
         row.append(&label);
         row.append(&countdown);
+        let send = gtk::Button::with_label("Send Now");
+        send.update_property(&[gtk::accessible::Property::Label(&format!("Send {description} now"))]);
+        let (gui, target) = (self.weak.clone(), row.downgrade());
+        send.connect_clicked(move |_| {
+            if let (Some(g), Some(row)) = (gui.upgrade(), target.upgrade())
+                && let Some(p) = g.take_pending(&row)
+            {
+                g.submit_pending(p.draft, p.window);
+            }
+        });
+        row.append(&send);
         row.append(&cancel);
         self.undo.append(&row);
-        self.send_queue.pending.borrow_mut().push(Pending { due: Instant::now() + UNDO_SEND, draft, window, row, countdown });
+        self.send_queue.pending.borrow_mut().push(Pending { due: Instant::now() + delay, draft, window, row, countdown });
         self.undo.set_visible(true);
         if !self.window.is_visible() { self.window.present(); }
         self.wake_at(Instant::now() + Duration::from_secs(1));
@@ -247,14 +259,23 @@ impl Gui {
         self.undo.set_visible(!pending.is_empty());
     }
 
-    fn undo_pending(&self, row: &gtk::Box) {
+    fn take_pending(&self, row: &gtk::Box) -> Option<Pending> {
         let mut queue = self.send_queue.pending.borrow_mut();
-        let Some(index) = queue.iter().position(|p| p.row == *row) else { return };
+        let index = queue.iter().position(|p| p.row == *row)?;
         let p = queue.remove(index);
         drop(queue);
         self.undo.remove(row);
         self.show_pending();
-        p.window.reopen();
+        Some(p)
+    }
+
+    fn undo_pending(&self, row: &gtk::Box) {
+        if let Some(p) = self.take_pending(row) { p.window.reopen(); }
+    }
+
+    fn submit_pending(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) {
+        self.set_status(&format!("sending from {}…", draft.from.email), false);
+        window.submit(draft, thurn_core::send::ComposeAction::Send);
     }
 
     #[cfg(any(test, feature = "dev-shots"))]
@@ -273,8 +294,7 @@ impl Gui {
         };
         for p in due {
             self.undo.remove(&p.row);
-            self.set_status(&format!("sending from {}…", p.draft.from.email), false);
-            p.window.submit(p.draft, thurn_core::send::ComposeAction::Send);
+            self.submit_pending(p.draft, p.window);
         }
         self.show_pending();
     }

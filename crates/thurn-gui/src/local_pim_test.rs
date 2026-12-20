@@ -1,5 +1,11 @@
 use super::*;
 
+pub(crate) fn wait_for_popup(view: &gtk::Widget) -> gtk::Popover {
+    let popup = || find(view, &|p: &gtk::Popover| p.is_mapped());
+    crate::live::tests::wait(|| popup().is_some());
+    popup().unwrap()
+}
+
 pub(crate) fn find<T: IsA<gtk::Widget>>(w: &gtk::Widget, matches: &impl Fn(&T) -> bool) -> Option<T> {
     if let Ok(t) = w.clone().downcast::<T>()
         && matches(&t)

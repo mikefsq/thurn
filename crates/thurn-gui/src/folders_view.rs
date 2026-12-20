@@ -1,6 +1,10 @@
 use super::*;
 
 pub(super) struct FolderState {
+    pub(super) flag_counts: Cell<[i64; store::FlagColor::ALL.len()]>,
+    pub(super) vips: RefCell<Vec<store::Vip>>,
+    pub(super) vip_generation: Cell<u64>,
+    pub(super) vip_pending: RefCell<Vec<i64>>,
     pub(super) list: RefCell<Vec<Folder>>,
     pub(super) dirty: Cell<bool>,
     pub(super) loading: Cell<bool>,
@@ -13,6 +17,8 @@ pub(super) struct FolderState {
 impl Default for FolderState {
     fn default() -> Self {
         Self {
+            flag_counts: Default::default(),
+            vips: Default::default(), vip_generation: Default::default(), vip_pending: Default::default(),
             list: Default::default(), dirty: Default::default(),
             loading: Default::default(), last_load: Cell::new(Instant::now()),
             restoring: Default::default(), collapsed: Default::default(),
@@ -35,6 +41,8 @@ impl Gui {
                     && cfg.mailbox_names().any(|a| a == f.account)).map(|f| f.id).collect()
             }
             View::Folder(id) => vec![id],
+            View::Flagged(_) => flagged::folders(&self.folder_state.list.borrow(), &self.cfg()),
+            View::Vip(_) => vip::folders(&self.folder_state.list.borrow(), &self.cfg()),
         }
     }
 }
@@ -47,14 +55,22 @@ impl Gui {
         }
         let paths = self.paths.clone();
         let weak = self.weak.clone();
+        let cfg = self.cfg();
         self.folder_state.last_load.set(Instant::now());
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || Store::open_reader(&paths).and_then(|store| store.folders())).await;
+            let result = gio::spawn_blocking(move || Store::open_reader(&paths).and_then(|store| {
+                let folders = store.folders()?;
+                let vips = store.vips(&vip::folders(&folders, &cfg))?;
+                let counts = store.flag_counts(&flagged::folders(&folders, &cfg))?;
+                Ok((folders, vips, counts))
+            })).await;
             let Some(gui) = weak.upgrade() else { return };
             gui.folder_state.loading.set(false);
             if gui.folder_state.dirty.get() { dispatch::wake(); }
             match result {
-                Ok(Ok(folders)) => {
+                Ok(Ok((folders, vips, counts))) => {
+                    gui.folder_state.flag_counts.set(counts);
+                    gui.folder_state.vips.replace(vips);
                     gui.apply_folders(folders);
                     gui.notify_new_mail();
                 }
@@ -92,8 +108,12 @@ impl Gui {
     pub(super) fn collapsed_folders(&self) -> HashSet<Vec<String>> {
         let mut collapsed = self.folders.collapsed();
         // The first sync can deliver the inbox before any other roles exist.
-        if !self.folders.has_unified_children() && self.folder_state.collapsed.borrow().contains(&INBOX.key()) {
+        if !self.folders.has_children(&INBOX.key()) && self.folder_state.collapsed.borrow().contains(&INBOX.key()) {
             collapsed.insert(INBOX.key());
+        }
+        let key = flagged::key(None);
+        if !self.folders.has_children(&key) && self.folder_state.collapsed.borrow().contains(&key) {
+            collapsed.insert(key);
         }
         collapsed
     }
@@ -102,6 +122,8 @@ impl Gui {
         let cfg = self.cfg();
         let mut nodes = unified::build(&cfg, &self.folder_state.list.borrow(), &self.folder_state.excluded.borrow());
         searches::tree::append(&mut nodes, &cfg);
+        vip::append(&mut nodes, &self.folder_state.vips.borrow());
+        flagged::append(&mut nodes, self.folder_state.flag_counts.get(), self.view.get());
         // Restore expansion from the currently displayed tree.
         let now_collapsed = self.collapsed_folders();
         if !now_collapsed.is_empty() || self.folders.selected().is_some() {
@@ -110,6 +132,8 @@ impl Gui {
         // A selected search can outlive the mailbox it was filtering.
         let scope = match self.view.get() {
             View::Unified(u) => nodes.iter().find(|n| Unified::from_node(n) == Some(u)),
+            view @ View::Flagged(_) => nodes.iter().find(|n| flagged::node(&n.key) == Some(view)),
+            View::Vip(id) => nodes.iter().find(|n| vip::node(&n.key) == Some(id)),
             View::Folder(id) => nodes.iter().find(|n| n.folder == Some(id)),
         };
         let select = if let Some(scope) = scope {
@@ -129,7 +153,8 @@ impl Gui {
     }
 
     pub(super) fn notify_new_mail(&self) {
-        if !self.cfg().view.notify || self.notification_pending.replace(true) { return; }
+        if !self.cfg().view.notify { return; }
+        if self.notification_pending.replace(true) { return; }
         let weak = self.weak.clone();
         glib::timeout_add_local_once(std::time::Duration::from_secs(3), move || {
             if let Some(gui) = weak.upgrade() {
@@ -142,16 +167,51 @@ impl Gui {
     pub(super) fn send_mail_notification(&self) {
         let upto = self.notified_upto.get();
         let Ok(max) = self.store.max_message_id() else { return };
+        let cfg = self.cfg();
+        if !cfg.view.notify || !cfg.view.vip_only {
+            self.folder_state.vip_pending.borrow_mut().clear();
+        }
+        if !cfg.view.notify { self.notified_upto.set(max); return; }
+        if cfg.view.vip_only {
+            let pending = self.folder_state.vip_pending.borrow().clone();
+            if max <= upto && pending.is_empty() { return; }
+            self.notification_pending.set(true);
+            let (weak, paths) = (self.weak.clone(), self.paths.clone());
+            let (launched, synced) = (self.launched, self.synced_inboxes.clone());
+            let generation = self.folder_state.vip_generation.get();
+            let strict = cfg.view.vip_verified;
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || {
+                    Store::open_reader(&paths)?.vip_alerts(&cfg, upto.saturating_add(1)..=max, launched, &synced, &pending)
+                }).await;
+                let Some(g) = weak.upgrade() else { return };
+                g.notification_pending.set(false);
+                let Ok(Ok(alerts)) = result else { return };
+                if generation != g.folder_state.vip_generation.get() {
+                    g.notify_new_mail();
+                    return;
+                }
+                g.notified_upto.set(max.max(g.notified_upto.get()));
+                let current = g.cfg();
+                if !current.view.notify || !current.view.vip_only || current.view.vip_verified != strict { return; }
+                g.folder_state.vip_pending.replace(alerts.pending);
+                g.show_mail_alert(&alerts.messages);
+                if g.store.max_message_id().is_ok_and(|now| now > max) { g.notify_new_mail(); }
+            });
+            return;
+        }
         if max <= upto { return; }
         let since = jiff::Timestamp::now().as_second() - 86_400;
         let Ok(new) = self.store.new_inbox_mail(upto, max, since, self.launched, &self.synced_inboxes) else { return };
         self.notified_upto.set(max);
-        // Re-read preferences after the debounce, including changes made while the timer ran.
+        self.show_mail_alert(&new);
+    }
+
+    fn show_mail_alert(&self, new: &[(i64, String, String)]) {
         let cfg = self.cfg();
-        if !cfg.view.notify { return; }
         let Some((id, _, _)) = new.first() else { return };
         let Some(app) = self.window.application() else { return };
-        let (title, body) = mail_alert(&new, cfg.view.private_notifications);
+        let (title, body) = mail_alert(new, cfg.view.private_notifications);
         notify(&app, &format!("mail-{id}"), &title, &body, Some(*id));
     }
 

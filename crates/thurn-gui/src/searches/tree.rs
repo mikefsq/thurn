@@ -98,6 +98,8 @@ impl Gui {
         self.folder_state.restoring.set(true);
         match self.view.get() {
             View::Unified(u) => self.folders.select_key(&u.key()),
+            View::Flagged(color) => self.folders.select_key(&flagged::key(color)),
+            View::Vip(id) => self.folders.select_key(&vip::key(id)),
             View::Folder(id) => {
                 self.folders.select_folder(id);
             }
@@ -247,7 +249,7 @@ fn searches_tree_round_trip() -> anyhow::Result<()> {
     let loaded = |n| g.rows.load.borrow().is_none() && g.list.total() == n;
     wait(|| loaded(400));
     let file = &g.paths.config_file;
-    let root = g.folders.node_at(1).unwrap();
+    let root = g.folders.node_at(2).unwrap();
     assert_eq!(root.key, key(None, None));
     let menu = g.search_menu(&gtk::Popover::new(), &root);
     let has_button = |name| {

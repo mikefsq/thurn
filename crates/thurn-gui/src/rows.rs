@@ -141,6 +141,10 @@ impl Gui {
     fn mailbox_label(&self) -> String {
         match self.view.get() {
             View::Unified(u) => u.label.to_owned(),
+            View::Flagged(None) => "Flagged".into(),
+            View::Flagged(Some(color)) => format!("Flagged · {}", color.name()),
+            View::Vip(id) => self.folder_state.vips.borrow().iter().find(|v| v.id == id)
+                .map(|v| v.address.clone()).unwrap_or_else(|| "VIP".into()),
             View::Folder(id) => self.list.mailboxes.borrow().get(&id).map(|m| m.name.clone()).unwrap_or_default(),
         }
     }
@@ -149,9 +153,10 @@ impl Gui {
         let context = self.rows.context.borrow();
         let query = context.as_ref().map_or("", |(_, q)| q.as_str());
         let scoped = thurn_core::search::explicit_scope(query);
+        let filtered = !self.search.text().trim().is_empty() || self.toggles.iter().any(|(t, _)| t.is_active());
         let label = if scoped { "Search results".to_owned() } else { self.mailbox_label() };
         let count = match n {
-            0 if !query.is_empty() => "No matches".to_owned(),
+            0 if filtered => "No matches".to_owned(),
             0 => "Empty mailbox".to_owned(),
             1 => "1 message".to_owned(),
             _ => format!("{n} messages"),
@@ -159,7 +164,7 @@ impl Gui {
         self.count.set_text(&format!("{label} · {count}"));
         if n > 0 {
             self.feedback.hide();
-        } else if query.is_empty() {
+        } else if !filtered {
             self.feedback.show(&format!("{label} is empty"), "", false, false);
         } else {
             let title = if scoped { "No matches in the selected search scope".to_owned() } else { format!("No matches in {label}") };
@@ -189,13 +194,27 @@ impl Gui {
                 q.push_str(term);
             }
         }
+        if let View::Flagged(color) = self.view.get() {
+            match color {
+                None => q.insert_str(0, "is:flagged "),
+                Some(c) => q.insert_str(0, &format!("flag:{} ", c.name())),
+            }
+        }
+        if let View::Vip(id) = self.view.get() {
+            q.insert_str(0, "is:vip ");
+            if id != 0 {
+                let vips = self.folder_state.vips.borrow();
+                let address = vips.iter().find(|v| v.id == id).map_or("", |v| v.address.as_str());
+                q.insert_str(0, &format!(r#"from-address:"{address}" "#));
+            }
+        }
         q.trim().to_string()
     }
 
     pub(super) fn update_mailbox_column(&self, everywhere: bool) {
         if let Some(c) = self.list.column("mailbox") {
             let on = self.mailbox_override.get().unwrap_or_else(|| {
-                !self.column_enabled("account-color") && (everywhere || matches!(self.view.get(), View::Unified(_)))
+                !self.column_enabled("account-color") && (everywhere || matches!(self.view.get(), View::Unified(_) | View::Vip(_) | View::Flagged(_)))
             });
             if let Some(a) = self.window.lookup_action("col-mailbox").and_downcast::<gio::SimpleAction>() {
                 a.set_state(&on.to_variant());

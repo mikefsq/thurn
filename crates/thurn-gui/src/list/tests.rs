@@ -26,6 +26,7 @@ pub(super) fn row(id: i64) -> Row {
         message_id: None,
         refs: String::new(),
         check: 0,
+        vip: false,
         new_sender: false,
         attachment: false,
         flag_color: Default::default(),

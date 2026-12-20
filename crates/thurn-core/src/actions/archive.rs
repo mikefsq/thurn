@@ -99,7 +99,7 @@ impl ArchiveTransfer<'_> {
         Ok(())
     }
 
-    async fn lock(&self, local: &LocalMailbox) -> Result<fs::File> {
+    async fn lock(&self, local: &LocalMailbox) -> Result<store::AccountLock> {
         for _ in 0..50 {
             if let Some(lock) = store::lock_account(&self.paths.data_dir, &local.name)? {
                 return Ok(lock);

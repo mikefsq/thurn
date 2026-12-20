@@ -44,6 +44,13 @@ impl Gui {
         if self.cfg().account(account).is_ok() {
             action(&manage, "Subscriptions…", "subscriptions", |g, n| g.subscriptions_for(n));
         }
+        if node.depth == 0 {
+            let account = account.clone();
+            add_action(&group, self, "settings", move |g| {
+                settings::Settings::edit_connection(g, account.clone(), false);
+            });
+            manage.append(Some("Account Settings…"), Some("folder.settings"));
+        }
         let scans = gio::Menu::new();
         self.scan_menu(&scans, Some(node));
         for (prefix, rescan) in [("scan", false), ("rescan", true)] {

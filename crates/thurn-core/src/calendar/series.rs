@@ -140,6 +140,7 @@ fn shortened(acct: &Account, paths: &Paths, o: &Object, uid: &str, instance: i64
 }
 
 async fn shorten_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, instance: i64, rule: &str) -> Result<()> {
+    anyhow::ensure!(cal.can_edit(), "{} is read only", cal.name);
     let root = shortened(acct, paths, o, uid, instance, rule)?;
     if crate::graph_calendar::is_graph(cal) {
         return crate::graph_calendar::set_rule(acct, paths, o, rule, &root, instance).await;
@@ -149,7 +150,7 @@ async fn shorten_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Objec
 
 /// End a series immediately before the selected occurrence.
 pub async fn end_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence) -> Result<()> {
-    anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     let instance = occ.instance.context("not part of a series")?;
     let master = o.ical.master(Some(&occ.uid)).context("no event")?;
     if master.get("DTSTART").and_then(when_of) == Some(instance) {
@@ -170,12 +171,14 @@ pub(super) fn split_content(mut root: Component) -> String {
 
 /// Create the successor before truncating the original series.
 pub async fn update_following(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence, e: &Edit) -> Result<()> {
-    anyhow::ensure!(!cal.readonly, "{} is read only", cal.name);
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     let instance = occ.instance.context("not part of a series")?;
     let master = o.ical.master(Some(&occ.uid)).context("no event")?;
     if master.get("DTSTART").and_then(when_of) == Some(instance) {
         return update(acct, paths, cal, o, &occ.uid, e).await;
     }
+    cal.require_add(false)?;
+    anyhow::ensure!(cal.can_edit(), "{} is read only", cal.name);
     let backend = Backend::of(acct, Some(cal));
     let graph = backend == Backend::Graph;
     let rules = split_rules(master, instance, &e.repeat, graph)?;
@@ -197,6 +200,8 @@ pub async fn update_following(acct: &Account, paths: &Paths, cal: &Calendar, o: 
 
 /// Shift the master, detached occurrences and excluded dates together.
 pub async fn shift_series(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, delta: SignedDuration, new_len: Option<SignedDuration>) -> Result<()> {
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
+    anyhow::ensure!(cal.can_edit(), "{} is read only", cal.name);
     if crate::graph_calendar::is_graph(cal) {
         let first = series_master(o, uid, Tz::UTC).context("no event")?;
         let tz = first.tzid.clone().unwrap_or_else(|| "UTC".into());

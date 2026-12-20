@@ -115,7 +115,7 @@ impl AllowedOrigins {
     }
 }
 
-fn numbered_host(host: &str, service: &str) -> bool {
+pub(super) fn numbered_host(host: &str, service: &str) -> bool {
     host.strip_suffix(service)
         .and_then(|p| p.strip_suffix('-'))
         .and_then(|p| p.strip_prefix('p'))
@@ -144,6 +144,9 @@ mod tests {
 
     #[test]
     fn provider_origins_are_service_specific() {
+        let contacts = AllowedOrigins::new(&Url::parse("https://contacts.icloud.com/").unwrap(), &[]).unwrap();
+        assert!(contacts.check(&Url::parse("https://p123-contacts.icloud.com/a").unwrap()).is_ok());
+        assert!(contacts.check(&Url::parse("https://p123-caldav.icloud.com/a").unwrap()).is_err());
         let base = Url::parse("https://caldav.icloud.com/").unwrap();
         let scope = AllowedOrigins::new(&base, &["https://carddav.fastmail.com".into()]).unwrap();
         let allows = |url| scope.check(&Url::parse(url).unwrap()).is_ok();

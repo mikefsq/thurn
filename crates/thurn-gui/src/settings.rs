@@ -31,6 +31,7 @@ fn secret_kind(path: &[&str]) -> &'static str {
 enum AcctType {
     Imap,
     Gmail,
+    ICloud,
     Microsoft,
     Jmap,
 }
@@ -41,6 +42,7 @@ impl AcctType {
         match &a.auth {
             _ if a.jmap.is_some() => AcctType::Jmap,
             Auth::Oauth2 { provider: Provider::Google, .. } => AcctType::Gmail,
+            Auth::Password { .. } if a.icloud_server() => AcctType::ICloud,
             Auth::Password { .. } if a.google_server()
                 && [&a.cal, &a.dav].iter().all(|d| d.as_ref().is_none_or(|d| d.enabled == Some(false))) => AcctType::Gmail,
             Auth::Oauth2 { provider: Provider::Microsoft, .. } => AcctType::Microsoft,
@@ -52,6 +54,7 @@ impl AcctType {
         match self {
             AcctType::Imap => "IMAP",
             AcctType::Gmail => "Google",
+            AcctType::ICloud => "iCloud",
             AcctType::Microsoft => "Microsoft 365",
             AcctType::Jmap => "JMAP",
         }
@@ -69,11 +72,12 @@ enum SetupType {
     MailPreset(accounts::Preset),
 }
 
-const ACCOUNT_TYPES: [(&str, SetupType); 10] = [
+const ACCOUNT_TYPES: [(&str, SetupType); 11] = [
     ("Choose an account", SetupType::Choose),
     ("Google", SetupType::MailPreset(accounts::Preset::Google)),
     ("Microsoft 365", SetupType::MailPreset(accounts::Preset::Microsoft)),
     ("Fastmail", SetupType::MailPreset(accounts::Preset::Fastmail)),
+    ("iCloud", SetupType::MailPreset(accounts::Preset::ICloud)),
     ("File Storage", SetupType::Storage),
     ("Local Maildir", SetupType::Local),
     ("IMAP", SetupType::Imap),
@@ -107,6 +111,8 @@ enum Kind {
     Number,
     Int,
     Seconds(u16),
+    UndoDelay(u64),
+    Notifications(u32),
     List,
     MailAccounts,
     OAuthAccount,
@@ -122,6 +128,8 @@ enum Kind {
     Choice(&'static [&'static str]),
     LabeledChoice(&'static [&'static str], &'static [&'static str]),
 }
+
+const UNDO_SECONDS: &[u64] = &[0, 5, 10, 20, 30, 60];
 
 const MAIL_SECURITY: Kind = Kind::LabeledChoice(
     &["tls", "starttls", "plain"],
@@ -603,6 +611,16 @@ impl Settings {
         let mut options = vec![];
         let mut sources = vec![];
         let widget: gtk::Widget = match kind {
+            Kind::UndoDelay(seconds) => {
+                let d = gtk::DropDown::from_strings(&["Off", "5 seconds", "10 seconds", "20 seconds", "30 seconds", "60 seconds"]);
+                d.set_selected(UNDO_SECONDS.iter().position(|n| *n == seconds).unwrap_or(2) as u32);
+                d.upcast()
+            }
+            Kind::Notifications(mode) => {
+                let d = gtk::DropDown::from_strings(&["All messages", "VIP only", "Off"]);
+                d.set_selected(mode);
+                d.upcast()
+            }
             Kind::Seconds(seconds) => {
                 let spin = gtk::SpinButton::with_range(0.0, f64::from(u16::MAX), 1.0);
                 spin.set_numeric(true);
@@ -869,7 +887,7 @@ impl Settings {
             data.folders = gui.store.selectable_folder_names(name).unwrap_or_default();
             data.signatures = accounts::signature_names(&cfg);
             data.calendars = thurn_core::calendar::visible_calendars(&gui.store, &cfg).unwrap_or_default();
-            data.calendars.retain(|c| !c.readonly && c.has_events());
+            data.calendars.retain(|c| c.can_add() && c.has_events());
         }
         self.data.replace(data);
         let local = cfg.local.iter().find(|l| l.name == name);
@@ -909,6 +927,7 @@ impl Settings {
             self.field(&g, 2, "", "Reply position", &["compose", "reply_below_selection"], Kind::Check, "Reply below selected text");
             self.field(&g, 3, "", "Spelling", &["compose", "spell"], Kind::Text, "Use a language code such as en_US, or off to disable. Defaults to your language.");
             self.field(&g, 4, "", "Privacy", &["compose", "user_agent"], Kind::CheckOn, "Identify Thurn in the User-Agent header of outgoing mail");
+            self.field(&g, 6, "", "Undo Send delay", &["compose", "undo_send_seconds"], Kind::UndoDelay(cfg.compose.undo_delay().as_secs()), "");
             let formats = g.child_at(1, 0).and_downcast::<gtk::DropDown>().unwrap();
             let example = Self::account_detail(&g, 5, "Example", "");
             let update = move |mode: &gtk::DropDown| {
@@ -919,9 +938,27 @@ impl Settings {
             formats.connect_selected_notify(update);
             let t = self.tab(if cfg!(target_os = "linux") { "Notifications & Background" } else { "Notifications" });
             let g = self.section(&t, "Notifications");
-            self.field(&g, 5, "", "New mail", &["view", "notify"], Kind::CheckOn, "Show desktop notifications");
+            let mode = if !cfg.view.notify { 2 } else { u32::from(cfg.view.vip_only) };
+            self.field(&g, 3, "", "New mail", &["view", "notify"], Kind::Notifications(mode), "");
+            self.field(&g, 4, "", "VIP alerts", &["view", "vip_verified"], Kind::Check, "Require a verified sender domain");
+            let manage = gtk::Button::with_label("Manage VIP Senders…");
+            manage.set_halign(gtk::Align::Start);
+            let weak = Rc::downgrade(self);
+            manage.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() && let Some(g) = s.gui.upgrade() {
+                    g.manage_vips(&s.window);
+                }
+            });
+            g.attach(&manage, 1, 5, 1, 1);
             self.field(&g, 6, "", "Privacy", &["view", "private_notifications"], Kind::Check, "Hide sender names and subjects in mail notifications");
-            g.child_at(1, 5).unwrap().bind_property("active", &g.child_at(1, 6).unwrap(), "sensitive").sync_create().build();
+            let mode = g.child_at(1, 3).and_downcast::<gtk::DropDown>().unwrap();
+            let (verified, privacy) = (g.child_at(1, 4).unwrap(), g.child_at(1, 6).unwrap());
+            let update = move |d: &gtk::DropDown| {
+                verified.set_sensitive(d.selected() == 1);
+                privacy.set_sensitive(d.selected() != 2);
+            };
+            update(&mode);
+            mode.connect_selected_notify(update);
             #[cfg(all(unix, not(target_os = "macos")))]
             self.field(&g, 7, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
             #[cfg(target_os = "linux")]
@@ -1142,7 +1179,13 @@ impl Settings {
                 self.field(&g, 1, name, "Or a command", &["auth", "token_cmd"], Kind::Text, "e.g. pass show mail/fastmail-token  (preferred)");
             }
             thurn_core::config::Auth::Password { .. } => {
-                self.field(&g, 0, name, if google_password { "App password" } else { "Password" }, &["auth", "password"], Kind::Secret, SECRET_HINT);
+                let label = if kind == AcctType::ICloud { "App-specific password" } else if google_password { "App password" } else { "Password" };
+                if kind == AcctType::ICloud {
+                    let link = gtk::LinkButton::with_label(accounts::APPLE_ACCOUNT, "Manage app-specific passwords");
+                    link.set_halign(gtk::Align::Start);
+                    g.attach(&link, 1, 2, 1, 1);
+                }
+                self.field(&g, 0, name, label, &["auth", "password"], Kind::Secret, SECRET_HINT);
                 self.field(&g, 1, name, "Or a command", &["auth", "password_cmd"], Kind::Text, "e.g. pass show mail/work  (preferred)");
             }
         }
@@ -1448,6 +1491,16 @@ impl Settings {
         self.fields.borrow_mut().sort_by_key(|f| f.path != ["cal", "password"]);
         for f in self.fields.borrow().iter() {
             let now: Option<Value> = match f.kind {
+                Kind::UndoDelay(initial) => {
+                    let i = f.widget.downcast_ref::<gtk::DropDown>().unwrap().selected() as usize;
+                    UNDO_SECONDS.get(i).filter(|&&n| n != initial).map(|&n| Value::Int(n as i64))
+                }
+                Kind::Notifications(initial) => {
+                    let mode = f.widget.downcast_ref::<gtk::DropDown>().unwrap().selected();
+                    if mode == initial { continue; }
+                    edits.push((vec!["view".into(), "vip_only".into()], Value::Bool(mode == 1)));
+                    Some(Value::Bool(mode != 2))
+                }
                 Kind::Seconds(original) => {
                     let spin = f.widget.downcast_ref::<gtk::SpinButton>().unwrap();
                     spin.update();
@@ -2507,12 +2560,14 @@ impl Settings {
         let use_mail = gtk::CheckButton::with_label("Mail");
         let use_contacts = gtk::CheckButton::with_label("Contacts");
         let use_calendars = gtk::CheckButton::with_label("Calendars");
+        let apple_contacts = gtk::CheckButton::with_label("Contacts");
+        let apple_calendars = gtk::CheckButton::with_label("Calendars");
         let ms_contacts = gtk::CheckButton::with_label("Contacts");
         let ms_calendars = gtk::CheckButton::with_label("Calendars");
         ms_contacts.set_active(true);
         ms_calendars.set_active(true);
         use_mail.set_active(true);
-        for check in [&use_mail, &use_contacts, &use_calendars, &ms_contacts, &ms_calendars] { services.append(check); }
+        for check in [&use_mail, &use_contacts, &use_calendars, &ms_contacts, &ms_calendars, &apple_contacts, &apple_calendars] { services.append(check); }
         let (sources, source_checks) = self.invitation_sources();
         let contacts_protocols = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let native_contacts = gtk::CheckButton::with_label("JMAP");
@@ -2596,6 +2651,11 @@ impl Settings {
             });
         }
         grid.attach(&msg, 0, 29, 2, 1);
+        let apple_user = gtk::Entry::builder().placeholder_text("Defaults to your iCloud Mail address").build();
+        let apple_label = crate::adaptive::caption("Apple Account", &apple_user);
+        grid.insert_row(1);
+        grid.attach(&apple_label, 0, 1, 1, 1);
+        grid.attach(&apple_user, 1, 1, 1, 1);
         let ok = gtk::Button::with_label("Add Account");
         let chosen = {
             let selected = selected.clone();
@@ -2612,6 +2672,9 @@ impl Settings {
             let (native_contacts, dav_contacts) = (native_contacts.clone(), dav_contacts.clone());
             let (selected, transport, fast_auth, generic_auth, jmap_url) = (selected.clone(), transport.clone(), fast_auth.clone(), generic_auth.clone(), jmap_url.clone());
             let extra = labels[8..14].to_vec();
+            let (email_label, sender_label) = (labels[0].clone(), labels[2].clone());
+            let (email, name) = (email.clone(), name.clone());
+            let (apple_user, apple_contacts, apple_calendars) = (apple_user.clone(), apple_contacts.clone(), apple_calendars.clone());
             let (google_contacts, google_calendars) = (use_contacts.clone(), use_calendars.clone());
             let (source_label, sources) = (labels[17].clone(), sources.clone());
             let (mail, ms_contacts, ms_calendars) = (use_mail.clone(), ms_contacts.clone(), ms_calendars.clone());
@@ -2626,6 +2689,20 @@ impl Settings {
             move || {
                 let preset = chosen();
                 let microsoft = preset == Some(accounts::Preset::Microsoft);
+                let icloud = preset == Some(accounts::Preset::ICloud);
+                apple_contacts.set_visible(icloud);
+                apple_calendars.set_visible(icloud);
+                let apple_only = icloud && !mail.is_active();
+                email_label.set_visible(!apple_only);
+                email.set_visible(!apple_only);
+                sender_label.set_visible(!apple_only);
+                name.set_visible(!apple_only);
+                let show_apple = apple_only || icloud && (apple_contacts.is_active() || apple_calendars.is_active());
+                let fallback = email.text();
+                apple_user.set_placeholder_text(Some(if !apple_only { "Defaults to your iCloud Mail address" }
+                    else if fallback.trim().is_empty() { "Apple Account email address" } else { fallback.trim() }));
+                apple_user.set_visible(show_apple);
+                apple_label.set_visible(show_apple);
                 ms_override.set_visible(microsoft);
                 for widget in &ms_routes { widget.set_visible(microsoft && mail.is_active()); }
                 ms_contacts.set_visible(microsoft);
@@ -2673,7 +2750,15 @@ impl Settings {
                 mode_label.set_visible(google);
                 let google_sign_in = google && google_mode.selected() == 0;
                 privacy.set_visible(google_sign_in);
-                for widget in [source_label.upcast_ref::<gtk::Widget>(), sources.upcast_ref()] { widget.set_visible(sources.is_sensitive() && (!microsoft || ms_calendars.is_active()) && (!google || google_sign_in && google_calendars.is_active()) && (!fast || !token) && (!(fast || generic_jmap) || enable_calendars.is_active() && !native_cal.is_active())); }
+                let show_sources = sources.is_sensitive() && match preset {
+                    Some(accounts::Preset::ICloud) => apple_calendars.is_active(),
+                    Some(accounts::Preset::Microsoft) => ms_calendars.is_active(),
+                    Some(accounts::Preset::Google) => google_sign_in && google_calendars.is_active(),
+                    _ if fast || generic_jmap => !(fast && token) && enable_calendars.is_active() && !native_cal.is_active(),
+                    _ => true,
+                };
+                source_label.set_visible(show_sources);
+                sources.set_visible(show_sources);
                 google_contacts.set_visible(google_sign_in);
                 google_calendars.set_visible(google_sign_in);
                 let no_password = preset == Some(accounts::Preset::Microsoft) || google_sign_in || fast && fast_auth.selected() == 0;
@@ -2685,13 +2770,20 @@ impl Settings {
                 google_override.set_visible(google_sign_in);
                 fast_override.set_visible(fast_oauth);
                 mail.set_sensitive(!google || google_sign_in);
-                if google && !google_sign_in {
+                if icloud {
+                    pw_label.set_text("App-specific password");
+                    password.set_placeholder_text(Some("Apple app-specific password"));
+                } else if google && !google_sign_in {
                     mail.set_active(true);
                     pw_label.set_text("App password");
                     password.set_placeholder_text(Some("Google app password"));
                 }
 
                 hint.set_markup(&match preset {
+                    Some(accounts::Preset::ICloud) => format!(
+                        r#"Create an app-specific password under Sign-In and Security in your <a href="{}">Apple Account</a>. Two-factor authentication is required. Keep your regular Apple password private."#,
+                        accounts::APPLE_ACCOUNT
+                    ),
                     Some(accounts::Preset::Microsoft) if thurn_core::oauth::default_client_id(Provider::Microsoft).is_none() =>
                         "This build has no Microsoft registration. Use your own OAuth registration to sign in.".into(),
                     Some(accounts::Preset::Google) if google_sign_in && thurn_core::oauth::default_client_id(Provider::Google).is_none() =>
@@ -2718,7 +2810,7 @@ impl Settings {
             fa.set_model(Some(&gtk::StringList::new(&["Sign in with Fastmail", label])));
             fa.set_selected(selected);
         });
-        for check in [&use_mail, &ms_calendars, &use_calendars] {
+        for check in [&use_mail, &ms_calendars, &use_calendars, &apple_contacts, &apple_calendars] {
             let update = update.clone();
             check.connect_toggled(move |_| update());
         }
@@ -2858,11 +2950,14 @@ impl Settings {
             let Some(s) = w.upgrade() else { return };
             feedback.clear();
             crate::dialogs::show_status(&msg, "", false);
-            let addr = email.text().trim().to_string();
+            let apple_only = chosen() == Some(accounts::Preset::ICloud) && !use_mail.is_active();
+            let login = apple_user.text();
+            let addr = if apple_only && !login.trim().is_empty() { login.trim().to_owned() } else { email.text().trim().to_owned() };
             if selected() == SetupType::Imap && imap.text().trim().is_empty() {
                 return feedback.show(&imap, "Enter the IMAP server.");
             }
             if !accounts::valid_mailbox(&addr) {
+                if apple_only { return feedback.show(&apple_user, "Enter your Apple Account email address."); }
                 return feedback.show(&email, "Enter one email address, such as me@example.com.");
             }
             if selected() == SetupType::Jmap && jmap_url.text().trim().is_empty() {
@@ -2877,16 +2972,18 @@ impl Settings {
                 } else { "Enter your password." });
             }
             if password.text().is_empty() && password.get_visible() && chosen().is_some() {
-                return feedback.show(&password, if chosen() == Some(accounts::Preset::Google) {
-                    "Enter your Google app password."
-                } else { "Enter your Fastmail credential." });
+                return feedback.show(&password, match chosen() {
+                    Some(accounts::Preset::Google) => "Enter your Google app password.",
+                    Some(accounts::Preset::ICloud) => "Enter your Apple app-specific password.",
+                    _ => "Enter your Fastmail credential.",
+                });
             }
             let mut spec = accounts::Spec {
                 name: if display.text().trim().is_empty() { addr.clone() } else { display.text().trim().to_owned() },
                 email: addr.clone(),
                 enable_clamd: clam.is_active() && use_mail.is_active(),
                 mail_disabled: !use_mail.is_active(),
-                display_name: Some(name.text().trim().to_string()).filter(|n| !n.is_empty()),
+                display_name: Some(name.text().trim().to_string()).filter(|n| !apple_only && !n.is_empty()),
                 imap_host: imap.text().trim().to_string(),
                 smtp_host: smtp.text().trim().to_string(),
                 password: Some(password.text().to_string()).filter(|p| !p.is_empty()),
@@ -2925,6 +3022,12 @@ impl Settings {
                 if preset == Some(accounts::Preset::Google) && google_mode.selected() == 0 {
                     spec.preset_services = Some(accounts::PresetServices { contacts: use_contacts.is_active(), calendars: use_calendars.is_active() });
                     spec.password = None;
+                }
+                if preset == Some(accounts::Preset::ICloud) {
+                    spec.preset_services = Some(accounts::PresetServices { contacts: apple_contacts.is_active(), calendars: apple_calendars.is_active() });
+                    if !apple_only && (apple_contacts.is_active() || apple_calendars.is_active()) && !login.trim().is_empty() {
+                        spec.dav_user = Some(login.trim().to_owned());
+                    }
                 }
                 if gtk::prelude::WidgetExt::is_visible(&sources) && spec.preset_services.is_none_or(|s| s.calendars) {
                     spec.calendar_mail_accounts = source_checks.iter().filter(|c| c.is_active()).map(|c| c.widget_name().to_string()).collect();
@@ -3108,7 +3211,7 @@ impl Settings {
         let grid = gtk::Grid::builder().row_spacing(6).column_spacing(10).margin_start(12).margin_end(12).margin_top(6).margin_bottom(12).build();
         let caldav = kind == thurn_dav::Kind::Calendars;
         let name = gtk::Entry::builder().placeholder_text(if caldav { "e.g. Home calendars" } else { "e.g. Home contacts" }).hexpand(true).build();
-        let provider = gtk::DropDown::from_strings(&["Other (enter the server)", "Fastmail"]);
+        let provider = gtk::DropDown::from_strings(&["Other (enter the server)", "Fastmail", "iCloud"]);
         let url = gtk::Entry::builder().placeholder_text("base URL, e.g. https://cloud.example.org/").build();
         let user = gtk::Entry::builder().placeholder_text("you@example.org").build();
         let password = gtk::PasswordEntry::builder().show_peek_icon(true).placeholder_text("app password").build();
@@ -3128,8 +3231,9 @@ impl Settings {
             grid.attach(&gtk::Label::builder().label("Invitations from").xalign(1.0).css_classes(["dim"]).build(), 0, 5, 1, 1);
             grid.attach(&sources, 1, 5, 1, 1);
         }
+        let help = "For Fastmail, use an app password with CalDAV or CardDAV access. For Google, go back and choose Google.";
         let note = gtk::Label::builder()
-            .label("For Fastmail, use an app password with CalDAV or CardDAV access. For Google, go back and choose Google.")
+            .label(help)
             .xalign(0.0)
             .wrap(true)
             .css_classes(["dim"])
@@ -3154,8 +3258,12 @@ impl Settings {
         provider.connect_selected_notify(move |p| {
             reset();
             pw.set_text("");
-            if p.selected() == 1 {
-                u2.set_text(if caldav { "https://caldav.fastmail.com/" } else { "https://carddav.fastmail.com/" });
+            let host = match p.selected() { 1 => "fastmail.com", 2 => "icloud.com", _ => "" };
+            u2.set_text(&thurn_dav::preset(host, kind).unwrap_or_default());
+            if p.selected() == 2 {
+                note.set_markup(&format!(r#"Use your Apple Account email and an <a href="{}">app-specific password</a>."#, accounts::APPLE_ACCOUNT));
+            } else {
+                note.set_text(help);
             }
         });
         let (w, d2) = (Rc::downgrade(self), dlg.clone());
@@ -3166,6 +3274,9 @@ impl Settings {
             msg.set_text("");
             for (entry, detail) in [(&name, "Enter a display name."), (&url, "Enter the server URL."), (&user, "Enter the user name.")] {
                 if entry.text().trim().is_empty() { return feedback.show(entry, detail); }
+            }
+            if provider.selected() == 2 && password.text().trim().is_empty() {
+                return feedback.show(&password, "Enter your Apple app-specific password.");
             }
             let selected: Vec<_> = checks.iter().filter(|c| c.is_active()).map(|c| c.widget_name().to_string()).collect();
             let spec = accounts::DavSpec {
@@ -3403,7 +3514,7 @@ fn rules_with_and_without_message_selection() -> anyhow::Result<()> {
     let context = gui.list.context.borrow().clone().unwrap();
     context(1, gui.list.view.upcast_ref(), 20., 20.);
     assert_eq!(gui.list.selection.selection().size(), 2);
-    let pop = find(gui.list.view.upcast_ref(), &|p: &gtk::PopoverMenu| p.is_visible()).unwrap();
+    let pop = crate::local_pim_test::wait_for_popup(gui.list.view.upcast_ref());
     pop.activate_action("clicked.rule-from-message", None)?;
     pop.popdown();
     let s = gui.windows.settings.borrow().clone().unwrap();
@@ -3589,15 +3700,28 @@ fn notification_privacy_settings() -> anyhow::Result<()> {
         .widget.clone().downcast::<gtk::CheckButton>().unwrap();
     assert!(!check("private_notifications").is_active());
     assert!(!check("private_notifications").is_sensitive());
-    check("notify").set_active(true);
+    let mode = || s.fields.borrow().iter().find(|f| f.path == ["view", "notify"]).unwrap()
+        .widget.clone().downcast::<gtk::DropDown>().unwrap();
+    let delay = || s.fields.borrow().iter().find(|f| f.path == ["compose", "undo_send_seconds"]).unwrap()
+        .widget.clone().downcast::<gtk::DropDown>().unwrap();
+    assert_eq!(delay().selected(), 2);
+    delay().set_selected(5);
+    assert_eq!(mode().selected(), 2);
+    mode().set_selected(1);
+    assert!(check("vip_verified").is_sensitive());
+    check("vip_verified").set_active(true);
     assert!(check("private_notifications").is_sensitive());
     check("private_notifications").set_active(true);
     s.save();
     assert!(s.on_disk_config().unwrap().view.private_notifications);
     assert!(gui.cfg().view.private_notifications);
-    check("notify").set_active(false);
+    assert!(gui.cfg().view.vip_only && gui.cfg().view.vip_verified && gui.cfg().view.notify);
+    assert_eq!(gui.cfg().compose.undo_delay().as_secs(), 60);
+    delay().set_selected(0);
+    mode().set_selected(2);
     s.save();
     assert!(check("private_notifications").is_active() && !check("private_notifications").is_sensitive());
+    assert!(!gui.cfg().view.notify && gui.cfg().compose.undo_delay().is_zero());
     s.window.close();
     gui.window.close();
     Ok(())

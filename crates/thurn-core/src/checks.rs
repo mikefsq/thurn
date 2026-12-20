@@ -331,6 +331,26 @@ fn parse_ar(v: &str) -> (Option<String>, Vec<AuthResult>) {
 /// block, even if an older hop used the same provider. Never pool properties
 /// across fields. Exchange owns only the first field, including a malformed one.
 fn verdicts<'a>(msg: &'a mail_parser::Message, trust: &'a Trust, about: About<'a>) -> impl Iterator<Item = Verdict> + 'a {
+    trusted_fields(msg, trust)
+        // Fastmail splits reputation, logo and ARC checks into separate
+        // fields. They say nothing about From. An explicit "none", malformed
+        // field or inconclusive sender check must still block authorization.
+        .filter(|results| results.is_empty() || !results.iter().all(|(method, _, _)|
+            matches!(method.as_str(), "x-csa" | "x-me-sender" | "x-ptr" | "bimi" | "arc" | "iprev"
+                | "x-arc-dkim" | "x-arc-dmarc" | "x-arc-spf")))
+        .map(move |results| verdict(&results, about))
+}
+
+/// Index of the first header after the receiving server's leading
+/// Authentication-Results block.
+fn after_results(msg: &mail_parser::Message) -> usize {
+    let headers = msg.headers();
+    let start = headers.iter().position(|h| h.name().eq_ignore_ascii_case("Authentication-Results")).unwrap_or(headers.len());
+    start + headers[start..].iter().take_while(|h| h.name().eq_ignore_ascii_case("Authentication-Results")).count()
+}
+
+/// The trusted server's leading Authentication-Results fields, parsed.
+fn trusted_fields<'a>(msg: &'a mail_parser::Message, trust: &'a Trust) -> impl Iterator<Item = Vec<AuthResult>> + 'a {
     let limit = if matches!(trust, Trust::Exchange) { 1 } else { usize::MAX };
     let mut server = None;
     msg.headers().iter()
@@ -349,13 +369,36 @@ fn verdicts<'a>(msg: &'a mail_parser::Message, trust: &'a Trust, about: About<'a
             }
             Some(results)
         })
-        // Fastmail splits reputation, logo and ARC checks into separate
-        // fields. They say nothing about From. An explicit "none", malformed
-        // field or inconclusive sender check must still block authorization.
-        .filter(|results| results.is_empty() || !results.iter().all(|(method, _, _)|
-            matches!(method.as_str(), "x-csa" | "x-me-sender" | "x-ptr" | "bimi" | "arc" | "iprev"
-                | "x-arc-dkim" | "x-arc-dmarc" | "x-arc-spf")))
-        .map(move |results| verdict(&results, about))
+}
+
+/// Largest brand logo accepted. BIMI asks senders for 32 KiB at most.
+pub const MAX_BRAND_LOGO: usize = 32 << 10;
+
+/// The sender's brand logo (BIMI) as SVG, if Fastmail vouched for it.
+/// Fastmail checks the sender's mark certificate when mail arrives and puts the
+/// logo in the message, so showing it needs no network access. Accept only:
+/// - a Fastmail account and a verified sender;
+/// - one passing result for the From domain or its parent, backed by a certificate;
+/// - the logo field directly after Fastmail's results, where a sender cannot place one.
+pub fn brand_logo(msg: &mail_parser::Message, trust: &Trust) -> Option<Vec<u8>> {
+    use base64::Engine;
+    if *trust != Trust::Server("messagingengine.com".into()) { return None; }
+    let sender = verified_sender(msg, trust)?;
+    let from = exact_domain(sender.rsplit_once('@')?.1);
+    let mut marks = trusted_fields(msg, trust).flatten().filter(|(method, ..)| method == "bimi");
+    let (_, result, props) = marks.next()?;
+    let domain = exact_domain(props.get("header.d")?);
+    let covers = from == domain || (from.ends_with(&format!(".{domain}")) && site(&from) == site(&domain));
+    if marks.next().is_some() || result != "pass" || props.get("policy.authority").map(String::as_str) != Some("pass") || !covers {
+        return None;
+    }
+    let field = msg.headers().get(after_results(msg)).filter(|h| h.name().eq_ignore_ascii_case("BIMI-Indicator"))?;
+    let HeaderValue::Text(text) = field.value() else { return None };
+    let encoded: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if encoded.len() > MAX_BRAND_LOGO.div_ceil(3) * 4 { return None; }
+    let svg = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    let start = std::str::from_utf8(&svg).ok()?.trim_start_matches('\u{feff}').trim_start();
+    (start.starts_with("<?xml") || start.starts_with("<svg")).then_some(svg)
 }
 
 /// What the account's own server said about a message's From domain.
@@ -446,6 +489,16 @@ pub fn verified_sender(msg: &mail_parser::Message, trust: &Trust) -> Option<Stri
     confirmed.then_some(address)
 }
 
+/// An unverified VIP may be allowed, but a failed or conflicting trusted
+/// result must never trigger a VIP notification, even in the permissive mode.
+pub(crate) fn allow_vip_alert(msg: &mail_parser::Message, trust: &Trust, vip: &str, strict: bool) -> bool {
+    let Some(address) = message_sender(msg) else { return false };
+    if !address.eq_ignore_ascii_case(vip) { return false; }
+    let Some((_, domain)) = address.rsplit_once('@') else { return false };
+    if matches!(sender_verdict(msg, trust, &site(domain)), Some((Verdict::Failed, _) | (_, true))) { return false; }
+    !strict || verified_sender(msg, trust).is_some()
+}
+
 /// Display only. A matching domain or a Google trace header alone cannot
 /// distinguish a local submission from an unverified incoming message.
 pub fn internal_delivery(store: &crate::store::Store, id: i64, account: &Account, msg: &mail_parser::Message) -> bool {
@@ -495,22 +548,22 @@ pub(crate) fn message_sender(msg: &mail_parser::Message) -> Option<String> {
     Some(address)
 }
 
-fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, out: &mut Vec<Finding>) {
+fn sender_verdict(msg: &mail_parser::Message, trust: &Trust, from_site: &str) -> Option<(Verdict, bool)> {
     let mut checks = verdicts(msg, trust, About::Site(from_site));
-    let Some(first) = checks.next() else { return };
+    let first = checks.next()?;
     // Complementary passes can be split across fields. Prefer DMARC when
     // they agree, but retain the receiver's first verdict on a conflict.
     let outcome = |v| match v { Verdict::Failed => -1, Verdict::Unconfirmed => 0, _ => 1 };
     let mut verdict = first;
-    let mut conflict = false;
     for other in checks {
-        if outcome(other) != outcome(first) {
-            conflict = true;
-            verdict = first;
-            break;
-        }
+        if outcome(other) != outcome(first) { return Some((first, true)); }
         if other == Verdict::Dmarc { verdict = other; }
     }
+    Some((verdict, false))
+}
+
+fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, out: &mut Vec<Finding>) {
+    let Some((verdict, conflict)) = sender_verdict(msg, trust, from_site) else { return };
     out.push(match verdict {
         Verdict::Dmarc => found(0, format!("{DMARC_PASS}{from_site})")),
         Verdict::Failed => {
@@ -1029,6 +1082,64 @@ mod tests {
         assert!(!report(&raw).needs_dmarc_notice());
         assert!(verify(&raw).is_some());
         assert_eq!(verify(&mail(&format!("{mx} arc=pass; none\r\n{mx} {pass}"))), None);
+    }
+
+    #[test]
+    fn a_brand_logo_is_shown_only_as_fastmail_vouched_for_it() {
+        use base64::Engine;
+        let fastmail = Trust::Server("messagingengine.com".into());
+        let mx = "Authentication-Results: phl-mx-02.messagingengine.com;";
+        let svg = r#"<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(svg);
+        // Fastmail folds the logo over many lines.
+        let folded: Vec<&str> = encoded.as_bytes().chunks(40).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        let indicator = format!("BIMI-Indicator: {}", folded.join("\r\n "));
+        let sender = format!("{mx}\r\n dkim=pass header.d=bank.example;\r\n dmarc=pass header.from=bank.example");
+        let certified = format!("{mx}\r\n bimi=pass header.d=bank.example header.selector=default policy.authority=pass\r\n policy.mark-type=\"Registered Mark\" policy.authority-uri= https://bank.example/vmc.pem");
+        let arrival = "BIMI-Location: v=BIMI1;\r\n l=https://bank.example/logo.svg\r\nX-ME-VSScore: 0\r\nReceived: from out.bank.example by phl-mx-02.messagingengine.com";
+        let raw = |results: &str, after: &str, from: &str, below: &str| {
+            format!("Received: from phl-mx-02 by phl-compute-04.internal\r\n{results}\r\n{after}{arrival}\r\n{below}From: {from}\r\nSubject: s\r\n\r\nx\r\n")
+        };
+        let logo = |raw: &str, trust: &Trust| brand_logo(&MessageParser::default().parse(raw.as_bytes()).unwrap(), trust);
+        let usual = |results: &str| raw(results, &format!("{indicator}\r\n"), "Bank <news@bank.example>", "");
+        assert_eq!(logo(&usual(&format!("{sender}\r\n{certified}")), &fastmail).as_deref(), Some(svg.as_bytes()));
+        // A logo published for the parent domain covers its subdomains, but not other sites.
+        let parent = certified.replace("header.d=bank.example", "header.d=example");
+        let for_mail = raw(&format!("{}\r\n{certified}", sender.replace("=bank.example", "=mail.bank.example")), &format!("{indicator}\r\n"), "news@mail.bank.example", "");
+        assert!(logo(&for_mail, &fastmail).is_some());
+        assert_eq!(logo(&usual(&format!("{sender}\r\n{parent}")), &fastmail), None);
+
+        // Only Fastmail's verified sender with a certified mark gets a logo.
+        for results in [
+            certified.clone(),
+            format!("{}\r\n{certified}", sender.replace("dmarc=pass", "dmarc=fail")),
+            format!("{sender}\r\n{}", certified.replace("policy.authority=pass", "policy.authority=none")),
+            format!("{sender}\r\n{mx} bimi=pass header.d=bank.example header.selector=default"),
+            format!("{sender}\r\n{}", certified.replace("bimi=pass", "bimi=fail")),
+            format!("{sender}\r\n{}", certified.replace("header.d=bank.example", "header.d=other.example")),
+            format!("{sender}\r\n{certified}\r\n{certified}"),
+        ] {
+            assert_eq!(logo(&usual(&results), &fastmail), None, "{results}");
+        }
+        let good = format!("{sender}\r\n{certified}");
+        for trust in [Trust::Server("mx.google.com".into()), Trust::Exchange, Trust::Unknown] {
+            assert_eq!(logo(&usual(&good.replace("phl-mx-02.messagingengine.com", "mx.google.com")), &trust), None);
+        }
+        assert_eq!(logo(&raw(&good, &format!("{indicator}\r\n"), "news@other.example", ""), &fastmail), None);
+
+        // The logo must sit directly below Fastmail's results. Anything further
+        // down could have come from the sender.
+        let planted = format!("BIMI-Indicator: {}", base64::engine::general_purpose::STANDARD.encode("<svg/>"));
+        assert_eq!(logo(&raw(&good, "", "news@bank.example", &format!("{indicator}\r\n")), &fastmail), None);
+        assert_eq!(logo(&raw(&good, &format!("X-ME-VSScore: 0\r\n{indicator}\r\n"), "news@bank.example", ""), &fastmail), None);
+        assert_eq!(logo(&raw(&good, &format!("{indicator}\r\n"), "news@bank.example", &format!("{planted}\r\n")), &fastmail).as_deref(), Some(svg.as_bytes()));
+
+        // Oversized or non-SVG content is refused.
+        let big = format!("<svg>{}</svg>", " ".repeat(MAX_BRAND_LOGO));
+        let big = format!("BIMI-Indicator: {}\r\n", base64::engine::general_purpose::STANDARD.encode(big));
+        assert_eq!(logo(&raw(&good, &big, "news@bank.example", ""), &fastmail), None);
+        let png = format!("BIMI-Indicator: {}\r\n", base64::engine::general_purpose::STANDARD.encode("\u{89}PNG"));
+        assert_eq!(logo(&raw(&good, &png, "news@bank.example", ""), &fastmail), None);
     }
 
     #[test]

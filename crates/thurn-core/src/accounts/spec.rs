@@ -5,6 +5,7 @@ pub enum Preset {
     Microsoft,
     Google,
     Fastmail,
+    ICloud,
 }
 
 impl Preset {
@@ -13,10 +14,13 @@ impl Preset {
             "microsoft" | "office365" | "o365" | "outlook" => Preset::Microsoft,
             "google" | "gmail" => Preset::Google,
             "fastmail" => Preset::Fastmail,
-            _ => bail!("unknown provider {s:?}: microsoft, google or fastmail"),
+            "icloud" | "apple" => Preset::ICloud,
+            _ => bail!("unknown provider {s:?}: microsoft, google, fastmail or icloud"),
         })
     }
 }
+
+pub const APPLE_ACCOUNT: &str = "https://account.apple.com/";
 
 /// Google account page for creating an app password for mail access.
 pub const GOOGLE_APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
@@ -58,6 +62,8 @@ pub struct Spec {
     pub smtp_port: Option<u16>,
     pub smtp_security: Option<Security>,
     pub user: Option<String>,
+    pub smtp_user: Option<String>,
+    pub dav_user: Option<String>,
     /// Shell command that supplies the account password at sign-in.
     pub password_cmd: Option<String>,
     pub password: Option<String>,
@@ -75,6 +81,7 @@ impl Spec {
     /// Fill server settings from a preset (explicit values win).
     pub fn apply_preset(&mut self, p: Preset, client_id: Option<String>) -> Result<()> {
         let (imap, smtp, smtp_sec, provider) = match p {
+            Preset::ICloud => ("imap.mail.me.com", "smtp.mail.me.com", Security::Starttls, None),
             Preset::Microsoft => ("outlook.office365.com", "smtp.office365.com", Security::Starttls, Some(crate::config::Provider::Microsoft)),
             Preset::Google => ("imap.gmail.com", "smtp.gmail.com", Security::Tls, Some(crate::config::Provider::Google)),
             Preset::Fastmail => ("imap.fastmail.com", "smtp.fastmail.com", Security::Tls, Some(crate::config::Provider::Fastmail)),
@@ -84,6 +91,31 @@ impl Spec {
         }
         if self.jmap_url.is_some() && p != Preset::Fastmail {
             bail!("this provider preset uses IMAP");
+        }
+        if p == Preset::ICloud {
+            anyhow::ensure!(!self.api_token && self.oauth.is_none() && client_id.is_none() && self.client_secret.is_none()
+                && !self.graph_receive && !self.graph_send && !self.jmap_contacts && !self.jmap_calendars,
+                "iCloud requires an Apple app-specific password and uses IMAP, SMTP, CardDAV and CalDAV.");
+            if let Some(password) = &mut self.password { crate::imap::normalize_icloud_password(password)?; }
+            anyhow::ensure!(self.password_cmd.as_ref().is_none_or(|c| !c.trim().is_empty()), "Enter an Apple app-specific password.");
+            // Apple normally uses the local part for IMAP, the full address for
+            // SMTP, and the Apple Account login (which can differ) for DAV.
+            if self.user.is_none() && let Some((user, domain)) = self.email.rsplit_once('@')
+                && matches!(domain.to_ascii_lowercase().as_str(), "icloud.com" | "me.com" | "mac.com") {
+                self.user = Some(user.into());
+            }
+            self.smtp_user.get_or_insert_with(|| self.email.clone());
+            self.dav_user.get_or_insert_with(|| self.email.clone());
+            let services = self.preset_services.take().unwrap_or(PresetServices {
+                contacts: self.carddav_url.is_some() && !self.contacts_disabled,
+                calendars: self.caldav_url.is_some() && !self.calendars_disabled,
+            });
+            anyhow::ensure!(!self.mail_disabled || services.contacts || services.calendars, "Choose Mail, Contacts, or Calendars.");
+            if self.carddav_url.is_none() { self.carddav_url = thurn_dav::preset("icloud.com", thurn_dav::Kind::Contacts); }
+            if self.caldav_url.is_none() { self.caldav_url = thurn_dav::preset("icloud.com", thurn_dav::Kind::Calendars); }
+            self.contacts_disabled = !services.contacts;
+            self.calendars_disabled = !services.calendars;
+            if self.calendars_disabled { self.calendar_mail_accounts.clear(); }
         }
         if !self.graph_receive && self.jmap_url.is_none() && self.imap_host.is_empty() {
             self.imap_host = imap.into();
@@ -170,6 +202,7 @@ impl Spec {
         }
         if !self.smtp_host.is_empty() {
             t += &format!("\n[account.smtp]\nhost = {}\n", q(&self.smtp_host));
+            if let Some(user) = &self.smtp_user { t += &format!("user = {}\n", q(user)); }
             if let Some(p) = self.smtp_port {
                 t += &format!("port = {p}\n");
             }
@@ -184,6 +217,7 @@ impl Spec {
             if let Some(url) = url {
                 thurn_dav::server_url(url)?;
                 t += &format!("\n[account.{section}]\nurl = {}\n", q(url));
+                if let Some(user) = &self.dav_user { t += &format!("user = {}\n", q(user)); }
             } else if section == "dav" && self.jmap_contacts {
                 t += "\n[account.dav]\njmap = true\n";
             } else if section == "cal" && self.jmap_calendars {

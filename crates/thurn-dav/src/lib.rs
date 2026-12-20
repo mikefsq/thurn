@@ -7,6 +7,8 @@ pub mod contact;
 pub mod vcard;
 pub mod xml;
 mod origins;
+mod discovery;
+pub use discovery::{Discovery, Privileges};
 pub use origins::{AllowedOrigins, approved_origin, loopback_host, require_https};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -77,6 +79,12 @@ pub fn preset(host_or_email: &str, kind: Kind) -> Option<String> {
             Kind::Calendars => "https://caldav.fastmail.com/".into(),
         });
     }
+    if matches!(domain.as_str(), "icloud.com" | "me.com" | "mac.com" | "imap.mail.me.com") {
+        return Some(match kind {
+            Kind::Contacts => "https://contacts.icloud.com/".into(),
+            Kind::Calendars => "https://caldav.icloud.com/".into(),
+        });
+    }
     if google.contains(&domain.as_str()) {
         return Some(google_url(host_or_email, kind));
     }
@@ -111,6 +119,7 @@ pub struct Collection {
     pub components: Vec<String>,
     pub writable: bool,
     pub delegated: bool,
+    pub discovery: Discovery,
 }
 
 #[derive(Debug, Clone)]
@@ -252,7 +261,7 @@ impl Client {
             }
             let resp = req.send().await.with_context(|| format!("{method} {url}"))?;
             let status = resp.status();
-            if status.is_redirection()
+            if method != Method::DELETE && status.is_redirection()
                 && let Some(loc) = resp.headers().get("location").and_then(|l| l.to_str().ok())
             {
                 url = url.join(loc)?;
@@ -283,7 +292,7 @@ impl Client {
             if let Some(status) = response.status.filter(|s| !(200..300).contains(s)) {
                 bail!("DAV listing failed for {} ({status})", response.href);
             }
-            if let Some((prop, status)) = response.failed_props.iter().find(|(prop, status)| **status != 404 && !(prop.as_str() == "owner" && **status == 403)) {
+            if let Some((prop, status)) = response.failed_props.iter().find(|(prop, status)| **status != 404 && !(matches!(prop.as_str(), "owner" | "current-user-privilege-set" | "supported-calendar-component-set") && **status == 403)) {
                 bail!("DAV property {prop} failed for {} ({status})", response.href);
             }
         }
@@ -366,6 +375,7 @@ impl Client {
                 let mut cols = self.collections_in(Kind::Calendars, homes, None).await?;
                 for c in &mut cols {
                     c.writable &= write;
+                    c.discovery.proxy_readonly = !write;
                 }
                 out.push((name, cols));
             }
@@ -379,13 +389,16 @@ impl Client {
         let mut out = vec![];
         for home in homes {
             let (rs, at) = self.propfind(home, "1", props).await?;
-            for r in rs {
+            let parent = rs.iter().find(|r| at.join(&r.href).is_ok_and(|u| same_resource(&u, &at)))
+                .context("Missing DAV home")?;
+            for r in &rs {
                 anyhow::ensure!(r.props.contains_key("resourcetype"), "DAV listing omitted the resource type for {}", r.href);
                 if !r.types.iter().any(|t| t == kind.collection_type()) {
                     continue;
                 }
                 let url = at.join(&r.href)?;
                 self.authorize(&url)?;
+                let discovery = self.discovery(principal, &at, parent, r, &url);
                 let url = url.to_string();
                 let p = |k: &str| r.props.get(k).cloned().unwrap_or_default();
                 let name = Some(p("displayname")).filter(|n| !n.is_empty()).unwrap_or_else(|| {
@@ -400,14 +413,10 @@ impl Client {
                     ctag: p("getctag"),
                     sync_token: p("sync-token"),
                     components: r.components.clone(),
-                    delegated: match principal {
-                        None => true,
-                        Some(me) => r.failed_props.get("owner") == Some(&403) || r.hrefs.get("owner").is_some_and(|owners| !owners.iter().all(|h|
-                            at.join(h).is_ok_and(|owner| same_resource(&owner, me)))),
-                    },
-                    // Assume access when the server omits privilege information.
-                    writable: r.privileges.is_empty()
-                        || r.privileges.iter().any(|p| matches!(p.as_str(), "write" | "write-content" | "all" | "bind")),
+                    delegated: discovery.owned == Some(false) || discovery.owner_status == Some(403),
+                    writable: discovery.privileges.status != Some(403) &&
+                        (discovery.privileges.allows("write-content") != Some(false) || discovery.privileges.allows("bind") == Some(true)),
+                    discovery,
                 });
             }
         }
@@ -560,6 +569,11 @@ impl Client {
     /// A new calendar in the user's (first) calendar home; its URL.
     pub async fn make_calendar(&self, name: &str, color: &str) -> Result<String> {
         let home = self.homes(Kind::Calendars).await?.into_iter().next().context("no calendar home")?;
+        let (rows, mut home) = self.propfind(home, "0", "<d:current-user-privilege-set/>").await?;
+        let parent = rows.iter().find(|r| home.join(&r.href).is_ok_and(|u| same_resource(&home, &u))).context("Missing calendar home")?;
+        let rights = Privileges::from_response(parent);
+        anyhow::ensure!(rights.status != Some(403) && rights.allows("bind") != Some(false), "Cannot create calendars in this home");
+        if !home.path().ends_with('/') { home.path_segments_mut().map_err(|_| anyhow!("Invalid home"))?.push(""); }
         let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let url = home.join(&format!("{id}/"))?;
         let color = if color.is_empty() { String::new() } else { format!("<ic:calendar-color>{}</ic:calendar-color>", xml::escape(color)) };
@@ -927,6 +941,11 @@ mod tests {
     fn presets() {
         assert_eq!(preset("a@fastmail.com", Kind::Contacts).as_deref(), Some("https://carddav.fastmail.com/"));
         assert!(preset("a@gmail.com", Kind::Calendars).unwrap().contains("a@gmail.com"));
+        for address in ["a@ICLOUD.com", "a@me.com", "a@mac.com", "imap.mail.me.com"] {
+            assert_eq!(preset(address, Kind::Contacts).as_deref(), Some("https://contacts.icloud.com/"));
+            assert_eq!(preset(address, Kind::Calendars).as_deref(), Some("https://caldav.icloud.com/"));
+        }
+        assert!(preset("a@other.icloud.com", Kind::Contacts).is_none());
         assert!(preset("a@example.org", Kind::Contacts).is_none());
     }
 }

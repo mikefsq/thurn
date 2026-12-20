@@ -2,6 +2,8 @@
 //! rebuilt from Maildir and the server.
 
 pub mod outbox;
+mod vip;
+pub use vip::{Vip, VipAlerts};
 mod marks;
 pub use marks::{FlagColor, Mark};
 
@@ -12,6 +14,7 @@ macro_rules! local_mark {
             AND message_key=coalesce(nullif(m.message_id,''),m.id))")
     };
 }
+pub(crate) const FLAG_COLOR_SQL: &str = concat!("coalesce(", local_mark!("color"), ",'Orange')");
 macro_rules! effective_priority {
     () => { concat!("coalesce(", local_mark!("priority"), ",m.priority)") };
 }
@@ -30,7 +33,7 @@ pub(crate) mod deletion;
 mod scan;
 mod locks;
 use locks::{lock, maildir_lock};
-pub(crate) use locks::lock_account;
+pub(crate) use locks::{AccountLock, lock_account};
 mod downloads;
 pub(crate) use downloads::Incoming;
 mod sent_actions;
@@ -56,7 +59,8 @@ macro_rules! row_select {
     ($checks:literal) => { concat!("SELECT m.id, m.folder_id, m.date, m.sender, m.subject, m.flags, m.body_state IN (1, 3), m.message_id, m.refs,
 ", $checks, ",
                         EXISTS (SELECT 1 FROM attachments a WHERE a.message = m.id), m.keywords, m.recipients, m.size,
-                        CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!()) };
+                        CASE WHEN f.special = 'drafts' AND m.body_state IN (1, 3) THEN m.file END, f.dir, f.account, m.sha256,", action_bits!(), mark_columns!(),
+                        ", coalesce(f.special,'') NOT IN ('sent','drafts') AND EXISTS(SELECT 1 FROM vip_senders v WHERE v.address=m.sender_addr)") };
 }
 mod remote_ids;
 mod verdicts;
@@ -155,6 +159,9 @@ pub struct CalendarRow {
     pub readonly: bool,
     pub delegated: bool,
     pub components: String,
+    pub details: crate::calendar::Details,
+    pub visible: bool,
+    pub sync_enabled: bool,
 }
 
 pub struct ObjectRow {
@@ -270,6 +277,8 @@ pub struct Row {
     pub check: u8,
     /// First message from this sender (or anyone at their domain).
     pub new_sender: bool,
+    /// Membership is an address preference, never proof of authenticity.
+    pub vip: bool,
     /// Has attachments (from the structure; known before download).
     pub attachment: bool,
     pub flag_color: FlagColor,
@@ -1449,10 +1458,26 @@ impl Store {
     }
 
     pub fn calendars(&self) -> Result<Vec<CalendarRow>> {
-        let mut stmt = self.db.prepare("SELECT id, account, url, name, color, ctag, token, readonly, components, delegated FROM calendars ORDER BY account, name")?;
+        let mut stmt = self.db.prepare("SELECT id, account, url, name, color, ctag, token, readonly, components, delegated, details, visible, sync_enabled FROM calendars ORDER BY account, name")?;
         let rows = stmt.query_map([], |r| Ok(CalendarRow { id: r.get(0)?, account: r.get(1)?, url: r.get(2)?,
-            name: r.get(3)?, color: r.get(4)?, ctag: r.get(5)?, token: r.get(6)?, readonly: r.get(7)?, components: r.get(8)?, delegated: r.get(9)? }))?;
+            name: r.get(3)?, color: r.get(4)?, ctag: r.get(5)?, token: r.get(6)?, readonly: r.get(7)?, components: r.get(8)?, delegated: r.get(9)?,
+            details: serde_json::from_str(&r.get::<_, String>(10)?).map_err(|e| rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(e)))?,
+            visible: r.get(11)?, sync_enabled: r.get(12)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_calendar_visible(&self, id: i64, visible: bool) -> Result<()> {
+        self.db.execute("UPDATE calendars SET visible=?2 WHERE id=?1", params![id, visible])?;
+        Ok(())
+    }
+
+    pub(crate) fn discover_calendar(&self, account: &str, cal: &crate::calendar::AvailableCalendar, color: &str) -> Result<(i64, bool)> {
+        self.transaction(|s| {
+            let id = s.upsert_calendar(account, &cal.url, &cal.name, color, cal.readonly, cal.delegated)?;
+            let enabled = s.db.query_row("UPDATE calendars SET components=?2, details=?3 WHERE id=?1 RETURNING sync_enabled",
+                params![id, cal.components.join(","), serde_json::to_string(&cal.details)?], |r| r.get(0))?;
+            Ok((id, enabled))
+        })
     }
 
     pub fn set_calendar_components(&self, id: i64, components: &str) -> Result<()> {
@@ -1471,6 +1496,13 @@ impl Store {
 
     pub fn set_calendar_state(&self, id: i64, ctag: &str, token: &str) -> Result<()> {
         self.db.execute("UPDATE calendars SET ctag = ?2, token = ?3 WHERE id = ?1", params![id, ctag, token])?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_calendar_events(&self, calendar: i64) -> Result<()> {
+        if self.db.execute("DELETE FROM events WHERE calendar=?1", [calendar])? > 0 {
+            self.events_changed();
+        }
         Ok(())
     }
 
@@ -1515,6 +1547,24 @@ impl Store {
                 params![calendar, url, etag, data, versions],
             )?;
             self.events_changed();
+            Ok(())
+        })
+    }
+
+    /// Scope legacy primary URLs using the account ID from the matching
+    /// snapshot, never the current primary (which may have changed).
+    pub(crate) fn scope_calendar_urls(&self, account: &str, state: &str) -> Result<()> {
+        self.transaction(|s| {
+            if let Some(stamp) = s.state(account, state)? {
+                let old: serde_json::Value = serde_json::from_str(&stamp)?;
+                let id = old[0].as_str().filter(|id| !id.is_empty() && !id.contains(':')).context("Invalid JMAP calendar checkpoint")?;
+                s.db.execute("UPDATE calendars SET url=?2 || substr(url, length('jmap-calendar:')+1)
+                    WHERE account=?1 AND url GLOB 'jmap-calendar:*'", params![account, format!("jmap-account:{id}:")])?;
+                s.set_state(account, &format!("{state}:{id}"), Some(&stamp))?;
+                s.set_state(account, state, None)?;
+            }
+            s.db.execute("UPDATE calendars SET url='jmap-account:' || substr(url, length('jmap-shared:')+1)
+                WHERE account=?1 AND url GLOB 'jmap-shared:*'", [account])?;
             Ok(())
         })
     }

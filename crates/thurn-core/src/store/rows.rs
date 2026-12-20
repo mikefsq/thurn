@@ -37,6 +37,7 @@ impl Store {
             message_id: r.get(7)?,
             refs: r.get(8)?,
             check: r.get::<_, Option<u8>>(9)?.unwrap_or(0),
+            vip: r.get(22)?,
             new_sender: r.get::<_, Option<bool>>(10)?.unwrap_or(false),
             attachment: r.get(11)?,
             flag_color: r.get::<_, Option<String>>(21)?.as_deref().and_then(FlagColor::named).unwrap_or_default(),

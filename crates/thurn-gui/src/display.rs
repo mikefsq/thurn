@@ -36,6 +36,7 @@ impl Gui {
             message_id: msg.as_ref().and_then(|m| m.message_id()).map(str::to_string),
             refs: String::new(),
             check: 0,
+            vip: false,
             new_sender: false,
             attachment: false,
             flag_color: Default::default(),
@@ -264,6 +265,8 @@ impl Gui {
         p.sender.set_tooltip_text(Some(&ready.name));
         p.address.set_text(&ready.email);
         p.address.set_tooltip_text(Some(&ready.email));
+        p.set_logo(ready.logo.as_ref(), &ready.email);
+        self.vip_header(p);
         p.to.set_text(&ready.to);
         p.set_account(account, &self.cfg());
         p.date.set_text(&full_date(row.date));

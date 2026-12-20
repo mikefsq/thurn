@@ -174,6 +174,12 @@ impl Gui {
     fn refresh_settings(self: &Rc<Self>, cfg: Config, reconnect: bool) -> bool {
         let cfg = Arc::new(cfg);
         let old = self.cfg.replace(cfg.clone());
+        if (old.view.notify, old.view.vip_only, old.view.vip_verified)
+            != (cfg.view.notify, cfg.view.vip_only, cfg.view.vip_verified) {
+            self.folder_state.vip_pending.borrow_mut().clear();
+            // Enabling alerts should not replay mail received while they were off.
+            if !old.view.notify && let Ok(id) = self.store.max_message_id() { self.notified_upto.set(id); }
+        }
         let accounts_changed = old.accounts != cfg.accounts || old.local != cfg.local;
         if accounts_changed { self.update_workspace(); }
         let workers_changed = (accounts_changed && mail_changed(&old, &cfg))
@@ -903,6 +909,56 @@ password="unused"
             db.merge_flags(folder, &[(201, store::SEEN)], store::IdentityKind::Imap)?;
             g.engine.tx.send(Event::Changed(folder))?;
             wait(|| g.badge.count() == remaining);
+        }
+        g.window.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated GTK"]
+    fn flagged_mailbox_tracks_sync_and_local_color_changes() -> anyhow::Result<()> {
+        use store::{FlagColor::*, Mark};
+        let (_app, g, db, first, _) = seeded_mailboxes(|db, folder| {
+            let msg = |uid, flags| store::parse_header(uid, b"Subject: Report\r\n\r\n", Some(uid as i64), 20, flags);
+            db.insert_headers(folder, &[msg(1, store::SEEN | store::FLAGGED), msg(2, 0)])?;
+            Ok(())
+        })?;
+        let loaded = |n| g.rows.load.borrow().is_none() && g.list.total() == n;
+        let count = |color: store::FlagColor| g.folder_state.flag_counts.get()[color as usize];
+        wait(|| loaded(4) && count(Orange) == 2);
+        let sent = db.upsert_folder("first", "Sent", None, Some("sent"), true)?;
+        let trash = db.upsert_folder("first", "Trash", None, Some("trash"), true)?;
+        for folder in [sent, trash] {
+            db.insert_headers(folder, &[store::parse_header(1, b"Subject: Travel\r\n\r\n", Some(3), 20, store::FLAGGED)])?;
+        }
+        g.reload_folders();
+        wait(|| count(Orange) == 3);
+        assert!(g.folders.collapsed().contains(&flagged::key(None)));
+        g.folders.select_key(&flagged::key(None));
+        assert_eq!(g.view.get(), View::Flagged(None));
+        assert!(g.command_folder().is_none());
+        wait(|| loaded(3));
+        g.search.set_text("subject:report");
+        wait(|| loaded(2));
+        g.search.set_text("");
+        wait(|| loaded(3));
+        let row = (0..3).filter_map(|i| g.list.row_at(i)).find(|r| r.folder_id == first).unwrap();
+        g.apply_mark(vec![row.clone()], Mark::Flag(Some(Blue)))?;
+        wait(|| count(Blue) == 1 && count(Orange) == 2);
+        g.folders.select_key(&flagged::key(Some(Blue)));
+        wait(|| loaded(1));
+        assert_eq!(g.list.row_at(0).unwrap().id, row.id);
+        g.save_state();
+        assert_eq!(UiState::load(&g.state_path).flagged, Some(Some(Blue)));
+        g.apply_mark(vec![row.clone()], Mark::Flag(Some(Red)))?;
+        wait(|| loaded(0) && count(Blue) == 0 && count(Red) == 1);
+        assert_eq!(g.view.get(), View::Flagged(Some(Blue)));
+        g.folders.select_key(&flagged::key(None));
+        wait(|| loaded(3));
+        for (on, n) in [(false, 2), (true, 3)] {
+            db.set_flag(row.id, store::FLAGGED, on)?;
+            g.engine.tx.send(Event::Changed(first))?;
+            wait(|| loaded(n) && count(Red) == i64::from(on));
         }
         g.window.close();
         Ok(())

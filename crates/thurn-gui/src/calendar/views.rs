@@ -305,13 +305,15 @@ impl CalendarWin {
     }
 
     pub(super) fn event_menu(self: &Rc<Self>, o: &Occurrence, at: &gtk::Widget, x: f64, y: f64) {
-        let ro = self.readonly(o.calendar);
+        let duplicate = self.calendar(o.calendar).is_some_and(|c| c.can_add());
         let mut items: Vec<(&str, MenuAction)> = vec![];
         let o1 = o.clone();
         items.push(("Copy", Box::new(move |me| *me.copied.borrow_mut() = Some(o1.clone()))));
-        if !ro {
+        if duplicate {
             let o2 = o.clone();
             items.push(("Duplicate", Box::new(move |me| me.paste_at(&o2, o2.start))));
+        }
+        {
             let (o3, at2) = (o.clone(), at.clone());
             items.push(("Open…", Box::new(move |me| me.open(&o3, &at2, gtk::gdk::Rectangle::new(0, 0, 1, 1)))));
         }
@@ -359,12 +361,9 @@ impl CalendarWin {
     /// A copy of an event at another time (timed: that time; all-day: that day).
     pub(super) fn paste_at(self: &Rc<Self>, o: &Occurrence, at: CalendarTime) {
         let Some(g) = self.gui() else { return };
-        let calendar = match self.calendar(o.calendar).filter(|c| !c.readonly) {
-            Some(c) => c,
-            None => match self.cals.borrow().iter().find(|c| !c.readonly).cloned() {
-                Some(c) => c,
-                None => return,
-            },
+        let Some(calendar) = self.calendar(o.calendar).filter(|c| c.can_add() && c.has_events()) else {
+            self.status.set_text("Choose a calendar where you can add events.");
+            return;
         };
         let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
         let tzv = o.tzid.as_deref().map(cal::zone).unwrap_or(self.tz.get());

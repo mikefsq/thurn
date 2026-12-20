@@ -90,6 +90,8 @@ pub(super) enum HtmlPage {
 pub(super) struct Ready {
     pub report: crypto::Report,
     pub checks: anyhow::Result<checks::Report>,
+    /// Logo of a sender the account's server checked (BIMI).
+    pub logo: Option<gtk::gdk::Texture>,
     pub missing_dmarc: bool,
     pub special: Option<String>,
     pub schedule: Option<compose::DraftSchedule>,
@@ -198,6 +200,12 @@ impl Request {
                     msg.as_ref().is_some_and(internal)
                 }
             });
+        // Fastmail checked the logo against the brand's certificate on arrival.
+        // Use the delivery headers, not those of a decrypted inner message.
+        let logo = self.file.is_none().then(|| self.cfg.account(&self.account).ok()).flatten().and_then(|account| {
+            let outer = opened.display.is_some().then(|| parser.parse_headers(raw)).flatten();
+            outer.as_ref().or(msg.as_ref()).and_then(|m| checks::brand_logo(m, &checks::trust_for(account)))
+        }).and_then(|svg| crate::brand::render(&svg));
         let special = store.folder_special(self.row.folder_id)?;
         let schedule = if special.as_deref() == Some("drafts") {
             store.row(self.row.id)?.and_then(|r| r.draft_schedule)
@@ -318,6 +326,7 @@ impl Request {
             shared,
             report,
             checks,
+            logo,
             missing_dmarc,
             special,
             schedule,

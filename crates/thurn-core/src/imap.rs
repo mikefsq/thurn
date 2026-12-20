@@ -120,7 +120,7 @@ async fn authenticate_guarded(acct: &Account, login: String, client: Client<Box<
 
 /// The account's password: from password_cmd, the config, or the keyring.
 pub async fn password(acct: &Account) -> Result<String> {
-    match &acct.auth {
+    let mut value = match &acct.auth {
         Auth::Password { password_cmd: Some(cmd), .. } => run_password_cmd(cmd).await,
         Auth::Password { password: Some(p), .. } => Ok(p.clone()),
         Auth::Token { token_cmd: Some(cmd), .. } => run_password_cmd(cmd).await,
@@ -132,7 +132,23 @@ pub async fn password(acct: &Account) -> Result<String> {
                 .with_context(|| format!("account {}: no password (enter it in Account Settings, or set password_cmd)", acct.name))
         }
         Auth::Oauth2 { .. } => bail!("account {} signs in with OAuth, not a password", acct.name),
+    }?;
+    if acct.icloud_server() {
+        normalize_icloud_password(&mut value)?;
     }
+    Ok(value)
+}
+
+// A pasted Apple app-specific password may include a trailing line break.
+// Apply this on read too, so existing keyring entries work without rewriting them.
+pub(crate) fn normalize_icloud_password(value: &mut String) -> Result<()> {
+    let trimmed = value.trim();
+    anyhow::ensure!(!trimmed.is_empty() && !trimmed.contains(char::is_whitespace),
+        "Enter the Apple app-specific password without spaces or line breaks.");
+    if trimmed.len() != value.len() {
+        *value = trimmed.to_owned();
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_password_cmd(cmd: &str) -> Result<String> {

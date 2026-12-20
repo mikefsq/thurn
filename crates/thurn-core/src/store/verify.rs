@@ -1260,19 +1260,16 @@ mod tests {
                 assert_eq!(cal.color, "#aabbcc");
                 let items = calendar::objects_in(&store, Some(cal.id))?;
                 assert_eq!(items.len(), 2);
-                assert_eq!(calendar::tasks(&items).len(), 1);
+                let tasks = calendar::tasks(&cals, &items);
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].binding.uid, "two");
                 assert!(calendar::export_ics(&store, cal)?.contains("RRULE:FREQ=WEEKLY"));
-                let task = items
-                    .iter()
-                    .find(|i| i.ical.children_named("VTODO").next().is_some())
-                    .unwrap();
-                crate::send::block_on(calendar::set_task_done(
+                crate::send::block_on(calendar::change_task(
                     &cfg.pim_account(LOCAL_PIM)?,
                     &paths,
                     cal,
-                    task,
-                    "two",
-                    true,
+                    &tasks[0],
+                    calendar::TaskChange::SetDone(true),
                 ))?;
             }
             if contacts {

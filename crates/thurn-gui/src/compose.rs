@@ -1514,7 +1514,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
     click_dialog("Send Anyway");
     wait(|| c.state.get() == SendState::Queued);
     g.connectivity.network.set_online(false);
-    g.flush_sends(std::time::Instant::now() + crate::sending::UNDO_SEND);
+    g.flush_sends(std::time::Instant::now() + g.cfg().compose.undo_delay());
     assert_eq!(c.state.get(), SendState::Editing);
     assert!(c.window.is_visible() && c.window.is_sensitive());
 
@@ -1523,7 +1523,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
     for save in [false, true] {
         let (tx, rx) = channel();
         SUBMIT.set(Some(rx));
-        if save { c.postpone() } else { c.send(); g.flush_sends(std::time::Instant::now() + crate::sending::UNDO_SEND); }
+        if save { c.postpone() } else { c.send(); g.flush_sends(std::time::Instant::now() + g.cfg().compose.undo_delay()); }
         assert_eq!(c.state.get(), SendState::Submitting);
         c.send();
         if save { tx.send(Err("Failed".into()))?; }
@@ -1532,6 +1532,23 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
         assert!(g.send_queue.pending.borrow().is_empty() && c.window.is_sensitive());
     }
 
+    for seconds in [60, 0] {
+        std::sync::Arc::make_mut(&mut g.cfg.borrow_mut()).compose.undo_send_seconds = Some(seconds);
+        let (tx, rx) = channel();
+        SUBMIT.set(Some(rx));
+        c.send();
+        if seconds == 60 {
+            g.flush_sends(std::time::Instant::now() + std::time::Duration::from_secs(30));
+            assert_eq!(c.state.get(), SendState::Queued);
+            let button = crate::local_pim_test::find(g.undo.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Send Now")).unwrap();
+            button.emit_clicked();
+        }
+        assert!(g.send_queue.pending.borrow().is_empty());
+        assert_eq!(c.state.get(), SendState::Submitting);
+        tx.send(Err("Test failure".into()))?;
+        wait(|| c.state.get() == SendState::Editing);
+    }
+    std::sync::Arc::make_mut(&mut g.cfg.borrow_mut()).compose.undo_send_seconds = None;
     let sent = db.upsert_folder("first", "Sent", None, Some("sent"), true)?;
     let raw = b"Subject: Copy\r\nMessage-ID: <attempt@example.org>\r\n\r\nHello";
     db.insert_headers(sent, &[thurn_core::store::parse_header(1, raw, Some(1), 50, 0)])?;

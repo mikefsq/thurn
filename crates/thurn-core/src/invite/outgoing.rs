@@ -2,6 +2,7 @@ use super::*;
 
 /// Send the changed response to the organizer from the originally invited address.
 pub async fn respond(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, partstat: &str, response: Option<&str>) -> Result<String> {
+    anyhow::ensure!(cal.id == o.calendar && cal.can_update(), "{} is read only", cal.name);
     if crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o) {
         crate::graph_calendar::respond(&cfg.pim_account(&cal.account)?, paths, o, None, partstat, response, None).await?;
         log_server(paths, &cal.account, "REPLY", o, None, "", format!("Your answer: {}{}", answer_word(partstat), response.map(said).unwrap_or_else(|| " (without response email)".into())));
@@ -23,6 +24,7 @@ pub async fn respond(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, pa
 /// Reply for the occurrence identified by its original start. Leave other instances untouched.
 #[allow(clippy::too_many_arguments)]
 pub async fn respond_one(cfg: &Config, paths: &Paths, o: &Object, cal: &Calendar, uid: &str, instance: i64, length: SignedDuration, partstat: &str, response: Option<&str>) -> Result<String> {
+    anyhow::ensure!(cal.id == o.calendar && cal.can_update(), "{} is read only", cal.name);
     if crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o) {
         crate::graph_calendar::respond(&cfg.pim_account(&cal.account)?, paths, o, Some(instance), partstat, response, None).await?;
         log_server(paths, &cal.account, "REPLY", o, Some(instance), "", format!("Your answer (one time): {}{}", answer_word(partstat), response.map(said).unwrap_or_else(|| " (without response email)".into())));
@@ -260,7 +262,7 @@ pub async fn send_invitations(cfg: &Config, paths: &Paths, c: &Calendar, o: &Obj
     if crate::graph_calendar::is_graph(c) {
         let acct = cfg.pim_account(&c.account)?;
         if method == "CANCEL" {
-            crate::graph_calendar::cancel(&acct, paths, o).await?;
+            crate::graph_calendar::cancel(&acct, paths, c, o).await?;
             log_server(paths, &c.account, "CANCEL", o, None, "the invitees", "You canceled the event".into());
             return Ok(format!("cancellation sent by Microsoft 365 ({})", c.account));
         }

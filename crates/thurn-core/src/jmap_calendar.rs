@@ -1,6 +1,6 @@
 //! JMAP calendars. Keep the server's JSCalendar object alongside the
 //! iCalendar projection consumed by the agenda, reminders and calendar window.
-use crate::calendar::{Calendar, Object};
+use crate::calendar::{Calendar, Object, AvailableCalendar, Details, Rights, Service};
 use crate::jmap::collections::{CollectionApi, array, field, revision};
 use crate::{Paths, config::Account, store::Store};
 use anyhow::{Context, Result, ensure};
@@ -32,11 +32,10 @@ pub(crate) async fn test(acct: &Account, paths: &Paths) -> Result<usize> {
     Ok(browse(acct, paths).await?.len())
 }
 
-const PRIMARY: &str = "jmap-calendar:";
-const SHARED: &str = "jmap-shared:";
+mod rights;
 
-// Calendar and event IDs, access rights and state tokens belong to one JMAP
-// account. Keep legacy primary URLs intact. JMAP IDs cannot contain ':'.
+const PREFIX: &str = "jmap-account:";
+
 struct Scope {
     api: CollectionApi,
     owner: String,
@@ -44,25 +43,14 @@ struct Scope {
 }
 
 impl Scope {
-    fn prefix(&self) -> String {
-        if self.shared {
-            format!("{SHARED}{}:", self.api.account)
-        } else {
-            PRIMARY.into()
-        }
-    }
-    fn state_key(&self) -> String {
-        if self.shared {
-            format!("{STATE}:{}", self.api.account)
-        } else {
-            STATE.into()
-        }
-    }
+    fn prefix(&self) -> String { format!("{PREFIX}{}:", self.api.account) }
+    fn state_key(&self) -> String { format!("{STATE}:{}", self.api.account) }
 }
 
 fn scopes(acct: &Account, client: &crate::jmap::Client) -> Result<Vec<Scope>> {
     let session = client.session();
     let api = CollectionApi::from_session(acct, client, CALENDARS)?;
+    ensure!(!api.account.is_empty() && !api.account.contains(':'), "Invalid calendar account ID");
     let owner = session
         .account(&api.account)
         .context("Missing calendar account")?
@@ -98,26 +86,14 @@ fn scopes(acct: &Account, client: &crate::jmap::Client) -> Result<Vec<Scope>> {
     Ok(all)
 }
 
-fn source(url: &str) -> Result<(Option<&str>, &str)> {
-    if let Some(id) = url.strip_prefix(PRIMARY) {
-        return Ok((None, id));
-    }
-    let (owner, id) = url
-        .strip_prefix(SHARED)
-        .and_then(|s| s.split_once(':'))
-        .context("Missing JMAP calendar ID")?;
-    Ok((Some(owner), id))
+fn source(url: &str) -> Result<(&str, &str)> {
+    url.strip_prefix(PREFIX).and_then(|s| s.split_once(':'))
+        .filter(|(account, id)| !account.is_empty() && !id.is_empty())
+        .context("Sync this calendar to confirm its JMAP account before editing")
 }
 
-fn for_url(
-    acct: &Account,
-    client: &crate::jmap::Client,
-    url: &str,
-) -> Result<CollectionApi> {
-    match source(url)?.0 {
-        None => CollectionApi::from_session(acct, client, CALENDARS),
-        Some(id) => CollectionApi::for_account(acct, client, CALENDARS, id.to_owned()),
-    }
+fn for_url(acct: &Account, client: &crate::jmap::Client, url: &str) -> Result<CollectionApi> {
+    CollectionApi::for_account(acct, client, CALENDARS, source(url)?.0.to_owned())
 }
 
 async fn for_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<CollectionApi> {
@@ -131,12 +107,33 @@ pub(crate) fn same_source(a: &Calendar, b: &Calendar) -> Result<bool> {
 }
 
 fn readable(cal: &Value) -> bool {
-    cal["myRights"]["mayReadItems"] != false
+    cal["myRights"]["mayReadItems"] == true
 }
 
-fn readonly(api: &CollectionApi, cal: &Value) -> bool {
-    api.read_only()
-        || !(cal["myRights"]["mayWriteAll"] == true || cal["myRights"]["mayWriteOwn"] == true)
+fn details(api: &CollectionApi, cal: &Value) -> Details {
+    let account = api.client.calendar_account(&api.account);
+    let owned = account.owner.as_ref().zip(account.principal.as_ref()).map(|(o, p)| o == p);
+    Details {
+        service: Service::Jmap, remote_account: Some(api.account.clone()),
+        owner: account.owner, principal: account.principal, owned,
+        rights: rights::effective(api.read_only(), cal, account.may_create),
+        default_calendar: cal["isDefault"].as_bool(), subscribed: cal["isSubscribed"].as_bool(),
+        server_visible: cal["isVisible"].as_bool(), ..Default::default()
+    }
+}
+
+fn available(scope: &Scope, cal: &Value) -> Result<AvailableCalendar> {
+    let details = Details {
+        account_label: Some(scope.owner.clone()), primary: Some(!scope.shared), ..details(&scope.api, cal)
+    };
+    let r = &details.rights;
+    Ok(AvailableCalendar {
+        name: field(cal, "name")?.into(), owner: scope.owner.clone(),
+        url: format!("{}{}", scope.prefix(), field(cal, "id")?),
+        components: vec!["VEVENT".into()], delegated: !details.owned.unwrap_or(!scope.shared),
+        readonly: ![r.add, r.edit, r.private, r.rsvp].contains(&Some(true)),
+        subscribed: details.subscribed != Some(false), may_share: r.share == Some(true), details,
+    })
 }
 
 pub(crate) async fn browse(
@@ -151,14 +148,7 @@ pub(crate) async fn browse(
             if !readable(cal) {
                 continue;
             }
-            calendars.push(crate::calendar::AvailableCalendar {
-                name: field(cal, "name")?.to_string(),
-                owner: scope.owner.clone(),
-                url: format!("{}{}", scope.prefix(), field(cal, "id")?),
-                readonly: readonly(&scope.api, cal),
-                subscribed: cal["isSubscribed"] != false,
-                may_share: cal["myRights"]["mayShare"] == true,
-            });
+            calendars.push(available(&scope, cal)?);
         }
     }
     Ok(calendars)
@@ -367,6 +357,7 @@ pub(crate) async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
 async fn sync_with(acct: &Account, paths: &Paths, client: &crate::jmap::Client) -> Result<usize> {
     let store = Store::open(paths)?;
     let sources = scopes(acct, client)?;
+    store.scope_calendar_urls(&acct.name, STATE)?;
     let mut changed = 0;
     for scope in &sources {
         changed += sync_scope(acct, &store, scope)
@@ -377,8 +368,8 @@ async fn sync_with(acct: &Account, paths: &Paths, client: &crate::jmap::Client) 
     store.transaction(|s| {
         let mut keep = Vec::new();
         for row in s.calendars()?.iter().filter(|c| c.account == acct.name) {
-            if let Ok((Some(id), _)) = source(&row.url)
-                && !sources.iter().any(|sc| sc.shared && sc.api.account == id)
+            if let Ok((id, _)) = source(&row.url)
+                && !sources.iter().any(|sc| sc.api.account == id)
             {
                 s.set_state(&acct.name, &format!("{STATE}:{id}"), None)?;
                 continue;
@@ -398,12 +389,7 @@ fn retain_calendars(store: &Store, account: &str, scope: &Scope, mut keep: Vec<i
         .into_iter()
         .filter(|r| r.account == account)
     {
-        let other = if scope.shared {
-            !row.url.starts_with(&prefix)
-        } else {
-            row.url.starts_with(SHARED)
-        };
-        if other {
+        if !row.url.starts_with(&prefix) {
             keep.push(row.id);
         }
     }
@@ -422,24 +408,22 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
         (list, Some(state))
     };
     let cal_state = field(&calendars, "state")?;
-    // A shared account can expose only unsubscribed calendars. Don't
-    // download its events until the user subscribes.
-    if scope.shared
-        && !array(&calendars, "list")?
-            .iter()
-            .any(|c| readable(c) && c["isSubscribed"] != false)
-    {
-        if previous.is_some() {
-            store.transaction(|s| {
-                ensure!(
-                    s.state(&acct.name, &state_key)? == previous,
-                    "Concurrent calendar sync; retry"
-                );
-                retain_calendars(s, &acct.name, scope, vec![])?;
-                s.set_state(&acct.name, &state_key, None)
-            })?;
-        }
-        return Ok(0);
+    // Keep subscription and access metadata even when no events can be read.
+    // Discard stale bodies and the cursor, so resubscribing starts a full sync.
+    let list = array(&calendars, "list")?;
+    if !list.iter().any(|c| readable(c) && c["isSubscribed"] != false) {
+        return store.transaction(|s| {
+            ensure!(s.state(&acct.name, &state_key)? == previous, "Concurrent calendar sync; retry");
+            let mut keep = Vec::new();
+            for cal in list {
+                let (id, _) = s.discover_calendar(&acct.name, &available(scope, cal)?, cal["color"].as_str().unwrap_or(""))?;
+                s.clear_calendar_events(id)?;
+                keep.push(id);
+            }
+            retain_calendars(s, &acct.name, scope, keep)?;
+            s.set_state(&acct.name, &state_key, None)?;
+            Ok(0)
+        });
     }
     let head = match head {
         Some(head) => head,
@@ -451,7 +435,8 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
         cal_state,
         state,
         api.read_only(),
-        PROJECTION_VERSION
+        PROJECTION_VERSION,
+        scope.owner, scope.shared, api.client.calendar_account(&api.account)
     ])
     .to_string();
     if previous.as_ref() == Some(&stamp) {
@@ -504,25 +489,21 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
             "Concurrent calendar sync; retry"
         );
         let mut locals = HashMap::new();
+        let mut paused = Vec::new();
         let mut missing = HashMap::new();
         let mut unsubscribed = HashSet::new();
         let mut changed = s.update_jmap_projections(&projections)?;
-        for cal in array(&calendars, "list")? {
+        for cal in list {
             let key = field(cal, "id")?;
-            if cal["isSubscribed"] == false || !readable(cal) {
+            let calendar = available(scope, cal)?;
+            let (id, enabled) = s.discover_calendar(&acct.name, &calendar, cal["color"].as_str().unwrap_or(""))?;
+            let inactive = !calendar.subscribed || !readable(cal);
+            if inactive { s.clear_calendar_events(id)?; }
+            if inactive || !enabled {
+                paused.push(id);
                 unsubscribed.insert(key);
                 continue;
             }
-            let name = field(cal, "name")?;
-            let id = s.upsert_calendar(
-                &acct.name,
-                &format!("{prefix}{key}"),
-                name,
-                cal["color"].as_str().unwrap_or(""),
-                readonly(api, cal),
-                scope.shared,
-            )?;
-            s.set_calendar_components(id, "VEVENT")?;
             ensure!(locals.insert(key, id).is_none(), "Duplicate calendar ID");
             if updates.full {
                 missing.insert(id, s.dav_etags(thurn_dav::Kind::Calendars, id)?);
@@ -573,7 +554,8 @@ async fn sync_scope(acct: &Account, store: &Store, scope: &Scope) -> Result<usiz
                 changed += s.delete_event(id, key)? as usize;
             }
         }
-        retain_calendars(s, &acct.name, scope, locals.into_values().collect())?;
+        paused.extend(locals.into_values());
+        retain_calendars(s, &acct.name, scope, paused)?;
         s.set_state(&acct.name, &state_key, Some(&stamp))?;
         Ok(changed)
     })
@@ -658,19 +640,6 @@ fn event_patch(
     }
 }
 
-fn personal_edit(path: &str) -> bool {
-    let path = path
-        .strip_prefix("recurrenceOverrides/")
-        .and_then(|tail| tail.split_once('/').map(|(_, prop)| prop))
-        .unwrap_or(path);
-    matches!(
-        path.split('/').next(),
-        Some(
-            "keywords" | "color" | "freeBusyStatus" | "useDefaultAlerts" | "alerts" | "calendarIds"
-        )
-    )
-}
-
 async fn set(
     api: &CollectionApi,
     kind: &str,
@@ -721,12 +690,8 @@ pub(crate) async fn put(
             ids.insert(id.into(), json!(true));
             patch.insert("calendarIds".into(), Value::Object(ids));
         }
-        if remote["isOrigin"] == false {
-            ensure!(
-                patch.keys().all(|p| personal_edit(p)),
-                "The organizer controls this meeting. You can change your reminders and availability."
-            );
-        }
+        let source_id = calendar_id(move_from.unwrap_or(cal))?;
+        rights::authorize(&api, source_id, &remote, Some(&patch)).await?;
         if patch.is_empty() {
             return Ok(o.url.clone());
         }
@@ -742,6 +707,7 @@ pub(crate) async fn put(
     } else {
         data["version"] = json!("2.0");
         data["calendarIds"] = json!({(id):true});
+        rights::authorize(&api, id, &data, None).await?;
         set(&api, "CalendarEvent", "create", "event", data, None).await?
     };
     sync_with(acct, paths, &api.client)
@@ -764,6 +730,7 @@ pub(crate) async fn create_successor(
         remote["isOrigin"] != false,
         "The organizer controls this series"
     );
+    rights::authorize(&api, calendar_id(cal)?, &remote, None).await?;
     let mut data = event_data(root)?;
     let uid = field(&data, "uid")?;
     let result = api
@@ -776,6 +743,7 @@ pub(crate) async fn create_successor(
     if ids.is_empty() {
         data["version"] = json!("2.0");
         data["calendarIds"] = json!({(calendar_id(cal)?):true});
+        rights::authorize(&api, calendar_id(cal)?, &data, None).await?;
         set(
             &api,
             "CalendarEvent",
@@ -809,14 +777,15 @@ pub(crate) async fn create_successor(
     Ok(())
 }
 
-pub(crate) async fn delete(
-    acct: &Account,
-    paths: &Paths,
-    cal: &Calendar,
-    o: &Object,
-) -> Result<()> {
+pub(crate) async fn check_remove(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<(CollectionApi, Value, String)> {
     let api = for_calendar(acct, paths, cal).await?;
     let (event, state) = api.current("CalendarEvent", &o.url, &o.etag, "Event").await?;
+    rights::authorize(&api, calendar_id(cal)?, &event, None).await?;
+    Ok((api, event, state))
+}
+
+pub(crate) async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
+    let (api, event, state) = check_remove(acct, paths, cal, o).await?;
     let mut ids = event["calendarIds"]
         .as_object()
         .context("Missing calendar memberships")?
@@ -885,7 +854,23 @@ pub(crate) async fn change_calendar(
         "create"
     };
     let key = cal.map(calendar_id).transpose()?.unwrap_or("calendar");
-    set(&api, "Calendar", op, key, data, None).await?;
+    ensure!(!api.read_only(), "JMAP account is read only");
+    let state = if let Some(cal) = cal {
+        let (remote, state) = sharing::get_calendar(&api, &cal.url).await?;
+        let current = details(&api, &remote);
+        if destroy {
+            ensure!(current.owned == Some(true) && current.owner == cal.details.owner &&
+                current.rights.delete == Some(true) && current.default_calendar == Some(false),
+                "Cannot delete a shared, protected or default calendar");
+        } else {
+            ensure!(current.rights.properties == Some(true), "Calendar properties are read only");
+        }
+        Some(state)
+    } else {
+        ensure!(api.client.calendar_account(&api.account).may_create != Some(false), "Cannot create calendars in this account");
+        None
+    };
+    set(&api, "Calendar", op, key, data, state.as_deref()).await?;
     sync_with(acct, paths, &api.client)
         .await
         .context("Calendar changed on the server, but refreshing the local copy failed")?;

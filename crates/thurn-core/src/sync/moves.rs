@@ -25,7 +25,7 @@ fn uncertain(t: &CapturedTarget, to: &str) -> Held {
 }
 
 impl Link {
-    fn move_lock(&self) -> Result<Option<std::fs::File>> {
+    fn move_lock(&self) -> Result<Option<store::AccountLock>> {
         let dir = self.paths.data_dir.join("imap-moves");
         crate::platform::permissions::private_dir().recursive(true).create(&dir)?;
         store::lock_account(&dir, &self.acct.name)

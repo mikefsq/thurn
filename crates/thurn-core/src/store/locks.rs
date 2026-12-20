@@ -21,14 +21,39 @@ pub(super) fn maildir_lock() -> std::sync::MutexGuard<'static, ()> {
     lock(&MAILDIR_LOCK)
 }
 
-pub(crate) fn lock_account(dir: &Path, account: &str) -> Result<Option<std::fs::File>> {
+pub(crate) struct AccountLock(fs::File);
+
+impl Drop for AccountLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec,
+        // even with close-on-exec set. Release the lock before closing our copy.
+        if let Err(e) = self.0.unlock() {
+            log::warn!("Could not release account lock: {e}");
+        }
+    }
+}
+
+pub(crate) fn lock_account(dir: &Path, account: &str) -> Result<Option<AccountLock>> {
     let lock = permissions::private_file().read(true).create(true).truncate(false)
         .open(dir.join(format!("{}.lock", sha_hex(account.as_bytes()))))?;
     match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
+        Ok(()) => Ok(Some(AccountLock(lock))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn inherited_descriptor_does_not_extend_account_lock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let lock = lock_account(dir.path(), "a")?.unwrap();
+    // dup shares the same open file description as a child would after fork.
+    let _inherited = lock.0.try_clone()?;
+    assert!(lock_account(dir.path(), "a")?.is_none());
+    drop(lock);
+    assert!(lock_account(dir.path(), "a")?.is_some());
+    Ok(())
 }
 
 pub(crate) fn profile_lock(paths: &Paths) -> Result<fs::File> {

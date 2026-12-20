@@ -33,15 +33,8 @@ pub fn reader_menu(widget: &gtk::Box, x: f64, y: f64, selected: bool) {
     menu.append(Some("Select All"), Some("reader.select-all"));
     let pop = gtk::PopoverMenu::from_model(Some(&menu));
     pop.set_has_arrow(false);
-    pop.set_parent(widget);
-    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-    pop.connect_closed(|p| {
-        let weak = p.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(p) = weak.upgrade() && p.parent().is_some() { p.unparent(); }
-        });
-    });
-    pop.popup();
+    crate::dialogs::attach_popover(pop.upcast_ref(), widget, None);
+    crate::popup_at(&pop, widget.upcast_ref(), widget, x, y);
 }
 
 /// Reuse the heading. Only the first expansion builds children for this message.
@@ -242,6 +235,7 @@ pub struct Preview {
     pub(super) content: gtk::ScrolledWindow,
     pub sender: gtk::Label,
     pub address: gtk::Label,
+    logo: gtk::Image,
     pub account: gtk::Label,
     account_key: RefCell<Option<String>>,
     pub to: gtk::Label,
@@ -434,8 +428,17 @@ impl Preview {
             bar.set_tooltip_text(Some(if bar.is_expanded() { "Hide conversation" } else { "Show conversation" }));
         });
         subject_line.append(&conversation_bar.bar);
-        header.append(&top);
-        header.append(&address_line);
+        // A checked brand logo sits beside the sender's name and address.
+        let logo = gtk::Image::builder().pixel_size(crate::brand::SIZE).visible(false).valign(gtk::Align::Center)
+            .css_classes(["brand-logo"]).overflow(gtk::Overflow::Hidden).build();
+        let names = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        names.set_hexpand(true);
+        names.append(&top);
+        names.append(&address_line);
+        let identity = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        identity.append(&logo);
+        identity.append(&names);
+        header.append(&identity);
         header.append(&to_line);
         header.append(&subject_line);
         let tags = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -641,6 +644,7 @@ impl Preview {
             content,
             sender,
             address,
+            logo,
             account,
             account_key: RefCell::default(),
             to,
@@ -802,6 +806,16 @@ impl Preview {
             l.set_css_classes(&["banner", class]);
         });
         self.banners.set_visible(!lines.is_empty());
+    }
+
+    /// Show the sender's logo, or hide the previous message's.
+    pub fn set_logo(&self, logo: Option<&gtk::gdk::Texture>, address: &str) {
+        self.logo.set_paintable(logo);
+        self.logo.set_visible(logo.is_some());
+        let domain = address.rsplit_once('@').map_or(address, |(_, d)| d);
+        let text = logo.map(|_| format!("Logo of {domain}. Fastmail checked it against the brand’s certificate."));
+        self.logo.set_tooltip_text(text.as_deref());
+        self.logo.update_property(&[gtk::accessible::Property::Label(text.as_deref().unwrap_or(""))]);
     }
 
     /// Keep sender history and authentication separate from attachment threats.

@@ -127,13 +127,13 @@ pub(crate) fn check_bearer(acct: &Account, base: &str, dav: &crate::config::Dav,
 pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav, kind: Kind) -> Result<Client> {
     let user = dav.user.clone().unwrap_or_else(|| acct.user().to_string());
     let base = dav_base(acct, dav, kind)?;
-    thurn_dav::server_url(&base)?;
+    let server = thurn_dav::server_url(&base)?;
     // Fail before even looking for an optional DAV password in secure storage.
     if acct.oauth_provider().is_some() && dav.oauth_account.is_none() && dav.password_cmd.is_none() && dav.password.is_none() {
         check_bearer(acct, &base, dav, kind)?;
     }
     let mut shared_scope = None;
-    let auth = if let Some(o) = &dav.oauth_account {
+    let mut auth = if let Some(o) = &dav.oauth_account {
         // Reuse the linked mail account's OAuth grant.
         let cfg = crate::config::Config::load(&paths.config_file)?;
         let source = cfg.account(o)?;
@@ -154,6 +154,10 @@ pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav,
             Auth::Token { .. } => thurn_dav::Auth::Bearer(crate::imap::password(acct).await?),
         }
     };
+    if matches!(server.host_str(), Some("contacts.icloud.com" | "caldav.icloud.com" | "carddav.icloud.com"))
+        && let thurn_dav::Auth::Basic(_, password) = &mut auth {
+        crate::imap::normalize_icloud_password(password)?;
+    }
     // Google DAV requires OAuth even when the account has an app password.
     if matches!(auth, thurn_dav::Auth::Basic(..)) && google_dav(&base) {
         anyhow::bail!(

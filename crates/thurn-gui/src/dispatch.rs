@@ -104,6 +104,7 @@ impl Gui {
                     }
                 }
                 Event::Body(id) => {
+                    if self.folder_state.vip_pending.borrow().contains(&id) { self.notify_new_mail(); }
                     self.checks.notify();
                     if self.shown.get().is_some_and(|(s, _)| s == id) {
                         self.show_selected(true);

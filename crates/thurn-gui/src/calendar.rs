@@ -222,7 +222,10 @@ impl CalendarWin {
     }
 
     pub(crate) fn show_saved_event(self: &Rc<Self>, event: &Occurrence) {
-        if self.hidden.borrow_mut().remove(&event.calendar) { self.fill_side(); }
+        if self.hidden.borrow().contains(&event.calendar) {
+            self.show_calendar(event.calendar, true);
+            self.fill_side();
+        }
         self.search.set_text("");
         self.anchor.set(event.start.date());
         if !event.all_day {
@@ -301,6 +304,7 @@ impl CalendarWin {
             log::warn!("Loading tasks: {e:#}");
             Vec::new()
         });
+        *self.hidden.borrow_mut() = cals.iter().filter(|c| !c.visible).map(|c| c.id).collect();
         *self.cals.borrow_mut() = cals;
         self.fill_side();
         self.redraw();
@@ -536,6 +540,9 @@ fn new_subscription_updates_cfg() -> anyhow::Result<()> {
     check.set_active(false);
     let id = w.cals.borrow().iter().find(|c| c.is_subscription()).unwrap().id;
     assert!(w.hidden.borrow().contains(&id));
+    w.reload();
+    assert!(w.hidden.borrow().contains(&id));
+    assert!(w.calendar(id).unwrap().sync_enabled);
     thurn_core::accounts::add_search(&g.paths.config_file, "Saved", "is:read")?;
     glib::MainContext::default().block_on(g.reload_config());
     let disk = thurn_core::config::Config::existing(&g.paths.config_file)?;
@@ -652,6 +659,18 @@ fn calendar_workflow() -> anyhow::Result<()> {
     }
     w.reload();
     assert!(w.new_task.get_visible() && w.task_lists.get_visible());
+    let list = &cal::calendars(&db)?[0];
+    db.put_event(list.id, "local:task-test", "one",
+        "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:repeat\nSUMMARY:Repeating\nRRULE:FREQ=DAILY\nEND:VTODO\nBEGIN:VTODO\nUID:once\nSUMMARY:Once\nEND:VTODO\nEND:VCALENDAR")?;
+    w.reload();
+    let check = |enabled: bool| find(w.tasks_list.upcast_ref(), &|b: &gtk::CheckButton| b.is_sensitive() == enabled);
+    assert!(check(false).is_some());
+    check(true).unwrap().set_active(true);
+    wait(|| !w.jobs.busy());
+    assert!(check(false).is_some() && check(true).is_none());
+    w.tasks_done.set_active(true);
+    assert!(check(true).unwrap().is_active());
+    w.tasks_done.set_active(false);
     w.show_tasks(false);
     w.tasks_btn.set_active(false);
     w.new_event_now();

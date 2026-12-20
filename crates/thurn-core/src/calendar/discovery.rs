@@ -9,6 +9,9 @@ pub struct AvailableCalendar {
     pub readonly: bool,
     pub subscribed: bool,
     pub may_share: bool,
+    pub details: Details,
+    pub components: Vec<String>,
+    pub delegated: bool,
 }
 
 pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalendar>> {
@@ -20,12 +23,31 @@ pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalend
     }
     let c = client(acct, paths).await?;
     let (found, _) = discover(&c, acct).await?;
-    Ok(found.into_iter().filter(|col| col.components.is_empty() ||
+    Ok(found.iter().filter(|col| col.components.is_empty() ||
         col.components.iter().any(|x| x.eq_ignore_ascii_case("VEVENT")))
-        .map(|col| AvailableCalendar {
-            name: col.name, url: col.url, owner: if col.delegated { "Shared".into() } else { acct.label().into() },
-            readonly: !col.writable, subscribed: true, may_share: false,
-        }).collect())
+        .map(|col| dav_calendar(acct, col)).collect())
+}
+
+fn dav_calendar(acct: &Account, col: &thurn_dav::Collection) -> AvailableCalendar {
+    let details = Details::dav(col);
+    let owner = if details.owned == Some(true) { acct.label().into() }
+        else { details.owner.clone().unwrap_or_default() };
+    AvailableCalendar {
+        name: col.name.clone(), url: col.url.clone(), owner, readonly: !col.writable,
+        subscribed: true, may_share: details.rights.share == Some(true),
+        components: col.components.clone(), delegated: col.delegated, details,
+    }
+}
+
+pub(super) async fn current(c: &Client, acct: &Account, cal: &Calendar) -> Result<Details> {
+    anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
+    let (found, delegated) = discover(c, acct).await?;
+    let mut matches = found.iter().filter(|col| col.url == cal.url);
+    let col = matches.next().context("Calendar no longer available")?;
+    anyhow::ensure!(matches.next().is_none(), "Ambiguous calendar ownership");
+    let mut details = Details::dav(col);
+    if delegated.is_err() && cal.delegated { details.owned = Some(false); }
+    Ok(details)
 }
 
 /// Synchronize one account. Large collections can continue on a later pass.
@@ -47,6 +69,10 @@ async fn discover(c: &Client, acct: &Account) -> Result<(Vec<thurn_dav::Collecti
                 for col in cols {
                     if let Some(listed) = found.iter_mut().find(|f| f.url == col.url) {
                         listed.delegated = true;
+                        if col.discovery.proxy_readonly {
+                            listed.discovery.proxy_readonly = true;
+                            listed.writable = false;
+                        }
                     } else {
                         found.push(thurn_dav::Collection { name: format!("{owner}: {}", col.name), ..col.clone() });
                     }
@@ -77,9 +103,13 @@ async fn sync_collections(acct: &Account, paths: &Paths, archiving: bool) -> Res
             continue;
         }
         let color = col.color.chars().take(7).collect::<String>();
-        let id = store.upsert_calendar(&acct.name, &col.url, &col.name, &color, !col.writable, col.delegated)?;
-        store.set_calendar_components(id, &col.components.join(","))?;
+        let cal = dav_calendar(acct, &col);
+        let (id, enabled) = store.discover_calendar(&acct.name, &cal, &color)?;
         keep.push(id);
+        if !enabled || cal.details.rights.read == Some(false) {
+            anyhow::ensure!(!archiving, "Cannot archive a paused or inaccessible calendar");
+            continue;
+        }
         crate::dav_sync::collection(&c, &store, Kind::Calendars, id, &col, &mut outcome).await?;
     }
     store.drop_calendars(&acct.name, &keep)?;
@@ -106,11 +136,13 @@ pub async fn create_calendar(acct: &Account, paths: &Paths, name: &str, color: &
 
 /// Empty fields leave the existing name or color unchanged.
 pub async fn set_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
+    anyhow::ensure!(acct.name == cal.account && !cal.is_subscription(), "Calendar account changed");
     Backend::of(acct, Some(cal)).rename_collection(acct, paths, cal, name, color).await
 }
 
 /// Deletion removes the collection and its contents on the server.
 pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
+    anyhow::ensure!(acct.name == cal.account && !cal.is_subscription(), "Calendar account changed");
     Backend::of(acct, Some(cal)).delete_collection(acct, paths, cal).await
 }
 

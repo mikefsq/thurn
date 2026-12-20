@@ -119,6 +119,8 @@ pub struct ViewPrefs {
     pub list_scroll_lines: Option<f64>,
     /// A desktop notification for new mail in the inboxes (default on).
     pub notify: bool,
+    pub vip_only: bool,
+    pub vip_verified: bool,
     /// Show counts without senders or subjects in mail notifications.
     pub private_notifications: bool,
     /// Show the All Inboxes unread count on the application icon.
@@ -145,7 +147,7 @@ pub(super) fn yes() -> bool {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { default: DefaultView::Clean, reading_width: ReadingWidth::default(), _legacy_renderer: None, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, private_notifications: false, unread_badge: true,
+        ViewPrefs { default: DefaultView::Clean, reading_width: ReadingWidth::default(), _legacy_renderer: None, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, vip_only: false, vip_verified: false, private_notifications: false, unread_badge: true,
             background: false, start_at_login: false, start_hidden: false, tray_events: false }
     }
 }
@@ -192,6 +194,8 @@ impl DefaultView {
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ComposePrefs {
+    /// Desktop grace period. Zero submits immediately.
+    pub undo_send_seconds: Option<u8>,
     /// New messages: "plain" (default) or "rich" (HTML with a text alternative).
     #[serde(default)]
     pub format: Format,
@@ -209,6 +213,10 @@ pub struct ComposePrefs {
 }
 
 impl ComposePrefs {
+    pub fn undo_delay(&self) -> Duration {
+        Duration::from_secs(self.undo_send_seconds.unwrap_or(10).min(60).into())
+    }
+
     pub fn user_agent(&self) -> bool {
         self.user_agent.unwrap_or(true)
     }

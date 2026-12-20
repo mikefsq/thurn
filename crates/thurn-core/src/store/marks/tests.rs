@@ -80,3 +80,25 @@ fn priority_survives_index_upgrade_and_sorts_with_flags() -> Result<()> {
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn flag_counts_match_color_search_and_require_server_flag() -> Result<()> {
+    let (_dir, mut store, inbox) = followup_store()?;
+    let sent = store.upsert_folder("work", "Sent", None, Some("sent"), true)?;
+    add(&mut store, inbox, 1, &msg(1, "orange"), FLAGGED | SEEN);
+    add(&mut store, sent, 2, &msg(2, "blue"), FLAGGED);
+    let both = &[inbox, sent];
+    let rows = store.selected_rows(&[2])?;
+    store.set_mark(&rows, Mark::Flag(Some(FlagColor::Blue)))?;
+    let counts = store.flag_counts(both)?;
+    assert_eq!(counts[FlagColor::Orange as usize], 1);
+    assert_eq!(counts[FlagColor::Blue as usize], 1);
+    assert_eq!(store.flag_counts(&[inbox])?[FlagColor::Blue as usize], 0);
+    assert_eq!(store.search("flag:orange is:read", Some(both), 10)?[0].id, 1);
+    assert_eq!(store.search("flag:BLUE", Some(both), 10)?[0].id, 2);
+    store.set_flag(2, FLAGGED, false)?;
+    assert!(store.search("flag:Blue", Some(both), 10)?.is_empty());
+    assert_eq!(store.flag_counts(both)?.iter().sum::<i64>(), 1);
+    assert_eq!(store.flag_counts(&[])?.iter().sum::<i64>(), 0);
+    Ok(())
+}

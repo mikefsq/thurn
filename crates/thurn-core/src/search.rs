@@ -9,7 +9,9 @@
 //! subject:invoice          substring of the subject
 //! filename:pdf             substring of an attachment name
 //! body:widgets             word in the message text only
+//! flag:blue  match a flagged message by color
 //! is:unread is:read is:flagged is:answered is:draft is:suspicious is:dangerous
+//! is:vip                      sender is in the local VIP list
 //! is:new-sender               first message from that sender (message checks)
 //! is:spam is:virus           (local filters, if installed)
 //! has:attachment
@@ -140,9 +142,17 @@ fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
             }
             Some("from-address") => q_out.conditions.push(cond("m.sender_addr = ? COLLATE NOCASE", vec![val])),
             Some("body") => words.push(format!("body:{}", quote(&val))),
+            Some("flag") => {
+                let color = crate::store::FlagColor::ALL.into_iter()
+                    .find(|c| c.name().eq_ignore_ascii_case(&val))
+                    .ok_or_else(|| anyhow::anyhow!("unknown flag color: {val}"))?;
+                q_out.conditions.push(cond("m.flags & 4 != 0", vec![]));
+                q_out.conditions.push((format!("{} = ?", crate::store::FLAG_COLOR_SQL), vec![color.name().into()]));
+            }
             Some("is") => q_out.conditions.push(match val.to_ascii_lowercase().as_str() {
                 "unread" | "new" => cond("m.flags & 1 = 0", vec![]),
                 "read" | "seen" => cond("m.flags & 1 != 0", vec![]),
+                "vip" => cond("m.sender_addr COLLATE NOCASE IN (SELECT address FROM vip_senders)", vec![]),
                 "flagged" | "starred" => cond("m.flags & 4 != 0", vec![]),
                 "answered" | "replied" => cond("m.flags & 2 != 0", vec![]),
                 "draft" => cond("m.flags & 16 != 0", vec![]),
@@ -152,7 +162,7 @@ fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
                 "new-sender" => cond("EXISTS (SELECT 1 FROM checks c WHERE c.message = m.id AND c.new_sender)", vec![]),
                 "spam" => cond("EXISTS (SELECT 1 FROM filters x WHERE x.message = m.id AND x.spam = 'S')", vec![]),
                 "virus" => cond("(SELECT CASE WHEN s.digest IS NULL THEN x.virus ELSE s.signature END FROM (SELECT 1) LEFT JOIN filters x ON x.message=m.id LEFT JOIN malware_scans s ON s.digest=m.sha256) IS NOT NULL", vec![]),
-                other => bail!("unknown is:{other} (unread, read, flagged, answered, draft, suspicious, dangerous, new-sender, spam, virus)"),
+                other => bail!("unknown is:{other} (unread, read, vip, flagged, answered, draft, suspicious, dangerous, new-sender, spam, virus)"),
             }),
             Some("has") => match val.to_ascii_lowercase().as_str() {
                 "attachment" | "attachments" => {

@@ -554,7 +554,11 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
     gui.apply_zoom();
     gui.reload_contacts();
 
-    if let Some(u) = st.unified {
+    if let Some(color) = st.flagged {
+        gui.view.set(View::Flagged(color));
+    } else if let Some(id) = st.vip {
+        gui.view.set(View::Vip(id));
+    } else if let Some(u) = st.unified {
         gui.view.set(View::Unified(u));
     } else if let Some((account, name)) = &st.view
         && let Ok(Some(fid)) = gui.store.folder_named(account, name)
@@ -599,12 +603,15 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         }
     });
     let g = Rc::downgrade(gui);
-    // Expanding the first row reveals the active combined folder again.
+    // Re-expanding a group reveals the active child again.
     gui.folders.selection.connect_items_changed(move |_, pos, _, added| {
-        if pos == 1 && added > 0 && let Some(g) = g.upgrade()
-            && let View::Unified(u) = g.view.get() && u != INBOX && g.folders.selected().is_none()
-        {
-            g.folders.select_visible(&u.key());
+        if added > 0 && let Some(g) = g.upgrade() && g.folders.selected().is_none() {
+            match g.view.get() {
+                View::Unified(u) if pos == 1 && u != INBOX => g.folders.select_visible(&u.key()),
+                View::Flagged(Some(c)) => g.folders.select_visible(&flagged::key(Some(c))),
+                View::Vip(id) if id != 0 => g.folders.select_visible(&vip::key(id)),
+                _ => (),
+            }
         }
     });
     let g = Rc::downgrade(gui);
@@ -618,6 +625,8 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         }
         let view = match node.folder {
             Some(id) => View::Folder(id),
+            None if let Some(view) = flagged::node(&node.key) => view,
+            None if let Some(id) = vip::node(&node.key) => View::Vip(id),
             None => match Unified::from_node(&node) {
                 Some(u) => View::Unified(u),
                 None => return,
@@ -825,7 +834,7 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
     for &(key, _) in menus::COLUMNS {
         let Some(column) = gui.list.column(key) else { continue };
         let visible = if key == "mailbox" {
-            gui.mailbox_override.get().unwrap_or(!gui.column_enabled("account-color") && matches!(gui.view.get(), View::Unified(_)))
+            gui.mailbox_override.get().unwrap_or(!gui.column_enabled("account-color") && matches!(gui.view.get(), View::Unified(_) | View::Vip(_) | View::Flagged(_)))
         } else if OPTIONAL_COLUMNS.contains(&key) {
             st.extra.iter().any(|h| h == key)
         } else {
@@ -982,6 +991,13 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
         }
     });
     clicked.add_action(&rule);
+    let toggle = gio::SimpleAction::new("vip", None);
+    let (addr, weak) = (Rc::new(RefCell::new(String::new())), Rc::downgrade(gui));
+    let selected = addr.clone();
+    toggle.connect_activate(move |_, _| {
+        if let Some(g) = weak.upgrade() { g.toggle_vip(&selected.borrow()); }
+    });
+    clicked.add_action(&toggle);
     popover.insert_action_group("clicked", Some(&clicked));
     let g = Rc::downgrade(gui);
     *gui.list.context.borrow_mut() = Some(Rc::new(move |pos, w, x, y| {
@@ -991,9 +1007,14 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
         }
         let row = g.list.row_at(pos);
         rule.set_enabled(row.is_some());
+        flags.remove_all();
+        if let Some(address) = row.as_ref().and_then(|r| g.store.sender_addr(r.id).ok().flatten())
+            && thurn_core::accounts::valid_mailbox(&address) {
+            flags.append(Some(vip::action(g.store.is_vip(&address).unwrap_or(false))), Some("clicked.vip"));
+            addr.replace(address);
+        }
         target.replace(row);
         g.scan_menu(&message_scans, None);
-        flags.remove_all();
         if g.large_selection() {
             flags.prepend(Some("Mark Selection Unread"), Some("win.mark-selection-unread"));
             flags.prepend(Some("Mark Selection Read"), Some("win.mark-selection-read"));
@@ -1015,6 +1036,12 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
         if searches::tree::is_search(&node.key)
         {
             special.set_child(Some(&g.search_menu(&special, &node)));
+            popup_at(&special, w, &g.folders.view, x, y);
+            return;
+        }
+        if flagged::node(&node.key).is_some() { return; }
+        if let Some(id) = vip::node(&node.key) {
+            special.set_child(Some(&g.vip_menu(&special, id)));
             popup_at(&special, w, &g.folders.view, x, y);
             return;
         }
@@ -1207,7 +1234,7 @@ fn keyboard_mail_navigation() -> anyhow::Result<()> {
     };
     let show_menu = |w: &gtk::Widget| {
         assert!(key(w, "selection-menu", gdk::Key::F10, gdk::ModifierType::SHIFT_MASK));
-        let menu = find(w, &|p: &gtk::Popover| p.is_visible()).unwrap();
+        let menu = crate::local_pim_test::wait_for_popup(w);
         menu.popdown();
         wait(|| !menu.is_mapped());
     };

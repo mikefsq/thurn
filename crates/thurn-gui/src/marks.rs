@@ -112,6 +112,7 @@ impl Gui {
         self.store.set_mark(&rows, mark)?;
         match mark {
             Mark::Flag(color) => {
+                let recolored = rows.iter().any(|r| r.flags & store::FLAGGED != 0 && color.is_some());
                 for row in &mut rows {
                     row.flag_color = color.unwrap_or_default();
                     if (row.flags & store::FLAGGED != 0) == color.is_some() {
@@ -120,6 +121,11 @@ impl Gui {
                 }
                 // Color changes on an existing flag need no server command.
                 self.set_flags(rows, store::FLAGGED, color.is_some());
+                if recolored {
+                    self.folder_state.dirty.set(true);
+                    self.rows.dirty.set(true);
+                    crate::dispatch::wake();
+                }
             }
             Mark::Priority(_) => {
                 if !self.list.is_paged()

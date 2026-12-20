@@ -419,11 +419,42 @@ pub(crate) async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<calendar
     let g = graph(acct, paths).await?;
     let b = base();
     let calendars = all(&g, format!("{b}/me/calendars?$top=100")).await?;
-    Ok(calendars.into_iter().map(|c| calendar::AvailableCalendar {
-        url: format!("{b}/me/calendars/{}", s(&c, "id")),
-        name: s(&c,"name").into(), owner: s(&c["owner"],"address").into(),
-        readonly: c["canEdit"] == false, subscribed: true, may_share: false,
-    }).collect())
+    calendars.iter().map(|c| graph_calendar(acct, c)).collect()
+}
+
+fn graph_calendar(acct: &Account, c: &Value) -> Result<calendar::AvailableCalendar> {
+    let key = s(c, "id");
+    anyhow::ensure!(!matches!(key, "" | "." | "..") && !key.contains(['/', '?', '#', '%', '\\']), "Invalid calendar ID");
+    let owner = s(&c["owner"], "address");
+    let default_calendar = c["isDefaultCalendar"].as_bool();
+    let owned = if owner.is_empty() { default_calendar.filter(|v| *v) } else {
+        let ids: Vec<_> = acct.identities.iter().map(|i| i.address.as_str()).collect();
+        Some(owns(acct.user(), &ids, owner))
+    };
+    let edit = c["canEdit"].as_bool();
+    let share = c["canShare"].as_bool();
+    let rights = calendar::Rights {
+        read: Some(true), add: edit, edit, remove: edit, properties: edit, share,
+        delete: Some(owned == Some(true) && edit == Some(true) && default_calendar == Some(false)),
+        ..Default::default()
+    };
+    Ok(calendar::AvailableCalendar {
+        url: format!("{}/me/calendars/{key}", base()), name: s(c, "name").into(), owner: owner.into(),
+        readonly: edit != Some(true), subscribed: true, may_share: share == Some(true),
+        components: vec!["VEVENT".into()], delegated: owned != Some(true),
+        details: calendar::Details { service: calendar::Service::Graph, rights, owned, default_calendar,
+            owner: (!owner.is_empty()).then(|| owner.into()), ..Default::default() },
+    })
+}
+
+async fn current_calendar(g: &Graph, acct: &Account, cal: &Calendar) -> Result<calendar::Details> {
+    anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
+    let rows = all(g, format!("{}/me/calendars?$top=100", base())).await?;
+    for row in rows {
+        let current = graph_calendar(acct, &row)?;
+        if current.url == cal.url { return Ok(current.details); }
+    }
+    bail!("Calendar no longer available")
 }
 
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
@@ -436,19 +467,12 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
     let now = Timestamp::now();
     let (lo, hi) = (now - SignedDuration::from_hours(24 * 366), now + SignedDuration::from_hours(24 * 3 * 366));
     for c in cals {
-        let url = format!("{b}/me/calendars/{}", s(&c, "id"));
+        let cal = graph_calendar(acct, &c)?;
+        let url = &cal.url;
         let color = Some(s(&c, "hexColor")).filter(|h| h.len() == 7).unwrap_or("");
-        let owner = s(&c["owner"], "address");
-        let owned = if owner.is_empty() {
-            c["isDefaultCalendar"].as_bool() == Some(true)
-        } else {
-            {
-                let ids: Vec<&str> = acct.identities.iter().map(|i| i.address.as_str()).collect();
-                owns(acct.user(), &ids, owner)
-            }
-        };
-        let id = store.upsert_calendar(&acct.name, &url, s(&c, "name"), color, c["canEdit"].as_bool() == Some(false), !owned)?;
+        let (id, enabled) = store.discover_calendar(&acct.name, &cal, color)?;
         keep.push(id);
+        if !enabled { continue; }
         let expand = format!("$expand=singleValueExtendedProperties($filter=id eq '{EXT}')");
         let mut events = all(&g, format!("{url}/events?$top=100&{expand}")).await?;
         // The calendar view supplies both modified and missing recurrence slots.
@@ -846,17 +870,19 @@ async fn remove(g: &Graph, id: &str, tag: Option<&str>) -> Result<()> {
     }
 }
 
-pub async fn delete(acct: &Account, paths: &Paths, o: &Object) -> Result<()> {
+pub(crate) async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
     allow_delete(o)?;
     let g = graph(acct, paths).await?;
+    anyhow::ensure!(cal.id == o.calendar && current_calendar(&g, acct, cal).await?.rights.remove == Some(true), "Calendar is read only");
     remove(&g, &graph_id(o)?, valid_tag(&o.etag)).await?;
     Store::open(paths)?.delete_event(o.calendar, &o.url)?;
     Ok(())
 }
 
-pub async fn delete_one(acct: &Account, paths: &Paths, o: &Object, occ: &Occurrence) -> Result<()> {
+pub(crate) async fn delete_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence) -> Result<()> {
     allow_delete(o)?;
     let g = graph(acct, paths).await?;
+    anyhow::ensure!(cal.id == o.calendar && current_calendar(&g, acct, cal).await?.rights.remove == Some(true), "Calendar is read only");
     let (id, _) = instance_target(&g, o, occ).await?;
     let tag = occ.instance.and_then(|k| o.graph.instances.get(&k)).and_then(|(_, t)| valid_tag(t));
     remove(&g, &id, tag).await?;
@@ -1044,8 +1070,9 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
 }
 
 /// Cancels one of your Exchange meetings: Exchange tells the attendees.
-pub async fn cancel(acct: &Account, paths: &Paths, o: &Object) -> Result<()> {
+pub(crate) async fn cancel(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
     let g = graph(acct, paths).await?;
+    anyhow::ensure!(cal.id == o.calendar && current_calendar(&g, acct, cal).await?.rights.remove == Some(true), "Calendar is read only");
     g.call(Operation::Post, &format!("{}/me/events/{}/cancel", base(), graph_id(o)?), Some(&json!({"comment": ""})), None).await?;
     Store::open(paths)?.delete_event(o.calendar, &o.url)?;
     Ok(())
@@ -1089,12 +1116,15 @@ pub async fn rename_calendar(acct: &Account, paths: &Paths, cal: &Calendar, name
         return Ok(());
     }
     let g = graph(acct, paths).await?;
+    anyhow::ensure!(current_calendar(&g, acct, cal).await?.rights.properties == Some(true), "Calendar properties are read only");
     g.call(Operation::Patch, &cal.url, Some(&v), None).await?;
     sync(acct, paths).await.map(|_| ())
 }
 
 pub async fn delete_calendar(acct: &Account, paths: &Paths, cal: &Calendar) -> Result<()> {
     let g = graph(acct, paths).await?;
+    let current = current_calendar(&g, acct, cal).await?;
+    anyhow::ensure!(current.rights.delete == Some(true) && current.owner == cal.details.owner, "Cannot delete a shared, protected or default calendar");
     g.call(Operation::Delete, &cal.url, None, None).await?;
     sync(acct, paths).await.map(|_| ())
 }
@@ -1141,6 +1171,23 @@ mod tests {
         assert!(events[0].get("ATTENDEE").is_none());
         assert_eq!(events[1].text("SEQUENCE"), "4");
         assert_eq!(Component::param(events[1].get("ATTENDEE").unwrap(), "PARTSTAT"), Some("DECLINED"));
+    }
+
+    #[test]
+    fn deleting_a_calendar_requires_an_owned_non_default_with_edit_access() {
+        let (_dir, ctx, ..) = crate::sync::maildir_tests::fixture();
+        let acct = &ctx.acct;
+        let mut c = json!({"id":"cal","owner":{"address":acct.user()},"canEdit":true,"canShare":false});
+        let check = |c: &Value| graph_calendar(acct, c).unwrap().details.rights;
+        assert_eq!(check(&c).delete, Some(false));
+        c["isDefaultCalendar"] = json!(true);
+        assert_eq!(check(&c).delete, Some(false));
+        c["isDefaultCalendar"] = json!(false);
+        assert_eq!(check(&c).delete, Some(true));
+        assert_eq!(check(&c).share, Some(false));
+        c["owner"]["address"] = json!("elsewhere@example.test");
+        assert_eq!(check(&c).delete, Some(false));
+        assert_eq!(check(&c).edit, Some(true));
     }
 
     #[test]

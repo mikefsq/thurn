@@ -17,7 +17,7 @@ fn parse_time(s: &str) -> Result<DateTime> {
 }
 
 fn pick(cfg: &Config, paths: &Paths, name: Option<&str>) -> Result<Calendar> {
-    let mut cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().filter(|c| !c.readonly || name.is_some());
+    let mut cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?.into_iter().filter(|c| (c.can_add() && c.has_events()) || name.is_some());
     match name {
         Some(n) => crate::select::one_calendar(cfg, cals, n),
         None => cals.next().ok_or_else(|| anyhow!("Create a calendar with thurn-cli calendar new-local NAME or sync a calendar account.")),
@@ -66,7 +66,7 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
         Some("show") => parse(&["calendar"], &[], 1, 1)?,
         Some("tasks") => parse(&[], &["all"], 0, 0)?,
         Some("task-add") => parse(&["calendar", "due"], &[], 1, 1)?,
-        Some("task-done") => parse(&[], &["undo"], 1, 1)?,
+        Some("task-done") => parse(&["calendar"], &["undo"], 1, 1)?,
         Some("import") => parse(&["calendar"], &[], 1, 1)?,
         Some("export") => parse(&[], &[], 1, 2)?,
         Some("subscribe") => parse(&["color", "refresh"], &[], 2, 2)?,
@@ -101,7 +101,10 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             let cals = calendar::visible_calendars(&Store::open(paths)?, cfg)?;
             let cal = crate::select::one_calendar(cfg, cals.into_iter().filter(|c| c.account == a.name), name)?;
             let list = block_on(calendar::sharing(&a, paths, &cal))?;
-            println!("Owner {} · {}", list.owner, if list.may_share { "Can share" } else { list.access.label() });
+            let access = calendar::Details { rights: list.rights, ..Default::default() };
+            println!("Account {} · Your access · {}", list.owner, access.access_label());
+            if !list.listed { println!("Sharing list unavailable"); }
+            else if list.people.is_empty() { println!("No other grants reported"); }
             for person in list.people {
                 let email = if person.email.is_empty() { String::new() } else { format!(" <{}>", person.email) };
                 println!("{}{email} · {}{}{}", person.name, person.access.label(),
@@ -113,8 +116,8 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
         Some("browse") => {
             let a = cfg.pim_account(cfg.account_key(opts.arg(0, "calendar account")?)?)?;
             for c in block_on(calendar::browse(&a, paths))? {
-                println!("{} [{}] {} {} {}", c.name, c.owner, if c.subscribed { "subscribed" } else { "available" },
-                    if c.readonly { "read only" } else { "writable" }, if c.may_share { "can share" } else { "" });
+                println!("{} [{}] {} · {}", c.name, c.owner, if c.subscribed { "subscribed" } else { "available" },
+                    c.details.access_label());
             }
             Ok(())
         }
@@ -156,7 +159,9 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             for c in calendar::visible_calendars(&Store::open(paths)?, cfg)? {
                 let ro = if c.readonly { " (read only)" } else { "" };
                 let acct = if c.is_subscription() { "subscription" } else { cfg.account_label(&c.account) };
-                println!("{} [{acct}]{ro} {}", c.name, c.url);
+                let remote = c.remote_label().map(|s| format!(" · {s}")).unwrap_or_default();
+                let default = if c.details.default_calendar == Some(true) { " (account default)" } else { "" };
+                println!("{} [{acct}{remote}]{ro}{default} {}", c.name, c.url);
             }
             Ok(())
         }
@@ -177,14 +182,14 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
             let all = opts.has("all");
-            for t in calendar::tasks(&calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?).into_iter().filter(|t| all || !t.done) {
+            for t in calendar::tasks(&cals, &calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?).into_iter().filter(|t| all || !(t.done || t.cancelled)) {
                 let list = cals.iter().find(|c| c.id == t.calendar).map(|c| c.name.as_str()).unwrap_or("");
-                let due = match t.due {
-                    Some(d) if t.due_has_time => format!(" (due {})", d.strftime("%a %Y-%m-%d %H:%M")),
+                let due = match t.due() {
+                    Some(d) if t.due_has_time() => format!(" (due {})", d.strftime("%a %Y-%m-%d %H:%M")),
                     Some(d) => format!(" (due {})", d.strftime("%a %Y-%m-%d")),
                     None => String::new(),
                 };
-                println!("[{}] {}{due} [{list}]", if t.done { "x" } else { " " }, t.summary);
+                println!("[{}] {}{due} [{list}]", if t.cancelled { "cancelled" } else if t.done { "x" } else { " " }, t.summary);
             }
             Ok(())
         }
@@ -192,7 +197,7 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             let title = &p[0];
             let due = opts.get("due").map(|d| parse_time(&d).map(|t| t.date())).transpose()?;
             let store = Store::open(paths)?;
-            let lists: Vec<Calendar> = calendar::visible_calendars(&store, cfg)?.into_iter().filter(|c| c.has_tasks() && !c.readonly).collect();
+            let lists: Vec<Calendar> = calendar::visible_calendars(&store, cfg)?.into_iter().filter(|c| c.can_create_task()).collect();
             let cal = match opts.get("calendar") {
                 Some(n) => crate::select::one_calendar(cfg, lists, &n)?,
                 None => lists.into_iter().next().ok_or_else(|| anyhow!("no calendar here takes tasks"))?,
@@ -204,13 +209,17 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
         Some("task-done") => {
             let title = &p[0];
             let store = Store::open(paths)?;
-            let cals = calendar::visible_calendars(&store, cfg)?;
+            let mut cals = calendar::visible_calendars(&store, cfg)?;
+            if let Some(name) = opts.get("calendar") {
+                cals = vec![crate::select::one_calendar(cfg, cals, &name)?];
+            }
             let objs = calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?;
-            let t = calendar::tasks(&objs).into_iter().find(|t| t.summary.eq_ignore_ascii_case(title)).ok_or_else(|| anyhow!("no task called {title:?}"))?;
-            let o = objs.iter().find(|o| o.calendar == t.calendar && o.url == t.url).ok_or_else(|| anyhow!("its list is gone; sync"))?;
+            let mut matches = calendar::tasks(&cals, &objs).into_iter().filter(|t| t.summary.eq_ignore_ascii_case(title));
+            let t = matches.next().ok_or_else(|| anyhow!("no task called {title:?}"))?;
+            anyhow::ensure!(matches.next().is_none(), "Multiple tasks called {title:?}. Use --calendar ACCOUNT/NAME or select the task in Calendar.");
             let cal = cals.iter().find(|c| c.id == t.calendar).ok_or_else(|| anyhow!("its list is gone; sync"))?;
             let undo = opts.has("undo");
-            block_on(calendar::set_task_done(&cfg.pim_account(&cal.account)?, paths, cal, o, &t.uid, !undo))?;
+            block_on(calendar::change_task(&cfg.pim_account(&cal.account)?, paths, cal, &t, calendar::TaskChange::SetDone(!undo)))?;
             println!("{} {title}", if undo { "reopened" } else { "done:" });
             Ok(())
         }
@@ -346,7 +355,7 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                 crate::invite_cli::recurring_on(o, Some(&uid), parse_time(&day)?.date())?
             } else { master };
             let zone = occ.tzid.as_deref().map(calendar::zone).unwrap_or(Tz::LOCAL);
-            if cal.readonly {
+            if !cal.can_update() {
                 bail!("{} is read only", cal.name);
             }
             let e = Edit {
@@ -393,9 +402,6 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             let title = &p[0];
             let (mut o, cal) = crate::invite_cli::event(cfg, paths, title)?;
             o.graph.overwrite = opts.has("overwrite");
-            if cal.readonly {
-                bail!("{} is read only", cal.name);
-            }
             if let Some(day) = opts.get("following").or_else(|| opts.get("on")) {
                 let uid = o.ical.master_or_first().map(|e| e.text("UID"));
                 let occ = crate::invite_cli::recurring_on(&o, uid.as_deref(), parse_time(&day)?.date())?;

@@ -18,7 +18,38 @@ pub(super) const MAIL: &str = "urn:ietf:params:jmap:mail";
 pub(super) const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 const CORE: &str = "urn:ietf:params:jmap:core";
 
+// jmap-client's untagged Empty capability loses extension fields. Capture
+// the account-scoped subset from the same response, including on refresh.
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct CalendarAccount {
+    pub directory: Option<String>,
+    pub principal: Option<String>,
+    pub owner: Option<String>,
+    pub may_create: Option<bool>,
+}
+
+fn calendar_accounts(raw: &Value) -> std::collections::HashMap<String, CalendarAccount> {
+    const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
+    const CAL: &str = "urn:ietf:params:jmap:calendars";
+    let accounts = &raw["accounts"];
+    accounts.as_object().into_iter().flatten().filter_map(|(id, data)| {
+        let caps = &data["accountCapabilities"];
+        caps.get(CAL)?;
+        let owner = &caps["urn:ietf:params:jmap:principals:owner"];
+        let directory = owner["accountIdForPrincipal"].as_str()
+            .or_else(|| caps.get(PRINCIPALS).map(|_| id.as_str()))
+            .or_else(|| raw["primaryAccounts"][PRINCIPALS].as_str());
+        let principal = directory.and_then(|key| accounts[key]["accountCapabilities"][PRINCIPALS]["currentUserPrincipalId"].as_str());
+        Some((id.clone(), CalendarAccount {
+            directory: directory.map(str::to_owned), principal: principal.map(str::to_owned),
+            owner: owner["principalId"].as_str().filter(|_| owner["accountIdForPrincipal"].is_string()).map(str::to_owned),
+            may_create: caps[CAL]["mayCreateCalendar"].as_bool(),
+        }))
+    }).collect()
+}
+
 struct Snapshot {
+    calendars: std::collections::HashMap<String, CalendarAccount>,
     session: Arc<Session>,
     stale: bool,
 }
@@ -70,7 +101,7 @@ impl Client {
                 }
             }))
             .build()?;
-        let session = load_session(&http, &base)
+        let (session, calendars) = load_session(&http, &base)
             .await
             .with_context(|| format!("connecting to JMAP server {base}"))?;
         let account = primary(&session, MAIL).unwrap_or_default().to_owned();
@@ -81,12 +112,17 @@ impl Client {
             account,
             cache: Arc::new(Cache {
                 snapshot: RwLock::new(Snapshot {
+                    calendars,
                     session: Arc::new(session),
                     stale: false,
                 }),
                 refresh: Mutex::new(()),
             }),
         })
+    }
+
+    pub(crate) fn calendar_account(&self, id: &str) -> CalendarAccount {
+        self.cache.snapshot.read().unwrap().calendars.get(id).cloned().unwrap_or_default()
     }
 
     pub fn session(&self) -> Arc<Session> {
@@ -108,7 +144,7 @@ impl Client {
             return Ok(session);
         }
         let old = self.session();
-        let new = load_session(&self.http, &self.base).await?;
+        let (new, calendars) = load_session(&self.http, &self.base).await?;
         if old.username() != new.username()
             || old
                 .primary_accounts()
@@ -120,6 +156,7 @@ impl Client {
         }
         let session = Arc::new(new);
         *self.cache.snapshot.write().unwrap() = Snapshot {
+            calendars,
             session: session.clone(),
             stale: false,
         };
@@ -198,10 +235,12 @@ fn primary<'a>(session: &'a Session, capability: &str) -> Option<&'a str> {
         .map(|(_, id)| id.as_str())
 }
 
-async fn load_session(http: &reqwest::Client, base: &Url) -> jmap_client::Result<Session> {
+async fn load_session(http: &reqwest::Client, base: &Url) -> jmap_client::Result<(Session, std::collections::HashMap<String, CalendarAccount>)> {
     let mut url = base.clone();
     url.set_path("/.well-known/jmap");
-    let session: Session = fetch(http.get(url)).await?;
+    let raw: Value = fetch(http.get(url)).await?;
+    let calendars = calendar_accounts(&raw);
+    let session: Session = serde_json::from_value(raw)?;
     for (name, endpoint) in [
         ("apiUrl", session.api_url()),
         ("downloadUrl", session.download_url()),
@@ -214,7 +253,7 @@ async fn load_session(http: &reqwest::Client, base: &Url) -> jmap_client::Result
     if session.core_capabilities().is_none() {
         return Err(Error::Internal("Missing JMAP core capabilities".into()));
     }
-    Ok(session)
+    Ok((session, calendars))
 }
 
 async fn fetch<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> jmap_client::Result<T> {

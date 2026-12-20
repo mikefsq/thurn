@@ -33,6 +33,7 @@ impl Backend {
             Backend::CalDav => {}
         }
         let c = client(acct, paths).await?;
+        anyhow::ensure!(cal.can_rename(), "Calendar properties are read only");
         c.set_props(&cal.url, name, color).await?;
         let store = Store::open(paths)?;
         store.upsert_calendar(&cal.account, &cal.url, if name.is_empty() { &cal.name } else { name }, if color.is_empty() { &cal.color } else { color }, cal.readonly, cal.delegated)?;
@@ -47,6 +48,11 @@ impl Backend {
             Backend::CalDav => {}
         }
         let c = client(acct, paths).await?;
+        let current = discovery::current(&c, acct, cal).await?;
+        anyhow::ensure!(current.owned == Some(true) && current.rights.delete == Some(true)
+            && current.home == cal.details.home && current.owner == cal.details.owner,
+            "Cannot confirm ownership and permission to delete this calendar");
+        c.check_default(&cal.url).await?;
         c.delete_collection(&cal.url).await?;
         let store = Store::open(paths)?;
         let keep: Vec<i64> = store.calendars()?.into_iter().filter(|k| k.account == cal.account && k.id != cal.id).map(|k| k.id).collect();
@@ -56,11 +62,12 @@ impl Backend {
     pub(super) async fn remove(self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
         match self {
             Backend::Local => return local_pim::delete_event(paths, cal, o),
-            Backend::Graph => return crate::graph_calendar::delete(acct, paths, o).await,
+            Backend::Graph => return crate::graph_calendar::delete(acct, paths, cal, o).await,
             Backend::Jmap => return crate::jmap_calendar::delete(acct, paths, cal, o).await,
             Backend::CalDav => {}
         }
         let c = client(acct, paths).await?;
+        check_remove(&c, acct, cal).await?;
         c.delete(&o.url, Some(&o.etag)).await?;
         Store::open(paths)?.delete_event(o.calendar, &o.url)?;
         Ok(())
@@ -82,14 +89,6 @@ impl Backend {
         store_after_put(&c, paths, cal, &o.url, etag, &data).await
     }
 
-    fn supports_tasks(self) -> bool { matches!(self, Self::Local | Self::CalDav) }
-
-    pub(super) fn require_tasks(self) -> Result<()> {
-        if self == Self::Graph { bail!("Microsoft 365 keeps tasks in Microsoft To Do, which thurn doesn't reach yet"); }
-        anyhow::ensure!(self.supports_tasks(), "Tasks are not supported on JMAP calendars");
-        Ok(())
-    }
-
     // A duplicate Graph invitation opens the existing appointment. For a move
     // the same outcome must be an error so the source is never deleted.
     async fn insert(self, acct: &Account, paths: &Paths, cal: &Calendar, root: &mut Component, uid: &str) -> Result<Option<String>> {
@@ -105,7 +104,18 @@ impl Backend {
     }
 }
 
+pub(super) async fn check_remove(c: &Client, acct: &Account, cal: &Calendar) -> Result<()> {
+    let current = discovery::current(c, acct, cal).await?;
+    anyhow::ensure!(current.rights.remove != Some(false) && current.privilege_status.is_none_or(|s| s == 404)
+        && (cal.details.rights.remove.is_none() || current.rights.remove == Some(true))
+        && current.owned == cal.details.owned
+        && current.home == cal.details.home && current.owner == cal.details.owner, "Calendar access changed");
+    Ok(())
+}
+
 pub(crate) async fn insert_invitation(acct: &Account, paths: &Paths, cal: &Calendar, root: &mut Component, uid: &str) -> Result<Option<String>> {
+    anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
+    cal.require_add(root.children_named("VTODO").next().is_some())?;
     Backend::of(acct, Some(cal)).insert(acct, paths, cal, root, uid).await
 }
 
@@ -155,17 +165,15 @@ pub(crate) async fn store_after_put(c: &Client, paths: &Paths, cal: &Calendar, u
 
 /// Require the cached server version before replacing the event.
 pub(crate) async fn put_back(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, root: Component) -> Result<()> {
-    if cal.readonly {
-        bail!("{} is read only", cal.name);
-    }
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
+    anyhow::ensure!(cal.can_update(), "{} is read only", cal.name);
     Backend::of(acct, Some(cal)).replace(acct, paths, cal, o, root).await
 }
 
 /// Return the URL assigned to the created event.
 pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> Result<String> {
-    if cal.readonly {
-        bail!("{} is read only", cal.name);
-    }
+    cal.require_add(false)?;
+    anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
     if Backend::of(acct, Some(cal)) == Backend::Graph {
         return crate::graph_calendar::create(acct, paths, cal, e).await;
     }
@@ -181,8 +189,9 @@ pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> 
 
 /// Editing the master affects the whole series.
 pub async fn update(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, e: &Edit) -> Result<()> {
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     if crate::graph_calendar::is_graph(cal) {
-        if cal.readonly {
+        if !cal.can_edit() {
             bail!("{} is read only", cal.name);
         }
         return crate::graph_calendar::update(acct, paths, o, e).await;
@@ -195,12 +204,9 @@ pub async fn update(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, u
 /// Apply pending edits and store the whole series at the destination before deleting the source.
 #[allow(clippy::too_many_arguments)]
 pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from: &Calendar, to: &Calendar, o: &Object, uid: &str, edit: Option<&Edit>) -> Result<String> {
-    if from.readonly {
-        bail!("{} is read only", from.name);
-    }
-    if to.readonly {
-        bail!("{} is read only", to.name);
-    }
+    anyhow::ensure!(from_acct.name == from.account && to_acct.name == to.account && o.calendar == from.id, "Calendar changed");
+    anyhow::ensure!(from.can_remove() && (edit.is_none() || from.can_edit()), "{} is read only", from.name);
+    to.require_add(false)?;
     if crate::graph_calendar::is_graph(to) && o.ical.children_named("VEVENT").any(|ev| {
         ev.get("RECURRENCE-ID").is_some() || ev.get("EXDATE").is_some() || ev.get("RDATE").is_some()
     }) {
@@ -218,6 +224,11 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
         no_scheduling(&mut root);
         return crate::jmap_calendar::put(to_acct, paths, to, &root, Some(o), Some(from)).await;
     }
+    // Avoid making a copy when the source cannot be removed. The actual
+    // deletion repeats the check after the destination write.
+    if Backend::of(from_acct, Some(from)) == Backend::Jmap {
+        crate::jmap_calendar::check_remove(from_acct, paths, from, o).await?;
+    }
     let url = backend::insert(to_acct, paths, to, root, uid).await.with_context(|| format!("adding it to {}", to.name))?;
     delete(from_acct, paths, from, o).await.with_context(|| format!("it is now in {} too, but removing it from {} failed", to.name, from.name))?;
     Ok(url)
@@ -225,8 +236,9 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
 
 /// Store an exception for the selected occurrence.
 pub async fn update_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence, e: &Edit) -> Result<()> {
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     if crate::graph_calendar::is_graph(cal) {
-        if cal.readonly {
+        if !cal.can_edit() {
             bail!("{} is read only", cal.name);
         }
         return crate::graph_calendar::update_one(acct, paths, o, occ, e).await;
@@ -254,19 +266,19 @@ pub async fn update_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Objec
 
 /// Delete the entire series, including exceptions.
 pub async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
-    if cal.readonly {
-        bail!("{} is read only", cal.name);
-    }
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
+    anyhow::ensure!(cal.can_remove(), "{} is read only", cal.name);
     Backend::of(acct, Some(cal)).remove(acct, paths, cal, o).await
 }
 
 /// Add an EXDATE for the selected slot.
 pub async fn delete_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, occ: &Occurrence) -> Result<()> {
+    anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     if crate::graph_calendar::is_graph(cal) {
-        if cal.readonly {
+        if !cal.can_edit() {
             bail!("{} is read only", cal.name);
         }
-        return crate::graph_calendar::delete_one(acct, paths, o, occ).await;
+        return crate::graph_calendar::delete_one(acct, paths, cal, o, occ).await;
     }
     let instance = occ.instance.context("not part of a series")?;
     let mut root = o.ical.clone();
@@ -286,7 +298,7 @@ mod tests {
     fn inputs() -> (Account, Calendar) {
         let (_, ctx, ..) = crate::sync::maildir_tests::fixture();
         let cal = Calendar { id:1, account:"a".into(), url:"https://dav.example/cal".into(), name:"Calendar".into(),
-            color:String::new(), readonly:false, delegated:false, components:vec![] };
+            color:String::new(), readonly:false, delegated:false, details: Default::default(), visible: true, sync_enabled: true, components:vec![] };
         (ctx.acct, cal)
     }
 

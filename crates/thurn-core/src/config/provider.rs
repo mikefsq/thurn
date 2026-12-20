@@ -8,6 +8,11 @@ impl Account {
         })
     }
 
+    pub fn icloud_server(&self) -> bool {
+        self.imap.as_ref().is_some_and(|i| i.host.eq_ignore_ascii_case("imap.mail.me.com") && i.security == Security::Tls)
+            && self.smtp.as_ref().is_none_or(|s| s.host.eq_ignore_ascii_case("smtp.mail.me.com") && s.security != Security::Plain)
+    }
+
     pub fn google_server(&self) -> bool {
         self.imap.is_some() && self.check_mail_for(Provider::Google).is_ok()
     }

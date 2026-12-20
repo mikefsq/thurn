@@ -6,7 +6,7 @@ use super::*;
 /// The first supported database format. Only empty databases start at version zero.
 pub(super) const SCHEMA_VERSION: i64 = 7;
 // Bump for additive changes to the schema or data migrations within this version.
-pub(super) const SCHEMA_REVISION: i64 = 3;
+pub(super) const SCHEMA_REVISION: i64 = 7;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -216,6 +216,10 @@ CREATE TABLE IF NOT EXISTS calendar_log (
     message_id TEXT NOT NULL DEFAULT '',
     file TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS vip_senders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
 CREATE TABLE IF NOT EXISTS blocked (address TEXT PRIMARY KEY COLLATE NOCASE, since INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS checks (
     message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -319,7 +323,6 @@ pub(super) fn initialize_schema(db: &mut Connection) -> Result<()> {
     tx.execute_batch(SCHEMA)?;
     verify::ensure_published(&tx)?;
     update_schema(&tx)?;
-    tx.execute_batch(outbox::SCHEMA)?;
     let cookie: i64 = tx.pragma_query_value(None, "schema_version", |r| r.get(0))?;
     tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_revision',?1)", [format!("{SCHEMA_REVISION}:{cookie}")])?;
     if version == 0 {
@@ -421,6 +424,7 @@ pub(super) fn update_schema(db: &Connection) -> Result<()> {
     }
     db.execute_batch("CREATE INDEX IF NOT EXISTS messages_by_domain ON messages (sender_domain, date)")?;
     // Index only unread rows to keep folder counts inexpensive.
+    db.execute_batch("CREATE INDEX IF NOT EXISTS messages_flagged ON messages (folder_id) WHERE flags & 4 != 0")?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS messages_unread ON messages (folder_id) WHERE flags & 1 = 0")?;
     // Record completed data migrations by name.
     db.execute_batch("CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY)")?;
@@ -491,6 +495,11 @@ pub(super) fn update_schema(db: &Connection) -> Result<()> {
         db.execute_batch("ALTER TABLE applied ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;
                           ALTER TABLE applied ADD COLUMN outcome TEXT NOT NULL DEFAULT 'handled';
                           ALTER TABLE applied ADD COLUMN reason TEXT NOT NULL DEFAULT ''")?;
+    }
+    for (column, definition) in [("details", "TEXT NOT NULL DEFAULT '{}'"), ("visible", "INTEGER NOT NULL DEFAULT 1"), ("sync_enabled", "INTEGER NOT NULL DEFAULT 1")] {
+        if !has("calendars", column)? {
+            db.execute_batch(&format!("ALTER TABLE calendars ADD COLUMN {column} {definition}"))?;
+        }
     }
     if !has("calendars", "components")? {
         db.execute_batch("ALTER TABLE calendars ADD COLUMN components TEXT NOT NULL DEFAULT ''")?;
@@ -626,6 +635,10 @@ pub(super) fn update_schema(db: &Connection) -> Result<()> {
     db.execute_batch(sent_actions::SCHEMA)?;
     if !has("sent_actions", "recorded")? {
         sent_actions::upgrade_legacy_index(db)?;
+    }
+    db.execute_batch(outbox::SCHEMA)?;
+    if !has("outbox", "retry_at")? {
+        db.execute_batch("ALTER TABLE outbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0")?;
     }
     Ok(())
 }

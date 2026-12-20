@@ -343,6 +343,7 @@ impl Account {
     /// Human-readable server description.
     pub fn server(&self) -> String {
         match (&self.imap, &self.jmap) {
+            (Some(i), _) if self.icloud_server() => format!("iCloud · IMAP {}:{}", i.host, i.port()),
             (Some(i), _) => format!("imap {}:{}", i.host, i.port()),
             (None, Some(j)) => format!("jmap {}", j.url),
             (None, None) if self.receives_graph() => "Microsoft Graph".into(),

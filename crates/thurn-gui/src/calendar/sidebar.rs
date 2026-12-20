@@ -1,9 +1,17 @@
 use super::*;
 
 impl CalendarWin {
+    pub(super) fn show_calendar(&self, id: i64, visible: bool) {
+        if let Some(g) = self.gui() && let Err(e) = g.store.set_calendar_visible(id, visible) {
+            g.set_status(&format!("Could not save calendar visibility: {e}"), true);
+        }
+        if visible { self.hidden.borrow_mut().remove(&id); }
+        else { self.hidden.borrow_mut().insert(id); }
+    }
+
     pub(super) fn calendar_label(&self, c: &Calendar) -> String {
         let account = if c.is_subscription() { "Subscription".into() } else { self.account_label(&c.account) };
-        format!("{} ({account})", c.name)
+        format!("{} ({account})", c.display_label())
     }
 
     pub(super) fn fill_side(self: &Rc<Self>) {
@@ -38,7 +46,7 @@ impl CalendarWin {
                 dot.set_markup(&format!("<span foreground=\"{}\" size=\"large\">●</span>", hex(&rgba)));
                 row.append(&check);
                 row.append(&dot);
-                let name = gtk::Label::builder().label(&c.name).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+                let name = gtk::Label::builder().label(c.display_label()).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
                 row.append(&name);
                 if c.is_subscription() {
                     let refresh = cal::subscription(&cfg, c).and_then(|s| s.refresh.as_deref()).unwrap_or("1h");
@@ -47,7 +55,9 @@ impl CalendarWin {
                 } else if c.readonly {
                     row.append(&gtk::Label::builder().label("read only").css_classes(["dim", "caption"]).build());
                 }
-                name.set_tooltip_text(Some(&c.name));
+                let hint = if c.is_local() || c.is_subscription() { c.name.clone() }
+                    else { format!("{}\n{}", c.display_label(), c.details.access_label()) };
+                name.set_tooltip_text(Some(&hint));
                 if sharing {
                     let button = gtk::Button::builder().child(&sharing::person_icon())
                         .tooltip_text("Calendar sharing and access").css_classes(["flat", "cal-action"]).build();
@@ -60,11 +70,7 @@ impl CalendarWin {
                 let (w, id) = (Rc::downgrade(self), c.id);
                 check.connect_toggled(move |b| {
                     if let Some(me) = w.upgrade() {
-                        if b.is_active() {
-                            me.hidden.borrow_mut().remove(&id);
-                        } else {
-                            me.hidden.borrow_mut().insert(id);
-                        }
+                        me.show_calendar(id, b.is_active());
                         me.fill_tasks();
                         me.redraw();
                     }
@@ -113,7 +119,7 @@ impl CalendarWin {
         b.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         b.append(&new);
         b.append(&sub);
-        if (c.readonly || c.delegated) && !c.is_subscription() {
+        if !c.can_delete() && !c.is_subscription() {
             del.set_sensitive(false);
         }
         pop.set_child(Some(&b));
@@ -170,7 +176,7 @@ impl CalendarWin {
         let today = self.today();
         let show_done = self.tasks_done.is_active();
         // Preserve the writable task list selected for new tasks.
-        let lists: Vec<Calendar> = self.cals.borrow().iter().filter(|c| c.has_tasks() && !c.readonly).cloned().collect();
+        let lists: Vec<Calendar> = self.cals.borrow().iter().filter(|c| c.can_create_task()).cloned().collect();
         let ids: Vec<i64> = lists.iter().map(|c| c.id).collect();
         let was = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
         let names: Vec<_> = lists.iter().map(|c| self.calendar_label(c)).collect();
@@ -189,25 +195,29 @@ impl CalendarWin {
             l.append(&add);
         }
         let in_sidebar = |id: i64| self.cals.borrow().iter().any(|c| c.id == id && c.has_events());
-        for t in cal::tasks(&self.task_objects.borrow()).into_iter().filter(|t| !(hidden.contains(&t.calendar) && in_sidebar(t.calendar)) && (show_done || !t.done)) {
+        for t in cal::tasks(&self.cals.borrow(), &self.task_objects.borrow()).into_iter().filter(|t| !(hidden.contains(&t.calendar) && in_sidebar(t.calendar)) && (show_done || !(t.done || t.cancelled))) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row.set_margin_top(2);
             row.set_margin_bottom(2);
             let check = gtk::CheckButton::new();
             check.set_active(t.done);
-            check.set_sensitive(!self.readonly(t.calendar));
+            let Some(list) = self.calendar(t.calendar) else { continue };
+            if let Err(reason) = t.check_change(&list, cal::TaskChange::SetDone(!t.done)) {
+                check.set_sensitive(false);
+                row.set_tooltip_text(Some(&reason.to_string()));
+            }
             row.append(&check);
             let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
             let title = gtk::Label::builder().xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build();
             title.set_markup(&format!(
                 "<span foreground=\"{}\">●</span> {}",
                 hex(&self.colour_of(t.calendar)),
-                if t.done { format!("<s>{}</s>", glib::markup_escape_text(&t.summary)) } else { glib::markup_escape_text(&t.summary).to_string() }
+                if t.cancelled { format!("Cancelled · {}", glib::markup_escape_text(&t.summary)) } else if t.done { format!("<s>{}</s>", glib::markup_escape_text(&t.summary)) } else { glib::markup_escape_text(&t.summary).to_string() }
             ));
             text.append(&title);
-            if let Some(d) = t.due {
-                let late = !t.done && d.date() < today;
-                let when = if t.due_has_time { d.strftime(&format!("%a %-d %b {}", hm())).to_string() } else { d.strftime("%a %-d %b").to_string() };
+            if let Some(d) = t.due() {
+                let late = !t.done && !t.cancelled && d.date() < today;
+                let when = if t.due_has_time() { d.strftime(&format!("%a %-d %b {}", hm())).to_string() } else { d.strftime("%a %-d %b").to_string() };
                 let l2 = gtk::Label::builder().xalign(0.0).css_classes(["caption"]).build();
                 l2.set_markup(&if late { format!("<span foreground=\"#e5484d\">due {when}</span>") } else { format!("<span alpha=\"60%\">due {when}</span>") });
                 text.append(&l2);
@@ -217,29 +227,20 @@ impl CalendarWin {
             check.connect_toggled(move |c| {
                 let Some(me) = w.upgrade() else { return };
                 let done = c.is_active();
-                let Some(o) = me.task_objects.borrow().iter().find(|o| o.calendar == t2.calendar && o.url == t2.url).cloned() else { return };
-                let (Some(g), Some(calendar)) = (me.gui(), me.calendar(t2.calendar)) else { return };
-                let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
-                let (paths, uid, name) = (g.paths.clone(), t2.uid.clone(), t2.summary.clone());
-                me.run("Saving", move || {
-                    thurn_core::send::block_on(cal::set_task_done(&acct, &paths, &calendar, &o, &uid, done)).map(|_| format!("{} {name}", if done { "Done:" } else { "Reopened" })).map_err(|e| format!("{e:#}"))
-                });
+                me.change_task(t2.clone(), cal::TaskChange::SetDone(done));
             });
+            if t.check_change(&list, cal::TaskChange::Delete).is_err() {
+                l.append(&row);
+                continue;
+            }
             let menu = gtk::GestureClick::new();
             menu.set_button(3);
-            let (w, t2, r2) = (Rc::downgrade(self), t.clone(), row.clone());
+            let (w, r2) = (Rc::downgrade(self), row.downgrade());
             menu.connect_pressed(move |_, _, x, y| {
-                let Some(me) = w.upgrade() else { return };
-                if me.readonly(t2.calendar) {
-                    return;
-                }
-                let t3 = t2.clone();
-                me.menu(r2.upcast_ref(), x, y, vec![("Delete Task", Box::new(move |me: &Rc<CalendarWin>| {
-                    let Some(o) = me.task_objects.borrow().iter().find(|o| o.calendar == t3.calendar && o.url == t3.url).cloned() else { return };
-                    let (Some(g), Some(calendar)) = (me.gui(), me.calendar(t3.calendar)) else { return };
-                    let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
-                    let (paths, name) = (g.paths.clone(), t3.summary.clone());
-                    me.run("Deleting", move || thurn_core::send::block_on(cal::delete(&acct, &paths, &calendar, &o)).map(|_| format!("Deleted {name}")).map_err(|e| format!("{e:#}")));
+                let (Some(me), Some(row)) = (w.upgrade(), r2.upgrade()) else { return };
+                let task = t.clone();
+                me.menu(row.upcast_ref(), x, y, vec![("Delete Task", Box::new(move |me: &Rc<CalendarWin>| {
+                    me.change_task(task.clone(), cal::TaskChange::Delete);
                 }) as Box<dyn Fn(&Rc<CalendarWin>)>)]);
             });
             row.add_controller(menu);
@@ -248,6 +249,21 @@ impl CalendarWin {
         if l.first_child().is_none() {
             l.append(&gtk::Label::builder().label("No tasks.").css_classes(["dim"]).margin_top(10).build());
         }
+    }
+
+    fn change_task(self: &Rc<Self>, task: cal::Task, change: cal::TaskChange) {
+        let (Some(g), Some(calendar)) = (self.gui(), self.calendar(task.calendar)) else { return };
+        let Ok(acct) = g.cfg().pim_account(&calendar.account) else { return };
+        let paths = g.paths.clone();
+        let (action, result) = match change {
+            cal::TaskChange::SetDone(true) => ("Saving", "Done:"),
+            cal::TaskChange::SetDone(false) => ("Saving", "Reopened"),
+            cal::TaskChange::Delete => ("Deleting", "Deleted"),
+        };
+        self.run(action, move || {
+            thurn_core::send::block_on(cal::change_task(&acct, &paths, &calendar, &task, change))
+                .map(|_| format!("{result} {}", task.summary)).map_err(|e| format!("{e:#}"))
+        });
     }
 
     /// A new task, from the Tasks panel's entry (into the list picked under it).
@@ -259,7 +275,7 @@ impl CalendarWin {
         let Some(g) = self.gui() else { return };
         let picked = self.task_list_ids.borrow().get(self.task_lists.selected() as usize).copied();
         let cals = self.cals.borrow().clone();
-        let Some(calendar) = cals.iter().find(|c| Some(c.id) == picked && c.has_tasks() && !c.readonly).cloned() else {
+        let Some(calendar) = cals.iter().find(|c| Some(c.id) == picked && c.can_create_task()).cloned() else {
             self.status.set_text("Choose a writable task list first.");
             return;
         };

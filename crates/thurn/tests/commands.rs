@@ -256,3 +256,21 @@ fn partial_dav_failures_preserve_successes_and_exit_one() {
     );
     mock.join().unwrap();
 }
+
+#[test]
+fn task_done_requires_one_title_within_the_selected_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], code| invoke(dir.path(), args, code);
+    for name in ["Work", "Home"] {
+        run(&["calendar", "new-local", name], 0);
+        run(&["calendar", "task-add", "Same", "--calendar", name], 0);
+    }
+    assert!(run(&["calendar", "task-done", "same"], 1).contains("Multiple tasks"));
+    assert_eq!(run(&["calendar", "tasks"], 0).matches("[ ] Same").count(), 2);
+    run(&["calendar", "task-done", "Same", "--calendar", "Work"], 0);
+    let tasks = run(&["calendar", "tasks", "--all"], 0);
+    assert!(tasks.contains("[x] Same [Work]") && tasks.contains("[ ] Same [Home]"));
+    run(&["calendar", "task-add", "same", "--calendar", "Work"], 0);
+    assert!(run(&["calendar", "task-done", "Same", "--undo", "--calendar", "Work"], 1).contains("Multiple tasks"));
+    assert!(run(&["calendar", "tasks", "--all"], 0).contains("[x] Same [Work]"));
+}

@@ -65,6 +65,11 @@ impl TextCell {
         self.apply_style(style);
     }
 
+    fn with_vip(&self, text: &str, style: Style, vip: bool) {
+        if vip { self.marked_up(crate::vip::starred(text), style); }
+        else { self.plain(text, style); }
+    }
+
     fn marked_up(&self, markup: String, style: Style) {
         // Inscription exposes the rendered text, not the original markup.
         // Changing just the tag or account color must still update the cell.
@@ -124,7 +129,8 @@ pub(super) fn label_column(
     let factory = gtk::SignalListItemFactory::new();
     let ctx = ctx.clone();
     let date = title == "Date";
-    let render = Rc::new(move |label: &TextCell, i: &Item| label.plain(&text(i), classes(i)));
+    let sender = title == "Correspondents";
+    let render = Rc::new(move |label: &TextCell, i: &Item| label.with_vip(&text(i), classes(i), sender && i.row.vip));
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
         let label = TextCell::new(xalign);
@@ -332,7 +338,7 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
             if let Some((sender, date, folders, excerpt)) = &heading {
                 excerpt.bind(item.filter(|i| i.row.has_body).map(|i| i.row.id));
                 if let Some(i) = item {
-                    sender.plain(&correspondent(i, folders), sender_style(i));
+                    sender.with_vip(&correspondent(i, folders), sender_style(i), i.row.vip);
                     let flag = if unread(i).flagged { "⚑ " } else { "" };
                     let clip = if i.row.attachment { "📎 " } else { "" };
                     date.set_text(&format!("{flag}{clip}{}", super::short_date(i.date)));

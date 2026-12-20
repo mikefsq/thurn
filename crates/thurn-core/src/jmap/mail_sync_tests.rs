@@ -14,6 +14,9 @@ async fn session_change_refreshes_once_before_next_use_without_replaying_writes(
     }, move |path, reply| {
         tx.send(path.to_string()).unwrap();
         if path == "/jmap/session" {
+            let caps = &mut reply["accounts"]["a"]["accountCapabilities"];
+            caps["urn:ietf:params:jmap:calendars"] = json!({"mayCreateCalendar":changed});
+            caps["urn:ietf:params:jmap:principals"] = json!({"currentUserPrincipalId":if changed { "new" } else { "old" }});
             if changed {
                 reply["state"] = json!("next");
                 reply["apiUrl"] = json!(reply["apiUrl"].as_str().unwrap().replace("/api", "/other"));
@@ -30,8 +33,12 @@ async fn session_change_refreshes_once_before_next_use_without_replaying_writes(
     let api = collections::CollectionApi::from_session(&account(port), &client, transport::MAIL)?;
     let updated = api.call("Email/set", json!({"update":{"msg":{"keywords/$seen":true}}})).await?;
     assert!(updated["updated"].get("msg").is_some());
+    assert_eq!(client.calendar_account("a").principal.as_deref(), Some("old"));
+    assert_eq!(client.calendar_account("a").may_create, Some(false));
     let (blob, page) = tokio::join!(dl.get("b"), client.get_page(&[], &[Property::Id]));
     assert_eq!(blob?, b"new/b");
+    assert_eq!(client.calendar_account("a").principal.as_deref(), Some("new"));
+    assert_eq!(client.calendar_account("a").may_create, Some(true));
     assert_eq!(page?.state(), "e");
     assert_eq!(dl.parallel(), 1);
     api.call("Email/get", json!({"ids":[]})).await?;

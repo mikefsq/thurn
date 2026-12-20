@@ -20,22 +20,44 @@ pub const MAX_DEPTH: usize = 8;
 
 /// The first top-level component (normally VCALENDAR).
 pub fn parse(s: &str) -> Option<Component> {
+    parse_root(s, false)
+}
+
+/// Unlike display parsing, a rewrite must not silently discard a content
+/// line, a mismatched closing component, or a second calendar.
+pub fn parse_for_edit(s: &str) -> Option<Component> {
+    parse_root(s, true)
+}
+
+fn parse_root(s: &str, strict: bool) -> Option<Component> {
     let mut stack: Vec<Component> = vec![];
-    for line in unfold(s) {
-        let Some(p) = parse_line(&line) else { continue };
+    let mut lines = unfold(s).into_iter();
+    while let Some(line) = lines.next() {
+        let Some(p) = parse_line(&line) else {
+            if strict { return None }
+            continue;
+        };
+        if strict && (line.contains('\r') || (matches!(p.name.as_str(), "BEGIN" | "END")
+            && (!p.group.is_empty() || !p.params.is_empty() || p.value.trim().is_empty()))) {
+            return None;
+        }
         match p.name.as_str() {
             "BEGIN" if stack.len() >= MAX_DEPTH => return None,
             "BEGIN" => stack.push(Component { name: p.value.trim().to_ascii_uppercase(), ..Default::default() }),
             "END" => {
                 let done = stack.pop()?;
+                if strict && !done.name.eq_ignore_ascii_case(p.value.trim()) { return None }
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(done),
+                    None if strict && (done.name != "VCALENDAR" || lines.next().is_some()) => return None,
                     None => return Some(done),
                 }
             }
             _ => {
                 if let Some(c) = stack.last_mut() {
                     c.props.push(p);
+                } else if strict {
+                    return None;
                 }
             }
         }

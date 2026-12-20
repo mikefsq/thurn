@@ -77,6 +77,106 @@ fn google_calendar_only_uses_calendar_consent_without_a_mail_worker() {
 }
 
 #[test]
+fn icloud_service_choices_and_logins() -> Result<()> {
+    assert_eq!(Preset::parse("iCloud")?, Preset::ICloud);
+    for mail in [false, true] {
+        for contacts in [false, true] {
+            for calendars in [false, true] {
+                let mut spec = Spec {
+                    name: "Apple".into(), email: "alice@icloud.com".into(),
+                    mail_disabled: !mail, password_cmd: Some("test-password-command".into()),
+                    preset_services: Some(PresetServices { contacts, calendars }),
+                    ..Default::default()
+                };
+                let setup = spec.apply_preset(Preset::ICloud, None);
+                if !(mail || contacts || calendars) {
+                    assert!(setup.is_err());
+                    continue;
+                }
+                setup?;
+                let cfg = validate_text(&spec.to_toml()?)?;
+                assert_eq!(cfg.mail_accounts().count(), usize::from(mail));
+                assert_eq!(crate::addressbook::accounts(&cfg).len(), usize::from(contacts));
+                assert_eq!(crate::calendar::accounts(&cfg).len(), usize::from(calendars));
+                let a = &cfg.accounts[0];
+                assert!(a.icloud_server() && a.oauth_provider().is_none());
+                if !mail {
+                    assert!(cfg.mailbox_names().next().is_none());
+                    let probes: Vec<_> = doctor_plan(&cfg).iter().map(Step::service).collect();
+                    let expected: Vec<_> = contacts.then_some("CardDAV").into_iter().chain(calendars.then_some("CalDAV")).collect();
+                    assert_eq!(probes, expected);
+                }
+                let i = a.imap.as_ref().unwrap();
+                let s = a.smtp.as_ref().unwrap();
+                assert_eq!((i.host.as_str(), i.port(), i.security, i.user.as_str()),
+                    ("imap.mail.me.com", 993, Security::Tls, "alice"));
+                assert_eq!((s.host.as_str(), s.port(), s.security, s.user.as_deref()),
+                    ("smtp.mail.me.com", 587, Security::Starttls, Some("alice@icloud.com")));
+                for (dav, url) in [(&a.dav, "https://contacts.icloud.com/"), (&a.cal, "https://caldav.icloud.com/")] {
+                    let d = dav.as_ref().unwrap();
+                    assert_eq!(d.url.as_deref(), Some(url));
+                    assert_eq!(d.user.as_deref(), Some("alice@icloud.com"));
+                    assert!(d.password.is_none() && d.password_cmd.is_none());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn icloud_pasted_passwords_are_cleaned_on_setup_and_read() -> Result<()> {
+    let mut spec = Spec {
+        name: "Apple".into(), email: "alice@icloud.com".into(),
+        password: Some(" abcd-efgh-ijkl-mnop\r\n".into()),
+        ..Default::default()
+    };
+    spec.apply_preset(Preset::ICloud, None)?;
+    assert_eq!(spec.password.as_deref(), Some("abcd-efgh-ijkl-mnop"));
+    // Model an older credential via the in-memory source. The mock keyring
+    // is thread-local and the actual keyring read runs on a worker.
+    let mut a = validate_text(&spec.to_toml()?)?.accounts.remove(0);
+    let auth = |s: &str| crate::config::Auth::Password { password: Some(s.into()), password_cmd: None };
+    let pasted = "abcd-efgh-ijkl-mnop\n";
+    a.auth = auth(pasted);
+    assert_eq!(crate::send::block_on(crate::imap::password(&a))?, "abcd-efgh-ijkl-mnop");
+    assert_eq!(a.auth, auth(pasted));
+    a.auth = auth("first\nsecond");
+    assert!(crate::send::block_on(crate::imap::password(&a)).is_err());
+    a.imap.as_mut().unwrap().host = "imap.example.org".into();
+    a.auth = auth(" keep spaces ");
+    assert_eq!(crate::send::block_on(crate::imap::password(&a))?, " keep spaces ");
+    Ok(())
+}
+
+#[test]
+fn icloud_separate_apple_account_and_secure_password() -> Result<()> {
+    let paths = tmp("icloud");
+    let mut spec = Spec {
+        name: "Apple".into(), email: "alice@me.com".into(),
+        user: Some("alice@icloud.com".into()), dav_user: Some("apple@example.org".into()),
+        password: Some("test-apple-app-password".into()),
+        preset_services: Some(PresetServices { contacts: true, calendars: true }),
+        ..Default::default()
+    };
+    assert!(spec.clone().apply_preset(Preset::ICloud, Some("oauth-id".into())).is_err());
+    assert!(Spec { api_token: true, ..spec.clone() }.apply_preset(Preset::ICloud, None).is_err());
+    assert!(Spec { jmap_url: Some("https://example.org".into()), ..spec.clone() }.apply_preset(Preset::ICloud, None).is_err());
+    spec.apply_preset(Preset::ICloud, None)?;
+    let cfg = add(&paths.config_file, &spec)?;
+    let a = &cfg.accounts[0];
+    assert_eq!(a.user(), "alice@icloud.com");
+    assert_eq!(a.smtp.as_ref().unwrap().user.as_deref(), Some("alice@me.com"));
+    for d in [&a.dav, &a.cal] {
+        assert_eq!(d.as_ref().unwrap().user.as_deref(), Some("apple@example.org"));
+    }
+    assert!(!std::fs::read_to_string(&paths.config_file)?.contains("test-apple-app-password"));
+    assert!(crate::secrets::contains("password", &a.name));
+    std::fs::remove_dir_all(paths.config_file.parent().unwrap())?;
+    Ok(())
+}
+
+#[test]
 fn microsoft_setup_enables_only_the_selected_services() {
     for mail in [false, true] {
         for contacts in [false, true] {

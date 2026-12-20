@@ -136,7 +136,7 @@ impl CalendarWin {
                 .label(format!("Showing the Microsoft 365 meeting. Hidden imported copy: {title}"))
                 .wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(55).xalign(0.0).build();
             panel.append(&note);
-            if cal.readonly || cal.delegated { continue; }
+            if !cal.can_edit() || cal.delegated { continue; }
             let remove = gtk::Button::with_label("Remove Imported Copy…");
             remove.set_halign(gtk::Align::Start);
             let (weak, native, cal) = (Rc::downgrade(self), native.clone(), cal.clone());

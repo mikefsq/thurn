@@ -19,7 +19,9 @@ const FIELDS: &[(&str, &str)] = &[
     ("Has attachment", "has:attachment"),
     ("Attachment name", "filename:"),
     ("Unread", "is:unread"),
+    ("VIP senders", "is:vip"),
     ("Flagged", "is:flagged"),
+    ("Flag color", "flag:"),
     ("More status filters", "is:"),
     ("Tag", "tag:"),
     ("Folder", "in:"),
@@ -122,6 +124,7 @@ fn hints(g: &Gui, token: &str) -> Vec<Hint> {
             for v in [
                 "unread",
                 "read",
+                "vip",
                 "flagged",
                 "answered",
                 "draft",
@@ -132,6 +135,11 @@ fn hints(g: &Gui, token: &str) -> Vec<Hint> {
                 "virus",
             ] {
                 add(&v.replace('-', " "), v);
+            }
+        }
+        "flag" => {
+            for color in thurn_core::store::FlagColor::ALL {
+                add(color.name(), color.name());
             }
         }
         "has" => add("Has attachment", "attachment"),

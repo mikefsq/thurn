@@ -104,6 +104,25 @@ pub(super) fn flush(db: &Connection) -> Result<()> {
 }
 
 impl Store {
+    /// Read the exact version selected in the UI, before display-time TZID
+    /// substitution. A detached exception in another resource also makes a
+    /// whole-task change unsafe.
+    pub(crate) fn task_source(&self, calendar: i64, url: &str, etag: &str, uid: &str) -> Result<Object> {
+        use anyhow::{Context, ensure};
+        use rusqlite::OptionalExtension;
+        let (id, data, other): (i64, String, bool) = self.db.query_row(
+            "SELECT id, data, EXISTS(SELECT 1 FROM event_components
+                WHERE calendar=?1 AND uid=?4 AND kind='VTODO' AND event_id<>events.id)
+             FROM events WHERE calendar=?1 AND url=?2 AND etag=?3",
+            params![calendar, url, etag, uid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?.context("Task changed or was deleted. Refresh the list and try again.")?;
+        ensure!(!other, "This task ID appears in multiple resources. Cannot safely change one task.");
+        let ical = thurn_dav::ical::parse_for_edit(&data)
+            .context("Cannot safely edit this malformed calendar resource.")?;
+        Ok(Object { id, calendar, url: url.into(), etag: etag.into(), ical, graph: Default::default() })
+    }
+
     /// Select object IDs first so multiple matching components decode only once.
     /// Pending rows may exist if a different version wrote to the open database.
     pub(crate) fn calendar_matches(&self, cal: i64, lookup: &Lookup<'_>) -> Result<Vec<Object>> {

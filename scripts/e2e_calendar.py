@@ -277,8 +277,22 @@ code, out = run(home, "calendar", "tasks")
 check(out.splitlines() == ["[ ] File taxes [Calendar]"], f"done ones hidden → {out!r}")
 code, out = run(home, "calendar", "tasks", "--all")
 check("[x] Buy milk" in out, "and listed with --all")
-milk = [dav("GET", h)[1] for h in hrefs() if "Buy milk" in dav("GET", h)[1]]
-check(milk and "STATUS:COMPLETED" in milk[0] and "BEGIN:VTODO" in milk[0], "a VTODO on the server, completed")
+milk = next(h for h in hrefs() if "Buy milk" in dav("GET", h)[1])
+completed = dav("GET", milk)[1]
+check("STATUS:COMPLETED" in completed and "PERCENT-COMPLETE:100" in completed
+      and any(line.startswith("COMPLETED:") and line.endswith("Z") for line in completed.splitlines()),
+      "completed VTODO has all three indicators and UTC time")
+remote = completed.replace("SUMMARY:Buy milk", "SUMMARY:Buy milk\r\nRELATED-TO:parent\r\nX-CLIENT:preserve")
+check(dav("PUT", milk, remote, {"Content-Type": "text/calendar"})[0] in (200, 201, 204), "second client edits task")
+code, out = run(home, "calendar", "task-done", "Buy milk", "--undo")
+check(code != 0 and "changed elsewhere" in out and "STATUS:COMPLETED" in dav("GET", milk)[1],
+      "reopening from a stale task revision leaves the remote edit alone")
+run(home, "calendar", "sync")
+code, out = run(home, "calendar", "task-done", "Buy milk", "--undo")
+opened = dav("GET", milk)[1]
+check(code == 0 and "STATUS:NEEDS-ACTION" in opened and "PERCENT-COMPLETE:0" in opened
+      and "COMPLETED:" not in opened and "RELATED-TO:parent" in opened and "X-CLIENT:preserve" in opened,
+      "reopening after sync preserves the other client’s task fields")
 code, out = run(home, "calendar", "agenda", "2026-12-20", "1")
 check("Buy milk" not in out, "tasks aren't events")
 

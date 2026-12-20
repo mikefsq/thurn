@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 pub struct MessageWindow {
     pub window: gtk::Window,
-    preview: preview::Preview,
+    pub(super) preview: preview::Preview,
     #[cfg(feature = "blitz")]
     html: crate::html_api::Reader,
     row: Row,

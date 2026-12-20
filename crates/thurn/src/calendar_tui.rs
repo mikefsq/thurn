@@ -308,7 +308,7 @@ impl CalendarView {
             (Mode::Agenda, KeyCode::Char('e')) => self.edit_form(),
             (Mode::Agenda, KeyCode::Char('x') | KeyCode::Delete) => {
                 if let Some(o) = self.occ.get(self.sel).cloned() {
-                    if self.calendar_of(&o).is_some_and(|c| c.readonly) {
+                    if self.calendar_of(&o).is_none_or(|c| !c.can_remove()) {
                         self.say("that calendar is read only", true);
                     } else {
                         self.ask = Some(Ask::Delete(Box::new(o)));
@@ -368,7 +368,7 @@ impl CalendarView {
     }
 
     fn writable(&self) -> Vec<usize> {
-        self.cals.iter().enumerate().filter(|(_, c)| !c.readonly && c.has_events()).map(|(i, _)| i).collect()
+        self.cals.iter().enumerate().filter(|(_, c)| c.can_add() && c.has_events()).map(|(i, _)| i).collect()
     }
 
     fn new_form(&mut self) {
@@ -396,19 +396,17 @@ impl CalendarView {
     fn edit_form(&mut self) {
         let Some(o) = self.occ.get(self.sel).cloned() else { return };
         let Some(c) = self.calendar_of(&o) else { return };
-        if c.readonly {
+        if !c.can_edit() {
             return self.say("that calendar is read only", true);
         }
-        let w = self.writable();
         let Some(original) = self.object_of(&o).cloned() else { return };
-        let cal_at = w.iter().position(|&i| self.cals[i].id == o.calendar).unwrap_or(0);
         let fields = [o.summary.clone(), o.start.strftime("%Y-%m-%d").to_string(), self.hm(&o.start), self.hm(&o.end), o.location.clone()];
         self.form = Some(Form {
             orig: fields.clone(),
             fields,
             all_day: o.all_day,
             editing: Some((o, original)),
-            cal: cal_at,
+            cal: 0, // The calendar is fixed while editing.
             at: 0,
             fresh: true,
         });
@@ -594,7 +592,7 @@ impl CalendarView {
     }
 
     fn tasks_key(&mut self, k: KeyEvent) {
-        let list = cal::tasks(&self.objs);
+        let list = cal::tasks(&self.cals, &self.objs);
         let Some(t) = &mut self.tasks else { return };
         if let Some(text) = &mut t.adding {
             match k.code {
@@ -609,7 +607,7 @@ impl CalendarView {
                     if title.is_empty() {
                         return;
                     }
-                    let Some(c) = self.cals.iter().find(|c| c.has_tasks() && !c.readonly).cloned() else {
+                    let Some(c) = self.cals.iter().find(|c| c.can_create_task()).cloned() else {
                         return self.say("none of your calendars takes tasks", true);
                     };
                     self.run("Adding the task", move |cfg, paths| {
@@ -628,13 +626,13 @@ impl CalendarView {
             KeyCode::Char('n') => t.adding = Some(String::new()),
             KeyCode::Char(' ') | KeyCode::Enter => {
                 let Some(task) = list.get(t.sel).cloned() else { return };
-                let Some(o) = self.objs.iter().find(|x| x.url == task.url).cloned() else { return };
                 let Some(c) = self.cals.iter().find(|x| x.id == task.calendar).cloned() else { return };
-                if c.readonly {
-                    return self.say("that list is read only", true);
+                let change = cal::TaskChange::SetDone(!task.done);
+                if let Err(e) = task.check_change(&c, change) {
+                    return self.say(e.to_string(), true);
                 }
                 self.run(if task.done { "Reopening" } else { "Ticking off" }, move |cfg, paths| {
-                    block_on(cal::set_task_done(&cfg.pim_account(&c.account)?, &paths, &c, &o, &task.uid, !task.done))?;
+                    block_on(cal::change_task(&cfg.pim_account(&c.account)?, &paths, &c, &task, change))?;
                     Ok(format!("{} {}", task.summary, if task.done { "is open again" } else { "is done" }))
                 });
             }
@@ -835,7 +833,7 @@ impl CalendarView {
     }
 
     fn draw_tasks(&mut self, f: &mut Frame, area: Rect) {
-        let list = cal::tasks(&self.objs);
+        let list = cal::tasks(&self.cals, &self.objs);
         let Some(t) = &mut self.tasks else { return };
         t.sel = t.sel.min(list.len().saturating_sub(1));
         // Keep task controls visible while the list scrolls.
@@ -844,7 +842,7 @@ impl CalendarView {
         let w = 70.min(area.width.saturating_sub(2)).saturating_sub(2) as usize;
         let mut lines: Vec<Line> = vec![];
         for (i, task) in list.iter().enumerate().skip(t.top).take(rows.max(1)) {
-            let due = task.due.map(|d| format!("  due {}", d.strftime("%a %-d %b"))).unwrap_or_default();
+            let due = task.due().map(|d| format!("  due {}", d.strftime("%a %-d %b"))).unwrap_or_default();
             let mut style = Style::new();
             if task.done {
                 style = style.fg(Color::DarkGray).add_modifier(Modifier::CROSSED_OUT);
@@ -852,7 +850,7 @@ impl CalendarView {
             if i == t.sel {
                 style = style.add_modifier(Modifier::REVERSED);
             }
-            let text = format!(" [{}] {}{due}", if task.done { "x" } else { " " }, task.summary);
+            let text = format!(" [{}] {}{due}", if task.cancelled { "cancelled" } else if task.done { "x" } else { " " }, task.summary);
             lines.push(Line::styled(text.chars().take(w).collect::<String>(), style));
         }
         if lines.is_empty() {
@@ -895,7 +893,11 @@ impl CalendarView {
         let mark = |on: bool| if on { "[x]" } else { "[ ]" };
         let st = |i: usize| if form.at == i { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
         lines.push(Line::from(vec![Span::styled(format!("{:>10}  ", "All day"), Style::new().fg(Color::DarkGray)), Span::styled(mark(form.all_day), st(5))]));
-        let cal_name = w.get(form.cal).map(|&i| format!("{} ({})", self.cals[i].name, self.cfg.account_label(&self.cals[i].account))).unwrap_or_default();
+        let calendar = match &form.editing {
+            Some((occ, _)) => self.calendar_of(occ),
+            None => w.get(form.cal).map(|&i| &self.cals[i]),
+        };
+        let cal_name = calendar.map(|c| format!("{} ({})", c.display_label(), self.cfg.account_label(&c.account))).unwrap_or_default();
         let cal_text = if form.editing.is_some() { cal_name } else { format!("◂ {cal_name} ▸") };
         lines.push(Line::from(vec![Span::styled(format!("{:>10}  ", "Calendar"), Style::new().fg(Color::DarkGray)), Span::styled(cal_text, st(6))]));
         lines.push(Line::raw(""));

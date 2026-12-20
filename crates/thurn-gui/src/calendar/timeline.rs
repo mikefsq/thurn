@@ -220,7 +220,7 @@ impl CalendarWin {
     }
 
     pub(super) fn readonly(&self, calendar: i64) -> bool {
-        self.calendar(calendar).is_none_or(|c| c.readonly)
+        self.calendar(calendar).is_none_or(|c| !c.can_edit())
     }
 
     pub(super) fn hit(&self, x: f64, y: f64) -> Option<((f64, f64, f64, f64), Occurrence)> {
@@ -395,7 +395,7 @@ impl CalendarWin {
         let g = self.gui()?;
         let obj = self.objects.borrow().iter().find(|x| x.calendar == occ.calendar && x.url == occ.url).cloned()?;
         let c = self.calendar(occ.calendar)?;
-        if c.readonly {
+        if !c.can_edit() {
             return None;
         }
         let acct = g.cfg().pim_account(&c.account).ok()?;
@@ -501,7 +501,7 @@ impl CalendarWin {
             let h = ((gh.end - gh.start) as f64 / 60.0 * HOUR - 2.0).max(10.0);
             let c = match self.drag.borrow().as_ref() {
                 Some(Drag::Move { occ, .. }) | Some(Drag::Resize { occ }) => self.colour_of(occ.calendar),
-                _ => self.cals.borrow().iter().find(|c| !c.readonly).map(rgba_of).unwrap_or(gtk::gdk::RGBA::BLUE),
+                _ => self.cals.borrow().iter().find(|c| c.can_add() && c.has_events()).map(rgba_of).unwrap_or(gtk::gdk::RGBA::BLUE),
             };
             rounded(cr, x, y, colw - 3.0, h, 4.0);
             cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 0.45);

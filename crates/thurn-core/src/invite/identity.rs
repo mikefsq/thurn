@@ -20,7 +20,7 @@ pub(super) fn associated(cfg: &Config, cal: &Calendar, account: &str) -> bool {
 
 /// A destination must belong to the receiving account or be associated with it.
 pub fn eligible(cfg: &Config, cal: &Calendar, account: &str) -> bool {
-    !cal.readonly && associated(cfg, cal, account)
+    (cal.can_add() || cal.can_update()) && associated(cfg, cal, account)
 }
 
 pub(super) fn copies(store: &Store, cal: &Calendar, uid: &str) -> Result<Vec<Object>> {
@@ -34,7 +34,7 @@ pub fn destinations(cfg: &Config, store: &Store, account: &str, uid: &str) -> Re
     let mut result = Vec::new();
     for cal in calendar::visible_calendars(store, cfg)?.into_iter().filter(|c| associated(cfg, c, account)) {
         let saved = copies(store, &cal, uid)?;
-        if saved.is_empty() && !cal.readonly {
+        if saved.is_empty() && cal.can_add() {
             result.push((cal, None));
         } else {
             result.extend(saved.into_iter().map(|o| (cal.clone(), Some(o))));

@@ -109,8 +109,9 @@ impl Gui {
         let scroll = gtk::ScrolledWindow::builder()
             .child(&checks)
             .hscrollbar_policy(gtk::PolicyType::Never)
+            // Allow wheel and keyboard navigation if the accounts exceed the display.
+            .vscrollbar_policy(gtk::PolicyType::External)
             .propagate_natural_height(true)
-            .max_content_height(400)
             .build();
         body.append(&scroll);
         let cfg = self.cfg();
@@ -198,8 +199,10 @@ fn unified_folders_share_account_choices() -> anyhow::Result<()> {
         .and_then(|w| w.parent())
         .map(|row| row.margin_top())
     };
-    wait(|| margin(1) == Some(8) && margin(2) == Some(8));
-    assert_eq!(g.folders.node_at(1).unwrap().label, "Searches");
+    wait(|| margin(2) == Some(8) && margin(3) == Some(8));
+    assert_eq!(margin(1), Some(0));
+    assert_eq!(g.folders.node_at(1).unwrap().label, "Flagged");
+    assert_eq!(g.folders.node_at(2).unwrap().label, "Searches");
     for u in CHILDREN {
         g.folders.select_key(&u.key());
         assert_eq!(g.view.get(), View::Unified(*u));
@@ -212,8 +215,8 @@ fn unified_folders_share_account_choices() -> anyhow::Result<()> {
     g.folders.expand_all(false);
     assert!(g.folders.selected().is_none());
     g.folders.expand_all(true);
-    wait(|| margin(CHILDREN.len() as u32 + 1) == Some(8));
-    assert_eq!(margin(CHILDREN.len() as u32 + 2), Some(8));
+    wait(|| margin(CHILDREN.len() as u32 + 2) == Some(8));
+    assert_eq!(margin(CHILDREN.len() as u32 + 3), Some(8));
     assert_eq!(margin(1), Some(0)); // Sent belongs to the combined group.
     assert_eq!(g.folders.selected().unwrap().key, combined.key());
     assert_eq!(g.view.get(), View::Unified(combined));

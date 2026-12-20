@@ -308,10 +308,32 @@ impl CalendarWin {
             let refresh = self.gui().and_then(|g| cal::subscription(&g.cfg(), c).and_then(|s| s.refresh.clone())).unwrap_or_else(|| "1h".into());
             rows.push(("Refresh", gtk::Label::builder().label(format!("Every {refresh} · Read only\nUnsubscribe to stop updates."))
                 .xalign(0.).build().upcast()));
-        } else if c.readonly {
-            rows.push(("", gtk::Label::builder().label("Read-only calendar.").xalign(0.0).css_classes(["dim"]).build().upcast()));
+        } else if !c.is_local() {
+            let d = &c.details;
+            let account = self.account_label(&c.account);
+            let remote = d.account_label.as_deref().filter(|r| *r != account)
+                .map(|r| format!("{account} · {r}")).unwrap_or(account);
+            let source = match d.service {
+                cal::Service::Jmap => "JMAP", cal::Service::Graph => "Microsoft 365",
+                cal::Service::CalDav => "CalDAV", _ => "Sync to refresh",
+            };
+            let mut info = |title, text: &str| rows.push((title, gtk::Label::builder().label(text)
+                .xalign(0.).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(44).selectable(true).build().upcast()));
+            info("Account", &remote);
+            info("Service", source);
+            if let Some(home) = &d.home { info("Home", home); }
+            info("Owner", if d.owned == Some(true) { "You" } else { d.owner.as_deref().unwrap_or("Unknown") });
+            info("Contents", match (c.has_events(), c.has_tasks()) {
+                (true, true) => "Events and tasks", (true, _) => "Events", (_, true) => "Tasks", _ => "Unknown"
+            });
+            info("Your access", &d.access_label());
+            if let Some(subscribed) = d.subscribed { info("Subscription", if subscribed { "Subscribed" } else { "Not subscribed" }); }
+            info("Sync", if c.sync_enabled { "Enabled on this device" } else { "Paused on this device" });
         }
         let (dlg, ok) = self.dialog(&format!("{} — Info", c.name), &rows, "Save");
+        name.set_editable(c.can_rename());
+        color.set_sensitive(c.can_rename());
+        ok.set_sensitive(c.can_rename());
         let (w, c2, d2) = (Rc::downgrade(self), c.clone(), dlg.clone());
         ok.connect_clicked(move |_| {
             let Some(me) = w.upgrade() else { return };
@@ -353,7 +375,8 @@ impl CalendarWin {
         } else if c.is_local() {
             (format!("Delete the local calendar {}?", c.name), "This permanently deletes its events and tasks from this computer. Export the calendar first to keep a copy.".to_owned(), "Delete")
         } else {
-            (format!("Delete the calendar {}?", c.name), format!("It and all its events are deleted from the server ({}), for every device using it.", self.account_label(&c.account)), "Delete")
+            (format!("Delete the calendar {}?", c.name), format!("This deletes all {} from {} on the server for everyone using this calendar on every device.",
+                if c.has_tasks() { "events and tasks" } else { "events" }, self.account_label(&c.account)), "Delete")
         };
         let ask = gtk::AlertDialog::builder().message(msg).detail(detail).buttons(["Cancel", button]).cancel_button(0).default_button(0).build();
         let (w, c2) = (Rc::downgrade(self), c.clone());

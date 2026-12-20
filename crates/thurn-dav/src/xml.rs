@@ -68,7 +68,7 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                 let parent = path.last().map(String::as_str);
                 if matches!(
                     name.as_str(),
-                    "response" | "propstat" | "status" | "href" | "prop" | "collection" | "resourcetype" | "getetag" | "sync-token"
+                    "response" | "propstat" | "status" | "href" | "prop" | "collection" | "resourcetype" | "owner" | "current-user-privilege-set" | "privilege" | "getetag" | "sync-token"
                 ) {
                     ensure!(ns == ResolveResult::Bound(Namespace(b"DAV:")), "Invalid namespace for DAV {name}");
                 }
@@ -77,7 +77,7 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                     "propstat" => ensure!(parent == Some("response"), "Misplaced DAV propstat"),
                     "status" => ensure!(matches!(parent, Some("response" | "propstat")), "Misplaced DAV status"),
                     "error" if parent == Some("multistatus") => anyhow::bail!("DAV listing contains an error"),
-                    "calendar" | "calendar-data" | "calendar-home-set" | "addressbook" | "address-data" | "addressbook-home-set" => {
+                    "calendar" | "calendar-data" | "supported-calendar-component-set" | "calendar-home-set" | "addressbook" | "address-data" | "addressbook-home-set" => {
                         let uri: &[u8] = if name.starts_with("address") {
                             b"urn:ietf:params:xml:ns:carddav"
                         } else {
@@ -102,7 +102,9 @@ pub fn multistatus(body: &str) -> Result<(Vec<Response>, Option<String>)> {
                         has_prop = true;
                     }
                     (Some("resourcetype"), _) => properties.types.push(name.clone()),
-                    (Some("privilege"), _) => properties.privileges.push(name.clone()),
+                    (Some("privilege"), _) if ns == ResolveResult::Bound(Namespace(b"DAV:"))
+                        && path.iter().rev().nth(1).is_some_and(|p| p == "current-user-privilege-set") =>
+                        properties.privileges.push(name.clone()),
                     (_, "comp") => {
                         for attr in e.attributes() {
                             let attr = attr?;

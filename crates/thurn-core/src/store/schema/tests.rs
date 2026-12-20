@@ -67,7 +67,22 @@ fn schema_revision_tracks_migrations() {
     let migration = source.split_once("fn update_schema(").unwrap().1;
     let hash = sha_hex([SCHEMA, migration, browse::THREAD_SCHEMA, outbox::SCHEMA, event_index::SCHEMA,
         marks::SCHEMA, sent_actions::SCHEMA, include_str!("../sync_work.sql")].join("\n").replace("\r\n", "\n").as_bytes());
-    assert_eq!((SCHEMA_REVISION, hash.as_str()), (3, "11898dc9eaf5b5f6ffdec7764ae322d2069097d666681dbe67327c64fdf49d2c"), "bump SCHEMA_REVISION and record the schema hash");
+    assert_eq!((SCHEMA_REVISION, hash.as_str()), (7, "fde772369708f61b08eb07ac52327fe1e4dccf09041e08ac5b896302934cfa4b"), "bump SCHEMA_REVISION and record the schema hash");
+}
+
+#[test]
+fn existing_schedules_survive_retry_deadline_migration() -> Result<()> {
+    let (_dir, mut store, _) = followup_store()?;
+    store.db.execute_batch("ALTER TABLE outbox DROP COLUMN retry_at;
+        INSERT INTO outbox(account,draft_id,digest,send_at,state) VALUES('a','m','digest',123,'scheduled')")?;
+    store.db.execute("UPDATE meta SET value='3:'||?1 WHERE key='schema_revision'",
+        [store.db.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))?])?;
+    initialize_schema(&mut store.db)?;
+    assert_eq!(outbox::next_due(&store, "a")?, Some(123));
+    store.db.execute("UPDATE outbox SET retry_at=456", [])?;
+    initialize_schema(&mut store.db)?;
+    assert_eq!(outbox::next_due(&store, "a")?, Some(456));
+    Ok(())
 }
 
 #[test]

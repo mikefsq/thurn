@@ -106,7 +106,7 @@ impl Gui {
         let tasks_list = gtk::ListBox::new();
         tasks_list.set_selection_mode(gtk::SelectionMode::None);
         tasks.append(&gtk::ScrolledWindow::builder().child(&tasks_list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build());
-        let tasks_done = gtk::CheckButton::with_label("Show done");
+        let tasks_done = gtk::CheckButton::with_label("Show done and cancelled");
         tasks.append(&tasks_done);
         tasks.set_visible(false);
         let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);

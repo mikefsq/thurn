@@ -88,7 +88,10 @@ Accounts and keys
   thurn-cli account [list]                 Show account names, IDs, servers, and sign-in status
     Select an account by its display name or ID. Adding it again creates a new ID and cache.
   thurn-cli account add [EMAIL] [OPTIONS]  Prompt for missing account details in a terminal
-    --name ACCOUNT_LABEL  --display-name SENDER_NAME  --user USER  --provider microsoft|google|fastmail|other
+    --name ACCOUNT_LABEL  --display-name SENDER_NAME  --user USER  --provider microsoft|google|fastmail|icloud|other
+    iCloud uses an Apple app-specific password. Add --contacts and/or --calendars to sync them.
+    --no-mail uses just the selected iCloud services with your Apple Account email address.
+    --dav-user APPLE_ACCOUNT overrides the iCloud Mail address for those services.
     --incoming imap|jmap|graph  --jmap-url HTTPS_BASE_URL  --auth password|token|oauth
     --carddav-url BASE_URL  --caldav-url BASE_URL | --jmap-calendars (experimental)
     --imap-host HOST  --imap-port PORT  --imap-security tls|starttls|plain
@@ -145,7 +148,7 @@ Calendars and tasks
   thurn-cli calendar new-local NAME [--color C]   Create a calendar on this computer
   thurn-cli calendar new-calendar ACCOUNT NAME [--color C] | delete-calendar NAME
   thurn-cli calendar import FILE.ics [--calendar NAME] | export NAME [FILE.ics]
-  thurn-cli calendar tasks [--all] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--undo]
+  thurn-cli calendar tasks [--all] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--calendar LIST] [--undo]
   thurn-cli calendar add TITLE START [END] [--all-day] [--alert MIN] [--repeat daily|weekly|monthly|yearly|RULE]
     [--calendar NAME] [--location L] [--tz America/New_York]
     Quote dates with spaces, such as "2026-12-03 14:00". Times default to the local time zone.

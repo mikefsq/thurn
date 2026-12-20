@@ -64,6 +64,22 @@ CREATE TRIGGER IF NOT EXISTS clear_id_marks AFTER DELETE ON messages
         SELECT account FROM folders WHERE id=old.folder_id); END;";
 
 impl Store {
+    /// Count flags, including read mail. Local colors can outlive the server flag.
+    pub fn flag_counts(&self, folders: &[i64]) -> Result<[i64; FlagColor::ALL.len()]> {
+        let mut counts = [0; FlagColor::ALL.len()];
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT {}, count(*) FROM messages m JOIN folders f ON f.id=m.folder_id
+             WHERE m.flags & 4 != 0 AND m.folder_id IN (SELECT value FROM json_each(?1))
+             GROUP BY 1", super::FLAG_COLOR_SQL
+        ))?;
+        let mut rows = stmt.query([serde_json::to_string(folders)?])?;
+        while let Some(row) = rows.next()? {
+            let color = FlagColor::named(&row.get::<_, String>(0)?).unwrap_or_default();
+            counts[color as usize] += row.get::<_, i64>(1)?;
+        }
+        Ok(counts)
+    }
+
     /// Save only the local part of a flag or priority edit. Keep the original
     /// priority intact, even when the user explicitly chooses Normal.
     pub fn set_mark(&self, rows: &[Row], edit: Mark) -> Result<()> {

@@ -48,6 +48,8 @@ thurn-render.workspace = true
 log.workspace = true
 mail-parser.workspace = true
 spellbook = "0.4"
+# Brand logos: no text, fonts, raster images or compressed SVG.
+resvg = { version = "0.51", default-features = false }
 pangocairo = "0.21"
 
 [target.'cfg(windows)'.dependencies]

@@ -53,11 +53,11 @@ impl EditorCalendars {
     }
 
     pub(super) fn update(&self, g: &Gui, calendars: &[Calendar], preferred: Option<i64>) {
-        let choices: Vec<_> = calendars.iter().filter(|c| Some(c.id) == self.original || (!c.readonly && c.has_events())).collect();
+        let choices: Vec<_> = calendars.iter().filter(|c| Some(c.id) == self.original || (c.can_add() && c.has_events())).collect();
         let ids: Vec<_> = choices.iter().map(|c| c.id).collect();
         if ids == *self.ids.borrow() { return; }
         let selected = preferred.and_then(|id| ids.iter().position(|i| *i == id)).unwrap_or(0);
-        let names: Vec<_> = choices.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.name, g.account_label(&c.account)) }).collect();
+        let names: Vec<_> = choices.iter().map(|c| if c.is_subscription() { c.name.clone() } else { format!("{} ({})", c.display_label(), g.account_label(&c.account)) }).collect();
         self.which.set_model(Some(&gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>())));
         self.which.set_selected(selected as u32);
         *self.ids.borrow_mut() = ids;
@@ -174,7 +174,7 @@ pub(super) fn zone_menu(first: Option<&str>) -> (gtk::DropDown, Vec<String>) {
 
 impl CalendarWin {
     pub(super) fn new_event(self: &Rc<Self>, start: DateTime, end: DateTime, all_day: bool, at: &gtk::Widget, rect: gtk::gdk::Rectangle) {
-        if !self.cals.borrow().iter().any(|c| !c.readonly && c.has_events()) {
+        if !self.cals.borrow().iter().any(|c| c.can_add() && c.has_events()) {
             gtk::AlertDialog::builder().message("No calendar to add to").detail("Choose + Calendar and select On this computer, or enable a calendar account.").build().show(Some(&self.window));
             return;
         }
@@ -242,7 +242,8 @@ impl CalendarWin {
             let at = at.clone();
             return self.leave_editor(move |me| me.inspector(existing, e, &at, rect));
         }
-        let readonly = existing.as_ref().is_some_and(|(_, o)| self.readonly(o.calendar));
+        let current = existing.as_ref().and_then(|(_, o)| self.calendar(o.calendar));
+        let readonly = existing.is_some() && current.as_ref().is_none_or(|c| !c.can_update());
         let is_new = existing.is_none();
         let panel = &self.editor;
         dismiss_editor(panel);
@@ -587,7 +588,7 @@ impl CalendarWin {
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let delete = gtk::Button::with_label(if invited_me { "Remove from Calendar…" } else { "Delete" });
         delete.add_css_class("destructive-action");
-        delete.set_visible(!is_new && !readonly);
+        delete.set_visible(current.as_ref().is_some_and(Calendar::can_remove));
         let spacer = gtk::Label::builder().hexpand(true).build();
         let save = gtk::Button::with_label(if is_new { "Add" } else { "Save" });
         save.add_css_class("suggested-action");
@@ -689,6 +690,10 @@ impl CalendarWin {
         let context = format!("Organizer · {}\nReply as · {from}\nYour answer · {my_status}", o.addr());
         people_box.append(&gtk::Label::builder().label(&context).xalign(0.).wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar).max_width_chars(54).selectable(true).build());
+        if !calendar.can_edit() && calendar.details.rights.rsvp != Some(true) {
+            people_box.append(&gtk::Label::builder().label("You don’t have permission to respond.").xalign(0.).build());
+            return;
+        }
         if cancelled {
             people_box.append(&gtk::Label::builder().label("Cancelled by the organizer. No reply is needed.").xalign(0.).build());
             return;

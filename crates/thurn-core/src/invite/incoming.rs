@@ -28,7 +28,7 @@ pub fn update_refused(cfg: &Config, inv: &Invite, cal: &Calendar, object: &Objec
 }
 
 fn newer_revision(inv: &Invite, cal: &Calendar, object: &Object) -> bool {
-    !cal.readonly && !crate::graph_calendar::is_graph(cal) && current_revision(inv, object, true).unwrap_or(false)
+    cal.can_edit() && !crate::graph_calendar::is_graph(cal) && current_revision(inv, object, true).unwrap_or(false)
 }
 
 /// Only the organizer's own, server-confirmed message may change a saved event.
@@ -200,7 +200,7 @@ pub(super) async fn accept_into_as(cfg: &Config, paths: &Paths, inv: &Invite, ma
             format!("updated in {}", c.name)
         }
         None => {
-            if target.readonly {
+            if !target.can_add() {
                 bail!("{} is read only", target.name);
             }
             let acct = &cfg.pim_account(&target.account)?;

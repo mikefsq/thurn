@@ -211,15 +211,9 @@ impl CalendarWin {
                         .find(|cached| cached.account == id && cached.url == c.url)
                         .cloned();
                     let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-                    let mode = if c.readonly {
-                        "Read only"
-                    } else if c.may_share {
-                        "Can share"
-                    } else {
-                        "Can add events"
-                    };
-                    let owner = if c.owner.is_empty() { "Unknown" } else { &c.owner };
-                    row.append(&details(&c.name, &format!("Owner · {owner} · {mode}")));
+                    let account = if c.owner.is_empty() { "Unknown" } else { &c.owner };
+                    let title = if c.details.service == cal::Service::Jmap { "Account" } else { "Owner" };
+                    row.append(&details(&c.name, &format!("{title} · {account} · {}", c.details.access_label())));
                     let visible = saved
                         .as_ref()
                         .is_some_and(|s| !me.hidden.borrow().contains(&s.id));
@@ -248,7 +242,7 @@ impl CalendarWin {
                         }
                         let _ = g.store.set_state(&key, COLLAPSED, None);
                         if let Some(s) = &saved {
-                            me.hidden.borrow_mut().remove(&s.id);
+                            me.show_calendar(s.id, true);
                             me.fill_side();
                             me.redraw();
                             if c.subscribed {
@@ -297,18 +291,16 @@ impl CalendarWin {
             move || block_on(cal::sharing(&acct, &paths, &source)),
             move |dialog, body, list| {
                 let Some(me) = weak.upgrade() else { return };
-                body.append(&details(&c.name, &format!("Owner · {}\nYour access · {}", list.owner, list.access.label())));
-                if !list.may_share {
-                    body.append(&label(&format!(
-                        "Your access is {}. The owner manages sharing.",
-                        list.access.label()
-                    )));
+                let access = cal::Details { rights: list.rights.clone(), ..Default::default() }.access_label();
+                body.append(&details(&c.name, &format!("Account · {}\nYour access · {access}", list.owner)));
+                if !list.listed {
+                    body.append(&label("The sharing list is unavailable. Check sharing in your provider’s settings."));
                     return;
                 }
                 let list = Rc::new(list);
                 body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
                 body.append(&label(if list.people.is_empty() {
-                    "No one else has access."
+                    "The server reported no other grants."
                 } else {
                     "Shared with"
                 }));
@@ -325,6 +317,10 @@ impl CalendarWin {
                         note.push_str(&format!("\n{}", person.email));
                     }
                     row.append(&details(&person.name, &note));
+                    if !list.may_share || !person.identified {
+                        body.append(&row);
+                        continue;
+                    }
                     let menu = gtk::MenuButton::builder()
                         .label("Access")
                         .valign(gtk::Align::Center)
@@ -374,6 +370,7 @@ impl CalendarWin {
                     row.append(&menu);
                     body.append(&row);
                 }
+                if !list.may_share { return; }
                 let has_directory = list.has_directory;
                 if has_directory {
                     let add = gtk::Box::new(gtk::Orientation::Horizontal, 6);

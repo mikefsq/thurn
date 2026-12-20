@@ -11,6 +11,8 @@ use thurn_dav::ical::{self, Component};
 use thurn_dav::vcard::Prop;
 use thurn_dav::{Client, Kind};
 use jiff::{SignedDuration, Timestamp, ToSpan, civil};
+mod access;
+pub use access::*;
 mod discovery;
 pub use discovery::*;
 mod subscriptions;
@@ -54,6 +56,9 @@ pub struct Calendar {
     pub delegated: bool,
     /// Supported iCalendar components. An empty list means the server declared no restriction.
     pub components: Vec<String>,
+    pub details: Details,
+    pub visible: bool,
+    pub sync_enabled: bool,
 }
 
 impl Calendar {
@@ -62,10 +67,7 @@ impl Calendar {
         self.account == SUBSCRIPTIONS
     }
     pub fn has_events(&self) -> bool {
-        self.components.is_empty() || self.components.iter().any(|c| c.eq_ignore_ascii_case("VEVENT"))
-    }
-    pub fn has_tasks(&self) -> bool {
-        self.components.iter().any(|c| c.eq_ignore_ascii_case("VTODO"))
+        (self.components.is_empty() && !self.details.component_status.is_some_and(|s| s != 404)) || self.components.iter().any(|c| c.eq_ignore_ascii_case("VEVENT"))
     }
 }
 
@@ -124,18 +126,27 @@ pub fn calendars(store: &Store) -> Result<Vec<Calendar>> {
     Ok(store
         .calendars()?
         .into_iter()
-        .map(|r| Calendar { id: r.id, name: if r.account == LOCAL_PIM { r.name } else { display_name(&r.name) }, account: r.account, url: r.url, color: r.color, readonly: r.readonly, delegated: r.delegated,
-            components: r.components.split(',').filter(|x| !x.is_empty()).map(str::to_owned).collect() })
+        .map(|mut r| {
+            match r.account.as_str() {
+                LOCAL_PIM => r.details.service = Service::Local,
+                SUBSCRIPTIONS => r.details.service = Service::Feed,
+                _ => {}
+            }
+            Calendar { id: r.id, name: if r.account == LOCAL_PIM { r.name } else { display_name(&r.name) }, account: r.account, url: r.url, color: r.color, readonly: r.readonly, delegated: r.delegated,
+            details: r.details, visible: r.visible, sync_enabled: r.sync_enabled,
+            components: r.components.split(',').filter(|x| !x.is_empty()).map(str::to_owned).collect() }
+        })
         .collect())
 }
 
 pub fn visible_calendars(store: &Store, cfg: &Config) -> Result<Vec<Calendar>> {
     let enabled = accounts(cfg);
     let mut visible: Vec<_> = calendars(store)?.into_iter().filter(|c| {
+        if !c.active() { return false; }
         c.is_local() || if c.is_subscription() { subscription(cfg, c).is_some() } else { enabled.iter().any(|a| a.name == c.account) }
     }).collect();
     // Adding local storage must not change the default destination.
-    visible.sort_by_key(Calendar::is_local);
+    visible.sort_by_key(|c| (c.is_local(), c.details.primary == Some(false), c.details.default_calendar != Some(true)));
     Ok(visible)
 }
 

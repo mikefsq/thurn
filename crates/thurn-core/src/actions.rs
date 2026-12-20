@@ -33,7 +33,7 @@ impl Target {
 
 // Serialize direct commands with the archive worker and account removal. Recheck the
 // attachment under the lock so a settings change cannot redirect an old command.
-fn lock_local(paths: &Paths, local: &LocalMailbox) -> Result<std::fs::File> {
+fn lock_local(paths: &Paths, local: &LocalMailbox) -> Result<crate::store::AccountLock> {
     let lock = crate::store::lock_account(&paths.data_dir, &local.name)?.context("Local Maildir is busy. Try again when indexing finishes.")?;
     anyhow::ensure!(Config::existing(&paths.config_file)?.local.contains(local), "Local Maildir account changed");
     crate::store::local::validate_root(paths, &local.path)?;

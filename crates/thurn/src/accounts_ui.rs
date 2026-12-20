@@ -176,6 +176,17 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
         let (total, unread) = counts.get(&a.name).copied().unwrap_or_default();
         println!("{}", a.label());
         println!("    ID        {}", thurn_core::config::account_id(&a.name));
+        if !a.mail_enabled {
+            println!("    mail      disabled");
+            let provider = if a.icloud_server() { "iCloud " } else { "" };
+            for (label, d) in [("Contacts", &a.dav), ("Calendars", &a.cal)] {
+                if d.as_ref().is_some_and(|d| d.enabled != Some(false)) {
+                    println!("    service   {provider}{label}");
+                }
+            }
+            println!("    auth      {auth}");
+            continue;
+        }
         for id in &a.identities {
             println!("    identity  {}{}", id.address, id.name.as_deref().map(|n| format!("  ({n})")).unwrap_or_default());
         }
@@ -204,7 +215,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     };
     let email = match args.positional.first() {
         Some(e) => e.clone(),
-        None => ask_or("email", "Email address", "")?,
+        None => ask_or("email", if args.has("no-mail") { "Apple Account email address" } else { "Email address" }, "")?,
     };
     let domain = email.rsplit_once('@').map(|(_, d)| d.to_string()).context("not an email address")?;
     let default_name = domain.split('.').next().unwrap_or("mail").to_string();
@@ -212,8 +223,10 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         enable_clamd: false,
         name: ask_or("name", "Account display name", &default_name)?.trim().to_owned(),
         email: email.clone(),
-        display_name: args.get("display-name").or_else(|| interactive().then(|| ask("Your name (optional)", "")).filter(|s| !s.is_empty())),
+        display_name: args.get("display-name").or_else(|| (interactive() && !args.has("no-mail")).then(|| ask("Your name (optional)", "")).filter(|s| !s.is_empty())),
         user: args.get("user"),
+        smtp_user: None,
+        dav_user: args.get("dav-user"),
         password_cmd: args.get("password-cmd"),
         password: args.get("password"),
         imap_host: args.get("imap-host").unwrap_or_default(),
@@ -230,7 +243,7 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         api_token: false,
         jmap_contacts: false,
         jmap_calendars: args.has("jmap-calendars"),
-        mail_disabled: false,
+        mail_disabled: args.has("no-mail"),
         contacts_disabled: false,
         calendars_disabled: false,
         carddav_url: args.get("carddav-url"),
@@ -246,6 +259,24 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
     };
     let protocol = args.get("incoming");
     let method = args.get("auth");
+    if preset == Some(Preset::ICloud) {
+        anyhow::ensure!(method.as_deref().is_none_or(|m| m == "password")
+            && protocol.as_deref().is_none_or(|p| p == "imap") && spec.jmap_url.is_none()
+            && !spec.jmap_calendars && args.get("client-id").is_none() && spec.client_secret.is_none(),
+            "Use IMAP and an Apple app-specific password for iCloud.");
+        spec.preset_services = Some(accounts::PresetServices {
+            contacts: args.has("contacts") || spec.carddav_url.is_some(),
+            calendars: args.has("calendars") || spec.caldav_url.is_some(),
+        });
+        if spec.password.is_none() && spec.password_cmd.is_none() && interactive() {
+            println!("Create an app-specific password under Sign-In and Security at {}", accounts::APPLE_ACCOUNT);
+            spec.password = Some(rpassword::prompt_password("Apple app-specific password: ")?);
+        }
+        anyhow::ensure!(spec.password.is_some() || spec.password_cmd.is_some(), "Supply the Apple app-specific password via --password-cmd or the interactive prompt.");
+    } else {
+        anyhow::ensure!(!spec.mail_disabled && !args.has("contacts") && !args.has("calendars") && spec.dav_user.is_none(),
+            "--no-mail, --contacts, --calendars and --dav-user require --provider icloud");
+    }
     let fastmail = preset == Some(Preset::Fastmail);
     spec.graph_receive = preset == Some(Preset::Microsoft) && protocol.as_deref().is_none_or(|p| p == "graph");
     spec.graph_send = preset == Some(Preset::Microsoft);
@@ -274,7 +305,8 @@ pub fn add(paths: &Paths, args: &Args) -> Result<Config> {
         _ => bail!("--auth must be password, token, or oauth"),
     }
     if let Some(p) = preset {
-        println!("Using {p:?} server settings.");
+        if p == Preset::ICloud { println!("Using iCloud server settings."); }
+        else { println!("Using {p:?} server settings."); }
         let mut id = args.get("client-id").filter(|s| !s.is_empty());
         // Google app passwords cover mail only. OAuth also grants access to enabled DAV services.
         if method.is_none() && p == Preset::Google && id.is_none() && spec.password_cmd.is_none() && spec.password.is_none() && interactive()
@@ -415,8 +447,8 @@ pub fn cli(profile: crate::Profile, rest: &[String]) -> Result<()> {
     let sub = rest.first().map(String::as_str).unwrap_or("list");
     let tail = rest.get(1..).unwrap_or_default();
     let args = match sub {
-        "add" => parse_args(tail, &["email", "name", "display-name", "user", "provider", "client-id", "client-secret",
-            "incoming", "jmap-url", "carddav-url", "caldav-url", "auth", "password", "password-cmd", "imap-host", "smtp-host", "imap-port", "smtp-port", "imap-security", "smtp-security"], &["no-test", "jmap-calendars"], 1)?,
+        "add" => parse_args(tail, &["email", "name", "display-name", "user", "dav-user", "provider", "client-id", "client-secret",
+            "incoming", "jmap-url", "carddav-url", "caldav-url", "auth", "password", "password-cmd", "imap-host", "smtp-host", "imap-port", "smtp-port", "imap-security", "smtp-security"], &["no-test", "jmap-calendars", "contacts", "calendars", "no-mail"], 1)?,
         "add-local" => parse_args(tail, &[], &["create"], 2)?,
         "add-dav" => parse_args(tail, &["password", "password-cmd", "oauth-account"], &[], 4)?,
         "remove" | "rm" => parse_args(tail, &[], &["purge", "force"], 1)?,

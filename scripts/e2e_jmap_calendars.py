@@ -32,6 +32,11 @@ class Server(QuietHandler):
             primary[PRINCIPALS] = "directory"
         accounts = {key: dict(name=key, isPersonal=True, isReadOnly=self.server.readonly, accountCapabilities={cap: {}})
                     for cap, key in primary.items()}
+        if self.server.supported:
+            accounts["directory"]["accountCapabilities"][PRINCIPALS]["currentUserPrincipalId"] = "me"
+            accounts["schedule"]["accountCapabilities"][PRINCIPALS + ":owner"] = dict(accountIdForPrincipal="directory", principalId="me")
+            if self.server.forbid_create:
+                accounts["schedule"]["accountCapabilities"][CAL]["mayCreateCalendar"] = False
         if self.server.shared:
             accounts["team"] = dict(name="Team", isPersonal=False, isReadOnly=False, accountCapabilities={CAL: {}})
         self.reply(dict(capabilities=caps, accounts=accounts, primaryAccounts=primary, username="test",
@@ -64,7 +69,7 @@ class Server(QuietHandler):
             assert self.server.shared and CAL in request["using"]
             result = dict(accountId="team", state="same")
             if method == "Calendar/get":
-                result["list"] = [dict(id="Work", name="Team calendar", isSubscribed=self.server.subscribed, myRights={"mayWriteOwn": True}),
+                result["list"] = [dict(id="Work", name="Team calendar", isSubscribed=self.server.subscribed, isDefault=True, myRights={"mayReadItems": True, "mayWriteOwn": True, "mayDelete": True}),
                                   dict(id="Other", name="Optional", isSubscribed=False, myRights={"mayReadItems": True})]
             elif method == "CalendarEvent/get":
                 assert self.server.subscribed
@@ -81,13 +86,17 @@ class Server(QuietHandler):
         result = dict(accountId="schedule", state=str(s.version))
         if method == "Calendar/get":
             result.update(state=s.books, list=[
-                dict(id=x, name=s.names[x], myRights={"mayShare": True, "mayWriteAll": x != "Home" or not s.home_readonly},
+                dict(id=x, name=s.names[x], isDefault=x == "Work", isSubscribed=x != "Home" or not s.hide_home,
+                     myRights=s.rights.get(x, {"mayReadItems": True, "mayShare": True, "mayDelete": True, "mayWriteAll": x != "Home" or not s.home_readonly}),
                      shareWith=s.shares) for x in args.get("ids", s.names)])
+        elif method == "ParticipantIdentity/get":
+            result["list"] = [dict(id="p", calendarAddress="mailto:test@example.org")]
         elif method == "Calendar/set":
             if "create" in args:
                 s.names["extra"] = args["create"]["calendar"]["name"]
                 result["created"] = {"calendar": {"id": "extra"}}
             else:
+                assert args["ifInState"] == s.books
                 assert args["destroy"] == ["extra"] and args["onDestroyRemoveEvents"] is True
                 del s.names["extra"]
                 result["destroyed"] = ["extra"]
@@ -149,11 +158,14 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
         return out
 
     server.shared = False
+    server.rights = {}
+    server.forbid_create = False
     server.no_directory = False
     server.shares = {"person": {"mayReadItems": True}}
     server.names = {"Work":"Work", "Home":"Home"}
     server.books = "books"
     server.home_readonly = False
+    server.hide_home = False
     server.readonly = True
     server.version = 1
     server.supported = True
@@ -181,6 +193,11 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     server.shared = True
     server.subscribed = False
     assert "2 events in 2 calendars" in run("calendar", "sync", "local")
+    with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+        team = "SELECT id, details, visible FROM calendars WHERE url='jmap-account:team:Work'"
+        team_id, details, _ = db.execute(team).fetchone()
+        assert json.loads(details)["subscribed"] is False and json.loads(details)["owned"] is None
+        db.execute("UPDATE calendars SET visible=0 WHERE id=?", (team_id,))
     server.subscribed = True
     choices = run("calendar", "browse", "local")
     assert "Optional [Team] available" in choices and "Team calendar [Team] subscribed" in choices, choices
@@ -191,14 +208,29 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     run("calendar", "delete-calendar", "Team calendar", success=False)
     server.subscribed = False
     assert "2 events in 2 calendars" in run("calendar", "sync")
+    with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+        cid, details, visible = db.execute(team).fetchone()
+        assert cid == team_id and not visible and not json.loads(details)["subscribed"]
+        assert not db.execute("SELECT 1 FROM events WHERE calendar=?", (cid,)).fetchone()
     server.subscribed = True
     for active in [True, False, True, False]:
         server.shared = active
         expected = "3 events in 3 calendars" if active else "2 events in 2 calendars"
         assert expected in run("calendar", "sync")
+    # A legacy primary URL must migrate in place, carrying its per-device preferences.
+    with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+        cid, details = db.execute("SELECT id, details FROM calendars WHERE url='jmap-account:schedule:Work'").fetchone()
+        meta = json.loads(details)
+        assert meta["principal"] == meta["owner"] == "me" and meta["primary"] and meta["default_calendar"]
+        assert meta["rights"]["create_calendar"] is False  # read-only account
+        db.execute("UPDATE calendars SET url=replace(url,'jmap-account:schedule:', 'jmap-calendar:'),visible=0")
+        db.execute("UPDATE account_state SET key='jmap.calendar.snapshot' WHERE key='jmap.calendar.snapshot:schedule'")
+    run("calendar", "sync")
+    with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+        assert db.execute("SELECT id,visible,sync_enabled FROM calendars WHERE url='jmap-account:schedule:Work'").fetchone() == (cid, 0, 1)
     # Simulate a pre-upgrade cache with the right revision but no usable RRULE.
     database = next(Path(home).rglob("thurn.db"))
-    state_key = "jmap.calendar.snapshot"
+    state_key = "jmap.calendar.snapshot:schedule"
     legacy = json.dumps(["schedule", "books", "1", True])
     original = "SELECT id, calendar, etag, jmap_json FROM events WHERE url='series'"
     with sqlite3.connect(database) as db:
@@ -299,7 +331,7 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     server.readonly = False
     server.home_readonly = True
     with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
-        db.execute("update account_state set value=? where key=?", (json.dumps(["schedule", "books", "3"]), "jmap.calendar.snapshot"))
+        db.execute("update account_state set value=? where key=?", (json.dumps(["schedule", "books", "3"]), "jmap.calendar.snapshot:schedule"))
     server.calls.clear()
     run("calendar", "sync")
     assert "CalendarEvent/query" not in server.calls
@@ -308,9 +340,17 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     server.books = "new books"
     run("calendar", "sync")
     assert "read only" not in run("calendar", "list")
+    with sqlite3.connect(database) as db:
+        assert json.loads(db.execute("SELECT details FROM calendars LIMIT 1").fetchone()[0])["rights"]["create_calendar"] is None
     assert "Alex <alex@example.org> · View Only" in run("calendar", "sharing", "local", "Work")
     server.no_directory = True
     assert "person" in run("calendar", "sharing", "local", "Work")
+    server.shares = {"me": {"mayReadItems": True}}
+    assert "No other grants reported" in run("calendar", "sharing", "local", "Work")
+    server.shares = None
+    server.rights["Work"] = {"mayReadItems": True, "mayShare": False}
+    assert "Sharing list unavailable" in run("calendar", "sharing", "local", "Work")
+    server.rights.clear()
     run("calendar", "add", "Writable series", "2026-10-20 09:00", "--tz", "Europe/Paris",
         "--repeat", "weekly", "--calendar", "Work")
     item = server.events["new"]
@@ -322,7 +362,51 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     run("calendar", "sync")
     run("calendar", "edit", "Writable series", "--title", "Updated series")
     assert item["title"] == "Updated series" and item["example.org:custom"] == {"serverOnly": True}
+    server.rights["Work"] = {"mayReadItems": True, "mayUpdatePrivate": True}
+    server.books += "*"
+    run("calendar", "sync")
+    run("calendar", "edit", "Updated series", "--alert", "15")
+    assert item["alerts"]
+    run("calendar", "edit", "Updated series", "--title", "Not private", success=False)
+    assert item["title"] == "Updated series"
+    run("calendar", "edit", "Updated series", "--alert", "none")
+    server.rights.clear()
+    server.books += "*"
+    run("calendar", "sync")
+    server.calls.clear()
+    server.forbid_create = True
+    run("calendar", "new-calendar", "local", "Not allowed", success=False)
+    server.forbid_create = False
+    run("calendar", "delete-calendar", "Work", success=False)
+    server.rights["Home"] = {"mayReadItems": True, "mayUpdatePrivate": True}
+    run("calendar", "move", "Updated series", "--to", "Home", success=False)
+    # Keep the other membership out of local title matching. An edit
+    # still needs rights there, but removing just Work must succeed.
+    server.hide_home = True
+    server.books += "*"
+    item["calendarIds"]["Home"] = True
+    server.version += 1
+    run("calendar", "sync")
+    assert "each calendar" in run("calendar", "edit", "Updated series", "--title", "No", success=False)
+    assert not any(c.endswith("/set") for c in server.calls)
+    run("calendar", "delete", "Updated series")
+    assert item["calendarIds"] == {"Home": True}
+    server.calls.clear()
+    server.hide_home = False
+    server.books += "*"
+    item["calendarIds"] = {"Work": True}
+    server.rights.clear()
+    server.rights["Work"] = {"mayReadItems": True, "mayWriteOwn": True}
+    item["participants"] = {"p": {"isOwner": True, "calendarAddress": "mailto:other@example.org"}}
+    server.version += 1
+    run("calendar", "sync")
+    run("calendar", "delete", "Updated series", success=False)
+    assert "ParticipantIdentity/get" in server.calls and not any(c.endswith("/set") for c in server.calls)
+    del item["participants"]
+    server.version += 1
+    run("calendar", "sync")
     run("calendar", "move", "Updated series", "--to", "Home")
+    server.rights.clear()
     assert item["calendarIds"] == {"Home": True}
     run("calendar", "delete", "Updated series", "--on", "2026-10-27")
     assert item["recurrenceOverrides"]["2026-10-27T09:00:00"]["excluded"]
@@ -330,7 +414,18 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     assert server.events["successor"]["title"] == "Successor"
     run("calendar", "delete", "Successor")
     run("calendar", "new-calendar", "local", "Another")
+    server.rights["extra"] = {"mayReadItems": True, "mayWriteAll": True, "mayDelete": False}
+    server.calls.clear()
+    run("calendar", "delete-calendar", "Another", success=False)
+    assert "Calendar/set" not in server.calls
+    server.rights.clear()
     run("calendar", "delete-calendar", "Another")
+    server.rights["Home"] = {"mayReadItems": True, "mayWriteOwn": True}
+    item["participants"] = {"p": {"isOwner": True, "calendarAddress": "mailto:test@example.org"}}
+    server.version += 1
+    run("calendar", "sync")
+    server.calls.clear()
     run("calendar", "delete", "Updated series")
+    assert "ParticipantIdentity/get" in server.calls
     assert not server.events
 print("PASS: JMAP calendar setup, recurring events, time zones, writes, stale edits, read-only access, changes and recovery")

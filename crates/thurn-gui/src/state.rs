@@ -11,6 +11,8 @@ pub(super) struct UiState {
     pub(super) collapsed: HashSet<Vec<String>>,
     pub(super) view: Option<(String, String)>,
     pub(super) unified: Option<Unified>,
+    pub(super) vip: Option<i64>,
+    pub(super) flagged: Option<Option<store::FlagColor>>,
     pub(super) threads: bool,
     pub(super) hidden: Vec<String>,
     /// Message text size (1.0 = as the theme has it).
@@ -31,6 +33,7 @@ impl UiState {
     pub(super) fn load(path: &std::path::Path) -> Self {
         let mut s = UiState { threads: true, zoom: 1.0, ..Default::default() };
         s.collapsed.insert(Vec::new());
+        s.collapsed.insert(flagged::key(None));
         let Ok(text) = std::fs::read_to_string(path) else { return s };
         let mut layout_version = 1;
         for line in text.lines() {
@@ -65,6 +68,10 @@ impl UiState {
                 "sidebar_account" => s.account_order.push(v.to_owned()),
                 "unified.expanded" if v == "true" => { s.collapsed.remove(&Vec::new()); }
                 "unified.view" => s.unified = Unified::child(v),
+                "flagged.expanded" if v == "true" => { s.collapsed.remove(&flagged::key(None)); }
+                "flagged.view" if v == "all" => s.flagged = Some(None),
+                "flagged.view" => s.flagged = store::FlagColor::named(v).map(Some),
+                "vip.view" => s.vip = v.parse().ok(),
                 "unified.exclude" => { s.excluded_accounts.insert(v.to_owned()); }
                 "compose.headers" => s.compose_headers = v.split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
                 "columns" => s.extra = v.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect(),
@@ -117,6 +124,13 @@ impl UiState {
         if !self.collapsed.contains(&Vec::new()) {
             t.push_str("unified.expanded = true\n");
         }
+        if !self.collapsed.contains(&flagged::key(None)) {
+            t.push_str("flagged.expanded = true\n");
+        }
+        if let Some(color) = self.flagged {
+            t.push_str(&format!("flagged.view = {}\n", color.map_or("all", store::FlagColor::name)));
+        }
+        if let Some(id) = self.vip { t.push_str(&format!("vip.view = {id}\n")); }
         if let Some(u) = self.unified {
             t.push_str(&format!("unified.view = {}\n", u.role));
         }
@@ -181,6 +195,7 @@ pub(super) fn desktop_layout_round_trips_independently_of_reader_zoom() -> std::
     let mut state = UiState::load(&path);
     assert_eq!(state.interface_points, None);
     state.account_order = vec!["Personal".into(), "Work, Studio".into()];
+    state.vip = Some(17);
     state.interface_points = Some(14);
     state.zoom = 1.25;
     state.layout.pane = layout::Pane::Right;
@@ -193,6 +208,7 @@ pub(super) fn desktop_layout_round_trips_independently_of_reader_zoom() -> std::
     let saved = UiState::load(&path);
     std::fs::remove_file(path)?;
     assert_eq!(saved.account_order, state.account_order);
+    assert_eq!(saved.vip, Some(17));
     assert_eq!(saved.interface_points, Some(14));
     assert_eq!(saved.zoom, 1.25);
     assert_eq!(saved.layout.pane, layout::Pane::Right);
@@ -257,6 +273,10 @@ impl Gui {
             st.view = Some((f.account.clone(), f.name.clone()));
         } else if let View::Unified(u) = self.view.get() && u != INBOX {
             st.unified = Some(u);
+        } else if let View::Vip(id) = self.view.get() {
+            st.vip = Some(id);
+        } else if let View::Flagged(color) = self.view.get() {
+            st.flagged = Some(color);
         }
         st.save(&self.state_path);
     }

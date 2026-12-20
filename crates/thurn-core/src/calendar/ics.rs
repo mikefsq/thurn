@@ -25,10 +25,12 @@ impl ImportPlan {
     pub async fn apply(self, cfg: &Config, paths: &Paths) -> Result<usize> {
         let cal = &self.calendar;
         let store = Store::open_reader(paths)?;
-        anyhow::ensure!(visible_calendars(&store, cfg)?.iter().any(|c| c.id == cal.id && !c.readonly &&
-            c.account == cal.account && c.url == cal.url), "Calendar changed. Review the import again.");
+        let current = visible_calendars(&store, cfg)?.into_iter().find(|c| c.id == cal.id &&
+            c.account == cal.account && c.url == cal.url).context("Calendar changed. Review the import again.")?;
+        anyhow::ensure!((self.new_count() == 0 || current.can_add()) && (self.replacements.is_empty() || current.can_edit()),
+            "Calendar permissions changed. Review the import again.");
         drop(store);
-        import_root(cfg, paths, cal, self.root, Some(&self.expected)).await
+        import_root(cfg, paths, &current, self.root, Some(&self.expected)).await
     }
 }
 
@@ -41,7 +43,7 @@ pub(crate) fn check_import(expected: Option<&ImportVersions>, uid: &str, old: Op
 }
 
 pub fn review_import(store: &Store, cal: &Calendar, mut root: Component) -> Result<ImportPlan> {
-    anyhow::ensure!(!cal.readonly && root.name == "VCALENDAR", "Choose a writable calendar and an iCalendar file.");
+    anyhow::ensure!((cal.can_edit() || cal.can_add()) && root.name == "VCALENDAR", "Choose a writable calendar and an iCalendar file.");
     let mut groups = std::collections::BTreeMap::<String, Vec<Component>>::new();
     let mut keep = Vec::new();
     for mut item in root.children.drain(..) {
@@ -73,7 +75,11 @@ pub fn review_import(store: &Store, cal: &Calendar, mut root: Component) -> Resu
             store.calendar_matches(cal.id, &Lookup::Uid(&uid))?
         };
         let mut instances = std::collections::HashSet::new();
-        let reason = if task && !cal.is_local() {
+        let reason = if found.is_empty() && !cal.can_add() {
+            Some("cannot add items")
+        } else if !found.is_empty() && !cal.can_edit() {
+            Some("cannot replace items")
+        } else if task && !cal.is_local() {
             Some("tasks import locally only")
         } else if items.iter().any(|e| e.name != items[0].name || !instances.insert(e.get("RECURRENCE-ID").map(|p| p.value.as_str())))
             || found.len() > 1 || found.first().is_some_and(|o| o.ical.children_named(&items[0].name).next().is_none()) {
@@ -111,7 +117,7 @@ pub async fn import_ics(cfg: &Config, paths: &Paths, cal: &Calendar, text: &str)
 }
 
 async fn import_root(cfg: &Config, paths: &Paths, cal: &Calendar, mut root: Component, expected: Option<&ImportVersions>) -> Result<usize> {
-    if cal.readonly {
+    if !cal.can_add() && !cal.can_edit() {
         bail!("{} is read only", cal.name);
     }
     let acct = cfg.pim_account(&cal.account)?;
@@ -129,6 +135,7 @@ async fn import_root(cfg: &Config, paths: &Paths, cal: &Calendar, mut root: Comp
             anyhow::ensure!(existing.next().is_none(), "Multiple events share this UID in the selected calendar");
             anyhow::ensure!(!(crate::graph_calendar::is_graph(cal) && crate::graph_calendar::exchange_meeting(o)),
                 "This meeting is already managed by Microsoft 365");
+            anyhow::ensure!(cal.can_edit(), "Cannot replace items in {}", cal.name);
             put_back(&acct, paths, cal, o, one).await?;
         } else {
             backend::insert(&acct, paths, cal, one, &uid).await?;
