@@ -261,7 +261,7 @@ impl Client {
             }
             let resp = req.send().await.with_context(|| format!("{method} {url}"))?;
             let status = resp.status();
-            if method != Method::DELETE && method != Method::POST && status.is_redirection()
+            if method != Method::DELETE && method != Method::POST && method.as_str() != "MOVE" && status.is_redirection()
                 && let Some(loc) = resp.headers().get("location").and_then(|l| l.to_str().ok())
             {
                 url = url.join(loc)?;
@@ -456,7 +456,7 @@ impl Client {
         let mut d = Delta { complete: true, ..Default::default() };
         let mut listed_self = false;
         for x in rs {
-            let u = at.join(&x.href)?;
+            let u = member_url(at,&x.href)?;
             self.authorize(&u)?;
             anyhow::ensure!(seen.insert(u.clone()), "Duplicate DAV listing record for {u}");
             anyhow::ensure!(x.status.is_none_or(|s| (200..300).contains(&s)), "DAV listing failed for {u}");
@@ -481,7 +481,7 @@ impl Client {
         let mut seen = std::collections::HashSet::new();
         let mut d = Delta { token: tok, complete, ..Default::default() };
         for x in rs {
-            let u = r.url.join(&x.href)?;
+            let u = member_url(&r.url,&x.href)?;
             self.authorize(&u)?;
             anyhow::ensure!(seen.insert(u.clone()), "Duplicate DAV sync record for {u}");
             if let Some((prop, status)) = x.failed_props.iter().find(|(_, status)| **status != 404) {
@@ -554,6 +554,20 @@ impl Client {
         }
         check(&reply)?;
         Ok(reply.etag)
+    }
+
+    /// Move one version within a DAV origin. Never replace an existing
+    /// resource or follow a redirect for either side of the operation.
+    pub async fn move_resource(&self, source:&str, destination:&str, etag:&str) -> Result<()> {
+        let from = self.url(source)?;
+        let to = self.url(destination)?;
+        anyhow::ensure!(from.origin()==to.origin() && from!=to && !etag.is_empty() && etag!="*", "Invalid DAV move");
+        let reply=self.send("MOVE", from, None, None,
+            &[("Destination",to.to_string()),("Overwrite","F".into()),("If-Match",etag.into())]).await?;
+        anyhow::ensure!(reply.status!=StatusCode::PRECONDITION_FAILED,"Source changed or destination already exists");
+        check(&reply)?;
+        anyhow::ensure!(reply.status==StatusCode::CREATED,"Unconfirmed DAV move");
+        Ok(())
     }
 
     /// A fresh URL for a new object in `collection`.
@@ -715,6 +729,16 @@ fn report_fallback(status: StatusCode) -> bool {
     }
 }
 
+/// Resolve relative member names against the collection, including when
+/// the server omitted the final slash. Absolute hrefs retain their origin.
+fn member_url(collection:&Url,href:&str)->Result<Url>{
+    let mut base=collection.clone();
+    if !base.path().ends_with('/') {
+        base.path_segments_mut().map_err(|_|anyhow::anyhow!("Invalid collection URL"))?.push("");
+    }
+    Ok(base.join(href)?)
+}
+
 fn same_resource(a: &Url, b: &Url) -> bool {
     a.origin() == b.origin() && a.path().trim_end_matches('/') == b.path().trim_end_matches('/') && a.query() == b.query()
 }
@@ -772,6 +796,19 @@ mod tests {
         check_property_update(&reply, &properties).unwrap();
         reply.body.clear();
         assert!(check_property_update(&reply, &properties).is_err());
+    }
+
+    #[test]
+    fn task_report_handles_collection_and_escaped_relative_members() {
+        let origin="https://p42-caldav.icloud.com/123/calendars/My%20Tasks";
+        let c=Client::new(origin,Auth::Bearer("fixture".into())).unwrap();
+        let body=format!("<multistatus xmlns='DAV:'><response><href>{origin}/</href><status>HTTP/1.1 200 OK</status></response><response><href>one%20two.ics</href><propstat><prop><getetag>v1</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>{origin}/gone.ics</href><status>HTTP/1.1 404 Gone</status></response><sync-token>next</sync-token></multistatus>");
+        let mut reply=Reply{etag:None,status:StatusCode::MULTI_STATUS,url:origin.parse().unwrap(),body};
+        let delta=c.sync_report(&reply,false).unwrap();
+        assert_eq!(delta.changed,[(format!("{origin}/one%20two.ics"),"v1".into())]);
+        assert_eq!(delta.gone,[format!("{origin}/gone.ics")]);
+        reply.body=reply.body.replace("p42-caldav.icloud.com","p42-caldav.icloud.com.invalid");
+        assert!(c.sync_report(&reply,false).is_err());
     }
 
     #[test]

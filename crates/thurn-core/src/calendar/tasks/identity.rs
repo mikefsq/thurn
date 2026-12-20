@@ -10,6 +10,8 @@ pub struct TaskListId {
 }
 
 impl TaskListId {
+    pub(crate) fn scoped_key(self,key:Uuid)->Uuid{ Uuid::new_v5(&self.scope,key.as_bytes()) }
+
     pub fn new(account: &str, service: &str, remote_account: &str, list: &str) -> Self {
         let account = crate::config::account_id(account);
         let service = Uuid::new_v5(&account, service.as_bytes());
@@ -42,6 +44,14 @@ impl TaskBinding {
             id = Uuid::new_v5(&id, r.value.as_bytes());
         }
         Self { id, list, provider_id: url.into(), uid, recurrence_id }
+    }
+
+    pub(super) fn in_object(list: TaskListId, o: &Object, t: &Component) -> Self {
+        let mut binding = Self::from_component(list, &o.url, t);
+        if let Some((uid, id)) = &o.task_key && *uid == binding.uid && binding.recurrence_id.is_none() {
+            binding.id = *id;
+        }
+        binding
     }
 
     /// Only for a confirmed move. A cross-account transfer is a new task.

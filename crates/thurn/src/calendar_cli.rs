@@ -27,13 +27,13 @@ fn task_fields(opts:&crate::accounts_ui::Args, store:&Store, cal:&Calendar) -> R
         if key == "-" { return Ok(None); }
         let lists = std::slice::from_ref(cal);
         let mut found = calendar::tasks(lists,&calendar::lookup(store,lists,calendar::Lookup::Tasks)?).into_iter()
-            .filter(|t| t.binding.uid == key || t.summary.eq_ignore_ascii_case(&key));
+            .filter(|t| t.binding.uid == key || t.summary.eq_ignore_ascii_case(&key) || (t.binding.provider_id.starts_with("pending:") && t.summary.strip_prefix("[pending create] ").is_some_and(|s|s.eq_ignore_ascii_case(&key))));
         let first = found.next().context("No such parent in this list")?;
         anyhow::ensure!(found.next().is_none(),"Ambiguous parent. Specify its UID.");
         Ok(Some(first.binding))
     }).transpose()?;
     Ok(calendar::TaskEdit {
-        title:opts.get("title"), notes:opts.get("notes"), parent,
+        title:opts.get("title"), repeat:opts.get("repeat"), notes:opts.get("notes"), parent,
         categories:opts.get("categories").map(|s| if s=="-"{vec![]}else{s.split(',').map(str::to_owned).collect()}),
         reminder:opts.get("reminder").map(|s| if s=="-"{Ok(None)}else{s.parse().map(Some)}).transpose()?,
         priority:opts.get("priority").map(|s| s.parse()).transpose()?,
@@ -94,10 +94,11 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
         Some("join") => parse(&["email"], &[], 2, 2)?,
         Some("leave") => parse(&[], &["confirm"], 2, 2)?,
         Some("show") => parse(&["calendar"], &[], 1, 1)?,
-        Some("task-queue") => parse(&["discard","show"],&[],0,0)?,
-        Some("tasks") => parse(&["calendar"], &["all"], 0, 0)?,
-        Some("task-add" | "task-edit") => parse(&["calendar", "due","start","planned","notes","parent","order","priority","title","categories","reminder"], &["offline"], 1, 1)?,
-        Some("task-move") => parse(&["calendar","to"],&[],1,1)?,
+        Some("task-hierarchy") => parse(&[],&["enable","disable"],1,1)?,
+        Some("task-queue") => parse(&["discard","show","undo"],&["history"],0,0)?,
+        Some("tasks") => parse(&["calendar"], &["all","ids"], 0, 0)?,
+        Some("task-add" | "task-edit") => parse(&["calendar", "due","start","planned","notes","parent","order","priority","title","categories","reminder","repeat"], &["offline"], 1, 1)?,
+        Some("task-move") => parse(&["calendar","to"],&["offline"],1,1)?,
         Some("task-delete") => parse(&["calendar"],&["offline"],1,1)?,
         Some("task-done") => parse(&["calendar"], &["undo","offline"], 1, 1)?,
         Some("import") => parse(&["calendar"], &[], 1, 1)?,
@@ -259,11 +260,31 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             crate::terminal::export(&record.ical.to_string());
             Ok(())
         }
+        Some("task-hierarchy")=>{
+            anyhow::ensure!(opts.has("enable")!=opts.has("disable"),"Select --enable or --disable");
+            let list=pick(cfg,paths,Some(&p[0]))?;
+            block_on(calendar::set_task_hierarchy(&cfg.pim_account(&list.account)?,paths,&list,opts.has("enable")))
+        }
         Some("task-queue") => {
             let store=Store::open(paths)?;
+            anyhow::ensure!(["discard","show","undo","history"].iter().filter(|k|opts.has(k)||opts.get(k).is_some()).count()<=1,"Choose one queue action");
             if let Some(id)=opts.get("discard") { return store.discard_task_operation(&id); }
+            if let Some(id)=opts.get("undo"){
+                let h=store.task_history()?.into_iter().find(|h|h.id==id).context("No matching confirmed change")?;
+                return block_on(calendar::undo_task_change(&cfg.pim_account(&h.account)?,paths,&id));
+            }
+            if opts.has("history"){
+                for h in store.task_history()?{
+                    println!("{}  {}  {}  {}",h.id,cfg.account_label(&h.account),h.action(),h.summary());
+                }
+                return Ok(())
+            }
             let ops=store.task_operations(None)?;
             if let Some(id)=opts.get("show"){
+                if let Some(h)=store.task_history()?.into_iter().find(|h|h.id==id){
+                    println!("{}",h.original.as_deref().or(h.confirmed.as_deref()).unwrap_or_default());
+                    return Ok(())
+                }
                 let op=ops.iter().find(|op|op.id==id).context("Unknown task operation")?;
                 println!("{}",op.draft.as_ref().or(op.original.as_ref()).unwrap());
             }else{
@@ -285,7 +306,9 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                     Some(d) => format!(" (due {})", d.strftime("%a %Y-%m-%d")),
                     None => String::new(),
                 };
-                println!("{}[{}] {}{due} [{list}]", "  ".repeat(t.depth.min(32)), if t.cancelled { "cancelled" } else if t.done { "x" } else { " " }, t.summary);
+                let id=if opts.has("ids"){format!("{} ",t.binding.id)}else{String::new()};
+                let repeat=t.repeat_rule.as_deref().map(|s|format!(" (repeats {s})")).unwrap_or_default();
+                println!("{id}{}[{}] {}{due}{repeat} [{list}]", "  ".repeat(t.depth.min(32)), if t.cancelled { "cancelled" } else if t.done { "x" } else { " " }, t.summary);
             }
             Ok(())
         }
@@ -312,13 +335,13 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                 cals = vec![crate::select::one_calendar(cfg, cals, &name)?];
             }
             let objs = calendar::lookup(&store, &cals, calendar::Lookup::Tasks)?;
-            let mut matches = calendar::tasks(&cals, &objs).into_iter().filter(|t| t.summary.eq_ignore_ascii_case(title) || &t.binding.uid == title);
+            let mut matches = calendar::tasks(&cals, &objs).into_iter().filter(|t| t.summary.eq_ignore_ascii_case(title) || &t.binding.uid == title || t.binding.id.to_string()==*title);
             let t = matches.next().ok_or_else(|| anyhow!("no task called {title:?}"))?;
             anyhow::ensure!(matches.next().is_none(), "Multiple tasks called {title:?}. Use --calendar ACCOUNT/NAME or select the task in Calendar.");
             let cal = cals.iter().find(|c| c.id == t.calendar).ok_or_else(|| anyhow!("its list is gone; sync"))?;
             if command==Some("task-move"){
                 let dest=pick(cfg,paths,Some(&opts.get("to").context("Choose --to LIST")?))?;
-                return calendar::move_local_tasks(paths,cal,&dest,&t);
+                return block_on(calendar::move_tasks(&cfg.pim_account(&cal.account)?,paths,cal,&dest,&t,opts.has("offline")));
             }
             let account = cfg.pim_account(&cal.account)?;
             let edit=(command==Some("task-edit")).then(||task_fields(&opts,&store,cal)).transpose()?;

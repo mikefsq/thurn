@@ -66,7 +66,8 @@ class Server(QuietHandler):
             result = dict(accountId="todo", state=str(self.server.task_version))
             if method == "TaskList/get":
                 result["list"] = [dict(id="one", name="Inbox", isDefault=True,
-                                       myRights=dict(mayReadItems=True, mayWrite=True))]
+                                       myRights=dict(mayReadItems=True, mayWrite=True)),
+                                  dict(id="two", name="Deferred", myRights=dict(mayReadItems=True, mayWrite=True))]
             elif method == "Task/get":
                 result["list"] = [self.server.todo] if "a" in args["ids"] else []
             elif method == "Task/query":
@@ -76,8 +77,10 @@ class Server(QuietHandler):
                               created=[], updated=["a"], destroyed=[])
             elif method == "Task/set":
                 assert args["ifInState"] == result["state"]
-                assert args["update"] == {"a": {"progress": "completed"}}
-                self.server.todo["progress"] = "completed"
+                update = args["update"]["a"]
+                assert update in ({"progress": "completed"}, {"taskListIds": {"two": True}},
+                                  {"taskListIds": {"one": True}}, {"title": "Local title"})
+                self.server.todo.update(update)
                 self.server.task_version += 1
                 result.update(updated={"a": None}, newState=str(self.server.task_version))
             else:
@@ -569,4 +572,17 @@ with tempfile.TemporaryDirectory() as home, serve(Server, threaded=False) as ser
     assert "Task/changes" in server.calls and all(m.startswith("Task") for m in server.calls), server.calls
     assert "[x] Tasks alone" in run("calendar", "tasks", "--all")
     print("PASS JMAP task-only sync with mail and event calendars disabled")
+    before = run("calendar", "tasks", "--all", "--ids").split()[0]
+    run("calendar", "task-move", "Tasks alone", "--to", "Deferred")
+    assert before in run("calendar", "tasks", "--all", "--ids", "--calendar", "Deferred")
+    op = run("calendar", "task-queue", "--history").split()[0]
+    run("calendar", "task-queue", "--undo", op)
+    assert before in run("calendar", "tasks", "--all", "--ids", "--calendar", "Inbox")
+    run("calendar", "task-edit", "Tasks alone", "--offline", "--title", "Local title")
+    server.todo["description"] = "External notes"
+    server.task_version += 1
+    run("calendar", "sync")
+    assert server.todo["description"] == "External notes" and server.todo["title"] == "Local title"
+    assert server.todo["example.org:extra"] == 42
+    print("PASS JMAP stable moves, reversal and disjoint offline merge")
 print("PASS: JMAP calendar setup, recurring events, time zones, writes, stale edits, read-only access, changes and recovery")

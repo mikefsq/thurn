@@ -36,7 +36,7 @@ fn edit_writes_back() {
     apply(ev, &e, true, None).unwrap();
     assert!(ev.children.iter().any(|a| a.name == "VALARM" && a.text("TRIGGER") == "-PT10M"));
     assert_eq!((ev.text("TRANSP").as_str(), ev.text("CLASS").as_str(), ev.text("URL").as_str()), ("TRANSPARENT", "PRIVATE", "https://example.org/m"));
-    let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: { let mut r = Component::new("VCALENDAR"); r.children.push(ev.clone()); r } };
+    let o = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: { let mut r = Component::new("VCALENDAR"); r.children.push(ev.clone()); r } };
     let occ = occurrences(std::slice::from_ref(&o), day(2026, 12, 2), day(2026, 12, 3));
     assert_eq!(occ[0].alert, Some(10));
     assert_eq!(occ[0].start - occ[0].alerts[0], SignedDuration::from_mins(10));

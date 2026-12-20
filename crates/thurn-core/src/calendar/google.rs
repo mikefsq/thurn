@@ -77,6 +77,11 @@ impl Api {
         }
         let res = req.send().await.map_err(|e| e.without_url())?;
         if !res.status().is_success() {
+            if res.status().as_u16()==429 && self.base!=API {
+                let min=res.headers().get("retry-after").and_then(|h|h.to_str().ok()).and_then(|s|s.parse::<u32>().ok())
+                    .map_or_else(||crate::sync::retry::retry_after(res.headers(),0).as_secs() as i64,i64::from);
+                return Err(anyhow::Error::msg(res.status()).context(tasks::queue::RetryTask(min)))
+            }
             let service=if self.base==API {"Calendar"}else{"Tasks"};
             return Err(anyhow::Error::msg(res.status()).context(format!("Google {service} returned {}. Check access and refresh.",res.status())));
         }

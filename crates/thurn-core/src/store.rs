@@ -1076,6 +1076,8 @@ impl Store {
             self.db.execute("DELETE FROM applied WHERE file IN (SELECT file FROM invite_sources WHERE account=?1)", [account])?;
             self.db.execute("DELETE FROM invite_sources WHERE account=?1", [account])?;
             self.db.execute("DELETE FROM calendar_log WHERE account=?1", [account])?;
+            self.db.execute("DELETE FROM task_history WHERE account=?1", [account])?;
+            self.db.execute("DELETE FROM task_bindings WHERE account=?1", [account])?;
             self.drop_books(account, &[])?;
             self.drop_calendars(account, &[])?;
             // Foreign keys remove messages, checks, attachments, pending work and

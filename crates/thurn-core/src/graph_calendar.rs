@@ -181,7 +181,7 @@ const DAYS: [(&str, &str); 7] = [("monday", "MO"), ("tuesday", "TU"), ("wednesda
 const INDEX: [(&str, i32); 5] = [("first", 1), ("second", 2), ("third", 3), ("fourth", 4), ("last", -1)];
 
 /// A Graph recurrence as an RRULE value.
-fn rrule_of(r: &Value) -> Option<String> {
+pub(crate) fn rrule_of(r: &Value) -> Option<String> {
     let p = &r["pattern"];
     let range = &r["range"];
     let interval = p["interval"].as_i64().unwrap_or(1).max(1);
@@ -218,7 +218,7 @@ fn rrule_of(r: &Value) -> Option<String> {
 }
 
 /// An RRULE (the simple kinds) as a Graph recurrence, starting on `start`.
-fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
+pub(crate) fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
     let mut freq = "";
     let (mut interval, mut count, mut until, mut byday, mut bymonthday, mut bymonth) = (1i64, None, None, vec![], None, None);
     let fields = thurn_dav::ical::RRule::parse(rrule)?;
@@ -575,7 +575,7 @@ fn project(e: &Value, view: &[Value], lo: Timestamp, hi: Timestamp) -> (Componen
         let mut m = master.clone();
         let mine: Vec<&Value> = view.iter().filter(|x| s(x, "seriesMasterId") == series_id).collect();
         // Missing expected slots represent cancelled occurrences.
-        let obj = Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: { let mut r = root.clone(); r.children.push(master.clone()); r } };
+        let obj = Object { task_key: None, graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: { let mut r = root.clone(); r.children.push(master.clone()); r } };
         let offset = all_day_offset(&mine);
         for x in &mine {
             if let Some(key) = slot(e, x, offset) {
@@ -1011,7 +1011,7 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
     let g = graph(acct, paths).await?;
     let ev = root.master(None).context("no event")?;
     let occ = calendar::occurrences(
-        &[Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() }],
+        &[Object { task_key: None, graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() }],
         Tz::UTC.now() - SignedDuration::from_hours(24 * 366 * 30),
         Tz::UTC.now() + SignedDuration::from_hours(24 * 366 * 30),
     )
@@ -1139,7 +1139,7 @@ mod tests {
 
     #[test]
     fn exchange_conditions_require_one_real_tag_and_explicit_overwrite() {
-        let mut o = Object { graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: String::new(), ical: Component::new("VCALENDAR") };
+        let mut o = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: String::new(), ical: Component::new("VCALENDAR") };
         o.graph.change_key = "not-an-etag".into();
         for tag in ["", "changeKey", "*", "\"one\", \"two\"", "\"broken\n\""] {
             o.etag = tag.into();
@@ -1228,7 +1228,7 @@ mod tests {
             if !has_structured { e["onlineMeeting"] = Value::Null; }
             let now = Timestamp::now();
             let root = series_root(&e, &[], now, now);
-            let o = Object { graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root.to_string()).unwrap() };
+            let o = Object { task_key: None, graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root.to_string()).unwrap() };
             let lo = Tz::UTC.display("2026-12-10T00:00:00Z".parse().unwrap());
             let occ = calendar::occurrences(&[o],lo,lo+SignedDuration::from_hours(24)).pop().unwrap();
             assert!(occ.description.contains("2468"));
@@ -1261,7 +1261,7 @@ mod tests {
         let lo = "2026-12-10T00:00:00Z".parse::<Timestamp>().unwrap();
         let root = series_root(&e, &[], lo, lo + SignedDuration::from_hours(24)).to_string();
         assert!(!root.contains("NEVER_CACHE_THIS"));
-        let obj = Object { graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root).unwrap() };
+        let obj = Object { task_key: None, graph: Default::default(), id:1, calendar:1, url:String::new(), etag:String::new(), ical:thurn_dav::ical::parse(&root).unwrap() };
         let start = Tz::UTC.display(lo);
         let occ = calendar::occurrences(&[obj], start, start + SignedDuration::from_hours(24)).pop().unwrap();
         assert_eq!(occ.exchange_event_id, "event/123");
@@ -1327,7 +1327,7 @@ mod tests {
         let st = m.get("DTSTART").unwrap();
         assert_eq!((st.value.as_str(), Component::param(st, "TZID")), ("20260203T130000", Some("America/New_York")));
         assert!(m.get("EXDATE").is_none(), "no occurrence is missing: {root}");
-        let obj = Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root };
+        let obj = Object { task_key: None, graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root };
         let got: Vec<String> = calendar::occurrences(std::slice::from_ref(&obj), Tz::UTC.display(lo), Tz::UTC.display(hi))
             .iter()
             .map(|o| o.start.instant.strftime("%m-%d %H").to_string())
@@ -1386,7 +1386,7 @@ mod tests {
                 assert_eq!(ex.get("RECURRENCE-ID").unwrap().value, "20260317", "{iana}: {root}");
                 if view.len() > 1 {
                     assert!(m.get("EXDATE").is_none(), "{iana}: no Tuesday is missing: {root}");
-                    let obj = Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
+                    let obj = Object { task_key: None, graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
                     let got: Vec<String> = calendar::occurrences(std::slice::from_ref(&obj), Tz::UTC.display(lo), Tz::UTC.display(hi))
                         .iter()
                         .map(|o| o.start.date().to_string())

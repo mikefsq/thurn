@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn says_what_changed() {
         let cfg: Config = toml::from_str("").unwrap();
-        let stored = Object { graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(), ical: calendar::parse_ical(OLD).unwrap() };
+        let stored = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(), ical: calendar::parse_ical(OLD).unwrap() };
         let new = OLD.replace("SEQUENCE:0", "SEQUENCE:1").replace("T100000Z", "T120000Z").replace("T110000Z", "T130000Z").replace("Room 1", "Room 2").replace("VERSION:2.0", "METHOD:REQUEST\r\nVERSION:2.0");
         let inv = invite::parse(&new).unwrap();
         let c = changes(Some(&stored), &inv, &cfg);

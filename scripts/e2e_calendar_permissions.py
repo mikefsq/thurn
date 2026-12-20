@@ -21,9 +21,17 @@ class Graph(QuietHandler):
         if path == "/v1.0/me/todo/lists":
             rows = [dict(id="work", displayName="Errands", isOwner=True, wellknownListName="none")]
             rows.extend(self.server.extra_lists)
+        elif path == "/v1.0/me/todo/lists/extra/tasks":
+            assert "$expand=extensions" in self.path
+            if self.server.refused:
+                return self.send(403)
+            rows = [dict(id=t["id"], extensions=t.get("extensions", [])) for t in self.server.extra_tasks if "@removed" not in t]
+        elif path == "/v1.0/me/todo/lists/extra/tasks/child":
+            return self.reply(self.server.extra_tasks[-1])
         elif path == "/v1.0/me/todo/lists/extra/tasks/delta":
             link = f"http://127.0.0.1:{self.server.server_port}{path}?cursor=2"
-            return self.reply({"value": self.server.extra_tasks, "@odata.deltaLink": link})
+            tasks = [] if self.server.quiet and "cursor" in self.path else self.server.extra_tasks
+            return self.reply({"value": tasks, "@odata.deltaLink": link})
         elif path.startswith("/v1.0/me/todo/lists/work/tasks/delta"):
             link = f"http://127.0.0.1:{self.server.server_port}/v1.0/me/todo/lists/work/tasks/delta"
             if self.server.expire and "cursor" in self.path:
@@ -56,13 +64,15 @@ class Graph(QuietHandler):
         else:
             assert self.path == "/v1.0/me/todo/lists/extra/tasks"
             self.server.creates += 1
+            if self.server.refused:
+                return self.send(403)
             if self.server.interrupt:
                 if self.server.accept:
                     self.server.extra_tasks.append({**fields, "id": "third", "@odata.etag": "v1"})
                 self.server.interrupt.set()
                 self.server.release.wait(15)
                 return
-            item = {**fields, "id": "second", "@odata.etag": "v1"}
+            item = {**fields, "id": "child" if fields.get("extensions") else "second", "@odata.etag": "v1"}
             self.server.extra_tasks.append(item)
         self.send(201, item)
 
@@ -82,8 +92,12 @@ class Graph(QuietHandler):
         if self.path == "/v1.0/me/todo/lists/extra":
             self.server.extra_lists[0].update(fields)
             return self.reply(self.server.extra_lists[0])
+        if self.path.endswith("/child/extensions/Microsoft.OutlookServices.OpenTypeExtension.dev.thurn.task.v1"):
+            assert self.headers["If-Match"] == self.server.extra_tasks[-1]["@odata.etag"]
+            self.server.extra_tasks[-1]["extensions"] = [fields]
+            return self.reply(fields)
         if self.path == "/v1.0/me/todo/lists/extra/tasks/second":
-            assert fields == {"title": "Proofread"}
+            assert fields == {"title": "Proofread"} or fields.keys() == {"recurrence"}
             item = self.server.extra_tasks[0]
         else:
             assert self.path == "/v1.0/me/todo/lists/work/tasks/first"
@@ -123,7 +137,8 @@ provider = "microsoft"
     server.broken = server.expire = False
     server.tasks = [{"id": "first", "title": "Milk", "status": "notStarted", "@odata.etag": "v1",
                      "checklistItems": [{"displayName": "Oat"}]}]
-    server.creates, server.interrupt = 0, None
+    server.creates, server.interrupt, server.quiet = 0, None, False
+    server.refused = False
     server.extra_lists, server.extra_tasks = [], []
     server.calls = []
     server.forbidden = False
@@ -170,7 +185,13 @@ provider = "microsoft"
     calendar("new-task-list", "o365", "Later")
     calendar("rename-calendar", "Later", "Projects")
     assert "Projects" in calendar("list") and "Later" not in calendar("list")
-    calendar("task-add", "Draft", "--calendar", "Projects")
+    calendar("task-add", "Draft", "--calendar", "Projects", "--due", "2027-03-09", "--repeat", "weekly")
+    assert "FREQ=WEEKLY" in calendar("tasks")
+    assert run(home, "calendar", "task-done", "Draft", cli=binary, env=env)[0] != 0
+    calendar("task-edit", "Draft", "--repeat", "monthly")
+    assert "FREQ=MONTHLY" in calendar("tasks")
+    calendar("task-edit", "Draft", "--repeat", "none")
+    assert "FREQ=" not in calendar("tasks")
     calendar("task-edit", "Draft", "--title", "Proofread")
     assert "Proofread" in calendar("tasks")
     calendar("task-delete", "Proofread")
@@ -203,6 +224,48 @@ provider = "microsoft"
         calendar("task-queue", "--discard", op)
         assert calendar("tasks").count("Interrupted") == int(accepted)
     print("PASS interrupted task creates before and after acceptance, no duplicate POST on restart")
+    server.refused = True
+    code, _ = run(home, "calendar", "task-hierarchy", "Projects", "--enable", cli=binary, env=env)
+    assert code != 0
+    calendar("sync")
+    assert "Interrupted" in calendar("tasks")
+    server.refused = False
+    calendar("task-hierarchy", "Projects", "--enable")
+    calendar("task-add", "Child", "--calendar", "Projects", "--parent", "Interrupted", "--order", "-2")
+    out = calendar("tasks", "--ids")
+    assert "  [ ] Child" in out, out
+    stable = next(line.split()[0] for line in out.splitlines() if "Child" in line)
+    server.quiet = True
+    calendar("task-edit", "Child", "--order", "1")
+    ext = server.extra_tasks[-1]["extensions"][0]
+    assert ext["sortOrder"] == "1" and ext["parentKey"], ext
+    # A second client changes only the extension, without advancing the delta feed.
+    ext["parentKey"] = ""
+    calendar("sync")
+    assert "  [ ] Child" not in calendar("tasks")
+    server.quiet = False
+    server.extra_tasks[-1]["id"] = "after-move"
+    server.extra_tasks.append({"id": "child", "@removed": {}})
+    calendar("sync")
+    assert stable in calendar("tasks", "--ids")
+    calendar("task-hierarchy", "Projects", "--disable")
+    assert "[ ] Child" in calendar("tasks")
+    print("PASS Graph extension-only changes, stable identity after provider ID change and flat fallback")
+    server.extra_lists[0].update(isOwner=False, isShared=True)
+    calendar("sync")
+    assert run(home, "calendar", "delete-calendar", "Projects", "--remove-contents", cli=binary, env=env)[0] != 0
+    assert server.extra_lists and "[ ] Child" in calendar("tasks")
+    server.refused = True
+    before = server.creates
+    assert run(home, "calendar", "task-add", "Denied", "--calendar", "Projects", cli=binary, env=env)[0] != 0
+    denied = calendar("task-queue").split()[0]
+    server.extra_lists[0].update(isOwner=True, isShared=False)
+    server.refused = False
+    calendar("sync")
+    assert server.creates == before + 1
+    assert "SUMMARY:Denied" in calendar("task-queue", "--show", denied)
+    calendar("task-queue", "--discard", denied)
+    print("PASS shared list protection and recovery of a denied edit without automatic replay")
     calendar("delete-calendar", "Projects", "--remove-contents")
     out = calendar("list")
     assert not server.extra_lists and "Projects" not in out and "Errands" in out and "Mine" in out, out

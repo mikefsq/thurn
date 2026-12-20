@@ -124,7 +124,7 @@ fn opens_the_rescheduled_occurrence_by_its_original_slot() {
     let inv = parse(&moved).unwrap();
     let mut ical = calendar::parse_ical(&master).unwrap();
     ical.children.push(inv.ical.children_named("VEVENT").next().unwrap().clone());
-    let object = Object { graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(), ical };
+    let object = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(), ical };
     let occ = saved_occurrence(&inv, &object, Tz::UTC).unwrap();
     assert_eq!(occ.summary, "Moved");
     assert_eq!(occ.start, inv.start.unwrap());
@@ -133,7 +133,7 @@ fn opens_the_rescheduled_occurrence_by_its_original_slot() {
 #[test]
 fn reply_creates_only_the_senders_occurrence_exception() -> Result<()> {
     let text = REQ.replace("SUMMARY:Board meeting", "RRULE:FREQ=WEEKLY;COUNT=3\r\nSUMMARY:Board meeting");
-    let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&text).unwrap() };
+    let o = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&text).unwrap() };
     let part = REQ.replace("METHOD:REQUEST", "METHOD:REPLY")
         .replace("SUMMARY:", "RECURRENCE-ID:20261217T220000Z\r\nSUMMARY:")
         .replace("PARTSTAT=ACCEPTED:mailto:bob", "PARTSTAT=DECLINED:mailto:bob")
@@ -165,7 +165,7 @@ fn only_the_organizer_advances_a_stored_sequence() -> Result<()> {
     ev.set_raw("ORGANIZER", &[], "mailto:me@a.example");
     calendar::advance_if_organizer(&mut ev, cfg.account("a")?, &paths)?;
     assert_eq!(sequence(&ev)?, 8);
-    let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:7")).unwrap() };
+    let o = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "event".into(), etag: "1".into(), ical: ical::parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:7")).unwrap() };
     assert!(current_revision(&parse(&REQ.replace("SEQUENCE:0", "SEQUENCE:8")).unwrap(), &o, true)?);
     assert!(!current_revision(&parse(REQ).unwrap(), &o, false)?);
     Ok(())
@@ -225,7 +225,7 @@ fn room_change_keeps_local_reminders_and_reply_omits_them() -> Result<()> {
 #[test]
 fn series_updates_preserve_personal_alarms_and_muted_slots() -> Result<()> {
     let request = REQ.replace("SUMMARY:", "RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:");
-    let mut old = Object { graph: Default::default(), id: 1, calendar: 1, url: "url".into(), etag: "1".into(),
+    let mut old = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "url".into(), etag: "1".into(),
         ical: ical::parse(&request.replace("-PT10M", "-P1D")).unwrap() };
     let m = old.ical.children[0].clone();
     let (start, len) = calendar::span(&m).unwrap();
@@ -257,7 +257,7 @@ fn series_updates_preserve_personal_alarms_and_muted_slots() -> Result<()> {
 fn updates_keep_answers_unless_moved() {
     let mut old = ical::parse(REQ).unwrap();
     set_partstat(&mut old, "me@gmail.example", "ACCEPTED");
-    let old = Object { graph: Default::default(), id: 1, calendar: 1, url: "url".into(), etag: "1".into(), ical: old };
+    let old = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "url".into(), etag: "1".into(), ical: old };
     // Renaming an event alone preserves the recipient's response.
     let mut new = ical::parse(&REQ.replace("Board meeting", "Board meeting (agenda)")).unwrap();
     keep_personal(&old, &mut new, "inv1", "me@gmail.example", true).unwrap();

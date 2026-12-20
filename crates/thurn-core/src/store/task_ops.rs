@@ -1,8 +1,8 @@
 //! Pending work must outlive a discarded snapshot or a revoked list.
 use super::Store;
-use crate::calendar::{Calendar, Object, TaskOperation};
-use anyhow::{Result, ensure};
-use rusqlite::params;
+use crate::calendar::{Calendar, Object, TaskHistory, TaskOperation};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, params};
 
 impl Store {
     pub(crate) fn enqueue_task(
@@ -13,6 +13,11 @@ impl Store {
         draft: Option<&str>,
     ) -> Result<String> {
         let id = crate::ids::new_uid();
+        let parent = draft.and_then(thurn_dav::ical::parse_for_edit).and_then(|r| {
+            r.children_named("VTODO")
+                .find(|t| t.text("UID") == uid)
+                .and_then(crate::calendar::task_parent)
+        });
         self.transaction(|s| {
             let (url, revision, original) = if let Some(o) = old {
                 s.task_source(c.id, &o.url, &o.etag, uid)?;
@@ -25,6 +30,9 @@ impl Store {
                 VALUES(?,?,?,?,?,?,?,?,'pending')",
                 params![id, c.account, c.task_list_id().id.to_string(), uid, url, revision, original, draft],
             )?;
+            s.db.execute("INSERT INTO task_delivery(op,prerequisite) VALUES(?1,(
+                SELECT op FROM task_ops WHERE list_id=?2 AND task_uid=?3 AND original IS NULL AND state IN ('pending','sending') AND op<>?1))",
+                params![id,c.task_list_id().id.to_string(),parent])?;
             s.events_changed();
             Ok(id)
         })
@@ -32,9 +40,10 @@ impl Store {
 
     pub fn task_operations(&self, list: Option<&Calendar>) -> Result<Vec<TaskOperation>> {
         let mut q = self.db.prepare_cached(
-            "SELECT op,account,list_id,task_uid,address,revision,original,draft,
+            "SELECT t.op,account,list_id,task_uid,address,revision,original,draft,
             CASE WHEN state='sending' AND lease<=unixepoch() THEN 'uncertain' ELSE state END
-            FROM task_ops WHERE (?1 IS NULL OR list_id=?1) ORDER BY rowid",
+             , d.destination,d.prerequisite,COALESCE(d.retry_at,0),d.receipt
+            FROM task_ops t LEFT JOIN task_delivery d ON d.op=t.op WHERE (?1 IS NULL OR list_id=?1) ORDER BY t.rowid",
         )?;
         Ok(q.query_map([list.map(|c| c.task_list_id().id.to_string())], |r| {
             Ok(TaskOperation {
@@ -47,14 +56,27 @@ impl Store {
                 original: r.get(6)?,
                 draft: r.get(7)?,
                 state: r.get(8)?,
+                destination: r.get(9)?,
+                prerequisite: r.get(10)?,
+                retry_at: r.get(11)?,
+                receipt: r.get(12)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub(crate) fn task_ready(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_delivery WHERE op=? AND prerequisite IS NULL)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub(crate) fn claim_task(&self, id: &str) -> Result<bool> {
         Ok(self.db.execute(
-            "UPDATE task_ops SET state='sending',lease=unixepoch()+300 WHERE op=? AND state='pending'",
+            "UPDATE task_ops SET state='sending',lease=unixepoch()+300 WHERE op=? AND state='pending'
+            AND NOT EXISTS(SELECT 1 FROM task_delivery d WHERE d.op=task_ops.op AND (d.prerequisite IS NOT NULL OR d.retry_at>unixepoch()))",
             [id],
         )? == 1)
     }
@@ -62,7 +84,10 @@ impl Store {
     pub(crate) fn finish_task(&self, id: &str, state: Option<&str>) -> Result<()> {
         self.transaction(|s| {
             let n = if let Some(state) = state {
-                s.db.execute("UPDATE task_ops SET state=? WHERE op=? AND state='sending'", [state, id])?
+                s.db.execute(
+                    "UPDATE task_ops SET state=? WHERE op=? AND state='sending'",
+                    [state, id],
+                )?
             } else {
                 s.db.execute("DELETE FROM task_ops WHERE op=? AND state='sending'", [id])?
             };
@@ -75,8 +100,18 @@ impl Store {
     pub fn discard_task_operation(&self, id: &str) -> Result<()> {
         self.transaction(|s| {
             ensure!(
-                s.db.execute("DELETE FROM task_ops WHERE op=? AND (state!='sending' OR lease<=unixepoch())", [id])?
-                    == 1,
+                !s.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_delivery WHERE prerequisite=?)",
+                    [id],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "Undo dependent task changes first"
+            );
+            ensure!(
+                s.db.execute(
+                    "DELETE FROM task_ops WHERE op=? AND (state!='sending' OR lease<=unixepoch())",
+                    [id]
+                )? == 1,
                 "Unknown task operation or request still in progress"
             );
             s.events_changed();
@@ -106,6 +141,186 @@ impl Store {
             "Task changed or already exists in the destination"
         );
         self.events_changed();
+        Ok(())
+    }
+}
+
+impl Store {
+    pub(crate) fn graph_task_snapshots(&self, list: i64) -> Result<Vec<(String, String)>> {
+        let mut q = self.db.prepare("SELECT url,jmap_json FROM events WHERE calendar=?")?;
+        Ok(q.query_map([list], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn bind_tasks(&self, c: &Calendar, objects: &mut [Object]) -> Result<()> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT address,uid,task_id FROM task_bindings WHERE list_id=?")?;
+        let mut map = std::collections::HashMap::new();
+        let mut rows = q.query([c.task_list_id().id.to_string()])?;
+        while let Some(r) = rows.next()? {
+            map.insert(
+                r.get::<_, String>(0)?,
+                (r.get::<_, String>(1)?, r.get::<_, String>(2)?.parse()?),
+            );
+        }
+        if c.details.service == crate::calendar::Service::GraphTasks && c.details.task_extensions {
+            for o in objects.iter_mut().filter(|o| o.calendar == c.id) {
+                if let Some(t) = o.ical.children_named("VTODO").next()
+                    && let Ok(id) = t.text("X-THURN-GRAPH-KEY").parse::<uuid::Uuid>()
+                {
+                    map.insert(o.url.clone(), (t.text("UID"), c.task_list_id().scoped_key(id)));
+                }
+            }
+        }
+        if !map.is_empty() {
+            for o in objects.iter_mut().filter(|o| o.calendar == c.id) {
+                o.task_key = map.get(&o.url).cloned();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    pub(crate) fn plan_task_move(&self, op: &str, to: &Calendar, previous: Option<&str>) -> Result<()> {
+        self.db.execute(
+            "UPDATE task_delivery SET destination=?, prerequisite=? WHERE op=?",
+            params![to.task_list_id().id.to_string(), previous, op],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn task_receipt(&self, op: &str, address: &str) -> Result<()> {
+        ensure!(
+            self.db.execute(
+                "UPDATE task_delivery SET receipt=? WHERE op=? AND EXISTS
+            (SELECT 1 FROM task_ops WHERE op=?2 AND state='sending')",
+                params![address, op]
+            )? == 1,
+            "Task claim lost"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn postpone_task(&self, id: &str, minimum: i64) -> Result<()> {
+        self.transaction(|s| {
+            s.db.execute(
+                "UPDATE task_delivery SET attempts=attempts+1,
+                retry_at=unixepoch()+max(?2,min(3600,15 << min(8,attempts)))+(random() & 7)
+                WHERE op=?1",
+                params![id, minimum],
+            )?;
+            s.finish_task(id, Some("pending"))
+        })
+    }
+
+    pub(crate) fn rebase_task(&self, id: &str, old: &Object, draft: &str) -> Result<()> {
+        ensure!(
+            self.db.execute(
+                "UPDATE task_ops SET original=?,revision=?,draft=? WHERE op=? AND state='sending'",
+                params![old.ical.to_string(), old.etag, draft, id]
+            )? == 1,
+            "Task claim lost"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn accept_task(
+        &self,
+        op: &TaskOperation,
+        dest: &Calendar,
+        address: &str,
+        confirmed: Option<&Object>,
+        uid: &str,
+    ) -> Result<()> {
+        let list = dest.task_list_id().id.to_string();
+        self.transaction(|s|{
+            let original:Option<String>=s.db.query_row("SELECT original FROM task_ops WHERE op=? AND (state IN ('review','sending'))",
+                [&op.id],|r|r.get(0))?;
+            if let Some(obj)=confirmed{
+                ensure!(s.db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE calendar=? AND url=? AND etag=?)",
+                    params![dest.id,address,obj.etag],|r|r.get::<_,bool>(0))?,"Task changed before acknowledgement");
+            }
+            if (original.is_none() || op.destination.is_some()) && confirmed.is_some(){
+                let stable:Option<String>=s.db.query_row("SELECT task_id FROM task_bindings WHERE list_id=? AND address=? AND uid=?",
+                    params![op.list,op.address,op.uid],|r|r.get(0)).optional()?;
+                let stable=stable.unwrap_or(uuid::Uuid::new_v5(&op.list.parse()?,op.uid.as_bytes()).to_string());
+                s.db.execute("INSERT OR REPLACE INTO task_bindings VALUES(?,?,?,?,?)",
+                     params![list,address,uid,stable,op.account])?;
+                if uid!=op.uid{
+                    let mut q=s.db.prepare("SELECT t.op,t.draft FROM task_delivery d JOIN task_ops t USING(op)
+                        WHERE d.prerequisite=? AND t.state='pending' AND d.destination IS NULL")?;
+                    for row in q.query_map([&op.id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
+                        let (id,data)=row?;
+                        let mut root=thurn_dav::ical::parse_for_edit(&data).context("Invalid child draft")?;
+                        for item in root.children.iter_mut().filter(|t|t.name=="VTODO"){
+                            for p in &mut item.props{
+                                if p.name=="RELATED-TO" && p.param("RELTYPE")==Some("PARENT") && p.text()==op.uid{
+                                    p.value=thurn_dav::vcard::escape(uid);
+                                }
+                            }
+                        }
+                        s.db.execute("UPDATE task_ops SET draft=? WHERE op=?", params![root.to_string(),id])?;
+                    }
+                }
+            }
+            if op.destination.is_some() || confirmed.is_none(){
+                s.db.execute("DELETE FROM task_bindings WHERE list_id=? AND address=? AND uid=?",params![op.list,op.address,op.uid])?;
+            }
+            // Undo requires the exact version the provider returned. Retain only
+            // a bounded history, excluding operations still being compensated.
+            s.db.execute("DELETE FROM task_history WHERE op=(SELECT undo_of FROM task_delivery WHERE op=?)",[&op.id])?;
+            s.db.execute("INSERT INTO task_history(op,account,list_id,uid,address,revision,original,confirmed,source)
+                VALUES(?,?,?,?,?,?,?,?,?)",params![op.id,op.account,list,uid,address,confirmed.map_or("",|o|o.etag.as_str()),
+                    original,confirmed.map(|o|o.ical.to_string()),op.destination.as_ref().map(|_|&op.list)])?;
+            s.db.execute("DELETE FROM task_history WHERE rowid IN (SELECT rowid FROM task_history ORDER BY rowid DESC LIMIT -1 OFFSET 50)
+                AND op NOT IN (SELECT undo_of FROM task_delivery WHERE undo_of IS NOT NULL)",[])?;
+            ensure!(s.db.execute("DELETE FROM task_ops WHERE op=? AND state IN ('review','sending')",[&op.id])?==1,
+                "Task changed during reconciliation");
+            s.events_changed();
+            Ok(())
+        })
+    }
+
+    pub fn task_history(&self) -> Result<Vec<TaskHistory>> {
+        let mut q = self.db.prepare(
+            "SELECT op,account,list_id,uid,address,revision,original,confirmed,source FROM task_history
+            WHERE op NOT IN (SELECT undo_of FROM task_delivery WHERE undo_of IS NOT NULL) ORDER BY rowid DESC",
+        )?;
+        Ok(q.query_map([], |r| {
+            Ok(TaskHistory {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                list: r.get(2)?,
+                uid: r.get(3)?,
+                address: r.get(4)?,
+                revision: r.get(5)?,
+                original: r.get(6)?,
+                confirmed: r.get(7)?,
+                source: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub(crate) fn is_task_undo(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT undo_of IS NOT NULL FROM task_delivery WHERE op=?", [id], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub(crate) fn link_task_undo(&self, op: &str, original: &str) -> Result<()> {
+        ensure!(
+            self.db.execute(
+                "UPDATE task_delivery SET undo_of=?1 WHERE op=?2 AND EXISTS
+            (SELECT 1 FROM task_history WHERE op=?1)",
+                params![original, op]
+            )? == 1,
+            "Undo expired"
+        );
         Ok(())
     }
 }

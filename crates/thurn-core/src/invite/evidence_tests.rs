@@ -84,7 +84,7 @@ fn an_answer_counts_for_the_attendee_who_sent_it() {
     let root = ical::parse(REQ).unwrap();
     // A reply from Bob cannot also set the recipient's status.
     let reply = parse(&REQ.replace("METHOD:REQUEST", "METHOD:REPLY").replace("PARTSTAT=ACCEPTED:mailto:bob", "PARTSTAT=DECLINED:mailto:bob").replace("PARTSTAT=NEEDS-ACTION:mailto:me", "PARTSTAT=DECLINED:mailto:me")).unwrap();
-    let o = Object { graph: Default::default(), id: 1, calendar: 1, url: "e".into(), etag: "1".into(), ical: root };
+    let o = Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "e".into(), etag: "1".into(), ical: root };
     let (root, changed) = reply_update(&o, &reply, "BOB@example.com").unwrap();
     assert_eq!(changed.len(), 1, "{changed:?}");
     let ev = root.children_named("VEVENT").next().unwrap();
@@ -161,7 +161,7 @@ fn only_the_confirmed_organizer_can_change_a_saved_event() -> Result<()> {
 #[test]
 fn answering_an_added_invitation_needs_no_new_proof() {
     let inv = parse(REQ).unwrap();
-    let object = |ics: &str| Object { graph: Default::default(), id: 1, calendar: 1, url: "e".into(), etag: "1".into(), ical: ical::parse(ics).unwrap() };
+    let object = |ics: &str| Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "e".into(), etag: "1".into(), ical: ical::parse(ics).unwrap() };
     let answered = REQ.replace("CN=Me;RSVP=TRUE;PARTSTAT=NEEDS-ACTION", "CN=Me;PARTSTAT=ACCEPTED;SCHEDULE-AGENT=CLIENT")
         .replace("SUMMARY:Board", "X-THURN-ACCOUNT:a\r\nX-APPLE-STRUCTURED-LOCATION:x\r\nDTSTAMP:20261201T000000Z\r\nSUMMARY:Board")
         .replace("TRIGGER:-PT10M", "TRIGGER:-PT1H");

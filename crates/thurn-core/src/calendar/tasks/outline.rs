@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default, Clone, Debug)]
 pub struct TaskEdit {
     pub title: Option<String>,
+    pub repeat: Option<String>,
     pub notes: Option<String>,
     pub categories: Option<Vec<String>>,
     pub reminder: Option<Option<Timestamp>>,
@@ -41,8 +42,8 @@ impl Calendar {
         Some(TaskCapabilities {
             categories: portable || graph,
             reminder: portable || graph,
-            hierarchy: portable || google || jmap,
-            order: portable || google,
+            hierarchy: portable || google || jmap || (graph && self.details.task_extensions),
+            order: portable || google || (graph && self.details.task_extensions),
             priority: portable || jmap,
             start: portable || graph || jmap,
             timed: portable || graph || jmap,
@@ -70,7 +71,10 @@ pub(super) fn outline(rows: &mut Vec<Task>) {
     let mut children = vec![Vec::new(); rows.len()];
     let mut roots = Vec::new();
     for (i, t) in rows.iter().enumerate() {
-        let p = t.parent.as_ref().and_then(|uid| ids.get(&(t.binding.list, uid.clone())).copied().flatten());
+        let p = t
+            .parent
+            .as_ref()
+            .and_then(|uid| ids.get(&(t.binding.list, uid.clone())).copied().flatten());
         if let Some(p) = p {
             children[p].push(i);
         } else {
@@ -85,7 +89,10 @@ pub(super) fn outline(rows: &mut Vec<Task>) {
             ordered.entry(rows[i].binding.list).or_default().push(i);
         }
         for indices in ordered.values_mut() {
-            if indices.iter().any(|&i| rows[i].order.is_some() || !rows[i].position.is_empty()) {
+            if indices
+                .iter()
+                .any(|&i| rows[i].order.is_some() || !rows[i].position.is_empty())
+            {
                 indices.sort_by_key(|&i| (rows[i].order.unwrap_or(i64::MAX), &rows[i].position, rows[i].binding.id));
             }
             indices.reverse();
@@ -159,7 +166,8 @@ impl TaskEdit {
             t.remove("CATEGORIES");
             for item in items {
                 ensure!(!item.trim().is_empty(), "Enter a category");
-                t.props.push(Prop::new("CATEGORIES", &thurn_dav::vcard::escape(item.trim())));
+                t.props
+                    .push(Prop::new("CATEGORIES", &thurn_dav::vcard::escape(item.trim())));
             }
         }
         if let Some(when) = self.reminder {
@@ -180,7 +188,11 @@ impl TaskEdit {
                     t.children.push(a);
                 }
                 let alarm = t.children.iter_mut().find(|c| c.name == "VALARM").unwrap();
-                alarm.set_raw("TRIGGER", &[("VALUE", "DATE-TIME")], &when.strftime("%Y%m%dT%H%M%SZ").to_string());
+                alarm.set_raw(
+                    "TRIGGER",
+                    &[("VALUE", "DATE-TIME")],
+                    &when.strftime("%Y%m%dT%H%M%SZ").to_string(),
+                );
             } else {
                 t.children.retain(|c| c.name != "VALARM");
             }
@@ -198,13 +210,21 @@ impl TaskEdit {
             date(t, "DTSTART", start)?;
         }
         if let Some(due) = &self.deadline {
-            ensure!(cap.timed || !matches!(due, Some(TaskDate::Time { .. })), "This provider accepts dates only");
-            ensure!(due.is_none() || t.get("DURATION").is_none(), "Remove the duration before setting a deadline");
+            ensure!(
+                cap.timed || !matches!(due, Some(TaskDate::Time { .. })),
+                "This provider accepts dates only"
+            );
+            ensure!(
+                due.is_none() || t.get("DURATION").is_none(),
+                "Remove the duration before setting a deadline"
+            );
             date(t, "DUE", due)?;
         }
         if (self.start.is_some() || self.deadline.is_some())
-            && let (Some(start), Some(end)) =
-                (t.get("DTSTART").and_then(TaskDate::read), t.get("DUE").and_then(TaskDate::read))
+            && let (Some(start), Some(end)) = (
+                t.get("DTSTART").and_then(TaskDate::read),
+                t.get("DUE").and_then(TaskDate::read),
+            )
         {
             ensure!(
                 match (start, end) {
@@ -215,6 +235,34 @@ impl TaskEdit {
                 "Start and deadline must use the same date type and the deadline cannot precede the start"
             );
         }
+        if let Some(repeat) = self.repeat.as_deref() {
+            ensure!(
+                c.details.service == Service::GraphTasks,
+                "Use the provider’s editor for this recurrence"
+            );
+            if repeat == "none" {
+                ensure!(t.get("X-THURN-GRAPH-REPEAT").is_some(), "Task does not repeat");
+                t.remove("X-THURN-GRAPH-REPEAT");
+                t.remove("X-THURN-READONLY");
+            } else {
+                ensure!(
+                    matches!(repeat, "daily" | "weekly" | "monthly" | "yearly"),
+                    "Choose daily, weekly, monthly, yearly or none"
+                );
+                let date = t
+                    .get("DUE")
+                    .or_else(|| t.get("DTSTART"))
+                    .and_then(TaskDate::read)
+                    .context("Set a due or start date for a repeating task")?;
+                let day = match date {
+                    TaskDate::Day(d) => d,
+                    TaskDate::Time { local, .. } => local.date(),
+                };
+                let rule = crate::graph_calendar::recurrence_of(&format!("FREQ={}", repeat.to_ascii_uppercase()), day)
+                    .context("Invalid repeat interval")?;
+                t.set_text("X-THURN-GRAPH-REPEAT", &rule.to_string());
+            }
+        }
         if let Some(parent) = &self.parent {
             ensure!(cap.hierarchy, "This list does not support subtasks");
             ensure!(t.props.iter().filter(|p| is_parent(p)).count() <= 1, "Ambiguous parent");
@@ -223,6 +271,15 @@ impl TaskEdit {
                 ensure!(binding.list == c.task_list_id(), "Parent must be in the same task list");
                 let lists = std::slice::from_ref(c);
                 let all = tasks(lists, &lookup(store, lists, Lookup::Tasks)?);
+                if c.details.service == Service::GoogleTasks {
+                    ensure!(
+                        all.iter()
+                            .filter(|r| r.parent.as_ref() == Some(&binding.uid) && r.binding.uid != t.text("UID"))
+                            .count()
+                            < 2000,
+                        "Google task already has 2,000 subtasks"
+                    );
+                }
                 let mut by_uid = HashMap::new();
                 for row in &all {
                     by_uid.insert(row.binding.uid.as_str(), row);
@@ -234,7 +291,11 @@ impl TaskEdit {
                     ensure!(key != uid && seen.insert(key), "Task hierarchy would contain a cycle");
                     let target = by_uid.get(key).context("Parent was removed")?;
                     ensure!(
-                        target.blocked.is_none() && (key != binding.uid || target.binding == *binding),
+                        (target.blocked.is_none()
+                            || (target.binding.provider_id.starts_with("pending:")
+                                && target.summary.starts_with("[pending create] ")
+                                && all.iter().filter(|r| r.binding.uid == key).count() == 1))
+                            && (key != binding.uid || target.binding == *binding),
                         "Parent changed or is ambiguous"
                     );
                     next = target.parent.as_deref();

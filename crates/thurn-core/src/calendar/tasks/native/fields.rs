@@ -5,8 +5,14 @@ fn graph_time(v: &Value) -> Result<Option<TaskDate>> {
         return Ok(None);
     }
     let zone = field(v, "timeZone")?;
-    let zone = windows_zones::WINDOWS_ZONES.iter().find(|(k, _)| *k == zone).map_or(zone, |(_, z)| *z);
-    Ok(Some(TaskDate::Time { local: field(v, "dateTime")?.trim_end_matches('Z').parse()?, zone: Some(zone.into()) }))
+    let zone = windows_zones::WINDOWS_ZONES
+        .iter()
+        .find(|(k, _)| *k == zone)
+        .map_or(zone, |(_, z)| *z);
+    Ok(Some(TaskDate::Time {
+        local: field(v, "dateTime")?.trim_end_matches('Z').parse()?,
+        zone: Some(zone.into()),
+    }))
 }
 
 fn related(v: &Value) -> impl Iterator<Item = &str> {
@@ -52,19 +58,33 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
             )
         }
         GraphTasks => {
+            graph_tree::project(v, &mut t)?;
+            if !v["recurrence"].is_null() {
+                t.set_text("X-THURN-GRAPH-REPEAT", &v["recurrence"].to_string());
+            }
             t.set_text("DESCRIPTION", v["body"]["content"].as_str().unwrap_or_default());
             for (name, key) in [("DUE", "dueDateTime"), ("DTSTART", "startDateTime")] {
                 outline::date(&mut t, name, &graph_time(&v[key])?)?;
             }
-            for category in v["categories"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                t.props.push(Prop::new("CATEGORIES", &thurn_dav::vcard::escape(category)));
+            for category in v["categories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                t.props
+                    .push(Prop::new("CATEGORIES", &thurn_dav::vcard::escape(category)));
             }
             if v["isReminderOn"] == true
                 && let Some(TaskDate::Time { local, zone: name }) = graph_time(&v["reminderDateTime"])?
             {
                 let mut alarm = Component::new("VALARM");
                 if let Some(at) = zone(name.as_deref().unwrap_or("UTC")).resolve(local) {
-                    alarm.set_raw("TRIGGER", &[("VALUE", "DATE-TIME")], &at.strftime("%Y%m%dT%H%M%SZ").to_string());
+                    alarm.set_raw(
+                        "TRIGGER",
+                        &[("VALUE", "DATE-TIME")],
+                        &at.strftime("%Y%m%dT%H%M%SZ").to_string(),
+                    );
                     alarm.set_text("ACTION", "DISPLAY");
                     t.children.push(alarm);
                 }
@@ -76,7 +96,10 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
             )
         }
         JmapTasks => {
-            ensure!(v["@type"].is_null() || v["@type"] == "Task", "Unsupported JMAP task type");
+            ensure!(
+                v["@type"].is_null() || v["@type"] == "Task",
+                "Unsupported JMAP task type"
+            );
             t.set_text("DESCRIPTION", v["description"].as_str().unwrap_or_default());
             for p in related(v) {
                 t.props.push(Prop::new("RELATED-TO", &thurn_dav::vcard::escape(p)));
@@ -90,7 +113,10 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
                     let d = if v["showWithoutTime"] == true {
                         TaskDate::Day(local.date())
                     } else {
-                        TaskDate::Time { local, zone: v["timeZone"].as_str().map(String::from) }
+                        TaskDate::Time {
+                            local,
+                            zone: v["timeZone"].as_str().map(String::from),
+                        }
                     };
                     outline::date(&mut t, name, &Some(d))?;
                 }
@@ -99,7 +125,9 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
                 revision(v),
                 v["progress"] == "completed",
                 v["taskListIds"].as_object().is_none_or(|m| m.len() != 1)
-                    || ["recurrenceRules", "recurrenceOverrides", "participants"].iter().any(|k| !v[k].is_null()),
+                    || ["recurrenceRules", "recurrenceOverrides", "participants"]
+                        .iter()
+                        .any(|k| !v[k].is_null()),
             )
         }
         _ => bail!("Unknown task format"),
@@ -125,10 +153,14 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
 }
 
 pub(super) fn relations(patch: &mut Value, raw: &Value) -> Result<()> {
-    let Some(parent) = patch.as_object_mut().unwrap().remove("parent") else { return Ok(()) };
+    let Some(parent) = patch.as_object_mut().unwrap().remove("parent") else {
+        return Ok(());
+    };
     let mut rel = raw["relatedTo"].as_object().cloned().unwrap_or_default();
     for uid in related(raw) {
-        let kinds = rel.get_mut(uid).unwrap()["relation"].as_object_mut().context("Invalid task relation")?;
+        let kinds = rel.get_mut(uid).unwrap()["relation"]
+            .as_object_mut()
+            .context("Invalid task relation")?;
         kinds.remove("parent");
         if kinds.is_empty() {
             rel.remove(uid);
@@ -161,6 +193,13 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
         }
     }
     if s == GraphTasks {
+        if changed("X-THURN-GRAPH-REPEAT") {
+            data["recurrence"] = t
+                .get("X-THURN-GRAPH-REPEAT")
+                .map(|p| serde_json::from_str(&p.text()))
+                .transpose()?
+                .unwrap_or(Value::Null);
+        }
         let categories = |t: &Component| t.all("CATEGORIES").map(Prop::text).collect::<Vec<_>>();
         let values = categories(t);
         if values != old.map(categories).unwrap_or_default() {
@@ -183,7 +222,10 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
         data["previous"] = json!(p.text().strip_prefix("id:").context("Invalid sibling")?);
         data["parent"] = json!(outline::parent(t));
     }
-    if changed("RELATED-TO") {
+    if s == GraphTasks && (changed("RELATED-TO") || changed("X-APPLE-SORT-ORDER")) {
+        data["tree"] = json!({"parent":outline::parent(t),"order":t.get("X-APPLE-SORT-ORDER").map(Prop::text),
+            "key":t.text("X-THURN-GRAPH-KEY"),"uid":t.text("UID")});
+    } else if changed("RELATED-TO") {
         data["parent"] = json!(outline::parent(t));
     }
     if changed("PRIORITY") {
@@ -213,16 +255,25 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
         if !changed(name) {
             continue;
         }
-        let date = t.get(name).map(|p| TaskDate::read(p).context("Invalid task date")).transpose()?;
+        let date = t
+            .get(name)
+            .map(|p| TaskDate::read(p).context("Invalid task date"))
+            .transpose()?;
         if s == GoogleTasks {
             data["deadline"] = match date {
-                Some(TaskDate::Day(d)) => json!({"date":{"year":d.year(),"month":d.month(),"day":d.day()}}),
+                Some(TaskDate::Day(d)) => {
+                    json!({"date":{"year":d.year(),"month":d.month(),"day":d.day()}})
+                }
                 None => json!({}),
                 _ => bail!("Google Tasks accepts dates only"),
             };
             continue;
         }
-        let key = if s == GraphTasks { format!("{k}DateTime") } else { k.into() };
+        let key = if s == GraphTasks {
+            format!("{k}DateTime")
+        } else {
+            k.into()
+        };
         let Some(date) = date else {
             data[key] = Value::Null;
             continue;
@@ -238,7 +289,10 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
                 .context("Select a named time zone for Microsoft To Do")?;
             data[key] = json!({"dateTime":value,"timeZone":tz});
         } else {
-            for other in ["DUE", "DTSTART"].iter().filter_map(|name| t.get(name).and_then(TaskDate::read)) {
+            for other in ["DUE", "DTSTART"]
+                .iter()
+                .filter_map(|name| t.get(name).and_then(TaskDate::read))
+            {
                 ensure!(
                     match other {
                         TaskDate::Day(_) => day,

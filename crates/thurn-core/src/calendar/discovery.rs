@@ -98,7 +98,7 @@ async fn sync_services(acct:&Account,paths:&Paths,archiving:bool)->Result<crate:
     } else if let Some(s) = service.filter(|s| s.native_tasks()) {
         outcome.changes += tasks::native::sync(acct,paths,s).await.context("Task sync failed. Check Tasks permissions and sign in again if needed.")?;
     }
-    if service.is_some() && !archiving {tasks::queue::flush(acct,paths).await?;}
+    if service.is_some() && !archiving && outcome.pending_pages==0 {tasks::queue::flush(acct,paths).await?;}
     Ok(outcome)
 }
 

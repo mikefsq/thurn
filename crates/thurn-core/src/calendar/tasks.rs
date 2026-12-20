@@ -3,6 +3,9 @@ use super::*;
 use anyhow::ensure;
 pub(super) mod native;
 pub(super) mod queue;
+mod transfer;
+pub use transfer::move_tasks;
+pub use native::graph_tree::set_task_hierarchy;
 pub use queue::*;
 mod outline;
 pub use outline::*;
@@ -103,6 +106,7 @@ pub struct Task {
     position:String,
     pub categories: Vec<String>,
     pub alarms: Vec<Component>,
+    pub repeat_rule:Option<String>,
     blocked: Option<&'static str>,
     shared_resource: bool,
 }
@@ -176,7 +180,7 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
         let Some(&list) = lists.get(&o.calendar) else { continue };
         let shared_resource = o.ical.children.iter().filter(|c| c.name != "VTIMEZONE").count() > 1;
         for t in o.ical.children_named("VTODO") {
-            let binding = TaskBinding::from_component(list, &o.url, t);
+            let binding = TaskBinding::in_object(list, o, t);
             let entry = seen.entry((list, binding.uid.clone())).or_insert((0, false));
             entry.0 += 1;
             entry.1 |= recurring(t);
@@ -192,6 +196,11 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
                 order: t.text("X-APPLE-SORT-ORDER").parse().ok(),
                 categories: t.all("CATEGORIES").map(Prop::text).collect(),
                 alarms: t.children_named("VALARM").cloned().collect(),
+                repeat_rule:t.get("RRULE").map(|p|p.value.clone()).or_else(||{
+                    if calendars.iter().any(|c|c.id==o.calendar && c.details.service==Service::GraphTasks){
+                        t.get("X-THURN-GRAPH-REPEAT").and_then(|p|serde_json::from_str(&p.text()).ok()).as_ref().and_then(crate::graph_calendar::rrule_of)
+                    }else{None}
+                }),
                 deadline: t.get("DUE").and_then(TaskDate::read),
                 done, cancelled, shared_resource,
                 blocked: o.url.starts_with("pending:").then_some("Pending change. Review it with calendar task-queue.").or_else(|| (t.all("UID").count() != 1).then_some(AMBIGUOUS))
@@ -277,7 +286,7 @@ fn checked_root(cal: &Calendar, o: &Object, task: &Task, change: TaskChange) -> 
     let (_, t) = matches.next().context("Task no longer exists")?;
     ensure!(matches.next().is_none() && t.all("UID").count() == 1, AMBIGUOUS);
     ensure!(!recurring(t), RECURRING);
-    ensure!(TaskBinding::from_component(cal.task_list_id(), &o.url, t) == task.binding
+    ensure!(TaskBinding::in_object(cal.task_list_id(), o, t) == task.binding
         && o.calendar == cal.id && o.etag == task.revision, "Task changed. Refresh the list.");
     if !cal.is_local() {
         // Do not rewrite scheduling parameters or accidentally send invitations
@@ -311,13 +320,27 @@ pub async fn edit_task(acct:&Account,paths:&Paths,cal:&Calendar,task:&Task,edit:
 }
 
 pub async fn update_task(acct:&Account, paths:&Paths, cal:&Calendar, task:&Task, change:TaskChange, edit:Option<&TaskEdit>,offline:bool) -> Result<()> {
+    // Only an explicit whole-series rule change may lift the Graph
+    // recurrence guard. A checkbox or an ordinary edit cannot do so.
+    let mut series;
+    let task=if cal.details.service==Service::GraphTasks && task.repeat_rule.is_some()
+        && let Some(fields)=edit && fields.repeat.is_some(){
+        ensure!(fields.title.is_none() && fields.notes.is_none() && fields.categories.is_none() && fields.reminder.is_none()
+            && fields.start.is_none() && fields.deadline.is_none() && fields.priority.is_none() && fields.planned.is_none()
+            && fields.order.is_none() && fields.parent.is_none() && task.blocked==Some("Edit this task in its native app."),
+            "Change the series rule separately");
+        series=task.clone();
+        series.blocked=None;
+        &series
+    }else{task};
     task.check_change(cal, change)?;
     let provider = cal.task_writer(acct)?;
     let (current, o) = {
         let store = Store::open_reader(paths)?;
         let current = calendars(&store)?.into_iter().find(|c| c.id == cal.id).context("Task list was removed")?;
         ensure!(current.task_writer(acct)? == provider, "Task service changed");
-        let o = store.task_source(current.id, &task.binding.provider_id, &task.revision, &task.binding.uid)?;
+        let mut o = store.task_source(current.id, &task.binding.provider_id, &task.revision, &task.binding.uid)?;
+        store.bind_tasks(&current,std::slice::from_mut(&mut o))?;
         (current, o)
     };
     let root = if let Some(edit) = edit {

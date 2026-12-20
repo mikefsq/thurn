@@ -37,6 +37,8 @@ pub struct Rights {
 #[serde(default)]
 pub struct Details {
     pub service: Service,
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub task_extensions:bool,
     pub cal_dav_url: Option<String>,
     pub remote_account: Option<String>,
     pub account_label: Option<String>,

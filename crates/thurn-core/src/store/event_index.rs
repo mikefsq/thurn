@@ -35,6 +35,23 @@ CREATE TABLE IF NOT EXISTS task_ops (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS task_in_flight ON task_ops(list_id,address) WHERE state IN ('pending','sending');
 CREATE INDEX IF NOT EXISTS task_ops_by_account ON task_ops(account,list_id);
+CREATE TABLE IF NOT EXISTS task_bindings (
+    list_id TEXT NOT NULL, address TEXT NOT NULL, uid TEXT NOT NULL, task_id TEXT NOT NULL, account TEXT NOT NULL,
+    PRIMARY KEY(list_id,address,uid)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS task_delivery (
+    op TEXT PRIMARY KEY REFERENCES task_ops(op) ON DELETE CASCADE,
+    destination TEXT, prerequisite TEXT REFERENCES task_ops(op) ON DELETE SET NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
+    receipt TEXT, undo_of TEXT UNIQUE
+);
+INSERT OR IGNORE INTO task_delivery(op) SELECT op FROM task_ops;
+CREATE INDEX IF NOT EXISTS task_dependents ON task_delivery(prerequisite);
+CREATE TABLE IF NOT EXISTS task_history (
+    op TEXT PRIMARY KEY, account TEXT NOT NULL, list_id TEXT NOT NULL, uid TEXT NOT NULL,
+    address TEXT NOT NULL, revision TEXT NOT NULL, original TEXT, confirmed TEXT,
+    source TEXT, saved INTEGER NOT NULL DEFAULT (unixepoch())
+);
 CREATE TABLE IF NOT EXISTS task_index (
     event_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, calendar INTEGER NOT NULL,
     parent_uid TEXT, status TEXT NOT NULL, starts TEXT, due TEXT, planned TEXT, sort_order INTEGER,
@@ -146,13 +163,14 @@ impl Store {
         ensure!(!other, "This task ID appears in multiple resources. Cannot safely change one task.");
         let ical = thurn_dav::ical::parse_for_edit(&data)
             .context("Cannot safely edit this malformed calendar resource.")?;
-        Ok(Object { id, calendar, url: url.into(), etag: etag.into(), ical, graph: Default::default() })
+        Ok(Object { task_key: None, id, calendar, url: url.into(), etag: etag.into(), ical, graph: Default::default() })
     }
 
     /// Select object IDs first so multiple matching components decode only once.
     /// Pending rows may exist if a different version wrote to the open database.
     pub(crate) fn calendar_matches(&self, cal: i64, lookup: &Lookup<'_>) -> Result<Vec<Object>> {
         let filter = match lookup {
+            Lookup::TaskUid(_) => "SELECT event_id FROM event_components WHERE calendar=?1 AND kind='VTODO' AND uid=?2",
             Lookup::Uid(_) => "SELECT event_id FROM event_components WHERE calendar=?1 AND kind='VEVENT' AND uid=?2",
             Lookup::Title(_) => {
                 "SELECT event_id FROM event_components WHERE calendar=?1 AND kind='VEVENT' AND summary=?2"
@@ -180,7 +198,7 @@ impl Store {
             "SELECT id,calendar,url,etag,data,graph_versions FROM events WHERE id IN ({filter} {pending})"
         ))?;
         let mut rows = match lookup {
-            Lookup::Uid(key) | Lookup::Title(key) | Lookup::Key(key) | Lookup::Url(key) => {
+            Lookup::TaskUid(key) | Lookup::Uid(key) | Lookup::Title(key) | Lookup::Key(key) | Lookup::Url(key) => {
                 stmt.query(params![cal, key])?
             }
             Lookup::Tasks => stmt.query([cal])?,
@@ -202,6 +220,7 @@ impl Store {
                 continue;
             };
             let matches = match lookup {
+                Lookup::TaskUid(uid) => ical.children_named("VTODO").any(|e|e.text("UID")==*uid),
                 Lookup::Uid(uid) => ical.children_named("VEVENT").any(|e| e.text("UID") == *uid),
                 Lookup::Title(title) => ical
                     .children_named("VEVENT")
@@ -219,6 +238,7 @@ impl Store {
             };
             if matches {
                 objects.push(Object {
+                    task_key: None,
                     graph: r.versions(),
                     id: r.id,
                     calendar: r.collection,
@@ -266,6 +286,10 @@ mod tests {
         assert_eq!(store.db.query_row("SELECT parent_uid FROM task_index WHERE status='open' AND due='20270101'",[],|r|r.get::<_,String>(0))?,"parent");
         let o=store.task_source(cal,"task","r1","k")?;
         let op=store.enqueue_task(&c,"k",Some(&o),Some(&data.replace("old","new")))?;
+        assert!(store.claim_task(&op)?);
+        store.postpone_task(&op,120)?;
+        assert!(!Store::open(&paths)?.claim_task(&op)?);
+        store.db.execute("UPDATE task_delivery SET retry_at=0 WHERE op=?",[&op])?;
         assert!(store.claim_task(&op)?);
         assert!(!Store::open(&paths)?.claim_task(&op)?);
         assert!(store.discard_task_operation(&op).is_err());

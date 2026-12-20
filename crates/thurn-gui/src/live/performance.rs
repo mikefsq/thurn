@@ -78,6 +78,100 @@ fn seed(db: &Store, folder: i64, n: u32) -> anyhow::Result<()> {
 }
 
 #[test]
+#[ignore = "creates a disposable mailbox for allocation profiling"]
+fn allocation_fixture() -> anyhow::Result<()> {
+    let (_app, g, db, first, _) = seeded_mailboxes(|db, f| seed(db, f, 175000))?;
+    wait(|| g.rows.load.borrow().is_none() && g.list.total() == 350000);
+    let raw = format!(
+        "Subject: Allocation profile\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<h1>Report</h1>{}",
+        "<p>Agenda and <b>meeting notes</b> for the team.</p>".repeat(120)
+    );
+    db.store_body(first, 175000, raw.as_bytes())?;
+    let id = db.ids_for_uids(first, &[175000])?[0];
+    std::fs::write(
+        g.paths.config_file.with_file_name("allocation-fixture"),
+        id.to_string(),
+    )?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "blitz"))]
+#[test]
+#[ignore = "heaptrack on an isolated copy of allocation_fixture"]
+fn allocation_snapshot() -> anyhow::Result<()> {
+    let paths = Paths::discover()?;
+    let id = std::fs::read_to_string(paths.config_file.with_file_name("allocation-fixture"))?
+        .parse::<i64>()?;
+    let cfg = Config::existing(&paths.config_file)?;
+    anyhow::ensure!(
+        cfg.accounts.len() == 2
+            && cfg.accounts.iter().all(|a| a
+                .imap
+                .as_ref()
+                .is_some_and(|i| i.host == "127.0.0.1" && i.port == Some(1))),
+        "use only the synthetic fixture"
+    );
+    gtk::init()?;
+    let app = gtk::Application::builder()
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE)?;
+    crate::build(&app, None, None, None, None)?;
+    let g = GUI.with(|g| g.borrow().clone()).unwrap();
+    g.connectivity.network.set_online(false);
+    let start = Instant::now();
+    while g.rows.load.borrow().is_some() || g.list.total() != 350000 {
+        anyhow::ensure!(
+            start.elapsed() < Duration::from_secs(120),
+            "profile startup timed out"
+        );
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let scenario = std::env::var("THURN_ALLOCATION_SCENARIO").unwrap_or_else(|_| "html".into());
+    if scenario == "list" {
+        gio::prelude::ActionGroupExt::activate_action(
+            &g.window,
+            "reading-pane",
+            Some(&"hidden".to_variant()),
+        );
+    } else {
+        anyhow::ensure!(scenario == "html", "unknown allocation scenario");
+        g.list.go_to(id);
+        wait(|| {
+            g.shown.get().is_some_and(|(row, _)| row == id)
+                && !g.preview.holding_content()
+                && g.preview.stack.visible_child_name().as_deref() == Some("html")
+                && g.html.frame_ready()
+        });
+    }
+    // Let background checks, painting and the normal idle trims settle.
+    // Keep GUI owners alive until recording stops: the final outstanding
+    // allocations describe the live window, not shutdown leftovers.
+    for _ in 0..3 {
+        pump(5000);
+    }
+    eprintln!(
+        "allocation snapshot scenario={scenario} pid={} rss_kib={}",
+        std::process::id(),
+        rss()
+    );
+    std::fs::write(
+        paths.config_file.with_file_name("allocation-smaps.txt"),
+        std::fs::read("/proc/self/smaps_rollup")?,
+    )?;
+    // SAFETY: heaptrack's documented C stop entry point takes no arguments.
+    // It is resolved only in this explicitly invoked profiling test.
+    unsafe {
+        let stop = libc::dlsym(libc::RTLD_DEFAULT, c"heaptrack_stop".as_ptr());
+        anyhow::ensure!(!stop.is_null(), "run this test under heaptrack");
+        let stop: unsafe extern "C" fn() = std::mem::transmute(stop);
+        stop();
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "isolated large mailbox performance workload"]
 fn large_mailbox() -> anyhow::Result<()> {
     let n = 175000;

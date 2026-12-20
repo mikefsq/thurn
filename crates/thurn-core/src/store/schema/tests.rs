@@ -67,7 +67,7 @@ fn schema_revision_tracks_migrations() {
     let migration = source.split_once("fn update_schema(").unwrap().1;
     let hash = sha_hex([SCHEMA, migration, browse::THREAD_SCHEMA, outbox::SCHEMA, event_index::SCHEMA,
         marks::SCHEMA, sent_actions::SCHEMA, include_str!("../sync_work.sql")].join("\n").replace("\r\n", "\n").as_bytes());
-    assert_eq!((SCHEMA_REVISION, hash.as_str()), (8, "99f5eca375b1779622c0764462c084d6cbda97bd6ec858ced8df0e19a034c71f"), "bump SCHEMA_REVISION and record the schema hash");
+    assert_eq!((SCHEMA_REVISION, hash.as_str()), (9, "d9a11f19f521bdea6bce458f63902b3e0c000b60684decdb42105ce0b27b5487"), "bump SCHEMA_REVISION and record the schema hash");
 }
 
 #[test]

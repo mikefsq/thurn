@@ -80,6 +80,8 @@ impl Calendar {
 /// One stored calendar object (an event series with its exceptions).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
+    /// Local binding for a confirmed task create or move. Never serialized into ICS.
+    pub task_key: Option<(String, uuid::Uuid)>,
     pub graph: crate::graph_calendar::Versions,
     pub id: i64,
     pub calendar: i64,
@@ -185,6 +187,7 @@ pub fn configured_calendars(store:&Store,cfg:&Config)->Result<Vec<Calendar>>{
 
 /// Narrow the resources to parse before expanding events or opening an editor.
 pub enum Lookup<'a> {
+    TaskUid(&'a str),
     Uid(&'a str),
     Url(&'a str),
     Title(&'a str),
@@ -264,7 +267,7 @@ pub fn visit_calendar_objects(store: &Store, cal: &Calendar, mut visit: impl FnM
 fn visit_objects(store: &Store, calendar: Option<i64>, mut visit: impl FnMut(Object) -> Result<()>) -> Result<()> {
     store.visit_events(calendar, |r| {
         if let Some(ical) = parse_ical(&r.data) {
-            visit(Object { graph: r.versions(), id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical })?;
+            visit(Object { task_key: None, graph: r.versions(), id: r.id, calendar: r.collection, url: r.url, etag: r.etag, ical })?;
         } else {
             log::warn!("calendar: skipping unreadable event {}", crate::logging::request_ref(&r.url));
         }
@@ -299,7 +302,7 @@ mod tests {
     use super::*;
 
     pub(super) fn obj(ics: &str) -> Object {
-        Object { graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: ical::parse(ics).unwrap() }
+        Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: ical::parse(ics).unwrap() }
     }
 
     pub(super) fn day(y: i16, m: i8, d: i8) -> CalendarTime {

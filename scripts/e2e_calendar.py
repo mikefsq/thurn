@@ -3,7 +3,8 @@ and remote edits and deletions. Verify that calendar operations do not send mail
 
 Usage: python3 -I -u scripts/e2e_calendar.py
 """
-import os, shutil, sys, tempfile
+import os, shutil, sqlite3, sys, tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e_lib as lib
@@ -294,6 +295,56 @@ check(run(home, "calendar", "task-queue", "--discard", op)[0] == 0, "undo before
 run(home, "calendar", "task-edit", "Pick up", "--title", "Pick up today", "--offline")
 run(home, "calendar", "sync")
 check("Pick up today" in run(home, "calendar", "tasks")[1] and not run(home, "calendar", "task-queue")[1], "pending edit committed after restart")
+def task_command(*args):
+    code, out = run(home, "calendar", *args)
+    assert code == 0, (args, out)
+    return out
+
+
+undo = task_command("task-queue", "--history").split()[0]
+task_command("task-queue", "--undo", undo)
+assert "Pick up today" not in task_command("tasks")
+# Simulate losing the acknowledgement after a server accepted a create.
+# Recovery must use the UID and original fields, even at a different href.
+lost = task_command("task-add", "Receipt", "--calendar", "Errands", "--offline").split()[-1]
+with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+    raw = db.execute("SELECT draft FROM task_ops WHERE op=?", (lost,)).fetchone()[0]
+    url = db.execute("SELECT url FROM calendars WHERE name='Errands'").fetchone()[0]
+    db.execute("UPDATE task_ops SET state='sending',lease=0 WHERE op=?", (lost,))
+assert url.startswith(DAV + "/")
+location = url[len(DAV):].rstrip("/") + "/other.ics"
+assert dav("PUT", location, raw, {"Content-Type": "text/calendar", "If-None-Match": "*"})[0] == 201
+task_command("sync")
+assert task_command("tasks").count("Receipt") == 1 and not task_command("task-queue")
+assert lost in task_command("task-queue", "--history")
+task_command("task-queue", "--undo", lost)
+assert "Receipt" not in task_command("tasks")
+print("PASS accepted create reconciled by UID after lost acknowledgement")
+parent_op = task_command("task-add", "Box", "--calendar", "Errands", "--offline").split()[-1]
+task_command("task-add", "Lid", "--calendar", "Errands", "--offline", "--parent", "Box")
+assert run(home, "calendar", "task-queue", "--discard", parent_op)[0] != 0
+task_command("sync")
+assert not task_command("task-queue")
+before = task_command("tasks", "--ids", "--calendar", "Errands")
+assert "  [ ] Lid" in before, before
+task_command("new-task-list", "test", "Destination", "--home", target)
+task_command("task-move", "Box", "--to", "Destination", "--offline")
+# Stop at the parent acknowledgement, then resume in a new process.
+with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+    child, = db.execute("SELECT op FROM task_delivery WHERE prerequisite IS NOT NULL").fetchone()
+    db.execute("UPDATE task_delivery SET retry_at=unixepoch()+600 WHERE op=?", (child,))
+task_command("sync")
+with sqlite3.connect(next(Path(home).rglob("thurn.db"))) as db:
+    assert db.execute("SELECT op, prerequisite FROM task_delivery").fetchall() == [(child, None)]
+    db.execute("UPDATE task_delivery SET retry_at=0 WHERE op=?", (child,))
+assert "Box" in task_command("tasks", "--calendar", "Destination")
+task_command("sync")
+after = task_command("tasks", "--ids", "--calendar", "Destination")
+assert "Box" not in task_command("tasks", "--calendar", "Errands")
+assert [r.split()[0] for r in before.splitlines() if "Box" in r or "Lid" in r] == [r.split()[0] for r in after.splitlines()], (before, after)
+assert "  [ ] Lid" in after and not task_command("task-queue"), after
+task_command("delete-calendar", "Destination", "--remove-contents")
+print("PASS queued hierarchy, conditional DAV subtree move, stable IDs and post-sync undo")
 code, out = run(home, "calendar", "pause", "Errands")
 check(code == 0, "pause local sync without unsubscribing")
 run(home, "calendar", "sync")

@@ -155,12 +155,14 @@ Calendars and tasks
   thurn-cli calendar default-calendar NAME | default-task-list NAME | provider-default NAME
   thurn-cli calendar import FILE.ics [--calendar NAME] | export NAME [FILE.ics]
   thurn-cli calendar task-edit TITLE [--title NEW] | task-delete TITLE [--calendar LIST]
-  thurn-cli calendar task-move TITLE --to LIST [--calendar LIST]  (local subtree)
-  thurn-cli calendar task-queue [--show ID | --discard ID]
+  thurn-cli calendar task-hierarchy LIST --enable|--disable  (Microsoft To Do)
+  thurn-cli calendar task-move TITLE --to LIST [--calendar LIST] [--offline]
+  thurn-cli calendar task-queue [--show ID | --discard ID | --history | --undo ID]
     Add --offline to queue a remote task change for the next sync.
+    Microsoft To Do supports --repeat daily|weekly|monthly|yearly|none for the entire series.
     task-add and task-edit accept --notes TEXT --priority 0..9 --parent TITLE --order N
     --categories A,B --reminder RFC3339 --start DATE --due DATE --planned DATE. Use - to clear a date or parent.
-  thurn-cli calendar tasks [--all] [--calendar LIST] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--calendar LIST] [--undo]
+  thurn-cli calendar tasks [--all] [--ids] [--calendar LIST] | task-add TITLE [--due DATE] [--calendar LIST] | task-done TITLE [--calendar LIST] [--undo]
   thurn-cli calendar add TITLE START [END] [--all-day] [--alert MIN] [--repeat daily|weekly|monthly|yearly|RULE]
     [--calendar NAME] [--location L] [--tz America/New_York]
     Quote dates with spaces, such as "2026-12-03 14:00". Times default to the local time zone.

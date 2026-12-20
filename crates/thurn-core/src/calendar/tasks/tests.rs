@@ -20,7 +20,7 @@ fn item(uid: &str, fields: &str) -> String {
 }
 
 fn object(parts: &str) -> Object {
-    Object { id: 5, calendar: 1, graph: Default::default(), url: "https://dav.example/123/a.ics".into(),
+    Object { task_key: None, id: 5, calendar: 1, graph: Default::default(), url: "https://dav.example/123/a.ics".into(),
         etag: "\"old\"".into(), ical: parse_ical(&resource(parts)).unwrap() }
 }
 

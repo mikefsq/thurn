@@ -10,7 +10,10 @@ pub(super) struct Batch {
 
 impl Batch {
     fn collect(&mut self, items: Vec<Value>) -> Result<()> {
-        for item in items {
+        for mut item in items {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("_thurnTree");
+            }
             let id = field(&item, "id")?.to_owned();
             segment(&id)?;
             if item["deleted"] == true || item.get("@removed").is_some() {
@@ -46,18 +49,30 @@ pub(super) async fn google(g: &google::Api, path: &str, since: Option<&str>) -> 
                 q.append_pair("pageToken", t);
             }
         }
-        let page = g.request("GET", &format!("{path}?{}", url.query().unwrap()), None, None).await?;
+        let page = g
+            .request("GET", &format!("{path}?{}", url.query().unwrap()), None, None)
+            .await?;
         if let Some(items) = page.get("items") {
             rows.extend(items.as_array().context("Invalid Google task page")?.iter().cloned());
         } else {
             ensure!(
-                page["kind"] == if since.is_some() { "tasks#tasks" } else { "tasks#taskLists" },
+                page["kind"]
+                    == if since.is_some() {
+                        "tasks#tasks"
+                    } else {
+                        "tasks#taskLists"
+                    },
                 "Incomplete Google task listing"
             );
         }
-        let Some(token) = page.get("nextPageToken") else { return Ok(rows) };
+        let Some(token) = page.get("nextPageToken") else {
+            return Ok(rows);
+        };
         let token = token.as_str().context("Invalid Google task cursor")?;
-        ensure!(!token.is_empty() && tokens.insert(token.to_owned()), "Repeated Google task cursor");
+        ensure!(
+            !token.is_empty() && tokens.insert(token.to_owned()),
+            "Repeated Google task cursor"
+        );
         next = Some(token.to_owned());
     }
     bail!("Google task listing too large")
@@ -66,8 +81,16 @@ pub(super) async fn google(g: &google::Api, path: &str, since: Option<&str>) -> 
 pub(super) async fn google_tasks(g: &google::Api, id: &str, since: &str) -> Result<(Batch, String)> {
     let path = format!("lists/{}/tasks", segment(id)?);
     let now = Timestamp::now();
-    let start = since.parse::<Timestamp>().ok().filter(|t| *t <= now).map(|_| since).unwrap_or("");
-    let mut batch = Batch { full: start.is_empty(), ..Default::default() };
+    let start = since
+        .parse::<Timestamp>()
+        .ok()
+        .filter(|t| *t <= now)
+        .map(|_| since)
+        .unwrap_or("");
+    let mut batch = Batch {
+        full: start.is_empty(),
+        ..Default::default()
+    };
     let fetched = google(g, &path, Some(start)).await;
     let rows = match fetched {
         Err(e) if !batch.full && e.downcast_ref::<reqwest::StatusCode>() == Some(&reqwest::StatusCode::GONE) => {
@@ -82,14 +105,20 @@ pub(super) async fn google_tasks(g: &google::Api, id: &str, since: &str) -> Resu
 
 pub(super) async fn graph(g: &Graph, id: &str, cursor: &str) -> Result<(Batch, String)> {
     let first = format!("{}{TODO}/{}/tasks/delta", base(), segment(id)?);
-    let mut batch = Batch { full: cursor.is_empty(), ..Default::default() };
+    let mut batch = Batch {
+        full: cursor.is_empty(),
+        ..Default::default()
+    };
     let mut url = if batch.full { first.clone() } else { cursor.into() };
     let mut seen = HashSet::new();
     for _ in 0..5000 {
         ensure!(seen.insert(url.clone()), "Repeated Graph task page");
         let page = match g.mail_delta_page(&url).await {
             Err(e) if !batch.full && e.downcast_ref::<reqwest::StatusCode>() == Some(&reqwest::StatusCode::GONE) => {
-                batch = Batch { full: true, ..Default::default() };
+                batch = Batch {
+                    full: true,
+                    ..Default::default()
+                };
                 url = first.clone();
                 seen.clear();
                 continue;
@@ -151,12 +180,18 @@ pub(super) async fn jmap(j: &CollectionApi, start: &str) -> Result<(Batch, Strin
             }
             return Ok((batch, next.into()));
         }
-        ensure!(page["hasMoreChanges"] == true && state != next, "Invalid JMAP task pagination");
+        ensure!(
+            page["hasMoreChanges"] == true && state != next,
+            "Invalid JMAP task pagination"
+        );
         state = next.into();
     }
     let now = j.call("Task/get", json!({"ids":[]})).await?;
     let token = field(&now, "state")?;
-    let mut batch = Batch { full: true, ..Default::default() };
+    let mut batch = Batch {
+        full: true,
+        ..Default::default()
+    };
     batch.collect(j.snapshot("Task", token).await?)?;
     Ok((batch, token.into()))
 }
@@ -174,12 +209,22 @@ pub(super) fn apply(store: &Store, r: &CalendarRow, key: &str, batch: &Batch, ne
         let mut changed = 0;
         let mut removed = batch.removed.clone();
         if batch.full {
-            removed.extend(s.events(Some(r.id))?.into_iter().map(|o| o.url).filter(|id| !batch.rows.contains_key(id)));
+            removed.extend(
+                s.events(Some(r.id))?
+                    .into_iter()
+                    .map(|o| o.url)
+                    .filter(|id| !batch.rows.contains_key(id)),
+            );
         }
         for (id, item) in &batch.rows {
             if r.details.service == JmapTasks {
-                let lists = item["taskListIds"].as_object().context("Unsupported JMAP task format")?;
-                ensure!(!lists.is_empty() && lists.values().all(|v| v == true), "Invalid task memberships");
+                let lists = item["taskListIds"]
+                    .as_object()
+                    .context("Unsupported JMAP task format")?;
+                ensure!(
+                    !lists.is_empty() && lists.values().all(|v| v == true),
+                    "Invalid task memberships"
+                );
                 if !lists.contains_key(key) {
                     removed.insert(id.clone());
                     continue;

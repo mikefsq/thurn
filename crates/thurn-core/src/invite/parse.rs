@@ -58,7 +58,7 @@ pub fn parsed_calendar_part(msg: &mail_parser::Message, receiving_account: &str,
 pub fn parse(text: &str) -> Option<Invite> {
     let root = calendar::parse_ical(text)?;
     let ev = root.master_or_first()?;
-    let obj = Object { graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
+    let obj = Object { task_key: None, graph: Default::default(), id: 0, calendar: 0, url: String::new(), etag: String::new(), ical: root.clone() };
     // Show the first occurrence in the reader's local time.
     let occ = ev.get("DTSTART").and_then(calendar::when).and_then(|w| {
         let start = calendar::in_tz(w, Tz::LOCAL);

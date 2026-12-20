@@ -65,6 +65,36 @@ impl CalendarWin {
             }
             body.append(&row);
         }
+        if let Ok(history)=g.store.task_history() && !history.is_empty(){
+            let recent=gtk::Expander::builder().label("Recent synced task changes").build();
+            let rows=gtk::Box::new(gtk::Orientation::Vertical,4);
+            for h in history{
+                let row=gtk::Box::new(gtk::Orientation::Horizontal,8);
+                let text=label(&format!("{} · {} · {}",h.summary(),cfg.account_label(&h.account),h.action()));
+                text.set_hexpand(true);
+                row.append(&text);
+                let undo=gtk::Button::with_label("Undo…");
+                let (weak,dlg)=(Rc::downgrade(self),dialog.downgrade());
+                undo.connect_clicked(move |_| {
+                    let Some(dialog)=dlg.upgrade() else{return};
+                    let (weak,dlg,id,key)=(weak.clone(),dlg.clone(),h.id.clone(),h.account.clone());
+                    crate::dialogs::confirm(&dialog,"Undo synced task change?",
+                        "This sends a new change to the provider. If the task has changed, undo will stop.","Undo",move||{
+                            let Some(me)=weak.upgrade() else{return};
+                            let Some(g)=me.gui() else{return};
+                            let Ok(a)=g.cfg().pim_account(&key) else{return};
+                            let paths=g.paths.clone();
+                            if let Some(d)=dlg.upgrade(){d.close();}
+                            me.run("Undoing task change",move||thurn_core::send::block_on(cal::undo_task_change(&a,&paths,&id))
+                                .map(|_|"Task change undone".to_string()).map_err(|e|format!("{e:#}")));
+                        });
+                });
+                row.append(&undo);
+                rows.append(&row);
+            }
+            recent.set_child(Some(&rows));
+            body.append(&recent);
+        }
         for account in accounts.iter().filter(|a|a.calendars_enabled()) {
             let button = gtk::Button::with_label(&format!("Browse {}…", account.label()));
             let (weak, dlg, key) = (Rc::downgrade(self), dialog.downgrade(), account.name.clone());

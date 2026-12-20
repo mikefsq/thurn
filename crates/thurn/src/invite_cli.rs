@@ -446,6 +446,7 @@ fn recurring_on_matches_current_lookups() {
         (event("b", weekly) + &event("a", weekly), &[1], true),
     ] {
         let o = calendar::Object {
+            task_key: None,
             graph: Default::default(), id: 1, calendar: 1, url: String::new(), etag: String::new(),
             ical: thurn_dav::ical::parse(&format!("BEGIN:VCALENDAR\n{events}END:VCALENDAR\n")).unwrap(),
         };

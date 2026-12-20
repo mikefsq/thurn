@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 mod changes;
 mod fields;
+pub(super) mod graph_tree;
 const TASKS: &str = "urn:ietf:params:jmap:tasks";
 const GOOGLE: &str = "https://tasks.googleapis.com/tasks/v1/";
 const LISTS: &str = "users/@me/lists";
@@ -72,7 +73,15 @@ impl Api {
         let id = field(v, "id")?;
         segment(id)?;
         let (name, read, edit, props, owned, default, delete) = match self {
-            Self::Google(_) => (field(v, "title")?, true, true, true, true, v["isDefault"].as_bool(), true),
+            Self::Google(_) => (
+                field(v, "title")?,
+                true,
+                true,
+                true,
+                true,
+                v["isDefault"].as_bool(),
+                true,
+            ),
             Self::Graph(_) => {
                 let owned = v["isOwner"].as_bool() == Some(true);
                 let default = v["wellknownListName"].as_str().map(|k| k != "none");
@@ -134,12 +143,19 @@ pub(in crate::calendar) async fn sync(a: &Account, p: &Paths, s: Service) -> Res
     let mut keep = vec![];
     let mut seen = HashSet::new();
     for item in api.lists().await? {
-        let list = api.describe(s, &item)?;
+        let mut list = api.describe(s, &item)?;
+        if s == GraphTasks {
+            list.details.task_extensions = store.state(&a.name, &graph_tree::setting(&list.url))?.is_some();
+        }
         ensure!(seen.insert(list.url.clone()), "Repeated task list");
         let (id, enabled) = store.discover_calendar(&a.name, &list, "")?;
         keep.push(id);
         if enabled && list.subscribed && list.details.rights.read == Some(true) {
-            let row = store.calendars()?.into_iter().find(|c| c.id == id).context("Task list disappeared")?;
+            let row = store
+                .calendars()?
+                .into_iter()
+                .find(|c| c.id == id)
+                .context("Task list disappeared")?;
             lists.push((row, field(&item, "id")?.to_owned()));
         }
     }
@@ -147,7 +163,11 @@ pub(in crate::calendar) async fn sync(a: &Account, p: &Paths, s: Service) -> Res
     if let Api::Jmap(j) = &api {
         if !lists.is_empty() {
             let cursor = &lists[0].0.token;
-            let start = if lists.iter().all(|(r, _)| r.token == *cursor) { cursor } else { "" };
+            let start = if lists.iter().all(|(r, _)| r.token == *cursor) {
+                cursor
+            } else {
+                ""
+            };
             let (batch, next) = changes::jmap(j, start).await?;
             store.transaction(|db| {
                 for (r, key) in &lists {
@@ -160,7 +180,13 @@ pub(in crate::calendar) async fn sync(a: &Account, p: &Paths, s: Service) -> Res
         for (r, key) in lists {
             let (batch, next) = match &api {
                 Api::Google(g) => changes::google_tasks(g, &key, &r.token).await?,
-                Api::Graph(g) => changes::graph(g, &key, &r.token).await?,
+                Api::Graph(g) => {
+                    let (mut batch, next) = changes::graph(g, &key, &r.token).await?;
+                    if r.details.task_extensions {
+                        graph_tree::expand(g, &store, &r, &key, &mut batch).await?;
+                    }
+                    (batch, next)
+                }
                 _ => unreachable!(),
             };
             n += changes::apply(&store, &r, &key, &batch, &next)?;
@@ -191,9 +217,20 @@ async fn jmap_set(
 pub(in crate::calendar) async fn create_list(a: &Account, p: &Paths, name: &str) -> Result<String> {
     let api = Api::connect(a, p, task_service(a).context("Enable tasks")?).await?;
     let id = match &api {
-        Api::Google(g) => field(&g.request("POST", LISTS, Some(json!({"title":name})), None).await?, "id")?.to_owned(),
+        Api::Google(g) => field(
+            &g.request("POST", LISTS, Some(json!({"title":name})), None).await?,
+            "id",
+        )?
+        .to_owned(),
         Api::Graph(g) => field(
-            &g.call(Operation::Post, &format!("{}{TODO}", base()), Some(&json!({"displayName":name})), None).await?.1,
+            &g.call(
+                Operation::Post,
+                &format!("{}{TODO}", base()),
+                Some(&json!({"displayName":name})),
+                None,
+            )
+            .await?
+            .1,
             "id",
         )?
         .to_owned(),
@@ -203,7 +240,14 @@ pub(in crate::calendar) async fn create_list(a: &Account, p: &Paths, name: &str)
                 "Cannot create JMAP task lists in this account"
             );
             let result = j.call("TaskList/get", json!({"ids":[]})).await?;
-            jmap_set(j, "TaskList", None, Some(json!({"name":name})), field(&result, "state")?).await?
+            jmap_set(
+                j,
+                "TaskList",
+                None,
+                Some(json!({"name":name})),
+                field(&result, "state")?,
+            )
+            .await?
         }
     };
     Ok(format!("{}{id}", api.prefix()))
@@ -213,9 +257,17 @@ pub(in crate::calendar) async fn change_list(a: &Account, p: &Paths, c: &Calenda
     let api = Api::connect(a, p, c.details.service).await?;
     let key = api.list(c)?;
     let part = segment(key)?;
-    let list = api.lists().await?.into_iter().find(|v| v["id"] == key).context("List removed")?;
+    let list = api
+        .lists()
+        .await?
+        .into_iter()
+        .find(|v| v["id"] == key)
+        .context("List removed")?;
     let fresh = api.describe(c.details.service, &list)?;
-    ensure!(fresh.name == c.name && fresh.details.owned == c.details.owned, "Task list changed. Refresh first.");
+    ensure!(
+        fresh.name == c.name && fresh.details.owned == c.details.owned,
+        "Task list changed. Refresh first."
+    );
     if let Some(n) = name {
         ensure!(
             c.can_rename() && fresh.details.rights.properties == Some(true) && !n.trim().is_empty(),
@@ -241,7 +293,11 @@ pub(in crate::calendar) async fn change_list(a: &Account, p: &Paths, c: &Calenda
         }
         Api::Graph(g) => {
             g.call(
-                if name.is_some() { Operation::Patch } else { Operation::Delete },
+                if name.is_some() {
+                    Operation::Patch
+                } else {
+                    Operation::Delete
+                },
                 &format!("{}{TODO}/{part}", base()),
                 name.map(|n| json!({"displayName":n})).as_ref(),
                 list["@odata.etag"].as_str(),
@@ -253,11 +309,14 @@ pub(in crate::calendar) async fn change_list(a: &Account, p: &Paths, c: &Calenda
             jmap_set(j, "TaskList", Some(key), name.map(|n| json!({"name":n})), &state).await?;
         }
     }
-    sync(a, p, c.details.service).await.context("List changed. Sync again to refresh it.")?;
+    sync(a, p, c.details.service)
+        .await
+        .context("List changed. Sync again to refresh it.")?;
     Ok(())
 }
 
 pub(super) async fn write(
+    op_id: &str,
     a: &Account,
     p: &Paths,
     c: &Calendar,
@@ -268,9 +327,15 @@ pub(super) async fn write(
     let list = api.list(c)?;
     let id = old.map(|o| o.url.as_str());
     let part = segment(list)?;
-    let suffix = id.map(segment).transpose()?.map(|s| format!("/{s}")).unwrap_or_default();
+    let suffix = id
+        .map(segment)
+        .transpose()?
+        .map(|s| format!("/{s}"))
+        .unwrap_or_default();
     let tag = old.map(|o| o.etag.as_str());
-    let patch = new.map(|r| fields::patch(c.details.service, old.map(|o| &o.ical), r)).transpose()?;
+    let patch = new
+        .map(|r| fields::patch(c.details.service, old.map(|o| &o.ical), r))
+        .transpose()?;
     let key = match &api {
         Api::Google(g) => {
             let mut path = format!("lists/{part}/tasks{suffix}");
@@ -278,18 +343,30 @@ pub(super) async fn write(
             if let Some(parent) = data.as_mut().and_then(|d| d.as_object_mut()?.remove("parent")) {
                 let previous = data.as_mut().and_then(|d| d.as_object_mut()?.remove("previous"));
                 let mut url = reqwest::Url::parse(GOOGLE)?;
-                for (k, v) in [("parent", parent.as_str()), ("previous", previous.as_ref().and_then(Value::as_str))] {
+                for (k, v) in [
+                    ("parent", parent.as_str()),
+                    ("previous", previous.as_ref().and_then(Value::as_str)),
+                ] {
                     if let Some(value) = v.filter(|v| !v.is_empty()) {
                         url.query_pairs_mut().append_pair(k, value);
                     }
                 }
                 let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
                 if let Some(id) = id {
-                    ensure!(data.as_ref() == Some(&json!({})), "Move a Google task separately from editing its fields");
+                    ensure!(
+                        data.as_ref() == Some(&json!({})),
+                        "Move a Google task separately from editing its fields"
+                    );
                     let live = g.request("GET", &path, None, None).await?;
-                    ensure!(live["etag"].as_str() == tag, "Google task changed. Refresh before moving.");
+                    ensure!(
+                        live["etag"].as_str() == tag,
+                        "Google task changed. Refresh before moving."
+                    );
                     g.request("POST", &format!("{path}/move{query}"), None, tag).await?;
-                    sync(a, p, c.details.service).await.context("Task moved. Refresh the list.")?;
+                    Store::open(p)?.task_receipt(op_id, id)?;
+                    sync(a, p, c.details.service)
+                        .await
+                        .context("Task moved. Refresh the list.")?;
                     return Ok(id.to_owned());
                 }
                 path.push_str(&query);
@@ -318,8 +395,8 @@ pub(super) async fn write(
             } else {
                 Operation::Delete
             };
-            let v = g.call(op, &format!("{}{TODO}/{part}/tasks{suffix}", base()), patch.as_ref(), tag).await?.1;
-            v["id"].as_str().or(id).context("Missing Graph task ID")?.to_owned()
+            let url = format!("{}{TODO}/{part}/tasks{suffix}", base());
+            graph_tree::write(g, p, c, old, &url, op, patch).await?
         }
         Api::Jmap(j) => {
             let mut data = patch;
@@ -341,8 +418,62 @@ pub(super) async fn write(
             jmap_set(j, "Task", id, data, &state).await?
         }
     };
-    sync(a, p, c.details.service).await.context("Task changed on the server. Sync again to refresh.")?;
+    Store::open(p)?.task_receipt(op_id, &key)?;
+    sync(a, p, c.details.service)
+        .await
+        .context("Task changed on the server. Sync again to refresh.")?;
     Ok(key)
+}
+
+async fn google_move(g: &google::Api, list: &str, dest: &str, id: &str, tag: &str) -> Result<String> {
+    let path = format!("lists/{}/tasks/{}", segment(list)?, segment(id)?);
+    let live = g.request("GET", &path, None, None).await?;
+    ensure!(
+        live["id"] == id
+            && live["etag"] == tag
+            && live["assignmentInfo"].is_null()
+            && live["recurrence"].is_null()
+            && live["hidden"] != true,
+        "Google task changed or cannot be moved"
+    );
+    let query = reqwest::Url::parse_with_params(GOOGLE, [("destinationTasklist", dest)])?;
+    let url = format!("{path}/move?{}", query.query().context("Missing destination")?);
+    let reply = g.request("POST", &url, None, Some(tag)).await?;
+    Ok(field(&reply, "id")?.into())
+}
+
+pub(super) async fn transfer(
+    a: &Account,
+    p: &Paths,
+    from: &Calendar,
+    to: &Calendar,
+    o: &Object,
+    op: &str,
+) -> Result<String> {
+    let api = Api::connect(a, p, from.details.service).await?;
+    let (list, dest) = (api.list(from)?, api.list(to)?);
+    let id = match &api {
+        Api::Google(g) => google_move(g, list, dest, &o.url, &o.etag).await?,
+        Api::Jmap(j) => {
+            let (v, state) = j.current("Task", &o.url, &o.etag, "Task").await?;
+            ensure!(v["taskListIds"] == json!({(list):true}), "Task membership changed");
+            jmap_set(
+                j,
+                "Task",
+                Some(&o.url),
+                Some(json!({"taskListIds":{(dest):true}})),
+                &state,
+            )
+            .await?;
+            o.url.clone()
+        }
+        _ => bail!("No safe move operation for this task provider"),
+    };
+    Store::open(p)?.task_receipt(op, &id)?;
+    sync(a, p, from.details.service)
+        .await
+        .context("Task moved. Sync again to refresh.")?;
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -360,10 +491,17 @@ mod tests {
         assert_eq!(base.children[0].children[0].text("TRIGGER"), "20270109T120000Z");
         let mut local = base.clone();
         set_completion(&mut local.children[0], true)?;
-        assert_eq!(fields::patch(GraphTasks, Some(&base), &local)?, json!({"status":"completed"}));
+        assert_eq!(
+            fields::patch(GraphTasks, Some(&base), &local)?,
+            json!({"status":"completed"})
+        );
         let mut series = v.clone();
         series["recurrence"] = json!({"pattern":{}});
-        assert!(fields::project(GraphTasks, &series)?.1.children[0].get("X-THURN-READONLY").is_some());
+        assert!(
+            fields::project(GraphTasks, &series)?.1.children[0]
+                .get("X-THURN-READONLY")
+                .is_some()
+        );
         Ok(())
     }
 
@@ -393,8 +531,14 @@ mod tests {
         )?;
         let mut edit = google.clone();
         edit.children[0].set_text("X-THURN-PREVIOUS-V1", "id:sibling");
-        assert_eq!(fields::patch(GoogleTasks, Some(&google), &edit)?, json!({"parent":"parent","previous":"sibling"}));
-        let (_, graph) = fields::project(GraphTasks, &json!({"id":"x","title":"Appointment","categories":["green"]}))?;
+        assert_eq!(
+            fields::patch(GoogleTasks, Some(&google), &edit)?,
+            json!({"parent":"parent","previous":"sibling"})
+        );
+        let (_, graph) = fields::project(
+            GraphTasks,
+            &json!({"id":"x","title":"Appointment","categories":["green"]}),
+        )?;
         let mut edit = graph.clone();
         edit.children[0].set_text("CATEGORIES", "important");
         let mut alarm = Component::new("VALARM");
@@ -411,9 +555,79 @@ mod tests {
     #[test]
     fn jmap_preserves_other_relations() -> Result<()> {
         let mut patch = json!({"parent":"new"});
-        fields::relations(&mut patch, &json!({"relatedTo":{"old":{"relation":{"parent":true,"sibling":true}}}}))?;
+        fields::relations(
+            &mut patch,
+            &json!({"relatedTo":{"old":{"relation":{"parent":true,"sibling":true}}}}),
+        )?;
         assert_eq!(patch["relatedTo"]["old"]["relation"], json!({"sibling":true}));
         assert_eq!(patch["relatedTo"]["new"]["relation"]["parent"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn google_move_checks_revision_and_uses_returned_identity() -> Result<()> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let api = google::Api::connect(format!("http://{}/", listener.local_addr()?).leak(), "fixture".into())?;
+        let server = std::thread::spawn(move || {
+            for (path, body) in [
+                ("GET /lists/work/tasks/old ", json!({"id":"old","etag":"a"})),
+                ("GET /lists/work/tasks/old ", json!({"id":"old","etag":"b"})),
+                (
+                    "POST /lists/work/tasks/old/move?destinationTasklist=in%2Bbox ",
+                    json!({"id":"new","etag":"c"}),
+                ),
+            ] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0; 4096];
+                let n = conn.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with(path), "{request}");
+                if path.starts_with("POST") {
+                    assert!(request.to_lowercase().contains("if-match: b"))
+                }
+                write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.to_string().len()
+                )
+                .unwrap();
+            }
+        });
+        assert!(google_move(&api, "work", "in+box", "old", "stale").await.is_err());
+        assert_eq!(google_move(&api, "work", "in+box", "old", "b").await?, "new");
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_provider_fields_and_hidden_completions_are_protected() -> Result<()> {
+        for k in ["assignmentInfo", "recurrence", "hidden"] {
+            let mut v = json!({"id":"t","title":"Test","status":"completed","etag":"a"});
+            v[k] = if k == "hidden" { json!(true) } else { json!({}) };
+            let (_, r) = fields::project(GoogleTasks, &v)?;
+            assert!(state(&r.children[0]).0);
+            assert!(r.children[0].get("X-THURN-READONLY").is_some());
+        }
+        for (service, v) in [
+            (
+                JmapTasks,
+                json!({"id":"t","uid":"u","taskListIds":{"one":true},"title":"Test","relatedTo":{"a":{"relation":{"parent":true}}},"alerts":{"b":{}},"custom":true}),
+            ),
+            (
+                GraphTasks,
+                json!({"id":"t","title":"Test","linkedResources":[{"id":"r"}],"checklistItems":[{"id":"s"}],"importance":"high","@odata.etag":"v"}),
+            ),
+            (
+                GoogleTasks,
+                json!({"id":"t","title":"Test","links":[{"id":"a"}],"due":"2027-01-02T00:00:00Z","etag":"v"}),
+            ),
+        ] {
+            let (_, r) = fields::project(service, &v)?;
+            let mut next = r.clone();
+            next.children[0].set_text("SUMMARY", "Only title");
+            assert_eq!(fields::patch(service, Some(&r), &next)?, json!({"title":"Only title"}));
+        }
         Ok(())
     }
 
@@ -432,9 +646,13 @@ mod tests {
                 let mut buf = [0; 4096];
                 let n = conn.read(&mut buf).unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                for flag in
-                    ["showCompleted=true", "showHidden=true", "showAssigned=true", "showDeleted=true", "updatedMin="]
-                {
+                for flag in [
+                    "showCompleted=true",
+                    "showHidden=true",
+                    "showAssigned=true",
+                    "showDeleted=true",
+                    "updatedMin=",
+                ] {
                     assert!(req.contains(flag), "{req}");
                 }
                 if page.get("nextPageToken").is_none() {
