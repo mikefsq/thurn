@@ -50,7 +50,7 @@ mail-parser.workspace = true
 spellbook = "0.4"
 # Brand logos: no text, fonts, raster images or compressed SVG.
 resvg = { version = "0.51", default-features = false }
-pangocairo = "0.21"
+pangocairo = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security", "Win32_System_SystemServices"] }
