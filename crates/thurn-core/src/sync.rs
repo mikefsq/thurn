@@ -498,7 +498,7 @@ impl OfflineProgress {
                 remaining += store.body_count(fid, policy.bodies.since(), policy.max_body_size, true)?;
             }
             if ctx.acct.receives_graph() {
-                let (_, deferred) = store.body_retry_status(fid, policy.bodies.since(), policy.max_body_size)?;
+                let (_, deferred) = store.body_retry_status(fid, policy.bodies.since(), policy.max_body_size, false)?;
                 remaining = remaining.saturating_sub(deferred as usize);
             }
             self.remaining = remaining.max(batch);
@@ -616,6 +616,17 @@ impl RemoteIndex {
             .map(|(f, _, m)| (f, m))
             .with_context(|| format!("unknown mailbox {folder}"))
     }
+}
+
+/// Paused Tokio time can jump straight to a timeout before macOS delivers
+/// pending loopback events. Give the kernel a turn before each idle poll.
+#[cfg(test)]
+pub(crate) fn loopback_test(test: impl Future<Output = Result<()>>) -> Result<()> {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().start_paused(true);
+    #[cfg(target_os = "macos")]
+    runtime.on_thread_park(|| std::thread::sleep(Duration::from_millis(5)));
+    runtime.build()?.block_on(test)
 }
 
 #[cfg(test)]

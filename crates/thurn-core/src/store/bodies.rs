@@ -48,12 +48,15 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn body_retry_status(&self, folder: i64, since: Option<i64>, max_size: u64) -> Result<(Option<i64>, i64)> {
-        // Start from the few deferred messages even for a very large folder.
-        Ok(self.db.query_row("SELECT min(r.retry_at), count(*) FILTER (WHERE r.retry_at>unixepoch()) FROM jmap_body_retries r
+    /// Only schedule future retries for work the downloader will select.
+    /// Due rows belong to downloads_due, not the timer for deferred downloads.
+    pub(crate) fn body_retry_status(&self, folder: i64, since: Option<i64>, max_size: u64, include_partial: bool) -> Result<(Option<i64>, i64)> {
+        Ok(self.db.query_row("SELECT min(r.retry_at), count(*) FROM jmap_body_retries r
             CROSS JOIN messages m ON m.id=r.message
-            WHERE m.folder_id=?1 AND m.body_state IN (0,3) AND m.received>=?2 AND m.size<=?3 AND r.attempts<?4",
-            params![folder, since.unwrap_or(i64::MIN), max_size as i64, MAX_BODY_ATTEMPTS], |row| Ok((row.get(0)?, row.get(1)?)))?)
+            WHERE m.folder_id=?1 AND m.received>=?2 AND m.size<=?3 AND r.retry_at>unixepoch()
+              AND (m.body_state=0 OR (?4 AND m.body_state=3 AND r.attempts<?5))",
+            params![folder, since.unwrap_or(i64::MIN), max_size as i64, include_partial, MAX_BODY_ATTEMPTS],
+            |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
 
     pub(crate) fn graph_body_retry(&self, account: &str, since: Option<i64>, max_size: u64) -> Result<Option<i64>> {

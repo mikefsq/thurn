@@ -15,7 +15,9 @@ pub(super) enum Action {
     Event,
     Contact,
     Settings,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Sync,
+    #[cfg(target_os = "linux")]
     Quit,
     Login,
 }
@@ -103,6 +105,7 @@ impl Gui {
             Action::Event => self.calendar_window().new_event_now(),
             Action::Contact => self.address_book().new_card(false, "", "", None),
             Action::Settings => settings::Settings::open(self),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Action::Sync => {
                 self.engine.sync_now();
                 self.calendar_sync.request();
@@ -110,6 +113,7 @@ impl Gui {
                 self.contact_sync.request();
                 self.refresh_contacts_if_due();
             }
+            #[cfg(target_os = "linux")]
             Action::Quit => self.request_quit(),
             Action::Login => {
                 let prefs = &self.cfg().view;
@@ -121,7 +125,7 @@ impl Gui {
     }
 
     pub(super) fn background_enabled(&self) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", target_os = "macos"))
             && self.cfg().view.background
             && self
                 .window
@@ -160,6 +164,10 @@ impl Gui {
                 }
                 g.preview.show_status("");
                 window.set_visible(false);
+                #[cfg(target_os = "macos")]
+                if macos::needs_surface_reset() && window.is_realized() && !window.is_mapped() {
+                    gtk::prelude::WidgetExt::unrealize(window);
+                }
                 #[cfg(feature = "blitz")]
                 g.html.release();
             } else {
@@ -181,14 +189,14 @@ impl Gui {
                 if let Some(g) = weak.upgrade()
                     && !g.quitting.get()
                     && !g.background_enabled()
-                    && let Some(app) = g.window.application()
+                    && let Some(app) = g.application.upgrade()
                     && !app.windows().iter().any(|w| w.is_visible())
                 {
                     g.request_quit();
                 }
             });
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.tray.configure(self);
     }
 
@@ -267,11 +275,14 @@ impl Gui {
         if let Some(s) = settings {
             s.close();
         }
-        if let Some(app) = self.window.application() {
+        // A native close can detach Mail before the last window is removed.
+        // Quit the owning application even when Mail no longer has one.
+        if let Some(app) = self.application.upgrade() {
+            log::info!("Quitting Thurn (pid {})", std::process::id());
+            app.quit();
             for window in app.windows() {
                 window.destroy();
             }
-            app.quit();
         }
     }
 }

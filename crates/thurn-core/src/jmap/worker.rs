@@ -98,7 +98,7 @@ pub(crate) async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, o
                     Err(error) => return Err(sign_in_error(error).context("JMAP download message bodies")),
                 }
             }
-            if let (Some(t), count) = store.body_retry_status(*fid, ctx.acct.sync.bodies.since(), ctx.acct.sync.max_body_size)? {
+            if let (Some(t), count) = store.body_retry_status(*fid, ctx.acct.sync.bodies.since(), ctx.acct.sync.max_body_size, whole_messages)? {
                 waiting += count;
                 retry_at = Some(retry_at.map_or(t, |previous: i64| previous.min(t)));
             }
@@ -106,13 +106,13 @@ pub(crate) async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, o
         *attempt = 0;
         if retry_at.is_some() {
             if once { bail!("JMAP body downloads pending retry"); }
-            ctx.checked(format!("Mail checked. Offline downloads waiting to retry: {waiting}"));
+            ctx.checked(format!("Mail checked. Message downloads pending retry: {waiting}"));
         } else {
             ctx.checked("up to date");
         }
         if once { return Ok(()); }
         if local_pending { continue; }
-        let wait = retry_at.map(|t| Duration::from_secs((t - jiff::Timestamp::now().as_second()).max(0) as u64))
+        let wait = retry_at.map(|t| Duration::from_secs((t - jiff::Timestamp::now().as_second()).max(1) as u64))
             .unwrap_or(ctx.acct.sync.poll_interval);
         let keep_running = crate::sync::cache::wait(async {
             tokio::select! {

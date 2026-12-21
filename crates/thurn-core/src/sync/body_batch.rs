@@ -180,6 +180,25 @@ mod tests {
     }
 
     #[test]
+    fn partial_retries_only_wake_sync_for_scheduled_upgrades() -> Result<()> {
+        let (_dir, ctx, store, f, _, _) = fixture();
+        let uid = store.uid_for(f, "part")?;
+        store.insert_headers(f, &[parse_header(uid, RAW, None, 100, 0)])?;
+        store.store_partial(f, uid, RAW)?;
+        store.defer_body(f, uid)?;
+        assert_eq!(store.body_retry_status(f, None, 100, false)?, (None, 0));
+        assert!(matches!(store.body_retry_status(f, None, 100, true)?, (Some(_), 1)));
+
+        let db = rusqlite::Connection::open(ctx.paths.db())?;
+        db.execute("UPDATE jmap_body_retries SET retry_at=0", [])?;
+        assert_eq!(store.body_retry_status(f, None, 100, false)?, (None, 0));
+        assert_eq!(store.body_retry_status(f, None, 100, true)?, (None, 0));
+        assert!(store.downloads_due(f, None, 100, 10, false)?.is_empty());
+        assert_eq!(store.downloads_due(f, None, 100, 10, true)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn exhausted_partial_keeps_local_copy_until_manual_download() -> Result<()> {
         let (_dir, ctx, store, f, _, _) = fixture();
         let uid = store.uid_for(f, "part")?;
@@ -191,7 +210,7 @@ mod tests {
         }
         let db = rusqlite::Connection::open(ctx.paths.db())?;
         db.execute("UPDATE jmap_body_retries SET retry_at=0", [])?;
-        assert_eq!(store.body_retry_status(f, None, 100)?, (None, 0));
+        assert_eq!(store.body_retry_status(f, None, 100, true)?, (None, 0));
         assert_eq!(store.body_count(f, None, 100, true)?, 0);
         assert!(store.downloads_due(f, None, 100, 10, true)?.is_empty());
         assert_eq!(store.load_body(t.id)?.as_deref(), Some(RAW));

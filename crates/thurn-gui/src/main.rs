@@ -35,7 +35,7 @@ use devshots::DemoStep;
 
 mod addressbook;
 mod background;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tray;
 #[cfg(target_os = "linux")]
 mod calendar_bus;
@@ -289,6 +289,7 @@ struct Windows {
 }
 
 struct Gui {
+    application: glib::WeakRef<gtk::Application>,
     windows: Windows,
     send_queue: sending::SendQueue,
     folder_state: folders_view::FolderState,
@@ -344,7 +345,7 @@ struct Gui {
     notification_pending: Cell<bool>,
     #[cfg(unix)]
     badge: Rc<badge::Badge>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     tray: tray::Tray,
     quitting: Cell<bool>,
     launched: i64,
@@ -468,7 +469,10 @@ mod notification_tests {
 
 fn menus(app: &gtk::Application) {
     #[cfg(target_os = "macos")]
-    macos::follow_appearance();
+    {
+        macos::install_frame_workarounds();
+        macos::follow_appearance();
+    }
     gtk::Window::set_default_icon_name("dev.thurn.Mail");
     menus::build(app);
 }

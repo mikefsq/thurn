@@ -219,7 +219,7 @@ impl CalendarWin {
             self.show_saved_event(&event);
         } else {
             self.status.set_text("This event has moved or is no longer available.");
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             g.tray.refresh_events(&g);
         }
     }

@@ -131,6 +131,8 @@ pub struct ViewPrefs {
     pub start_at_login: bool,
     pub start_hidden: bool,
     pub tray_events: bool,
+    /// Show the optional macOS status item independently of window lifetime.
+    pub macos_menu_bar: bool,
     /// Message lines per wheel step. Accepts fractional values. Unset uses the default
     /// step.
     pub message_scroll_lines: Option<f64>,
@@ -149,7 +151,7 @@ pub(super) fn yes() -> bool {
 impl Default for ViewPrefs {
     fn default() -> Self {
         ViewPrefs { default: DefaultView::Clean, reading_width: ReadingWidth::default(), _legacy_renderer: None, mark_read_seconds: 1, smooth_scrolling: true, list_scroll_lines: None, message_scroll_lines: None, notify: true, vip_only: false, vip_verified: false, private_notifications: false, unread_badge: true,
-            background: false, start_at_login: false, start_hidden: false, tray_events: false }
+            background: cfg!(target_os = "macos"), start_at_login: false, start_hidden: false, tray_events: false, macos_menu_bar: false }
     }
 }
 

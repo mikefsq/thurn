@@ -133,6 +133,8 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         ("win.sync", &["F5"], "Get new messages"),
         ("win.settings", &["<Control>comma"], "Settings"),
         ("win.open-file", &["<Control>o"], "Open file"),
+        #[cfg(target_os = "macos")]
+        ("app.minimize", &["<Meta>m"], "Minimize"),
         ("app.close-window", &["<Control>w"], "Close window"),
         ("win.zoom-in", &["<Control>plus", "<Control>equal", "<Control>KP_Add"], "Zoom in"),
         ("win.zoom-out", &["<Control>minus", "<Control>KP_Subtract"], "Zoom out"),

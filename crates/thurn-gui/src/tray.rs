@@ -1,24 +1,39 @@
-//! Linux StatusNotifierItem and DBusMenu, served on GTK's main context.
-//! A dedicated connection lets us withdraw the item without disconnecting
-//! the application or its notifications from the session bus.
+//! Shared desktop menu, window actions and private calendar agenda.
+//! Linux publishes it over D-Bus. macOS uses the Dock and an optional status item.
 use super::{background::Action, *};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
 use glib::Variant;
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use thurn_core::calendar::{self as cal, Tz};
 
+#[cfg(target_os = "linux")]
 const ITEM: &str = "/StatusNotifierItem";
+#[cfg(target_os = "linux")]
 const MENU: &str = "/Menu";
+#[cfg(target_os = "linux")]
 const SNI: &str = "org.kde.StatusNotifierItem";
+#[cfg(target_os = "linux")]
 const DBUSMENU: &str = "com.canonical.dbusmenu";
+#[cfg(target_os = "linux")]
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+#[cfg(target_os = "linux")]
 const ICON: &str = "dev.thurn.Mail";
 
 #[derive(Default)]
 pub(super) struct Tray {
+    #[cfg(target_os = "linux")]
     connection: RefCell<Option<gio::DBusConnection>>,
+    #[cfg(target_os = "linux")]
     stop: RefCell<Option<Box<dyn FnOnce()>>>,
+    #[cfg(target_os = "linux")]
     generation: Cell<u64>,
+    #[cfg(target_os = "linux")]
     revision: Cell<u32>,
+    #[cfg(target_os = "macos")]
+    menu_bar: Cell<bool>,
     next_id: Cell<i32>,
     entries: RefCell<Vec<Entry>>,
     events: RefCell<Vec<EventLink>>,
@@ -53,9 +68,12 @@ struct Entry {
     target: Target,
 }
 
+#[cfg(target_os = "linux")]
 type Props = HashMap<&'static str, Variant>;
+#[cfg(target_os = "linux")]
 type Layout = (i32, Props, Vec<Variant>);
 
+#[cfg(target_os = "linux")]
 impl Entry {
     fn props(&self) -> Props {
         let mut props = Props::new();
@@ -82,6 +100,7 @@ impl Entry {
     }
 }
 
+#[cfg(target_os = "linux")]
 // Uninstalled builds may have no theme icon. The tray protocol uses ARGB
 // in network byte order, while GdkPixbuf stores RGBA.
 fn pixmaps() -> Variant {
@@ -103,6 +122,7 @@ fn pixmaps() -> Variant {
 }
 
 impl Tray {
+    #[cfg(target_os = "linux")]
     pub fn configure(&self, gui: &Rc<Gui>) {
         self.disconnect();
         if !gui.background_enabled() {
@@ -136,6 +156,7 @@ impl Tray {
         });
     }
 
+    #[cfg(target_os = "linux")]
     fn disconnect(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.watched.set(false);
@@ -150,6 +171,7 @@ impl Tray {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn register(&self, gui: &Rc<Gui>, bus: gio::DBusConnection) -> Result<(), glib::Error> {
         let xml = gio::DBusNodeInfo::for_xml(include_str!("tray.xml"))?;
         let weak = gui.weak.clone();
@@ -241,6 +263,11 @@ impl Tray {
     }
 
     pub fn update(&self, g: &Gui) {
+        #[cfg(target_os = "macos")]
+        if !self.watched.get() || g.quitting.get() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
         let Some(bus) = self.connection.borrow().clone() else {
             return;
         };
@@ -271,8 +298,10 @@ impl Tray {
             });
         };
         add(0, -1, "", Target::Submenu);
-        let count = g.folders.inbox_unread();
-        let mail = if g.cfg().view.unread_badge && count > 0 {
+        let cfg = g.cfg();
+        let prefs = &cfg.view;
+        let count = if prefs.unread_badge { g.folders.inbox_unread() } else { 0 };
+        let mail = if count > 0 {
             format!("Mail ({count})")
         } else {
             "Mail".into()
@@ -291,7 +320,7 @@ impl Tray {
             .into_iter()
             .filter(|w| w.is_visible())
             .collect();
-        if !windows.is_empty() || g.cfg().view.tray_events {
+        if !windows.is_empty() || prefs.tray_events {
             add(8, 0, "", Target::Separator);
         }
         if !windows.is_empty() {
@@ -305,7 +334,7 @@ impl Tray {
                 );
             }
         }
-        if g.cfg().view.tray_events {
+        if prefs.tray_events {
             add(10, 0, "Upcoming Events", Target::Submenu);
             if self.events.borrow().is_empty() {
                 add(11, 10, "No events in the next 24 hours", Target::Empty);
@@ -317,43 +346,41 @@ impl Tray {
         add(12, 0, "", Target::Separator);
         add(13, 0, "Sync Now", Target::Action(Action::Sync));
         add(14, 0, "Settings…", Target::Action(Action::Settings));
+        #[cfg(target_os = "linux")]
         add(15, 0, "Quit", Target::Action(Action::Quit));
-        if *old == menu {
+        #[cfg(target_os = "macos")]
+        let visibility_changed = self.menu_bar.replace(prefs.macos_menu_bar) != prefs.macos_menu_bar;
+        #[cfg(target_os = "linux")]
+        let visibility_changed = false;
+        if *old == menu && !visibility_changed {
             return;
         }
         drop(old);
         self.entries.replace(menu);
-        let version = self.revision.get().wrapping_add(1);
-        self.revision.set(version);
-        let _ = bus.emit_signal(
-            None,
-            MENU,
-            DBUSMENU,
-            "LayoutUpdated",
-            Some(&(version, 0i32).to_variant()),
-        );
+        #[cfg(target_os = "macos")]
+        macos::publish(&self.entries.borrow(), self.menu_bar.get(), count);
+        #[cfg(target_os = "linux")]
+        {
+            let version = self.revision.get().wrapping_add(1);
+            self.revision.set(version);
+            let _ = bus.emit_signal(
+                None,
+                MENU,
+                DBUSMENU,
+                "LayoutUpdated",
+                Some(&(version, 0i32).to_variant()),
+            );
+        }
     }
 
+    #[cfg(target_os = "linux")]
     fn call(&self, g: &Gui, name: &str, args: &Variant) -> Option<Variant> {
         let menu = self.entries.borrow();
         let find = |id| menu.iter().find(|e| e.id == id);
         let event = |id, kind: &str| {
             let Some(entry) = find(id) else { return false };
             if kind == "clicked" {
-                let (weak, target) = (g.weak.clone(), entry.target.clone());
-                glib::idle_add_local_once(move || {
-                    let Some(g) = weak.upgrade() else { return };
-                    match target {
-                        Target::Action(action) => g.launch(action),
-                        Target::Window(w) => {
-                            if let Some(w) = w.upgrade() {
-                                w.present();
-                            }
-                        }
-                        Target::Event(e) => g.calendar_window().show_occurrence(e.calendar, &e.uid, e.start),
-                        _ => {}
-                    }
-                });
+                Self::dispatch(g, entry.target.clone());
             }
             true
         };
@@ -393,6 +420,23 @@ impl Tray {
         })
     }
 
+    fn dispatch(g: &Gui, target: Target) {
+        let weak = g.weak.clone();
+        glib::idle_add_local_once(move || {
+            let Some(g) = weak.upgrade() else { return };
+            match target {
+                Target::Action(action) => g.launch(action),
+                Target::Window(w) => {
+                    if let Some(w) = w.upgrade() {
+                        w.present();
+                    }
+                }
+                Target::Event(e) => g.calendar_window().show_occurrence(e.calendar, &e.uid, e.start),
+                _ => {}
+            }
+        });
+    }
+
     fn cancel_events(&self) {
         self.calendar_version
             .set(self.calendar_version.get().wrapping_add(1));
@@ -403,7 +447,12 @@ impl Tray {
 
     pub fn refresh_events(&self, g: &Gui) {
         self.cancel_events();
+        #[cfg(target_os = "linux")]
         if self.connection.borrow().is_none() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !self.watched.get() {
             return;
         }
         // Drop titles immediately, before the asynchronous agenda refresh.

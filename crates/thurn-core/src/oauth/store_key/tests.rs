@@ -282,6 +282,8 @@ fn two_processes_rotate_one_profile() -> Result<()> {
         }
         match listener.accept() {
             Ok((mut socket, _)) => {
+                // macOS inherits the listener's nonblocking mode on accept.
+                socket.set_nonblocking(false)?;
                 socket.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut input = BufReader::new(&socket);
                 let mut len = 0;

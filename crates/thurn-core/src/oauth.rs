@@ -91,6 +91,13 @@ pub fn default_client_id(provider: Provider) -> Option<&'static str> {
     build_registration(provider).map(|(id, _)| id)
 }
 
+/// Whether sign-in needs a client ID from the user before it can start.
+pub fn missing_registration(acct: &Account) -> bool {
+    matches!(&acct.auth, Auth::Oauth2 { provider, client_id, .. }
+        if client_id.as_deref().is_none_or(|id| id.trim().is_empty())
+            && build_registration(*provider).is_none())
+}
+
 pub fn require_registration(provider: Provider) -> Result<()> {
     anyhow::ensure!(build_registration(provider).is_some(),
         "This build has no {provider:?} OAuth registration. Enter your own OAuth credentials.");
@@ -162,9 +169,10 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
                     None if *client_secret_stored => Some(stored_client_secret(acct)?),
                     None => None,
                 }),
-                None => build_registration(*provider).map(|(id, secret)| (id, secret.map(str::to_owned))).with_context(|| format!(
+                None => build_registration(*provider).map(|(id, secret)| (id, secret.map(str::to_owned)))
+                    .with_context(|| crate::sync::retry::SignInRequired(format!(
                     "This build has no {provider:?} OAuth registration. Set your credentials in Account Settings → Servers → Sign-in."
-                ))?,
+                )))?,
             };
             Ok(OAuthCfg { ep, client_id, client_secret })
         }
@@ -994,17 +1002,20 @@ provider="google"
     for id in [None, Some("  ")] {
         if let Auth::Oauth2 { client_id, .. } = &mut acct.auth { *client_id = id.map(str::to_owned); }
         let resolved = oauth_cfg(&acct);
+        assert_eq!(missing_registration(&acct), !built_in);
         if let Some(id) = default_client_id(Provider::Google) {
             let resolved = resolved.unwrap();
             assert!(resolved.client_id == id);
             assert!(resolved.client_secret.as_deref() == option_env!("THURN_GOOGLE_CLIENT_SECRET").map(str::trim));
         } else {
-            assert!(resolved.is_err());
+            let error = resolved.err().unwrap().context("connecting to IMAP");
+            assert!(crate::sync::retry::needs_sign_in(&error));
         }
     }
     // A custom ID can never borrow the build's client secret.
     if let Auth::Oauth2 { client_id, .. } = &mut acct.auth { *client_id = Some("custom".into()); }
     let custom = oauth_cfg(&acct).unwrap();
+    assert!(!missing_registration(&acct));
     assert_eq!(custom.client_id, "custom");
     assert!(custom.client_secret.is_none());
 }

@@ -270,6 +270,15 @@ impl log::Log for FileLog {
         if !self.enabled(r.metadata()) {
             return;
         }
+        // html5ever emits the same warning for every misplaced table token.
+        // Keep one diagnostic per process without dropping other parser warnings.
+        static WARNED_TABLE: AtomicBool = AtomicBool::new(false);
+        if r.level() == log::Level::Warn && r.target() == "html5ever::tree_builder"
+            && r.args().as_str() == Some("foster parenting not implemented")
+            && WARNED_TABLE.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
         let account = r.key_values().get(log::kv::Key::from_str("account")).and_then(|v| v.to_borrowed_str());
         let text = record_text(r.args().to_string(), account, REDACT.load(Ordering::Relaxed), &self.accounts);
         let line = format!("{} {:<5} {}: {}\n", jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f"), r.level(), diagnostic(r.target()), text);
@@ -365,11 +374,15 @@ mod tests {
             super::configure(&crate::config::LogPrefs { level: None, redact: Some(redact) });
             let page = thurn_render::html_to_text(r#"<p title="PrivateAttribute">PrivateBody</p>"#, 80);
             assert!(page.plain_text().contains("PrivateBody"));
+            log::warn!(target: "html5ever::tree_builder", "foster parenting not implemented");
+            log::warn!(target: "html5ever::tree_builder", "other parser warning");
             log::debug!("finished rendering test message");
         }
         log::logger().flush();
         let text = std::fs::read_to_string(path)?;
         assert_eq!(text.matches("finished rendering test message").count(), 2);
+        assert_eq!(text.matches("foster parenting not implemented").count(), 1);
+        assert_eq!(text.matches("other parser warning").count(), 2);
         assert!(!text.contains("PrivateBody") && !text.contains("PrivateAttribute"));
         Ok(())
     }

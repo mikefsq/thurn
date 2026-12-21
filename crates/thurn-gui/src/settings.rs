@@ -843,7 +843,7 @@ impl Settings {
             hide.set_active(!gui.menubar.get_visible());
             hide.set_tooltip_text(Some("The macOS menu bar stays available at the top of the screen."));
             grid.attach(&hide, 1, 1, 1, 1);
-            self.field(&grid, 2, "", "", &["view", "unread_badge"], Kind::CheckOn, "Show unread count on the Dock icon");
+            self.field(&grid, 2, "", "", &["view", "unread_badge"], Kind::CheckOn, "Show unread count on the Dock icon and in the menu bar");
             hide
         };
         self.data.borrow_mut().appearance = Some(AppearanceForm {
@@ -963,7 +963,7 @@ impl Settings {
             };
             update(&formats);
             formats.connect_selected_notify(update);
-            let t = self.tab(if cfg!(target_os = "linux") { "Notifications & Background" } else { "Notifications" });
+            let t = self.tab(if cfg!(any(target_os = "linux", target_os = "macos")) { "Notifications & Background" } else { "Notifications" });
             let g = self.section(&t, "Notifications");
             let mode = if !cfg.view.notify { 2 } else { u32::from(cfg.view.vip_only) };
             self.field(&g, 3, "", "New mail", &["view", "notify"], Kind::Notifications(mode), "");
@@ -988,6 +988,14 @@ impl Settings {
             mode.connect_selected_notify(update);
             #[cfg(all(unix, not(target_os = "macos")))]
             self.field(&g, 7, "", "App icon", &["view", "unread_badge"], Kind::CheckOn, "Show the unread count from All Inboxes");
+            #[cfg(target_os = "macos")]
+            {
+                let g = self.section(&t, "Background");
+                self.field(&g, 0, "", "", &["view", "background"], Kind::CheckOn, "Keep Thurn running when all windows are closed");
+                self.field(&g, 1, "", "", &["view", "macos_menu_bar"], Kind::Check, "Show Thurn in the menu bar");
+                self.field(&g, 2, "", "", &["view", "tray_events"], Kind::Check, "Show upcoming events in the Dock and menu bar menus");
+                Self::account_detail(&g, 3, "", "Click the Dock icon to reopen Mail. Choose Quit to stop background sync.");
+            }
             #[cfg(target_os = "linux")]
             {
                 let g = self.section(&t, "Background");

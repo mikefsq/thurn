@@ -177,6 +177,8 @@ pub(crate) fn build(app: &gtk::Application) {
     );
 
     let w = gio::Menu::new();
+    #[cfg(target_os = "macos")]
+    w.append(Some("Minimize"), Some("app.minimize"));
     w.append_section(None, &section(&[("Message Viewer", "app.main-window"), ("Bring All to Front", "app.front")]));
     WINDOWS.with(|m| w.append_section(None, m));
     bar.append_submenu(Some("_Window"), &w);

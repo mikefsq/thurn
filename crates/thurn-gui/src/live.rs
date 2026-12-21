@@ -211,14 +211,20 @@ impl Gui {
         if old.view.unread_badge != cfg.view.unread_badge {
             self.badge.update(cfg.view.unread_badge, self.folders.inbox_unread());
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if old.view.background != cfg.view.background {
+            #[cfg(target_os = "linux")]
+            self.tray.configure(self);
+            if !cfg.view.background && !self.window.is_visible() {
+                self.window.present();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if old.view.macos_menu_bar != cfg.view.macos_menu_bar || old.view.unread_badge != cfg.view.unread_badge {
+            self.tray.update(self);
+        }
         #[cfg(target_os = "linux")]
         {
-            if old.view.background != cfg.view.background {
-                self.tray.configure(self);
-                if !cfg.view.background && !self.window.is_visible() {
-                    self.window.present();
-                }
-            }
             if old.view.background != cfg.view.background || old.view.start_at_login != cfg.view.start_at_login {
                 let enabled = self.background_enabled() && cfg.view.start_at_login;
                 if self.window.application().is_some_and(|a| !a.flags().contains(gio::ApplicationFlags::NON_UNIQUE))
@@ -313,7 +319,7 @@ impl Gui {
         let reminders = calendars || identities || old.calendar.reminders != cfg.calendar.reminders
             || old.calendar.notify_minutes != cfg.calendar.notify_minutes;
         if reminders { self.refresh_reminders(); }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !reminders && (old.view.tray_events != cfg.view.tray_events || old.calendar.private_reminders != cfg.calendar.private_reminders) {
             self.tray.refresh_events(self);
         }

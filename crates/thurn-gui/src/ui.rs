@@ -357,6 +357,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         "default-body-view", Some(glib::VariantTy::STRING), &cfg.view.default.as_str().to_variant(),
     );
     let gui = Rc::new_cyclic(|weak| Gui {
+        application: app.downgrade(),
         rows: Default::default(),
         folder_state: folders_view::FolderState { excluded: RefCell::new(st.excluded_accounts.clone()), collapsed: RefCell::new(st.collapsed.clone()), ..Default::default() },
         send_queue: Default::default(),
@@ -420,7 +421,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         launched, synced_inboxes, notification_pending: Cell::new(false),
         #[cfg(unix)]
         badge: badge::Badge::new(app),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         tray: Default::default(),
         quitting: Cell::new(false),
         next_file_id: Cell::new(-1),

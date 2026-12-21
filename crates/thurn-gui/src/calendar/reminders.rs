@@ -156,11 +156,10 @@ impl Gui {
     }
 
     pub(crate) fn refresh_reminders(self: &Rc<Self>) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.tray.refresh_events(self);
         #[cfg(target_os = "linux")]
-        {
-            self.tray.refresh_events(self);
-            crate::calendar_bus::changed(self);
-        }
+        crate::calendar_bus::changed(self);
         let r = &self.reminders;
         if let Some(timer) = r.timer.take() {
             timer.remove();

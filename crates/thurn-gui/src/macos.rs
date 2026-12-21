@@ -1,9 +1,88 @@
 //! AppKit integration. GTK owns the main thread and application lifecycle.
-use gtk::{gio, prelude::*};
+use gtk::{gio, glib, prelude::*};
 use std::{
     ffi::{CString, c_char},
     rc::Rc,
 };
+
+const SKIPPED_FRAME: &str = "gdk_frame_timings_presented() called on skipped frame.";
+
+fn skipped_frame_warning(level: glib::LogLevel, fields: &[glib::LogField<'_>]) -> bool {
+    level == glib::LogLevel::Warning
+        && fields.iter().any(|f| f.key() == "GLIB_DOMAIN" && f.value_str() == Some("Gdk"))
+        && fields.iter().any(|f| f.key() == "MESSAGE" && f.value_str() == Some(SKIPPED_FRAME))
+}
+
+#[test]
+fn only_gdk_skipped_frame_warnings_go_to_debug() {
+    use glib::{LogField, LogLevel, gstr};
+    let matches = |level, domain: &[u8], message: &[u8]| {
+        skipped_frame_warning(level, &[
+            LogField::new(gstr!("MESSAGE"), message),
+            LogField::new(gstr!("GLIB_DOMAIN"), domain),
+        ])
+    };
+    assert!(matches(LogLevel::Warning, b"Gdk", SKIPPED_FRAME.as_bytes()));
+    assert!(!matches(LogLevel::Critical, b"Gdk", SKIPPED_FRAME.as_bytes()));
+    assert!(!matches(LogLevel::Warning, b"Gtk", SKIPPED_FRAME.as_bytes()));
+    assert!(!matches(LogLevel::Warning, b"Gdk", b"gdk_frame_timings_presented() called on discarded frame."));
+}
+
+// This GTK backend thaws on every show but only freezes on construction.
+// Recreate the native surface after hiding a reusable popup or Mail window.
+pub(super) fn needs_surface_reset() -> bool {
+    gtk::minor_version() == 24 && gtk::micro_version() <= 2
+}
+
+pub(super) fn install_frame_workarounds() {
+    use glib::{gobject_ffi as ffi, translate::*};
+
+    if !needs_surface_reset() {
+        return;
+    }
+    unsafe extern "C" fn hidden(
+        _: *mut ffi::GSignalInvocationHint,
+        _: u32,
+        values: *const ffi::GValue,
+        _: glib::ffi::gpointer,
+    ) -> glib::ffi::gboolean {
+        // SAFETY: GtkWidget::hide holds its instance (the first value) alive
+        // throughout the signal. The class handler has already unmapped it.
+        let widget: Borrowed<gtk::Widget> = unsafe {
+            from_glib_borrow(ffi::g_value_get_object(values).cast::<gtk::ffi::GtkWidget>())
+        };
+        if widget.is_realized() && !widget.get_visible() && !widget.is_mapped()
+            && let Some(native) = widget.downcast_ref::<gtk::Native>()
+            && native.surface().is_some_and(|s| s.is::<gtk::gdk::Popup>())
+        {
+            widget.unrealize();
+        }
+        glib::ffi::GTRUE
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        // The macOS display link can report presentation after GTK has
+        // skipped an empty frame. Preserve explicit fatal-warning debugging.
+        if !std::env::var("G_DEBUG").is_ok_and(|v| v.contains("fatal-warnings")) {
+            glib::log_set_writer_func(|level, fields| {
+                if skipped_frame_warning(level, fields) {
+                    log::debug!(target: "Gdk", "{SKIPPED_FRAME}");
+                    glib::LogWriterOutput::Handled
+                } else {
+                    glib::log_writer_default(level, fields)
+                }
+            });
+        }
+        // Initialize the class before looking up its signal.
+        let _class = glib::Class::<gtk::Widget>::from_type(gtk::Widget::static_type());
+        // SAFETY: the hook takes no user data and lives for the entire process.
+        unsafe {
+            let id = ffi::g_signal_lookup(c"hide".as_ptr(), gtk::Widget::static_type().into_glib());
+            ffi::g_signal_add_emission_hook(id, 0, Some(hidden), std::ptr::null_mut(), None);
+        }
+    });
+}
 
 /// Configure only the distributable app. A local Homebrew build has no
 /// loader template and continues to use its installed GTK resources.

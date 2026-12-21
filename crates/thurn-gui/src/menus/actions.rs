@@ -132,6 +132,12 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     add("shortcuts", Box::new(|g| shortcuts_window(&g.window)));
     add("about", Box::new(about));
 
+    #[cfg(target_os = "macos")]
+    crate::add_action(app, gui, "minimize", |g| {
+        if let Some(w) = g.application.upgrade().and_then(|a| a.active_window()).filter(|w| w.is_visible()) {
+            w.minimize();
+        }
+    });
     // Resolve the target window when the action runs.
     let a = gio::SimpleAction::new("close-window", None);
     let ap = app.clone();
@@ -245,7 +251,7 @@ thread_local! {
 }
 
 pub(super) fn fill_windows(app: &gtk::Application) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(g) = crate::GUI.with(|g| g.borrow().clone()) { g.tray.update(&g); }
     let list = windows(app);
     let titles: Vec<String> = list.iter().map(|w| w.title().map(|t| t.to_string()).unwrap_or_default()).collect();

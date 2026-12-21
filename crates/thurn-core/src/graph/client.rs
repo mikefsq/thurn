@@ -409,14 +409,16 @@ pub(crate) mod tests {
         result.map(|_| ())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn graph_mime_upload_uses_progress_deadlines() -> Result<()> {
-        transfer::tests::check_upload(async |url, bytes| {
-            let origin = url.split_once("/me/").unwrap().0.to_owned();
-            let graph = Graph { http: client(&origin)?, origin, token: "test".to_owned().into(), mail_account: None };
-            graph.call_raw(Operation::Post, &url, Some(("text/plain", bytes)), None).await?;
-            Ok(())
-        }).await
+    #[test]
+    fn graph_mime_upload_uses_progress_deadlines() -> Result<()> {
+        crate::sync::loopback_test(async {
+            transfer::tests::check_upload(async |url, bytes| {
+                let origin = url.split_once("/me/").unwrap().0.to_owned();
+                let graph = Graph { http: client(&origin)?, origin, token: "test".to_owned().into(), mail_account: None };
+                graph.call_raw(Operation::Post, &url, Some(("text/plain", bytes)), None).await?;
+                Ok(())
+            }).await
+        })
     }
 
     #[tokio::test]

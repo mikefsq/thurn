@@ -86,56 +86,60 @@ async fn empty_push_reconnects_and_rechecks_but_repeated_errors_surface() -> Res
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn push_reconnects_are_bounded_during_delayed_recovery() -> Result<()> {
-    let (_dir, mut ctx, _store, _, _, _events) = crate::sync::maildir_tests::fixture();
-    let (seen, mut attempts) = tokio::sync::mpsc::unbounded_channel();
-    let start = Instant::now();
-    let port = fake_jmap(move |method, _| {
-        assert_eq!(method, "EventSource");
-        let elapsed = start.elapsed().as_secs();
-        seen.send(elapsed).unwrap();
-        match elapsed {
-            0 => Ok(json!(": heartbeat\n\n")), // break a previously working stream
-            1..600 => Err("503 Unavailable"),
-            _ => Ok(json!(0)),
+#[test]
+fn push_reconnects_are_bounded_during_delayed_recovery() -> Result<()> {
+    crate::sync::loopback_test(async {
+        let (_dir, mut ctx, _store, _, _, _events) = crate::sync::maildir_tests::fixture();
+        let (seen, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let start = Instant::now();
+        let port = fake_jmap(move |method, _| {
+            assert_eq!(method, "EventSource");
+            let elapsed = start.elapsed().as_secs();
+            seen.send(elapsed).unwrap();
+            match elapsed {
+                0 => Ok(json!(": heartbeat\n\n")), // break a previously working stream
+                1..600 => Err("503 Unavailable"),
+                _ => Ok(json!(0)),
+            }
+        }).await;
+        ctx.acct = account(port);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(pusher(ctx, tx));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1000), rx.recv()).await?, Some(Kick::All));
+        for expected in [0, 2, 32, 92, 212, 452, 932] {
+            assert_eq!(attempts.try_recv()?, expected);
         }
-    }).await;
-    ctx.acct = account(port);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let worker = tokio::spawn(pusher(ctx, tx));
-    assert_eq!(tokio::time::timeout(Duration::from_secs(1000), rx.recv()).await?, Some(Kick::All));
-    for expected in [0, 2, 32, 92, 212, 452, 932] {
-        assert_eq!(attempts.try_recv()?, expected);
-    }
-    assert!(attempts.try_recv().is_err() && rx.try_recv().is_err());
-    drop(rx);
-    worker.await?;
-    Ok(())
+        assert!(attempts.try_recv().is_err() && rx.try_recv().is_err());
+        drop(rx);
+        worker.await?;
+        Ok(())
+    })
 }
 
-#[tokio::test(start_paused = true)]
-async fn heartbeats_extend_push_deadline_and_silence_forces_catchup() -> Result<()> {
-    let (_dir, mut ctx, _store, _, _, _events) = crate::sync::maildir_tests::fixture();
-    ctx.acct = account(
-        fake_jmap(|method, _| {
-            assert_eq!(method, "EventSource");
-            Ok(json!(10))
-        })
-        .await,
-    );
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut connected = false;
-    let start = Instant::now();
-    tokio::time::timeout(PUSH_IDLE * 6, run_pusher(&ctx, &tx, &mut 0, &mut connected, PUSH_IDLE)).await??;
-    assert_eq!(start.elapsed().as_secs(), 10 * PING + PUSH_IDLE.as_secs());
-    assert!(rx.try_recv().is_err());
-    // Reconnect after backoff was reset, without any new state event.
-    ctx.acct = account(fake_jmap(|_, _| Ok(json!(0))).await);
-    tokio::time::timeout(PUSH_IDLE * 2, run_pusher(&ctx, &tx, &mut 0, &mut connected, PUSH_IDLE)).await??;
-    assert_eq!(rx.try_recv()?, Kick::All);
-    assert!(rx.try_recv().is_err());
-    Ok(())
+#[test]
+fn heartbeats_extend_push_deadline_and_silence_forces_catchup() -> Result<()> {
+    crate::sync::loopback_test(async {
+        let (_dir, mut ctx, _store, _, _, _events) = crate::sync::maildir_tests::fixture();
+        ctx.acct = account(
+            fake_jmap(|method, _| {
+                assert_eq!(method, "EventSource");
+                Ok(json!(10))
+            })
+            .await,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut connected = false;
+        let start = Instant::now();
+        tokio::time::timeout(PUSH_IDLE * 6, run_pusher(&ctx, &tx, &mut 0, &mut connected, PUSH_IDLE)).await??;
+        assert_eq!(start.elapsed().as_secs(), 10 * PING + PUSH_IDLE.as_secs());
+        assert!(rx.try_recv().is_err());
+        // Reconnect after backoff was reset, without any new state event.
+        ctx.acct = account(fake_jmap(|_, _| Ok(json!(0))).await);
+        tokio::time::timeout(PUSH_IDLE * 2, run_pusher(&ctx, &tx, &mut 0, &mut connected, PUSH_IDLE)).await??;
+        assert_eq!(rx.try_recv()?, Kick::All);
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    })
 }
 
 #[tokio::test]

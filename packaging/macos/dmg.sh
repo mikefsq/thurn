@@ -1,14 +1,20 @@
 #!/bin/bash
-# CI stages and tests a relocatable ad hoc build. Only the Mac releasing it
-# needs the Developer ID certificate and notarytool keychain profile.
+# With no arguments, build and notarize a release from this checkout.
+# CI can still build an ad hoc image and hand it to a signing Mac.
 set -euo pipefail
-if [[ $# != 3 || ( $1 != build && $1 != release ) || $3 != *.dmg ]]; then
-    echo "Usage: $0 build INSTALL_PREFIX OUTPUT.dmg | release CI.dmg OUTPUT.dmg" >&2
+here=$(cd "$(dirname "$0")" && pwd)
+if [[ $# == 0 ]]; then
+    cd "$here/../.."
+    mode=source
+    output=target/Thurn.dmg
+elif [[ $# == 3 && ( $1 == build || $1 == release ) && $3 == *.dmg ]]; then
+    mode=$1
+    input=$2
+    output=$3
+else
+    echo "Usage: $0 [build INSTALL_PREFIX OUTPUT.dmg | release CI.dmg OUTPUT.dmg]" >&2
     exit 2
 fi
-mode=$1
-input=$2
-output=$3
 [[ ! -e "$output" ]] || { echo "Already exists: $output" >&2; exit 1; }
 work=$(mktemp -d)
 mount="$work/mount"
@@ -24,20 +30,50 @@ mkdir "$work/image"
 app="$work/image/Thurn.app"
 identity=-
 options=(--timestamp=none)
-if [[ $mode == build ]]; then
-    ditto "$input/Applications/Thurn.app" "$app"
-    python3 "$(dirname "$0")/bundle.py" "$input" "$app"
-else
-    identity=${THURN_CODESIGN_IDENTITY:?Set a Developer ID Application signing identity}
+if [[ $mode != build ]]; then
+    identity=${THURN_CODESIGN_IDENTITY:-}
+    if [[ $mode == source && -z "$identity" ]]; then
+        identity=$(security find-identity -v -p codesigning |
+            awk '/"Developer ID Application:/ { id = $2; count++ } END { if (count == 1) print id }')
+    fi
+    if [[ -z "$identity" || "$identity" == - ]]; then
+        echo "Set THURN_CODESIGN_IDENTITY to a single Developer ID Application identity." >&2
+        exit 1
+    fi
+    if [[ $mode == source ]]; then
+        THURN_NOTARY_PROFILE=${THURN_NOTARY_PROFILE:-thurn-notary}
+    fi
     : "${THURN_NOTARY_PROFILE:?Set a notarytool keychain profile name}"
-    [[ "$identity" != - ]] || exit 1
     options=(--options runtime --timestamp)
+fi
+
+if [[ $mode == source ]]; then
+    input="$work/stage"
+    brew_prefix=$(brew --prefix)
+    if [[ ! -d "$brew_prefix/opt/gsettings-desktop-schemas" ]]; then
+        echo "Missing desktop schemas. Run brew install gsettings-desktop-schemas" >&2
+        exit 1
+    fi
+    export THURN_INSTALL_NAME_TOOL="${THURN_INSTALL_NAME_TOOL:-$brew_prefix/opt/llvm/bin/llvm-install-name-tool}"
+    if ! command -v "$THURN_INSTALL_NAME_TOOL" >/dev/null; then
+        echo "Missing $THURN_INSTALL_NAME_TOOL. Run brew install llvm" >&2
+        exit 1
+    fi
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-headerpad_max_install_names"
+    THURN_CODESIGN_IDENTITY=- python3 scripts/install-local.py --prefix "$input"
+    mkdir -p target
+fi
+
+if [[ $mode == release ]]; then
     hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$input"
     mounted=yes
     codesign --verify --deep --strict "$mount/Thurn.app"
     ditto "$mount/Thurn.app" "$app"
     hdiutil detach "$mount"
     mounted=no
+else
+    ditto "$input/Applications/Thurn.app" "$app"
+    python3 "$here/bundle.py" "$input" "$app"
 fi
 
 # Sign from the inside out. Do not let codesign guess which nested items
@@ -52,7 +88,7 @@ codesign --verify --strict --deep --verbose=2 "$app"
 ln -s /Applications "$work/image/Applications"
 dmg="$work/Thurn.dmg"
 hdiutil create -fs HFS+ -format UDZO -volname Thurn -srcfolder "$work/image" "$dmg"
-if [[ $mode == release ]]; then
+if [[ $mode != build ]]; then
     codesign --sign "$identity" --timestamp --identifier dev.thurn.Mail.dmg "$dmg"
     xcrun notarytool submit "$dmg" --keychain-profile "$THURN_NOTARY_PROFILE" --wait
     xcrun stapler staple "$dmg"
@@ -61,3 +97,4 @@ if [[ $mode == release ]]; then
 fi
 hdiutil verify "$dmg"
 mv "$dmg" "$output"
+echo "Created $output"

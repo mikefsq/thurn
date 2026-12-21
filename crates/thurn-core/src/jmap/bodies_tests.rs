@@ -280,7 +280,7 @@ async fn failed_blob_is_deferred_individually_and_can_be_opened_immediately() ->
     let mut store = Store::open(&ctx.paths)?;
     assert_eq!(store.body_count(inbox, None, i64::MAX as u64, false)?, 2);
     assert!(store.downloads_due(inbox, None, i64::MAX as u64, 20, false)?.is_empty());
-    assert_eq!(store.body_retry_status(inbox, None, 42)?.1, 2);
+    assert_eq!(store.body_retry_status(inbox, None, 42, false)?.1, 2);
     assert_eq!(
         fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
         0
@@ -305,7 +305,7 @@ async fn failed_blob_is_deferred_individually_and_can_be_opened_immediately() ->
         fetch_bodies(&ctx, &client, &dl, &mut store, inbox, "INBOX", &mut queue).await?,
         1
     );
-    assert_eq!(store.body_retry_status(inbox, None, i64::MAX as u64)?, (None, 0));
+    assert_eq!(store.body_retry_status(inbox, None, i64::MAX as u64, true)?, (None, 0));
     let requests = requests.lock().unwrap();
     assert_eq!(requests.iter().filter(|v| *v == "good").count(), 1);
     assert_eq!(requests.iter().filter(|v| *v == "bad").count(), 2);

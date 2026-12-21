@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,14 @@ def mac_identity(stage, destination):
             # unambiguous identity selector. A missing private key must fail
             # the update rather than silently reverting to ad hoc signing.
             return hashlib.sha1(leaf.read_bytes()).hexdigest().upper()
+    # A first install or an ad hoc build has no certificate to preserve.
+    # Keychain search order can change, so choose by fingerprint.
+    identities = subprocess.check_output(
+        ['security', 'find-identity', '-v', '-p', 'codesigning'], text=True)
+    developers = re.findall(r'^\s*\d+\)\s+([A-Fa-f0-9]{40})\s+"Apple Development:',
+                            identities, re.MULTILINE)
+    if developers:
+        return min(developers)
     print('Warning: ad hoc signing can cause repeated Keychain prompts. '
           'Set THURN_CODESIGN_IDENTITY to an Apple Development identity.', file=sys.stderr)
     return '-'
@@ -84,13 +93,15 @@ def mac_sign(path, identity, identifier):
     subprocess.run(['codesign', '--verify', '--strict', path], check=True)
 
 
-def mac_app(stage, binary, destination, identity):
+def mac_app(stage, binary, destination, identity, bundled_cli=None):
     """Stage a locally signed app that links to the same libraries as the CLI."""
     app = stage / 'Thurn.app'
     contents = app / 'Contents'
     resources = contents / 'Resources'
     resources.mkdir(parents=True)
     install_file(binary, contents / 'MacOS/thurn', 0o755)
+    if bundled_cli is not None:
+        install_file(bundled_cli, contents / 'Helpers/thurn-cli', 0o755)
     install_file(ROOT / 'packaging/rules.toml', resources / 'share/thurn/rules.toml', 0o644)
     iconset = stage / 'Thurn.iconset'
     iconset.mkdir()
@@ -164,16 +175,12 @@ def install(prefix, binaries, app_dir=None):
             cli = stage / 'thurn-cli'
             install_file(binaries['thurn-cli'], cli, 0o755)
             mac_sign(cli, identity, 'dev.thurn.Mail.cli')
-            mac_app(stage, binaries['thurn'], app, identity)
-            # Finder and terminal launches must use the same signed executable.
-            bindir = prefix / 'bin'
-            bindir.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=bindir) as tmp:
-                link = Path(tmp) / 'thurn'
-                link.symlink_to(os.path.relpath(app / 'Contents/MacOS/thurn', bindir))
-                os.replace(link, bindir / 'thurn')
-            print(f'Installed {bindir / "thurn"}')
-            files.append((cli, 'bin/thurn-cli', 0o755))
+            if app_dir is not None:
+                mac_app(stage, binaries['thurn'], app, identity, bundled_cli=cli)
+            else:
+                # Explicit --prefix stages the CLI separately for macOS DMG packaging.
+                mac_app(stage, binaries['thurn'], app, identity)
+                files.append((cli, 'bin/thurn-cli', 0o755))
         else:
             desktop = (ROOT / 'packaging/dev.thurn.Mail.desktop').read_text()
             desktop = desktop.replace('Exec=thurn', 'Exec=' + desktop_exec(prefix / 'bin/thurn'))
@@ -203,7 +210,8 @@ def install(prefix, binaries, app_dir=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=Path,
-                        help='Installation prefix (default: ~/.local)')
+                        help='Installation prefix (macOS defaults to ~/Applications/Thurn.app '
+                             'with the CLI inside the app, Linux to ~/.local)')
     args = parser.parse_args()
     prefix = (args.prefix or Path.home() / '.local').expanduser().absolute()
     if any(c in str(prefix) for c in '\n\r\t'):
@@ -211,7 +219,7 @@ def main():
     subprocess.run(['sh', str(ROOT / 'scripts/check-deps.sh')], cwd=ROOT, check=True)
     install(prefix, build(), None if args.prefix else Path.home() / 'Applications')
     print('\nInstallation complete. Existing mail settings and default applications were not changed.')
-    if str(prefix / 'bin') not in os.environ.get('PATH', '').split(os.pathsep):
+    if sys.platform != 'darwin' and str(prefix / 'bin') not in os.environ.get('PATH', '').split(os.pathsep):
         print(f'Add {prefix / "bin"} to PATH to run thurn and thurn-cli from a terminal.')
 
 

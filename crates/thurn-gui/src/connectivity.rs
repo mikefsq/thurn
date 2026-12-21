@@ -66,9 +66,13 @@ impl Gui {
         for a in cfg.mail_accounts().filter(|a| blocked.contains(&a.name)) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             row.append(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
-            let oauth = a.mail_oauth().is_some();
-            let message = format!("Mail isn’t syncing for {}. {}", a.label(),
-                if oauth { "Sign in again to receive new mail." } else { "Check your sign-in settings." });
+            let (oauth, hint) = match a.mail_oauth() {
+                Some(_) if thurn_core::oauth::missing_registration(a) =>
+                    (false, "Enter OAuth credentials under Servers → Sign-in."),
+                Some(_) => (true, "Sign in again to receive new mail."),
+                None => (false, "Check your sign-in settings."),
+            };
+            let message = format!("Mail isn’t syncing for {}. {hint}", a.label());
             row.append(&gtk::Label::builder().label(&message).tooltip_text(&message).xalign(0.)
                 .ellipsize(gtk::pango::EllipsizeMode::End).hexpand(true).build());
             let action = gtk::Button::with_label(if oauth { "Sign In Again…" } else { "Account Settings…" });

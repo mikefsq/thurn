@@ -175,7 +175,7 @@ pub(super) fn run() -> glib::ExitCode {
     if let Ok(paths) = Paths::discover() {
         let _ = thurn_core::logging::init(&paths);
     }
-    log::info!("thurn {} started", thurn_core::build::describe());
+    log::info!("thurn {} started (pid {})", thurn_core::build::describe(), std::process::id());
     // Route external mail links and files to the running instance. Development profiles run
     // separately.
     let dev = check_render || screenshot.is_some() || demo.is_some() || demo_settings.is_some() || args.iter().any(|a| a.starts_with("--demo"));
@@ -349,6 +349,7 @@ pub(super) fn run() -> glib::ExitCode {
         });
     }
     let result = app.run_with_args(&pass);
+    log::info!("Thurn event loop exited (pid {})", std::process::id());
     if check_render && !render_ok.get() { glib::ExitCode::FAILURE } else { result }
 }
 
@@ -377,6 +378,8 @@ pub(super) enum RenderCheck {
 
 fn check_package(gui: &Rc<Gui>, success: Rc<Cell<bool>>) {
     gui.render_check.set(RenderCheck::Waiting);
+    #[cfg(target_os = "macos")]
+    let mut popup_steps = 0;
     let weak = gui.weak.clone();
     glib::timeout_add_local(Duration::from_millis(50), move || {
         let Some(gui) = weak.upgrade() else { return glib::ControlFlow::Break };
@@ -403,11 +406,32 @@ fn check_package(gui: &Rc<Gui>, success: Rc<Cell<bool>>) {
                 }
                 // The first paint can follow publication of the body by a frame.
                 if !success.get() { return glib::ControlFlow::Continue; }
+                // Exercise native popup reuse on the AppKit main thread.
+                #[cfg(target_os = "macos")]
+                if popup_steps < 4 {
+                    if popup_steps % 2 == 0 {
+                        body.more.popup();
+                    } else {
+                        body.more.popdown();
+                    }
+                    let opened = popup_steps % 2 == 0;
+                    if !body.more.popover().is_some_and(|p| p.is_mapped() == opened) {
+                        eprintln!("thurn: message actions popup did not change state");
+                        success.set(false);
+                        gui.request_quit();
+                        return glib::ControlFlow::Break;
+                    }
+                    popup_steps += 1;
+                    return glib::ControlFlow::Continue;
+                }
             }
             RenderCheck::Failed | RenderCheck::Off => {}
         }
         if !success.get() { eprintln!("thurn: first message failed to render"); }
-        gui.request_quit();
+        // Use the same action as Command-Q and the application menu.
+        if let Some(app) = gui.application.upgrade() {
+            gio::prelude::ActionGroupExt::activate_action(&app, "quit", None);
+        }
         glib::ControlFlow::Break
     });
 }

@@ -602,20 +602,23 @@ async fn stalled_store_releases_the_compose_queue() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn once_reports_done_after_a_half_open_connection() -> Result<()> {
-    let (_dir, mut ctx, _store, _, _, events) = fixture();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let im = ctx.acct.imap.as_mut().unwrap();
-    im.host = "127.0.0.1".into();
-    im.port = Some(listener.local_addr()?.port());
-    im.security = crate::config::Security::Plain;
-    let (_kick, rx) = tokio::sync::mpsc::unbounded_channel();
-    let (result, _) =
-        tokio::join!(tokio::time::timeout(Duration::from_secs(35), syncer(ctx, rx, true)), listener.accept());
-    result?;
-    assert!(events.try_iter().any(|e| matches!(e, Event::Done(_))));
-    Ok(())
+#[test]
+fn once_reports_done_after_a_half_open_connection() -> Result<()> {
+    crate::sync::loopback_test(async {
+        let (_dir, mut ctx, _store, _, _, events) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let im = ctx.acct.imap.as_mut().unwrap();
+        im.host = "127.0.0.1".into();
+        im.port = Some(listener.local_addr()?.port());
+        im.security = crate::config::Security::Plain;
+        let (_kick, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ((), accepted) = tokio::time::timeout(Duration::from_secs(35), async {
+            tokio::join!(syncer(ctx, rx, true), listener.accept())
+        }).await?;
+        accepted?;
+        assert!(events.try_iter().any(|e| matches!(e, Event::Done(_))));
+        Ok(())
+    })
 }
 
 #[tokio::test(start_paused = true)]
@@ -703,51 +706,53 @@ async fn once_stalled_fetch_and_quiet_idle_use_different_deadlines() -> Result<(
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn delayed_network_recovery_reconnects_with_bounded_attempts() -> Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let (_dir, mut ctx, _store, _, _, events) = fixture();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let im = ctx.acct.imap.as_mut().unwrap();
-    im.host = "127.0.0.1".into();
-    im.port = Some(listener.local_addr()?.port());
-    im.security = crate::config::Security::Plain;
-    let (_tx, rx) = unbounded_channel();
-    let start = Instant::now();
-    let worker = tokio::spawn(syncer(ctx, rx, false));
-    // Drop connections for the first ten minutes. Only the seventh attempt can succeed.
-    for second in [0, 15, 45, 105, 225, 465] {
-        drop(tokio::time::timeout(Duration::from_secs(250), listener.accept()).await??);
-        assert_eq!(start.elapsed().as_secs(), second);
-    }
-    let mut peer = BufReader::new(tokio::time::timeout(Duration::from_secs(490), listener.accept()).await??.0);
-    assert_eq!(start.elapsed().as_secs(), 945);
-    tokio::time::resume();
-    peer.get_mut().write_all(b"* OK recovered\r\n").await?;
-    let server = async {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            peer.read_line(&mut line).await.unwrap();
-            let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
-            let data = match cmd.split_whitespace().next().unwrap() {
-                "LOGIN" | "LIST" | "LSUB" => "",
-                "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
-                _ => panic!("unexpected {cmd}"),
-            };
-            peer.get_mut().write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await.unwrap();
+#[test]
+fn delayed_network_recovery_reconnects_with_bounded_attempts() -> Result<()> {
+    crate::sync::loopback_test(async {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (_dir, mut ctx, _store, _, _, events) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let im = ctx.acct.imap.as_mut().unwrap();
+        im.host = "127.0.0.1".into();
+        im.port = Some(listener.local_addr()?.port());
+        im.security = crate::config::Security::Plain;
+        let (_tx, rx) = unbounded_channel();
+        let start = Instant::now();
+        let worker = tokio::spawn(syncer(ctx, rx, false));
+        // Drop connections for the first ten minutes. Only the seventh attempt can succeed.
+        for second in [0, 15, 45, 105, 225, 465] {
+            drop(tokio::time::timeout(Duration::from_secs(250), listener.accept()).await??);
+            assert_eq!(start.elapsed().as_secs(), second);
         }
-    };
-    tokio::select! {
-        _ = server => unreachable!(),
-        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no folder refresh after recovery"),
-        _ = async {
-            while !events.try_iter().any(|e| matches!(e, Event::Folders)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut peer = BufReader::new(tokio::time::timeout(Duration::from_secs(490), listener.accept()).await??.0);
+        assert_eq!(start.elapsed().as_secs(), 945);
+        tokio::time::resume();
+        peer.get_mut().write_all(b"* OK recovered\r\n").await?;
+        let server = async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                peer.read_line(&mut line).await.unwrap();
+                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                let data = match cmd.split_whitespace().next().unwrap() {
+                    "LOGIN" | "LIST" | "LSUB" => "",
+                    "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\n",
+                    _ => panic!("unexpected {cmd}"),
+                };
+                peer.get_mut().write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await.unwrap();
             }
-        } => worker.abort(),
-    }
-    Ok(())
+        };
+        tokio::select! {
+            _ = server => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no folder refresh after recovery"),
+            _ = async {
+                while !events.try_iter().any(|e| matches!(e, Event::Folders)) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => worker.abort(),
+        }
+        Ok(())
+    })
 }
 
 async fn syncer(ctx: Ctx, rx: UnboundedReceiver<Kick>, once: bool) {

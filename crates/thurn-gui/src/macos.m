@@ -134,3 +134,153 @@ void thurn_notify(const char *key, const char *title, const char *body, int64_t 
         if (granted) [center addNotificationRequest:request withCompletionHandler:nil];
     }];
 }
+
+// Keep GTK's delegate responsible for file opens, Dock reopens and safe quit.
+// NSApplication has a single, weak delegate, so retain this proxy ourselves.
+@interface ThurnMenus : NSObject <NSApplicationDelegate>
+@property(nonatomic, weak) id<NSApplicationDelegate> gtk;
+@property(nonatomic, strong) NSMenu *dock;
+@property(nonatomic, strong) NSStatusItem *status;
+@end
+
+@implementation ThurnMenus
+- (BOOL)respondsToSelector:(SEL)selector {
+    return [super respondsToSelector:selector] || [self.gtk respondsToSelector:selector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)selector {
+    return [self.gtk respondsToSelector:selector] ? self.gtk : [super forwardingTargetForSelector:selector];
+}
+
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+    return self.dock;
+}
+@end
+
+static ThurnMenus *menus;
+
+// The Dock can deliver an action without the original NSMenuItem as sender.
+// Give each item a target holding its stable ID, retained by representedObject.
+@interface ThurnMenuAction : NSObject
+@property(nonatomic) int32_t identifier;
+@property(nonatomic) void (*selectItem)(int32_t);
+@property(nonatomic) BOOL foreground;
+@end
+
+@implementation ThurnMenuAction
+- (void)perform:(id)sender {
+    if (self.foreground) {
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    }
+    self.selectItem(self.identifier);
+}
+@end
+
+// A single-color version of the stamp's post horn. AppKit tints template
+// images for the menu bar background and selected state.
+static NSImage *postHorn(void) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(20, 18) flipped:NO
+        drawingHandler:^BOOL(__unused NSRect rect) {
+            NSAffineTransform *tilt = [NSAffineTransform transform];
+            [tilt translateXBy:10 yBy:9];
+            [tilt rotateByDegrees:12];
+            [tilt translateXBy:-10 yBy:-9];
+            [tilt concat];
+            [NSColor.blackColor set];
+            NSBezierPath *horn = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(4, 3, 7, 7)];
+            horn.lineWidth = 2;
+            horn.lineCapStyle = NSLineCapStyleRound;
+            [horn moveToPoint:NSMakePoint(1.5, 10)];
+            [horn lineToPoint:NSMakePoint(12, 10)];
+            [horn moveToPoint:NSMakePoint(1.5, 9)];
+            [horn lineToPoint:NSMakePoint(1.5, 11)];
+            [horn stroke];
+            NSBezierPath *bell = [NSBezierPath bezierPath];
+            [bell moveToPoint:NSMakePoint(9, 10)];
+            [bell lineToPoint:NSMakePoint(16, 14.5)];
+            [bell lineToPoint:NSMakePoint(16, 5.5)];
+            [bell closePath];
+            [bell fill];
+            NSRectFill(NSMakeRect(17.5, 6.5, 1.5, 7));
+            return YES;
+        }];
+    image.template = YES;
+    image.accessibilityDescription = @"Thurn";
+    return image;
+}
+
+// Matches tray/macos.rs. All pointers except the callback are borrowed for
+// this call only. Parents appear before their children.
+typedef struct {
+    int32_t identifier, parent;
+    const char *label;
+    bool submenu, disabled, foreground;
+} ThurnMenuItem;
+
+void thurn_menus_update(const ThurnMenuItem *items, size_t count, bool status,
+                        int64_t unread, void (*selectItem)(int32_t)) {
+    if (!menus) {
+        menus = [ThurnMenus new];
+        menus.gtk = NSApp.delegate;
+        NSApp.delegate = menus;
+    }
+
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Thurn"];
+    menu.autoenablesItems = NO;
+    NSMutableDictionary *parents = [@{@0: menu} mutableCopy];
+    for (size_t i = 0; i < count; i++) {
+        const ThurnMenuItem *entry = &items[i];
+        NSMenu *parent = parents[@(entry->parent)];
+        if (!entry->label) {
+            [parent addItem:NSMenuItem.separatorItem];
+            continue;
+        }
+        NSString *title = @(entry->label);
+        NSMenuItem *item = [parent addItemWithTitle:title action:NULL keyEquivalent:@""];
+        if (entry->submenu) {
+            item.submenu = [[NSMenu alloc] initWithTitle:title];
+            item.submenu.autoenablesItems = NO;
+            parents[@(entry->identifier)] = item.submenu;
+        } else if (entry->disabled) {
+            item.enabled = NO;
+        } else {
+            ThurnMenuAction *action = [ThurnMenuAction new];
+            action.identifier = entry->identifier;
+            action.selectItem = selectItem;
+            action.foreground = entry->foreground;
+            item.representedObject = action;
+            item.target = action;
+            item.action = @selector(perform:);
+        }
+    }
+    menus.dock = menu;
+    NSStatusBar *bar = NSStatusBar.systemStatusBar;
+    if (!status) {
+        if (menus.status) [bar removeStatusItem:menus.status];
+        menus.status = nil;
+        return;
+    }
+    if (!menus.status) {
+        menus.status = [bar statusItemWithLength:NSVariableStatusItemLength];
+        menus.status.button.image = postHorn();
+        menus.status.button.imagePosition = NSImageLeading;
+        menus.status.button.toolTip = @"Thurn";
+    }
+    menus.status.button.title = unread > 0 ? @(unread).stringValue : @"";
+    // The Dock supplies its own Quit. Use GTK’s normal termination checks here too.
+    NSMenu *statusMenu = [menu copy];
+    [statusMenu addItem:NSMenuItem.separatorItem];
+    [statusMenu addItemWithTitle:@"Quit Thurn" action:@selector(terminate:) keyEquivalent:@""].target = NSApp;
+    menus.status.menu = statusMenu;
+}
+
+void thurn_menus_remove(void) {
+    if (!menus) return;
+    if (menus.status) [NSStatusBar.systemStatusBar removeStatusItem:menus.status];
+    if (NSApp.delegate == menus) NSApp.delegate = menus.gtk;
+    menus = nil;
+}
