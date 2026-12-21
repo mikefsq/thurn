@@ -338,6 +338,7 @@ pub(crate) mod tests {
         });
         let err = graph.download_response(&format!("{origin}/me")).await.unwrap_err();
         assert!(err.to_string().contains("Sign in again"), "{err:#}");
+        assert!(crate::sync::retry::needs_sign_in(&err));
         server.await??;
         Ok(())
     }

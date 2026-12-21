@@ -34,18 +34,31 @@ pub(super) fn provider_error(error: &str, description: &str) -> anyhow::Error {
         | "invalid_resource" => error,
         _ => "OAuth request rejected",
     };
-    if let Some(code) = description
+    let code = description
         .split(|c: char| !c.is_ascii_alphanumeric())
         .find(|s| {
             s.strip_prefix("AADSTS").is_some_and(|digits| {
                 (4..=10).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit())
             })
-        })
+        });
+    let message = code.map_or_else(|| name.to_owned(), |code| format!("{name}: {code}"));
+    if matches!(name, "invalid_grant" | "invalid_token" | "interaction_required" | "login_required" | "consent_required" | "account_selection_required")
+        || matches!(code, Some("AADSTS65001" | "AADSTS70000"))
     {
-        anyhow!("{name}: {code}")
+        anyhow::Error::msg(crate::sync::retry::SignInRequired(message))
     } else {
-        anyhow!("{name}")
+        anyhow::Error::msg(message)
     }
+}
+
+#[test]
+fn rejected_grants_need_sign_in_but_outages_do_not() {
+    use crate::sync::retry::needs_sign_in;
+    for error in ["invalid_grant", "invalid_token", "interaction_required", "login_required", "consent_required"] {
+        assert!(needs_sign_in(&provider_error(error, "").context("renewing token")));
+    }
+    assert!(!needs_sign_in(&provider_error("temporarily_unavailable", "sign in again")));
+    assert!(!needs_sign_in(&anyhow!("token renewal failed: timed out")));
 }
 
 enum Answer {

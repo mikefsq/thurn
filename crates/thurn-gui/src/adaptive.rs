@@ -77,19 +77,27 @@ pub(crate) fn toolbar_with_menu(
     let scroll = gtk::ScrolledWindow::builder()
         .child(bar)
         .vscrollbar_policy(gtk::PolicyType::Never)
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .overlay_scrolling(true)
+        // Watch the viewport width, but never draw a scrollbar over the
+        // buttons, even for the frame before they move into More.
+        .hscrollbar_policy(gtk::PolicyType::External)
         .build();
     bar.bind_property("visible", &scroll, "visible")
         .sync_create()
         .build();
     let weak = bar.downgrade();
-    scroll.hadjustment().connect_changed(move |a| {
-        let Some(bar) = weak.upgrade() else { return };
+    let viewport = scroll.downgrade();
+    let update = std::rc::Rc::new(move || {
+        let (Some(bar), Some(viewport)) = (weak.upgrade(), viewport.upgrade()) else { return };
+        let page = viewport.hadjustment().page_size();
+        if page <= 0. { return; }
         let width = |w: &gtk::Widget| w.measure(gtk::Orientation::Horizontal, -1).0;
         let mut needed = width(bar.upcast_ref());
         let collapsed = slots[0].0.visible_child_name().as_deref() == Some("space");
         if collapsed {
+            // Reserve the compact row so further shrinking can't hide primary actions.
+            if viewport.min_content_width() != needed {
+                viewport.set_min_content_width(needed);
+            }
             if !permanent {
                 needed -= width(more.upcast_ref()) + bar.spacing();
             }
@@ -97,7 +105,7 @@ pub(crate) fn toolbar_with_menu(
                 needed += width(button.upcast_ref()) - width(slot.upcast_ref());
             }
         }
-        let compact = a.page_size() < f64::from(needed);
+        let compact = page < f64::from(needed);
         if compact == collapsed {
             return;
         }
@@ -106,6 +114,7 @@ pub(crate) fn toolbar_with_menu(
             .is_some_and(|w| w == more || w.is_ancestor(&more));
         if !compact {
             more.popdown();
+            viewport.set_min_content_width(-1);
         }
         more.set_visible(permanent || compact);
         for (slot, _) in &slots {
@@ -118,6 +127,17 @@ pub(crate) fn toolbar_with_menu(
                 if button.is_sensitive() && button.grab_focus() { break; }
             }
         }
+    });
+    // GTK emits changed during allocation. Switching stack children there
+    // can leave the viewport stuck at the previous, wider toolbar size.
+    let pending = std::rc::Rc::new(std::cell::Cell::new(false));
+    scroll.hadjustment().connect_changed(move |_| {
+        if pending.replace(true) { return; }
+        let (pending, update) = (pending.clone(), update.clone());
+        gtk::glib::idle_add_local_once(move || {
+            pending.set(false);
+            update();
+        });
     });
     scroll
 }
@@ -277,6 +297,14 @@ fn responsive_window_matrix() -> anyhow::Result<()> {
                                 || b.label().as_deref() == Some(*action))
                     })
                     .unwrap_or_else(|| panic!("missing {case}"));
+                    if *action == "Send" || *action == "win.compose" {
+                        let toolbar = button.ancestor(gtk::ScrolledWindow::static_type())
+                            .and_downcast::<gtk::ScrolledWindow>().unwrap();
+                        assert_eq!(toolbar.hscrollbar_policy(), gtk::PolicyType::External, "{case}");
+                        assert!(!toolbar.hscrollbar().is_mapped(), "{case}");
+                        let a = toolbar.hadjustment();
+                        wait(|| a.page_size() > 0. && a.upper() <= a.page_size());
+                    }
                     let r = button.compute_bounds(w).unwrap();
                     assert!(
                         r.x() >= 0.

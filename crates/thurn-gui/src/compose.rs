@@ -1589,6 +1589,19 @@ fn compose_controls_preserve_edits() -> anyhow::Result<()> {
     let c = Compose::open(&g, draft, Some(quote::Response { original, quote: None }), Some(ReplyKind::All));
     assert_eq!(c.window.title().as_deref(), Some("Reply All — first — thurn"));
     assert!(c.audience.get_visible() && c.audience.text().contains("2 recipients"));
+    // The longer Reply All toggle should go into More without pushing the
+    // format selector out of reach or overlaying the Send row with a scrollbar.
+    c.window.set_visible(false);
+    c.window.set_default_size(700, 700);
+    c.window.present();
+    let toolbar = c.format.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>().unwrap();
+    let a = toolbar.hadjustment();
+    wait(|| c.format.is_mapped() && !c.toggle.is_mapped() && a.page_size() > 0. && a.upper() <= a.page_size());
+    assert!(!toolbar.hscrollbar().is_mapped());
+    let more = crate::local_pim_test::find(toolbar.upcast_ref(), &|b: &gtk::MenuButton| b.label().as_deref() == Some("More")).unwrap();
+    assert!(more.is_mapped());
+    let popup = more.popover().unwrap();
+    assert!(crate::local_pim_test::find(popup.upcast_ref(), &|b: &gtk::Button| b.label() == c.toggle.label()).is_some());
     c.to.set_text("edit@example.org");
     assert!(c.audience.text().contains("changed"));
     c.toggle_reply_all();

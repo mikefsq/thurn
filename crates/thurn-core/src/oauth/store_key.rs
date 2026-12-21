@@ -356,7 +356,8 @@ impl Locked<'_> {
         if read(self.paths, key)?.is_none() && inv.ring.get(&stem).and_then(Option::as_ref) == Some(key) {
             self.migrate_one(key, &name, false)?;
         }
-        Ok(read(self.paths, key)?.context("Sign in again to store this account’s sign-in separately")?.token)
+        Ok(read(self.paths, key)?.with_context(|| crate::sync::retry::SignInRequired(
+            "Sign in again to store this account’s sign-in separately".into()))?.token)
     }
 }
 

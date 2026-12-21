@@ -57,7 +57,7 @@ impl Gui {
                         b.set_tooltip_text(Some(&format!("Sign in as {}", cfg.account_label(key))));
                         let (weak, key) = (Rc::downgrade(&g), key.to_owned());
                         b.connect_clicked(move |_| {
-                            if let Some(g) = weak.upgrade() { settings::Settings::sign_in_connection(&g, key.clone()); }
+                            if let Some(g) = weak.upgrade() { settings::Settings::repair_connection(&g, key.clone(), true); }
                         });
                         row.append(&b);
                         b

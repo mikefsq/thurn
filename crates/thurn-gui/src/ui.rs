@@ -284,6 +284,7 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
     root.append(&adaptive::toolbar(&toolbar, &[
         (&reply_all, "Reply All"), (&forward, "Forward"), (&archive, "Archive"), (&junk, "Spam"), (&delete, "Delete"),
     ]));
+    root.append(&connectivity.sign_in);
     root.append(&area);
     root.append(&pending);
     root.append(&statusbar);

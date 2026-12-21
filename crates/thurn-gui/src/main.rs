@@ -638,7 +638,19 @@ More >
                 && gesture(w).is_some()
         }).and_then(|w| gesture(&w));
         wait(|| find().is_some());
-        find().unwrap().emit_by_name::<()>("pressed", &[&1i32, &2f64, &2f64]);
+        let click = find().unwrap();
+        // The message list shares one gesture. Point it at a row, below the column headers.
+        let (x, y) = if commands.contains(&"reply") {
+            let cell = || local_pim_test::find(view, &|w: &gtk::Inscription| {
+                w.is_mapped() && w.width() > 0 && w.text().is_some_and(|t| t == "Test")
+            });
+            wait(|| cell().is_some());
+            let at = cell().unwrap().compute_point(&click.widget().unwrap(), &gtk::graphene::Point::new(2., 2.)).unwrap();
+            (f64::from(at.x()), f64::from(at.y()))
+        } else {
+            (2., 2.)
+        };
+        click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
         let popup = || local_pim_test::find(view, &|p: &gtk::PopoverMenu| p.is_mapped());
         wait(|| popup().is_some());
         let menu = popup().unwrap();

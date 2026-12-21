@@ -11,6 +11,9 @@ use thurn_core::sync::network::Network;
 pub(crate) struct Connectivity {
     pub network: Network,
     pub indicator: gtk::Label,
+    pub sign_in: gtk::ListBox,
+    // Independent of the status line and the clearable Activity history.
+    blocked: RefCell<std::collections::HashSet<String>>,
     monitor: gio::NetworkMonitor,
     sleeping: Cell<bool>,
     restoring: RefCell<Option<glib::SourceId>>,
@@ -33,6 +36,9 @@ impl Connectivity {
         Self {
             network: Network::new(online),
             indicator,
+            sign_in: gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None)
+                .css_classes(["banner", "warn"]).visible(false).build(),
+            blocked: Default::default(),
             monitor,
             sleeping: Cell::new(false),
             restoring: Default::default(),
@@ -42,6 +48,40 @@ impl Connectivity {
 }
 
 impl Gui {
+    pub(crate) fn mail_sign_in_needed(&self, key: &str, needed: bool) {
+        let mut blocked = self.connectivity.blocked.borrow_mut();
+        let changed = if needed { blocked.insert(key.to_owned()) } else { blocked.remove(key) };
+        drop(blocked);
+        if changed { self.refresh_sign_in_banner(); }
+    }
+
+    pub(crate) fn refresh_sign_in_banner(&self) {
+        use crate::settings::Settings;
+        let cfg = self.cfg();
+        let mut blocked = self.connectivity.blocked.borrow_mut();
+        blocked.retain(|k| cfg.account(k).is_ok_and(|a| a.mail_enabled));
+        let list = &self.connectivity.sign_in;
+        list.remove_all();
+        list.set_visible(!blocked.is_empty());
+        for a in cfg.mail_accounts().filter(|a| blocked.contains(&a.name)) {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.append(&gtk::Image::from_icon_name("dialog-warning-symbolic"));
+            let oauth = a.mail_oauth().is_some();
+            let message = format!("Mail isn’t syncing for {}. {}", a.label(),
+                if oauth { "Sign in again to receive new mail." } else { "Check your sign-in settings." });
+            row.append(&gtk::Label::builder().label(&message).tooltip_text(&message).xalign(0.)
+                .ellipsize(gtk::pango::EllipsizeMode::End).hexpand(true).build());
+            let action = gtk::Button::with_label(if oauth { "Sign In Again…" } else { "Account Settings…" });
+            let (weak, key) = (self.weak.clone(), a.name.clone());
+            action.connect_clicked(move |_| {
+                let Some(g) = weak.upgrade() else { return };
+                Settings::repair_connection(&g, key.clone(), oauth);
+            });
+            row.append(&action);
+            list.append(&gtk::ListBoxRow::builder().activatable(false).selectable(false).child(&row).build());
+        }
+    }
+
     pub(crate) fn watch_network(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         self.connectivity

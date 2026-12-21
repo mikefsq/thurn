@@ -274,16 +274,18 @@ impl Settings {
         });
     }
 
-    pub(crate) fn sign_in_connection(gui: &Rc<Gui>, key: String) {
+    pub(crate) fn repair_connection(gui: &Rc<Gui>, key: String, sign_in: bool) {
         Self::open(gui);
         let Some(s) = gui.windows.settings.borrow().clone() else { return };
         s.leave(move |s| {
             let Some(cfg) = s.on_disk_config() else { return s.say("Reload the account settings and try again.", true) };
-            let Some(acct) = cfg.account(&key).ok().filter(|a| a.oauth_provider().is_some()) else {
-                return s.say("The account has changed. Run Connection Doctor again.", true);
+            let Ok(acct) = cfg.account(&key) else {
+                return s.say("The account has changed. Reload settings and try again.", true);
             };
             s.fill_list(Some(&key));
-            s.sign_in(acct);
+            s.tab.replace(Some("Servers".into()));
+            s.restore_tab();
+            if sign_in && acct.oauth_provider().is_some() { s.sign_in(acct); }
         });
     }
 

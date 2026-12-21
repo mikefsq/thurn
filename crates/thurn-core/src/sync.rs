@@ -50,7 +50,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 #[derive(Debug)]
 pub enum MailUpdate {
     Checked(String),
-    Failed { detail: String, retry: Duration },
+    Failed { detail: String, retry: Duration, needs_sign_in: bool },
     Download { folder: String, processed: usize, total: usize },
 }
 
@@ -440,7 +440,8 @@ impl Ctx {
         if self.ev.reports && !once && self.network.online() {
             log::warn!(account = self.acct.name.as_str(); "Mail sync: {error:#}");
             let detail = crate::logging::diagnostic(&format!("{error:#}"));
-            self.send(Event::Mail(self.acct.name.clone(), MailUpdate::Failed { detail, retry }));
+            let needs_sign_in = retry::needs_sign_in(error);
+            self.send(Event::Mail(self.acct.name.clone(), MailUpdate::Failed { detail, retry, needs_sign_in }));
         } else {
             self.sync_failure(error, once, attempt);
         }

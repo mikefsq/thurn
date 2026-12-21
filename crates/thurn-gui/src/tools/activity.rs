@@ -162,10 +162,12 @@ impl Gui {
     pub(crate) fn mail_activity(&self, key: String, update: MailUpdate) {
         let e = match update {
             MailUpdate::Checked(text) => {
+                self.mail_sign_in_needed(&key, false);
                 self.background_status(&format!("{}: {text}", self.account_label(&key)), false);
                 Entry::new(text, false).scoped(key, Service::Mail)
             }
-            MailUpdate::Failed { detail, retry } => {
+            MailUpdate::Failed { detail, retry, needs_sign_in } => {
+                if needs_sign_in { self.mail_sign_in_needed(&key, true); }
                 let mut e = Entry::new(detail, true).scoped(key.clone(), Service::Mail);
                 e.retry = Some(e.at.timestamp().as_second() + retry.as_secs() as i64);
                 e

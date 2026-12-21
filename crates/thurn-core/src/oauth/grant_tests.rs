@@ -285,6 +285,8 @@ fn graph_renewal(revoked: bool) -> Result<()> {
         ROTATION_TEST.set(reqwest::Url::parse(&url)?.port().unwrap()).unwrap();
         let err = crate::send::block_on(graph_mail_token_except(acct, &paths, "access")).unwrap_err();
         assert!(format!("{err:#}").contains("AADSTS70000") && err.to_string().contains("sign in again"), "{err:#}");
+        assert!(crate::sync::retry::needs_sign_in(&err));
+        assert!(!err.to_string().contains("Approval required"));
         assert!(server.join().unwrap().1.contains("refresh_token="));
         return Ok(());
     }

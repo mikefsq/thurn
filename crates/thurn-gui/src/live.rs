@@ -198,7 +198,10 @@ impl Gui {
             if !old.view.notify && let Ok(id) = self.store.max_message_id() { self.notified_upto.set(id); }
         }
         let accounts_changed = old.accounts != cfg.accounts || old.local != cfg.local;
-        if accounts_changed { self.update_workspace(); }
+        if accounts_changed {
+            self.update_workspace();
+            self.refresh_sign_in_banner();
+        }
         let workers_changed = (accounts_changed && mail_changed(&old, &cfg))
             || old.filters.scan_incoming() != cfg.filters.scan_incoming();
         if let Some(engine) = self.engine.current.borrow().as_ref() {
@@ -468,6 +471,10 @@ pub(crate) mod tests {
 
     pub(crate) fn test_mailboxes() -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
         mailboxes(200)
+    }
+
+    pub(crate) fn stop_workers(gui: &Gui) {
+        if let Some(mut engine) = gui.engine.current.take() { engine.stop(); }
     }
 
     fn mailboxes(count: u32) -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {

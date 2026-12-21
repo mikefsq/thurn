@@ -673,7 +673,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
         )
         .map_err(|e| {
             let s = format!("{e:#}");
-            if s.contains("AADSTS65001") || s.contains("consent") || s.contains("invalid_grant") || s.contains("AADSTS70000") {
+            if s.contains("AADSTS65001") || s.contains("consent_required") {
                 let first = if scopes.contains(&GRAPH_MAIL_SEND) && !acct.sends_through_graph() {
                     "turn on Send through Microsoft Graph for it (Account Settings → Servers), then "
                 } else {
@@ -681,6 +681,8 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
                 };
                 // Preserve the AADSTS code so users can distinguish missing consent from required admin approval.
                 e.context(format!("{} hasn't allowed {what} through Microsoft Graph yet: {first}sign in again (Account Settings → Servers → Sign In Again; if Microsoft says \"Approval required\", an administrator of your organization has to approve it first)", acct.name))
+            } else if e.is::<crate::sync::retry::SignInRequired>() {
+                e.context(format!("Microsoft could not renew access for {what}. Please sign in again in Account Settings → Servers."))
             } else {
                 e.context(format!("getting a Microsoft 365 token for {}", acct.name))
             }

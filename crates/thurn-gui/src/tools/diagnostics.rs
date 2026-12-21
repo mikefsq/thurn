@@ -112,25 +112,40 @@ fn activity_and_diagnostics() -> anyhow::Result<()> {
     use crate::{live::tests::test_mailboxes, local_pim_test::find};
     use thurn_core::sync::MailUpdate;
     let (_app, gui, ..) = test_mailboxes()?;
+    // This test drives the connection state and supplies its own mail events.
+    crate::live::tests::stop_workers(&gui);
     gui.activity_window();
     let window = gui.windows.activity.borrow().as_ref().unwrap().window.clone();
     let has = |s: &str| find(window.upcast_ref(), &|l: &gtk::Label| l.text().contains(s)).is_some();
     gui.set_status("Saved", false);
     gui.mail_activity("first".into(), MailUpdate::Checked("Current".into()));
+    let private = "HTTP 401 private.example secret@email.invalid token=do-not-copy";
+    let banner = &gui.connectivity.sign_in;
+    let transient = |key: &str| gui.mail_activity(key.into(), MailUpdate::Failed {
+        detail: "Token renewal timed out".into(), retry: std::time::Duration::from_secs(60), needs_sign_in: false,
+    });
+    transient("second");
+    assert!(!banner.get_visible());
+    gui.mail_activity("second".into(), MailUpdate::Checked("Recovered".into()));
     let checked = gui.check_tooltip();
     assert!(checked.contains(&thurn_core::format_local(gui.activity.borrow().back().unwrap().last_ok.unwrap(), "%b %d %H:%M:%S")));
-    let private = "HTTP 401 private.example secret@email.invalid token=do-not-copy";
     let fail = |key: &str| gui.mail_activity(key.into(), MailUpdate::Failed {
-        detail: private.into(), retry: std::time::Duration::from_secs(60),
+        detail: private.into(), retry: std::time::Duration::from_secs(60), needs_sign_in: true,
     });
     fail("first");
     assert_eq!(gui.check_tooltip(), checked);
+    assert!(banner.get_visible());
+    let message = find(banner.upcast_ref(), &|_: &gtk::Label| true).unwrap().text();
+    assert!(message.contains("first") && !message.contains("private.example"));
+    assert!(find(banner.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Account Settings…")).is_some());
     let expander = || find(window.upcast_ref(), &|_: &gtk::Expander| true).unwrap();
     expander().set_expanded(true);
     fail("first");
+    assert!(banner.row_at_index(1).is_none());
     assert!(expander().is_expanded());
     assert!(has("2 attempts") && has("Last success") && has("Retry scheduled"));
     fail("second");
+    assert!(banner.row_at_index(1).is_some());
     assert_eq!(gui.status.text(), "Saved");
     gui.set_status("User error", true);
     gui.background_status("Update", false);
@@ -184,6 +199,23 @@ fn activity_and_diagnostics() -> anyhow::Result<()> {
     assert_eq!(data.matches("Mail · Check sign-in").count(), 2);
     gui.mail_activity("first".into(), MailUpdate::Checked("Recovered".into()));
     assert!(has("Recovered") && !has("2 attempts"));
+    assert!(banner.get_visible() && banner.row_at_index(1).is_none());
+    assert!(find(banner.upcast_ref(), &|l: &gtk::Label| l.text().contains("second")).is_some());
+    transient("second");
+    find(window.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Clear")).unwrap().emit_clicked();
+    assert!(gui.activity.borrow().is_empty());
+    assert!(banner.get_visible());
+    gui.mail_activity("second".into(), MailUpdate::Checked("Current".into()));
+    assert!(!banner.get_visible());
+    let mut cfg = (*gui.cfg()).clone();
+    cfg.accounts[0].auth = serde_json::from_str(r#"{"method":"oauth2","provider":"microsoft"}"#)?;
+    gui.cfg.replace(std::sync::Arc::new(cfg.clone()));
+    fail("first");
+    assert!(find(banner.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Sign In Again…")).is_some());
+    cfg.accounts[0].mail_enabled = false;
+    gui.cfg.replace(std::sync::Arc::new(cfg));
+    gui.refresh_sign_in_banner();
+    assert!(!banner.get_visible());
     window.close();
     gui.window.close();
     Ok(())

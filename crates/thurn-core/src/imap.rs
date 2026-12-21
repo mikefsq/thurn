@@ -88,14 +88,36 @@ pub(crate) async fn authenticate(acct: &Account, login: String, client: Client<B
     authenticate_guarded(acct, login, client, None).await
 }
 
+fn login_error(error: async_imap::error::Error) -> anyhow::Error {
+    if let async_imap::error::Error::No(detail) = &error {
+        let detail = detail.to_ascii_lowercase();
+        if ["authenticationfailed", "authentication failed", "invalid credentials", "login failed",
+            "invalid password", "invalid login", "authenticate failed", "authorizationfailed"]
+            .iter().any(|s| detail.contains(s))
+        {
+            return anyhow::Error::new(error).context(crate::sync::retry::SignInRequired("IMAP rejected the sign-in".into()));
+        }
+    }
+    anyhow::Error::new(error).context("IMAP login failed")
+}
+
+#[test]
+fn only_rejected_imap_credentials_require_sign_in() {
+    use async_imap::error::Error;
+    use crate::sync::retry::needs_sign_in;
+    assert!(needs_sign_in(&login_error(Error::No("[AUTHENTICATIONFAILED] Incorrect credentials".into()))));
+    assert!(!needs_sign_in(&login_error(Error::No("[UNAVAILABLE] Try later".into()))));
+    assert!(!needs_sign_in(&login_error(Error::ConnectionLost)));
+}
+
 /// `guard` watches the stream below `client`. COMPRESS moves the watch above decompression.
 async fn authenticate_guarded(acct: &Account, login: String, client: Client<Box<dyn Io>>, guard: Option<nesting::Handle>) -> Result<Connected> {
     let im = acct.imap.as_ref().context("Missing IMAP settings")?;
     let mut session = if acct.mail_oauth().is_some() {
         client.authenticate("XOAUTH2", XOauth2 { user: im.user.clone(), token: login })
-            .await.map_err(|(e, _)| e).context("XOAUTH2 login failed (run `thurn-cli auth` again?)")?
+            .await.map_err(|(e, _)| login_error(e))?
     } else {
-        client.login(&im.user, login).await.map_err(|(e, _)| e).context("login failed")?
+        client.login(&im.user, login).await.map_err(|(e, _)| login_error(e))?
     };
     log::trace!("IMAP sign-in succeeded ({})", if acct.mail_oauth().is_some() { "XOAUTH2" } else { "password" });
     let mut caps = session.capabilities().await?;
