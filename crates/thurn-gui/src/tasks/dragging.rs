@@ -213,7 +213,7 @@ impl TaskWindow {
             return;
         }
         if !self.manual() {
-            return self.say("Choose manual order and clear the search to move branches.");
+            return self.say("Choose manual order outside a filtered outline to reorder tasks.");
         }
         let m = self.model();
         let roots = m.roots(&self.selected());
@@ -315,12 +315,12 @@ impl TaskWindow {
                 let to = self.place(row).context("Choose a task")?;
                 ensure!(
                     from.len() == 1 && from[0].group == to.group && from[0] != to,
-                    "Choose one other row in the same tag."
+                    "Choose one other row in the same group."
                 );
                 zone = if fraction < 0.5 { Zone::Before } else { Zone::After };
                 (
                     format!(
-                        "{} {} · this tag only",
+                        "{} {} · this view only",
                         if zone == Zone::Before { "Before" } else { "After" },
                         m.items[*j].task.summary
                     ),

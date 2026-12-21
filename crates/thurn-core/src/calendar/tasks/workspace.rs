@@ -20,6 +20,7 @@ pub struct Workflow {
     /// A local template advances only when explicitly completed in Thurn.
     pub repeat_days: u16,
     pub from_completion: bool,
+    pub skip_missed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,17 +107,81 @@ impl TaskItem {
             .planned
             .or_else(|| self.workflow.planned.as_ref()?.parse().ok())
     }
+    fn anchor(&self, today: Date) -> Date {
+        // Shift the date written in the original zone, just as the editor previews it.
+        self.planned()
+            .or_else(|| {
+                self.task
+                    .deadline
+                    .as_ref()
+                    .or(self.task.start.as_ref())
+                    .map(|d| match d {
+                        TaskDate::Day(day) => *day,
+                        TaskDate::Time { local, .. } => local.date(),
+                    })
+            })
+            .unwrap_or(today)
+    }
     pub fn finished(&self) -> bool {
         self.task.done || self.task.cancelled
     }
 }
 
+impl Workflow {
+    // A skipped occurrence is never a completion and advances exactly once.
+    pub fn next_date(&self, anchor: Date, today: Date, skip: bool) -> Result<Date> {
+        let interval = i64::from(self.repeat_days);
+        ensure!(interval > 0, "This task does not repeat");
+        if !skip && self.from_completion {
+            return Ok(today.checked_add(interval.days())?);
+        }
+        let missed = if !skip && self.skip_missed && anchor < today {
+            i64::from(anchor.until(today)?.get_days()) / interval
+        } else {
+            0
+        };
+        Ok(anchor.checked_add(((missed + 1) * interval).days())?)
+    }
+}
+
+// A bounded journal per account. Keep only stable task IDs, times and verbs.
+// Never copy titles or notes into activity, or use it to decide write safety.
+const ACTIVITY: &str = "task.activity.v1";
+type Log = Vec<(String, i64, String)>;
+fn recent(s: &Store, account: &str) -> Result<Log> {
+    Ok(s.state(account, ACTIVITY)?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default())
+}
+pub(crate) fn record_task_activity(
+    s: &Store,
+    account: &str,
+    changes: impl IntoIterator<Item = (String, &'static str)>,
+) -> Result<()> {
+    let mut log = recent(s, account)?;
+    let now = Timestamp::now().as_millisecond();
+    log.extend(changes.into_iter().map(|(id, verb)| (id, now, verb.to_string())));
+    let keep = log.len().saturating_sub(512);
+    s.set_state(account, ACTIVITY, Some(&serde_json::to_string(&log[keep..])?))
+}
+
 pub fn task_items(s: &Store, lists: &[Calendar]) -> Result<Vec<TaskItem>> {
     let objects = lookup(s, lists, Lookup::Tasks)?;
     let by_id: HashMap<_, _> = lists.iter().map(|c| (c.id, c)).collect();
+    let mut activity = HashMap::new();
+    for account in lists.iter().map(|c| &c.account).collect::<HashSet<_>>() {
+        for (id, ms, verb) in recent(s, account)?.into_iter().rev() {
+            if let Ok(at) = Timestamp::from_millisecond(ms) {
+                activity.entry((account, id)).or_insert_with(Vec::new).push((at, verb));
+            }
+        }
+    }
     tasks(lists, &objects)
         .into_iter()
-        .map(|task| {
+        .map(|mut task| {
+            if let Some(log) = activity.get(&(&by_id[&task.calendar].account, task.binding.id.to_string())) {
+                task.activity = log.clone();
+            }
             let workflow = Workflow::read(s, by_id[&task.calendar], &task)?;
             Ok(TaskItem { task, workflow })
         })
@@ -245,6 +310,7 @@ pub fn task_context(rows: &[TaskItem], now: Timestamp) -> Vec<TaskContext> {
 
 #[derive(Clone)]
 pub enum TaskAction {
+    Skip(Box<TaskItem>),
     Move(Box<TaskItem>, TaskListId),
     Create(TaskListId, TaskEdit, Workflow),
     Edit(Box<TaskItem>, TaskEdit, Workflow),
@@ -257,6 +323,7 @@ pub struct TaskReceipt {
     pub operations: Vec<(String, String)>,
     pub(super) local: Vec<(Calendar, String, Option<Object>, Option<String>)>,
     // An unsent task has a single wire operation, but each UI edit is undoable.
+    activity: HashMap<String, HashMap<String, &'static str>>,
     previous: HashMap<String, TaskOperation>,
     cancelled: HashSet<String>,
     expected: HashMap<String, Option<String>>,
@@ -268,6 +335,18 @@ impl TaskReceipt {
         self.operations.is_empty() && self.local.is_empty() && self.preferences.is_empty()
     }
 
+    fn record(&self, s: &Store, undo: bool) -> Result<()> {
+        for (account, changes) in &self.activity {
+            record_task_activity(
+                s,
+                account,
+                changes
+                    .iter()
+                    .map(|(id, verb)| (id.clone(), if undo { "Undo" } else { *verb })),
+            )?;
+        }
+        Ok(())
+    }
     fn workflow(&mut self, s: &Store, c: &Calendar, id: &str, w: &Workflow) -> Result<()> {
         let k = key(id);
         let old = s.state(&c.account, &k)?;
@@ -278,6 +357,10 @@ impl TaskReceipt {
         };
         if new != old {
             s.set_state(&c.account, &k, new.as_deref())?;
+            self.activity
+                .entry(c.account.clone())
+                .or_default()
+                .insert(id.to_string(), "Local settings");
             self.preferences.push((c.account.clone(), k, old, new));
         }
         Ok(())
@@ -291,6 +374,33 @@ impl TaskReceipt {
         old: Option<Object>,
         root: Option<&Component>,
     ) -> Result<()> {
+        if let Some(item) = root.and_then(|root| root.children_named("VTODO").find(|t| t.text("UID") == uid)) {
+            let id = old
+                .as_ref()
+                .map(|o| TaskBinding::in_object(c.task_list_id(), o, item).id)
+                .unwrap_or_else(|| uuid::Uuid::new_v5(&c.task_list_id().id, uid.as_bytes()));
+            let verb = if !c.is_local() {
+                "Queued edit"
+            } else if old.is_none() {
+                "Created locally"
+            } else if old
+                .as_ref()
+                .and_then(|o| o.ical.children_named("VTODO").find(|t| t.text("UID") == uid))
+                .is_some_and(|before| state(before).0 != state(item).0)
+            {
+                if state(item).0 {
+                    "Completed locally"
+                } else {
+                    "Reopened locally"
+                }
+            } else {
+                "Edited locally"
+            };
+            self.activity
+                .entry(c.account.clone())
+                .or_default()
+                .insert(id.to_string(), verb);
+        }
         if c.is_local() {
             let url = if let Some(root) = root {
                 local_pim::put(s, c, old.as_ref(), root)?
@@ -344,7 +454,7 @@ impl TaskReceipt {
             ensure!(s.state(a, k)? == *new, "Task settings changed");
             s.set_state(a, k, old.as_deref())?;
         }
-        Ok(())
+        self.record(s, true)
     }
 }
 
@@ -490,9 +600,10 @@ pub fn save_task_batch(
         for action in actions {
             let list = match action {
                 TaskAction::Create(id, ..) => *id,
-                TaskAction::Move(row, _) | TaskAction::Edit(row, ..) | TaskAction::Change(row, _) => {
-                    row.task.binding.list
-                }
+                TaskAction::Skip(row)
+                | TaskAction::Move(row, _)
+                | TaskAction::Edit(row, ..)
+                | TaskAction::Change(row, _) => row.task.binding.list,
             };
             let c = lists
                 .iter()
@@ -500,6 +611,12 @@ pub fn save_task_batch(
                 .context("Task list is unavailable")?;
             ensure!(c.tasks_visible(s)?, "Show the task list before editing");
             c.task_writer(&cfg.pim_account(&c.account)?)?;
+            if let TaskAction::Skip(row) = action {
+                ensure!(actions.len() == 1 && !row.finished(), "Choose one open repeating task");
+                next_instance(s, &lists, row, actions, &mut receipt)?;
+                receipt.selected = Some(row.id());
+                continue;
+            }
             if let TaskAction::Move(row, target) = action {
                 let to = lists
                     .iter()
@@ -581,6 +698,7 @@ pub fn save_task_batch(
             };
             receipt.write(s, c, &t.binding.uid, Some(o), root.as_ref())?;
         }
+        receipt.record(s, false)?;
         Ok(receipt)
     })
 }
@@ -606,18 +724,26 @@ fn next_instance(
         .context("Task disappeared")?;
     let branch = &rows[i..context[i].end];
     let today = jiff::Zoned::now().date();
-    let anchor = root
-        .planned()
-        .or_else(|| root.task.due().map(|d| d.date()))
-        .unwrap_or(today);
-    let mut days = i64::from(root.workflow.repeat_days);
-    if root.workflow.from_completion {
-        days += i64::from(anchor.until(today)?.get_days());
-    }
+    ensure!(
+        branch[0].task.revision == root.task.revision && branch[0].workflow == root.workflow,
+        "Task changed. Refresh the list."
+    );
+    let skip = matches!(actions, [TaskAction::Skip(_)]);
+    let anchor = root.anchor(today);
+    let days = i64::from(anchor.until(root.workflow.next_date(anchor, today, skip)?)?.get_days());
     let shift = |day: Date| day.checked_add(days.days());
     let ids: HashMap<_, _> = branch
         .iter()
-        .map(|r| (&r.task.binding.uid, crate::ids::new_uid()))
+        .map(|r| {
+            (
+                &r.task.binding.uid,
+                if skip {
+                    r.task.binding.uid.clone()
+                } else {
+                    crate::ids::new_uid()
+                },
+            )
+        })
         .collect();
     for (offset, row) in branch.iter().enumerate() {
         let t = &row.task;
@@ -629,7 +755,7 @@ fn next_instance(
             "Resolve cycles, shared resources, cancelled or repeating children before repeating a project"
         );
         ensure!(
-            t.done
+            skip || t.done
                 || actions.iter().any(
                     |act| matches!(act,TaskAction::Change(r,TaskChange::SetDone(true)) if r.task.binding==t.binding)
                 ),
@@ -643,10 +769,12 @@ fn next_instance(
             .find(|v| v.name == "VTODO")
             .context("Missing task")?;
         let uid = &ids[&t.binding.uid];
-        item.set_text("UID", uid);
-        item.set_text("CREATED", &stamp_now());
+        if !skip {
+            item.set_text("UID", uid);
+            item.set_text("CREATED", &stamp_now());
+        }
         set_completion(item, false)?;
-        if let Some(p) = t.parent.as_ref().and_then(|p| ids.get(p)) {
+        if !skip && let Some(p) = t.parent.as_ref().and_then(|p| ids.get(p)) {
             let prop = item
                 .props
                 .iter_mut()
@@ -670,16 +798,29 @@ fn next_instance(
             }
         }
         let mut w = row.workflow.clone();
+        if let Some(date) = &w.planned {
+            w.planned = Some(shift(date.parse()?)?.to_string());
+        }
+        if offset == 0 && row.planned().is_none() && t.deadline.is_none() && t.start.is_none() {
+            outline::date(item, "X-THURN-PLANNED-V1", &Some(TaskDate::Day(shift(today)?)))?;
+        }
         if let Some(date) = w.review {
             w.review = Some(shift(date.parse()?)?.to_string());
         }
-        receipt.workflow(
-            s,
-            c,
-            &uuid::Uuid::new_v5(&t.binding.list.id, uid.as_bytes()).to_string(),
-            &w,
-        )?;
-        receipt.write(s, c, uid, None, Some(&copy))?;
+        let id = if skip {
+            row.id()
+        } else {
+            uuid::Uuid::new_v5(&t.binding.list.id, uid.as_bytes()).to_string()
+        };
+        receipt.workflow(s, c, &id, &w)?;
+        receipt.write(s, c, uid, skip.then_some(old), Some(&copy))?;
+        if skip {
+            receipt
+                .activity
+                .entry(c.account.clone())
+                .or_default()
+                .insert(id, "Skipped occurrence");
+        }
     }
     Ok(())
 }
@@ -769,6 +910,66 @@ mod tests {
         let lists = calendars(&s)?;
         Ok((dir, p, toml::from_str("")?, s, lists))
     }
+    #[test]
+    fn late_repeats_skip_reopen_and_undo() -> Result<()> {
+        let (_dir, p, cfg, s, lists) = setup()?;
+        let list = lists[0].task_list_id();
+        let today = jiff::Zoned::now().date();
+        let late = today.checked_sub(17.days())?;
+        let read = || task_items(&s, &lists);
+        for (from_completion, skip_missed, delta) in [(false, false, -10), (true, false, 7), (false, true, 4)] {
+            let flow = Workflow {
+                repeat_days: 7,
+                from_completion,
+                skip_missed,
+                ..Default::default()
+            };
+            let expected = today.checked_add(delta.days())?;
+            assert_eq!(flow.next_date(late, today, false)?, expected);
+            assert_eq!(flow.next_date(late, today, true)?, late.checked_add(7.days())?);
+            let create = save_tasks(
+                &p,
+                &cfg,
+                &[TaskAction::Create(
+                    list,
+                    TaskEdit {
+                        title: Some("Collect".into()),
+                        planned: Some(Some(late)),
+                        ..Default::default()
+                    },
+                    flow,
+                )],
+            )?;
+            let original = read()?.remove(0);
+            let skip = TaskAction::Skip(Box::new(original.clone()));
+            let skipped = save_tasks(&p, &cfg, std::slice::from_ref(&skip))?;
+            assert!(save_tasks(&p, &cfg, &[skip]).is_err());
+            let after = read()?;
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].id(), original.id());
+            assert_eq!(after[0].planned(), Some(late.checked_add(7.days())?));
+            assert!(!after[0].finished());
+            assert_eq!(after[0].task.activity[0].1, "Skipped occurrence");
+            skipped.undo_local(&p)?;
+            let finish =
+                |r: TaskItem, done| save_tasks(&p, &cfg, &[TaskAction::Change(Box::new(r), TaskChange::SetDone(done))]);
+            let completed = finish(read()?.remove(0), true)?;
+            let rows = task_items(&Store::open(&p)?, &lists)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].planned(), Some(expected));
+            assert_eq!(rows[1].workflow.repeat_days, 0);
+            let reopen = finish(rows[1].clone(), false)?;
+            let again = finish(read()?.into_iter().find(|r| r.id() == original.id()).unwrap(), true)?;
+            assert_eq!(read()?.len(), 2);
+            again.undo_local(&p)?;
+            reopen.undo_local(&p)?;
+            completed.undo_local(&p)?;
+            assert_eq!(read()?[0].planned(), Some(late));
+            create.undo_local(&p)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn local_templates_and_atomic_subtree_undo() -> Result<()> {
         let (_dir, p, cfg, s, lists) = setup()?;

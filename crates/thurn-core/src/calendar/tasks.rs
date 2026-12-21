@@ -11,6 +11,7 @@ mod outline;
 pub use outline::*;
 mod identity;
 mod workspace;
+mod schedule;
 pub use workspace::*;
 pub use identity::*;
 
@@ -110,6 +111,10 @@ pub struct Task {
     pub categories: Vec<String>,
     pub alarms: Vec<Component>,
     pub repeat_rule:Option<String>,
+    pub exceptions:Vec<String>,
+    schedule:Option<Box<schedule::Schedule>>,
+    pub modified:Option<Timestamp>,
+    pub activity:Vec<(Timestamp,String)>,
     blocked: Option<&'static str>,
     shared_resource: bool,
 }
@@ -150,8 +155,12 @@ impl Task {
 
     pub fn due_has_time(&self) -> bool { matches!(self.deadline, Some(TaskDate::Time { .. })) }
 
+    pub fn changed(&self) -> Option<Timestamp> {
+        self.modified.max(self.activity.first().map(|(at,_)|*at))
+    }
+
     pub fn can_edit_series(&self, cal:&Calendar) -> bool {
-        cal.details.service == Service::GraphTasks && self.repeat_rule.is_some()
+        cal.details.service == Service::GraphTasks && self.repeat_rule.is_some() && self.exceptions.is_empty()
             && self.blocked == Some("Edit this task in its native app.")
             && self.for_edit(cal, Some(&TaskEdit { repeat: Some("none".into()), ..Default::default() }))
                 .is_ok_and(|task| task.check_change(cal, TaskChange::SetDone(self.done)).is_ok())
@@ -160,7 +169,7 @@ impl Task {
     // Only an explicit whole-series rule change may lift the Graph guard.
     // Completion, deletion and ordinary edits remain protected.
     fn for_edit(&self, cal:&Calendar, edit:Option<&TaskEdit>) -> Result<std::borrow::Cow<'_, Self>> {
-        if cal.details.service==Service::GraphTasks && self.repeat_rule.is_some()
+        if cal.details.service==Service::GraphTasks && self.repeat_rule.is_some() && self.exceptions.is_empty()
             && let Some(fields)=edit && fields.repeat.is_some() {
             ensure!(*fields==TaskEdit { repeat: fields.repeat.clone(), ..Default::default() }
                 && self.blocked==Some("Edit this task in its native app."), "Change the series rule separately");
@@ -210,6 +219,7 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
     let lists: HashMap<_, _> = calendars.iter().filter(|c|c.has_tasks()).map(|c| (c.id, (c.task_list_id(), c.details.service == Service::GraphTasks))).collect();
     let mut out = Vec::new();
     let mut seen = HashMap::new();
+    let mut overrides=HashMap::new();
     for o in objects {
         let Some(&(list, graph)) = lists.get(&o.calendar) else { continue };
         let shared_resource = o.ical.children.iter().filter(|c| c.name != "VTIMEZONE").count() > 1;
@@ -218,6 +228,9 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
             let entry = seen.entry((list, binding.uid.clone())).or_insert((0, false));
             entry.0 += 1;
             entry.1 |= recurring(t);
+            if let Some(r)=t.get("RECURRENCE-ID") {
+                overrides.entry((list,binding.uid.clone())).or_insert_with(Vec::new).push((t,r));
+            }
             let (done, cancelled) = state(t);
             out.push(Task {
                 calendar: o.calendar, binding, revision: o.etag.clone(),
@@ -230,6 +243,18 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
                 order: t.text("X-APPLE-SORT-ORDER").parse().ok(),
                 categories: t.all("CATEGORIES").map(Prop::text).collect(),
                 alarms: t.children_named("VALARM").cloned().collect(),
+                modified:["LAST-MODIFIED","COMPLETED","DTSTAMP","CREATED"].into_iter()
+                    .find_map(|k|t.get(k).and_then(when_of).and_then(|at|Timestamp::from_second(at).ok())),
+                activity:Vec::new(),
+                schedule:if recurring(t) || t.get("X-THURN-GRAPH-REPEAT").is_some(){schedule::Schedule::read(t)}else{None},
+                exceptions:t.props.iter().filter_map(|p|{
+                    if p.name=="X-THURN-REPEAT-INFO"{return Some(p.text());}
+                    let kind=match p.name.as_str(){
+                        "EXDATE"=>"Excluded", "EXRULE"=>"Exclusion rule", "RDATE"=>"Added",
+                        "RECURRENCE-ID"=>"Changed occurrence", _=>return None,
+                    };
+                    Some(format!("{kind} · {}",p.value))
+                }).collect(),
                 repeat_rule:t.get("RRULE").map(|p|p.value.clone()).or_else(||{
                     if graph {
                         t.get("X-THURN-GRAPH-REPEAT").and_then(|p|serde_json::from_str(&p.text()).ok()).as_ref().and_then(crate::graph_calendar::rrule_of)
@@ -245,7 +270,17 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
     }
     for t in &mut out {
         let (count, series) = seen[&(t.binding.list, t.binding.uid.clone())];
-        if series { t.blocked = Some(RECURRING); }
+        if series {
+            t.blocked = Some(RECURRING);
+            if t.binding.recurrence_id.is_none() && count>1
+                && let Some(extra)=overrides.get(&(t.binding.list,t.binding.uid.clone())){
+                if extra.len()>100 {t.schedule=None;}
+                for (item,r) in extra.iter().take(100){
+                    t.exceptions.push(format!("Changed occurrence · {}",r.value));
+                    if t.schedule.as_mut().and_then(|s|s.exception(item)).is_none(){t.schedule=None;}
+                }
+            }
+        }
         else if count != 1 || t.binding.uid.trim().is_empty() { t.blocked = Some(AMBIGUOUS); }
     }
     out.sort_by_cached_key(|t| (t.done || t.cancelled, t.due().map(|d| d.instant.as_second()).unwrap_or(i64::MAX), t.summary.to_lowercase()));

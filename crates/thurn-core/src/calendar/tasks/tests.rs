@@ -155,9 +155,17 @@ fn edit_and_remove_are_distinct_rights() {
 #[test]
 fn series_detached_instances_and_ambiguous_ids_are_protected() {
     let c = dav();
-    let master = item("x", "DTSTART:20261220T080000Z\nRRULE:FREQ=DAILY");
-    let exception = item("x", "RECURRENCE-ID;TZID=Europe/Berlin:20261221T090000");
+    let master = item("x", "DTSTART:20261220T080000Z\nRRULE:FREQ=DAILY\nEXDATE:20261223T080000Z");
+    let exception = item("x", "RECURRENCE-ID;TZID=Europe/Berlin:20261221T090000\nDTSTART:20261219T080000Z");
     let full = format!("{master}\n{exception}");
+    let split=tasks(from_ref(&c),&[object(&master),object(&exception)]);
+    let main=split.iter().find(|t|t.repeat_rule.is_some()).unwrap();
+    assert_eq!(main.exceptions,["Excluded · 20261223T080000Z","Changed occurrence · 20261221T090000"]);
+    assert!(!main.can_edit_series(&c));
+    let moved = main.series_dates("2026-12-19".parse().unwrap()).unwrap();
+    assert_eq!(moved[0].to_string(), "2026-12-19");
+    let dates = main.series_dates("2026-12-20".parse().unwrap()).unwrap();
+    assert_eq!(dates.iter().map(ToString::to_string).collect::<Vec<_>>(),["2026-12-20","2026-12-22","2026-12-24"]);
     let both = tasks(from_ref(&c), &[object(&full)]);
     assert_ne!(both[0].binding.id, both[1].binding.id);
     for parts in [master, exception, full, item("x", "RDATE:20261220T080000Z"),

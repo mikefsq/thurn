@@ -320,7 +320,9 @@ impl Gui {
         if self.rows.load.borrow().is_some() { self.rows.dirty.set(true); return; }
         if self.rows.retry.get().is_some_and(|(_, due)| Instant::now() < due) { return; }
         self.rows.refilling.set(true);
+        let top = self.list.near_top();
         let ok = self.query().is_empty() && self.try_refresh_rows();
+        self.list.show_arrivals(top);
         self.rows.refilling.set(false);
         if !ok {
             self.reload_rows();

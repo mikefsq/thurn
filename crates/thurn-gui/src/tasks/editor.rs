@@ -66,7 +66,7 @@ pub(super) struct Form {
     mode: gtk::DropDown,
     paused: gtk::CheckButton,
     inbox: gtk::CheckButton,
-    from_done: gtk::CheckButton,
+    from_done: gtk::DropDown,
     source: Option<MailSource>,
     flag_new: bool,
     quote: Option<(gtk::CheckButton, String)>,
@@ -260,7 +260,8 @@ impl Form {
                 w.inbox = self.inbox.is_active();
                 w.paused = self.paused.is_active();
                 w.source = self.source.clone();
-                w.from_completion = self.from_done.is_active();
+                w.from_completion = self.from_done.selected() == 1;
+                w.skip_missed = self.from_done.selected() == 2;
                 if let Some(s) = self.value("Repeat every (days)") {
                     w.repeat_days = if s.is_empty() {
                         0
@@ -560,6 +561,46 @@ impl TaskWindow {
         let writable = reason.is_none() && !lists.is_empty();
         if let Some(e) = reason {
             note(container, &format!("Read only · {e}"));
+        }
+        if let Some(r) = first.filter(|_| !multi) {
+            if let Some(rule) = &r.task.repeat_rule {
+                note(container, &format!("Series · {}", cal::describe_rule(rule)));
+            }
+            if let Some(dates) = r.task.series_dates(jiff::Zoned::now().date()) {
+                if !dates.is_empty() {
+                    note(
+                        container,
+                        &format!(
+                            "Next dates · {}",
+                            dates.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                        ),
+                    );
+                }
+            } else if r.task.repeat_rule.is_some() {
+                note(container, "Check upcoming dates in the provider’s task editor.");
+            }
+            for exception in r.task.exceptions.iter().take(8) {
+                note(container, exception);
+            }
+            if r.task.exceptions.len() > 8 {
+                note(container, "More exceptions in the provider’s task editor.");
+            }
+            if !r.task.activity.is_empty() || r.task.modified.is_some() {
+                let log = column();
+                let date = |t: Timestamp| {
+                    t.to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M")
+                        .to_string()
+                };
+                if let Some(at) = r.task.modified {
+                    note(&log, &format!("Task timestamp · {}", date(at)));
+                }
+                for (time, action) in r.task.activity.iter().take(10) {
+                    note(&log, &format!("{action} · {}", date(*time)));
+                }
+                let history = gtk::Expander::builder().label("Recent activity").child(&log).build();
+                container.append(&history);
+            }
         }
         if let Some(r) = first.filter(|r| !multi && r.task.can_edit_series(&m.lists[m.index(r.task.calendar)])) {
             note(
@@ -880,8 +921,15 @@ impl TaskWindow {
         } else {
             workflow.inbox
         });
-        let from_done = gtk::CheckButton::with_label("Repeat from completion");
-        from_done.set_active(workflow.from_completion);
+        let from_done = gtk::DropDown::from_strings(&["Keep scheduled dates", "From completion", "Skip missed dates"]);
+        from_done.set_selected(if workflow.from_completion {
+            1
+        } else if workflow.skip_missed {
+            2
+        } else {
+            0
+        });
+        let schedule = column();
         if !multi {
             note(&advanced, "Project settings, Inbox and reviews stay on this device.");
             field(&advanced, "Type", &mode);
@@ -914,12 +962,82 @@ impl TaskWindow {
                 }),
                 "Local tasks and projects",
             );
-            advanced.append(&from_done);
-            if workflow.repeat_days > 0 {
+            schedule.append(&from_done);
+            let preview = gtk::Label::builder().wrap(true).xalign(0.).build();
+            schedule.append(&preview);
+            advanced.append(&schedule);
+            let inputs = ["Repeat every (days)", "Planned", "Deadline", "Start"].map(|key| map[key].entry.downgrade());
+            let update = {
+                let preview = preview.downgrade();
+                let mode = from_done.downgrade();
+                Rc::new(move || {
+                    let (Some(preview), Some(mode)) = (preview.upgrade(), mode.upgrade()) else {
+                        return;
+                    };
+                    let [interval, planned, due, start] = inputs
+                        .each_ref()
+                        .map(|w| w.upgrade().map(|e| e.text()).unwrap_or_default());
+                    let days = interval.parse::<u16>().unwrap_or_default();
+                    mode.set_visible(days > 0);
+                    preview.set_visible(days > 0);
+                    if days > 0 {
+                        let flow = cal::Workflow {
+                            repeat_days: days,
+                            from_completion: mode.selected() == 1,
+                            skip_missed: mode.selected() == 2,
+                            ..Default::default()
+                        };
+                        let dates = repeat_preview(&flow, [&planned, &due, &start], jiff::Zoned::now().date());
+                        preview.set_text(&dates.unwrap_or_else(|_| "Check repeat dates.".to_string()));
+                    }
+                })
+            };
+            update();
+            for field in ["Repeat every (days)", "Planned", "Deadline", "Start"] {
+                let update = update.clone();
+                map[field].entry.connect_changed(move |_| update());
+            }
+            from_done.connect_selected_notify(move |_| update());
+            if let Some(r) = first.filter(|r| r.workflow.repeat_days > 0 && !r.finished() && writable) {
+                let branch = self.single().is_some_and(|i| m.context[i].end > i + 1);
                 note(
                     &fields,
-                    "Completing creates a fresh copy. Clear Repeat every (days) to end the series.",
+                    if branch {
+                        "Completing the subtree creates a new project with open children. Skipping advances this project and resets its children."
+                    } else {
+                        "Completing creates the next task. Skipping moves this one forward without completing it."
+                    },
                 );
+                for skip in [true, false] {
+                    let action = if skip {
+                        button("Skip This Occurrence", "Advance once without completing")
+                    } else {
+                        button("Stop Repeating", "Keep this task and its children")
+                    };
+                    let r = r.clone();
+                    self.click(&action, move |w| {
+                        if !w.ready() {
+                            return;
+                        }
+                        let task = Box::new(r.clone());
+                        let action = if skip {
+                            TaskAction::Skip(task)
+                        } else {
+                            TaskAction::Edit(
+                                task,
+                                TaskEdit::default(),
+                                cal::Workflow {
+                                    repeat_days: 0,
+                                    from_completion: false,
+                                    skip_missed: false,
+                                    ..r.workflow.clone()
+                                },
+                            )
+                        };
+                        w.submit(vec![action], false);
+                    });
+                    fields.append(&action);
+                }
             }
         }
         if !multi {
@@ -1001,7 +1119,7 @@ impl TaskWindow {
                         }
                     }
                 }
-                from_done.set_visible(local);
+                schedule.set_visible(local);
                 from_done.set_sensitive(local && writable);
                 let mut info = String::new();
                 if caps.iter().any(|c| !c.planned) {
@@ -1064,7 +1182,7 @@ impl TaskWindow {
                 }
             });
         }
-        for check in [&paused, &inbox, &from_done] {
+        for check in [&paused, &inbox] {
             check.set_sensitive(writable);
             let weak = Rc::downgrade(self);
             check.connect_toggled(move |_| {
@@ -1074,7 +1192,7 @@ impl TaskWindow {
             });
         }
         mode.set_sensitive(writable);
-        for dd in [&mode, &parent_dd] {
+        for dd in [&mode, &parent_dd, &from_done] {
             let weak = Rc::downgrade(self);
             dd.connect_selected_notify(move |_| {
                 if let Some(w) = weak.upgrade() {
@@ -1134,4 +1252,28 @@ impl TaskWindow {
             }
         }
     }
+}
+
+fn repeat_preview(flow: &cal::Workflow, dates: [&str; 3], today: Date) -> Result<String> {
+    let anchor = dates
+        .into_iter()
+        .find(|s| !s.trim().is_empty())
+        .map(|s| s.split_whitespace().next().unwrap().parse::<Date>())
+        .transpose()?
+        .unwrap_or(today);
+    let next = flow.next_date(anchor, today, false)?;
+    let interval = i64::from(flow.repeat_days).days();
+    let second = next.checked_add(interval)?;
+    let third = second.checked_add(interval)?;
+    let when = if anchor < today {
+        "If completed today (late)"
+    } else if flow.from_completion {
+        "If completed today"
+    } else {
+        "Next dates"
+    };
+    Ok(format!(
+        "{when} · {next}, {second}, {third}\nSkip once · {}",
+        flow.next_date(anchor, today, true)?
+    ))
 }

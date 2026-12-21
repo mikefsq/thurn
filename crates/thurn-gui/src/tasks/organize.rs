@@ -508,12 +508,12 @@ impl TaskWindow {
         if p.view == target {
             p.view = dest.clone();
         }
-        for (_, view, query, _) in &mut p.saved {
-            if *view == target && new.is_some() {
-                *view = dest.clone();
+        for saved in &mut p.saved {
+            if saved.scope == target && new.is_some() {
+                saved.scope = dest.clone();
             }
             if let Some(n) = new {
-                *query = rename_terms(query, old, n);
+                saved.rename_tag(old, n);
             }
         }
         drop(p);
@@ -527,7 +527,7 @@ impl TaskWindow {
     }
 }
 
-fn rename_terms(query: &str, old: &str, new: &str) -> String {
+pub(super) fn rename_terms(query: &str, old: &str, new: &str) -> String {
     let mut changed = false;
     let words = search::terms(query)
         .into_iter()
@@ -737,6 +737,9 @@ impl TaskWindow {
 
 impl TaskWindow {
     pub(super) fn tag_ordering(&self) -> bool {
+        if let Some(i) = self.saved_view.get() {
+            return self.sort.selected() == 0 && self.prefs.borrow().saved.get(i).is_some_and(|v| !v.outline());
+        }
         let p = self.prefs.borrow();
         (p.view == "Tags" || p.view.starts_with("tag:"))
             && self.sort.selected() == 0
@@ -748,30 +751,45 @@ impl TaskWindow {
         }
         let selected = self.selected_places();
         let [from] = selected.as_slice() else {
-            self.say("Choose a single row in a tag.");
+            self.say("Choose one row to reorder.");
             return false;
         };
         let m = self.model();
         let p = self.prefs.borrow();
-        let cat = &p.organize;
-        let Some(key) = p
-            .view
-            .strip_prefix("tag:")
-            .and_then(|n| cat.find(n))
-            .or_else(|| cat.tags.contains_key(&from.group).then(|| from.group.clone()))
-        else {
-            return false;
+        let personal = self.saved_view.get();
+        let (key, mut ids) = if personal.is_some() {
+            (
+                from.group.clone(),
+                self.positions
+                    .rows
+                    .borrow()
+                    .iter()
+                    .flatten()
+                    .filter(|place| place.group == from.group)
+                    .map(|p| p.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            let cat = &p.organize;
+            let Some(key) = p
+                .view
+                .strip_prefix("tag:")
+                .and_then(|n| cat.find(n))
+                .or_else(|| cat.tags.contains_key(&from.group).then(|| from.group.clone()))
+            else {
+                return false;
+            };
+            let tag = &cat.tags[&key];
+            let mut order: Vec<_> = m
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !r.finished() && has(r, &tag.name))
+                .map(|(i, _)| (i, true))
+                .collect();
+            cat.sort(&key, &m, &mut order);
+            (key, order.iter().map(|&(i, _)| m.items[i].id()).collect())
         };
-        let tag = &cat.tags[&key];
-        let mut order: Vec<_> = m
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !r.finished() && has(r, &tag.name))
-            .map(|(i, _)| (i, true))
-            .collect();
-        cat.sort(&key, &m, &mut order);
-        let mut ids: Vec<_> = order.iter().map(|&(i, _)| m.items[i].id()).collect();
         let Some(n) = ids.iter().position(|id| id == &from.id) else {
             return false;
         };
@@ -792,7 +810,30 @@ impl TaskWindow {
         };
         ids.insert(dest, id);
         drop(p);
-        self.reorganize(|c| c.tags.get_mut(&key).unwrap().order = ids);
+        if let Some(index) = personal {
+            let mut p = self.prefs.borrow_mut();
+            let order = p.saved[index].orders.entry(key).or_default();
+            let visible: HashSet<_> = ids.iter().cloned().collect();
+            if visible.len() != ids.len() {
+                drop(p);
+                self.say("Resolve duplicate task IDs before ordering this view.");
+                return false;
+            }
+            let mut unique = HashSet::new();
+            order.retain(|id| unique.insert(id.clone()));
+            let mut new = ids.into_iter();
+            for old in order.iter_mut() {
+                if visible.contains(old) {
+                    *old = new.next().unwrap();
+                }
+            }
+            order.extend(new);
+            drop(p);
+            self.draw();
+            self.persist();
+        } else {
+            self.reorganize(|c| c.tags.get_mut(&key).unwrap().order = ids);
+        }
         true
     }
 }

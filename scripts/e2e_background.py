@@ -515,6 +515,7 @@ def gtk_tests(home, address, profile, cli):
         "tasks::dragging::branch_drop_feedback_and_undo",
         "tasks::tests::capture_mail_then_enter_and_paste_in_place",
         "tasks::tests::quick_fields_and_blocker_navigation",
+        "tasks::views::personal_order_rules_and_repeats",
         "calendar::calendar_import_review",
         "compose::undo_staggered_sends",
         "compose::recovery::interrupted_editor",

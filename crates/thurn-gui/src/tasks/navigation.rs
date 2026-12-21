@@ -98,21 +98,13 @@ impl TaskWindow {
             let Some(w) = weak.upgrade() else { return };
             if let Some(i) = saved {
                 w.command(menu, "Rename…", move |w| w.rename_view(i));
-                w.command(menu, "Update from Current View", move |w| {
-                    let mut p = w.prefs.borrow_mut();
-                    let view = p.view.clone();
-                    let Some(saved) = p.saved.get_mut(i) else { return };
-                    *saved = (saved.0.clone(), view, w.search.text().to_string(), w.sort.selected());
-                    drop(p);
-                    w.saved_view.set(Some(i));
-                    w.navigation();
-                    w.persist();
-                });
+                w.command(menu, "Edit View…", move |w| w.edit_view(Some(i)));
                 w.command(menu, "Remove Saved View", move |w| {
                     if i >= w.prefs.borrow().saved.len() {
                         return;
                     }
                     w.prefs.borrow_mut().saved.remove(i);
+                    w.positions.history.borrow_mut().clear();
                     w.saved_view.set(
                         w.saved_view
                             .get()
@@ -120,6 +112,7 @@ impl TaskWindow {
                             .map(|n| if n > i { n - 1 } else { n }),
                     );
                     w.navigation();
+                    w.draw();
                     w.persist();
                 });
                 return;
@@ -203,7 +196,7 @@ impl TaskWindow {
         for (i, r) in m.items.iter().enumerate() {
             let late = !r.finished() && m.context[i].dates.due().is_some_and(|v| v.date() < today);
             for (n, view) in VIEWS.iter().enumerate() {
-                if (*view == "Completed" || !r.finished())
+                if (matches!(*view, "Completed" | "Changed") || !r.finished())
                     && self.prefs.borrow().includes(view, r)
                     && outline::matches_view(view, r, &m.context[i], today)
                 {
@@ -226,6 +219,7 @@ impl TaskWindow {
             "folder-symbolic",
             "view-refresh-symbolic",
             "object-select-symbolic",
+            "document-open-recent-symbolic",
             "starred-symbolic",
             "bookmark-new-symbolic",
             "edit-clear-symbolic",
@@ -268,10 +262,10 @@ impl TaskWindow {
         if !saved.is_empty() {
             heading(&line(), "Saved Views");
         }
-        for (i, (name, v, _, _)) in saved.iter().enumerate() {
+        for (i, v) in saved.iter().enumerate() {
             let b = line();
             b.append(&gtk::Image::from_icon_name("system-search-symbolic"));
-            self.nav_row(&b, name, v, Count::default(), Some(i));
+            self.nav_row(&b, &v.name, &v.scope, Count::default(), Some(i));
         }
         let view = self.prefs.borrow().view.clone();
         let project_view = view == "Projects" || view.starts_with("folder:") || view.starts_with("project:");

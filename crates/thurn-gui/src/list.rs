@@ -5,6 +5,7 @@ mod item;
 pub use item::*;
 mod prepared;
 pub(crate) use prepared::*;
+mod arrivals;
 mod build;
 mod input;
 use input::{CellTargets, register as with_context};
@@ -56,6 +57,9 @@ pub struct MessageList {
     pub tags: Tags,
     /// Folders of mail you sent (Sent, Drafts): Correspondents shows the recipients.
     pub sent_folders: SentFolders,
+    /// A saved scroll position (request number, rows) that awaits layout.
+    pending_scroll: Rc<std::cell::Cell<Option<(u64, f64)>>>,
+    scroll_request: std::cell::Cell<u64>,
 }
 
 /// The tags: (keyword, color, name).
@@ -136,6 +140,7 @@ impl MessageList {
         // Replacing two nonempty models in one signal makes GTK look for
         // relocated objects across the entire new folder. Detaching first
         // keeps materialization limited to the visible rows.
+        self.pending_scroll.set(None);
         self.selection.set_model(Some(&model::RowModel::new()));
         let Some(saved) = saved else { return };
         self.selection.set_model(Some(&saved.model));
@@ -152,8 +157,14 @@ impl MessageList {
         // Tick callbacks run before layout. Wait for one allocation with
         // this model so the new upper bound doesn't clamp the value to zero.
         let allocated = std::cell::Cell::new(false);
+        let pending = self.pending_scroll.clone();
+        let request = self.scroll_request.get() + 1;
+        self.scroll_request.set(request);
+        pending.set(Some((request, offset)));
         self.view.add_tick_callback(move |_, _| {
+            if pending.get().is_none_or(|(latest, _)| latest != request) { return glib::ControlFlow::Break; }
             if !allocated.replace(true) { return glib::ControlFlow::Continue; }
+            pending.set(None);
             if let (Some(v), Some(sel), Some(m)) = (view.upgrade(), selection.upgrade(), model.upgrade())
                 && current_model(&sel) == m
                 && let Some(a) = v.vadjustment()

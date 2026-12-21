@@ -377,6 +377,12 @@ impl Store {
                     }
                 }
             }
+            if confirmed.is_some(){
+                let id:Option<String>=s.db.query_row("SELECT task_id FROM task_bindings WHERE list_id=? AND address=? AND uid=?",
+                    params![list,address,uid],|r|r.get(0)).optional()?;
+                let id=id.unwrap_or_else(||uuid::Uuid::new_v5(&dest.task_list_id().id,uid.as_bytes()).to_string());
+                crate::calendar::record_task_activity(s,&op.account,[(id,"Provider confirmed")])?;
+            }
             if op.destination.is_some() || confirmed.is_none(){
                 s.db.execute("DELETE FROM task_bindings WHERE list_id=? AND address=? AND uid=?",params![op.list,op.address,op.uid])?;
             }

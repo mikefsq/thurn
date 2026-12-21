@@ -137,7 +137,7 @@ impl MessageList {
         view.add_css_class("messages");
         let drag: DragFn = Default::default();
         input::install(&view, &targets, &ctx, &drag);
-        let list = Self { #[cfg(test)] cell_targets: targets, view, snippets, context: ctx, drag, selection, sort: Default::default(), columns, multiline: [stripe, mark, summary], fit: Default::default(), mailboxes, tags, sent_folders };
+        let list = Self { #[cfg(test)] cell_targets: targets, view, snippets, context: ctx, drag, selection, sort: Default::default(), columns, multiline: [stripe, mark, summary], fit: Default::default(), mailboxes, tags, sent_folders, pending_scroll: Default::default(), scroll_request: Default::default() };
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let sel = list.selection.clone();

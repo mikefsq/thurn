@@ -329,11 +329,13 @@ impl Gui {
         self.rows.last_reload.set(Instant::now());
         let keep = self.list.selection_ids(false).unwrap_or_default();
         self.rows.refilling.set(true);
+        let top = self.list.near_top();
         if self.rows.opening_visible.get() {
             self.list.finish_opening(rows, &keep).discard();
         } else {
             self.list.install(rows, &keep).discard();
         }
+        self.list.show_arrivals(top);
         if let Some(id) = self.rows.select_after_load.take() {
             self.list.go_to(id);
         }

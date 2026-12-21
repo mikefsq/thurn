@@ -144,6 +144,33 @@ pub(super) fn project(s: Service, v: &Value) -> Result<(String, Component)> {
     };
     t.set_text("UID", if s == JmapTasks { field(v, "uid")? } else { id });
     t.set_text("SUMMARY", field(v, "title")?);
+    if (s == GoogleTasks && !v["recurrence"].is_null())
+        || (s == GraphTasks
+            && !v["recurrence"].is_null()
+            && crate::graph_calendar::rrule_of(&v["recurrence"]).is_none())
+        || (s == JmapTasks && (!v["recurrenceRules"].is_null() || !v["recurrenceOverrides"].is_null()))
+    {
+        t.set_text(
+            "X-THURN-REPEAT-INFO",
+            "Recurring task · inspect the full schedule in the provider’s task editor.",
+        );
+        if let Some(overrides) = v["recurrenceOverrides"].as_object() {
+            for date in overrides.keys().take(8) {
+                t.props.push(Prop::new(
+                    "X-THURN-REPEAT-INFO",
+                    &thurn_dav::vcard::escape(&format!("Exception · {date}")),
+                ));
+            }
+        }
+    }
+    let modified = if s == GraphTasks {
+        "lastModifiedDateTime"
+    } else {
+        "updated"
+    };
+    if let Some(at) = v[modified].as_str().and_then(|s| s.parse::<Timestamp>().ok()) {
+        t.set_raw("LAST-MODIFIED", &[], &at.strftime("%Y%m%dT%H%M%SZ").to_string());
+    }
     t.set_text(
         "STATUS",
         if done {

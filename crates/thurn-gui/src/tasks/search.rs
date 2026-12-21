@@ -85,6 +85,9 @@ pub(super) fn matches(m: &Model, i: usize, words: &[String], today: Date) -> boo
             Some(("has", "notes")) => !t.description.is_empty(),
             Some(("has", "tag")) => !t.categories.is_empty(),
             Some(("is", "overdue")) => !r.finished() && m.context[i].dates.due().is_some_and(|v| v.date() < today),
+            Some(("is", "repeating")) => {
+                r.workflow.repeat_days > 0 || t.repeat_rule.is_some() || !t.exceptions.is_empty()
+            }
             Some(("is", "flagged")) => m.context[i].flag_from.is_some(),
             Some(("is", "available")) => m.context[i].available,
             Some(("is", "first")) => m.context[i].first_available,
@@ -210,7 +213,7 @@ impl TaskWindow {
             return;
         };
         let weak = Rc::downgrade(self);
-        let initial = saved.0.clone();
+        let initial = saved.name.clone();
         dialogs::ask_text(
             &self.window,
             "Rename Saved View",
@@ -225,7 +228,7 @@ impl TaskWindow {
                     if p.saved.get(i) != Some(&saved) {
                         return;
                     }
-                    p.saved[i].0 = name.trim().into();
+                    p.saved[i].name = name.trim().into();
                     drop(p);
                     w.navigation();
                     w.persist();

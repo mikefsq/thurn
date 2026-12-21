@@ -1015,6 +1015,99 @@ password="unused"
 
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn new_mail_scrolls_into_view_only_near_the_top() -> anyhow::Result<()> {
+        let (_app, g, db, first, _) = test_mailboxes()?;
+        let loaded = |n| g.rows.load.borrow().is_none() && !g.rows.dirty.get() && g.list.total() == n;
+        let settle = || {
+            let start = Instant::now();
+            wait(|| start.elapsed() > Duration::from_millis(200));
+        };
+        wait(|| loaded(400));
+        assert!(g.folders.select_folder(first));
+        wait(|| loaded(200));
+        settle();
+        let adj = g.list.view.vadjustment().unwrap();
+        let row = || adj.upper() / f64::from(g.list.len());
+        let scroll = |rows: f64| {
+            adj.set_value((rows * row()).round());
+            settle();
+        };
+        // The first fully visible line, and how far the list is scrolled.
+        let top = || (g.list.row_at((adj.value() / row()).round() as u32).unwrap().id, (adj.value() / row()).round());
+        let mut uid = 200;
+        let mut deliver = |n: u32, refs: &str| -> anyhow::Result<i64> {
+            for _ in 0..n {
+                uid += 1;
+                let raw = format!("Subject: New {uid}\r\nMessage-ID: <m{uid}@x>\r\n{refs}\r\nHello");
+                db.insert_headers(first, &[store::parse_header(uid, raw.as_bytes(), Some(uid as i64), 50, 0)])?;
+            }
+            g.engine.tx.send(Event::Changed(first))?;
+            wait(|| loaded(uid as usize));
+            settle();
+            db.max_message_id()
+        };
+
+        assert_eq!(adj.value(), 0.0);
+        let selected = g.list.row_at(1).unwrap().id;
+        g.list.go_to(selected);
+        for n in [1, 3] {
+            let newest = deliver(n, "")?;
+            assert_eq!(top(), (newest, 0.0), "at the top");
+        }
+        assert_eq!(g.list.selected().unwrap().id, selected);
+        for rows in [1.0, 2.0, 3.0] {
+            scroll(rows);
+            assert_eq!(top().1, rows);
+            let newest = deliver(2, "")?;
+            assert_eq!(top(), (newest, 0.0), "{rows} rows from the top");
+        }
+        for rows in [4.0, 20.0] {
+            scroll(rows);
+            let reading = top().0;
+            deliver(2, "")?;
+            assert_eq!(top(), (reading, rows + 2.0), "{rows} rows from the top");
+        }
+
+        // Nothing arrived, so nothing moves.
+        scroll(2.0);
+        let (reading, _) = top();
+        db.set_flag(reading, store::SEEN, true)?;
+        g.engine.tx.send(Event::Changed(first))?;
+        wait(|| g.list.row_at(2).is_some_and(|r| r.flags & store::SEEN != 0));
+        settle();
+        assert_eq!(top(), (reading, 2.0));
+
+        // A reply replaces the first conversation's line without moving it.
+        let reply = deliver(1, "In-Reply-To: <m214@x>\r\nReferences: <m214@x>\r\n")?;
+        assert!(g.threaded.get());
+        assert_eq!(top(), (reply, 0.0));
+
+        // A full reload follows the same rule.
+        for (rows, follows) in [(0.0, true), (2.0, true), (20.0, false)] {
+            scroll(rows);
+            let reading = top().0;
+            uid_reload(&g, &db, first)?;
+            settle();
+            let newest = db.max_message_id()?;
+            assert_eq!(top(), if follows { (newest, 0.0) } else { (reading, rows + 1.0) }, "reload {rows} rows from the top");
+        }
+
+        g.window.close();
+        Ok(())
+    }
+
+    fn uid_reload(g: &Gui, db: &Store, folder: i64) -> anyhow::Result<()> {
+        let id = db.max_message_id()? as u32 + 1000;
+        let raw = format!("Subject: Reload {id}\r\nMessage-ID: <r{id}@x>\r\n\r\nHello");
+        db.insert_headers(folder, &[store::parse_header(id, raw.as_bytes(), Some(id as i64), 50, 0)])?;
+        let total = g.list.total();
+        g.reload_rows();
+        wait(|| g.rows.load.borrow().is_none() && g.list.total() == total + 1);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn delivery_preserves_mailbox_and_notification_opens_destination() -> anyhow::Result<()> {
         let (app, g, mut db, first, second) = test_mailboxes()?;
         let raw = b"Subject: Test\r\n\r\nHello";

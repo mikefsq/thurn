@@ -164,7 +164,7 @@ fn task_window_workflow() -> Result<()> {
     w.prefs
         .borrow_mut()
         .saved
-        .push(("Packing".into(), "All Tasks".into(), "pack".into(), 1));
+        .push(("Packing".into(), "All Tasks".into(), "pack".into(), 1).into());
     w.prefs.borrow_mut().collapsed.insert(project.clone());
     w.window.close();
     wait(|| g.windows.tasks.borrow().is_none());
@@ -713,7 +713,7 @@ fn planning_and_review() -> Result<()> {
     w.prefs
         .borrow_mut()
         .saved
-        .push(("Approvals".into(), "All Tasks".into(), q.into(), 2));
+        .push(("Approvals".into(), "All Tasks".into(), q.into(), 2).into());
     w.navigation();
     let n = *w.targets.borrow().iter().find(|(_, (_, s))| s.is_some()).unwrap().0;
     w.nav
@@ -940,7 +940,7 @@ fn three_workspaces_and_filing() -> Result<()> {
     w.prefs
         .borrow_mut()
         .saved
-        .push(("Calls".into(), "tag:Phone".into(), "tag:Phone".into(), 0));
+        .push(("Calls".into(), "tag:Phone".into(), "tag:Phone".into(), 0).into());
     w.apply_tag(
         &key,
         "Phone",
@@ -949,7 +949,7 @@ fn three_workspaces_and_filing() -> Result<()> {
         &w.model(),
     );
     settle();
-    assert_eq!(w.prefs.borrow().saved[0].2, "tag:\"Call back\"");
+    assert_eq!(w.prefs.borrow().saved[0].query, "tag:\"Call back\"");
     assert!(
         w.model()
             .items
@@ -967,7 +967,7 @@ fn three_workspaces_and_filing() -> Result<()> {
     w.undo();
     settle();
     assert_eq!(w.prefs.borrow().organize.tags[&key].name, "Phone");
-    assert_eq!(w.prefs.borrow().saved[0].2, "tag:Phone");
+    assert_eq!(w.prefs.borrow().saved[0].query, "tag:Phone");
     w.undo();
     settle();
     assert_eq!(rows("Estimate").len(), 2);

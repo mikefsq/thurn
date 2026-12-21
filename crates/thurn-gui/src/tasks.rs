@@ -31,10 +31,11 @@ mod rows;
 mod search;
 #[cfg(test)]
 mod tests;
+mod views;
 mod widgets;
 
 const PREFS: &str = "tasks.window.v1";
-const VIEWS: [&str; 11] = [
+const VIEWS: [&str; 12] = [
     "Inbox",
     "Today",
     "Upcoming",
@@ -43,6 +44,7 @@ const VIEWS: [&str; 11] = [
     "Projects",
     "Review",
     "Completed",
+    "Changed",
     "Flagged",
     "Tags",
     "Untagged",
@@ -66,7 +68,7 @@ struct Prefs {
     compact: bool,
     hide_events: bool,
     organize: organize::Catalogue,
-    saved: Vec<(String, String, String, u32)>,
+    saved: Vec<views::Saved>,
 }
 impl Prefs {
     fn includes(&self, view: &str, item: &TaskItem) -> bool {
@@ -638,9 +640,9 @@ impl TaskWindow {
                         w.month.set(day.first_of_month());
                     }
                     w.prefs.borrow_mut().view = view;
-                    if let Some((_, _, q, sort)) = saved {
-                        w.search.set_text(&q);
-                        w.sort.set_selected(sort);
+                    if let Some(s) = saved {
+                        w.search.set_text(&s.query);
+                        w.sort.set_selected(s.sort);
                     }
                     if review
                         || leaving_review

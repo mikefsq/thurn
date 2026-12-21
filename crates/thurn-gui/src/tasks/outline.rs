@@ -5,6 +5,7 @@ pub(super) fn matches_view(view: &str, r: &TaskItem, context: &TaskContext, day:
     let due = context.dates.due().map(|d| d.date());
     match view {
         "Completed" => r.task.done,
+        "Changed" => r.task.changed().is_some() || r.task.pending_action().is_some(),
         "All Tasks" => true,
         "Projects" => r.workflow.project && !r.finished(),
         "Tags" => !r.finished() && !r.task.categories.is_empty(),
@@ -37,13 +38,18 @@ pub(super) fn matches_view(view: &str, r: &TaskItem, context: &TaskContext, day:
         other => r.task.binding.list.id.to_string() == other,
     }
 }
-fn outline(m: &Model, view: &str, query: &str, sort: u32, prefs: &Prefs, today: Date) -> Vec<(usize, bool)> {
-    let mut hit = Vec::new();
-    let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+pub(super) fn scope<'a>(
+    m: &'a Model,
+    view: &'a str,
+    prefs: &'a Prefs,
+    today: Date,
+    query: &str,
+) -> impl Fn(usize) -> bool + 'a {
     let project = m.project(view);
     let selected_date = planner::range(view);
     let words = search::terms(query);
-    for (i, r) in m.items.iter().enumerate() {
+    move |i| {
+        let r = &m.items[i];
         let in_scope = if view == "Projects" || view.starts_with("folder:") {
             m.project_of(i)
                 .is_some_and(|p| prefs.organize.includes_project(&m.items[p].id(), view))
@@ -60,8 +66,34 @@ fn outline(m: &Model, view: &str, query: &str, sort: u32, prefs: &Prefs, today: 
         } else {
             matches_view(view, r, &m.context[i], today)
         };
-        let matches = in_scope && prefs.includes(view, r) && search::matches(m, i, &words, today);
-        hit.push(matches);
+        in_scope && prefs.includes(view, r) && search::matches(m, i, &words, today)
+    }
+}
+fn outline(m: &Model, view: &str, query: &str, sort: u32, prefs: &Prefs, today: Date) -> Vec<(usize, bool)> {
+    let matches = scope(m, view, prefs, today, query);
+    hierarchy(
+        m,
+        view,
+        !query.is_empty(),
+        sort,
+        prefs,
+        today,
+        (0..m.items.len()).map(matches).collect(),
+    )
+}
+fn hierarchy(
+    m: &Model,
+    view: &str,
+    filtering: bool,
+    sort: u32,
+    prefs: &Prefs,
+    today: Date,
+    hit: Vec<bool>,
+) -> Vec<(usize, bool)> {
+    let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    let project = m.project(view);
+    let selected_date = planner::range(view);
+    for i in 0..m.items.len() {
         children
             .entry(if project == Some(i) { None } else { m.context[i].parent })
             .or_default()
@@ -76,7 +108,7 @@ fn outline(m: &Model, view: &str, query: &str, sort: u32, prefs: &Prefs, today: 
             show[p] = true;
         }
     }
-    let filtered = !query.is_empty()
+    let filtered = filtering
         || view.starts_with("tag:")
         || selected_date.is_some()
         || VIEWS.contains(&view) && !matches!(view, "All Tasks" | "Projects");
@@ -311,23 +343,6 @@ impl TaskWindow {
             None
         }
     }
-    pub(super) fn save_view(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        dialogs::ask_text(&self.window, "Save Task View", "Name", "", "Save", move |name| {
-            if let Some(w) = weak.upgrade()
-                && !name.trim().is_empty()
-            {
-                let view = w.prefs.borrow().view.clone();
-                w.prefs
-                    .borrow_mut()
-                    .saved
-                    .push((name, view, w.search.text().to_string(), w.sort.selected()));
-                w.saved_view.set(Some(w.prefs.borrow().saved.len() - 1));
-                w.navigation();
-                w.persist();
-            }
-        });
-    }
     pub(crate) fn reveal(self: &Rc<Self>, id: &str) {
         if !self.ready() {
             return;
@@ -354,7 +369,8 @@ impl TaskWindow {
     }
     pub(super) fn manual(&self) -> bool {
         let v = self.prefs.borrow().view.clone();
-        self.search.text().trim().is_empty()
+        self.saved_view.get().is_none()
+            && self.search.text().trim().is_empty()
             && self.sort.selected() == 0
             && (matches!(v.as_str(), "All Tasks" | "Projects")
                 || !VIEWS.contains(&v.as_str()) && !v.starts_with("day:") && !v.starts_with("tag:"))
@@ -410,21 +426,55 @@ impl TaskWindow {
         dialogs::clear_box(&self.planner);
         self.month_grid();
         let date_range = planner::range(&view);
-        let planning = matches!(view.as_str(), "Today" | "Upcoming") || date_range.is_some();
-        let review = view == "Review";
+        let saved = self
+            .saved_view
+            .get()
+            .and_then(|i| self.prefs.borrow().saved.get(i).cloned());
+        let planning = saved.is_none() && (matches!(view.as_str(), "Today" | "Upcoming") || date_range.is_some());
+        let review = saved.is_none() && view == "Review";
         let project = if review {
             self.review_panel(day)
         } else {
             m.project(&view)
         };
-        let mut shown = if review {
+        let history = saved.is_none() && view == "Changed";
+        let mut shown = if history {
+            let prefs = self.prefs.borrow();
+            let matches = scope(&m, &view, &prefs, day, &query);
+            let mut rows = (0..m.items.len())
+                .filter(|&i| matches(i))
+                .map(|i| (i, true))
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|&(i, _)| std::cmp::Reverse(m.items[i].task.changed()));
+            rows
+        } else if let Some(v) = &saved {
+            let prefs = self.prefs.borrow();
+            let hits = v.hits(&m, &prefs, day, &query);
+            if v.outline() {
+                let mut matched = vec![false; m.items.len()];
+                for (i, _) in hits {
+                    matched[i] = true;
+                }
+                hierarchy(
+                    &m,
+                    &view,
+                    !query.is_empty() || v.filtered(),
+                    self.sort.selected(),
+                    &prefs,
+                    day,
+                    matched,
+                )
+            } else {
+                hits
+            }
+        } else if review {
             project
                 .map(|root| (root..m.context[root].end).map(|i| (i, true)).collect())
                 .unwrap_or_default()
         } else {
             outline(&m, &view, &query, self.sort.selected(), &self.prefs.borrow(), day)
         };
-        if view == "Today" && !self.positions.acknowledged.borrow().is_empty() {
+        if saved.is_none() && view == "Today" && !self.positions.acknowledged.borrow().is_empty() {
             // Completion can move a task to the end of the provider list. Keep
             // the same row and order until cleanup, including across refreshes.
             let previous: HashMap<_, _> = self
@@ -480,9 +530,24 @@ impl TaskWindow {
             self.header.set_text(&format!("Review · {}", m.items[i].task.summary));
         }
         self.search.set_sensitive(!review);
-        self.sort.set_sensitive(!review);
-        let tagged = view == "Tags" || view.starts_with("tag:");
-        if self.tag_ordering()
+        self.sort.set_sensitive(!review && !history);
+        self.sort.set_visible(!history);
+        if let Some(v) = &saved {
+            let suffix = if !v.available(&m, &self.prefs.borrow()) {
+                " · Source unavailable"
+            } else if self.sort.selected() != v.sort || self.search.text() != v.query {
+                " · Modified"
+            } else {
+                ""
+            };
+            self.header.set_text(&format!("{} · {count}{suffix}", v.name));
+        }
+        let tagged = history
+            || saved
+                .as_ref()
+                .map_or_else(|| view == "Tags" || view.starts_with("tag:"), |v| !v.outline());
+        if saved.is_none()
+            && self.tag_ordering()
             && let Some(tag) = view.strip_prefix("tag:")
         {
             let p = self.prefs.borrow();
@@ -493,14 +558,18 @@ impl TaskWindow {
                 p.organize.sort(&key, &m, &mut shown);
             }
         }
-        let shown = if view == "Tags" {
+        let shown = if let Some(v) = &saved {
+            self.view_rows(v, &shown)
+        } else if view == "Tags" {
             self.tag_rows(shown)
         } else if planning {
             self.plan(&view, day, shown)
         } else {
             shown.into_iter().map(|(i, h)| planner::Row::Task(i, h)).collect()
         };
-        self.organization_bar(&view);
+        if saved.is_none() {
+            self.organization_bar(&view);
+        }
         self.planner.set_visible(self.planner.first_child().is_some());
         self.visible.replace(
             shown

@@ -67,6 +67,22 @@ impl TaskWindow {
         b.append(&text);
         let extra = line();
         let mut parts = Vec::new();
+        if self.prefs.borrow().view == "Changed"
+            && let Some(at) = t.changed()
+        {
+            let action = t
+                .activity
+                .first()
+                .filter(|(ts, _)| *ts == at)
+                .map_or("Modified", |(_, verb)| verb);
+            parts.push(format!(
+                "{action} · {}",
+                at.to_zoned(jiff::tz::TimeZone::system()).strftime("%b %-d, %H:%M")
+            ));
+        }
+        if r.workflow.repeat_days > 0 || t.repeat_rule.is_some() {
+            parts.push("Repeats".into());
+        }
         if let Some(action) = t.pending_action() {
             parts.push(format!("Pending {action}"));
         }

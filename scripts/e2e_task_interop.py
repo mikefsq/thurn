@@ -183,6 +183,47 @@ with ExitStack() as stack:
     first("sync")
     assert "  [ ] Moved" in first("tasks", "--calendar", name)
 
+    with sqlite3.connect(one / "data" / "thurn.db") as db:
+        journal, = db.execute("SELECT value FROM account_state WHERE key='task.activity.v1'").fetchone()
+        assert "Provider confirmed" in journal and "Moved" not in journal
+
+    # An external client owns a series with an exclusion and a moved occurrence.
+    series_id = uuid.uuid4().hex
+    series_href = href.rsplit("/", 1)[0] + "/" + series_id + ".ics"
+    series = f"""BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Thurn test//EN
+BEGIN:VTODO
+UID:{series_id}
+SUMMARY:Weekly check
+DTSTAMP:20270101T000000Z
+DTSTART:20270101T090000Z
+RRULE:FREQ=WEEKLY;COUNT=5
+EXDATE:20270108T090000Z
+END:VTODO
+BEGIN:VTODO
+UID:{series_id}
+SUMMARY:Moved check
+DTSTAMP:20270101T000000Z
+RECURRENCE-ID:20270115T090000Z
+DTSTART:20270116T090000Z
+END:VTODO
+END:VCALENDAR
+"""
+    assert dav("PUT", series_href, series.replace("\n", "\r\n"),
+               {"If-None-Match": "*", "Content-Type": "text/calendar"})[0] == 201
+    first("sync")
+    first("task-done", "Weekly check", ok=False)
+    first("task-edit", "Moved check", "--notes", "Unsafe edit", ok=False)
+    assert not first("task-queue")
+    second("sync")
+    _, tag, saved = record(two, "Weekly check")
+    assert "EXDATE:20270108T090000Z" in saved and "RECURRENCE-ID:20270115T090000Z" in saved
+    assert dav("DELETE", series_href, "", {"If-Match": tag})[0] in (200, 204)
+    first("sync")
+    second("sync")
+    print("PASS series exclusions and detached occurrences survive both profiles")
+
     # An independent writer uses the default parent relation, custom fields
     # and an explicit sibling order. Read it back after a Thurn edit.
     href, tag, data = record(one, "Moved")

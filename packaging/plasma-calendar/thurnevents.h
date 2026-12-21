@@ -5,7 +5,6 @@
 #include <KConfigWatcher>
 #include <QDBusServiceWatcher>
 #include <QDate>
-#include <QSet>
 #include <QTimer>
 
 // Shows Thurn's events and task deadlines in Plasma's calendar.
@@ -28,14 +27,14 @@ private Q_SLOTS:
 private:
     void fetch(bool replace);
     void clear();
+    void removeRows();
 
     QDate m_start;
     QDate m_end;
     // Replies for an older range or request are ignored.
     quint64 m_request = 0;
-    // UIDs already given to Plasma for the current range, so a refresh can
-    // remove them before adding the new rows.
-    QSet<QString> m_shown;
+    // Whether Plasma holds rows that a refresh has to remove first.
+    bool m_shown = false;
     QByteArray m_fingerprint;
     QTimer m_reload;
     QDBusServiceWatcher m_watcher;

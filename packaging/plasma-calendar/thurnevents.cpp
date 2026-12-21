@@ -16,6 +16,10 @@ namespace
 {
 constexpr int Timeout = 10000;
 constexpr uint Task = 1;
+// Plasma rebuilds the whole month for each eventRemoved, and cells discarded by
+// one rebuild still react to the next. Removing events one by one freezes the
+// panel, so all rows share one ID and a single signal removes them.
+const QString Rows = u"thurn"_s;
 }
 
 ThurnEventsPlugin::ThurnEventsPlugin(QObject *parent)
@@ -40,7 +44,7 @@ void ThurnEventsPlugin::loadEventsForDateRange(const QDate &startDate, const QDa
     // Plasma discards earlier rows when it asks for a new range.
     m_start = startDate;
     m_end = endDate;
-    m_shown.clear();
+    m_shown = false;
     m_fingerprint.clear();
     m_reload.stop();
     fetch(false);
@@ -56,11 +60,16 @@ void ThurnEventsPlugin::scheduleReload()
 void ThurnEventsPlugin::clear()
 {
     ++m_request;
-    for (const QString &uid : std::as_const(m_shown)) {
-        Q_EMIT eventRemoved(uid);
-    }
-    m_shown.clear();
     m_fingerprint.clear();
+    removeRows();
+}
+
+void ThurnEventsPlugin::removeRows()
+{
+    if (m_shown) {
+        m_shown = false;
+        Q_EMIT eventRemoved(Rows);
+    }
 }
 
 void ThurnEventsPlugin::fetch(bool replace)
@@ -87,7 +96,6 @@ void ThurnEventsPlugin::fetch(bool replace)
             return;
         }
         QMultiHash<QDate, CalendarEvents::EventData> data;
-        QSet<QString> shown;
         QByteArray contents;
         QDataStream fingerprint(&contents, QIODevice::WriteOnly);
         const QDBusArgument rows = reply.arguments().constFirst().value<QDBusArgument>();
@@ -106,7 +114,7 @@ void ThurnEventsPlugin::fetch(bool replace)
             }
             fingerprint << day << uid << title << location << color << start << end << allDay << kind;
             CalendarEvents::EventData event;
-            event.setUid(uid);
+            event.setUid(Rows);
             event.setTitle(title);
             event.setLocation(location);
             event.setEventColor(color);
@@ -117,23 +125,28 @@ void ThurnEventsPlugin::fetch(bool replace)
             // An all-day end is exclusive in iCalendar and inclusive here.
             event.setEndDateTime(QDateTime::fromSecsSinceEpoch(allDay && end > start ? end - 1 : end));
             data.insert(date, event);
-            shown.insert(uid);
         }
         rows.endArray();
         const QByteArray digest = QCryptographicHash::hash(contents, QCryptographicHash::Sha256);
         if (replace && digest == m_fingerprint) {
             return;
         }
-        if (replace) {
-            for (const QString &uid : std::as_const(m_shown)) {
-                Q_EMIT eventRemoved(uid);
+        // Recorded only once the rows are in place, so a request that replaces
+        // this one cannot mistake an emptied calendar for a current one.
+        m_fingerprint.clear();
+        removeRows();
+        if (data.isEmpty()) {
+            m_fingerprint = digest;
+            return;
+        }
+        // Let Plasma delete the discarded cells before the new rows arrive.
+        QTimer::singleShot(0, this, [this, request, data, digest] {
+            if (request == m_request) {
+                m_shown = true;
+                m_fingerprint = digest;
+                Q_EMIT dataReady(data);
             }
-        }
-        m_shown = shown;
-        m_fingerprint = digest;
-        if (!data.isEmpty()) {
-            Q_EMIT dataReady(data);
-        }
+        });
     });
 }
 
