@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) struct Undo {
+    receipt: cal::TaskReceipt,
+    pub tag: Option<organize::TagUndo>,
+    review: Option<String>,
+    today: Vec<(String, bool)>,
+}
+
 fn edit(r: &TaskItem, e: TaskEdit) -> TaskAction {
     TaskAction::Edit(Box::new(r.clone()), e, r.workflow.clone())
 }
@@ -11,13 +18,36 @@ impl TaskWindow {
             false
         } else if self.dirty.get() {
             self.say("Save or cancel the current edit first.");
-            self.show_details();
+            if let Some(d) = self.quick.borrow().as_ref() {
+                d.present();
+            } else if self.entry.borrow().is_none() {
+                self.show_details();
+            }
             false
         } else {
             true
         }
     }
     pub(super) fn submit(self: &Rc<Self>, actions: Vec<TaskAction>, another: bool) {
+        self.save_batch(actions, another, None, |_| {});
+    }
+    pub(super) fn save_batch(
+        self: &Rc<Self>,
+        actions: Vec<TaskAction>,
+        another: bool,
+        project: Option<String>,
+        after: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
+        self.save_at(actions, another, project, None, after);
+    }
+    pub(super) fn save_at(
+        self: &Rc<Self>,
+        actions: Vec<TaskAction>,
+        another: bool,
+        project: Option<String>,
+        destination: Option<TaskItem>,
+        after: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
         if actions.is_empty() {
             self.say("No changes to save.");
             return;
@@ -25,6 +55,38 @@ impl TaskWindow {
         let Some(g) = self.gui.upgrade() else { return };
         if self.busy.replace(true) {
             return;
+        }
+        let actions_folder = if matches!(actions.first(),Some(TaskAction::Create(_,_,flow)) if flow.project) {
+            self.prefs.borrow().view.strip_prefix("folder:").map(str::to_owned)
+        } else {
+            None
+        };
+        let from_outline = gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|f| f.is_ancestor(&self.list))
+            || self.positions.picking.get();
+        let review = self.reviewing.borrow().clone().filter(|id| {
+            self.prefs.borrow().view == "Review"
+                && actions.iter().any(|a| {
+                    matches!(a, TaskAction::Edit(r, _, flow)
+                if r.id() == *id && r.workflow.review != flow.review)
+                })
+        });
+        let today: Vec<_> = if self.prefs.borrow().view == "Today" {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    TaskAction::Change(row, TaskChange::SetDone(done)) => Some((row.id(), *done)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        // Acknowledge keyboard and bulk completions as soon as the write
+        // starts. The busy guard keeps toggled signals from submitting again.
+        for (id, done) in &today {
+            if let Some(check) = self.positions.today_checks.borrow().get(id).and_then(|w| w.upgrade()) {
+                check.set_active(*done);
+            }
         }
         self.form.set_sensitive(false);
         self.list.set_sensitive(false);
@@ -34,7 +96,10 @@ impl TaskWindow {
         self.say("Saving…");
         crate::jobs::run(
             "task-save",
-            move || cal::save_tasks(&paths, &cfg, &actions).map_err(|e| format!("{e:#}")),
+            move || {
+                cal::save_task_batch(&paths, &cfg, &actions, project.as_deref(), destination.as_ref())
+                    .map_err(|e| format!("{e:#}"))
+            },
             move |result| {
                 let Some(w) = weak.upgrade() else { return };
                 w.busy.set(false);
@@ -42,6 +107,9 @@ impl TaskWindow {
                 w.list.set_sensitive(true);
                 match result {
                     Ok(receipt) => {
+                        let mail = w.mail_origin.borrow().is_some();
+                        let add_row = w.entry.take().is_some();
+                        w.end_capture();
                         w.inline_edit.set(false);
                         w.dirty.set(false);
                         if receipt.is_empty() {
@@ -55,13 +123,46 @@ impl TaskWindow {
                             g.calendar_sync.request_for(a.clone());
                         }
                         let mut history = w.undo.borrow_mut();
-                        history.push(receipt);
+                        let completing = !today.is_empty();
+                        w.acknowledge(&today, false);
+                        history.push(Undo {
+                            receipt,
+                            tag: None,
+                            review,
+                            today,
+                        });
                         if history.len() > 50 {
                             history.remove(0);
                         }
                         drop(history);
+                        after(&w);
+                        if let (Some(id), Some(folder)) = (&created, actions_folder) {
+                            w.prefs.borrow_mut().organize.filing.insert(id.clone(), folder);
+                            w.persist();
+                        }
                         w.updated(&g);
+                        if from_outline
+                            && created.is_none()
+                            && let Some(r) = w.list.selected_rows().first()
+                        {
+                            r.grab_focus();
+                        }
+                        if mail {
+                            g.set_status(
+                                if remote {
+                                    "Task saved · queued for sync"
+                                } else {
+                                    "Task saved"
+                                },
+                                false,
+                            );
+                            return;
+                        }
                         if let Some(id) = created {
+                            if add_row {
+                                w.finish_row(&id, another);
+                                return;
+                            }
                             if another {
                                 let m = w.model();
                                 if let Some(i) = m.items.iter().position(|r| r.id() == id) {
@@ -80,7 +181,11 @@ impl TaskWindow {
                         if w.narrow.get() {
                             w.back();
                         }
-                        w.say(if remote {
+                        w.say(if completing && remote {
+                            "Updated on this device · queued for sync · Undo available"
+                        } else if completing {
+                            "Updated · Undo available"
+                        } else if remote {
                             "Saved on this device · queued for sync"
                         } else {
                             "Saved"
@@ -88,9 +193,21 @@ impl TaskWindow {
                     }
                     Err(error) => {
                         if !w.inline_edit.get() {
-                            w.draw();
+                            if w.dirty.get() && w.quick.borrow().is_none() {
+                                w.show_details();
+                            }
+                            if !w.dirty.get() {
+                                w.reload();
+                                if from_outline {
+                                    w.focus_selection();
+                                }
+                            }
                         }
                         w.say(&error);
+                        if let Some(draft) = w.entry.borrow().as_ref() {
+                            w.form.set_sensitive(false);
+                            draft.focus();
+                        }
                     }
                 }
             },
@@ -101,6 +218,7 @@ impl TaskWindow {
             cal.reload()
         }
         self.reload();
+        g.refresh_sidebar(crate::sidebar::Tab::Tasks);
         g.refresh_reminders();
         crate::dispatch::wake();
     }
@@ -109,7 +227,13 @@ impl TaskWindow {
             return;
         }
         let Some(g) = self.gui.upgrade() else { return };
-        let Some(receipt) = self.undo.borrow_mut().pop() else {
+        let Some(Undo {
+            receipt,
+            tag,
+            review,
+            today,
+        }) = self.undo.borrow_mut().pop()
+        else {
             self.say("No more changes here. Manage Lists shows recent synced changes.");
             return;
         };
@@ -131,7 +255,21 @@ impl TaskWindow {
                 w.busy.set(false);
                 w.form.set_sensitive(true);
                 w.list.set_sensitive(true);
+                let success = matches!(r, Ok((_, Ok(_))));
+                if success {
+                    if let Some(delta) = &tag {
+                        w.restore_tag(delta);
+                    }
+                    if review.is_some() && w.prefs.borrow().view == "Review" {
+                        w.reviewing.replace(review.clone());
+                    }
+                    w.acknowledge(&today, true);
+                }
                 w.updated(&g);
+                if success && !today.is_empty() && w.prefs.borrow().view == "Today" {
+                    w.redraw(&today.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
+                    w.focus_selection();
+                }
                 match r {
                     Ok((receipt, Ok(reversed))) => {
                         for (account, _) in &receipt.operations {
@@ -140,7 +278,8 @@ impl TaskWindow {
                         // Coalesced drafts have just one confirmed server edit.
                         // Its reversal also covers earlier receipts for that ID.
                         if !reversed.is_empty() {
-                            w.undo.borrow_mut().retain_mut(|older| {
+                            w.undo.borrow_mut().retain_mut(|entry| {
+                                let older = &mut entry.receipt;
                                 older.operations.retain(|(_, id)| !reversed.contains(id));
                                 !older.is_empty()
                             });
@@ -150,13 +289,62 @@ impl TaskWindow {
                         }
                     }
                     Ok((receipt, Err(e))) => {
-                        w.undo.borrow_mut().push(receipt);
+                        w.undo.borrow_mut().push(Undo {
+                            receipt,
+                            tag,
+                            review,
+                            today,
+                        });
                         w.say(&e);
                     }
                     Err(e) => w.say(&e),
                 }
             },
         );
+    }
+    fn acknowledge(&self, changes: &[(String, bool)], undo: bool) {
+        if self.prefs.borrow().view == "Today" {
+            let mut held = self.positions.acknowledged.borrow_mut();
+            for (id, done) in changes {
+                if *done != undo {
+                    held.insert(id.clone());
+                } else {
+                    held.remove(id);
+                }
+            }
+        }
+    }
+
+    fn complete_by_key(self: &Rc<Self>, ids: &[usize], done: bool) {
+        if !self.ready() {
+            return;
+        }
+        if done && self.prefs.borrow().view == "Today" {
+            let m = self.model();
+            let visible = self.visible.borrow();
+            let next = visible
+                .iter()
+                .rposition(|v| v.is_some_and(|i| ids.contains(&i)))
+                .and_then(|last| {
+                    visible[last + 1..].iter().enumerate().find_map(|(n, v)| {
+                        let task = &m.items[(*v)?].task;
+                        (!task.done
+                            && task
+                                .check_change(&m.lists[m.index(task.calendar)], TaskChange::SetDone(true))
+                                .is_ok())
+                        .then_some((last + 1 + n) as i32)
+                    })
+                });
+            drop(visible);
+            self.save_batch(self.completion_actions(ids, true), false, None, move |w| {
+                if let Some(row) = next.and_then(|n| w.list.row_at_index(n)) {
+                    w.list.unselect_all();
+                    w.list.select_row(Some(&row));
+                }
+            });
+        } else {
+            self.complete(ids, done, false)
+        }
     }
     fn branch(&self, ids: &[usize]) -> Vec<usize> {
         let m = self.model();
@@ -173,17 +361,25 @@ impl TaskWindow {
             self.draw();
             return;
         }
+        let branch;
+        let indices = if tree {
+            branch = self.branch(ids);
+            &branch[..]
+        } else {
+            ids
+        };
+        self.submit(self.completion_actions(indices, done), false);
+    }
+    fn completion_actions(&self, indices: &[usize], done: bool) -> Vec<TaskAction> {
         let m = self.model();
-        let indices = if tree { self.branch(ids) } else { ids.to_vec() };
-        let actions = indices
+        indices
             .iter()
             .rev()
             .filter(|&&i| m.items[i].task.done != done && !m.items[i].task.cancelled)
             .map(|&i| TaskAction::Change(Box::new(m.items[i].clone()), TaskChange::SetDone(done)))
-            .collect();
-        self.submit(actions, false);
+            .collect()
     }
-    fn delete(self: &Rc<Self>, tree: bool) {
+    pub(super) fn delete(self: &Rc<Self>, tree: bool) {
         if !self.ready() {
             return;
         }
@@ -312,7 +508,52 @@ impl TaskWindow {
         });
         d.present();
     }
-    fn adjust(self: &Rc<Self>, kind: &str) {
+    pub(super) fn toggle_flags(self: &Rc<Self>) {
+        let m = self.model();
+        let ids = self.selected();
+        if self.check_field(&ids, "Flag") {
+            self.adjust(if ids.iter().all(|&i| m.items[i].workflow.flagged) {
+                "unflag"
+            } else {
+                "flag"
+            });
+        }
+    }
+    pub(super) fn check_field(&self, ids: &[usize], field: &str) -> bool {
+        if ids.is_empty() {
+            self.say("Select at least one task.");
+            return false;
+        }
+        let m = self.model();
+        for &i in ids {
+            let t = &m.items[i].task;
+            let index = m.index(t.calendar);
+            let list = &m.lists[index];
+            if let Err(err) = t.check_edit(list) {
+                self.say(&format!("{field} · {} · {err}", m.labels[index]));
+                return false;
+            }
+            if !list.task_capabilities().is_some_and(|cap| match field {
+                "Tags" => cap.categories,
+                "Project" => cap.hierarchy,
+                _ => true,
+            }) {
+                self.say(&format!(
+                    "{field} unavailable in {}. Select tasks from supported lists.",
+                    m.labels[index]
+                ));
+                return false;
+            }
+        }
+        true
+    }
+    pub(super) fn adjust(self: &Rc<Self>, kind: &str) {
+        if kind == "today" {
+            return self.schedule(jiff::Zoned::now().date(), false);
+        }
+        if kind == "review" {
+            return self.mark_reviewed(&self.selected());
+        }
         if !self.ready() {
             return;
         }
@@ -321,36 +562,20 @@ impl TaskWindow {
         for i in self.selected() {
             let row = &m.items[i];
             let mut w = row.workflow.clone();
-            let mut e = TaskEdit::default();
-            let today = jiff::Zoned::now().date();
+            let e = TaskEdit::default();
             match kind {
-                "today" => {
-                    if m.lists[m.index(row.task.calendar)]
-                        .task_capabilities()
-                        .is_some_and(|c| c.planned)
-                    {
-                        e.planned = Some(Some(today))
-                    } else {
-                        w.planned = Some(today.to_string())
-                    }
-                }
-                "review" if w.project => {
-                    if w.review_days == 0 {
-                        w.review_days = 7;
-                    }
-                    let Ok(next) = today.checked_add(i64::from(w.review_days).days()) else {
-                        return self.say("Review date is out of range.");
-                    };
-                    w.review = Some(next.to_string());
-                }
-                "review" => return self.say("Choose projects to review."),
+                "inbox" => w.inbox = true,
+                "flag" => w.flagged = true,
+                "unflag" => w.flagged = false,
                 _ => w.inbox = false,
             }
-            a.push(TaskAction::Edit(Box::new(row.clone()), e, w));
+            if w != row.workflow {
+                a.push(TaskAction::Edit(Box::new(row.clone()), e, w));
+            }
         }
         self.submit(a, false);
     }
-    fn inline(self: &Rc<Self>) {
+    pub(super) fn inline(self: &Rc<Self>) {
         let Some(i) = self.single() else { return };
         if !self.ready() {
             return;
@@ -367,6 +592,7 @@ impl TaskWindow {
             return;
         };
         if !title.is_editable() {
+            self.show_details();
             return self.say("This task is read only.");
         }
         entry.bind_property("text", &title, "text").bidirectional().build();
@@ -391,108 +617,101 @@ impl TaskWindow {
         entry.add_controller(keys);
         self.inline_edit.set(true);
         self.dirty.set(true);
-        row.set_child(Some(&entry));
+        let editor = line();
+        pad(&editor, 4);
+        editor.append(&entry);
+        let apply = widgets::icon("object-select-symbolic", "Save title");
+        let cancel = widgets::icon("window-close-symbolic", "Cancel");
+        self.click(&apply, |w| w.save_form(false));
+        self.click(&cancel, |w| w.cancel());
+        editor.append(&apply);
+        editor.append(&cancel);
+        row.set_child(Some(&editor));
         entry.grab_focus();
         entry.select_region(0, -1);
     }
-    fn arrange(self: &Rc<Self>, kind: &str, target: Option<(usize, i32)>) {
-        if !self.ready() {
-            return;
-        }
-        if !self.manual() {
-            return self.say("Choose a list or All Tasks with manual order and clear the search.");
-        }
-        let Some(i) = self.single() else { return };
-        let m = self.model();
-        let r = &m.items[i];
-        if m.context[i].unresolved {
-            return self.say("Choose a valid parent in Details before moving this task.");
-        }
-        let parent = m.context[i].parent;
-        let mut siblings: Vec<_> = (0..m.items.len())
-            .filter(|&k| m.context[k].parent == parent && m.items[k].task.calendar == r.task.calendar)
-            .collect();
-        let pos = siblings.iter().position(|&j| i == j).unwrap();
-        let (destination, place) = match kind {
-            "in" if pos > 0 => (Some(siblings[pos - 1]), None),
-            "out" if parent.is_some() => (parent.and_then(|p| m.context[p].parent), None),
-            "up" if pos > 0 => (parent, Some(pos - 1)),
-            "down" if pos + 1 < siblings.len() => (parent, Some(pos + 1)),
-            "drop" => {
-                let Some((j, zone)) = target else { return };
-                if m.context[j].unresolved
-                    || m.items[j].task.calendar != r.task.calendar
-                    || (i..m.context[i].end).contains(&j)
-                {
-                    return self.say("Choose a different branch in the same list.");
-                }
-                if zone == 0 {
-                    (Some(j), None)
-                } else {
-                    let p = m.context[j].parent;
-                    siblings = (0..m.items.len())
-                        .filter(|&k| k != i && m.context[k].parent == p && m.items[k].task.calendar == r.task.calendar)
-                        .collect();
-                    (
-                        p,
-                        Some(siblings.iter().position(|&k| k == j).unwrap() + usize::from(zone > 0)),
-                    )
-                }
-            }
-            _ => return self.say("Cannot move farther in this direction."),
-        };
-        if let Some(p) = destination {
-            self.prefs.borrow_mut().collapsed.remove(&m.items[p].id());
-        }
-        let new_parent = (destination != parent).then(|| destination.map(|p| m.items[p].task.binding.clone()));
-        let Some(place) = place else {
-            return self.submit(
-                vec![edit(
-                    r,
-                    TaskEdit {
-                        parent: new_parent,
-                        ..Default::default()
-                    },
-                )],
-                false,
-            );
-        };
-        let c = &m.lists[m.index(r.task.calendar)];
-        if c.details.service == cal::Service::GoogleTasks {
-            return self.submit(
-                vec![edit(
-                    r,
-                    TaskEdit {
-                        parent: new_parent,
-                        order: Some(place as i64),
-                        ..Default::default()
-                    },
-                )],
-                false,
-            );
-        }
-        siblings.retain(|&k| k != i);
-        siblings.insert(place, i);
-        let mut changes = Vec::new();
-        for (pos, j) in siblings.into_iter().enumerate() {
-            let n = (pos as i64 + 1) * 1024;
-            if j == i || m.items[j].task.order != Some(n) {
-                changes.push(edit(
-                    &m.items[j],
-                    TaskEdit {
-                        parent: if i == j { new_parent.clone() } else { None },
-                        order: Some(n),
-                        ..Default::default()
-                    },
-                ));
-            }
-        }
-        self.submit(changes, false);
-    }
     pub(super) fn drag(self: &Rc<Self>, row: &gtk::ListBoxRow, i: usize) {
-        if !self.manual() {
-            return;
-        }
+        let weak = Rc::downgrade(self);
+        widgets::context(row, move |row, menu| {
+            let Some(w) = weak.upgrade() else { return };
+            if !w.ready() {
+                return;
+            }
+            if !row.is_selected() {
+                w.list.unselect_all();
+                w.list.select_row(Some(row));
+            }
+            let ids = w.selected();
+            let model = w.model();
+            let item = &model.items[i];
+            let single = ids.len() == 1;
+            w.command(menu, "Show Details", |w| w.show_details());
+            if single
+                && let Some((_, j)) = model.block_reason(i)
+                && j != i
+            {
+                w.command(menu, "Show Blocker", model.source_jump(j));
+            }
+            if single && let Some(tree) = item.task.categories.first() {
+                let tag = tree.clone();
+                let id = item.id();
+                w.command(menu, &format!("Show in Tags · {tree}"), move |w| {
+                    w.jump(format!("tag:{tag}"), &id)
+                });
+            }
+            if single {
+                w.command(menu, "Show in Projects", |w| w.show_project());
+            }
+            w.command(menu, "Assign Project…", |w| w.quick_pick(true));
+            w.command(menu, "Assign Tags…", |w| w.quick_pick(false));
+            if single && let Some(source) = item.workflow.source.clone() {
+                w.command(menu, "Open Original Email", move |w| w.open_source(&source));
+            }
+            if single {
+                w.command(menu, "Reveal in List", |w| {
+                    if let Some(i) = w.single() {
+                        w.reveal(&w.model().items[i].id())
+                    }
+                });
+            }
+            if ids.iter().any(|&j| {
+                let t = &model.items[j].task;
+                t.check_edit(&model.lists[model.index(t.calendar)]).is_err()
+            }) {
+                return;
+            }
+            if single {
+                w.command(menu, "Edit Title", |w| w.inline());
+                w.command(menu, "Add Below", |w| w.add_row(false, None));
+                w.command(menu, "Paste as Tasks…", |w| w.paste_rows());
+                if model.lists[model.index(item.task.calendar)]
+                    .task_capabilities()
+                    .is_some_and(|c| c.hierarchy)
+                {
+                    w.command(menu, "Add Subtask", |w| w.add_row(true, None));
+                }
+            }
+            if ids.iter().all(|&j| !model.items[j].task.cancelled) {
+                let done = ids.iter().any(|&j| !model.items[j].finished());
+                w.command(menu, if done { "Complete" } else { "Reopen" }, move |w| {
+                    w.complete(&w.selected(), done, false)
+                });
+            }
+            let flagged = ids.iter().all(|&j| model.items[j].workflow.flagged);
+            w.command(menu, if flagged { "Remove Flag" } else { "Flag" }, move |w| {
+                w.adjust(if flagged { "unflag" } else { "flag" })
+            });
+            w.command(menu, "Set Plan…", |w| w.pick_dates(true));
+            w.command(menu, "Set Deadline…", |w| w.pick_dates(false));
+            w.command(menu, "Plan for Today", |w| w.adjust("today"));
+            w.command(menu, "Move to List…", |w| w.move_list());
+            if ids.iter().any(|&j| model.context[j].end > j + 1) {
+                w.command(menu, "Delete and Promote Children…", |w| w.delete(false));
+                w.command(menu, "Delete Subtree…", |w| w.delete(true));
+            } else {
+                w.command(menu, "Delete…", |w| w.delete(false));
+            }
+        });
         let source = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
         let weak = Rc::downgrade(self);
         let src = row.downgrade();
@@ -502,57 +721,83 @@ impl TaskWindow {
             if !w.ready() {
                 return None;
             }
-            w.list.unselect_all();
-            w.list.select_row(Some(&row));
+            if !row.is_selected() {
+                w.list.unselect_all();
+                w.list.select_row(Some(&row));
+            }
             Some(gdk::ContentProvider::for_value(&row.to_value()))
         });
+        self.drag_feedback(&source);
         row.add_controller(source);
-        let target = gtk::DropTarget::new(gtk::ListBoxRow::static_type(), gdk::DragAction::MOVE);
-        let weak = Rc::downgrade(self);
-        target.connect_drop(move |d, value, _, y| {
-            let Some(w) = weak.upgrade() else {
-                return false;
-            };
-            let Ok(src) = value.get::<gtk::ListBoxRow>() else {
-                return false;
-            };
-            // A refresh can retire either end while the drag is in progress.
-            if !src.is_selected()
-                || src.parent().as_ref() != Some(w.list.upcast_ref())
-                || d.widget().and_then(|r| r.parent()).as_ref() != Some(w.list.upcast_ref())
-            {
-                return false;
-            }
-            if w.selected().len() != 1 || !w.manual() || w.busy.get() || w.dirty.get() {
-                return false;
-            }
-            let h = d.widget().map_or(0., |r| r.height() as f64);
-            w.arrange(
-                "drop",
-                Some((
-                    i,
-                    if y < h * 0.25 {
-                        -1
-                    } else if y > h * 0.75 {
-                        1
-                    } else {
-                        0
-                    },
-                )),
-            );
-            w.busy.get()
-        });
-        row.set_tooltip_text(Some("Drop in the middle to nest, or near an edge to reorder"));
-        row.add_controller(target);
+        self.drop_target(row, dragging::Target::Row(i));
     }
     pub(super) fn keys(self: &Rc<Self>) {
         use gdk::Key;
+        // Handle row keys before GtkListBox can toggle selection or activate a
+        // row. Keep the default key handling of buttons and text fields.
+        let rows = gtk::EventControllerKey::new();
+        rows.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        rows.connect_key_pressed(move |_, key, _, mods| {
+            let Some(w) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(focus) = gtk::prelude::GtkWindowExt::focus(&w.window).and_downcast::<gtk::ListBoxRow>() else {
+                return glib::Propagation::Proceed;
+            };
+            if focus.parent().as_ref() != Some(w.list.upcast_ref()) || !focus.is_selectable() {
+                return glib::Propagation::Proceed;
+            }
+            if key == Key::v && mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK) {
+                w.paste_rows();
+                return glib::Propagation::Stop;
+            }
+            if matches!(key, Key::p | Key::t | Key::P | Key::d | Key::f)
+                && !mods.intersects(
+                    gdk::ModifierType::ALT_MASK | gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK,
+                )
+            {
+                if !focus.is_selected() {
+                    w.list.unselect_all();
+                    w.list.select_row(Some(&focus));
+                }
+                match key {
+                    Key::d | Key::P => w.pick_dates(key == Key::P),
+                    Key::f => w.toggle_flags(),
+                    _ => w.quick_pick(key == Key::p),
+                }
+                return glib::Propagation::Stop;
+            }
+            let enter = matches!(key, Key::Return | Key::KP_Enter);
+            let ctrl = mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if mods.contains(gdk::ModifierType::ALT_MASK) || !(enter || key == Key::space && !ctrl && !shift) {
+                return glib::Propagation::Proceed;
+            }
+
+            if !focus.is_selected() {
+                w.list.unselect_all();
+                w.list.select_row(Some(&focus));
+            }
+            if enter && !ctrl {
+                w.add_row(shift, None);
+            } else {
+                let ids = w.selected();
+                let m = w.model();
+                w.complete_by_key(&ids, ids.iter().any(|&j| !m.items[j].finished()));
+            }
+            glib::Propagation::Stop
+        });
+        self.list.add_controller(rows);
         let controller = gtk::EventControllerKey::new();
         let weak = Rc::downgrade(self);
         controller.connect_key_pressed(move |_, k, _, state| {
             let Some(w) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if w.positions.picking.get() {
+                return glib::Propagation::Proceed;
+            }
             let ctrl = state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::META_MASK);
             let alt = state.contains(gdk::ModifierType::ALT_MASK);
             let editing = gtk::prelude::GtkWindowExt::focus(&w.window)
@@ -563,8 +808,10 @@ impl TaskWindow {
                 Key::f if ctrl => {
                     w.search.grab_focus();
                 }
+                Key::Escape if w.cancel_drag() => (),
                 Key::Escape if w.dirty.get() => w.cancel(),
-                Key::Escape => w.back(),
+                Key::Escape => w.go_back(),
+                Key::Left if alt && !editing => w.arrange("out"),
                 _ if editing => return glib::Propagation::Proceed,
                 Key::z if ctrl => w.undo(),
                 Key::Return | Key::KP_Enter if ctrl => {
@@ -574,13 +821,13 @@ impl TaskWindow {
                     } else {
                         let m = w.model();
                         let done = ids.iter().any(|&i| !m.items[i].finished());
-                        w.complete(&ids, done, false);
+                        w.complete_by_key(&ids, done);
                     }
                 }
-                Key::Right if alt => w.arrange("in", None),
-                Key::Left if alt => w.arrange("out", None),
-                Key::Up if alt => w.arrange("up", None),
-                Key::Down if alt => w.arrange("down", None),
+                Key::Right if alt => w.arrange("in"),
+
+                Key::Up if alt => w.arrange("up"),
+                Key::Down if alt => w.arrange("down"),
                 Key::F2 => w.inline(),
                 Key::Insert => w.subtask(),
                 Key::Delete => w.delete(false),
@@ -591,26 +838,40 @@ impl TaskWindow {
         self.window.add_controller(controller);
     }
     pub(super) fn install_actions(self: &Rc<Self>, container: &gtk::Box, pop: &gtk::Popover) {
-        for (name, action) in [
-            ("Edit Title   F2", "title"),
-            ("Indent   Alt+→", "in"),
-            ("Outdent   Alt+←", "out"),
-            ("Move Up   Alt+↑", "up"),
-            ("Move Down   Alt+↓", "down"),
-            ("Move to List…", "move"),
-            ("Plan for Today", "today"),
-            ("Mark Organized", "organize"),
-            ("Mark Reviewed", "review"),
-            ("Reveal in List", "show"),
-            ("Complete Selected", "done"),
-            ("Reopen Selected", "reopen"),
-            ("Complete Subtree", "complete"),
-            ("Delete and Promote Children…", "delete"),
-            ("Delete Subtree…", "remove"),
+        let edit = column();
+        let organize = column();
+        container.append(&edit);
+        container.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        container.append(&organize);
+        for (section, name, action) in [
+            (&edit, "Add Below   Enter", "below"),
+            (&edit, "Add Subtask   Shift+Enter", "child"),
+            (&edit, "Paste as Tasks…   Ctrl+V", "paste"),
+            (&edit, "Edit Title   F2", "title"),
+            (&edit, "Toggle Flag   F", "toggle-flag"),
+            (&edit, "Assign Project…   P", "project"),
+            (&edit, "Assign Tags…   T", "tags"),
+            (&edit, "Plan for Today", "today"),
+            (&edit, "Set Plan…   Shift+P", "set-plan"),
+            (&edit, "Set Deadline…   D", "set-due"),
+            (&edit, "Mark Organized", "organize"),
+            (&edit, "Mark Reviewed", "review"),
+            (&organize, "Show in Projects", "project-view"),
+            (&organize, "Reveal in List", "show"),
+            (&organize, "Indent   Alt+→", "in"),
+            (&organize, "Outdent   Alt+←", "out"),
+            (&organize, "Move Up   Alt+↑", "up"),
+            (&organize, "Move Down   Alt+↓", "down"),
+            (&organize, "Move to List…", "move"),
+            (&organize, "Complete Selected", "done"),
+            (&organize, "Reopen Selected", "reopen"),
+            (&organize, "Complete Subtree", "complete"),
+            (&organize, "Delete and Promote Children…", "delete"),
+            (&organize, "Delete Subtree…", "remove"),
         ] {
             let b = button(name, name);
             b.add_css_class("flat");
-            container.append(&b);
+            section.append(&b);
             let popup = pop.downgrade();
             self.click(&b, move |w| {
                 if let Some(p) = popup.upgrade() {
@@ -618,6 +879,12 @@ impl TaskWindow {
                 }
                 match action {
                     "title" => w.inline(),
+                    "tags" | "project" => w.quick_pick(action == "project"),
+                    "project-view" => w.show_project(),
+                    "set-plan" | "set-due" => w.pick_dates(action == "set-plan"),
+                    "below" | "child" => w.add_row(action == "child", None),
+                    "paste" => w.paste_rows(),
+                    "toggle-flag" => w.toggle_flags(),
                     "move" => w.move_list(),
                     "delete" | "remove" => w.delete(action == "remove"),
                     "done" | "reopen" | "complete" => {
@@ -629,7 +896,7 @@ impl TaskWindow {
                             w.reveal(&w.model().items[i].id())
                         }
                     }
-                    _ => w.arrange(action, None),
+                    _ => w.arrange(action),
                 }
             });
         }

@@ -14,14 +14,27 @@ use thurn_core::{
     store::Row,
 };
 
+mod capture;
 mod changes;
+mod controls;
+mod dragging;
 mod editor;
+mod entry;
+mod navigation;
+mod organize;
 mod outline;
+mod picker;
+mod planner;
+mod position;
+mod review;
+mod rows;
+mod search;
 #[cfg(test)]
 mod tests;
+mod widgets;
 
 const PREFS: &str = "tasks.window.v1";
-const VIEWS: [&str; 8] = [
+const VIEWS: [&str; 11] = [
     "Inbox",
     "Today",
     "Upcoming",
@@ -30,6 +43,9 @@ const VIEWS: [&str; 8] = [
     "Projects",
     "Review",
     "Completed",
+    "Flagged",
+    "Tags",
+    "Untagged",
 ];
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,7 +58,25 @@ struct Prefs {
     hide_inspector: bool,
     view: String,
     collapsed: HashSet<String>,
+    nav_closed: HashSet<String>,
+    nav_open: HashSet<String>,
+    exclude_all: HashSet<String>,
+    exclude_today: HashSet<String>,
+    mini_calendar: bool,
+    compact: bool,
+    hide_events: bool,
+    organize: organize::Catalogue,
     saved: Vec<(String, String, String, u32)>,
+}
+impl Prefs {
+    fn includes(&self, view: &str, item: &TaskItem) -> bool {
+        let hidden = match view {
+            "All Tasks" => &self.exclude_all,
+            "Today" => &self.exclude_today,
+            _ => return true,
+        };
+        hidden.is_empty() || !hidden.contains(&item.task.binding.list.id.to_string())
+    }
 }
 #[derive(Default)]
 struct Model {
@@ -87,12 +121,62 @@ impl Model {
     }
 }
 
+pub(super) struct SidebarTask {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+}
+
+// Run on the sidebar's reader thread. Reuse the outline's list visibility,
+// effective dates and search terms without creating a Tasks window.
+pub(super) fn sidebar_tasks(
+    db: &thurn_core::store::Store,
+    cfg: &thurn_core::config::Config,
+    query: &str,
+) -> Result<Vec<SidebarTask>> {
+    let m = Model::load(db, cfg)?;
+    let today = jiff::Zoned::now().date();
+    let words = search::terms(query);
+    let mut open: Vec<_> = m
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| !r.finished() && search::matches(&m, *i, &words, today))
+        .collect();
+    open.sort_by_key(|(i, _)| m.context[*i].dates.due().map_or(i64::MAX, |d| d.instant.as_second()));
+    Ok(open
+        .into_iter()
+        .map(|(i, r)| {
+            let dates = m.context[i].dates;
+            let mut detail = m.lists[m.index(r.task.calendar)].display_label();
+            if let Some(d) = dates.due() {
+                detail = format!("Due {} · {detail}", widgets::relative(d.date(), today));
+            } else if let Some(d) = dates.planned() {
+                detail = format!("Planned {} · {detail}", widgets::relative(d, today));
+            }
+            SidebarTask {
+                id: r.id(),
+                title: r.task.summary.clone(),
+                detail,
+            }
+        })
+        .collect())
+}
+
 pub(crate) struct TaskWindow {
     gui: Weak<Gui>,
     window: gtk::Window,
     nav: gtk::ListBox,
     list: gtk::ListBox,
     header: gtk::Label,
+    mini: gtk::Box,
+    month: Cell<Date>,
+    deadline_drop: Cell<bool>,
+    planner: gtk::Box,
+    agenda: RefCell<planner::Agenda>,
+    folded: RefCell<HashSet<String>>,
+    reviewing: RefCell<Option<String>>,
+    saved_view: Cell<Option<usize>>,
     outer: gtk::Paned,
     inner: gtk::Paned,
     side: gtk::Box,
@@ -109,7 +193,9 @@ pub(crate) struct TaskWindow {
     targets: RefCell<std::collections::HashMap<i32, (String, Option<usize>)>>,
     prefs: RefCell<Prefs>,
     model: RefCell<Rc<Model>>,
-    visible: RefCell<Vec<usize>>,
+    positions: position::Positions,
+    drag_state: dragging::State,
+    visible: RefCell<Vec<Option<usize>>>,
     refresh_generation: Cell<u64>,
     refresh_deferred: Cell<bool>,
     rebuilding: Cell<bool>,
@@ -118,9 +204,13 @@ pub(crate) struct TaskWindow {
     dirty: Cell<bool>,
     narrow: Cell<bool>,
     detail_page: Cell<bool>,
-    undo: RefCell<Vec<cal::TaskReceipt>>,
+    undo: RefCell<Vec<changes::Undo>>,
+    clear_done: gtk::Button,
     save: gtk::Button,
     form: gtk::Box,
+    quick: RefCell<Option<gtk::Window>>,
+    mail_origin: RefCell<Option<glib::WeakRef<gtk::Window>>>,
+    entry: RefCell<Option<entry::Draft>>,
     editing: RefCell<Option<editor::Form>>,
 }
 
@@ -163,21 +253,20 @@ fn button(text: &str, tip: &str) -> gtk::Button {
 }
 impl Gui {
     pub(crate) fn refresh_tasks(&self) {
+        self.refresh_sidebar(crate::sidebar::Tab::Tasks);
         if let Some(w) = self.windows.tasks.borrow().clone() {
             w.refresh();
         }
     }
-    pub(crate) fn task_from_message(self: &Rc<Self>, r: &Row) {
-        match MailSource::capture(&self.store, r) {
-            Ok(link) => self
-                .tasks_window()
-                .capture(false, None, Some((r.subject.clone(), link))),
-            Err(e) => self.set_status(&e.to_string(), true),
-        }
-    }
     pub(crate) fn tasks_window(self: &Rc<Self>) -> Rc<TaskWindow> {
+        self.task_host(true)
+    }
+    fn task_host(self: &Rc<Self>, present: bool) -> Rc<TaskWindow> {
         if let Some(w) = self.windows.tasks.borrow().clone() {
-            w.window.present();
+            if present {
+                let active = w.quick.borrow().clone();
+                active.as_ref().unwrap_or(&w.window).present();
+            }
             return w;
         }
         let mut p: Prefs = self
@@ -230,6 +319,19 @@ impl Gui {
         bar.append(&new);
         bar.append(&project);
         bar.append(&search);
+        let filters = gtk::MenuButton::builder()
+            .label("Filters")
+            .tooltip_text("Filter tasks by status, tags, projects, dates and more")
+            .build();
+        search
+            .bind_property("sensitive", &filters, "sensitive")
+            .sync_create()
+            .build();
+        search
+            .bind_property("sensitive", &save_view, "sensitive")
+            .sync_create()
+            .build();
+        bar.append(&filters);
         bar.append(&save_view);
         bar.append(&sort);
         bar.append(&details);
@@ -254,12 +356,41 @@ impl Gui {
         nav.set_selection_mode(gtk::SelectionMode::Single);
         side.append(&scrolled(&nav));
         let manage = button("Manage Lists…", "Manage Calendars and Lists");
-        side.append(&manage);
+        let tools = line();
+        let add_list = gtk::Button::from_icon_name("list-add-symbolic");
+        add_list.set_tooltip_text(Some("New Task List"));
+        let mini_button = gtk::ToggleButton::builder()
+            .icon_name("x-office-calendar-symbolic")
+            .active(p.mini_calendar)
+            .tooltip_text("Show or hide date filter")
+            .build();
+        let mini = column();
+        mini.set_visible(p.mini_calendar);
+        mini.set_tooltip_text(Some("Show tasks due or planned on a day"));
+        side.append(&mini);
+        manage.set_hexpand(true);
+        tools.append(&add_list);
+        tools.append(&manage);
+        tools.append(&mini_button);
+        side.append(&tools);
         let header = label("");
         header.add_css_class("heading");
         pad(&header, 7);
-        center.append(&header);
+        let heading = line();
+        header.set_hexpand(true);
+        heading.append(&header);
+        let density = gtk::ToggleButton::builder()
+            .icon_name("view-list-symbolic")
+            .tooltip_text("Compact rows")
+            .active(p.compact)
+            .css_classes(["flat"])
+            .build();
+        heading.append(&density);
+        center.append(&heading);
+        let planner = column();
+        center.append(&planner);
         let list = gtk::ListBox::new();
+        list.add_css_class("task-outline");
         list.set_selection_mode(gtk::SelectionMode::Multiple);
         list.update_property(&[gtk::accessible::Property::Label("Task outline")]);
         nav.update_property(&[gtk::accessible::Property::Label("Task views and lists")]);
@@ -268,16 +399,24 @@ impl Gui {
         center.append(&scroll);
         let controls = line();
         pad(&controls, 4);
-        let sub = button("+ Subtask", "Add a child to the selection");
+        let sub = button("+ Subtask", "Add a child to the selection (Shift+Enter)");
         let undo = button("Undo", "Undo the last task change");
         let menu = gtk::MenuButton::builder().label("Actions").build();
         let popup = gtk::Popover::new();
-        let actions = column();
+        let actions = line();
         popup.set_child(Some(&actions));
         menu.set_popover(Some(&popup));
+        let below = button("Add Below", "Add a sibling after this branch (Enter)");
+        controls.append(&below);
         controls.append(&sub);
         controls.append(&undo);
         controls.append(&menu);
+        let clear_done = button(
+            "Hide completed",
+            "Hide recently completed tasks now or when leaving Today",
+        );
+        clear_done.add_css_class("flat");
+        controls.append(&clear_done);
         center.append(&controls);
         let form = column();
         pad(&form, 12);
@@ -301,6 +440,7 @@ impl Gui {
         bottom.append(&sync);
         root.append(&bottom);
         let me = Rc::new(TaskWindow {
+            clear_done,
             gui: self.weak.clone(),
             window,
             side,
@@ -310,6 +450,19 @@ impl Gui {
             inner,
             nav,
             header,
+            mini,
+            planner,
+            month: Cell::new(
+                planner::range(&p.view)
+                    .map_or_else(|| jiff::Zoned::now().date(), |v| v.0)
+                    .first_of_month(),
+            ),
+            deadline_drop: Cell::new(false),
+            folded: Default::default(),
+            agenda: Default::default(),
+            reviewing: Default::default(),
+            drag_state: Default::default(),
+            saved_view: Cell::new(None),
             list,
             search,
             scroll,
@@ -322,6 +475,7 @@ impl Gui {
             targets: Default::default(),
             prefs: RefCell::new(p),
             model: Default::default(),
+            positions: Default::default(),
             visible: Default::default(),
             undo: Default::default(),
             refresh_generation: Cell::new(0),
@@ -334,9 +488,22 @@ impl Gui {
             detail_page: Cell::new(false),
             save,
             form,
+            quick: Default::default(),
+            mail_origin: Default::default(),
+            entry: Default::default(),
             editing: Default::default(),
         });
         *self.windows.tasks.borrow_mut() = Some(me.clone());
+        let weak = Rc::downgrade(&me);
+        density.connect_toggled(move |b| {
+            if let Some(w) = weak.upgrade() {
+                w.prefs.borrow_mut().compact = b.is_active();
+                w.draw();
+            }
+        });
+        me.filters(&filters);
+        me.connect_mini(&mini_button);
+        me.click(&add_list, |w| w.new_list());
         me.click(&manage, |w| {
             if let Some(g) = w.gui.upgrade() {
                 g.calendar_window().manage_collections()
@@ -344,17 +511,27 @@ impl Gui {
         });
         me.click(&new, |w| w.capture(false, None, None));
         me.click(&project, |w| w.capture(true, None, None));
-        me.click(&sub, |w| w.subtask());
+        me.click(&below, |w| w.add_row(false, None));
+        me.click(&sub, |w| w.add_row(true, None));
         me.click(&undo, |w| w.undo());
+        me.click(&me.clear_done, |w| {
+            if w.ready() {
+                w.positions.acknowledged.borrow_mut().clear();
+                w.draw();
+                w.focus_selection();
+            }
+        });
         me.click(&cancel, |w| w.cancel());
         me.click(&me.save, |w| w.save_form(false));
-        me.click(&me.back, |w| w.back());
+        me.click(&me.back, |w| w.go_back());
         me.click(&save_view, |w| w.save_view());
         me.install_actions(&actions, &popup);
         me.connect();
         me.reload();
         me.layout();
-        me.window.present();
+        if present {
+            me.window.present();
+        }
         self.calendar_sync.request();
         me
     }
@@ -375,6 +552,12 @@ impl TaskWindow {
     fn say(&self, msg: &str) {
         self.status.set_text(msg);
         self.status.set_tooltip_text(Some(msg));
+    }
+    pub(super) fn open_sidebar_search(self: &Rc<Self>, query: &str) {
+        if !query.trim().is_empty() && self.ready() {
+            self.jump("All Tasks".into(), "");
+            self.search.set_text(&format!("is:open {}", query.trim()));
+        }
     }
     pub(crate) fn sync_status(&self, msg: &str) {
         self.sync.set_text(msg);
@@ -428,13 +611,47 @@ impl TaskWindow {
             if let Some(w) = weak.upgrade() {
                 let target = w.targets.borrow().get(&row.index()).cloned();
                 if let Some((view, saved)) = target {
+                    if !w.ready() {
+                        w.navigation();
+                        return;
+                    }
+                    w.nav.select_row(Some(row));
+                    w.remember_workspace();
+                    let previous = w.saved_view.replace(saved);
+                    if previous.is_some() && saved.is_none() {
+                        w.search.set_text("");
+                        w.sort.set_selected(0);
+                    }
                     let saved = saved.and_then(|n| w.prefs.borrow().saved.get(n).cloned());
+                    let leaving_review = w.prefs.borrow().view == "Review";
+                    let view = if let Some(id) = view.strip_prefix("review:") {
+                        w.reviewing.replace(Some(id.to_owned()));
+                        "Review".to_string()
+                    } else {
+                        view
+                    };
+                    let review = view == "Review";
+                    if review && !leaving_review {
+                        w.search.set_text("");
+                    }
+                    if let Some((day, _)) = planner::range(&view) {
+                        w.month.set(day.first_of_month());
+                    }
                     w.prefs.borrow_mut().view = view;
                     if let Some((_, _, q, sort)) = saved {
                         w.search.set_text(&q);
                         w.sort.set_selected(sort);
                     }
+                    if review
+                        || leaving_review
+                        || w.prefs.borrow().view == "Projects"
+                        || w.prefs.borrow().view == "Tags"
+                        || w.positions.workspace.get()
+                    {
+                        w.navigation();
+                    }
                     w.redraw(&[]);
+                    w.restore_workspace();
                     if w.narrow.get() {
                         w.nav_button.set_active(false);
                         w.back();
@@ -449,8 +666,10 @@ impl TaskWindow {
             }
         });
         let weak = Rc::downgrade(self);
-        self.search.connect_search_changed(move |_| {
-            if let Some(w) = weak.upgrade() {
+        self.search.connect_search_changed(move |search| {
+            if let Some(w) = weak.upgrade()
+                && *w.positions.query.borrow() != search.text()
+            {
                 w.draw()
             }
         });
@@ -465,15 +684,17 @@ impl TaskWindow {
             if let Some(w) = weak.upgrade()
                 && !w.rebuilding.get()
             {
-                w.inspect()
+                w.selection_changed()
             }
         });
         let weak = Rc::downgrade(self);
         self.list.connect_row_activated(move |_, r| {
-            if let Some(w) = weak.upgrade() {
+            if let Some(w) = weak.upgrade()
+                && w.ready()
+            {
                 w.list.unselect_all();
                 w.list.select_row(Some(r));
-                w.show_details()
+                w.inline();
             }
         });
         self.keys();
@@ -503,8 +724,9 @@ impl TaskWindow {
         self.side
             .set_visible(self.nav_button.is_active() && !(compact && detail));
         self.center.set_visible(!compact || !detail);
-        self.inspector.set_visible(detail);
-        self.back.set_visible(compact && detail);
+        self.inspector.set_visible(detail || self.quick.borrow().is_some());
+        self.back
+            .set_visible(compact && detail || !self.positions.history.borrow().is_empty());
     }
     fn persist(&self) {
         let Some(g) = self.gui.upgrade() else { return };
@@ -530,8 +752,14 @@ impl TaskWindow {
     pub(crate) fn prevent_quit(&self) -> bool {
         self.persist();
         if self.busy.get() || self.dirty.get() {
+            if let Some(d) = self.quick.borrow().as_ref() {
+                d.present();
+                return true;
+            }
             self.window.present();
-            self.show_details();
+            if self.entry.borrow().is_none() {
+                self.show_details();
+            }
             self.say("Finish saving or cancel the current edit before closing.");
             true
         } else {
@@ -539,7 +767,9 @@ impl TaskWindow {
         }
     }
     fn editing_now(&self) -> bool {
-        self.inline_edit.get()
+        self.drag_state.active()
+            || self.positions.picking.get()
+            || self.inline_edit.get()
             || self.busy.get()
             || self.dirty.get()
             || gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(|f| f.is_ancestor(&self.form))
@@ -588,7 +818,8 @@ impl TaskWindow {
         self.refresh_deferred.set(false);
         let Some(g) = self.gui.upgrade() else { return };
         // F2 embeds an entry in the row. Keep it until Save or Cancel.
-        if self.inline_edit.get() {
+        if self.drag_state.active() || self.inline_edit.get() || self.dirty.get() || self.busy.get() {
+            self.refresh_deferred.set(true);
             return;
         }
         match Model::load(&g.store, &g.cfg()) {

@@ -96,7 +96,7 @@ impl RowModel {
         let imp = self.imp();
         let rows: Vec<_> = imp.objects.borrow().values().filter_map(glib::WeakRef::upgrade)
             .chain(imp.made.borrow().values().cloned()).collect();
-        for row in rows { row.emit_by_name::<()>("updated", &[]); }
+        for row in rows { row.refresh(); }
     }
 
     pub fn new() -> Self {

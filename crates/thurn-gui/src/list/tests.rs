@@ -47,7 +47,7 @@ fn init_list_test() {
 // A folder switch restores the adjustment on a later GTK frame. Let
 // layout run and require the requested state on two consecutive frames.
 #[track_caller]
-fn wait_for_layout(view: &gtk::ColumnView, ready: impl Fn() -> bool) {
+pub(super) fn wait_for_layout(view: &gtk::ColumnView, ready: impl Fn() -> bool) {
     use std::time::{Duration, Instant};
     let adj = view.vadjustment().unwrap();
     let frames = Rc::new(std::cell::Cell::new(0));
@@ -195,6 +195,7 @@ fn scroll_recycled_rows() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(adj.upper() >= 4096.0);
+    let initial_cells = list.cell_targets.counts();
     let step = adj.upper() / 4096.0 * 5.0;
     let start = std::time::Instant::now();
     for i in 1..=400 {
@@ -202,6 +203,20 @@ fn scroll_recycled_rows() {
         scroll.allocate(scroll.width(), scroll.height(), -1, None);
     }
     eprintln!("400 scroll steps: {:?}", start.elapsed());
+    let scrolled_cells = list.cell_targets.counts();
+    eprintln!("cells (created, retained, bound): initial={initial_cells:?}, scrolled={scrolled_cells:?}");
+    assert!(scrolled_cells.1 < 4096, "scrolling must not materialize the whole folder");
+    // Return over the same region. Retention must be bounded and cached cells reused.
+    for i in (1..=400).rev() {
+        adj.set_value(step * i as f64);
+        scroll.allocate(scroll.width(), scroll.height(), -1, None);
+    }
+    let returned_cells = list.cell_targets.counts();
+    eprintln!("cells after return: {returned_cells:?}");
+    assert!(returned_cells.1 <= scrolled_cells.1 + 32, "retained cells grew on return");
+    // Exercise the forward endpoint again for the offset assertion below.
+    adj.set_value(step * 400.);
+    scroll.allocate(scroll.width(), scroll.height(), -1, None);
     assert!(adj.value() > adj.upper() * 0.4);
     window.close();
 }
@@ -215,8 +230,8 @@ fn read_updates_preserve_scroll_selection_and_thread_scope() {
     fn label_with_text(widget: &gtk::Widget, text: &str, summary: bool) -> Option<gtk::Inscription> {
         if let Some(label) = widget.downcast_ref::<gtk::Inscription>()
             && label.text().as_deref() == Some(text)
-            && let Some(arrow) = label.prev_sibling().and_downcast::<gtk::Image>()
-            && arrow.icon_name().is_some() == summary
+            && let Some(arrow) = label.prev_sibling().and_downcast::<gtk::Button>()
+            && arrow.is_sensitive() == summary
         {
             return Some(label.clone());
         }

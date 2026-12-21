@@ -9,6 +9,7 @@ pub(super) enum Action {
     Mail,
     Calendar,
     Tasks,
+    NewTask,
     Contacts,
     Compose,
     Event,
@@ -26,6 +27,7 @@ impl Action {
         }
         Some(match arg {
             "--mail" => Self::Mail,
+            "--new-task" => Self::NewTask,
             "--tasks" => Self::Tasks,
             "--calendar" => Self::Calendar,
             "--contacts" => Self::Contacts,
@@ -82,6 +84,7 @@ impl Gui {
     pub(super) fn launch(self: &Rc<Self>, action: Action) {
         match action {
             Action::Mail => self.window.present(),
+            Action::NewTask => self.tasks_window().capture(false, None, None),
             Action::Tasks => { self.tasks_window(); }
             Action::Calendar => {
                 self.calendar_window();

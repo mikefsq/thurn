@@ -1,15 +1,22 @@
 use super::*;
 use std::collections::HashMap;
 
-fn matches_view(view: &str, r: &TaskItem, context: &TaskContext, day: Date) -> bool {
-    let due = r.task.due().map(|d| d.date());
+pub(super) fn matches_view(view: &str, r: &TaskItem, context: &TaskContext, day: Date) -> bool {
+    let due = context.dates.due().map(|d| d.date());
     match view {
         "Completed" => r.task.done,
         "All Tasks" => true,
         "Projects" => r.workflow.project && !r.finished(),
+        "Tags" => !r.finished() && !r.task.categories.is_empty(),
+        "Untagged" => !r.finished() && r.task.categories.is_empty(),
+        "Flagged" => !r.finished() && context.flag_from.is_some(),
         "Inbox" => !r.finished() && r.workflow.inbox,
-        "Today" => !r.finished() && (r.planned().is_some_and(|d| d <= day) || due.is_some_and(|d| d < day)),
-        "Upcoming" => !r.finished() && (r.planned().is_some_and(|d| d > day) || due.is_some_and(|d| d >= day)),
+        "Today" => {
+            !r.finished() && (context.dates.planned().is_some_and(|d| d <= day) || due.is_some_and(|d| d <= day))
+        }
+        "Upcoming" => {
+            !r.finished() && (context.dates.planned().is_some_and(|d| d > day) || due.is_some_and(|d| d >= day))
+        }
         "Review" => {
             r.workflow.project
                 && !r.finished()
@@ -20,39 +27,59 @@ fn matches_view(view: &str, r: &TaskItem, context: &TaskContext, day: Date) -> b
                     .is_some_and(|d| d <= day)
         }
         "Available" => context.available,
+        _ if view.starts_with("tag:") => {
+            !r.finished()
+                && r.task
+                    .categories
+                    .iter()
+                    .any(|c| c.to_lowercase() == view[4..].to_lowercase())
+        }
         other => r.task.binding.list.id.to_string() == other,
     }
 }
-fn outline(m: &Model, view: &str, query: &str, sort: u32, closed: &HashSet<String>, today: Date) -> Vec<(usize, bool)> {
+fn outline(m: &Model, view: &str, query: &str, sort: u32, prefs: &Prefs, today: Date) -> Vec<(usize, bool)> {
     let mut hit = Vec::new();
     let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
-    let words: Vec<_> = query.split_whitespace().collect();
+    let project = m.project(view);
+    let selected_date = planner::range(view);
+    let words = search::terms(query);
     for (i, r) in m.items.iter().enumerate() {
-        let t = &r.task;
-        let matches = matches_view(view, r, &m.context[i], today)
-            && (words.is_empty() || {
-                let hay = format!(
-                    "{} {} {} {}",
-                    t.summary,
-                    t.description,
-                    t.categories.join(" "),
-                    m.labels[m.index(t.calendar)]
-                )
-                .to_lowercase();
-                words.iter().all(|q| hay.contains(q))
-            });
+        let in_scope = if view == "Projects" || view.starts_with("folder:") {
+            m.project_of(i)
+                .is_some_and(|p| prefs.organize.includes_project(&m.items[p].id(), view))
+        } else if view == "Tags" {
+            !r.finished() && prefs.organize.includes_task(r)
+        } else if let Some(root) = project {
+            (root..m.context[root].end).contains(&i)
+        } else if let Some((lo, hi)) = selected_date {
+            !r.finished()
+                && [m.context[i].dates.planned(), m.context[i].dates.due().map(|d| d.date())]
+                    .into_iter()
+                    .flatten()
+                    .any(|d| lo <= d && d <= hi)
+        } else {
+            matches_view(view, r, &m.context[i], today)
+        };
+        let matches = in_scope && prefs.includes(view, r) && search::matches(m, i, &words, today);
         hit.push(matches);
-        children.entry(m.context[i].parent).or_default().push(i);
+        children
+            .entry(if project == Some(i) { None } else { m.context[i].parent })
+            .or_default()
+            .push(i);
     }
     let mut show = hit.clone();
     for i in (0..m.items.len()).rev() {
         if show[i]
+            && project != Some(i)
             && let Some(p) = m.context[i].parent
         {
             show[p] = true;
         }
     }
-    let filtered = !query.is_empty() || VIEWS.contains(&view) && view != "All Tasks";
+    let filtered = !query.is_empty()
+        || view.starts_with("tag:")
+        || selected_date.is_some()
+        || VIEWS.contains(&view) && !matches!(view, "All Tasks" | "Projects");
     let mut stack = vec![None::<usize>];
     let mut rows = vec![];
     while let Some(parent) = stack.pop() {
@@ -61,19 +88,25 @@ fn outline(m: &Model, view: &str, query: &str, sort: u32, closed: &HashSet<Strin
                 continue;
             }
             rows.push((i, hit[i]));
-            if !filtered && closed.contains(&m.items[i].id()) {
+            if !filtered && prefs.collapsed.contains(&m.items[i].id()) {
                 continue;
             }
         }
         if let Some(mut group) = children.remove(&parent) {
             match sort {
-                1 => group.sort_by_key(|&i| m.items[i].task.due().map(|d| d.instant.as_second()).unwrap_or(i64::MAX)),
+                1 => group.sort_by_key(|&i| {
+                    m.context[i]
+                        .dates
+                        .due()
+                        .map(|d| d.instant.as_second())
+                        .unwrap_or(i64::MAX)
+                }),
                 2 => group.sort_by_key(|&i| match m.items[i].task.priority {
                     0 => 10,
                     p => p,
                 }),
                 _ if view == "Today" => {
-                    group.sort_by_key(|&i| !m.items[i].task.due().is_some_and(|d| d.date() < today))
+                    group.sort_by_key(|&i| !m.context[i].dates.due().is_some_and(|d| d.date() < today))
                 }
                 _ => {}
             }
@@ -83,16 +116,186 @@ fn outline(m: &Model, view: &str, query: &str, sort: u32, closed: &HashSet<Strin
     rows
 }
 
+pub(super) struct Layout<'a> {
+    pub day: Date,
+    pub project: Option<usize>,
+    pub aggregate: bool,
+    pub compact: bool,
+    pub planning: bool,
+    pub tagged: bool,
+    pub view: &'a str,
+    pub query: &'a str,
+    pub cfg: Option<&'a thurn_core::config::Config>,
+}
+
 impl TaskWindow {
+    pub(super) fn task_row(
+        self: &Rc<Self>,
+        i: usize,
+        hit: bool,
+        place: &position::Place,
+        layout: &Layout<'_>,
+    ) -> (gtk::ListBoxRow, gtk::CheckButton, gtk::Button) {
+        let Layout {
+            day,
+            project,
+            aggregate,
+            compact,
+            planning,
+            tagged,
+            view,
+            query,
+            cfg,
+        } = *layout;
+        let m = self.model();
+        let item = &m.items[i];
+        let t = &item.task;
+        let id = item.id();
+        let ctx = &m.context[i];
+        let c = &m.lists[m.index(t.calendar)];
+        let row = gtk::ListBoxRow::new();
+        let b = line();
+        pad(&b, if compact { 1 } else { 5 });
+        b.set_margin_start(
+            4 + (t
+                .depth
+                .saturating_sub(project.map_or(0, |p| m.items[p].task.depth))
+                .min(12)
+                * 16) as i32,
+        );
+        if planning || tagged {
+            b.set_margin_start(8)
+        }
+        let has_children = !planning && !tagged && ctx.end > i + 1;
+        let can_collapse = query.is_empty()
+            && !planning
+            && !view.starts_with("tag:")
+            && (!VIEWS.contains(&view) || matches!(view, "All Tasks" | "Projects"));
+        let collapsed = can_collapse && self.prefs.borrow().collapsed.contains(&id);
+        let chevron = gtk::Button::builder()
+            .icon_name(if collapsed {
+                "pan-end-symbolic"
+            } else {
+                "pan-down-symbolic"
+            })
+            .css_classes(["flat"])
+            .build();
+        chevron.set_opacity(if has_children { 1. } else { 0. });
+        chevron.set_sensitive(has_children && can_collapse);
+        chevron.set_tooltip_text(Some(if collapsed {
+            "Expand subtasks"
+        } else {
+            "Collapse subtasks"
+        }));
+        if has_children {
+            let key = id.clone();
+            self.click(&chevron, move |w| {
+                if !w.ready() {
+                    return;
+                }
+                let mut p = w.prefs.borrow_mut();
+                if !p.collapsed.remove(&key) {
+                    p.collapsed.insert(key.clone());
+                }
+                drop(p);
+                let selected = w.selected();
+                let model = w.model();
+                let selected = selected
+                    .into_iter()
+                    .map(|j| {
+                        if j > i && j < model.context[i].end {
+                            key.clone()
+                        } else {
+                            model.items[j].id()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                w.redraw(&selected);
+            });
+        }
+        chevron.add_css_class("task-control");
+        if !planning && !tagged {
+            b.append(&chevron);
+        }
+        let check = gtk::CheckButton::new();
+        check.add_css_class("task-complete");
+        check.set_active(t.done);
+        if view == "Today" {
+            self.positions
+                .today_checks
+                .borrow_mut()
+                .insert(id.clone(), check.downgrade());
+        }
+        if t.done {
+            check.set_tooltip_text(Some("Completed · click to reopen"));
+        }
+        check.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{} {}",
+            if t.done { "Reopen" } else { "Complete" },
+            t.summary
+        ))]);
+        if let Err(e) = t.check_change(c, TaskChange::SetDone(!t.done)) {
+            check.set_sensitive(false);
+            check.set_tooltip_text(Some(&e.to_string()));
+        }
+        let weak = Rc::downgrade(self);
+        let done = t.done;
+        check.connect_toggled(move |b| {
+            if let Some(w) = weak.upgrade()
+                && !w.busy.get()
+                && b.is_active() != done
+            {
+                if !w.ready() {
+                    b.set_active(done);
+                    return;
+                }
+                w.complete(&[i], b.is_active(), false);
+            }
+        });
+        b.append(&check);
+        if planning && let Ok(date) = place.group.parse::<Date>() {
+            let due = m.context[i].dates.due().is_some_and(|d| d.date() == date);
+            let planned = m.context[i].dates.planned() == Some(date);
+            let badge = label(match (planned, due) {
+                (true, true) => "Plan + due",
+                (_, true) => "Due",
+                _ => "Plan",
+            });
+            badge.add_css_class("caption");
+            b.append(&badge);
+        }
+        let parts = self.row_contents(&b, i, hit, day, aggregate);
+        row.update_property(&[
+            gtk::accessible::Property::Level((t.depth + 1) as i32),
+            gtk::accessible::Property::Label(&format!("{}, level {}, {}", t.summary, t.depth + 1, parts.join(", "))),
+        ]);
+        if has_children {
+            row.update_state(&[gtk::accessible::State::Expanded(Some(!collapsed))]);
+        }
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        if aggregate && let Some(cfg) = &cfg {
+            content.append(&widgets::stripe(&cfg.account_color(&c.account)));
+        }
+        b.set_hexpand(true);
+        content.append(&b);
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&content));
+        row.set_child(Some(&overlay));
+        self.drag(&row, i);
+
+        (row, check, chevron)
+    }
+
     pub(super) fn selected(&self) -> Vec<usize> {
         let visible = self.visible.borrow();
         let mut ids: Vec<_> = self
             .list
             .selected_rows()
             .iter()
-            .filter_map(|r| visible.get(r.index() as usize).copied())
+            .filter_map(|r| visible.get(r.index() as usize).copied().flatten())
             .collect();
         ids.sort_unstable();
+        ids.dedup();
         ids
     }
     pub(super) fn selected_ids(&self) -> Vec<String> {
@@ -108,74 +311,6 @@ impl TaskWindow {
             None
         }
     }
-    fn nav_row(self: &Rc<Self>, text: &str, view: &str, saved: Option<usize>) {
-        let l = label(text);
-        l.set_hexpand(true);
-        pad(&l, 6);
-        l.set_tooltip_text(Some(text));
-        let b = line();
-        b.append(&l);
-        if let Some(i) = saved {
-            let del = gtk::Button::builder()
-                .icon_name("window-close-symbolic")
-                .css_classes(["flat"])
-                .tooltip_text("Remove saved view")
-                .build();
-            self.click(&del, move |w| {
-                w.prefs.borrow_mut().saved.remove(i);
-                w.navigation();
-                w.persist()
-            });
-            b.append(&del);
-        }
-        let row = gtk::ListBoxRow::new();
-        row.set_child(Some(&b));
-        self.nav.append(&row);
-        if saved.is_none() && self.prefs.borrow().view == view {
-            self.nav.select_row(Some(&row));
-        }
-        self.targets.borrow_mut().insert(row.index(), (view.into(), saved));
-    }
-    pub(super) fn navigation(self: &Rc<Self>) {
-        self.targets.borrow_mut().clear();
-        self.nav.remove_all();
-        for v in VIEWS {
-            self.nav_row(v, v, None);
-        }
-        let saved = self.prefs.borrow().saved.clone();
-        let heading = |text: &str| {
-            let l = label(text);
-            l.add_css_class("heading");
-            pad(&l, 6);
-            let r = gtk::ListBoxRow::builder()
-                .selectable(false)
-                .activatable(false)
-                .child(&l)
-                .build();
-            self.nav.append(&r);
-        };
-        if !saved.is_empty() {
-            heading("Saved Views");
-        }
-        for (i, (name, v, _, _)) in saved.iter().enumerate() {
-            self.nav_row(name, v, Some(i));
-        }
-        let m = self.model();
-        let mut seen = HashSet::new();
-        for (i, c) in m.lists.iter().enumerate() {
-            if !seen.insert(&c.account) {
-                continue;
-            }
-            heading(m.labels[i].split_once(" · ").map_or("Lists", |v| v.1));
-            for list in m.lists.iter().filter(|l| l.account == c.account) {
-                let mut name = list.display_label();
-                if !list.can_create_task() {
-                    name.push_str(" · Read only");
-                }
-                self.nav_row(&name, &list.task_list_id().id.to_string(), None);
-            }
-        }
-    }
     pub(super) fn save_view(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         dialogs::ask_text(&self.window, "Save Task View", "Name", "", "Save", move |name| {
@@ -187,6 +322,7 @@ impl TaskWindow {
                     .borrow_mut()
                     .saved
                     .push((name, view, w.search.text().to_string(), w.sort.selected()));
+                w.saved_view.set(Some(w.prefs.borrow().saved.len() - 1));
                 w.navigation();
                 w.persist();
             }
@@ -198,6 +334,7 @@ impl TaskWindow {
         }
         let m = self.model();
         if let Some(i) = m.items.iter().position(|r| r.id() == id) {
+            self.saved_view.set(None);
             self.prefs.borrow_mut().view = m.items[i].task.binding.list.id.to_string();
             let mut parent = m.context[i].parent;
             while let Some(p) = parent {
@@ -219,7 +356,8 @@ impl TaskWindow {
         let v = self.prefs.borrow().view.clone();
         self.search.text().trim().is_empty()
             && self.sort.selected() == 0
-            && (v == "All Tasks" || !VIEWS.contains(&v.as_str()))
+            && (matches!(v.as_str(), "All Tasks" | "Projects")
+                || !VIEWS.contains(&v.as_str()) && !v.starts_with("day:") && !v.starts_with("tag:"))
     }
     pub(super) fn draw(self: &Rc<Self>) {
         self.redraw(&self.selected_ids());
@@ -228,20 +366,21 @@ impl TaskWindow {
         self.render(ids, None);
     }
     pub(super) fn render(self: &Rc<Self>, ids: &[String], replacement: Option<Model>) {
-        if self.inline_edit.get() {
+        if self.drag_state.active() || self.inline_edit.get() || self.dirty.get() || self.busy.get() {
+            self.refresh_deferred.set(true);
             return;
         }
+        let old_query = self.positions.query.replace(self.search.text().into());
+        if self.prefs.borrow().view != "Today" || old_query != self.search.text() {
+            self.positions.acknowledged.borrow_mut().clear();
+        }
+        let previous = self.selected_places();
+        let old_index = self.list.selected_rows().first().map(|r| r.index());
         self.rebuilding.set(true);
         let scroll = self.scroll.vadjustment().value();
         // Resolve the old row indices before replacing the model. A new or
         // completed task above the viewport can change every subsequent index.
-        let old = self.model();
-        let key = |r: &gtk::ListBoxRow| {
-            self.visible
-                .borrow()
-                .get(r.index() as usize)
-                .map(|&i| old.items[i].id())
-        };
+        let key = |r: &gtk::ListBoxRow| self.place(r);
         let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
         let focused = self
             .list
@@ -254,203 +393,242 @@ impl TaskWindow {
             Some((key(&r)?, scroll - f64::from(r.compute_bounds(&self.list)?.y())))
         });
         if let Some(model) = replacement {
+            self.invalidate_events();
+            self.prefs.borrow_mut().organize.import(&model);
             self.model.replace(Rc::new(model));
             self.navigation();
         }
         let selected: HashSet<_> = ids.iter().collect();
         let mut restore = None;
         let mut focus_row = None;
+        self.positions.today_checks.borrow_mut().clear();
         self.list.remove_all();
         let m = self.model();
         let view = self.prefs.borrow().view.clone();
         let day = jiff::Zoned::now().date();
         let query = self.search.text().trim().to_lowercase();
-        let shown = outline(
-            &m,
-            &view,
-            &query,
-            self.sort.selected(),
-            &self.prefs.borrow().collapsed,
-            day,
-        );
+        dialogs::clear_box(&self.planner);
+        self.month_grid();
+        let date_range = planner::range(&view);
+        let planning = matches!(view.as_str(), "Today" | "Upcoming") || date_range.is_some();
+        let review = view == "Review";
+        let project = if review {
+            self.review_panel(day)
+        } else {
+            m.project(&view)
+        };
+        let mut shown = if review {
+            project
+                .map(|root| (root..m.context[root].end).map(|i| (i, true)).collect())
+                .unwrap_or_default()
+        } else {
+            outline(&m, &view, &query, self.sort.selected(), &self.prefs.borrow(), day)
+        };
+        if view == "Today" && !self.positions.acknowledged.borrow().is_empty() {
+            // Completion can move a task to the end of the provider list. Keep
+            // the same row and order until cleanup, including across refreshes.
+            let previous: HashMap<_, _> = self
+                .positions
+                .rows
+                .borrow()
+                .iter()
+                .enumerate()
+                .filter_map(|(n, place)| Some((place.as_ref()?.id.clone(), n)))
+                .collect();
+            let mut held = self.positions.acknowledged.borrow_mut();
+            let mut keep = HashSet::new();
+            for (i, r) in m.items.iter().enumerate() {
+                if r.task.done
+                    && held.contains(&r.id())
+                    && self.prefs.borrow().includes("Today", r)
+                    && previous.contains_key(&r.id())
+                {
+                    keep.insert(r.id());
+                    shown.push((i, true));
+                }
+            }
+            *held = keep;
+            shown.sort_by_cached_key(|&(i, _)| previous.get(&m.items[i].id()).copied().unwrap_or(usize::MAX));
+        }
+        self.clear_done
+            .set_visible(!self.positions.acknowledged.borrow().is_empty());
+        let day_name = date_range.map(|(a, z)| {
+            if a == z {
+                a.strftime("%A, %b %-d").to_string()
+            } else {
+                format!("{} – {}", widgets::relative(a, day), widgets::relative(z, day))
+            }
+        });
+        let folder_name = self.prefs.borrow().organize.folder_label(&view);
         let name = m
             .lists
             .iter()
             .position(|c| c.task_list_id().id.to_string() == view)
             .map(|i| m.labels[i].as_str())
             .or_else(|| VIEWS.iter().copied().find(|&v| v == view))
+            .or(day_name.as_deref())
+            .or(folder_name.as_deref())
+            .or_else(|| view.strip_prefix("tag:"))
+            .or_else(|| project.map(|i| m.items[i].task.summary.as_str()))
             .unwrap_or("List unavailable");
-        self.header
-            .set_text(&format!("{}   ·   {}", name, shown.iter().filter(|(_, h)| *h).count()));
-        self.visible.replace(shown.iter().map(|p| p.0).collect());
-        let empty = if m.lists.is_empty() {
+        let count = shown
+            .iter()
+            .filter(|(i, hit)| *hit && (view != "Today" || !m.items[*i].finished()))
+            .count();
+        self.header.set_text(&format!("{name}   ·   {count}"));
+        if review && let Some(i) = project {
+            self.header.set_text(&format!("Review · {}", m.items[i].task.summary));
+        }
+        self.search.set_sensitive(!review);
+        self.sort.set_sensitive(!review);
+        let tagged = view == "Tags" || view.starts_with("tag:");
+        if self.tag_ordering()
+            && let Some(tag) = view.strip_prefix("tag:")
+        {
+            let p = self.prefs.borrow();
+            if let Some(key) = p.organize.find(tag)
+                && !p.organize.tags[&key].order.is_empty()
+            {
+                shown.retain(|(_, hit)| *hit);
+                p.organize.sort(&key, &m, &mut shown);
+            }
+        }
+        let shown = if view == "Tags" {
+            self.tag_rows(shown)
+        } else if planning {
+            self.plan(&view, day, shown)
+        } else {
+            shown.into_iter().map(|(i, h)| planner::Row::Task(i, h)).collect()
+        };
+        self.organization_bar(&view);
+        self.planner.set_visible(self.planner.first_child().is_some());
+        self.visible.replace(
+            shown
+                .iter()
+                .map(|r| match r {
+                    planner::Row::Task(i, _) => Some(*i),
+                    _ => None,
+                })
+                .collect(),
+        );
+        let empty = if review {
+            "All caught up. Set a next review date in project details."
+        } else if m.lists.is_empty() {
             "No task lists. Open Manage Lists to create or enable one."
         } else {
             "No matching tasks"
         };
         if shown.is_empty() {
-            let l = label(empty);
+            let message = if let Some(tag) = view.strip_prefix("tag:").filter(|_| query.is_empty()) {
+                let hidden = m.items.iter().filter(|r| r.finished() && organize::has(r, tag)).count();
+                if hidden > 0 {
+                    format!("{hidden} finished tasks hidden · See Completed")
+                } else {
+                    "No tasks yet · Choose New Task to use this tag".to_owned()
+                }
+            } else {
+                empty.to_owned()
+            };
+            let l = label(&message);
             pad(&l, 12);
             self.list.set_placeholder(Some(&l));
         }
-        for (i, hit) in shown {
-            let item = &m.items[i];
-            let t = &item.task;
-            let id = item.id();
-            let ctx = &m.context[i];
-            let c = &m.lists[m.index(t.calendar)];
-            let row = gtk::ListBoxRow::new();
-            let b = line();
-            pad(&b, 4);
-            b.set_margin_start(4 + (t.depth.min(12) * 16) as i32);
-            let has_children = ctx.end > i + 1;
-            let can_collapse = query.is_empty() && (!VIEWS.contains(&view.as_str()) || view == "All Tasks");
-            let collapsed = can_collapse && self.prefs.borrow().collapsed.contains(&id);
-            let chevron = gtk::Button::builder()
-                .icon_name(if collapsed {
-                    "pan-end-symbolic"
-                } else {
-                    "pan-down-symbolic"
+        let aggregate =
+            VIEWS.contains(&view.as_str()) || planning || view.starts_with("tag:") || view.starts_with("folder:");
+        let cfg = self.gui.upgrade().map(|g| g.cfg());
+        let compact = self.prefs.borrow().compact;
+        let mut group = String::new();
+        let mut places = vec![];
+        for item in &shown {
+            if let planner::Row::Section(_, key) = item {
+                group = key.clone();
+            }
+            places.push(if let planner::Row::Task(i, _) = item {
+                Some(position::Place {
+                    id: m.items[*i].id(),
+                    group: group.clone(),
                 })
-                .css_classes(["flat"])
-                .build();
-            chevron.set_opacity(if has_children { 1. } else { 0. });
-            chevron.set_sensitive(has_children && can_collapse);
-            chevron.set_tooltip_text(Some(if collapsed {
-                "Expand subtasks"
             } else {
-                "Collapse subtasks"
-            }));
-            if has_children {
-                let key = id.clone();
-                self.click(&chevron, move |w| {
-                    let mut p = w.prefs.borrow_mut();
-                    if !p.collapsed.remove(&key) {
-                        p.collapsed.insert(key.clone());
-                    }
-                    drop(p);
-                    let selected = w.selected();
-                    let model = w.model();
-                    let selected = selected
-                        .into_iter()
-                        .map(|j| {
-                            if j > i && j < model.context[i].end {
-                                key.clone()
-                            } else {
-                                model.items[j].id()
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    w.redraw(&selected);
-                });
-            }
-            b.append(&chevron);
-            let check = gtk::CheckButton::new();
-            check.set_active(t.done);
-            check.update_property(&[gtk::accessible::Property::Label(&format!("Complete {}", t.summary))]);
-            if let Err(e) = t.check_change(c, TaskChange::SetDone(!t.done)) {
-                check.set_sensitive(false);
-                check.set_tooltip_text(Some(&e.to_string()));
-            }
-            let weak = Rc::downgrade(self);
-            check.connect_toggled(move |b| {
-                if let Some(w) = weak.upgrade() {
-                    w.complete(&[i], b.is_active(), false);
-                }
+                None
             });
-            b.append(&check);
-            let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
-            text.set_hexpand(true);
-            let title = label(&t.summary);
-            title.set_tooltip_text(Some(&t.summary));
-            if item.workflow.project {
-                title.add_css_class("heading");
+        }
+        let existing: HashSet<_> = places.iter().flatten().collect();
+        let mut wanted: HashSet<_> = previous
+            .iter()
+            .filter(|key| selected.contains(&key.id) && existing.contains(key))
+            .cloned()
+            .collect();
+        let mut found: HashSet<_> = wanted.iter().map(|k| k.id.clone()).collect();
+        // Losing one tag assignment should advance in that section rather
+        // than jumping to a different appearance under another tag.
+        for place in places.iter().flatten() {
+            if view == "Tags"
+                && previous
+                    .iter()
+                    .any(|old| old.id == place.id && old.group != place.group)
+            {
+                continue;
             }
-            text.append(&title);
-            let mut parts = Vec::new();
-            if let Some(action) = t.pending_action() {
-                parts.push(format!("Pending {action}"));
+            if selected.contains(&place.id) && found.insert(place.id.clone()) {
+                wanted.insert(place.clone());
             }
-            if !hit {
-                parts.push("Parent".into());
-            }
-            if let Some(issue) = t.hierarchy_issue {
-                parts.push(issue.into());
-            }
-            if t.cancelled {
-                parts.push("Cancelled".into());
-            }
-            if item.workflow.paused {
-                parts.push("Paused".into());
-            }
-            if item.workflow.inbox {
-                parts.push("Inbox".into());
-            }
-            if item.workflow.project {
-                parts.push(format!(
-                    "{} · {}/{}",
-                    if item.workflow.sequential {
-                        "Sequential"
-                    } else {
-                        "Parallel"
-                    },
-                    ctx.completed,
-                    ctx.end - i - 1
-                ));
-            }
-            if t.priority > 0 {
-                parts.push(format!("P{}", t.priority));
-            }
-            if let Some(d) = item.planned() {
-                parts.push(format!("Planned {d}"));
-            }
-            if let Some(d) = t.due() {
-                parts.push(format!(
-                    "{} {}",
-                    if d.date() < day && !t.done { "Overdue" } else { "Due" },
-                    d.date()
-                ));
-            }
-            if !t.categories.is_empty() {
-                parts.push(t.categories.join(", "));
-            }
-            if item.workflow.source.is_some() {
-                parts.push("Linked email".into());
-            }
-            if VIEWS.contains(&view.as_str()) {
-                parts.push(m.labels[m.index(t.calendar)].clone());
-            }
-            if !parts.is_empty() {
-                let l = label(&parts.join(" · "));
-                l.add_css_class("caption");
-                l.add_css_class("dim-label");
-                text.append(&l);
-            }
-            if t.done || !hit {
-                text.add_css_class("dim-label");
-            }
-            b.append(&text);
-            row.update_property(&[
-                gtk::accessible::Property::Level((t.depth + 1) as i32),
-                gtk::accessible::Property::Label(&format!(
-                    "{}, level {}, {}",
-                    t.summary,
-                    t.depth + 1,
-                    parts.join(", ")
-                )),
-            ]);
-            if has_children {
-                row.update_state(&[gtk::accessible::State::Expanded(Some(!collapsed))]);
-            }
-            row.set_child(Some(&b));
-            self.drag(&row, i);
+        }
+        let missing = !ids.is_empty()
+            && wanted.is_empty()
+            && old_index.is_some()
+            && !previous.is_empty()
+            && self.search.text().is_empty();
+        if missing
+            && let Some((_, Some(place))) =
+                places
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.is_some())
+                    .min_by_key(|(n, p)| {
+                        (
+                            p.as_ref().unwrap().group != previous[0].group,
+                            (*n as i32 - old_index.unwrap()).abs(),
+                        )
+                    })
+        {
+            wanted.insert(place.clone());
+        }
+        let layout = Layout {
+            day,
+            project,
+            aggregate,
+            compact,
+            planning,
+            tagged,
+            view: &view,
+            query: &query,
+            cfg: cfg.as_deref(),
+        };
+        self.positions.rows.replace(places);
+        for (index, item) in shown.into_iter().enumerate() {
+            let (i, hit) = match item {
+                planner::Row::Task(i, hit) => (i, hit),
+                planner::Row::Extra(widget) | planner::Row::Section(widget, _) => {
+                    self.list.append(
+                        &gtk::ListBoxRow::builder()
+                            .child(&widget)
+                            .selectable(false)
+                            .activatable(false)
+                            .focusable(false)
+                            .build(),
+                    );
+                    continue;
+                }
+            };
+            let place = self.positions.rows.borrow()[index].clone().unwrap();
+            let (row, check, chevron) = self.task_row(i, hit, &place, &layout);
             self.list.append(&row);
             if let Some((key, offset)) = &anchor
-                && key == &id
+                && key == &place
             {
                 restore = Some((row.clone(), *offset));
             }
-            if focused.as_ref() == Some(&id) {
+            if focused.as_ref() == Some(&place) || (missing && focused.is_some() && wanted.contains(&place)) {
                 focus_row = Some(
                     if check.is_sensitive() && focus.as_ref().is_some_and(|f| f.is::<gtk::CheckButton>()) {
                         check.upcast::<gtk::Widget>()
@@ -461,7 +639,7 @@ impl TaskWindow {
                     },
                 );
             }
-            if selected.contains(&id) {
+            if wanted.contains(&place) {
                 self.list.select_row(Some(&row));
             }
         }
@@ -470,6 +648,7 @@ impl TaskWindow {
         } else if focused.is_some() {
             self.list.grab_focus();
         }
+        self.remember_selection();
         self.rebuilding.set(false);
         self.inspect();
         if let Some((row, offset)) = restore {
@@ -569,15 +748,24 @@ fn filters_keep_context_and_separate_deadlines_from_planned_work() -> Result<()>
         lists,
         labels: vec!["Work".into()],
     };
-    let closed = HashSet::from([parent.id()]);
+    let closed = Prefs {
+        collapsed: HashSet::from([parent.id()]),
+        ..Default::default()
+    };
     let view = |v| outline(&m, v, "", 0, &closed, today);
     assert_eq!(view("Review"), [(0, true)]);
     assert_eq!(view("Inbox"), [(0, false), (3, true)]);
-    assert_eq!(view("Today"), [(0, false), (4, true), (1, true), (5, true)]);
+    assert_eq!(view("Today"), [(0, false), (4, true), (1, true), (3, true), (5, true)]);
     assert_eq!(view("Upcoming"), [(0, false), (2, true), (3, true)]);
     assert_eq!(view("All Tasks"), [(0, true)]);
     assert_eq!(view("Available").len(), 6);
     assert!(view("Completed").is_empty());
+    let prefs = Prefs {
+        exclude_today: HashSet::from([id.id.to_string()]),
+        ..Default::default()
+    };
+    assert!(outline(&m, "Today", "", 0, &prefs, today).is_empty());
+    assert_eq!(outline(&m, "All Tasks", "", 0, &prefs, today).len(), 6);
     drop(db);
     std::fs::remove_dir_all(dir)?;
     Ok(())

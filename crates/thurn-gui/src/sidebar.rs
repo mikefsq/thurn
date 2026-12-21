@@ -11,15 +11,34 @@ use thurn_core::{
 pub(super) enum Tab {
     Calendar,
     Contacts,
+    Tasks,
     Files,
 }
 use Tab::*;
 
-const TABS: [(Tab, &str, &str); 3] = [
+const TABS: [(Tab, &str, &str); 4] = [
     (Calendar, "x-office-calendar-symbolic", "Calendar"),
     (Contacts, "x-office-address-book-symbolic", "Contacts"),
+    (Tasks, "checkbox-checked-symbolic", "Tasks"),
     (Files, "mail-attachment-symbolic", "Attachments"),
 ];
+
+// The theme's suggested-action button can change its border and padding.
+// Reserve the outline both when selected and when idle.
+pub(super) const CSS: &str = r#"
+button.sidebar-switch {
+    min-width: 18px;
+    min-height: 18px;
+    padding: 6px 8px;
+    border: 1px solid transparent;
+}
+button.sidebar-switch.sidebar-active {
+    background-color: alpha(@theme_selected_bg_color, 0.14);
+    border-color: @theme_selected_bg_color;
+}
+button.sidebar-switch.sidebar-tasks image { color: #9366db; }
+button.sidebar-card { min-width: 16px; min-height: 16px; padding: 4px; }
+"#;
 
 pub(super) struct Sidebar {
     panel: gtk::Box,
@@ -76,26 +95,38 @@ impl Sidebar {
         area.add_overlay(&panel);
         area.set_clip_overlay(&panel, true);
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        top.set_margin_top(4);
+        top.set_margin_end(4);
         let title = gtk::Label::builder()
             .xalign(0.)
             .hexpand(true)
             .margin_start(10)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["heading"])
             .build();
         top.append(&title);
         let mut buttons = vec![];
         let mut tabs = vec![];
         for (tab, name, label) in TABS {
-            if tab != Files {
+            let switch = || {
                 let b = icon(name, label);
+                b.add_css_class("sidebar-switch");
+                if tab == Tasks {
+                    b.add_css_class("sidebar-tasks");
+                }
+                b
+            };
+            if tab != Files {
+                let b = switch();
                 toolbar.append(&b);
                 buttons.push(b);
             }
-            let b = icon(name, label);
+            let b = switch();
             top.append(&b);
             tabs.push(b);
         }
         let close = icon("window-close-symbolic", "Close sidebar (Esc)");
+        close.add_css_class("sidebar-switch");
         top.append(&close);
         panel.append(&top);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 5);
@@ -173,9 +204,7 @@ impl Sidebar {
         self.panel.set_visible(false);
         for b in self.buttons.iter().chain(&self.tabs) {
             b.update_state(&[gtk::accessible::State::Expanded(Some(false))]);
-        }
-        for b in &self.buttons {
-            b.remove_css_class("suggested-action");
+            b.remove_css_class("sidebar-active");
         }
         self.clear();
         if let Some(w) = self.previous.upgrade() {
@@ -234,11 +263,15 @@ impl Gui {
         clicked(&s.open, self, |g| match g.sidebar.active.get() {
             Some(Calendar) => g.calendar_window().sidebar_date(g.sidebar.date(), false),
             Some(Contacts) => g.address_book().find_person(&g.sidebar.search.text()),
+            Some(Tasks) => g
+                .tasks_window()
+                .open_sidebar_search(&g.sidebar.search.text()),
             _ => {}
         });
         clicked(&s.add, self, |g| match g.sidebar.active.get() {
             Some(Calendar) => g.calendar_window().sidebar_date(g.sidebar.date(), true),
             Some(Contacts) => g.address_book().new_person(),
+            Some(Tasks) => g.tasks_window().capture(false, None, None),
             _ => {}
         });
         let w = self.weak.clone();
@@ -301,9 +334,9 @@ impl Gui {
             for b in s.buttons.get(i).into_iter().chain([&s.tabs[i]]) {
                 b.update_state(&[gtk::accessible::State::Expanded(Some(kind == tab))]);
                 if kind == tab {
-                    b.add_css_class("suggested-action");
+                    b.add_css_class("sidebar-active");
                 } else {
-                    b.remove_css_class("suggested-action");
+                    b.remove_css_class("sidebar-active");
                 }
             }
         }
@@ -311,15 +344,18 @@ impl Gui {
         s.month.set_visible(calendar);
         s.today.set_visible(calendar);
         s.calendars.set_visible(calendar);
-        s.add
-            .set_label(if calendar { "New Event" } else { "New Contact" });
+        s.add.set_label(match tab {
+            Calendar => "New Event",
+            Tasks => "New Task",
+            Contacts | Files => "New Contact",
+        });
         s.add.set_visible(tab != Files);
         s.open.set_visible(tab != Files);
         s.search.set_visible(tab != Files);
-        s.search.set_placeholder_text(Some(if calendar {
-            "Search upcoming events"
-        } else {
-            "Search all contacts"
+        s.search.set_placeholder_text(Some(match tab {
+            Calendar => "Search upcoming events",
+            Tasks => "Search open tasks",
+            Contacts | Files => "Search all contacts",
         }));
         let em = s
             .panel
@@ -356,7 +392,7 @@ impl Gui {
             let date = s.date();
             let query = s.search.text().trim().to_lowercase();
             let filter = s.filter();
-            let rows = if tab == Calendar || !query.is_empty() {
+            let rows = if matches!(tab, Calendar | Tasks) || !query.is_empty() {
                 vec![]
             } else {
                 g.list
@@ -376,6 +412,18 @@ impl Gui {
                     match tab {
                         Calendar => agenda(&db, &cfg, date, filter, &query),
                         Contacts => people(&db, &cfg, &rows, &query),
+                        Tasks => Ok(Data {
+                            items: crate::tasks::sidebar_tasks(&db, &cfg, &query)?
+                                .into_iter()
+                                .map(Entry::Task)
+                                .collect(),
+                            empty: if query.is_empty() {
+                                "No open tasks."
+                            } else {
+                                "No matching open tasks."
+                            },
+                            ..Default::default()
+                        }),
                         Files => files(
                             &db,
                             rows,
@@ -409,7 +457,8 @@ struct Data {
 }
 enum Entry {
     Event(Box<cal::Occurrence>),
-    Person(String, String),
+    Person(String, String, Option<i64>),
+    Task(crate::tasks::SidebarTask),
     Message(Box<Row>, Vec<String>),
 }
 
@@ -455,7 +504,7 @@ fn people(db: &Store, cfg: &Config, rows: &[Row], query: &str) -> anyhow::Result
         for row in rows.iter().rev() {
             let mut add = |name: String, email: String| {
                 if !email.is_empty() && seen.insert(email.to_lowercase()) {
-                    data.items.push(Entry::Person(name, email));
+                    data.items.push(Entry::Person(name, email, None));
                 }
             };
             if let Some(email) = db.sender_addr(row.id)? {
@@ -477,11 +526,11 @@ fn people(db: &Store, cfg: &Config, rows: &[Row], query: &str) -> anyhow::Result
                     .or_else(|| emails.first())
                     .map(|(_, a)| a.clone())
                     .unwrap_or_default();
-                data.items.push(Entry::Person(name, email));
+                data.items.push(Entry::Person(name, email, Some(e.id)));
             }
         }
         data.items.sort_by_cached_key(|item| match item {
-            Entry::Person(n, _) => n.to_lowercase(),
+            Entry::Person(n, _, _) => n.to_lowercase(),
             _ => String::new(),
         });
     }
@@ -601,7 +650,12 @@ impl Gui {
                     g.calendar_window().show_saved_event(&event)
                 });
             }
-            Entry::Person(name, email) => {
+            Entry::Task(task) => {
+                title.set_text(&thurn_core::visible_text(&task.title));
+                lines.append(&note(&thurn_core::visible_text(&task.detail)));
+                clicked(&b, self, move |g| g.tasks_window().reveal(&task.id));
+            }
+            Entry::Person(name, email, card) => {
                 title.set_text(&thurn_core::visible_text(if name.is_empty() {
                     &email
                 } else {
@@ -610,10 +664,42 @@ impl Gui {
                 if !email.is_empty() && email != name && !name.is_empty() {
                     lines.append(&note(&thurn_core::visible_text(&email)));
                 }
-                clicked(&b, self, move |g| {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                b.set_hexpand(true);
+                let address = thurn_core::compose::parse_addrs(&email);
+                if let [addr] = address.as_slice()
+                    && addr.email.eq_ignore_ascii_case(email.trim())
+                {
+                    let mut to = addr.clone();
+                    if !name.is_empty() && !name.eq_ignore_ascii_case(&email) {
+                        to.name = Some(thurn_core::terminal_text(&name, false).into_owned());
+                    }
+                    b.set_tooltip_text(Some(&format!(
+                        "Write to {}",
+                        thurn_core::visible_text(&email)
+                    )));
+                    clicked(&b, self, move |g| g.compose_to(vec![to.clone()]));
+                } else {
+                    b.set_sensitive(false);
+                    lines.append(&note("No email address"));
+                }
+                let open = icon("window-new-symbolic", "Open contact card");
+                open.add_css_class("sidebar-card");
+                open.set_valign(gtk::Align::Center);
+                open.set_margin_end(6);
+                open.update_property(&[gtk::accessible::Property::Label(&format!(
+                    "Open contact card for {}",
+                    title.text()
+                ))]);
+                clicked(&open, self, move |g| {
+                    let account = g.list.selected().and_then(|r| g.account_of(r.folder_id));
                     g.address_book()
-                        .find_person(if email.is_empty() { &name } else { &email })
+                        .open_sidebar_contact(card, &name, &email, account);
                 });
+                row.append(&b);
+                row.append(&open);
+                target.append(&row);
+                return;
             }
             Entry::Message(row, files) => {
                 title.set_text(&thurn_core::visible_text(&row.subject));
@@ -676,6 +762,32 @@ fn sidebar_keeps_mail_layout_and_selection() -> anyhow::Result<()> {
         &book,
         vec![thurn_dav::vcard::Card::new("one", "Georgia")],
     )?;
+    let acct = g.cfg().pim_account(thurn_core::config::LOCAL_PIM)?;
+    thurn_core::send::block_on(cal::create_collection(
+        &acct,
+        &g.paths,
+        cal::CollectionKind::Tasks,
+        None,
+        "Work",
+        "",
+    ))?;
+    let list = cal::calendars(&db)?
+        .into_iter()
+        .find(|c| c.has_tasks())
+        .unwrap()
+        .task_list_id();
+    cal::save_tasks(
+        &g.paths,
+        &g.cfg(),
+        &[cal::TaskAction::Create(
+            list,
+            cal::TaskEdit {
+                title: Some("Review quote".into()),
+                ..Default::default()
+            },
+            cal::Workflow::default(),
+        )],
+    )?;
     let raw = b"From: Steve <steve@example.org>\r\nTo: Bob <bob@example.org>\r\nSubject: Example\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHi\r\n--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=report.pdf\r\n\r\nPDF\r\n--x--\r\n";
     db.insert_headers(
         first,
@@ -702,8 +814,20 @@ fn sidebar_keeps_mail_layout_and_selection() -> anyhow::Result<()> {
     let split = g.folders_paned.position();
     let s = &g.sidebar;
     assert!(!s.panel.get_visible());
+    let positions = |buttons: &[gtk::Button]| {
+        buttons
+            .iter()
+            .map(|b| {
+                let rect = b.child().unwrap().compute_bounds(&g.window).unwrap();
+                (rect.x(), rect.y(), rect.width(), rect.height())
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = positions(&s.buttons);
     s.buttons[0].emit_clicked();
     wait(|| s.panel.is_mapped() && s.results.first_child().is_some());
+    assert_eq!(positions(&s.buttons), original);
+    let top = positions(&s.tabs);
     assert_eq!(s.title.text(), "Calendar");
     assert!(s.results.first_child().unwrap().is::<gtk::Button>());
     let second = s.ids.borrow().iter().position(|id| *id == empty).unwrap();
@@ -722,27 +846,74 @@ fn sidebar_keeps_mail_layout_and_selection() -> anyhow::Result<()> {
     });
     assert_eq!(g.list.view.width(), width);
     s.buttons[1].emit_clicked();
+    wait(|| s.results.first_child().is_some_and(|b| b.is::<gtk::Box>()));
+    assert_eq!(positions(&s.buttons), original);
+    assert_eq!(positions(&s.tabs), top);
+    assert_eq!(s.title.text(), "Contacts");
+    let person = s.results.first_child().unwrap();
+    assert!(person.next_sibling().is_some());
+    let write = person.first_child().and_downcast::<gtk::Button>().unwrap();
+    write.emit_clicked();
+    wait(|| !g.send_queue.composers.borrow().is_empty());
+    let compose = g.send_queue.composers.borrow()[0].clone();
+    assert!(
+        crate::local_pim_test::find(compose.window().upcast_ref(), &|e: &gtk::Entry| e
+            .text()
+            .contains("steve@example.org"))
+        .is_some()
+    );
+    assert!(g.windows.address_book.borrow().is_none());
+    compose.close();
+    g.list.selection.unselect_all();
+    s.search.set_text("Georgia");
+    wait(|| {
+        crate::local_pim_test::find(s.results.upcast_ref(), &|l: &gtk::Label| {
+            l.text() == "Georgia"
+        })
+        .is_some()
+    });
+    let person = s.results.first_child().unwrap();
+    assert!(!person.first_child().unwrap().is_sensitive());
+    let open = person.last_child().and_downcast::<gtk::Button>().unwrap();
+    open.emit_clicked();
+    let book = g.windows.address_book.borrow().clone().unwrap();
+    wait(|| {
+        crate::local_pim_test::find(book.window.upcast_ref(), &|l: &gtk::Label| {
+            l.text().starts_with("Georgia\n")
+        })
+        .is_some()
+    });
+    book.window.close();
+    g.list.go_to(id);
+    wait(|| g.list.preview_selection().is_some_and(|r| r.id == id));
+    s.buttons[2].emit_clicked();
     wait(|| {
         s.results
             .first_child()
             .is_some_and(|b| b.is::<gtk::Button>())
     });
-    assert_eq!(s.title.text(), "Contacts");
-    assert!(s.results.first_child().unwrap().next_sibling().is_some());
-    g.list.selection.unselect_all();
-    s.search.set_text("Georgia");
-    wait(|| {
-        s.results
-            .first_child()
-            .and_downcast::<gtk::Button>()
-            .and_then(|b| b.child())
-            .and_then(|b| b.first_child())
-            .and_downcast::<gtk::Label>()
-            .is_some_and(|l| l.text() == "Georgia")
-    });
-    g.list.go_to(id);
-    wait(|| g.list.preview_selection().is_some_and(|r| r.id == id));
-    s.tabs[2].emit_clicked();
+    assert_eq!(positions(&s.buttons), original);
+    assert_eq!(positions(&s.tabs), top);
+    assert_eq!(s.title.text(), "Tasks");
+    assert!(
+        crate::local_pim_test::find(s.results.upcast_ref(), &|l: &gtk::Label| l.text()
+            == "Review quote")
+        .is_some()
+    );
+    assert!(g.windows.tasks.borrow().is_none());
+    s.results
+        .first_child()
+        .and_downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    let tasks = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .find(|w| w.title().as_deref() == Some("Tasks — Thurn"))
+        .unwrap();
+    wait(|| tasks.is_mapped());
+    tasks.close();
+    s.tabs[3].emit_clicked();
     wait(|| {
         s.results
             .first_child()

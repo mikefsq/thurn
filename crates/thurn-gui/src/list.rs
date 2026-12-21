@@ -6,7 +6,8 @@ pub use item::*;
 mod prepared;
 pub(crate) use prepared::*;
 mod build;
-use build::*;
+mod input;
+use input::{CellTargets, register as with_context};
 mod flat;
 mod selection;
 mod snippets;
@@ -36,6 +37,8 @@ pub type DragFn = Rc<RefCell<Option<Rc<dyn Fn(u32) -> Option<gtk::gdk::ContentPr
 type SentFolders = Rc<RefCell<HashSet<i64>>>;
 
 pub struct MessageList {
+    #[cfg(test)]
+    cell_targets: CellTargets,
     snippets: Rc<snippets::Snippets>,
     multiline: [gtk::ColumnViewColumn; 3],
     pub view: gtk::ColumnView,

@@ -7,6 +7,7 @@ impl CalendarWin {
         }
         #[cfg(target_os = "linux")]
         if let Some(g) = self.gui() { crate::calendar_bus::changed(&g); }
+        if let Some(g) = self.gui() { g.refresh_tasks(); }
         if visible { self.hidden.borrow_mut().remove(&id); }
         else { self.hidden.borrow_mut().insert(id); }
     }

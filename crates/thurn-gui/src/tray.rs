@@ -284,6 +284,7 @@ impl Tray {
         add(4, 0, "", Target::Separator);
         add(5, 0, "New Message…", Target::Action(Action::Compose));
         add(6, 0, "New Event…", Target::Action(Action::Event));
+        add(31, 0, "New Task…", Target::Action(Action::NewTask));
         add(7, 0, "New Contact…", Target::Action(Action::Contact));
         let windows: Vec<_> = app
             .windows()
@@ -349,7 +350,7 @@ impl Tray {
                                 w.present();
                             }
                         }
-                        Target::Event(e) => g.calendar_window().show_tray_event(&e),
+                        Target::Event(e) => g.calendar_window().show_occurrence(e.calendar, &e.uid, e.start),
                         _ => {}
                     }
                 });

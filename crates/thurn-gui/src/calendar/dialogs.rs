@@ -405,7 +405,7 @@ impl CalendarWin {
         self.calendar_dialog(false, cal::CollectionKind::Events);
     }
 
-    pub(super) fn calendar_dialog(self: &Rc<Self>, local: bool, kind: cal::CollectionKind) {
+    pub(crate) fn calendar_dialog(self: &Rc<Self>, local: bool, kind: cal::CollectionKind) {
         let Some(g) = self.gui() else { return };
         let cfg = g.cfg();
         let task = kind == cal::CollectionKind::Tasks;

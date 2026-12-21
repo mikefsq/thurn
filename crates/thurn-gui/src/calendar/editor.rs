@@ -89,7 +89,7 @@ fn event_zone(dd: &gtk::DropDown) -> Tz {
 }
 
 /// A time field: type a time, or pick one (every 15 minutes) from its menu.
-pub(super) fn time_field(t: Time) -> gtk::Entry {
+pub(crate) fn time_field(t: Time) -> gtk::Entry {
     let e = gtk::Entry::builder().text(t.strftime(hm()).to_string()).width_chars(8).max_width_chars(8).build();
     e.set_icon_from_icon_name(gtk::EntryIconPosition::Secondary, Some("pan-down-symbolic"));
     e.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Select a time"));
@@ -142,7 +142,7 @@ pub(super) fn time_field(t: Time) -> gtk::Entry {
 
 /// Anchor the popover to a plain container so clicks inside it cannot reactivate a button or
 /// focus a field.
-pub(super) fn anchor(at: &gtk::Widget, rect: gtk::gdk::Rectangle) -> (gtk::Widget, gtk::gdk::Rectangle) {
+pub(crate) fn anchor(at: &gtk::Widget, rect: gtk::gdk::Rectangle) -> (gtk::Widget, gtk::gdk::Rectangle) {
     let (mut at, mut rect) = (at.clone(), rect);
     while (at.is::<gtk::Button>() || at.is::<gtk::Entry>() || at.is::<gtk::Text>() || at.is::<gtk::MenuButton>())
         && let Some(p) = at.parent()

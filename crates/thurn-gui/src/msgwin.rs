@@ -230,7 +230,7 @@ impl MessageWindow {
                     return;
                 }
                 match name.as_str() {
-                    "task-from-message" => g.task_from_message(&row),
+                    "task-from-message" => g.capture_message(&row, Some(&w.pane())),
                     "reply" | "reply-all" | "reply-list" | "forward" => g.compose_for_row(&name, Some(row), &w.pane()),
                     "flag-color" | "set-priority" => {
                         if let Some(mark) = crate::marks::parse(&name, arg)

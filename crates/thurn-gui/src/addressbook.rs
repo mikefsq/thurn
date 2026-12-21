@@ -154,7 +154,7 @@ fn text_area(rows: i32) -> (gtk::TextView, gtk::ScrolledWindow) {
 
 enum SidebarRequest {
     New(bool, String, String, Option<String>),
-    Find(String),
+    Find(String, Option<i64>),
     Sender(String, String, Option<String>),
 }
 
@@ -601,7 +601,14 @@ impl AddressBook {
     // Restore the old selection before prompting. A save or a sync can
     // reorder both lists, so remember destinations by identity, never index.
     pub(crate) fn find_person(self: &Rc<Self>, query: &str) {
-        self.sidebar_action(SidebarRequest::Find(query.to_owned()));
+        self.sidebar_action(SidebarRequest::Find(query.to_owned(), None));
+    }
+
+    pub(crate) fn open_sidebar_contact(self: &Rc<Self>, card: Option<i64>, name: &str, email: &str, account: Option<String>) {
+        self.sidebar_action(match card {
+            Some(id) => SidebarRequest::Find(if email.is_empty() { name } else { email }.to_owned(), Some(id)),
+            None => SidebarRequest::Sender(name.to_owned(), email.to_owned(), account),
+        });
     }
 
     pub(crate) fn new_person(self: &Rc<Self>) {
@@ -613,16 +620,19 @@ impl AddressBook {
             self.sidebar_request.replace(Some(request));
             return;
         }
-        let query = match request {
+        let (query, card) = match request {
             SidebarRequest::New(group, name, email, account) => return self.new_card(group, &name, &email, account.as_deref()),
-            SidebarRequest::Find(query) => query,
+            SidebarRequest::Find(query, card) => (query, card),
             SidebarRequest::Sender(name, email, account) => return self.open_sender(name, email, account),
         };
         self.leave_form(move |me| {
             me.select_book(&Pick::All);
             me.search.set_text(&query);
             me.fill_people();
-            if !query.is_empty() && me.people.visible.n_items() == 1 {
+            if let Some(id) = card {
+                me.select_people(&[(id, String::new())]);
+                me.selection_changed();
+            } else if !query.is_empty() && me.people.visible.n_items() == 1 {
                 me.people.selection.select_item(0, true);
             }
         });

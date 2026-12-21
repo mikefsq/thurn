@@ -205,22 +205,21 @@ impl CalendarWin {
         cal::midnight(self.tz.get(), d)
     }
 
-    /// Read current subscriptions because Settings can change while the calendar is open.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn show_tray_event(self: &Rc<Self>, link: &crate::tray::EventLink) {
+    /// Resolve the current occurrence again in case it changed since the view was drawn.
+    pub(crate) fn show_occurrence(self: &Rc<Self>, id: i64, uid: &str, instant: Timestamp) {
         let Some(g) = self.gui() else { return };
-        // Resolve the current occurrence again in case it changed while the menu was open.
-        let start = self.tz.get().display(link.start);
-        let end = self.tz.get().display(link.start + SignedDuration::from_secs(1));
-        let event = self.calendar(link.calendar).and_then(|calendar| {
-            let objects = cal::lookup(&g.store, &[calendar], cal::Lookup::Uid(&link.uid)).ok()?;
+        let start = self.tz.get().display(instant);
+        let end = self.tz.get().display(instant + SignedDuration::from_secs(1));
+        let event = self.calendar(id).and_then(|calendar| {
+            let objects = cal::lookup(&g.store, &[calendar], cal::Lookup::Uid(uid)).ok()?;
             cal::occurrences(&objects, start, end).into_iter()
-                .find(|o| o.uid == link.uid && o.start.instant == link.start)
+                .find(|o| o.uid == uid && o.start.instant == instant)
         });
         if let Some(event) = event {
             self.show_saved_event(&event);
         } else {
             self.status.set_text("This event has moved or is no longer available.");
+            #[cfg(target_os = "linux")]
             g.tray.refresh_events(&g);
         }
     }

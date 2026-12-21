@@ -119,7 +119,14 @@ impl Gui {
         let open_tasks = gtk::Button::with_label("Open Tasks…");
         let weak = Rc::downgrade(self);
         open_tasks.connect_clicked(move |_| if let Some(g) = weak.upgrade() { g.tasks_window(); });
-        tasks.append(&open_tasks);
+        let capture = gtk::Button::with_label("New Task…");
+        let weak = Rc::downgrade(self);
+        capture.connect_clicked(move |_| if let Some(g) = weak.upgrade() { g.tasks_window().capture(false,None,None); });
+        let task_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        task_buttons.set_homogeneous(true);
+        task_buttons.append(&capture);
+        task_buttons.append(&open_tasks);
+        tasks.append(&task_buttons);
         tasks.append(&manage_tasks);
         tasks.set_visible(false);
         let middle = gtk::Box::new(gtk::Orientation::Horizontal, 0);

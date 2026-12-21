@@ -137,12 +137,10 @@ columnview.messages.multiline row cell { padding: 5px 4px; }
 /* Extend only the account stripe through the cell padding to the row separator. */
 columnview.messages .account-stripe { margin: -2px 0; min-height: 4px; }
 columnview.messages.multiline .account-stripe { margin: -5px 0; min-height: 10px; }
-columnview.messages button.message-flag {
+columnview.messages button.message-glyph {
     min-height: 0; min-width: 0; padding: 0; margin: 0; border: none; box-shadow: none;
     background: transparent;
 }
-columnview.messages button.message-flag > label { font-size: 17px; }
-columnview.messages row:selected button.message-flag.marked > label { text-shadow: 0 0 2px white; }
 columnview.messages .flag-title > box > label { font-size: 19px; font-weight: normal; }
 columnview.messages button.message-flag:not(.marked) { opacity: 0; }
 columnview.messages button.message-flag:not(.marked):hover,

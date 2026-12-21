@@ -8,11 +8,13 @@ use std::collections::{HashMap, HashSet};
 #[serde(default)]
 pub struct Workflow {
     pub inbox: bool,
+    pub flagged: bool,
     pub project: bool,
     pub sequential: bool,
     pub paused: bool,
     pub review_days: u16,
     pub review: Option<String>,
+    pub last_review: Option<String>,
     pub planned: Option<String>,
     pub source: Option<MailSource>,
     /// A local template advances only when explicitly completed in Thurn.
@@ -121,8 +123,50 @@ pub fn task_items(s: &Store, lists: &[Calendar]) -> Result<Vec<TaskItem>> {
         .collect()
 }
 
+/// Indices refer to the same outline snapshot as TaskContext::parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskBlock {
+    Paused(usize),
+    Deferred(usize),
+    Predecessor(usize),
+}
+
+/// Display values and their sources. Never copy them into a TaskEdit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TaskDates {
+    pub plan: Option<(Date, usize)>,
+    pub deadline: Option<(CalendarTime, usize)>,
+}
+
+impl TaskDates {
+    pub fn planned(self) -> Option<Date> {
+        self.plan.map(|(d, _)| d)
+    }
+    pub fn due(self) -> Option<CalendarTime> {
+        self.deadline.map(|(d, _)| d)
+    }
+    pub fn for_child(self, rows: &[TaskItem], i: usize) -> Self {
+        let r = &rows[i];
+        // Date-only deadlines allow the entire day.
+        let key = |(d, j): (CalendarTime, usize)| (d.date(), !rows[j].task.due_has_time(), d.instant);
+        let own = r.task.due().map(|d| (d, i));
+        let deadline = match (own, self.deadline) {
+            (Some(a), Some(b)) if key(a) <= key(b) => own,
+            _ => self.deadline.or(own),
+        };
+        Self {
+            plan: r.planned().map(|d| (d, i)).or(self.plan),
+            deadline,
+        }
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct TaskContext {
+    pub dates: TaskDates,
+    pub flag_from: Option<usize>,
+    pub blocker: Option<TaskBlock>,
+    pub first_available: bool,
     pub parent: Option<usize>,
     pub end: usize,
     pub available: bool,
@@ -151,13 +195,28 @@ pub fn task_context(rows: &[TaskItem], now: Timestamp) -> Vec<TaskContext> {
             context[p].completed += context[i].completed + usize::from(rows[i].finished());
         }
     }
-    let mut blocked = HashSet::new();
-    let mut next = vec![true; rows.len()];
+    let mut predecessor = vec![None; rows.len()];
+    let mut project = vec![None; rows.len()];
+    let mut started_projects = HashSet::new();
     for (i, row) in rows.iter().enumerate() {
-        if let Some(p) = context[i].parent {
-            next[i] = next[p] && !blocked.contains(&p);
+        let parent = context[i].parent;
+        context[i].dates = parent.map(|p| context[p].dates).unwrap_or_default().for_child(rows, i);
+        context[i].flag_from = row
+            .workflow
+            .flagged
+            .then_some(i)
+            .or_else(|| parent.and_then(|p| context[p].flag_from));
+        project[i] = if row.workflow.project {
+            Some(i)
+        } else {
+            parent.and_then(|p| project[p])
+        };
+        if let Some(p) = parent {
+            context[i].blocker = context[p]
+                .blocker
+                .or_else(|| predecessor[p].map(TaskBlock::Predecessor));
             if rows[p].workflow.sequential && (!row.finished() || context[i].completed < context[i].end - i - 1) {
-                blocked.insert(p);
+                predecessor[p].get_or_insert(i);
             }
         }
         let started = match &row.task.start {
@@ -170,8 +229,16 @@ pub fn task_context(rows: &[TaskItem], now: Timestamp) -> Vec<TaskContext> {
                     .is_some_and(|z| z.timestamp() <= now)
             }
         };
-        next[i] &= started && !row.workflow.paused;
-        context[i].available = next[i] && !row.finished() && !row.workflow.project;
+        let ctx = &mut context[i];
+        ctx.blocker = ctx.blocker.or(if row.workflow.paused {
+            Some(TaskBlock::Paused(i))
+        } else if !started {
+            Some(TaskBlock::Deferred(i))
+        } else {
+            None
+        });
+        ctx.available = ctx.blocker.is_none() && !row.finished() && !row.workflow.project;
+        ctx.first_available = ctx.available && project[i].is_none_or(|p| started_projects.insert(p));
     }
     context
 }
@@ -284,9 +351,94 @@ impl TaskReceipt {
 /// Re-read rights and revisions under one writer lock. Remote writes go through
 /// the existing queue and are delivered by normal calendar synchronization.
 pub fn save_tasks(paths: &Paths, cfg: &Config, actions: &[TaskAction]) -> Result<TaskReceipt> {
+    save_tasks_in_project(paths, cfg, actions, None)
+}
+
+/// Create the destination and file the selection under one writer lock. A
+/// rejected edit must not leave an empty project or an extra undo entry.
+pub fn save_tasks_in_project(
+    paths: &Paths,
+    cfg: &Config,
+    actions: &[TaskAction],
+    project: Option<&str>,
+) -> Result<TaskReceipt> {
+    save_task_batch(paths, cfg, actions, project, None)
+}
+
+/// A drop can depend on a destination that isn't itself being edited.
+/// Check that snapshot under the same writer lock as the branch changes.
+pub fn save_task_batch(
+    paths: &Paths,
+    cfg: &Config,
+    actions: &[TaskAction],
+    project: Option<&str>,
+    destination: Option<&TaskItem>,
+) -> Result<TaskReceipt> {
     local_pim::write(paths, |s| {
         let lists = visible_calendars(s, cfg)?;
+        if let Some(target) = destination {
+            let t = &target.task;
+            let c = lists
+                .iter()
+                .find(|c| c.task_list_id() == t.binding.list)
+                .context("Drop destination unavailable")?;
+            ensure!(
+                c.tasks_visible(s)? && Workflow::read(s, c, t)? == target.workflow,
+                "Destination changed. Refresh and try again."
+            );
+            checked_root(c, &s.editable_task(c, t)?, t, TaskChange::SetDone(t.done))?;
+        }
         let mut receipt = TaskReceipt::default();
+        let mut filed;
+        let actions = if let Some(name) = project {
+            let list = match actions.first() {
+                Some(TaskAction::Create(list, ..)) => *list,
+                Some(TaskAction::Edit(r, ..)) => r.task.binding.list,
+                _ => anyhow::bail!("Select tasks to file"),
+            };
+            let c = lists
+                .iter()
+                .find(|c| c.task_list_id() == list && c.has_tasks())
+                .context("List unavailable")?;
+            ensure!(
+                c.tasks_visible(s)? && c.can_create_task(),
+                "Choose a writable task list"
+            );
+            c.task_writer(&cfg.pim_account(&c.account)?)?;
+            ensure!(!name.trim().is_empty(), "Enter a project name");
+            let (uid, root) = new_task_resource(
+                s,
+                c,
+                &TaskEdit {
+                    title: Some(name.trim().into()),
+                    ..Default::default()
+                },
+            )?;
+            let parent = TaskBinding::from_component(list, "", &root.children[0]);
+            receipt.workflow(
+                s,
+                c,
+                &parent.id.to_string(),
+                &Workflow {
+                    project: true,
+                    ..Default::default()
+                },
+            )?;
+            receipt.write(s, c, &uid, None, Some(&root))?;
+            filed = actions.to_vec();
+            for action in &mut filed {
+                let (edit, flow) = match action {
+                    TaskAction::Create(id, edit, flow) if *id == list => (edit, flow),
+                    TaskAction::Edit(r, edit, flow) if r.task.binding.list == list => (edit, flow),
+                    _ => anyhow::bail!("Choose tasks from one list"),
+                };
+                edit.parent = Some(Some(parent.clone()));
+                flow.inbox = false;
+            }
+            filed.as_slice()
+        } else {
+            actions
+        };
         let mut touched = HashSet::new();
         // A new child may have arrived since the deletion dialog opened.
         // Never orphan it or silently widen the scope of a confirmed delete.
@@ -656,11 +808,36 @@ mod tests {
         let context = task_context(&initial, Timestamp::now());
         let mut deferred = initial.clone();
         deferred[1].task.start = Some(TaskDate::Day(jiff::Zoned::now().date().checked_add(1.day())?));
-        assert!(task_context(&deferred, Timestamp::now()).iter().all(|c| !c.available));
+        let blocked = task_context(&deferred, Timestamp::now());
+        assert!(blocked.iter().all(|c| !c.available));
+        assert_eq!(blocked[1].blocker, Some(TaskBlock::Deferred(1)));
+        assert_eq!(blocked[2].blocker, Some(TaskBlock::Predecessor(1)));
+        deferred.swap(1, 2);
+        let reordered = task_context(&deferred, Timestamp::now());
+        assert!(reordered[1].first_available && reordered[1].blocker.is_none());
+        assert_eq!(reordered[2].blocker, Some(TaskBlock::Predecessor(1)));
         assert!(context[1].available && !context[2].available);
         let mut paused = initial.clone();
         paused[0].workflow.paused = true;
-        assert!(task_context(&paused, Timestamp::now()).iter().all(|c| !c.available));
+        paused[0].workflow.flagged = true;
+        paused[0].task.deadline = Some(TaskDate::Day(day));
+        paused[1].workflow.planned = Some(day.checked_add(1.day())?.to_string());
+        paused[1].task.deadline = Some(TaskDate::Day(day.checked_add(1.day())?));
+        let contexts = task_context(&paused, Timestamp::now());
+        assert!(
+            contexts
+                .iter()
+                .all(|c| !c.available && c.blocker == Some(TaskBlock::Paused(0)))
+        );
+        assert_eq!(contexts[1].flag_from, Some(0));
+        assert_eq!(contexts[1].dates.plan, Some((day.checked_add(1.day())?, 1)));
+        assert_eq!(contexts[2].dates.plan, Some((day, 0)));
+        assert_eq!(contexts[1].dates.deadline.unwrap().1, 0);
+        assert!(paused[2].task.deadline.is_none() && !paused[2].workflow.flagged);
+        paused[0].workflow.paused = false;
+        paused[0].workflow.sequential = false;
+        let parallel = task_context(&paused, Timestamp::now());
+        assert!(parallel[1].first_available && parallel[2].available && !parallel[2].first_available);
         assert!(
             save_tasks(
                 &p,
@@ -748,6 +925,49 @@ url = "https://dav.example/"
         assert!(err.contains("cannot edit"), "{err}");
         assert!(s.task_operations(None)?.is_empty());
         assert!(task_items(&s, &lists)?.iter().all(|r| !r.task.done));
+        Ok(())
+    }
+
+    #[test]
+    fn file_in_new_project_is_atomic_and_undoable_offline() -> Result<()> {
+        let (_dir, p, _, s, local) = setup()?;
+        let cfg = dav_config()?;
+        let id = s.upsert_calendar("work", "https://dav.example/tasks/", "Work", "", false, false)?;
+        s.set_calendar_components(id, "VTODO")?;
+        for c in visible_calendars(&s, &cfg)?
+            .into_iter()
+            .filter(|c| c.id == local[0].id || c.id == id)
+        {
+            let create = TaskAction::Create(
+                c.task_list_id(),
+                TaskEdit {
+                    title: Some("Call Alex".into()),
+                    ..Default::default()
+                },
+                Workflow {
+                    inbox: true,
+                    ..Default::default()
+                },
+            );
+            let rows = || task_items(&s, std::slice::from_ref(&c));
+            let capture = save_tasks(&p, &cfg, &[create])?;
+            let row = rows()?.pop().unwrap();
+            let action = TaskAction::Edit(Box::new(row.clone()), TaskEdit::default(), row.workflow.clone());
+            let receipt = save_tasks_in_project(&p, &cfg, std::slice::from_ref(&action), Some("Renewal"))?;
+            let filed = rows()?;
+            assert_eq!(filed.len(), 2);
+            assert!(filed[0].workflow.project);
+            assert_eq!(filed[1].task.parent.as_ref(), Some(&filed[0].task.binding.uid));
+            assert!(!filed[1].workflow.inbox);
+            assert!(save_tasks_in_project(&p, &cfg, &[action], Some("Stale")).is_err());
+            assert_eq!(rows()?.len(), 2);
+            receipt.undo(&p, &cfg)?;
+            assert_eq!(rows()?.len(), 1);
+            assert!(rows()?[0].workflow.inbox);
+            capture.undo(&p, &cfg)?;
+            assert!(rows()?.is_empty());
+            assert!(s.task_operations(None)?.is_empty());
+        }
         Ok(())
     }
 

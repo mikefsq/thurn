@@ -38,7 +38,7 @@ fn load_style(provider: &gtk::CssProvider) {
         ".folders .count:dir(ltr), columnview.messages:dir(ltr) { margin-right: 16px; }
          .folders .count:dir(rtl), columnview.messages:dir(rtl) { margin-left: 16px; }"
     } else { "" };
-    provider.load_from_string(&format!("{CSS}{breeze_scrollbars}{overlay_space}{}", folders::ROLE_CSS));
+    provider.load_from_string(&format!("{CSS}{TASK_CSS}{breeze_scrollbars}{overlay_space}{}{}", folders::ROLE_CSS, sidebar::CSS));
 }
 
 impl Gui {
@@ -186,3 +186,20 @@ pub(super) fn theme_css(widget: &impl IsA<gtk::Widget>, bg: gtk::gdk::RGBA) -> S
     let size = font.as_ref().map(|f| f.size() / gtk::pango::SCALE).filter(|s| *s > 0).unwrap_or(10);
     format!("html,body{{background:{bg}}}body{{color:{fg};font-family:\"{family}\",sans-serif;font-size:{size}pt}}a{{color:{link}}}blockquote{{border-color:{link}}}")
 }
+
+const TASK_CSS: &str = r#"
+.task-outline > row { padding: 0; }
+.task-insertion { background-color: currentColor; min-height: 3px; }
+.task-destination { outline: 2px solid currentColor; outline-offset: -2px; background-color: alpha(currentColor, 0.14); }
+.project-progress progressbar.horizontal trough { min-width: 54px; }
+.task-outline progressbar { min-width: 54px; }
+.task-outline row:not(:selected) .error { color: #d54a42; }
+.task-complete check { border-radius: 50%; }
+button.task-control { padding: 2px 4px; min-width: 14px; min-height: 16px; }
+button.task-day { padding: 1px; min-width: 19px; min-height: 21px; border-radius: 5px; }
+button.task-today { font-weight: bold; outline: 1px solid currentColor; outline-offset: -2px; }
+button.task-marked { box-shadow: inset 0 -2px alpha(currentColor, 0.65); }
+button.task-day:drop(active) { outline: 2px solid currentColor; outline-offset: -2px; }
+button.task-tag { padding: 0 5px; min-height: 16px; min-width: 0; background-color: alpha(currentColor, 0.08); border-radius: 5px; }
+button.task-tag:hover { background-color: alpha(currentColor, 0.16); }
+"#;

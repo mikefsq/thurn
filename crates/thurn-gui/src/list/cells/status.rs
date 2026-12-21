@@ -1,5 +1,5 @@
 //! A single keyboard and pointer target opens the history for a message.
-use super::{ContextFn, DOT_SIZE, Item, bind_cell, store, unread, with_context};
+use super::{CellTargets, DOT_SIZE, Item, bind_cell, store, unread, with_context};
 use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 use std::cell::Cell;
 use thurn_core::compose::SentAction::{self, Forward, Reply};
@@ -248,7 +248,7 @@ impl StatusCell {
     }
 }
 
-pub(super) fn column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
+pub(super) fn column(ctx: &CellTargets) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     let ctx = ctx.clone();
     factory.connect_setup(move |_, li| {

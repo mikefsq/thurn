@@ -1,6 +1,6 @@
 //! Column factories. Keep the widgets and their display state with the
 //! recycled cell, never with all the headers in a folder.
-use super::{ContextFn, Item, Tags, bind_cell, current_model, with_context};
+use super::{CellTargets, Item, Tags, bind_cell, current_model, with_context};
 use gtk::{gdk, glib, prelude::*};
 use std::{
     borrow::Cow,
@@ -120,7 +120,7 @@ fn date_tooltip(widget: &impl IsA<gtk::Widget>, li: &gtk::ListItem) {
 }
 
 pub(super) fn label_column(
-    ctx: &ContextFn,
+    ctx: &CellTargets,
     title: &str,
     xalign: f32,
     text: impl Fn(&Item) -> Cow<'_, str> + 'static,
@@ -146,14 +146,15 @@ pub(super) fn label_column(
     gtk::ColumnViewColumn::new(Some(title), Some(factory))
 }
 
-pub(super) fn flag_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
+mod glyph;
+use glyph::{Glyph, GlyphButton};
+
+pub(super) fn flag_column(ctx: &CellTargets) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     let ctx = ctx.clone();
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
-        let button = gtk::Button::builder().css_classes(["flat", "message-flag"]).build();
-        let icon = gtk::Label::new(None);
-        button.set_child(Some(&icon));
+        let button = GlyphButton::new("message-flag");
         button.set_cursor_from_name(Some("pointer"));
         with_context(&button, li, &ctx);
         let weak = li.downgrade();
@@ -164,15 +165,22 @@ pub(super) fn flag_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
             }
         });
         li.set_child(Some(&button));
+        li.connect_selected_notify(|li| {
+            if let Some(cell) = li.child() {
+                if li.is_selected() { cell.set_state_flags(gtk::StateFlags::SELECTED, false); }
+                else { cell.unset_state_flags(gtk::StateFlags::SELECTED); }
+            }
+        });
         bind_cell(li, move |item| {
+            button.set_sensitive(item.is_some());
             let label = if let Some(i) = item.filter(|i| i.row.flags & store::FLAGGED != 0) {
                 button.add_css_class("marked");
                 let color = i.row.flag_color;
-                icon.set_markup(&format!(r#"<span foreground="{}">⚑</span>"#, crate::marks::color_hex(color)));
+                button.set_glyph(Glyph::Flag(gdk::RGBA::parse(crate::marks::color_hex(color)).ok()));
                 format!("Remove {} flag", color.name().to_lowercase())
             } else {
                 button.remove_css_class("marked");
-                icon.set_text("⚐");
+                button.set_glyph(Glyph::Flag(None));
                 "Flag message".into()
             };
             button.set_tooltip_text(Some(&label));
@@ -211,7 +219,7 @@ pub(super) fn status_title(content: &gtk::Widget) {
     group.insert_child_after(&ring, Some(&label));
 }
 
-pub(super) fn status_column(ctx: &ContextFn) -> gtk::ColumnViewColumn {
+pub(super) fn status_column(ctx: &CellTargets) -> gtk::ColumnViewColumn {
     status::column(ctx)
 }
 
@@ -268,27 +276,26 @@ pub(super) fn sender_style(i: &Item) -> Style {
     }
 }
 
-pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, tags: &Tags, sent: Option<(super::SentFolders, Rc<super::snippets::Snippets>)>) -> gtk::ColumnViewColumn {
+pub(super) fn subject_column(ctx: &CellTargets, selection: &gtk::MultiSelection, tags: &Tags, sent: Option<(super::SentFolders, Rc<super::snippets::Snippets>)>) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     let (ctx, selection, tags) = (ctx.clone(), selection.clone(), tags.clone());
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        let arrow = gtk::Image::new();
-        arrow.add_css_class("thread-arrow");
-        let click = gtk::GestureClick::new();
+        let arrow = GlyphButton::new("thread-arrow");
+        arrow.set_sensitive(false);
+        arrow.set_focusable(false);
+        arrow.update_state(&[gtk::accessible::State::Hidden(true)]);
         let selection = selection.clone();
         let weak = li.downgrade();
-        click.connect_pressed(move |g, _, _, _| {
+        arrow.connect_clicked(move |_| {
             let Some(item) = weak.upgrade().and_then(|li| li.item()).and_then(|o| super::item_of(&o)) else {
                 return;
             };
             if item.depth == 0 && item.count > 1 {
-                g.set_state(gtk::EventSequenceState::Claimed);
                 current_model(&selection).toggle(item.row.id);
             }
         });
-        arrow.add_controller(click);
         row.append(&arrow);
         let label = TextCell::new(0.0);
         label.widget.set_hexpand(true);
@@ -324,13 +331,23 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
             let count = item.map_or(0, |i| i.count);
             let (old_glyph, old_margin, old_count) = previous.replace((glyph, margin, count));
             if glyph != old_glyph || count != old_count {
-                arrow.set_tooltip_text(glyph.map(|_| {
+                let tip = glyph.map(|_| {
                     let verb = if item.is_some_and(|i| i.open) { "Collapse" } else { "Expand" };
                     format!("{verb} conversation ({count} messages)")
-                }).as_deref());
+                });
+                arrow.set_tooltip_text(tip.as_deref());
+                arrow.update_property(&[gtk::accessible::Property::Label(tip.as_deref().unwrap_or("Conversation"))]);
             }
             if glyph != old_glyph {
-                arrow.set_icon_name(glyph);
+                let active = glyph.is_some();
+                arrow.set_sensitive(active);
+                arrow.set_focusable(active);
+                arrow.set_cursor_from_name(active.then_some("pointer"));
+                arrow.update_state(&[
+                    gtk::accessible::State::Hidden(!active),
+                    gtk::accessible::State::Expanded(glyph.map(|_| item.is_some_and(|i| i.open))),
+                ]);
+                arrow.set_glyph(glyph.map_or(Glyph::Empty, |_| Glyph::Expander(item.is_some_and(|i| i.open))));
             }
             if margin != old_margin {
                 arrow.set_margin_start(margin);
@@ -357,7 +374,7 @@ pub(super) fn subject_column(ctx: &ContextFn, selection: &gtk::MultiSelection, t
 }
 
 pub(super) fn mailbox_column(
-    ctx: &ContextFn,
+    ctx: &CellTargets,
     names: &Rc<RefCell<super::Mailboxes>>,
     stripe: bool,
 ) -> gtk::ColumnViewColumn {
@@ -365,11 +382,11 @@ pub(super) fn mailbox_column(
     let (ctx, names) = (ctx.clone(), names.clone());
     factory.connect_setup(move |_, li| {
         let li = li.downcast_ref::<gtk::ListItem>().unwrap();
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
         let dot = if stripe {
-            row.add_css_class("account-stripe");
-            row.set_accessible_role(gtk::AccessibleRole::Img);
-            gtk::DrawingArea::builder().hexpand(true).can_target(false).build()
+            let dot = gtk::DrawingArea::builder().hexpand(true).build();
+            dot.add_css_class("account-stripe");
+            dot.set_accessible_role(gtk::AccessibleRole::Img);
+            dot
         } else { dot_area() };
         let color = Rc::new(Cell::new(None::<gdk::RGBA>));
         let paint = color.clone();
@@ -384,13 +401,18 @@ pub(super) fn mailbox_column(
                 let _ = cr.fill();
             }
         });
-        row.append(&dot);
-        let label = (!stripe).then(|| {
+        // The stripe itself is the cell: no box/layout manager or second
+        // accessibility/CSS node is needed for a single painted child.
+        let (row, label): (gtk::Widget, _) = if stripe {
+            (dot.clone().upcast(), None)
+        } else {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
             let label = TextCell::new(0.0);
             label.widget.set_hexpand(true);
+            row.append(&dot);
             row.append(&label.widget);
-            label
-        });
+            (row.upcast(), Some(label))
+        };
         with_context(&row, li, &ctx);
         li.set_child(Some(&row));
         let names = names.clone();
