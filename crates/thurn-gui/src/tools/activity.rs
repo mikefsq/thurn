@@ -2,7 +2,7 @@ use super::*;
 use thurn_core::sync::MailUpdate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Service { Mail, Calendar, Contacts, Downloads, ClamAV }
+pub(crate) enum Service { Mail, Calendar, Tasks, Contacts, Downloads, ClamAV }
 
 pub struct Entry {
     pub at: jiff::Zoned,
@@ -43,6 +43,8 @@ struct PimResult {
     key: String,
     result: Result<thurn_core::SyncOutcome, String>,
     pending: bool,
+    /// Tasks failed after this account's calendars had finished.
+    tasks: bool,
 }
 
 impl PimBatch {
@@ -51,23 +53,36 @@ impl PimBatch {
             Err(e) => thurn_core::sync::network::interrupted(e),
             Ok(sync) => sync.pending_pages > 0,
         };
-        self.0.push(PimResult { key, result: result.map_err(|e| format!("{e:#}")), pending });
+        let failed = result.as_ref().err().and_then(|e| e.downcast_ref::<thurn_core::calendar::TaskSyncFailed>());
+        let tasks = failed.is_some();
+        if let Some(calendars) = failed.and_then(|f| f.calendars) {
+            self.0.push(PimResult { key: key.clone(), result: Ok(calendars), pending: calendars.pending_pages > 0, tasks: false });
+        }
+        self.0.push(PimResult { key, result: result.map_err(|e| format!("{e:#}")), pending, tasks });
         pending
     }
 
     pub fn finish(self, gui: &Gui, service: Service, lines: &mut Vec<(String, bool)>) {
         let online = gui.connectivity.network.online();
         let next = match service {
-            Service::Calendar => gui.calendar_sync.retry_in(),
+            Service::Calendar | Service::Tasks => gui.calendar_sync.retry_in(),
             Service::Contacts => gui.contact_sync.retry_in(),
             _ => None,
         };
-        for PimResult { key, result, pending } in self.0 {
+        let failed: std::collections::HashSet<_> = self.0.iter().filter(|r| r.tasks).map(|r| r.key.clone()).collect();
+        for PimResult { key, result, pending, tasks } in self.0 {
+            let service = if tasks { Service::Tasks } else { service };
             if pending && result.is_err() && !online { continue; }
             let error = result.is_err();
             let changed = result.as_ref().is_ok_and(|r| r.changes > 0 || r.pending_pages > 0);
             let detail = result.map(|s| s.to_string()).unwrap_or_else(|e| e);
             if error || changed { lines.push((format!("{}: {service:?}: {detail}", gui.account_label(&key)), error)); }
+            // A full success also clears an earlier task failure.
+            if service == Service::Calendar && !error && !failed.contains(&key)
+                && gui.activity.borrow().iter().any(|e| e.error && matches!(&e.scope, Some((k, Service::Tasks)) if *k == key))
+            {
+                gui.push_activity(Entry::new("Tasks are syncing again".into(), false).scoped(key.clone(), Service::Tasks));
+            }
             let mut entry = Entry::new(detail, error).scoped(key, service);
             if pending && online {
                 entry.retry = next.map(|delay| entry.at.timestamp().as_second() + delay.as_secs() as i64);

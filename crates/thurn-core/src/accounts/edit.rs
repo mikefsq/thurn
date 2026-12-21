@@ -909,23 +909,14 @@ pub fn add(config_file: &Path, spec: &Spec) -> Result<Config> {
 }
 
 /// Replace just the credentials. Keep the incoming server, sync state and Maildir.
-pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str, client_secret: Option<&str>) -> Result<Config> {
+/// Google accounts choose their sign-in per service. See `GoogleAccess`.
+pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str) -> Result<Config> {
     let mut edits = vec![(vec!["auth"], Value::Remove), (vec!["auth", "method"], Value::Str(method.into()))];
     let file = ConfigEdit::lock(path)?;
     let config = Config::load(&file.path)?;
     let account = config.account(name)?;
+    anyhow::ensure!(!account.google_server(), "Change the Google sign-in on the account's settings page");
     match method {
-        "oauth2" if account.google_server() => {
-            edits.push((vec!["auth", "provider"], Value::Str("google".into())));
-            if credential.is_empty() {
-                crate::oauth::require_registration(crate::config::Provider::Google)?;
-            } else {
-                let secret = client_secret.filter(|v| !v.trim().is_empty()).context("Enter the Google client secret.")?;
-                edits.push((vec!["auth", "client_id"], Value::Str(credential.into())));
-                edits.push((vec!["auth", "client_secret"], Value::Str(secret.into())));
-            }
-            update_locked(&file, name, &edits)
-        }
         "oauth2" if account.fastmail_server() => {
             edits.push((vec!["auth", "provider"], Value::Str("fastmail".into())));
             if !credential.is_empty() { edits.push((vec!["auth", "client_id"], Value::Str(credential.into()))); }
@@ -935,17 +926,6 @@ pub fn change_mail_auth(path: &Path, name: &str, method: &str, credential: &str,
             anyhow::ensure!(method != "token" || account.is_jmap() && account.smtp.is_none(), "API tokens require JMAP submission");
             anyhow::ensure!(method != "password" || !account.is_jmap() || !account.fastmail_server(), "Fastmail JMAP requires a token or OAuth");
             anyhow::ensure!(!credential.trim().is_empty(), "enter the new credential");
-            if account.google_server() {
-                account.require_mail()?;
-                let linked = config.dav.iter().any(|d| d.enabled != Some(false) && d.oauth_account.as_deref() == Some(name))
-                    || config.accounts.iter().filter(|a| a.name != name).any(|a| {
-                        [&a.dav, &a.cal].into_iter().flatten().any(|d| d.enabled != Some(false) && d.oauth_account.as_deref() == Some(name))
-                    });
-                anyhow::ensure!(!linked, "Another calendar or address book uses this Google sign-in. Change its sign-in first.");
-                // Stop DAV workers in the same config update. Keep their settings and cached data.
-                if account.dav.is_some() { edits.push((vec!["dav", "enabled"], Value::Bool(false))); }
-                if account.cal.is_some() { edits.push((vec!["cal", "enabled"], Value::Bool(false))); }
-            }
             publish_credential("password", &account.name, credential, || update_locked(&file, name, &edits))
         }
         _ => bail!("unsupported authentication method for this account"),

@@ -88,7 +88,19 @@ pub(super) async fn current(c: &Client, acct: &Account, cal: &Calendar) -> Resul
     Ok(details)
 }
 
+/// Marks a sync that failed on tasks after the calendars had finished.
+#[derive(Debug)]
+pub struct TaskSyncFailed {
+    /// The calendar result, if this account syncs calendars.
+    pub calendars: Option<crate::SyncOutcome>,
+}
+
+impl std::fmt::Display for TaskSyncFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Task sync failed") }
+}
+
 /// Synchronize one account. Large collections can continue on a later pass.
+/// A task failure carries [`TaskSyncFailed`].
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
     sync_services(acct, paths, false).await
 }
@@ -98,14 +110,19 @@ pub(crate) async fn sync_for_archive(acct: &Account, paths: &Paths) -> Result<us
 }
 
 async fn sync_services(acct:&Account,paths:&Paths,archiving:bool)->Result<crate::SyncOutcome> {
+    let calendars = if acct.calendars_enabled() {
+        Some(sync_collections(acct,paths,archiving,false).await?)
+    } else { None };
+    sync_tasks(acct, paths, archiving, calendars.unwrap_or_default()).await.context(TaskSyncFailed { calendars })
+}
+
+/// Add the account's task results to its calendar results.
+async fn sync_tasks(acct:&Account,paths:&Paths,archiving:bool,mut outcome:crate::SyncOutcome)->Result<crate::SyncOutcome> {
     let service = task_service(acct);
     let dav_tasks = service == Some(Service::CalDav);
-    let mut outcome = if acct.calendars_enabled() {
-        sync_collections(acct,paths,archiving,false).await?
-    } else { crate::SyncOutcome::default() };
     if dav_tasks && (!acct.calendars_enabled() || acct.jmap_calendars()) {
         let dav = backend::task_dav(acct)?;
-        let more = sync_collections(&dav,paths,archiving,true).await.context("CalDAV task sync failed. Check task access or the DAV app password.")?;
+        let more = sync_collections(&dav,paths,archiving,true).await.context("Check task access or the DAV app password")?;
         outcome.changes += more.changes;
         outcome.pending_pages += more.pending_pages;
     } else if let Some(s) = service.filter(|s| s.native_tasks()) {
@@ -114,7 +131,7 @@ async fn sync_services(acct:&Account,paths:&Paths,archiving:bool)->Result<crate:
         if !archiving && outcome.pending_pages == 0 && !refreshed.is_empty() {
             tasks::queue::flush(acct,paths,Some(&refreshed)).await?;
         }
-        outcome.changes += result.context("Task sync failed")?;
+        outcome.changes += result?;
         return Ok(outcome);
     }
     if service.is_some() && !archiving && outcome.pending_pages==0 {tasks::queue::flush(acct,paths,None).await?;}

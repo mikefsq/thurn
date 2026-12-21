@@ -421,7 +421,9 @@ pub(super) async fn send(a: &Account, p: &Paths, c: &Calendar, id: &str) -> Resu
         store.postpone_task(id, e.downcast_ref::<RetryTask>().map_or(0, |r| r.0))?;
         return Err(e.context("Task queued for retry"));
     }
-    let state = if !receipt && (status == Some(412) || msg.contains("changed") || msg.contains("stateMismatch")) {
+    // Google's own wording says nothing about a conflict.
+    let ours = e.downcast_ref::<google::Refusal>().is_none();
+    let state = if !receipt && (status == Some(412) || ours && (msg.contains("changed") || msg.contains("stateMismatch"))) {
         "conflict"
     } else {
         "review"

@@ -71,7 +71,11 @@ pub(crate) fn sync_each<T>(items: impl IntoIterator<Item = T>, name: impl Fn(&T)
     for it in items {
         match sync(&it) {
             Ok(k) => { n.changes += k.changes; n.pending_pages += k.pending_pages; }
-            Err(e) => failed.push(format!("{}: {e:#}", name(&it))),
+            Err(e) => {
+                let calendars = e.downcast_ref::<thurn_core::calendar::TaskSyncFailed>().and_then(|t| t.calendars);
+                if let Some(k) = calendars { n.changes += k.changes; n.pending_pages += k.pending_pages; }
+                failed.push(format!("{}: {e:#}", name(&it)));
+            }
         }
     }
     (n, failed)

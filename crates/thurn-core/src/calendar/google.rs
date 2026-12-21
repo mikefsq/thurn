@@ -37,6 +37,40 @@ pub(super) fn id(href: &str) -> Result<String> {
     Ok(id)
 }
 
+/// Google's explanation for a refused request. Its wording is the server's, so
+/// callers must classify the failure by status and never by this text.
+#[derive(Debug)]
+pub(super) struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+fn refusal(service: &str, status: reqwest::StatusCode, body: &[u8]) -> String {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let error = &body["error"];
+    // The current format puts the reason in details, the older one in errors.
+    let rows = |key: &str| error[key].as_array().map(Vec::as_slice).unwrap_or_default();
+    let reasons: Vec<&str> = rows("details").iter().chain(rows("errors")).filter_map(|r| r["reason"].as_str()).collect();
+    let has = |known: &[&str]| reasons.iter().any(|r| known.contains(r));
+    if has(&["SERVICE_DISABLED", "accessNotConfigured"]) {
+        let project = rows("details").iter().find_map(|d| d["metadata"]["consumer"].as_str()?.strip_prefix("projects/"))
+            .filter(|p| !p.is_empty() && p.len() <= 64 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .map(|p| format!(" {p}")).unwrap_or_default();
+        return format!("The Google {service} API is turned off for the Google Cloud project{project} behind this sign-in. \
+            Its owner must enable the API there. This can take a few minutes to apply");
+    }
+    if has(&["ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions"]) {
+        return format!("This account's sign-in doesn't allow access to Google {service}. Sign in again and allow it");
+    }
+    let message: String = error["message"].as_str().unwrap_or_default().chars()
+        .map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
+    if message.trim().is_empty() {
+        return format!("Google {service} returned {status}. Check access and refresh.");
+    }
+    format!("Google {service} refused the request: {}", message.trim())
+}
+
 fn location(key: &str) -> Result<String> {
     Ok(format!("https://apidata.googleusercontent.com/caldav/v2/{}/events/", segment(key)?))
 }
@@ -83,7 +117,9 @@ impl Api {
                 return Err(anyhow::Error::msg(res.status()).context(tasks::queue::RetryTask(min)))
             }
             let service=if self.base==API {"Calendar"}else{"Tasks"};
-            return Err(anyhow::Error::msg(res.status()).context(format!("Google {service} returned {}. Check access and refresh.",res.status())));
+            let status = res.status();
+            let body = thurn_dav::read_limited(res, 64 << 10).await.unwrap_or_default();
+            return Err(anyhow::Error::msg(status).context(Refusal(refusal(service, status, &body))));
         }
         let bytes = thurn_dav::read_limited(res, 8 << 20).await?;
         if bytes.is_empty() {
@@ -194,6 +230,52 @@ impl AvailableCalendar {
 
 pub(super) fn google_calendar_id(acct: &Account, c: &Calendar) -> Option<String> {
     (acct.name == c.account && google_dav(acct)).then(|| id(&c.url).ok()).flatten()
+}
+
+#[test]
+fn google_refusals_keep_the_reason() {
+    use reqwest::StatusCode;
+    let explain = |body: Value| refusal("Tasks", StatusCode::FORBIDDEN, body.to_string().as_bytes());
+    let disabled = explain(json!({"error":{"code":403,"message":"Google Tasks API has not been used in project 123 before","status":"PERMISSION_DENIED",
+        "errors":[{"reason":"accessNotConfigured"}],
+        "details":[{"reason":"SERVICE_DISABLED","metadata":{"consumer":"projects/123","service":"tasks.googleapis.com"}}]}}));
+    assert!(disabled.contains("Tasks API is turned off") && disabled.contains("project 123 "), "{disabled}");
+    // The older format, and a project name that isn't one.
+    let old = explain(json!({"error":{"errors":[{"reason":"accessNotConfigured"}],"details":[{"metadata":{"consumer":"projects/a b"}}]}}));
+    assert!(old.contains("turned off for the Google Cloud project behind"), "{old}");
+    for reason in ["ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions"] {
+        let scope = explain(json!({"error":{"errors":[{"reason":reason}]}}));
+        assert!(scope.contains("Sign in again"), "{scope}");
+    }
+    let other = explain(json!({"error":{"message":"Quota\nexceeded"}}));
+    assert_eq!(other, "Google Tasks refused the request: Quota exceeded");
+    assert!(explain(json!({"error":{"message":"x".repeat(5000)}})).len() < 400);
+    for body in [&b""[..], b"<html>", b"[]"] {
+        assert_eq!(refusal("Tasks", StatusCode::FORBIDDEN, body), "Google Tasks returned 403 Forbidden. Check access and refresh.");
+    }
+}
+
+#[tokio::test]
+async fn google_refusals_keep_the_status() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let api = Api::connect(format!("http://{}/", listener.local_addr()?).leak(), "fixture".into())?;
+    let server = async {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = [0; 4096];
+        ensure!(stream.read(&mut request).await? > 0);
+        let body = r#"{"error":{"message":"The list changed","errors":[{"reason":"forbidden"}]}}"#;
+        let head = format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        stream.write_all(format!("{head}{body}").as_bytes()).await?;
+        Ok(())
+    };
+    let (sent, reply) = tokio::join!(server, api.request("GET", "users/@me/lists", None, None));
+    sent?;
+    let e = reply.unwrap_err();
+    assert_eq!(format!("{e:#}"), "Google Tasks refused the request: The list changed: 403 Forbidden");
+    assert_eq!(e.downcast_ref::<reqwest::StatusCode>(), Some(&reqwest::StatusCode::FORBIDDEN));
+    assert!(e.downcast_ref::<Refusal>().is_some());
+    Ok(())
 }
 
 #[test]

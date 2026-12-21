@@ -21,6 +21,11 @@ impl Account {
         if let Auth::Oauth2 { provider, .. } = self.auth { Some(provider) } else { None }
     }
 
+    /// The provider that also signs in to mail. Mail may use an app password instead.
+    pub fn mail_oauth(&self) -> Option<Provider> {
+        self.oauth_provider().filter(|_| !matches!(self.auth, Auth::Oauth2 { mail_password: true, .. }))
+    }
+
     pub(crate) fn check_oauth_mail(&self) -> Result<()> {
         if let Some(provider) = self.oauth_provider() { self.check_mail_for(provider)?; }
         Ok(())

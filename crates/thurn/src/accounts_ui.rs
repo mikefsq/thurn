@@ -165,11 +165,12 @@ pub fn list(cfg: Option<&Config>, paths: &Paths) -> Result<()> {
             thurn_core::config::Auth::Token { .. } => {
                 if thurn_core::secrets::contains("password", &a.name) { "API token (secure storage)".into() } else { "no API token set".into() }
             }
-            thurn_core::config::Auth::Oauth2 { provider, .. } => {
+            thurn_core::config::Auth::Oauth2 { provider, mail_password, .. } => {
+                let mail = if *mail_password { ", app password for mail" } else { "" };
                 if thurn_core::oauth::signed_in(a, paths) {
-                    format!("oauth2 {provider:?}, signed in")
+                    format!("oauth2 {provider:?}, signed in{mail}")
                 } else {
-                    format!("oauth2 {provider:?}, NOT signed in (run: thurn-cli auth {})", a.label())
+                    format!("oauth2 {provider:?}, NOT signed in (run: thurn-cli auth {}){mail}", a.label())
                 }
             }
         };

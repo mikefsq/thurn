@@ -209,7 +209,7 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             if accts.is_empty() && cfg.subscriptions.is_empty() && calendar::visible_calendars(&Store::open(paths)?, cfg)?.is_empty() {
                 bail!("no account has calendars turned on (Account Settings → Calendar, or [account.cal]), and no subscriptions");
             }
-            let mut failed = false;
+            let (mut failed, mut tasks_failed) = (false, false);
             if p.is_empty() && !cfg.subscriptions.is_empty() {
                 match block_on(calendar::sync_subscriptions(cfg, paths, opts.has("force"))) {
                     Ok(n) => println!("subscriptions: {n} changed"),
@@ -223,7 +223,13 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
                 match block_on(calendar::sync(&a, paths)) {
                     Ok(sync) => println!("{}: {sync}", a.label()),
                     Err(e) => {
-                        failed = true;
+                        match e.downcast_ref::<calendar::TaskSyncFailed>() {
+                            Some(tasks) => {
+                                tasks_failed = true;
+                                if let Some(sync) = tasks.calendars { println!("{}: {sync}", a.label()); }
+                            }
+                            None => failed = true,
+                        }
                         eprintln!("{}: {e:#}", a.label());
                     }
                 }
@@ -231,7 +237,12 @@ pub fn dispatch(profile: crate::Profile, args: &[String]) -> Result<()> {
             let store = Store::open(paths)?;
             let cals = calendar::visible_calendars(&store, cfg)?;
             println!("{} events in {} calendars", calendar::calendar_objects(&store, &cals)?.len(), cals.len());
-            if failed { bail!("some calendars did not sync") } else { Ok(()) }
+            match (failed, tasks_failed) {
+                (true, true) => bail!("some calendars and task lists did not sync"),
+                (true, false) => bail!("some calendars did not sync"),
+                (false, true) => bail!("some task lists did not sync"),
+                (false, false) => Ok(()),
+            }
         }
         Some("list") => {
             let store = Store::open(paths)?;

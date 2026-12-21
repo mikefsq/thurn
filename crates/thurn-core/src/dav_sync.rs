@@ -16,7 +16,7 @@ struct Changes {
     cont: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SyncOutcome {
     pub changes: usize,
     pub pending_pages: usize,

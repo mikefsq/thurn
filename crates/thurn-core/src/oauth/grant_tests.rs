@@ -138,6 +138,38 @@ fn exchange_google(config: &Config, response: &'static str) -> Result<Token> {
 }
 
 #[test]
+fn google_requests_only_the_selected_services() -> Result<()> {
+    let base = "[[account]]\nname='test'\nimap={host='imap.gmail.com',user='me'}\nidentity=[{address='me@example.org'}]\n";
+    let auth = "method='oauth2',provider='google',client_id='desktop'";
+    let (mail, cal, card, tasks) = ("https://mail.google.com/", "https://www.googleapis.com/auth/calendar",
+        "https://www.googleapis.com/auth/carddav", GOOGLE_TASKS);
+    for (settings, scopes) in [
+        (format!("auth={{{auth}}}\n"), vec![mail]),
+        (format!("auth={{{auth},mail_password=true}}\ncal={{enabled=true}}\n"), vec![cal]),
+        (format!("auth={{{auth},mail_password=true}}\ntasks_enabled=true\ndav={{enabled=true}}\ncal={{enabled=false}}\n"), vec![card, tasks]),
+        (format!("auth={{{auth}}}\ntasks_enabled=true\ndav={{enabled=true}}\ncal={{enabled=true}}\n"), vec![mail, card, cal, tasks]),
+    ] {
+        let (_dir, paths, cfg) = profile(&format!("{base}{settings}"))?;
+        let s = begin(&cfg.accounts[0], false, &cfg)?;
+        assert_eq!(s.requested, scopes.join(" "));
+        assert!(!needs_consent(&cfg.accounts[0], &paths, &cfg));
+        let mut tok = token();
+        tok.scope = Some(format!("openid {}", scopes.join(" ")));
+        tok.store(&cfg.accounts[0], &paths)?;
+        assert!(!needs_consent(&cfg.accounts[0], &paths, &cfg));
+        let mut more = cfg.clone();
+        let on = Some(crate::config::Dav { enabled: Some(true), ..Default::default() });
+        more.accounts[0].cal = on.clone();
+        more.accounts[0].dav = on;
+        assert_eq!(needs_consent(&more.accounts[0], &paths, &more), scopes.len() < 4);
+        crate::secrets::delete(store_key::KIND, &Key::primary("test").name())?;
+    }
+    let (_dir, _, cfg) = profile(&format!("{base}auth={{{auth},mail_password=true}}\n"))?;
+    assert!(begin(&cfg.accounts[0], false, &cfg).err().unwrap().to_string().contains("Enable a service"));
+    Ok(())
+}
+
+#[test]
 fn missing_mail_scope_is_not_stored() -> Result<()> {
     let (_dir, paths, cfg) = profile(GOOGLE)?;
     let denied = exchange_google(&cfg, r#"{"scope":"https://www.googleapis.com/auth/calendar","refresh_token":"r","access_token":"a"}"#);

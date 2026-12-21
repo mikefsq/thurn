@@ -74,8 +74,7 @@ impl Contact {
 
     pub(crate) fn score_base(&self) -> f64 {
         let base = self.sent as f64 * 10.0 + (self.received as f64).ln_1p() + if self.in_book { 15.0 } else { 0.0 };
-        let base = if self.automated() { base / 50.0 } else { base };
-        base
+        if self.automated() { base / 50.0 } else { base }
     }
 }
 

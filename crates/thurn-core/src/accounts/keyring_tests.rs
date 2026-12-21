@@ -87,7 +87,7 @@ fn failed_secret_writes_never_publish_credentials_or_change_auth() -> Result<()>
     let before = std::fs::read_to_string(&p.config_file)?;
     assert!(!before.contains("synthetic-password"));
     crate::secrets::fail_next_write();
-    assert!(change_mail_auth(&p.config_file, key, "password", "replacement", None).is_err());
+    assert!(change_mail_auth(&p.config_file, key, "password", "replacement").is_err());
     assert_eq!(crate::secrets::get("password", key).as_deref(), Some("synthetic-password"));
     let dav = DavSpec { name: "contacts".into(), user: "user".into(), kind: "carddav".into(),
         url: "https://example.org/".into(), password: Some("another-password".into()), ..Default::default() };

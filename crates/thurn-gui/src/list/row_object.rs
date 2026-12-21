@@ -84,7 +84,7 @@ struct CellBinding {
 impl CellBinding {
     fn detach(&self) {
         if let Some(row) = self.row.upgrade() {
-            row.imp().cells.borrow_mut().retain(|cell| cell.as_ptr() != self as *const Self);
+            row.imp().cells.borrow_mut().retain(|cell| !std::ptr::eq(cell.as_ptr(), self));
         }
         self.row.set(None);
     }

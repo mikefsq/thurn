@@ -2,49 +2,71 @@ use super::*;
 use super::test_support::*;
 
 #[test]
-fn google_auth_switch_keeps_mail_and_disables_dav_until_reenabled() {
-    let paths = tmp("google-auth");
-    let path = &paths.config_file;
-    let mut spec = Spec {
-        name: "google".into(), email: "me@example.org".into(),
-        preset_services: Some(PresetServices { contacts: true, calendars: true }),
-        client_secret: Some("original-secret".into()),
-        ..Default::default()
+fn google_access_combines_an_app_password_with_oauth() -> Result<()> {
+    let paths = tmp("google-access");
+    let mut spec = Spec { name: "google".into(), email: "me@example.org".into(), password: Some("app-password".into()), ..Default::default() };
+    spec.apply_preset(Preset::Google, None)?;
+    let cfg = add(&paths.config_file, &spec)?;
+    let acct = &cfg.accounts[0];
+    let (key, leaf) = (acct.name.clone(), acct.maildir_leaf());
+    let text = || std::fs::read_to_string(&paths.config_file).unwrap();
+    let save = |access: GoogleAccess, more: &[(&str, Value)], passwords: &[(&str, String)]| -> Result<Config> {
+        let cfg = crate::config::Config::load(&paths.config_file)?;
+        let acct = cfg.account(&key)?;
+        let edits = access.edits(acct, acct.mail_enabled)?;
+        let mut refs: Vec<(Vec<&str>, Value)> = edits.iter().map(|(p, v)| (p.iter().map(String::as_str).collect(), v.clone())).collect();
+        refs.extend(more.iter().map(|(k, v)| (vec!["auth", k], v.clone())));
+        update_settings(&paths, &key, &refs, None, passwords)
     };
-    spec.apply_preset(Preset::Google, Some("original-id".into())).unwrap();
-    let cfg = add(path, &spec).unwrap();
-    let key = &cfg.accounts[0].name;
-    let leaf = cfg.accounts[0].maildir_leaf();
-    assert_eq!(crate::oauth::stored_client_secret(&cfg.accounts[0]).unwrap(), "original-secret");
-    assert!(!std::fs::read_to_string(path).unwrap().contains("original-secret"));
-    let cfg = change_mail_auth(path, key, "password", "test-password", None).unwrap();
-    let mail = cfg.account(key).unwrap();
-    assert!(mail.mail_enabled && mail.google_server());
-    assert!(!crate::secrets::contains("client_secret", key));
-    assert!(matches!(mail.auth, crate::config::Auth::Password { .. }));
-    assert!(crate::addressbook::accounts(&cfg).is_empty());
-    assert!(crate::calendar::accounts(&cfg).is_empty());
-    let before = std::fs::read_to_string(path).unwrap();
-    assert!(!before.contains("original-secret"));
-    assert!(change_mail_auth(path, key, "oauth2", "id", None).is_err());
-    assert_eq!(std::fs::read_to_string(path).unwrap(), before);
-    let cfg = change_mail_auth(path, key, "oauth2", "id", Some("secret")).unwrap();
-    let mail = cfg.account(key).unwrap();
-    assert_eq!(mail.maildir_leaf(), leaf);
-    assert!(matches!(&mail.auth, crate::config::Auth::Oauth2 { client_id: Some(id), client_secret: None, .. }
-        if id == "id"));
-    assert_eq!(crate::oauth::stored_client_secret(mail).unwrap(), "secret");
-    assert_eq!(mail.cal.as_ref().unwrap().enabled, Some(false));
-    assert_eq!(mail.dav.as_ref().unwrap().enabled, Some(false));
-    assert!(!std::fs::read_to_string(path).unwrap().contains("test-password"));
-    let result = change_mail_auth(path, key, "oauth2", "", None);
-    assert_eq!(result.is_ok(), crate::oauth::default_client_id(crate::config::Provider::Google).is_some());
-    if let Ok(cfg) = result {
-        assert!(matches!(cfg.account(key).unwrap().auth, crate::config::Auth::Oauth2 {
-            client_id: None, client_secret: None, ..
-        }));
-    }
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let registration = |id: &str, secret: &str| [("client_id", Value::Str(id.into())), ("client_secret", Value::Str(secret.into()))];
+
+    let password = GoogleAccess { app_password: true, ..Default::default() };
+    assert_eq!(GoogleAccess::of(acct), password);
+    assert!(password.edits(acct, true)?.is_empty());
+    assert!(GoogleAccess::default().edits(acct, true).is_err());
+    assert!(GoogleAccess { mail: true, ..password }.edits(acct, true).is_err());
+
+    // OAuth for calendars leaves mail on its app password.
+    let mixed = GoogleAccess { calendar: true, tasks: true, ..password };
+    let cfg = save(mixed, &registration("id", "secret"), &[])?;
+    let acct = cfg.account(&key)?;
+    assert_eq!(GoogleAccess::of(acct), mixed);
+    assert_eq!((acct.oauth_provider(), acct.mail_oauth()), (Some(crate::config::Provider::Google), None));
+    assert_eq!(acct.maildir_leaf(), leaf);
+    assert_eq!(crate::oauth::stored_client_secret(acct)?, "secret");
+    assert_eq!(crate::secrets::get("password", &key).as_deref(), Some("app-password"));
+    assert!(!["secret\"", "app-password"].iter().any(|s| text().contains(s)));
+    assert!(mixed.edits(acct, true)?.is_empty());
+
+    // The registration and the saved app password survive a round trip through OAuth-only mail.
+    let all = GoogleAccess { app_password: false, mail: true, calendar: true, contacts: true, tasks: true };
+    let cfg = save(all, &[], &[])?;
+    let acct = cfg.account(&key)?;
+    assert_eq!(GoogleAccess::of(acct), all);
+    assert!(!text().contains("mail_password"));
+    assert!(crate::send::block_on(crate::imap::password(acct)).is_err());
+    let cfg = save(password, &[], &[("password", "new-password".into())])?;
+    let acct = cfg.account(&key)?;
+    assert_eq!(GoogleAccess::of(acct), password);
+    assert_eq!(crate::oauth::stored_client_secret(acct)?, "secret");
+    assert_eq!(crate::secrets::get("password", &key).as_deref(), Some("new-password"));
+    assert!(crate::addressbook::accounts(&cfg).is_empty() && crate::calendar::accounts(&cfg).is_empty());
+
+    // With mail off, the stored choice stays for when mail is turned on again.
+    let calendar = GoogleAccess { calendar: true, ..Default::default() };
+    let edits = calendar.edits(acct, false)?;
+    assert_eq!(edits, [(vec!["cal".to_owned(), "enabled".into()], Value::Bool(true))]);
+    assert!(change_mail_auth(&paths.config_file, &key, "password", "x").is_err());
+    let _ = std::fs::remove_dir_all(paths.config_file.parent().unwrap());
+    Ok(())
+}
+
+#[test]
+fn an_app_password_for_mail_requires_google() {
+    let config = |provider: &str, host: &str| toml::from_str::<Config>(&format!(
+        "[[account]]\nname='a'\nidentity=[{{address='a@example.org'}}]\nimap={{host='{host}',user='a'}}\nauth={{method='oauth2',provider='{provider}',mail_password=true}}\n")).unwrap();
+    assert!(Config::validate(&config("google", "imap.gmail.com")).is_ok());
+    assert!(Config::validate(&config("microsoft", "outlook.office365.com")).unwrap_err().to_string().contains("mail_password"));
 }
 
 #[test]

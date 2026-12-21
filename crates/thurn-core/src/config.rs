@@ -372,7 +372,10 @@ impl Config {
         for a in &self.accounts {
             match &a.auth {
                 Auth::Password { password: Some(_), .. } => out.push(format!("{}: password", a.name)),
-                Auth::Oauth2 { client_secret: Some(_), .. } => out.push(format!("{}: OAuth client secret", a.name)),
+                Auth::Oauth2 { client_secret, password, .. } => {
+                    if client_secret.is_some() { out.push(format!("{}: OAuth client secret", a.name)); }
+                    if password.is_some() { out.push(format!("{}: password", a.name)); }
+                }
                 Auth::Token { token: Some(_), .. } => out.push(format!("{}: API token", a.name)),
                 _ => {}
             }

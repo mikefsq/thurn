@@ -127,7 +127,7 @@ fn retained_history_and_sqlite() -> Result<()> {
             .iter()
             .map(|s| {
                 status(
-                    &s.memory_test_connection(),
+                    s.memory_test_connection(),
                     rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED,
                 ) as u64
             })
@@ -138,7 +138,7 @@ fn retained_history_and_sqlite() -> Result<()> {
             .iter()
             .map(|s| {
                 status(
-                    &s.memory_test_connection(),
+                    s.memory_test_connection(),
                     rusqlite::ffi::SQLITE_DBSTATUS_STMT_USED,
                 ) as u64
             })

@@ -146,7 +146,7 @@ pub(crate) fn stored_client_secret(acct: &Account) -> Result<String> {
 
 fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
     match &acct.auth {
-        Auth::Oauth2 { provider, client_id, client_secret, client_secret_stored, tenant } => {
+        Auth::Oauth2 { provider, client_id, client_secret, client_secret_stored, tenant, .. } => {
             let mut ep = endpoints(*provider, tenant);
             if *provider == Provider::Microsoft && !acct.mail_enabled {
                 let mut scopes = graph_scopes(acct);
@@ -174,6 +174,14 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
 
 pub fn requires_sign_out(acct: &Account, paths: &Paths) -> bool {
     acct.oauth_provider() == Some(Provider::Google) && signed_in(acct, paths)
+}
+
+/// Whether a saved Google sign-in lacks access for a service that now uses it.
+pub fn needs_consent(acct: &Account, paths: &Paths, config: &crate::config::Config) -> bool {
+    if acct.oauth_provider() != Some(Provider::Google) { return false; }
+    let Ok(Some(store_key::Entry { token: Token { scope: Some(granted), .. }, .. })) = store_key::read(paths, &Key::primary(&acct.name)) else { return false };
+    consent_scope(acct, &endpoints(Provider::Google, "").scope, config).split_whitespace()
+        .any(|s| !granted.split_whitespace().any(|g| g == s))
 }
 
 pub fn signed_in(acct: &Account, paths: &Paths) -> bool {
@@ -334,7 +342,7 @@ pub fn begin(acct: &Account, paste: bool, config: &crate::config::Config) -> Res
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = random_b64(16)?;
     // Request Graph consent during mail sign-in. Microsoft issues tokens for one resource at a time.
-    let scope = consent_scope(acct, &cfg, config);
+    let scope = consent_scope(acct, &cfg.ep.scope, config);
     anyhow::ensure!(!scope.is_empty(), "Enable a service for this account before signing in.");
     let client_id = if fastmail && cfg.client_id.is_empty() { register_fastmail(&scope)? } else { cfg.client_id.to_owned() };
     let mut url = format!(
@@ -412,7 +420,7 @@ impl Token {
         let (contacts, calendar) = match provider {
             Provider::Google => {
                 anyhow::ensure!(!missing("https://mail.google.com/"),
-                    "Thurn needs access to Gmail to read and send mail. Sign in again and keep the Gmail permission selected.");
+                    "Thurn needs access to Gmail to read and send mail. Sign in again and keep the Gmail permission selected, or use an app password for mail.");
                 ("https://www.googleapis.com/auth/carddav", "https://www.googleapis.com/auth/calendar")
             }
             Provider::Fastmail => {
@@ -569,8 +577,8 @@ fn graph_scopes(acct: &Account) -> Vec<&'static str> {
 }
 
 /// Request consent for enabled services together so Graph can obtain its own token later.
-fn consent_scope(acct: &Account, cfg: &OAuthCfg, config: &crate::config::Config) -> String {
-    let mut s = cfg.ep.scope.clone();
+fn consent_scope(acct: &Account, base: &str, config: &crate::config::Config) -> String {
+    let mut s = base.to_owned();
     match &acct.auth {
         Auth::Oauth2 { provider: Provider::Microsoft, .. } => {
             if !acct.mail_enabled { return s; }
@@ -594,7 +602,7 @@ fn consent_scope(acct: &Account, cfg: &OAuthCfg, config: &crate::config::Config)
             let uses = |dav: &crate::config::Dav| dav.enabled != Some(false)
                 && dav.oauth_account.as_deref() == Some(acct.name.as_str());
             let mut scopes = vec![];
-            if acct.mail_enabled { scopes.push(cfg.ep.scope.as_str()); }
+            if acct.mail_enabled && acct.mail_oauth().is_some() { scopes.push(base); }
             if contacts_on(acct) || linked(crate::config::DavKind::Carddav) || config.accounts.iter().any(|a| a.dav.as_ref().is_some_and(uses)) {
                 scopes.push("https://www.googleapis.com/auth/carddav");
             }

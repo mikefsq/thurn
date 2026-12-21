@@ -93,9 +93,9 @@ fn hierarchy(
     let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
     let project = m.project(view);
     let selected_date = planner::range(view);
-    for i in 0..m.items.len() {
+    for (i, context) in m.context.iter().enumerate() {
         children
-            .entry(if project == Some(i) { None } else { m.context[i].parent })
+            .entry(if project == Some(i) { None } else { context.parent })
             .or_default()
             .push(i);
     }

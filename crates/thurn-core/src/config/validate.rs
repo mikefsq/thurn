@@ -86,6 +86,8 @@ impl Config {
                 anyhow::ensure!(a.jmap_base().is_some() && a.cal.as_ref().is_some_and(|c| c.url.is_none()), "JMAP calendars require JMAP mail or Fastmail OAuth, and cannot use a CalDAV URL");
             }
             a.check_oauth_mail()?;
+            anyhow::ensure!(a.oauth_provider().is_none_or(|p| p == Provider::Google) || a.mail_oauth().is_some(),
+                "account {}: mail_password is for Google accounts", a.name);
             if a.identities.is_empty() {
                 bail!("account {}: add at least one [[account.identity]] with an address", a.name);
             }

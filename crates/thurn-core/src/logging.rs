@@ -398,9 +398,9 @@ mod tests {
         crate::platform::filesystem::replace_private(&paths.tokens().join("test.json"), crate::oauth::encode_token(token.to_string().as_bytes())?.as_ref())?;
         let path = super::init(&paths)?;
         super::REDACT.store(false, std::sync::atomic::Ordering::Relaxed);
-        for oauth in [true, false] {
-            let auth = if oauth { "method='oauth2',provider='google',client_id='test'".into() }
-                else { format!("method='password',password='{password}'") };
+        for (oauth, auth) in [(true, "method='oauth2',provider='google',client_id='test'".to_owned()),
+            (false, format!("method='password',password='{password}'")),
+            (false, format!("method='oauth2',provider='google',client_id='test',mail_password=true,password='{password}'"))] {
             crate::platform::filesystem::replace_private(&paths.config_file, format!("[[account]]\nname='test'\nidentity=[{{address='test@example.org'}}]\nimap={{host='imap.gmail.com',user='test@example.org'}}\nauth={{{auth}}}\n").as_bytes())?;
             let cfg = Config::load(&paths.config_file)?;
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;

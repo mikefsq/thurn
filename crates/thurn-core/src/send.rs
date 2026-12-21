@@ -27,7 +27,7 @@ async fn smtp_login(acct: &Account, paths: &Paths) -> Result<Option<(Credentials
     }
     let user = smtp.user.clone().unwrap_or_else(|| acct.user().to_string());
     Ok(Some(match &acct.auth {
-        Auth::Password { .. } | Auth::Token { .. } => {
+        Auth::Password { .. } | Auth::Token { .. } | Auth::Oauth2 { mail_password: true, .. } => {
             (Credentials::new(user, imap::password(acct).await?), vec![Mechanism::Plain, Mechanism::Login])
         }
         Auth::Oauth2 { .. } => (Credentials::new(user, oauth::access_token(acct, paths).await?), vec![Mechanism::Xoauth2]),
@@ -448,6 +448,12 @@ mod tests {
         assert!(smtp_login(&acct, &paths).await.unwrap().is_some());
         acct.smtp.as_mut().unwrap().security = Security::Starttls;
         assert!(smtp_login(&acct, &paths).await.unwrap().is_some());
+        let mut google = acct.clone();
+        google.imap.as_mut().unwrap().host = "imap.gmail.com".into();
+        google.smtp.as_mut().unwrap().host = "smtp.gmail.com".into();
+        google.auth = toml::from_str("method='oauth2'\nprovider='google'\nmail_password=true\npassword='app'").unwrap();
+        assert_eq!(smtp_login(&google, &paths).await.unwrap().unwrap(),
+            (Credentials::new("a".into(), "app".into()), vec![Mechanism::Plain, Mechanism::Login]));
     }
 
     #[derive(Clone, Copy)]

@@ -495,6 +495,12 @@ pub enum Auth {
         /// Microsoft tenant: "common", "organizations", or a tenant id.
         #[serde(default = "default_tenant")]
         tenant: String,
+        /// Google: use an app password for mail. OAuth covers the other services.
+        #[serde(default)]
+        mail_password: bool,
+        /// Sources for that app password, as in the password method.
+        password_cmd: Option<String>,
+        password: Option<String>,
     },
 }
 

@@ -182,6 +182,7 @@ impl Step {
         let account = match &self.kind {
             Dav(_, d, _) if d.oauth_account.is_some() => return d.oauth_account.as_deref(),
             Dav(_, d, _) if d.password.is_some() || d.password_cmd.is_some() => return None,
+            Send(a) | Receive(a) if a.mail_oauth().is_none() => return None,
             Dav(a, ..) | Graph(a, _) | Send(a) | Receive(a) | JmapContacts(a) | JmapCalendars(a) => a,
             Known(_) | Storage(_) => return None,
         };
@@ -281,5 +282,10 @@ fn sign_in_targets_the_account_that_owns_the_grant() {
     let steps = doctor_plan(&cfg);
     assert_eq!(steps.iter().map(|s| (s.service(), s.sign_in_account())).collect::<Vec<_>>(), [
         ("IMAP", Some("work")), ("SMTP", None), ("CardDAV", None), ("CalDAV", Some("work")),
+    ]);
+    let mut cfg = cfg;
+    if let crate::config::Auth::Oauth2 { mail_password, .. } = &mut cfg.accounts[0].auth { *mail_password = true; }
+    assert_eq!(doctor_plan(&cfg).iter().map(|s| (s.service(), s.sign_in_account())).collect::<Vec<_>>(), [
+        ("IMAP", None), ("SMTP", None), ("CardDAV", None), ("CalDAV", Some("work")),
     ]);
 }

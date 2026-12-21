@@ -163,7 +163,7 @@ pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav,
         anyhow::bail!(
             "Google {} only work with Google sign-in, not an app password (which is for mail only). \
              Turn them off for this account, subscribe to the calendar's secret address in iCal format \
-             (Google Calendar settings → Integrate calendar), or switch the account to Google sign-in (Account Settings → account type Gmail)",
+             (Google Calendar settings → Integrate calendar), or use OAuth for them (Account Settings → Servers → Sign-in)",
             if kind == Kind::Contacts { "contacts" } else { "calendars" }
         );
     }

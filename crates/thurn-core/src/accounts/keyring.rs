@@ -61,8 +61,10 @@ pub(super) fn visit_passwords(cfg: &Config, mut take: impl FnMut(&str, &str, &st
     for a in &cfg.accounts {
         match &a.auth {
             crate::config::Auth::Password { password: Some(p), .. } => take(&a.name, "password", p, &["auth", "password"], "password")?,
-            crate::config::Auth::Oauth2 { client_secret: Some(s), .. } =>
-                take(&a.name, "client_secret", s, &["auth", "client_secret"], "OAuth client secret")?,
+            crate::config::Auth::Oauth2 { client_secret, password, .. } => {
+                if let Some(s) = client_secret { take(&a.name, "client_secret", s, &["auth", "client_secret"], "OAuth client secret")?; }
+                if let Some(p) = password { take(&a.name, "password", p, &["auth", "password"], "password")?; }
+            }
             crate::config::Auth::Token { token: Some(t), .. } => take(&a.name, "password", t, &["auth", "token"], "API token")?,
             _ => {}
         }

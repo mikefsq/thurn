@@ -7,6 +7,8 @@ mod spec;
 pub use spec::*;
 mod edit;
 pub use edit::*;
+mod google;
+pub use google::*;
 mod doctor;
 pub use doctor::*;
 mod keyring;

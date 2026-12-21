@@ -78,6 +78,7 @@ pub(crate) async fn credentials(acct: &Account, paths: &Paths) -> Result<String>
     match &acct.auth {
         Auth::Password { .. } => password(acct).await,
         Auth::Token { .. } => bail!("account {}: token sign-in is for JMAP accounts", acct.name),
+        Auth::Oauth2 { mail_password: true, .. } => password(acct).await,
         Auth::Oauth2 { .. } => oauth::access_token(acct, paths).await,
     }
 }
@@ -90,13 +91,13 @@ pub(crate) async fn authenticate(acct: &Account, login: String, client: Client<B
 /// `guard` watches the stream below `client`. COMPRESS moves the watch above decompression.
 async fn authenticate_guarded(acct: &Account, login: String, client: Client<Box<dyn Io>>, guard: Option<nesting::Handle>) -> Result<Connected> {
     let im = acct.imap.as_ref().context("Missing IMAP settings")?;
-    let mut session = if acct.oauth_provider().is_some() {
+    let mut session = if acct.mail_oauth().is_some() {
         client.authenticate("XOAUTH2", XOauth2 { user: im.user.clone(), token: login })
             .await.map_err(|(e, _)| e).context("XOAUTH2 login failed (run `thurn-cli auth` again?)")?
     } else {
         client.login(&im.user, login).await.map_err(|(e, _)| e).context("login failed")?
     };
-    log::trace!("IMAP sign-in succeeded ({})", if acct.oauth_provider().is_some() { "XOAUTH2" } else { "password" });
+    log::trace!("IMAP sign-in succeeded ({})", if acct.mail_oauth().is_some() { "XOAUTH2" } else { "password" });
     let mut caps = session.capabilities().await?;
     // RFC 4978 compression reduces bandwidth for text-heavy mailboxes.
     if caps.has_str("COMPRESS=DEFLATE") && std::env::var_os("THURN_NO_COMPRESS").is_none() {
@@ -121,17 +122,17 @@ async fn authenticate_guarded(acct: &Account, login: String, client: Client<Box<
 /// The account's password: from password_cmd, the config, or the keyring.
 pub async fn password(acct: &Account) -> Result<String> {
     let mut value = match &acct.auth {
-        Auth::Password { password_cmd: Some(cmd), .. } => run_password_cmd(cmd).await,
-        Auth::Password { password: Some(p), .. } => Ok(p.clone()),
+        Auth::Oauth2 { mail_password: false, .. } => bail!("account {} signs in with OAuth, not a password", acct.name),
+        Auth::Password { password_cmd: Some(cmd), .. } | Auth::Oauth2 { password_cmd: Some(cmd), .. } => run_password_cmd(cmd).await,
+        Auth::Password { password: Some(p), .. } | Auth::Oauth2 { password: Some(p), .. } => Ok(p.clone()),
         Auth::Token { token_cmd: Some(cmd), .. } => run_password_cmd(cmd).await,
         Auth::Token { token: Some(t), .. } => Ok(t.clone()),
-        Auth::Password { .. } | Auth::Token { .. } => {
+        Auth::Password { .. } | Auth::Oauth2 { .. } | Auth::Token { .. } => {
             let name = acct.name.clone();
             tokio::task::spawn_blocking(move || crate::secrets::lookup("password", &name))
                 .await??
                 .with_context(|| format!("account {}: no password (enter it in Account Settings, or set password_cmd)", acct.name))
         }
-        Auth::Oauth2 { .. } => bail!("account {} signs in with OAuth, not a password", acct.name),
     }?;
     if acct.icloud_server() {
         normalize_icloud_password(&mut value)?;

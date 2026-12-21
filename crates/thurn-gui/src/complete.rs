@@ -135,7 +135,7 @@ impl AddressCompletion {
     fn present(&self, e: &gtk::Entry, token: &str, found: Vec<(String,String,String,String)>) {
         self.list.remove_all();
         self.suggestions.borrow_mut().clear();
-        if found.is_empty() || (found.len() == 1 && found[0].3.eq_ignore_ascii_case(&token)) {
+        if found.is_empty() || (found.len() == 1 && found[0].3.eq_ignore_ascii_case(token)) {
             self.hide();
             return;
         }
@@ -207,7 +207,7 @@ fn database_completion_tracks_latest_entry_and_previous_recipients() -> anyhow::
     let raw = b"From: Incoming Only <incoming@example.org>\r\nTo: Alice <alice@example.org>, Bob <bob@example.org>\r\n\r\n";
     store.insert_headers(sent, &[thurn_core::store::parse_header(1, raw, Some(100), 200, 0)])?;
     let ready = gui.contacts.reload(&gui.paths);
-    wait(|| ready.try_recv().is_ok());
+    wait(|| ready.try_recv().is_ok()); // test-only receiver
     let entry = gtk::Entry::new();
     let window = gtk::Window::builder().application(&app).child(&entry).build();
     let completion = AddressCompletion::new(&gui);

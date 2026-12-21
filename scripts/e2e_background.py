@@ -458,6 +458,7 @@ def gtk_tests(home, address, profile, cli):
         "settings::rules_with_and_without_message_selection",
         "settings::rules::manual_rule_scope",
         "settings::registration::oauth_registration_override",
+        "settings::google::google_sign_in_form",
         "list::tests::read_updates_preserve_scroll_selection_and_thread_scope",
         "live::tests::closing_eml_windows_releases_buffers",
         "live::tests::reader_shows_the_stored_account",

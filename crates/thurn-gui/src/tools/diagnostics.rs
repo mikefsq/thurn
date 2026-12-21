@@ -13,7 +13,8 @@ pub(crate) fn diagnostics_auth_error(text: &str) -> bool {
 
 pub(crate) fn failure(text: &str) -> &'static str {
     let t = text.to_ascii_lowercase();
-    if diagnostics_auth_error(&t) { "Check sign-in" }
+    if t.contains("api is turned off") { "API turned off" }
+    else if diagnostics_auth_error(&t) { "Check sign-in" }
     else if t.contains("certificate") || t.contains("tls") { "Secure connection failed" }
     else if t.contains("dns") || t.contains("name resolution") { "DNS lookup failed" }
     else if t.contains("timed out") || t.contains("timeout") { "Timed out" }
@@ -102,6 +103,7 @@ fn actionable_auth_errors_are_distinct_from_network_failures() {
     }
     assert!(!diagnostics_auth_error("DNS lookup failed"));
     assert_eq!(failure("HTTP 403"), "Access denied");
+    assert_eq!(failure("The Google Tasks API is turned off for the project behind this sign-in: 403 Forbidden"), "API turned off");
 }
 
 #[test]
@@ -150,6 +152,24 @@ fn activity_and_diagnostics() -> anyhow::Result<()> {
     let data = gui.diagnostics(None);
     let calendar = data.lines().find(|l| l.contains("Calendar")).unwrap();
     assert!(calendar.contains("last success") && calendar.contains("retry"));
+    // A task failure is reported as such and leaves the calendars healthy.
+    use thurn_core::calendar::TaskSyncFailed;
+    let state = |service: &str| {
+        let data = gui.diagnostics(None);
+        data.lines().find(|l| l.contains(&format!("· {service} ·"))).unwrap_or_default().to_owned()
+    };
+    let mut batch = super::PimBatch::default();
+    let mut lines = vec![];
+    let failed = TaskSyncFailed { calendars: Some(0.into()) };
+    assert!(!batch.add("first".into(), Err(anyhow::anyhow!("403 Forbidden").context(failed))));
+    batch.finish(&gui, super::Service::Calendar, &mut lines);
+    assert!(lines.len() == 1 && lines[0].1 && lines[0].0.contains("Tasks: Task sync failed: 403"), "{lines:?}");
+    assert!(state("Calendar").contains("OK"));
+    assert!(state("Tasks").contains("Access denied"));
+    let mut batch = super::PimBatch::default();
+    batch.add("first".into(), Ok(0.into()));
+    batch.finish(&gui, super::Service::Calendar, &mut vec![]);
+    assert!(state("Tasks").contains("OK"));
     let mut report = DoctorReport::default();
     let steps = thurn_core::accounts::doctor_plan(&gui.cfg());
     assert!(steps.iter().all(|step| step.sign_in_account().is_none()));
