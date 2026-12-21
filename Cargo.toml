@@ -20,7 +20,7 @@ tempfile = "3.27.0"
 tokio = "1.54.1"
 toml = "1.2.3"
 url = "2.5.9"
-windows-sys = "0.61"
+windows-sys = "0.101"
 
 [workspace.package]
 edition = "2024"
