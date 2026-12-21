@@ -5,6 +5,8 @@ impl CalendarWin {
         if let Some(g) = self.gui() && let Err(e) = g.store.set_calendar_visible(id, visible) {
             g.set_status(&format!("Could not save calendar visibility: {e}"), true);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(g) = self.gui() { crate::calendar_bus::changed(&g); }
         if visible { self.hidden.borrow_mut().remove(&id); }
         else { self.hidden.borrow_mut().insert(id); }
     }

@@ -468,6 +468,8 @@ fn start_services(gui: &Rc<Gui>, provider: gtk::CssProvider, dev_run: bool) {
     gui.start_contacts_sync();
     gui.start_calendar_sync();
     gui.start_reminders();
+    #[cfg(target_os = "linux")]
+    if !dev_run { calendar_bus::register(gui); }
     if !dev_run { compose::Compose::offer_recovery(gui); }
     if !dev_run || demo_plain() {
         let g = Rc::downgrade(gui);

@@ -4,5 +4,6 @@
 	<!-- maintainer-needed -->
 	<use>
 		<flag name="blitz">Render mail with Blitz in a Bubblewrap sandbox. Disable for a text-only reader.</flag>
+		<flag name="kde">Show events and task deadlines in the calendar of Plasma's clock.</flag>
 	</use>
 </pkgmetadata>

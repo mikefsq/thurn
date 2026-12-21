@@ -184,6 +184,8 @@ impl CalendarWin {
                 else if let Err(e) = cal.show_tasks(&g.store, b.is_active()) {
                     return me.status.set_text(&e.to_string());
                 }
+                #[cfg(target_os = "linux")]
+                crate::calendar_bus::changed(&g);
                 me.reload();
             });
             buttons.append(&check);

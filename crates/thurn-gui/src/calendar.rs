@@ -132,7 +132,7 @@ pub struct CalendarWin {
     new_task: gtk::Entry,
 }
 
-fn palette(i: usize) -> &'static str {
+pub(crate) fn palette(i: usize) -> &'static str {
     const P: [&str; 8] = ["#3b82f6", "#16a34a", "#d97706", "#db2777", "#7c3aed", "#0891b2", "#dc2626", "#65a30d"];
     P[i % P.len()]
 }

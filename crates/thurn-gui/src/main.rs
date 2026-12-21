@@ -37,6 +37,8 @@ mod addressbook;
 mod background;
 #[cfg(target_os = "linux")]
 mod tray;
+#[cfg(target_os = "linux")]
+mod calendar_bus;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod badge;
 #[cfg(target_os = "macos")]

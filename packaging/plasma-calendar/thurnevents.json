@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Description": "Events and task deadlines from Thurn",
+        "Icon": "dev.thurn.Mail",
+        "Name": "Thurn"
+    },
+    "X-KDE-PlasmaCalendar-ConfigUi": "thurn/ThurnConfig.qml"
+}

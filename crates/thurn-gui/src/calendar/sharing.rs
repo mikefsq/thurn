@@ -315,6 +315,8 @@ impl CalendarWin {
                             if s.has_events() { me.show_calendar(s.id, true); }
                             if s.has_tasks() {
                                 if let Err(e) = s.show_tasks(&g.store, true) { return me.status.set_text(&e.to_string()); }
+                                #[cfg(target_os = "linux")]
+                                crate::calendar_bus::changed(&g);
                                 me.fill_tasks();
                             }
                             me.fill_side();

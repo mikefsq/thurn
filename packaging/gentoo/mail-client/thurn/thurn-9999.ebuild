@@ -6,7 +6,7 @@ EAPI=8
 # Keep in sync with workspace.package.rust-version in Cargo.toml.
 RUST_MIN_VER="1.96.0"
 
-inherit cargo desktop git-r3 xdg
+inherit cargo cmake desktop git-r3 xdg
 
 DESCRIPTION="Desktop and terminal clients for mail, calendars, and contacts"
 HOMEPAGE="https://github.com/mikefsq/thurn"
@@ -20,7 +20,7 @@ LICENSE+="
 	Unicode-3.0 Unlicense ZLIB
 "
 SLOT="0"
-IUSE="+blitz"
+IUSE="+blitz kde"
 
 # Keep native requirements aligned with packaging/debian/build-deps.txt, scripts/check-deps.sh,
 # macos.yml and windows.yml.
@@ -32,12 +32,26 @@ DEPEND="
 	x11-libs/cairo
 	x11-libs/gdk-pixbuf:2
 	x11-libs/pango
+	kde? (
+		>=dev-qt/qtbase-6.6:6[dbus]
+		>=dev-qt/qtdeclarative-6.6:6
+		kde-frameworks/kconfig:6[dbus]
+		kde-frameworks/kdeclarative:6
+	)
 "
+# The plugin is loaded by plasma-workspace, but Thurn runs without it.
 RDEPEND="${DEPEND}
 	app-crypt/gnupg
 	blitz? ( sys-apps/bubblewrap )
+	kde? (
+		kde-frameworks/kcmutils:6
+		kde-frameworks/kirigami:6
+	)
 "
-BDEPEND="virtual/pkgconfig"
+BDEPEND="
+	virtual/pkgconfig
+	kde? ( kde-frameworks/extra-cmake-modules )
+"
 
 src_unpack() {
 	git-r3_src_unpack
@@ -50,12 +64,22 @@ src_prepare() {
 	# Use the linker selected by Portage.
 	rm -f .cargo/config.toml || die
 	default
+	if use kde; then
+		CMAKE_USE_DIR="${S}/packaging/plasma-calendar"
+		BUILD_DIR="${WORKDIR}/plasma-calendar_build"
+		cmake_prepare
+	fi
 }
 
 src_configure() {
 	# Preserve debug information for Portage to split during installation.
 	export CARGO_PROFILE_RELEASE_STRIP=false
 	cargo_src_configure --workspace $(usev !blitz --no-default-features)
+	if use kde; then
+		# Plasma searches only Qt's own plugin and QML directories.
+		local mycmakeargs=( -DKDE_INSTALL_USE_QT_SYS_PATHS=ON )
+		cmake_src_configure
+	fi
 }
 
 src_compile() {
@@ -67,6 +91,9 @@ src_compile() {
 	export THURN_BUILD_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
 	cargo_src_compile
 	NO_GZIP=1 sh packaging/manpages.sh "$(cargo_target_dir)" "${T}" || die
+	if use kde; then
+		cmake_src_compile
+	fi
 }
 
 src_test() {
@@ -83,10 +110,17 @@ src_install() {
 	doins packaging/rules.toml
 	doman "${T}"/thurn.1 "${T}"/thurn-cli.1
 	dodoc LICENSE
+	if use kde; then
+		cmake_src_install
+	fi
 }
 
 pkg_postinst() {
 	xdg_pkg_postinst
 	elog "To use Thurn for mail links, choose it as your default email application."
 	elog "or run: xdg-mime default dev.thurn.Mail.desktop x-scheme-handler/mailto message/rfc822"
+	if use kde; then
+		elog "To show Thurn's calendars in Plasma's clock, restart plasmashell and"
+		elog "enable Thurn under Calendar in the clock's settings."
+	fi
 }
