@@ -37,7 +37,7 @@ jobs:
       UCRT64_BUILD_PACKAGES: >-
         mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
         mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-gpgme
-        mingw-w64-ucrt-x86_64-libgpg-error mingw-w64-ucrt-x86_64-libical
+        mingw-w64-ucrt-x86_64-libgpg-error mingw-w64-ucrt-x86_64-libical mingw-w64-ucrt-x86_64-python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,6 +55,9 @@ jobs:
           set -euo pipefail
           GITHUB_STEP_SUMMARY=$(cygpath -u "$GITHUB_STEP_SUMMARY")
           GITHUB_OUTPUT=$(cygpath -u "$GITHUB_OUTPUT")
+          # Stylo runs its Python generator from a native Windows build script, even during Clippy.
+          /ucrt64/bin/python.exe --version
+          echo "PYTHON3=$(cygpath -aw /ucrt64/bin/python.exe)" >> "$(cygpath -u "$GITHUB_ENV")"
           hash=$(bash scripts/ci-cargo-cache.sh id windows 2>>"$GITHUB_STEP_SUMMARY")
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
 

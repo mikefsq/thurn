@@ -241,7 +241,7 @@ impl Paths {
         #[cfg(windows)]
         {
             let home = platform::permissions::prepare_profile(dirs.data_local_dir())?;
-            return Ok(Self { config_file: home.join("config.toml"), data_dir: home.join("data") });
+            Ok(Self { config_file: home.join("config.toml"), data_dir: home.join("data") })
         }
         #[cfg(unix)]
         Ok(Self { config_file: dirs.config_dir().join("config.toml"), data_dir: dirs.data_dir().to_path_buf() })
