@@ -29,12 +29,15 @@ cat > "$work/no-brew.sb" <<'EOF'
 (allow default)
 (deny file-read* (subpath "/opt/homebrew") (subpath "/usr/local"))
 EOF
-run() (
+profile="$home/Thurn Test"
+clean_env() (
     cd "$home"
     /usr/bin/env -i HOME="$home" TMPDIR="$work/" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-        THURN_HOME="$home/Thurn Test" THURN_KEYRING=0 \
-        /usr/bin/sandbox-exec -f "$work/no-brew.sb" "$@"
+        THURN_HOME="$profile" THURN_KEYRING=0 "$@"
 )
+run() {
+    clean_env /usr/bin/sandbox-exec -f "$work/no-brew.sb" "$@"
+}
 # On the build host, verify that the sandbox really blocks Homebrew.
 for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
     if [[ -r "$brew" ]] && run /bin/cat "$brew" >/dev/null 2>&1; then
@@ -44,10 +47,23 @@ for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
 done
 run "$gui" --version
 run "$cli" --version
-archive="$work/Local archive"
-run "$cli" account add-local Test "$archive" --create
-printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test@example.org>\r\nContent-Type: text/html\r\n\r\n<p>Test body</p>\r\n' > "$archive/new/fixture"
-run "$cli" sync --once
-run "$cli" search --ids Portabilitycheck | grep -F Portabilitycheck
-run "$cli" db check
-run /usr/bin/perl -e 'alarm 60; exec @ARGV or die $!' "$gui" --check-render
+render=(/usr/bin/perl -e 'alarm 60; exec @ARGV or die $!' "$gui" --check-render)
+for kind in plain html; do
+    profile="$home/Thurn Test $kind"
+    archive="$work/Local archive $kind"
+    run "$cli" account add-local Test "$archive" --create
+    body='Test body'
+    if [[ $kind == html ]]; then body='<p>Test body</p>'; fi
+    printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test@example.org>\r\nContent-Type: text/%s\r\n\r\n%s\r\n' \
+        "$kind" "$body" > "$archive/new/fixture"
+    run "$cli" sync --once
+    run "$cli" search --ids Portabilitycheck | grep -F Portabilitycheck
+    run "$cli" db check
+    # macOS refuses sandbox_init in a child of sandbox-exec. Exercise GTK
+    # with Homebrew blocked, then let the HTML worker install its own sandbox.
+    if [[ $kind == plain ]]; then
+        run "${render[@]}"
+    else
+        clean_env "${render[@]}"
+    fi
+done

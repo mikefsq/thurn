@@ -1,6 +1,17 @@
 //! Run the public executable with an isolated, account-free profile.
 use std::process::{Command, Stdio};
 
+fn profile(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    // Windows temp directories can inherit broad access. Let Thurn create
+    // the profile with its private ACL before any fixture files are written.
+    let home = dir.path().join("profile");
+    #[cfg(windows)]
+    invoke(&home, &["paths"], 0);
+    #[cfg(not(windows))]
+    std::fs::create_dir(&home).unwrap();
+    home
+}
+
 fn invoke(home: &std::path::Path, args: &[&str], expected: i32) -> String {
     let result = Command::new(env!("CARGO_BIN_EXE_thurn-cli"))
         .env("THURN_HOME", home)
@@ -16,8 +27,9 @@ fn invoke(home: &std::path::Path, args: &[&str], expected: i32) -> String {
 
 #[test]
 fn usage_and_runtime_exit_codes() {
-    let home = tempfile::tempdir().unwrap();
-    let run = |args: &[&str], expected| invoke(home.path(), args, expected);
+    let dir = tempfile::tempdir().unwrap();
+    let home = profile(&dir);
+    let run = |args: &[&str], expected| invoke(&home, args, expected);
     for command in [
         "version",
         "--version",
@@ -29,7 +41,7 @@ fn usage_and_runtime_exit_codes() {
     ] {
         run(&[command], 0);
     }
-    assert!(!home.path().join("config.toml").exists());
+    assert!(!home.join("config.toml").exists());
     assert!(run(&["account", "list"], 0).contains("No accounts"));
     let message = run(&["folder"], 2);
     assert!(message.contains("thurn-cli folder") && !message.contains("thurn-cli calendar"));
@@ -89,8 +101,12 @@ fn usage_and_runtime_exit_codes() {
             run(&args.split_whitespace().collect::<Vec<_>>(), 1).contains("Missing configuration")
         );
     }
-    assert!(!home.path().join("config.toml").exists());
-    assert!(!home.path().join("data").exists());
+    assert!(!home.join("config.toml").exists());
+    // Windows validates both the profile and data ACLs during discovery.
+    #[cfg(windows)]
+    assert!(home.join("data").read_dir().unwrap().next().is_none());
+    #[cfg(not(windows))]
+    assert!(!home.join("data").exists());
     run(&["contacts", "new-local", "Book"], 0);
     assert!(run(&["compose"], 1).contains("Add a mail account"));
     for args in [
@@ -144,7 +160,7 @@ fn usage_and_runtime_exit_codes() {
     );
     run(&["contacts", "show", "Ann Lee", "--raw"], 0);
     run(&["contacts", "show", "--raw", "Ann Lee"], 0);
-    let mail = home.path().join("Maildir");
+    let mail = home.join("Maildir");
     run(
         &[
             "account",
@@ -157,7 +173,7 @@ fn usage_and_runtime_exit_codes() {
     );
     run(&["doctor"], 0);
     run(&["account", "test", "Disk"], 0);
-    std::fs::rename(&mail, home.path().join("Offline")).unwrap();
+    std::fs::rename(&mail, home.join("Offline")).unwrap();
     assert!(run(&["doctor"], 1).contains("check(s) failed"));
 }
 
@@ -167,8 +183,8 @@ fn partial_dav_failures_preserve_successes_and_exit_one() {
     use thurn_core::{Paths, store::Store};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path();
+    let dir = tempfile::tempdir().unwrap();
+    let home = profile(&dir);
     let paths = Paths {
         config_file: home.join("config.toml"),
         data_dir: home.join("data"),
@@ -241,7 +257,7 @@ fn partial_dav_failures_preserve_successes_and_exit_one() {
         }
     });
     let result = invoke(
-        home,
+        &home,
         &["contacts", "import", home.join("in.vcf").to_str().unwrap()],
         1,
     );
@@ -249,7 +265,7 @@ fn partial_dav_failures_preserve_successes_and_exit_one() {
     let cards = Store::open(&paths).unwrap().cards(Some(book)).unwrap();
     assert_eq!(cards.len(), 1);
     assert!(cards[0].url.ends_with("/good.vcf"));
-    let result = invoke(home, &["dav", "calendars"], 1);
+    let result = invoke(&home, &["dav", "calendars"], 1);
     assert!(
         result.contains("1 of 2 servers failed") && result.contains("Events [people]"),
         "{result}"
@@ -260,7 +276,8 @@ fn partial_dav_failures_preserve_successes_and_exit_one() {
 #[test]
 fn task_done_requires_one_title_within_the_selected_list() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |args: &[&str], code| invoke(dir.path(), args, code);
+    let home = profile(&dir);
+    let run = |args: &[&str], code| invoke(&home, args, code);
     for name in ["Work", "Home"] {
         run(&["calendar", "new-task-list", name], 0);
         run(&["calendar", "task-add", "Same", "--calendar", name], 0);

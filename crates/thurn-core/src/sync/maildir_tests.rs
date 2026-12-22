@@ -61,7 +61,8 @@ impl Remote for Server {
 pub(crate) fn fixture() -> (tempfile::TempDir, Ctx, Store, i64, i64, mpsc::Receiver<Event>) {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths {
-        data_dir: dir.path().into(),
+        // Store::open creates the data directory with the platform's private permissions.
+        data_dir: dir.path().join("data"),
         config_file: dir.path().join("config.toml"),
     };
     let config: Config = toml::from_str(

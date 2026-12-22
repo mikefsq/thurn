@@ -446,7 +446,7 @@ mod tests {
         let password = "SyntheticPassword-806721";
         let refresh = "SyntheticRefresh-175924";
         let encoded = base64::engine::general_purpose::STANDARD.encode(format!("user=test@example.org\x01auth=Bearer {access}\x01\x01"));
-        fs::create_dir_all(paths.tokens())?;
+        crate::platform::permissions::private_dir().recursive(true).create(paths.tokens())?;
         let token = serde_json::json!({"access_token":access,"refresh_token":refresh,"expires_at":4102444800i64});
         crate::platform::filesystem::replace_private(&paths.tokens().join("test.json"), crate::oauth::encode_token(token.to_string().as_bytes())?.as_ref())?;
         let path = super::init(&paths)?;

@@ -161,7 +161,7 @@ jobs:
               cargo test --locked --workspace --features thurn-gui/macos-gui --test macos-gui -- --ignored "$case"
           done
 
-      - name: Install from the DMG and test the app and CLI without Homebrew access
+      - name: Test the DMG without Homebrew and verify sandboxed HTML rendering
         timeout-minutes: 5
         run: packaging/macos/test-dmg.sh Thurn-macos-arm64.dmg
 

@@ -773,7 +773,7 @@ mod http_tests {
             client_id = "test-client"
         "#;
         let Ok(case) = std::env::var(CASE) else {
-            let home = tempfile::tempdir()?;
+            let home = crate::platform::permissions::temp_dir(&std::env::temp_dir(), "thurn-graph-")?;
             std::fs::write(home.path().join(".thurn-fixture-profile"), [])?;
             std::fs::write(home.path().join("config.toml"), CONFIG)?;
             for case in ["url", "token", "both"] {
