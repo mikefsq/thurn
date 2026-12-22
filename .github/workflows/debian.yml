@@ -25,21 +25,10 @@ jobs:
       platform: linux
       targets: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 
-  # Run once per native architecture, shared by the Debian and Ubuntu packages.
-  # The full GTK suite already includes the cross-platform smoke cases.
+  # amd64 only. arm64 code is tested by its package build (cargo test --release).
   gui:
-    name: Linux desktop (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-            suite: --gtk-tests
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            suite: --gtk-smoke
+    name: Linux desktop
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     defaults:
       run:
@@ -48,7 +37,6 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/target/ci-cargo
       CARGO_TARGET_DIR: target/ci
       CARGO_INCREMENTAL: '0'
-      THURN_GTK_SUITE: ${{ matrix.suite }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,7 +78,7 @@ jobs:
       # Same entry points as local make test.
       - name: Test Blitz live reader and offline worker
         run: make test TESTS=blitz
-      - name: Test background behavior and GTK (${{ matrix.suite }})
+      - name: Test background behavior and GTK
         run: make test TESTS=gtk
       - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
@@ -101,11 +89,8 @@ jobs:
 
   build:
     timeout-minutes: 110
-    # Compile alongside both native GUI jobs. Check the matching one before upload.
-    needs: sbom
-    permissions:
-      contents: read
-      actions: read
+    # Package only after desktop tests pass.
+    needs: [sbom, gui]
     name: ${{ matrix.target }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     env:
@@ -250,12 +235,6 @@ jobs:
             apt-get install -y --no-install-recommends gnome-keyring libsecret-tools python3
             THURN_TEST_CLI=/usr/bin/thurn-cli sh /scripts/e2e_credentials.sh
           '
-
-      - name: Require the matching desktop tests before upload
-        timeout-minutes: 65
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci-wait-for-desktop.sh "${{ matrix.arch }}"
 
       - name: Upload desktop package and checksum
         uses: ./.github/actions/upload-package

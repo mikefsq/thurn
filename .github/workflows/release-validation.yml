@@ -20,9 +20,6 @@ jobs:
     uses: ./.github/workflows/audit.yml
 
   linux:
-    permissions:
-      contents: read
-      actions: read
     uses: ./.github/workflows/debian.yml
     secrets:
       THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}

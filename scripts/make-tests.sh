@@ -129,8 +129,7 @@ if selected blitz; then
 fi
 if selected gtk; then
     if [[ $os == Linux ]]; then
-        # CI arm64 runner set THURN_GTK_SUITE=--gtk-smoke.
-        sh scripts/test-gui.sh "${THURN_GTK_SUITE:---gtk-tests}"
+        sh scripts/test-gui.sh --gtk-tests
     else
         while read -r name; do gui_case "$name" </dev/null; done < scripts/gtk-smoke.txt
         if [[ $os == Darwin ]]; then gui_case tray::macos::dock_actions_and_background_lifetime; fi
