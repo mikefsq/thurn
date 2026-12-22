@@ -55,6 +55,8 @@ fn watch_events(own: Vec<(std::path::PathBuf, UnboundedSender<Kick>)>) -> Result
             // After cur/ or new/ the remaining component is a message filename.
             let staged = relative.iter().take_while(|c| *c != "cur" && *c != "new").any(|c| c == "tmp");
             if staged { continue; }
+            #[cfg(target_os = "macos")]
+            if macos::ignore_event(ev.kind, relative, p) { continue; }
             // Windows reports FILE_ACTION_MODIFIED on cur/new and their
             // ancestors during delivery. Keep in-place message edits and
             // let the create, rename and remove events track membership.

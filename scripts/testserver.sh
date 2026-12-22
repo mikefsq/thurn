@@ -115,7 +115,8 @@ bind = "[::]:587"
 protocol = "smtp"
 [server.listener.http]
 protocol = "http"
-bind = "[::]:8080"
+# The importer follows the advertised JMAP URL inside the container.
+bind = "[::]:31880"
 [server.auto-ban.auth]
 rate = "100000/1s"
 [storage]
@@ -185,7 +186,7 @@ stalwart_up() {
         fi
         "$engine" run -d --name thurn-stalwart --network thurn-net --restart unless-stopped "$@" --user "$(id -u):$(id -g)" \
             --sysctl net.ipv4.ip_unprivileged_port_start=143 \
-            -p 127.0.0.1:31880:8080 -p 127.0.0.1:31243:143 -p 127.0.0.1:31587:587 \
+            -p 127.0.0.1:31880:31880 -p 127.0.0.1:31243:143 -p 127.0.0.1:31587:587 \
             -v "$DIR/stalwart:/opt/stalwart-mail" "$STALWART_IMAGE" >/dev/null
         for _ in $(seq 50); do
             curl -s -o /dev/null http://127.0.0.1:31880/.well-known/jmap && break
@@ -201,7 +202,7 @@ stalwart_up() {
 # Run the Linux importer inside the server even on a macOS host. The seed
 # directory is already mounted at /opt/stalwart-mail/seed.
 import_maildir() {
-    "$engine" exec thurn-stalwart /usr/local/bin/stalwart-cli -u http://127.0.0.1:8080 \
+    "$engine" exec thurn-stalwart /usr/local/bin/stalwart-cli -u http://127.0.0.1:31880 \
         -c admin:adminpass import messages -f maildir "$1" "/opt/stalwart-mail/seed/$2"
 }
 
@@ -291,8 +292,14 @@ up() {
     # Seeded Maildirs belong to the host user. Map that user to Dovecot's
     # vmail account so it can create indexes and subscriptions under Podman.
     set --
-    if [ "$("$engine" info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
+    rootless=$("$engine" info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)
+    if [ "$rootless" = true ]; then
         set -- --userns=keep-id:uid=1000,gid=1000 --user vmail
+    elif [ "$rootless" = false ] && [ "${engine##*/}" = podman ] && [ "$(uname -s)" = Darwin ]; then
+        # Rootful Podman on macOS preserves host ownership on shared folders.
+        # Map vmail to the seeder and keep other container IDs in the VM's high range.
+        set -- --uidmap 0:100000:1000 --uidmap "1000:$(id -u):1" --uidmap 1001:101001:64535 \
+               --gidmap 0:100000:1000 --gidmap "1000:$(id -g):1" --gidmap 1001:101001:64535
     fi
     "$engine" run -d --name $NAME --restart unless-stopped "$@" \
         -e USER_PASSWORD=pass \

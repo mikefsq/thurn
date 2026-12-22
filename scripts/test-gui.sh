@@ -19,6 +19,11 @@ EOF
 case "${1:-}" in
     ""|--blitz-tests) exec_test="sh scripts/test-blitz.sh" ;;
     --gtk-tests|--gtk-smoke) exec_test="/usr/bin/python3 -I -u scripts/e2e_background.py $1" ;;
+    --gtk-case)
+        # The Debian image receives a single prebuilt test executable.
+        THURN_HOME=$(mktemp -d "$XDG_RUNTIME_DIR/profile.XXXXXXXX")
+        export THURN_HOME
+        exec_test="/gtk-test --ignored --exact ${2:?missing GTK test name}" ;;
     --soak) export THURN_SOAK_CYCLES="${THURN_SOAK_CYCLES:-100}"
         exec_test="sh scripts/test-performance.sh --soak" ;;
     --performance) exec_test="sh scripts/test-performance.sh" ;;
@@ -27,12 +32,11 @@ esac
 if command -v weston >/dev/null; then
     # Headless Weston has no input seat for popup grabs or the clipboard.
     # Give Weston a virtual X display for the GTK suite. Thurn stays on Wayland.
-    if [ "${1:-}" = --gtk-tests ] || [ "${1:-}" = --gtk-smoke ]; then
+    case "${1:-}" in
         # Leave room for the 1440×900 window tests and compositor decorations.
-        set -- xvfb-run -a -s "-screen 0 1920x1200x24 -nolisten tcp"
-    else
-        set --
-    fi
+        --gtk-*) set -- xvfb-run -a -s "-screen 0 1920x1200x24 -nolisten tcp" ;;
+        *) set -- ;;
+    esac
     dbus-run-session --config-file="$XDG_RUNTIME_DIR/bus.conf" -- "$@" sh -ec '
         if [ -n "${DISPLAY:-}" ]; then
             weston --backend=x11 --width=1800 --height=1120 --renderer=pixman --socket=thurn-test --idle-time=0 &
@@ -49,6 +53,7 @@ if command -v weston >/dev/null; then
             sleep .1
         done
         test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+        if [ "$1" = /gtk-test ]; then export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"; fi
         "$@"
     ' sh $exec_test
 else

@@ -177,7 +177,7 @@ impl Snapshot {
         self.0[0].mtime.max(self.0[1].mtime)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn same_dirs(self, other: Self) -> bool {
         self.0.iter().zip(other.0).all(|(a,b)| a.id == b.id)
     }
@@ -207,13 +207,43 @@ pub fn flush(dir: &Path) -> std::io::Result<()> {
     filesystem::flush_batch(dir)
 }
 
+// FSEvents can report a write, metadata change and unpaired rename for the
+// same download. A later edit or replacement at that path must still wake sync.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    id: filesystem::FileId,
+    size: u64,
+    pub(crate) modified: i64,
+}
+
+#[cfg(target_os = "macos")]
+impl FileStamp {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() { return None; }
+        Some(Self {
+            id: filesystem::inspect(path, &meta).ok()?.0,
+            size: meta.len(),
+            modified: filesystem::modified_ns(&meta),
+        })
+    }
+}
+
+struct Download {
+    at: Instant,
+    dest: PathBuf,
+    #[cfg(target_os = "macos")]
+    stamp: Option<FileStamp>,
+}
+
 // The watcher can see both a rename-to and a paired rename for one download.
 // A late or evicted notification safely falls back to normal reconciliation.
-static DOWNLOADS: Mutex<VecDeque<(Instant, PathBuf)>> = Mutex::new(VecDeque::new());
+static DOWNLOADS: Mutex<VecDeque<Download>> = Mutex::new(VecDeque::new());
 
-fn recent_downloads() -> std::sync::MutexGuard<'static, VecDeque<(Instant, PathBuf)>> {
+fn recent_downloads() -> std::sync::MutexGuard<'static, VecDeque<Download>> {
     let mut recent = DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
-    while recent.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(5)) {
+    while recent.front().is_some_and(|d| d.at.elapsed() > Duration::from_secs(5)) {
         recent.pop_front();
     }
     recent
@@ -223,29 +253,43 @@ fn recent_downloads() -> std::sync::MutexGuard<'static, VecDeque<(Instant, PathB
 /// use deliver() directly and must wake the account.
 pub(crate) fn deliver_download(dir: &Path, e: &Entry, raw: &[u8], link_from: Option<&Path>) -> std::io::Result<PathBuf> {
     let dest = dir.join(e.rel());
-    {
+    deliver_with(&dest, dir, raw, link_from, |_source| {
+        #[cfg(target_os = "macos")]
+        let stamp = FileStamp::read(_source);
         let mut recent = recent_downloads();
         if recent.len() >= 1024 { recent.pop_front(); }
-        recent.push_back((Instant::now(), dest.clone()));
-    }
-    deliver(dir, e, raw, link_from).inspect_err(|_| {
-        recent_downloads().retain(|(_, path)| *path != dest);
-    })
+        recent.push_back(Download {
+            at: Instant::now(),
+            dest: dest.clone(),
+            #[cfg(target_os = "macos")]
+            stamp,
+        });
+    }).inspect_err(|_| recent_downloads().retain(|d| d.dest != dest))?;
+    Ok(dest)
 }
 
 pub(crate) fn just_downloaded(path: &Path) -> bool {
-    recent_downloads().iter().rev().any(|(_, dest)| dest == path)
+    #[cfg(target_os = "macos")]
+    {
+        let stamp = recent_downloads().iter().rev().find(|d| d.dest == path).and_then(|d| d.stamp);
+        stamp.is_some() && stamp == FileStamp::read(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    recent_downloads().iter().rev().any(|d| d.dest == path)
 }
 
 /// Stage bytes in tmp/ before publishing the complete file. An identical source can be hard-linked.
 /// Call `flush` after the batch for durability.
 pub fn deliver(dir: &Path, e: &Entry, raw: &[u8], link_from: Option<&Path>) -> std::io::Result<PathBuf> {
     let dest = dir.join(e.rel());
-    if let Some(src) = link_from
-        && permissions::can_link_private(src)
-        && fs::hard_link(src, &dest).is_ok()
-    {
-        return Ok(dest);
+    deliver_with(&dest, dir, raw, link_from, |_| {})?;
+    Ok(dest)
+}
+
+fn deliver_with(dest: &Path, dir: &Path, raw: &[u8], link_from: Option<&Path>, before_publish: impl Fn(&Path)) -> std::io::Result<()> {
+    if let Some(src) = link_from && permissions::can_link_private(src) {
+        before_publish(src);
+        if fs::hard_link(src, dest).is_ok() { return Ok(()); }
     }
     // Never reuse a temporary inode left by an older writer. It could
     // have broader permissions or another link outside the cache.
@@ -253,14 +297,15 @@ pub fn deliver(dir: &Path, e: &Entry, raw: &[u8], link_from: Option<&Path>) -> s
     permissions::check_path(&dir.join("tmp"))?;
     let mut file = tempfile::NamedTempFile::new_in(dir.join("tmp"))?;
     file.write_all(raw)?;
+    before_publish(file.path());
     #[cfg(windows)]
     {
         file.as_file().sync_all()?;
-        filesystem::move_file(&file.into_temp_path(), &dest, true)?;
+        filesystem::move_file(&file.into_temp_path(), dest, true)?;
     }
     #[cfg(unix)]
-    file.persist(&dest)?;
-    Ok(dest)
+    file.persist(dest)?;
+    Ok(())
 }
 
 pub fn rename(dir: &Path, from: &Entry, to: &Entry) -> std::io::Result<()> {

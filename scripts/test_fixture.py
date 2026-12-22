@@ -106,8 +106,10 @@ class FixtureTests(unittest.TestCase):
             url = f"http://127.0.0.1:{proxy.server_port}"
             env = fixture.environment(home, server.server_port, "dummy-bearer", HTTP_PROXY=url, HTTPS_PROXY=url,
                                       http_proxy=url, https_proxy=url, NO_PROXY="", no_proxy="")
-            subprocess.run([prod, "account", "add", "me@example.test", "--provider", "microsoft",
-                            "--client-id", "test-app", "--no-test"], env=env, check=True, capture_output=True)
+            # Keep setup noninteractive even when make e2e runs in a terminal.
+            code, out = run(home, "account", "add", "me@example.test", "--provider", "microsoft",
+                            "--client-id", "test-app", "--no-test", cli=prod, env=env, timeout=10)
+            self.assertEqual(code, 0, out)
             for binary in [prod, test]:
                 for settings in [dict(THURN_GRAPH_TOKEN=None), dict(THURN_GRAPH_URL=None),
                                  dict(THURN_GRAPH_TOKEN=""), dict(THURN_GRAPH_URL="https://example.invalid")]:

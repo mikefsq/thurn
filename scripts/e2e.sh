@@ -2,6 +2,9 @@
 # With no group, run all scenarios locally. CI runs each group in its own step
 # on the same runner with the same compiled binaries and disposable servers.
 set -eu
+# Captured CLI prompts are invisible to the caller. Scenarios that test
+# interactive commands supply their own input explicitly.
+exec </dev/null
 cd "$(dirname "$0")/.."
 profile=dev
 if [ "${1:-}" = --release ]; then profile=release; shift; fi

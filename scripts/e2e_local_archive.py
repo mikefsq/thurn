@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env = profile_env(tmp)
 
     def run(*args, error=None):
-        p = subprocess.run([CLI, *args], env=env, capture_output=True, text=True, timeout=30)
+        p = subprocess.run([CLI, *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         if error:
             assert p.returncode and error in p.stderr, (args, p.stdout, p.stderr)
         else:

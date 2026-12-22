@@ -1,0 +1,10 @@
+# Run the compiled GTK test against Debian 13's display stack.
+FROM debian:trixie
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libgtk-4-1 libgpgme11t64 libical3t64 fonts-dejavu-core adwaita-icon-theme \
+        weston xvfb xauth dbus-daemon \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd --create-home tester
+USER tester
+ENV GTK_A11Y=none GTK_IM_MODULE=gtk-im-context-simple THURN_KEYRING=0
+ENTRYPOINT ["sh", "/scripts/test-gui.sh", "--gtk-case"]

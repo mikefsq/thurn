@@ -82,6 +82,11 @@ jobs:
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
       - name: Test Blitz live reader and offline worker
         run: scripts/test-gui.sh --blitz-tests
+      - name: Prepare Debian 13 for the account color layout test
+        if: matrix.suite == '--gtk-tests'
+        run: |
+          docker build -t thurn-gtk:debian13 -f packaging/Dockerfile.gtk packaging
+          echo "THURN_GTK_IMAGE=thurn-gtk:debian13" >> "$GITHUB_ENV"
       - name: Test Linux background behavior and GTK (${{ matrix.suite }})
         run: scripts/test-gui.sh ${{ matrix.suite }}
       - name: Save compiled dependencies

@@ -239,20 +239,19 @@ fn account_colors_follow_messages() -> anyhow::Result<()> {
     let (_app, g, _db, first, second) = test_mailboxes()?;
     let action = layout_actions(&g);
     let stripe = |account: &str| {
-        find(g.list.view.upcast_ref(), &|b: &gtk::Box| {
-            b.has_css_class("account-stripe")
-                && b.is_mapped()
-                && b.width() >= 4
-                && b.height() > 0
-                && b.tooltip_text().as_deref() == Some(account)
+        find(g.list.view.upcast_ref(), &|area: &gtk::DrawingArea| {
+            area.has_css_class("account-stripe")
+                && area.is_mapped()
+                && area.width() >= 4
+                && area.height() > 0
+                && area.tooltip_text().as_deref() == Some(account)
         })
     };
     let visible = |key: &str| g.list.column(key).unwrap().is_visible();
-    let check_stripe = |stripe: gtk::Box| {
+    let check_stripe = |stripe: gtk::DrawingArea| {
         // The cell ends at the row separator. Only the text keeps its vertical padding.
         let row = stripe.parent().unwrap().parent().unwrap();
-        let paint = stripe.first_child().unwrap();
-        assert_eq!(paint.height(), row.height());
+        assert_eq!(stripe.height(), row.height());
     };
     wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400 && g.search.width() > 0);
     assert!(visible("mailbox") && !visible("account-color"));

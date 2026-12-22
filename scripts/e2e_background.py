@@ -591,6 +591,11 @@ conn.getresponse().read()
             else:
                 env["THURN_TEST_BLITZ_BIN"] = str(cli.with_name("thurn"))
             command = [binary, "--ignored", "--exact", case]
+            if case == "layout::account_colors_follow_messages" and os.environ.get("THURN_GTK_IMAGE"):
+                # Keep the normal test selection and timeout. Only the GTK runtime changes.
+                command = ["docker", "run", "--rm", "--network=none",
+                           "-v", f"{binary}:/gtk-test:ro", "-v", f"{ROOT}/scripts:/scripts:ro",
+                           os.environ["THURN_GTK_IMAGE"], case]
             if case.endswith("prompt_retries_and_unlocks"):
                 # Create the vault first, then restart in the same profile to unlock it.
                 subprocess.run(command, env=env, check=True, timeout=90)
