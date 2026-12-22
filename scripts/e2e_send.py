@@ -117,11 +117,16 @@ c.logout()
 print("7. send later")
 n_before = mailpit("/messages")["total"]
 out = run(["compose"], to="later@x.example", subject="later-e2e", body="in an hour\n", **{"send-at": "+1h"})
-check("Scheduled for" in out and mailpit("/messages")["total"] == n_before, f"scheduled, not sent ({out.strip().splitlines()[-2] if out.strip() else out!r})")
+n_after = mailpit("/messages")["total"]
+scheduled = "Scheduled for" in out and n_after == n_before
+check(scheduled, "scheduled, not sent")
+if not scheduled:
+    # Show the whole CLI output and Mailpit count: a partial line hides the cause.
+    print(f"       mailpit {n_before} → {n_after}, output:\n{out}")
 sync()
 c = imap()
 uid = search(c, "Drafts", 'SUBJECT "later-e2e"')
-_, d = c.uid("FETCH", uid[0], "(BODY.PEEK[HEADER.FIELDS (X-THURN-SEND-AT)])")
+d = c.uid("FETCH", uid[0], "(BODY.PEEK[HEADER.FIELDS (X-THURN-SEND-AT)])")[1] if uid else [(b"", b"")]
 check(b"X-Thurn-Send-At" in d[0][1], "the draft on the server carries the time")
 # A local schedule authorizes delivery. Matching headers received from the server cannot.
 out = run(["compose"], to="due@x.example", subject="due-e2e", body="it is time\n", **{"send-at": "+1m"})

@@ -7,7 +7,7 @@ export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 export THURN_TEST_BLITZ_BIN="$target/debug/thurn"
 # --bin without -p keeps workspace feature set, so CI dependency cache matches.
-set -- --locked --bin thurn
+set -- --locked --features thurn-core/test-clock --bin thurn
 export THURN_HOME="$(mktemp -d "$XDG_RUNTIME_DIR/blitz.XXXXXXXX")"
 cargo build "$@"
 log="$XDG_RUNTIME_DIR/blitz-test.log"

@@ -22,12 +22,17 @@ fn main() {
     println!("cargo:rustc-env=THURN_GIT_BRANCH={branch}");
     println!("cargo:rustc-env=THURN_BUILD_DATE={}", date.unwrap_or_else(|| "unknown".into()));
     // Refresh version information when Git refs or build overrides change.
+    // Watch only existing paths: Cargo reruns this script on every build for a
+    // missing path (shallow CI checkouts have no packed-refs), and that
+    // recompiles thurn-core and every dependent crate each time.
     if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
-        for f in ["HEAD", "refs/tags", "packed-refs"] {
-            println!("cargo:rerun-if-changed={dir}/{f}");
-        }
-        if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {
-            println!("cargo:rerun-if-changed={dir}/{r}");
+        let mut watch = vec!["HEAD".to_string(), "refs/tags".into(), "packed-refs".into()];
+        watch.extend(git(&["symbolic-ref", "-q", "HEAD"]));
+        for f in watch {
+            let path = std::path::Path::new(&dir).join(f);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
         }
     }
     for k in ["THURN_GIT_HASH", "THURN_GIT_TAG", "THURN_GIT_BRANCH", "THURN_BUILD_DATE"] {

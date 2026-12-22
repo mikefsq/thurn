@@ -64,11 +64,12 @@ native_path() {
 export THURN_KEYRING=0 GSK_RENDERER=cairo
 # Space and non-ASCII name catch path quoting bugs.
 export THURN_HOME="$(native_path "$work/Thurn Résumé")"
-workspace_test() { cargo test --locked --workspace "$@"; }
+# Dev builds always use test-clock, so build and test share one tokio build.
+workspace_test() { cargo test --locked --workspace --features thurn-core/test-clock "$@"; }
 
 # Take the executable path from Cargo, including custom target directories.
 build_binary() {
-    cargo build --locked --bin "$1" --message-format=json-render-diagnostics |
+    cargo build --locked --features thurn-core/test-clock --bin "$1" --message-format=json-render-diagnostics |
         python3 -I -c 'import json, sys
 paths = [m["executable"] for m in map(json.loads, sys.stdin)
          if m.get("executable") and m["target"]["name"] == sys.argv[1]]

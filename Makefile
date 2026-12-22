@@ -2,7 +2,7 @@
 .PHONY: build help release clean docs clippy outdated update security sbom test e2e app dmg notarize
 
 build: ## Build the workspace with the incremental dev profile (default)
-	cargo build --locked --workspace
+	cargo build --locked --workspace --features thurn-core/test-clock
 
 help: ## List targets and test groups
 	@awk -F ': ## ' '/^[a-z]+: ## / { printf "  %-12s %s\n", $$1, $$2 }' Makefile

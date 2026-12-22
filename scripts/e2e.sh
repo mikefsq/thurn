@@ -21,7 +21,7 @@ export THURN_TEST_CLI
 
 # Workspace feature set, same as make test, so compiled dependencies are shared.
 test_rust() {
-    cargo test --locked --profile "$profile" --workspace "$@"
+    cargo test --locked --profile "$profile" --workspace --features thurn-core/test-clock "$@"
 }
 
 if [ "$group" = prepare ] || [ "$group" = all ]; then

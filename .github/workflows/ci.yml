@@ -80,15 +80,16 @@ jobs:
         if: matrix.compiler == 'minimum'
         run: cargo check --locked --workspace --all-targets
 
-      - name: Workspace, calendar zone, crypto and Maildir tests
-        if: matrix.compiler == 'pin'
-        run: make test TESTS=workspace,calendar,crypto,maildir
-
+      # Lint first: fails in about a minute instead of after the tests.
       - name: Clippy
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.compiler == 'pin'
         run: |
           rustup component add clippy --toolchain "$RUSTUP_TOOLCHAIN"
           make clippy
+
+      - name: Workspace, calendar zone, crypto and Maildir tests
+        if: matrix.compiler == 'pin'
+        run: make test TESTS=workspace,calendar,crypto,maildir
 
       - name: Save compiled dependencies
         if: (github.event_name == 'push' || matrix.compiler == 'minimum') && steps.cargo-cache.outputs.cache-hit != 'true'

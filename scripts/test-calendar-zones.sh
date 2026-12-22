@@ -12,6 +12,6 @@ for TZ in UTC America/New_York Europe/Berlin; do
         "$3" calendar --quiet
     else
         # Match the workspace feature set and profile to reuse compiled tests.
-        cargo test --locked --workspace --lib --bin thurn-cli "$@" calendar --quiet
+        cargo test --locked --workspace --features thurn-core/test-clock --lib --bin thurn-cli "$@" calendar --quiet
     fi
 done
