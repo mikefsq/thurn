@@ -322,23 +322,29 @@ fn read_updates_preserve_scroll_selection_and_thread_scope() {
 }
 
 #[test]
-#[ignore = "requires a GTK display"]
+#[ignore = "requires a GTK display and a new or empty THURN_HOME"]
 fn paged_swaps_and_deltas_keep_live_rows() -> anyhow::Result<()> {
     run_paged_swaps_and_deltas_keep_live_rows()
 }
 
 pub(crate) fn run_paged_swaps_and_deltas_keep_live_rows() -> anyhow::Result<()> {
+    let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
+    assert!(home.is_absolute() && (!home.try_exists()? || home.read_dir()?.next().is_none()));
+    let paths = thurn_core::Paths::discover()?;
+    assert_eq!(paths.config_file, home.join("config.toml"));
     init_list_test();
+    // GTK releases paged SQLite readers asynchronously. Give each case its
+    // own database and let the harness remove both after this process exits.
     for threaded in [true, false] {
-        check_paged_swaps(threaded)?;
+        let mut case = paths.clone();
+        case.data_dir.push(if threaded { "threaded" } else { "flat" });
+        check_paged_swaps(case, threaded)?;
     }
     Ok(())
 }
 
-fn check_paged_swaps(threaded: bool) -> anyhow::Result<()> {
-    use thurn_core::{Paths, store::{Store, parse_header, browse::Browse}};
-    let dir = std::env::temp_dir().join(format!("thurn-swap-test-{}", std::process::id()));
-    let paths = Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() };
+fn check_paged_swaps(paths: thurn_core::Paths, threaded: bool) -> anyhow::Result<()> {
+    use thurn_core::store::{Store, parse_header, browse::Browse};
     let writer = Store::open(&paths)?;
     let folder = writer.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
     let raw = b"Subject: Test\r\n\r\n";
@@ -529,13 +535,10 @@ fn check_paged_swaps(threaded: bool) -> anyhow::Result<()> {
         assert!(list.lines().line(1).unwrap().open);
         assert!((adj.value() - before - height).abs() < 2.0, "{before} + {height} vs {}", adj.value());
     }
-    // Detach the paged model before deleting its SQLite files. GTK can
-    // keep the view alive after close, and Windows locks open files.
+    // GTK can keep the view alive after close.
     list.switch_view(None, false);
     win.close();
     scroll.set_child(gtk::Widget::NONE);
-    drop((writer, list, win, scroll));
-    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 

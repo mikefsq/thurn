@@ -467,6 +467,13 @@ fn responsive_windows() -> anyhow::Result<()> {
     g.interface_points.set(Some(10));
     g.apply_text_sizes();
     size(composer.window(), 1070, 690);
+    // The toolbar switches its stacks on an idle callback after resize.
+    // Wait for the toolbar copy, excluding the one in More.
+    let toolbar_later = find(composer.window().upcast_ref(), &|b: &gtk::Button| {
+        b.label().as_deref() == Some("Send Later…") && b.native() == composer.window().native()
+    })
+    .expect("Send Later toolbar button");
+    wait(|| toolbar_later.is_mapped() && toolbar_later.width() > 0 && toolbar_later.height() > 0);
     assert!(more.is_mapped());
     button(composer.window(), "Send Later…");
     menu_button("Save as Template");

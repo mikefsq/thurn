@@ -555,6 +555,9 @@ def gtk_tests(home, address, profile, cli, *, smoke):
         assert f"{case}: test" in available, case
         with tempfile.TemporaryDirectory(dir=home) as profile:
             env = gtk_env(profile, address)
+            if case == "list::cells::glyph::tests::native_buttons_keep_accessibility_and_thread_actions":
+                # Keep accessible properties and states without a desktop AT-SPI bus.
+                env["GTK_A11Y"] = "test"
             if env.get("GDK_BACKEND") == "wayland":
                 # These tests synthesize clicks and replace entries before a
                 # Wayland input method can finish its asynchronous focus cycle.
