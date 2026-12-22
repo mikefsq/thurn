@@ -56,11 +56,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap
-          # Export the image so Blitz can run its own nested Bubblewrap sandbox.
+          # Use the image as the desktop service's root filesystem.
           docker buildx build --build-arg RUNNER_UID="$(id -u)" \
             --output "type=local,dest=$RUNNER_TEMP/thurn-desktop" \
             -f packaging/Dockerfile.gtk packaging
-      - name: Check Blitz sandbox support
+      - name: Prepare the runner's Bubblewrap profile for Blitz
         run: |
           # Ubuntu 24.04 can deny the UID mapping needed by the reader sandbox.
           # Load Ubuntu's restricted bubblewrap profile only on affected runners.
@@ -69,16 +69,19 @@ jobs:
             sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
             bwrap --unshare-user --ro-bind / / /usr/bin/true
           fi
-      - name: Identify the Debian desktop toolchain
-        id: toolchain
+      - name: Check Debian 13 and the Blitz sandbox
         run: |
           rustup toolchain install "$(scripts/rust-version.sh pin)" --profile minimal --no-self-update
           bash scripts/ci-gui-debian.sh sh -ec '
             . /etc/os-release
             echo "$PRETTY_NAME, GTK $(pkg-config --modversion gtk4)"
             test "$ID:$VERSION_ID" = debian:13
+            test "$(id -un)" = tester
             bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev /usr/bin/true
           '
+      - name: Identify the Debian desktop toolchain
+        id: toolchain
+        run: |
           hash=$(bash scripts/ci-gui-debian.sh bash scripts/ci-cargo-cache.sh id ci)
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/cargo-downloads

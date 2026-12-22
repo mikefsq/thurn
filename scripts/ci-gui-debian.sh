@@ -3,16 +3,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=${RUNNER_TEMP:?}/thurn-desktop
-# Image exports can omit empty mount points. The root is read-only during tests.
-mkdir -p target "$root"/{dev,proc,tmp,run}
+mkdir -p target
 sysroot=$(rustc --print sysroot)
-# Keep only loopback for the fixtures. The runner fetches crates before the tests.
-exec bwrap --unshare-all --die-with-parent --new-session --clearenv \
-    --ro-bind "$root" / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run \
-    --tmpfs /home/tester --setenv HOME /home/tester --setenv LANG C.UTF-8 \
-    --ro-bind "$sysroot" /opt/rust --setenv PATH /opt/rust/bin:/usr/bin:/bin \
-    --ro-bind "$PWD" /src --bind "$PWD/target" /src/target --chdir /src \
-    --setenv CARGO_HOME /src/target/ci-cargo --setenv CARGO_NET_OFFLINE true \
-    --setenv CARGO_TARGET_DIR "${CARGO_TARGET_DIR:?}" --setenv CARGO_INCREMENTAL "${CARGO_INCREMENTAL:?}" \
-    --setenv CARGO_PROFILE_DEV_DEBUG "${CARGO_PROFILE_DEV_DEBUG:?}" \
-    "$@"
+uid=$(id -u)
+gid=$(id -g)
+# Ubuntu's Bubblewrap profile restricts its children, so reserve Bubblewrap for
+# Blitz. The system manager mounts Debian and starts the command as the runner.
+exec sudo systemd-run --quiet --wait --pipe --collect --service-type=exec \
+    --expand-environment=no --uid="$uid" --gid="$gid" \
+    -p RootDirectory="$root" -p MountAPIVFS=yes -p ProtectSystem=strict \
+    -p PrivateNetwork=yes -p PrivateDevices=yes \
+    -p TemporaryFileSystem=/tmp:mode=1777 \
+    -p TemporaryFileSystem="/home/tester:mode=700,uid=$uid,gid=$gid" \
+    -p BindReadOnlyPaths="$sysroot:/opt/rust" -p BindReadOnlyPaths="$PWD:/src" \
+    -p BindPaths="$PWD/target:/src/target" -p ReadWritePaths=/src/target \
+    -p WorkingDirectory=/src \
+    /usr/bin/env -i HOME=/home/tester LANG=C.UTF-8 PATH=/opt/rust/bin:/usr/bin:/bin \
+    CARGO_HOME=/src/target/ci-cargo CARGO_NET_OFFLINE=true \
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?}" CARGO_INCREMENTAL="${CARGO_INCREMENTAL:?}" \
+    CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:?}" "$@"
