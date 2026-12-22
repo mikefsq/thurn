@@ -336,21 +336,30 @@ fn responsive_windows() -> anyhow::Result<()> {
         let start = std::time::Instant::now();
         wait(|| start.elapsed().as_millis() >= 150);
     };
-    let button = |window: &gtk::Window, label: &str| {
-        let b = find(window.upcast_ref(), &|b: &gtk::Button| {
-            b.is_mapped() && b.label().as_deref() == Some(label)
+    #[track_caller]
+    fn button(root: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
+        let root = root.as_ref();
+        let b = find(root, &|b: &gtk::Button| {
+            b.is_mapped() && b.label().as_deref() == Some(label) && b.native() == root.native()
         })
-        .unwrap_or_else(|| panic!("missing {label}"));
-        let rect = b.compute_bounds(window).unwrap();
+        .unwrap_or_else(|| panic!("missing {label} in {}", root.type_()));
+        let rect = b
+            .compute_bounds(root)
+            .unwrap_or_else(|| panic!("cannot measure {label} in {}", root.type_()));
         assert!(
-            rect.x() >= 0.
+            rect.width() > 0.
+                && rect.height() > 0.
+                && rect.x() >= 0.
                 && rect.y() >= 0.
-                && rect.x() + rect.width() <= window.width() as f32
-                && rect.y() + rect.height() <= window.height() as f32,
-            "{label} {rect:?}"
+                && rect.x() + rect.width() <= root.width() as f32
+                && rect.y() + rect.height() <= root.height() as f32,
+            "{label} {rect:?} in {} {}×{}",
+            root.type_(),
+            root.width(),
+            root.height()
         );
         b
-    };
+    }
     let size = |window: &gtk::Window, w, h| {
         window.set_default_size(w, h);
         wait(|| {
@@ -436,9 +445,14 @@ fn responsive_windows() -> anyhow::Result<()> {
     for label in ["Send", "Save Draft", "Attach…"] {
         assert!(button(composer.window(), label).grab_focus());
     }
-    more.popup();
-    settle();
-    let later = button(composer.window(), "Send Later…");
+    // More has its own native surface and a second copy of Send Later.
+    let menu_button = |label: &str| {
+        let popup = more.popover().expect("More menu");
+        more.popup();
+        wait(|| popup.is_mapped() && popup.width() > 0 && popup.height() > 0);
+        button(&popup, label)
+    };
+    let later = menu_button("Send Later…");
     assert!(later.grab_focus());
     later.emit_clicked();
     let dialog = gtk::Window::list_toplevels()
@@ -455,9 +469,7 @@ fn responsive_windows() -> anyhow::Result<()> {
     size(composer.window(), 1070, 690);
     assert!(more.is_mapped());
     button(composer.window(), "Send Later…");
-    more.popup();
-    settle();
-    button(composer.window(), "Save as Template");
+    menu_button("Save as Template");
     more.popdown();
     Ok(())
 }

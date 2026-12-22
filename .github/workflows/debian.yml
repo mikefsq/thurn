@@ -52,13 +52,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install GTK and headless Wayland
-        shell: bash
+      - name: Prepare Debian 13 for the desktop suite
         run: |
           sudo apt-get update
-          grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends \
-            weston xvfb xauth dbus-daemon bubblewrap poppler-utils fonts-dejavu-core \
-            python3-dbus python3-gi gir1.2-glib-2.0 gnupg gpgsm
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          # Export the image so Blitz can run its own nested Bubblewrap sandbox.
+          docker buildx build --build-arg RUNNER_UID="$(id -u)" \
+            --output "type=local,dest=$RUNNER_TEMP/thurn-desktop" \
+            -f packaging/Dockerfile.gtk packaging
       - name: Check Blitz sandbox support
         run: |
           # Ubuntu 24.04 can deny the UID mapping needed by the reader sandbox.
@@ -68,27 +69,30 @@ jobs:
             sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
             bwrap --unshare-user --ro-bind / / /usr/bin/true
           fi
-      - name: Identify the Linux toolchain
+      - name: Identify the Debian desktop toolchain
         id: toolchain
         run: |
-          echo "hash=$(bash scripts/ci-cargo-cache.sh id ci)" >> "$GITHUB_OUTPUT"
+          rustup toolchain install "$(scripts/rust-version.sh pin)" --profile minimal --no-self-update
+          bash scripts/ci-gui-debian.sh sh -ec '
+            . /etc/os-release
+            echo "$PRETTY_NAME, GTK $(pkg-config --modversion gtk4)"
+            test "$ID:$VERSION_ID" = debian:13
+            bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev /usr/bin/true
+          '
+          hash=$(bash scripts/ci-gui-debian.sh bash scripts/ci-cargo-cache.sh id ci)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/cargo-downloads
       - name: Restore compiled dependencies
         id: cargo-cache
         uses: ./.github/actions/cargo-deps-cache
         with:
           mode: restore
-          prefix: deps-v1-gui-${{ matrix.runner }}-pin
+          prefix: deps-v2-gui-debian-13-${{ matrix.arch }}-pin
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
-      - name: Test Blitz live reader and offline worker
-        run: scripts/test-gui.sh --blitz-tests
-      - name: Prepare Debian 13 for the account color layout test
-        if: matrix.suite == '--gtk-tests'
-        run: |
-          docker build -t thurn-gtk:debian13 -f packaging/Dockerfile.gtk packaging
-          echo "THURN_GTK_IMAGE=thurn-gtk:debian13" >> "$GITHUB_ENV"
-      - name: Test Linux background behavior and GTK (${{ matrix.suite }})
-        run: scripts/test-gui.sh ${{ matrix.suite }}
+      - name: Test Blitz live reader and offline worker on Debian 13
+        run: bash scripts/ci-gui-debian.sh scripts/test-gui.sh --blitz-tests
+      - name: Test Debian 13 background behavior and GTK (${{ matrix.suite }})
+        run: bash scripts/ci-gui-debian.sh scripts/test-gui.sh ${{ matrix.suite }}
       - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/cargo-deps-cache
