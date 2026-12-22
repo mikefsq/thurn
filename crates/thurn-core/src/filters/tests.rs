@@ -30,15 +30,13 @@ fn mailbox(dir: &Path) -> Result<(Paths, Store, i64, i64, i64)> {
 
 #[test]
 fn folder_and_account_scans_are_scoped_and_cancellable() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir()?;
     let (_, db, inbox, sent, other) = mailbox(dir.path())?;
     let exe = dir.path().join("scanner");
-    std::fs::write(
+    crate::write_script(
         &exe,
         "#!/bin/sh\necho start >> \"$0.starts\"\nwhile IFS= read -r f; do echo \"$f: OK\"; done\n",
     )?;
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
     let filters = Filters {
         clam: Some(Scanner::Standalone(exe.clone())),
         bogofilter: None,
@@ -76,11 +74,10 @@ fn folder_and_account_scans_are_scoped_and_cancellable() -> Result<()> {
 
 #[test]
 fn account_rescan_continues_after_file_error() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir()?;
     let (_, db, inbox, sent, _) = mailbox(dir.path())?;
     let exe = dir.path().join("scanner");
-    std::fs::write(
+    crate::write_script(
         &exe,
         r#"#!/bin/sh
 echo start >> "$0.starts"
@@ -92,7 +89,6 @@ while IFS= read -r file; do
 done
 "#,
     )?;
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
     let filters = Filters {
         clam: Some(Scanner::Standalone(exe.clone())),
         bogofilter: None,

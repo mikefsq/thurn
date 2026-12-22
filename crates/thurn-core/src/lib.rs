@@ -147,6 +147,22 @@ fn controls_replaced(text: &str, multiline: bool) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
+/// Write executable test script from child process. Write fd live only in
+/// child, so fork in other test thread cannot hold it and exec never gets
+/// ETXTBSY.
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(body.as_bytes())?;
+    let status = child.wait()?;
+    if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("write {}: {status}", path.display()))) }
+}
+
 #[cfg(test)]
 mod terminal_output_tests {
     use super::terminal_text;

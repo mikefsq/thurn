@@ -73,9 +73,22 @@ mod tests {
         )?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o700))?;
+        // A fork in another test thread can briefly hold the script's write
+        // descriptor. Linux then refuses exec with ETXTBSY. Retry only that.
+        let run = |arg: &str| -> Result<std::process::Child> {
+            for _ in 0..50 {
+                match spawn(handler.as_os_str(), arg.as_ref()) {
+                    Err(e) if e.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()) == Some(libc::ETXTBSY) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    result => return result,
+                }
+            }
+            spawn(handler.as_os_str(), arg.as_ref())
+        };
         let arg = "a file & $HOME 日本語.pdf";
         for arg in [arg, "https://example.org/oauth?state=123&scope=one%20two"] {
-            assert!(spawn(handler.as_os_str(), arg.as_ref())?.wait()?.success());
+            assert!(run(arg)?.wait()?.success());
             assert_eq!(std::fs::read_to_string(&output)?, arg);
         }
         assert!(launch(dir.path().join("missing").as_os_str(), arg.as_ref()).is_err());

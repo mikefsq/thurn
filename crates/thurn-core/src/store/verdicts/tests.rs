@@ -80,17 +80,15 @@ fn train_in_child() -> Result<()> {
 
 #[cfg(unix)]
 fn training_processes(crash: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let (mut s, dir) = temp_store(if crash { "trainer-crash" } else { "trainers" });
     let f = s.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
     add(&mut s, f, 1, &msg(1, "train"), SEEN);
     drop(s);
     let exe = dir.join("stub");
-    std::fs::write(&exe, r#"#!/bin/sh
+    crate::write_script(&exe, r#"#!/bin/sh
 echo "$3" >> "$0.calls"
 sleep 0.3
 "#)?;
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.args(["--ignored", "--exact", "store::verdicts::tests::train_in_child"]).env("THURN_TRAIN_TEST", &dir);
     if crash {
@@ -129,18 +127,16 @@ fn failure_after_training_before_ack() -> Result<()> { training_processes(true) 
 #[cfg(unix)]
 #[test]
 fn training_releases_writer() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let (mut s, dir) = temp_store("training-lock");
     let f = s.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
     add(&mut s, f, 1, &msg(1, "train"), SEEN);
     let id = s.ids_for_uids(f, &[1])?[0];
     let exe = dir.join("stub");
-    std::fs::write(&exe, r#"#!/bin/sh
+    crate::write_script(&exe, r#"#!/bin/sh
 cd "$(dirname "$0")"
 echo "$@" >> calls
 sleep 0.35
 "#)?;
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
     let other = Store::open(&Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() })?;
     let log = dir.join("calls");
     let filters = crate::filters::Filters::stub(&dir);
@@ -169,7 +165,6 @@ sleep 0.35
 #[cfg(unix)]
 #[test]
 fn training_failure_retains_verdict_and_backs_off() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let (mut s, dir) = temp_store("training-failure");
     let f = s.upsert_folder("a", "INBOX", None, Some("inbox"), true)?;
     add(&mut s, f, 1, &msg(1, "spam"), SEEN);
@@ -180,8 +175,7 @@ fn training_failure_retains_verdict_and_backs_off() -> Result<()> {
     assert!(s.to_train(0, 10)?.is_empty());
     s.db.execute("UPDATE spam_training SET retry_at=0,claimed=unixepoch()-3601", [])?;
     assert_eq!(s.to_train(0, 10)?, [(id,true,None)]);
-    std::fs::write(dir.join("stub"), "#!/bin/sh\nexit 0\n")?;
-    std::fs::set_permissions(dir.join("stub"), std::fs::Permissions::from_mode(0o700))?;
+    crate::write_script(&dir.join("stub"), "#!/bin/sh\nexit 0\n")?;
     assert!(!s.train_message(id,true,&filters)?);
     s.record_spam_verdict(id,false)?;
     assert_eq!(s.to_train(0,10)?, [(id,false,Some(true))]);

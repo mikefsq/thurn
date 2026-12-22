@@ -354,17 +354,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn batch_file_list_checks_every_verdict() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
         let exe = dir.path().join("scanner");
-        std::fs::write(
+        crate::write_script(
             &exe,
             r#"#!/bin/sh
 echo start >> "$0.starts"
 while IFS= read -r path; do echo "$path: OK"; done < "$5"
 "#,
         )?;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
         let mut batch = FileBatch {
             exe: &exe,
             messages: vec![],
@@ -384,7 +382,7 @@ while IFS= read -r path; do echo "$path: OK"; done < "$5"
             std::fs::read_to_string(exe.with_extension("starts"))?,
             "start\n"
         );
-        std::fs::write(
+        crate::write_script(
             &exe,
             r#"#!/bin/sh
 while IFS= read -r path; do echo "$path: Test FOUND"; done < "$5"
@@ -400,7 +398,7 @@ exit 1
                 signature: "Test".into()
             }]
         );
-        std::fs::write(
+        crate::write_script(
             &exe,
             r#"#!/bin/sh
 n=0
@@ -419,7 +417,7 @@ exit 2
             results.iter().map(|r| r.2.failed).collect::<Vec<_>>(),
             [false, true, false]
         );
-        std::fs::write(&exe, "#!/bin/sh\necho 'wrong: OK'\n")?;
+        crate::write_script(&exe, "#!/bin/sh\necho 'wrong: OK'\n")?;
         batch.push(3, "c", &msg)?;
         assert!(batch.finish().is_err());
         Ok(())

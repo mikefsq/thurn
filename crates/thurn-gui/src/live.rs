@@ -834,12 +834,19 @@ password="unused"
     // The isolated GTK harness prepends this empty test profile to PATH.
     #[cfg(unix)]
     fn trainer(g: &Gui, fail: bool) -> anyhow::Result<std::path::PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
         let dir = g.paths.config_file.parent().unwrap();
         assert_eq!(std::env::split_paths(&std::env::var_os("PATH").unwrap()).next().as_deref(), Some(dir));
         let exe = dir.join("bogofilter");
-        std::fs::write(&exe, format!("#!/bin/sh\nprintf '%s\\n' \"$3\" >> \"$0.calls\"\nsleep 0.3\nexit {}\n", u8::from(fail)))?;
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700))?;
+        // Child writes script: fork in other thread cannot hold write fd, so
+        // exec never gets ETXTBSY.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&exe)
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        write!(child.stdin.take().unwrap(), "#!/bin/sh\nprintf '%s\\n' \"$3\" >> \"$0.calls\"\nsleep 0.3\nexit {}\n", u8::from(fail))?;
+        anyhow::ensure!(child.wait()?.success(), "write {}", exe.display());
         Arc::make_mut(&mut g.cfg.borrow_mut()).filters.spam = thurn_core::config::FilterMode::Auto;
         // Capture the commands where the live-settings queue would hold them.
         g.engine.current.take();
