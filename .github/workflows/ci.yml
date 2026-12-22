@@ -6,7 +6,16 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      minimum:
+        description: Also check the minimum Rust release
+        type: boolean
+        default: false
   workflow_call:
+    inputs:
+      minimum:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,17 +26,14 @@ concurrency:
 
 jobs:
   linux:
-    name: ${{ matrix.check }} (Linux)
+    name: ${{ matrix.compiler == 'pin' && 'Workspace tests' || 'Minimum Rust' }} (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - compiler: pin
-            check: Workspace tests
-          - compiler: minimum
-            check: Minimum Rust
+        # Minimum Rust guard system-Rust builds (Gentoo, MSYS2). Release validation only.
+        compiler: ${{ fromJSON(inputs.minimum && '["pin","minimum"]' || '["pin"]') }}
     defaults:
       run:
         shell: bash
@@ -85,7 +91,7 @@ jobs:
           make clippy
 
       - name: Save compiled dependencies
-        if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: (github.event_name == 'push' || matrix.compiler == 'minimum') && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/cargo-deps-cache
         with:
           mode: save
