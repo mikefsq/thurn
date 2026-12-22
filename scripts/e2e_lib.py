@@ -57,8 +57,7 @@ def profile_env(home, **overrides):
 
 
 def run(home, *args, timeout=120, env=None, strip=True, stdin=None, editor=None, umask=-1, cli=None):
-    # Graph-only scenarios select a classified fixture binary and must work
-    # without a production binary. Import test_paths only for production runs.
+    # Graph-only scenarios pass their own binary. Import test_paths only when needed.
     if cli is None:
         from test_paths import CLI
         cli = CLI

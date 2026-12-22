@@ -15,8 +15,6 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $work)
     $bin = Join-Path $work 'Thurn\bin'
     $cli = Join-Path $bin 'thurn-cli.exe'
-    python -I "$PSScriptRoot\..\..\scripts\fixture.py" check --expect production "$bin\thurn.exe" $cli
-    if ($LASTEXITCODE -ne 0) { throw 'Unexpected build features in Windows ZIP' }
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     foreach ($name in 'GSETTINGS_SCHEMA_DIR','GDK_PIXBUF_MODULE_FILE','GDK_PIXBUF_MODULEDIR',
                       'GTK_PATH','GIO_EXTRA_MODULES','XDG_DATA_DIRS','THURN_SHOT_ACTIONS') {

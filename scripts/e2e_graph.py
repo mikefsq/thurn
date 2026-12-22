@@ -3,8 +3,8 @@ calendars, Windows time zones, recurrence exceptions, and Exchange meeting repli
 Verify that invitations to another identity retain that identity when answered.
 Send mail through Graph: when set up for it, and when Microsoft refuses SMTP.
 
-Usage: python3 -I -u scripts/e2e_graph.py. Uses THURN_FIXTURE_CLI or builds
-with --features graph-fixture.
+Usage: python3 -I -u scripts/e2e_graph.py. Uses THURN_TEST_CLI or builds
+thurn-cli.
 """
 import atexit, imaplib, json, os, socketserver, subprocess, sys, threading, time, urllib.request
 

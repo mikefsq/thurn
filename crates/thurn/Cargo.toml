@@ -13,9 +13,6 @@ description = "Terminal mail, calendar, and contact management"
 name = "thurn-cli"
 path = "src/main.rs"
 
-[features]
-graph-fixture = ["thurn-core/graph-fixture"]
-
 [dependencies]
 libc.workspace = true
 log.workspace = true

@@ -15,10 +15,9 @@ case "$group" in
 esac
 if [ "$#" -gt 1 ]; then echo "Usage: $0 [--release] [group]" >&2; exit 2; fi
 
-# Reject production/fixture mixups even when a single group is run on its own.
 assignments=$(python3 -I scripts/fixture.py env --profile "$profile")
 eval "$assignments"
-export THURN_TEST_CLI THURN_FIXTURE_CLI
+export THURN_TEST_CLI
 
 test_rust() {
     cargo test --locked --profile "$profile" "$@"
@@ -31,7 +30,6 @@ if [ "$group" = prepare ]; then
     # Build every test target before any scenario can fail.
     test_rust -p thurn-core --lib --no-run
     test_rust -p thurn-dav --test radicale --no-run
-    test_rust -p thurn-core --features graph-fixture --no-run
     exit 0
 fi
 

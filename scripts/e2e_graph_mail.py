@@ -1,7 +1,7 @@
 """Exercise Graph receive through thurn-cli with an isolated mailbox and loopback Graph server.
 
-Run python3 -I scripts/e2e_graph_mail.py. Uses THURN_FIXTURE_CLI or builds
-with --features graph-fixture.
+Run python3 -I scripts/e2e_graph_mail.py. Uses THURN_TEST_CLI or builds
+thurn-cli.
 """
 import json
 import os

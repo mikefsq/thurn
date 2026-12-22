@@ -24,7 +24,6 @@ required-features = ["macos-gui"]
 [features]
 macos-gui = ["blitz"]
 dev-shots = []
-graph-fixture = ["thurn-core/graph-fixture"]
 default = ["blitz"]
 blitz = ["thurn-render/blitz", "dep:blitz-html", "dep:blitz-dom", "dep:blitz-paint", "dep:blitz-traits", "dep:parley", "dep:stylo",
     "dep:anyrender", "dep:anyrender_vello_cpu", "dep:image", "dep:libc", "dep:regex", "dep:data-url"]

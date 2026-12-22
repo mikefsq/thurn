@@ -23,25 +23,17 @@ fn resolve(url: Option<std::ffi::OsString>, token: Option<std::ffi::OsString>, h
     -> Result<Option<Fixture>, &'static str>
 {
     if url.is_none() && token.is_none() { return Ok(None); }
-    #[cfg(not(feature = "graph-fixture"))]
-    {
-        let _ = home;
-        Err("THURN_GRAPH_URL/THURN_GRAPH_TOKEN need a fixture build")
+    if !home.is_some_and(|h| !h.as_os_str().is_empty() && h.join(".thurn-fixture-profile").is_file()) {
+        return Err("Graph tests require a marked THURN_HOME");
     }
-    #[cfg(feature = "graph-fixture")]
-    {
-        if !home.is_some_and(|h| !h.as_os_str().is_empty() && h.join(".thurn-fixture-profile").is_file()) {
-            return Err("Graph tests require a marked THURN_HOME");
-        }
-        let base = url.and_then(|s| s.into_string().ok()).ok_or("Missing Graph fixture URL")?;
-        let token = token.and_then(|s| s.into_string().ok()).filter(|t| !t.trim().is_empty()).ok_or("Missing Graph fixture token")?;
-        let url = reqwest::Url::parse(&base).map_err(|_| "Invalid Graph fixture URL")?;
-        if !url.host_str().is_some_and(thurn_dav::loopback_host) || thurn_dav::require_https(&url).is_err()
-            || url.query().is_some() || url.fragment().is_some() {
-            return Err("Graph fixtures require a loopback HTTP or HTTPS URL without credentials");
-        }
-        Ok(Some(Fixture { base: url.as_str().trim_end_matches('/').into(), token }))
+    let base = url.and_then(|s| s.into_string().ok()).ok_or("Missing Graph fixture URL")?;
+    let token = token.and_then(|s| s.into_string().ok()).filter(|t| !t.trim().is_empty()).ok_or("Missing Graph fixture token")?;
+    let url = reqwest::Url::parse(&base).map_err(|_| "Invalid Graph fixture URL")?;
+    if !url.host_str().is_some_and(thurn_dav::loopback_host) || thurn_dav::require_https(&url).is_err()
+        || url.query().is_some() || url.fragment().is_some() {
+        return Err("Graph fixtures require a loopback HTTP or HTTPS URL without credentials");
     }
+    Ok(Some(Fixture { base: url.as_str().trim_end_matches('/').into(), token }))
 }
 
 pub(crate) fn fixture_token() -> Result<Option<String>> {
@@ -457,12 +449,8 @@ pub(crate) mod tests {
             assert!(pair(url, "fixture").is_err());
         }
         for url in [local, "https://localhost:8000", "http://[::1]", "http://127.2.3.4"] {
-            if cfg!(feature = "graph-fixture") {
-                let fixture = pair(url, "fixture").unwrap().unwrap();
-                assert_eq!((fixture.base.as_str(), fixture.token.as_str()), (url, "fixture"));
-            } else {
-                assert!(pair(url, "fixture").is_err());
-            }
+            let fixture = pair(url, "fixture").unwrap().unwrap();
+            assert_eq!((fixture.base.as_str(), fixture.token.as_str()), (url, "fixture"));
         }
     }
 

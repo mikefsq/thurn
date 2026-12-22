@@ -797,7 +797,7 @@ mod http_tests {
                 Poll::Ready(r) => r, Poll::Pending => panic!("unexpected credential I/O"),
             }
         }
-        let valid = cfg!(feature = "graph-fixture") && case == "both";
+        let valid = case == "both";
         for result in [immediate(graph_token(acct, &paths)), immediate(graph_mail_token(acct, &paths)),
                        immediate(graph_send_token(acct, &paths)), immediate(access_token(acct, &paths))] {
             if valid { assert_eq!(result?, "test-only"); } else { assert!(result.is_err()); }

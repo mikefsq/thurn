@@ -2,7 +2,7 @@
 # Local Make entry points. Keep the test implementations shared with CI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-native="workspace calendar crypto keyring maildir blitz gtk graph"
+native="workspace calendar crypto keyring maildir blitz gtk"
 integration="storage mail security calendar graph"
 case "$1" in
     help)
@@ -39,10 +39,10 @@ RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(nproc 2>/dev/null || getconf _NPROCESSO
 export RUST_TEST_THREADS
 
 if [[ $1 == e2e ]]; then
-    # Start the services only after compiling both binaries. Reuse them across groups.
+    # Start the services only after compiling the CLI. Reuse it across groups.
     assignments=$(python3 -I scripts/fixture.py env --profile dev)
     eval "$assignments"
-    export THURN_TEST_CLI THURN_FIXTURE_CLI THURN_TEST_GRAPH_STALL=1
+    export THURN_TEST_CLI THURN_TEST_GRAPH_STALL=1
     # Full run checks fixture isolation and builds every test target before services start.
     if [[ $selection == all ]]; then scripts/e2e.sh prepare; fi
     set --
@@ -134,7 +134,4 @@ if selected gtk; then
         while read -r name; do gui_case "$name" </dev/null; done < scripts/gtk-smoke.txt
         if [[ $os == Darwin ]]; then gui_case tray::macos::dock_actions_and_background_lifetime; fi
     fi
-fi
-if selected graph; then
-    cargo test --locked -p thurn-core --features graph-fixture
 fi

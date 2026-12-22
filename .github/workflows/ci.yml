@@ -80,9 +80,9 @@ jobs:
         if: matrix.compiler == 'minimum'
         run: cargo check --locked --workspace --all-targets
 
-      - name: Workspace tests
+      - name: Workspace, calendar zone, crypto and Maildir tests
         if: matrix.compiler == 'pin'
-        run: make test TESTS=workspace
+        run: make test TESTS=workspace,calendar,crypto,maildir
 
       - name: Clippy
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.compiler == 'pin'

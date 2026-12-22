@@ -57,6 +57,7 @@ async fn blob_timeout_resets_on_progress_and_reports_stalled_transfers() -> Resu
         http: Downloader::http_client("http://127.0.0.1", Default::default(), idle)?,
         client: Arc::new(client),
     };
+    // One socket per request. A pooled socket closed by the previous handler breaks the next request.
     let server = tokio::spawn(async move {
         for _ in 0..3 {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -65,7 +66,7 @@ async fn blob_timeout_resets_on_progress_and_reports_stalled_transfers() -> Resu
                 BufReader::new(&mut socket).read_line(&mut request).await.unwrap();
                 if request.starts_with("GET /slow ") {
                     socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
                         .await
                         .unwrap();
                     for _ in 0..8 {
@@ -74,7 +75,7 @@ async fn blob_timeout_resets_on_progress_and_reports_stalled_transfers() -> Resu
                     }
                 } else if request.starts_with("GET /stalled ") {
                     socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabc")
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabc")
                         .await
                         .unwrap();
                     // Keep the connection open until the client's read timer fires.

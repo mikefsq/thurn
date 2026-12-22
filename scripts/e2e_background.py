@@ -1,7 +1,7 @@
 """Test a Linux desktop build with a private D-Bus and a loopback Graph server.
 
 Run with python3 -I scripts/e2e_background.py [--release] [--gtk-tests | --gtk-smoke] [--profile SECONDS].
-Builds both programs with --features graph-fixture.
+Builds both programs.
 Only the disposable Thurn process sees the simulated desktop and power events.
 """
 import argparse
@@ -428,7 +428,7 @@ def check_render(root, address, cli):
 
 def gtk_tests(home, address, profile, cli, *, smoke):
     """Run each display test in its own process, including reader teardown."""
-    build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run", *fixture.OPTIONS, "--profile", profile,
+    build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run", "--profile", profile,
                             "--message-format=json-render-diagnostics"], cwd=ROOT,
                            check=True, stdout=subprocess.PIPE, text=True)
     binary, = (msg["executable"] for msg in map(json.loads, build.stdout.splitlines())

@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import zipfile
 
@@ -111,8 +110,6 @@ def stage(args, app):
     modules = install_loaders(prefix, app)
     for file in binaries:
         shutil.copy2(file, bindir)
-    subprocess.run([sys.executable, '-I', ROOT / 'scripts/fixture.py', 'check', '--expect', 'production',
-                    bindir / 'thurn.exe', bindir / 'thurn-cli.exe'], check=True)
     for file in dependencies(args.objdump, prefix, binaries + modules):
         shutil.copy2(file, bindir)
 

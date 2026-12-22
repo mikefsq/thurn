@@ -41,8 +41,6 @@ def build():
             raise RuntimeError('Build failed; no files installed.')
     if set(binaries) != {'thurn', 'thurn-cli'}:
         raise RuntimeError('Cargo did not produce both Thurn binaries.')
-    subprocess.run([sys.executable, '-I', ROOT / 'scripts/fixture.py', 'check', '--expect', 'production',
-                    *binaries.values()], check=True)
     return binaries
 
 

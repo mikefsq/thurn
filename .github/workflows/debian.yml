@@ -27,9 +27,10 @@ jobs:
 
   # amd64 only. arm64 code is tested by its package build (cargo test --release).
   gui:
-    name: Linux desktop
+    needs: sbom
+    name: Linux desktop and integration
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -42,12 +43,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install native and desktop test dependencies
+      - name: Install native, desktop and integration test dependencies
         run: |
           sudo apt-get update
           grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends \
             gnupg gpgsm weston xvfb xauth dbus-daemon fonts-dejavu-core adwaita-icon-theme poppler-utils \
-            python3-dbus python3-gi gir1.2-glib-2.0
+            python3-dbus python3-gi gir1.2-glib-2.0 sqlite3 tzdata curl podman uidmap slirp4netns
       - name: Prepare the runner's Bubblewrap profile for Blitz
         run: |
           # Ubuntu 24.04 can deny the UID mapping needed by the reader sandbox.
@@ -75,11 +76,14 @@ jobs:
           mode: restore
           prefix: deps-v3-ubuntu-24.04-${{ runner.arch }}-pin
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
-      # Same entry points as local make test.
+      # Same entry points as local make test and make e2e.
       - name: Test Blitz live reader and offline worker
         run: make test TESTS=blitz
       - name: Test background behavior and GTK
         run: make test TESTS=gtk
+      # Runs every group, then fails with the list of failed groups.
+      - name: Storage, mail, security, calendar and Graph scenarios
+        run: make e2e
       - name: Save compiled dependencies
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/cargo-deps-cache
@@ -197,8 +201,6 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          stage=$(mktemp -d)
-          trap 'rm -rf "$stage"' EXIT
           shopt -s nullglob
           for package in thurn thurn-cli; do
             files=("${package}_"*"_${ARCH}.deb")
@@ -210,12 +212,9 @@ jobs:
             dpkg-deb -f "$file" Package Architecture
             test "$(dpkg-deb -f "$file" Package)" = "$package"
             test "$(dpkg-deb -f "$file" Architecture)" = "$ARCH"
-            dpkg-deb -x "$file" "$stage/$package"
             sha256sum "$file" > "$file.sha256"
             echo "$package=$file" >> "$GITHUB_OUTPUT"
           done
-          python3 -I "$GITHUB_WORKSPACE/scripts/fixture.py" check --expect production \
-            "$stage/thurn/usr/bin/thurn" "$stage/thurn-cli/usr/bin/thurn-cli"
 
       - name: Verify installed packages, Maildir, rendering and Linux keyring in a clean distribution
         working-directory: ${{ matrix.output }}

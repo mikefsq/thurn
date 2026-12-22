@@ -9,9 +9,6 @@ authors.workspace = true
 repository.workspace = true
 description = "Mail, calendar, and contact services for thurn"
 
-[features]
-graph-fixture = []
-
 [dependencies]
 age = "0.13.0"
 anyhow.workspace = true

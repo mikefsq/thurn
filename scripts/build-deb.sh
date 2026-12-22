@@ -134,7 +134,6 @@ docker run --rm \
         stage=$(mktemp -d)
         dpkg-deb -x /out/thurn_*.deb "$stage/gui"
         dpkg-deb -x /out/thurn-cli_*.deb "$stage/cli"
-        python3 -I scripts/fixture.py check --expect production "$stage/gui/usr/bin/thurn" "$stage/cli/usr/bin/thurn-cli"
         appstreamcli validate --no-net "$stage/gui/usr/share/metainfo/dev.thurn.Mail.metainfo.xml"
         desktop-file-validate "$stage/gui/usr/share/applications/dev.thurn.Mail.desktop"
         rm -rf "$stage"
@@ -147,9 +146,9 @@ if [ "$mode" != package ]; then
 fi
 # Test the same source snapshot with the host's mail and crypto services.
 if [ "$run_e2e" = yes ]; then
-    # The container's /target link cannot host the separate fixture build on the host.
+    # The container's /target link does not resolve on the host.
     if [ -L "$SRC/target" ]; then unlink "$SRC/target"; fi
-    unset THURN_TEST_CLI THURN_FIXTURE_CLI
+    unset THURN_TEST_CLI
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" "$SRC/scripts/e2e.sh" --release
 fi
 cp "$WORK/packages/"*.deb "$OUT/"

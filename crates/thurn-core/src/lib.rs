@@ -10,13 +10,7 @@ pub mod build {
     pub const DATE: &str = env!("THURN_BUILD_DATE");
 
     pub fn version(program: &str) -> String {
-        // Keep this contiguous for package checks, even after stripping.
-        let features = if cfg!(feature = "graph-fixture") {
-            "thurn-build-features:graph-fixture;"
-        } else {
-            "thurn-build-features:;"
-        };
-        format!("{program} {VERSION}\n  commit  {HASH}\n  tag     {TAG}\n  branch  {BRANCH}\n  built   {DATE}\n  {features}")
+        format!("{program} {VERSION}\n  commit  {HASH}\n  tag     {TAG}\n  branch  {BRANCH}\n  built   {DATE}")
     }
 
     pub fn describe() -> String {
