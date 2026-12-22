@@ -19,8 +19,9 @@ assignments=$(python3 -I scripts/fixture.py env --profile "$profile")
 eval "$assignments"
 export THURN_TEST_CLI
 
+# Workspace feature set, same as make test, so compiled dependencies are shared.
 test_rust() {
-    cargo test --locked --profile "$profile" "$@"
+    cargo test --locked --profile "$profile" --workspace "$@"
 }
 
 if [ "$group" = prepare ] || [ "$group" = all ]; then
@@ -28,8 +29,8 @@ if [ "$group" = prepare ] || [ "$group" = all ]; then
 fi
 if [ "$group" = prepare ]; then
     # Build every test target before any scenario can fail.
-    test_rust -p thurn-core --lib --no-run
-    test_rust -p thurn-dav --test radicale --no-run
+    test_rust --lib --no-run
+    test_rust --test radicale --no-run
     exit 0
 fi
 
@@ -64,17 +65,17 @@ fi
 if [ "$group" = security ] || [ "$group" = all ]; then
     python3 -I -u scripts/e2e_attachment_scan.py
     keys=$(scripts/test_gnupg.sh)
-    GNUPGHOME="$keys" test_rust -p thurn-core --lib send::recovery::tests::protected_checkpoint -- --ignored --exact
+    GNUPGHOME="$keys" test_rust --lib send::recovery::tests::protected_checkpoint -- --ignored --exact
     python3 -I -u scripts/e2e_crypto.py
     python3 -I -u scripts/e2e_checks.py
 fi
 
 if [ "$group" = calendar ] || [ "$group" = all ]; then
     python3 -I -u scripts/e2e_local_pim.py
-    test_rust -p thurn-dav --test radicale -- --ignored
-    test_rust -p thurn-core --lib final_sync_from_radicale_before_conversion -- --ignored
+    test_rust --test radicale -- --ignored
+    test_rust --lib final_sync_from_radicale_before_conversion -- --ignored
     python3 -I -u scripts/e2e_contacts.py
-    test_rust -p thurn-core --lib hybrid_calendar_sync_with_radicale -- --ignored
+    test_rust --lib hybrid_calendar_sync_with_radicale -- --ignored
     python3 -I -u scripts/e2e_calendar.py
     python3 -I -u scripts/e2e_task_interop.py
     python3 -I -u scripts/e2e_jmap_contacts.py

@@ -18,7 +18,7 @@ gpg --version
 gpgsm --version
 
 export CARGO_TARGET_DIR=target/windows
-release_build=(cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn)
+release_build=(cargo build --locked --release --bin thurn-cli --bin thurn)
 if [[ ${1:-} == --compile-only ]]; then
     # Same test graph as make test, so the cache covers it.
     cargo test --locked --workspace --no-run

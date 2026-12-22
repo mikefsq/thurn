@@ -469,6 +469,9 @@ fn responsive_windows() -> anyhow::Result<()> {
     let dialog = send_later().unwrap();
     let go = || find(dialog.upcast_ref(), &|b: &gtk::Button| b.label().is_some_and(|l| l.starts_with("Send ")));
     wait(|| go().is_some_and(|go| go.is_sensitive() && go.label().unwrap().contains(':')));
+    // Mapped comes before first size allocation. Measure only after layout.
+    wait(|| dialog.width() > 0 && dialog.height() > 0);
+    settle(&dialog);
     button(&dialog, "Cancel").emit_clicked();
     g.interface_points.set(Some(10));
     g.apply_text_sizes();

@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 N=${1:-20000}; DELAY=${2:-20}; KB=${3:-30}; MBIT=${4:-}
 DIR=${THURN_TESTSERVER_DIR:-$HOME/.cache/thurn-testserver}
-cargo build -q --release --locked -p thurn --bin thurn-cli
+cargo build -q --release --locked --bin thurn-cli
 target_dir=$(cargo metadata --locked --no-deps --format-version 1 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 export THURN_TEST_CLI="$target_dir/release/thurn-cli"
 scripts/testserver.sh up
