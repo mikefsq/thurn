@@ -365,15 +365,23 @@ pub(crate) mod tests {
         });
         let mut response = graph.request(Operation::Get, &format!("{origin}/me"), None, None).await?;
         let mut socket = server.await??;
-        response.chunk().await?;
-        tokio::time::pause();
+        assert_eq!(response.chunk().await?.as_deref(), Some(&b"{"[..]));
         for _ in 0..2 {
+            // Paused time can jump to the request deadline while the kernel
+            // is still delivering the next byte. Resume before real TCP I/O.
+            tokio::time::pause();
             tokio::time::advance(API_TOTAL / 3).await;
+            tokio::time::resume();
             socket.write_all(b" ").await?;
-            assert!(response.chunk().await?.is_some());
+            assert_eq!(response.chunk().await?.as_deref(), Some(&b" "[..]));
         }
+        // Past the total deadline, but less than one timeout since the last
+        // byte. Bound the wait so an idle-only timeout cannot pass this test.
+        tokio::time::pause();
         tokio::time::advance(API_TOTAL / 2).await;
-        assert!(response.chunk().await.unwrap_err().is_timeout());
+        let result = tokio::time::timeout(Duration::from_secs(1), response.chunk()).await
+            .context("Graph API deadline did not cover the full response body")?;
+        assert!(result.unwrap_err().is_timeout());
         Ok(())
     }
 

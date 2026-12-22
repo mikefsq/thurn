@@ -28,7 +28,7 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
     }
     let changes = store.scan(&ctx.acct.name)?;
     for w in &changes.warnings {
-        ctx.error(w);
+        ctx.error_detail("Maildir scan warning", w);
     }
     let mut touched = changes.flagged.clone();
     let trash = store
@@ -89,18 +89,18 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
         let raw = match tokio::fs::read(&up.path).await {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => { ctx.error(format!("Cannot read {}: {e}", up.path.display())); continue; }
+            Err(e) => { ctx.error_detail("Cannot read local mail", format!("Cannot read {}: {e}", up.path.display())); continue; }
         };
         if crate::partial::has_placeholder(&raw) {
             store.hold_upload(up.id)?;
-            ctx.error(format!("{} contains undownloaded attachments. Upload held.", up.path.display()));
+            ctx.error_detail("Upload held for incomplete attachments", format!("{} contains undownloaded attachments. Upload held.", up.path.display()));
             continue;
         }
         if ctx.acct.receives_graph() && up.flags & crate::store::DRAFT == 0
             && store.special_folder(&ctx.acct.name, "drafts")?.is_none_or(|(_, n)| n != up.folder)
         {
             store.hold_upload(up.id)?;
-            ctx.error(format!("{} kept locally. Microsoft Graph can upload MIME as a draft only.", up.path.display()));
+            ctx.error_detail("Graph upload kept locally", format!("{} kept locally. Microsoft Graph can upload MIME as a draft only.", up.path.display()));
             continue;
         }
         ctx.network.check()?;
@@ -113,14 +113,14 @@ pub(crate) async fn push_local<R: Remote>(ctx: &Ctx, remote: &mut R, store: &mut
                 || matches!(e.downcast_ref::<jmap_client::Error>(), Some(jmap_client::Error::Problem(p)) if p.status() == Some(413));
             if !rejected { return Err(e); }
             if store.upload_failed(up.id)? == 3 {
-                ctx.error(format!("Upload held after three failures for {}: {e}", up.path.display()));
+                ctx.error_detail("Upload held after three failures", format!("Upload held after three failures for {}: {e}", up.path.display()));
             } else {
-                log::warn!("Upload failed for {}: {e}", up.path.display());
+                log::warn!(account = ctx.acct.name.as_str(), path:% = up.path.display(), detail:% = e; "Upload failed");
             }
             continue;
         }
         store.mark_uploaded(up.id)?;
-        ctx.status(format!("uploaded new local message to {}", up.folder));
+        ctx.status_detail("Uploaded new local message", format!("uploaded new local message to {}", up.folder));
     }
     if held > 0 {
         ctx.error(format!("{held} local deletion(s) pending: configure the Trash folder in [account.folders]"));

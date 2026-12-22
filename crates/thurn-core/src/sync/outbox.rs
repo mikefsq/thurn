@@ -19,7 +19,7 @@ pub(super) async fn scheduler(ctx: Ctx, settings: tokio::sync::watch::Receiver<A
         let delay = match due {
             Ok(None) => fallback,
             Ok(Some(at)) => at.saturating_sub(jiff::Timestamp::now().as_second()).clamp(0, fallback),
-            Err(e) => { ctx.error(format!("Outbox: {e:#}")); 30 }
+            Err(e) => { ctx.error_detail("Outbox failed", format!("Outbox: {e:#}")); 30 }
         };
         // Respect a new deadline published by the other worker. Only retry
         // quickly if the lock was busy and work is still due.
@@ -42,7 +42,7 @@ pub(super) async fn scheduler(ctx: Ctx, settings: tokio::sync::watch::Receiver<A
             Ok(Some(notes)) if !notes.is_empty() => {
                 for note in notes {
                     match note {
-                        Ok(message) => ctx.status(message),
+                        Ok(message) => ctx.status_detail("Outbox action completed", message),
                         Err(error) => ctx.error(error),
                     }
                 }
@@ -51,7 +51,7 @@ pub(super) async fn scheduler(ctx: Ctx, settings: tokio::sync::watch::Receiver<A
                 }
             }
             Ok(_) => {}
-            Err(e) => ctx.error(format!("Outbox: {e:#}")),
+            Err(e) => ctx.error_detail("Outbox failed", format!("Outbox: {e:#}")),
         }
     }
 }

@@ -1,0 +1,17 @@
+# Debian userspace for the manual mail and calendar integration job.
+FROM docker.io/library/debian:trixie
+COPY debian/build-deps.txt /tmp/build-deps.txt
+RUN apt-get update && grep -v '^#' /tmp/build-deps.txt | xargs env DEBIAN_FRONTEND=noninteractive \
+        apt-get install -y --no-install-recommends ca-certificates curl git gnupg gpgsm sqlite3 tzdata \
+    && rm -rf /var/lib/apt/lists/*
+# Use the runner's rootless Podman service for the sibling test containers.
+ARG CONTAINER_ENGINE=podman
+RUN if [ "$CONTAINER_ENGINE" = podman ]; then \
+        apt-get update && apt-get install -y --no-install-recommends podman-remote \
+        && command -v podman-remote && rm -rf /var/lib/apt/lists/*; \
+    fi
+# The runner mounts the workspace's pinned Linux toolchain here.
+ENV PATH=/opt/rust/bin:$PATH
+ARG RUNNER_UID=1000
+RUN useradd --create-home --uid "$RUNNER_UID" tester
+USER tester

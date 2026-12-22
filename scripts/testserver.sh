@@ -1,5 +1,6 @@
 #!/bin/sh
 # Manage local Dovecot, Mailpit, Stalwart, and Radicale test services.
+#   scripts/testserver.sh run [groups...]   run isolated scenarios and tear down
 #   scripts/testserver.sh up            start it (no-op if already running)
 #   scripts/testserver.sh seed [N]      replace mailbox contents with N test messages
 #   scripts/testserver.sh down          remove the container (data dir kept)
@@ -14,6 +15,17 @@ NAME=thurn-dovecot
 DIR=${THURN_TESTSERVER_DIR:-$HOME/.cache/thurn-testserver}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
+# CI supplies the same engine for setup, reseeding and cleanup. For local
+# use, prefer a running Podman engine unless explicitly overridden.
+engine=${THURN_CONTAINER_ENGINE:-}
+if [ -z "$engine" ]; then
+    if command -v podman >/dev/null && podman info >/dev/null 2>&1; then
+        engine=podman
+    else
+        engine=docker
+    fi
+fi
+
 # Multi-architecture indexes (amd64 and arm64). Run scripts/e2e.sh on updates.
 DOVECOT_IMAGE=docker.io/dovecot/dovecot@sha256:8cc0936537b2e52b97963ce99665ca77f695871f389b7f6decc2e84399b81a2c
 MAILPIT_IMAGE=docker.io/axllent/mailpit@sha256:e8e223dffcee725fc0e54371980e4c640a8994bcc38426a381f71988ef0749ec
@@ -21,9 +33,13 @@ RADICALE_IMAGE=docker.io/tomsquest/docker-radicale@sha256:e489999eac540f28aa22ff
 STALWART_IMAGE=docker.io/stalwartlabs/mail-server@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f
 
 running() {
-    [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || return 1
-    image=$(docker image inspect -f '{{.Id}}' "$2" 2>/dev/null) || return 1
-    [ "$(docker inspect -f '{{.Image}}' "$1")" = "$image" ]
+    [ "$("$engine" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || return 1
+    case "${engine##*/}" in
+        podman*) field='{{.ID}}' ;;
+        *) field='{{.Id}}' ;;
+    esac
+    image=$("$engine" image inspect -f "$field" "$2" 2>/dev/null) || return 1
+    [ "$("$engine" inspect -f '{{.Image}}' "$1")" = "$image" ]
 }
 
 write_files() {
@@ -161,13 +177,13 @@ stalwart_user() {
 stalwart_up() {
     stalwart_config
     if ! running "thurn-stalwart" "$STALWART_IMAGE"; then
-        docker rm -f thurn-stalwart >/dev/null 2>&1 || true
+        "$engine" rm -f thurn-stalwart >/dev/null 2>&1 || true
         # Rootless Podman needs the host UID mapped to write the fixture directory.
         set --
-        if [ "$(docker info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
+        if [ "$("$engine" info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
             set -- --userns=keep-id
         fi
-        docker run -d --name thurn-stalwart --network thurn-net --restart unless-stopped "$@" --user "$(id -u):$(id -g)" \
+        "$engine" run -d --name thurn-stalwart --network thurn-net --restart unless-stopped "$@" --user "$(id -u):$(id -g)" \
             --sysctl net.ipv4.ip_unprivileged_port_start=143 \
             -p 127.0.0.1:31880:8080 -p 127.0.0.1:31243:143 -p 127.0.0.1:31587:587 \
             -v "$DIR/stalwart:/opt/stalwart-mail" "$STALWART_IMAGE" >/dev/null
@@ -180,7 +196,13 @@ stalwart_up() {
     # Reapply settings to recover from interrupted setup and update existing containers.
     ensure_relay_network thurn-stalwart
     stalwart_settings
-    [ -x "$DIR/stalwart-cli" ] || docker cp thurn-stalwart:/usr/local/bin/stalwart-cli "$DIR/stalwart-cli" >/dev/null
+}
+
+# Run the Linux importer inside the server even on a macOS host. The seed
+# directory is already mounted at /opt/stalwart-mail/seed.
+import_maildir() {
+    "$engine" exec thurn-stalwart /usr/local/bin/stalwart-cli -u http://127.0.0.1:8080 \
+        -c admin:adminpass import messages -f maildir "$1" "/opt/stalwart-mail/seed/$2"
 }
 
 write_jmap_home() {
@@ -220,8 +242,8 @@ filesystem_folder = /data/collections
 type = owner_only
 CONF
     cp "$DIR/radicale/users" "$DIR/radicale/config/users"
-    docker rm -f thurn-radicale >/dev/null 2>&1 || true
-    docker run -d --name thurn-radicale --restart unless-stopped \
+    "$engine" rm -f thurn-radicale >/dev/null 2>&1 || true
+    "$engine" run -d --name thurn-radicale --restart unless-stopped \
         -p 127.0.0.1:31232:5232 \
         -v "$DIR/radicale/config:/config:ro" -v "$DIR/radicale/data:/data" \
         "$RADICALE_IMAGE" >/dev/null
@@ -242,8 +264,8 @@ radicale_books() {
 }
 
 ensure_relay_network() {
-    if [ "$(docker inspect -f '{{if index .NetworkSettings.Networks "thurn-net"}}joined{{end}}' "$1")" != joined ]; then
-        docker network connect thurn-net "$1" || {
+    if [ "$("$engine" inspect -f '{{if index .NetworkSettings.Networks "thurn-net"}}joined{{end}}' "$1")" != joined ]; then
+        "$engine" network connect thurn-net "$1" || {
             echo "Cannot attach $1 to thurn-net. Recreate the fixtures with scripts/testserver.sh down and up." >&2
             return 1
         }
@@ -251,13 +273,13 @@ ensure_relay_network() {
 }
 
 up() {
-    docker network inspect thurn-net >/dev/null 2>&1 || docker network create thurn-net >/dev/null
+    "$engine" network inspect thurn-net >/dev/null 2>&1 || "$engine" network create thurn-net >/dev/null
     radicale_up
     write_jmap_home
     write_files
     if ! running "thurn-smtp" "$MAILPIT_IMAGE"; then
-        docker rm -f thurn-smtp >/dev/null 2>&1 || true
-        docker run -d --name thurn-smtp --network thurn-net --restart unless-stopped \
+        "$engine" rm -f thurn-smtp >/dev/null 2>&1 || true
+        "$engine" run -d --name thurn-smtp --network thurn-net --restart unless-stopped \
             -p 127.0.0.1:31025:1025 -p 127.0.0.1:31080:8025 "$MAILPIT_IMAGE" >/dev/null
     fi
     ensure_relay_network thurn-smtp
@@ -265,14 +287,14 @@ up() {
     if running "$NAME" "$DOVECOT_IMAGE"; then
         return
     fi
-    docker rm -f $NAME >/dev/null 2>&1 || true
+    "$engine" rm -f $NAME >/dev/null 2>&1 || true
     # Seeded Maildirs belong to the host user. Map that user to Dovecot's
     # vmail account so it can create indexes and subscriptions under Podman.
     set --
-    if [ "$(docker info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
+    if [ "$("$engine" info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ]; then
         set -- --userns=keep-id:uid=1000,gid=1000 --user vmail
     fi
-    docker run -d --name $NAME --restart unless-stopped "$@" \
+    "$engine" run -d --name $NAME --restart unless-stopped "$@" \
         -e USER_PASSWORD=pass \
         -p 127.0.0.1:31143:31143 \
         -v "$DIR/zz-test.conf:/etc/dovecot/conf.d/zz-test.conf:ro" \
@@ -286,7 +308,42 @@ up() {
 }
 
 case "${1:-up}" in
+    run)
+        shift
+        # Keep an existing manual fixture session intact, even if stopped.
+        existing=$("$engine" ps -a --format '{{.Names}}')
+        if printf '%s\n' "$existing" | grep -Eq '^thurn-(dovecot|smtp|stalwart|radicale)$'; then
+            echo "Thurn test containers already exist. Stop them with scripts/testserver.sh down first." >&2
+            exit 1
+        fi
+        existing_network=no
+        if "$engine" network inspect thurn-net >/dev/null 2>&1; then existing_network=yes; fi
+        export THURN_CONTAINER_ENGINE="$engine"
+        mkdir -p "$HOME/.cache"
+        DIR=$(mktemp -d "$HOME/.cache/thurn-e2e.XXXXXXXX")
+        export THURN_TESTSERVER_DIR="$DIR" THURN_TEST_GNUPG="$DIR/gnupg"
+        cleanup() {
+            status=$?
+            "$HERE/testserver.sh" down || status=1
+            if [ "$existing_network" = no ] && "$engine" network inspect thurn-net >/dev/null 2>&1; then
+                "$engine" network rm thurn-net || status=1
+            fi
+            if [ -d "$DIR/gnupg" ]; then GNUPGHOME="$DIR/gnupg" gpgconf --kill all || true; fi
+            rm -rf "$DIR" || status=1
+            exit "$status"
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        up
+        if [ "$#" -eq 0 ]; then set -- all; fi
+        for group in "$@"; do
+            "$HERE/e2e.sh" "$group"
+        done
+        ;;
     up) up ;;
+    import-attachments) import_maildir "$2" att ;;
+    mailbox) shift; "$engine" exec "$NAME" doveadm mailbox "$@" ;;
     seed)
         up
         rm -rf "$DIR/vmail/test" "$DIR/vmail/other" "$DIR/home/data" "$DIR/home-jmap/data"
@@ -294,21 +351,21 @@ case "${1:-up}" in
         python3 -I "$HERE/seed_maildir.py" "$DIR/vmail/other/mail" 20
         # Subscribe fixture folders so the default sync includes them.
         for u in test other; do
-            docker exec $NAME doveadm mailbox list -u $u | while read -r box; do
-                docker exec $NAME doveadm mailbox subscribe -u $u "$box"
+            "$engine" exec $NAME doveadm mailbox list -u $u | while read -r box; do
+                "$engine" exec $NAME doveadm mailbox subscribe -u $u "$box"
             done
         done
         curl -s -X DELETE http://127.0.0.1:31080/api/v1/messages >/dev/null || true
         stalwart_user
         # Stalwart caches logins by account; a recreated user needs a restart.
-        docker restart thurn-stalwart >/dev/null
+        "$engine" restart thurn-stalwart >/dev/null
         for _ in $(seq 50); do
             curl -s -o /dev/null -u test:pass http://127.0.0.1:31880/.well-known/jmap && break
             sleep 0.2
         done
         rm -rf "$DIR/stalwart/seed"
         python3 -I "$HERE/seed_maildir.py" "$DIR/stalwart/seed/test" "${2:-5000}" >/dev/null
-        "$DIR/stalwart-cli" -u http://127.0.0.1:31880 -c admin:adminpass import messages -f maildir test "$DIR/stalwart/seed/test" >/dev/null 2>&1
+        import_maildir test test >/dev/null
         # Imported JMAP mailboxes also require an explicit subscription.
         python3 -I - <<'PY'
 import base64, json, urllib.request
@@ -325,6 +382,6 @@ if update:
     call([["Mailbox/set", {"accountId": acct, "update": update}, "0"]])
 PY
         ;;
-    down) docker rm -f $NAME thurn-smtp thurn-stalwart thurn-radicale ;;
+    down) "$engine" rm -f $NAME thurn-smtp thurn-stalwart thurn-radicale ;;
     *) sed -n '2,8p' "$0"; exit 1 ;;
 esac

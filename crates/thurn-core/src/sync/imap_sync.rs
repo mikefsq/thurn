@@ -62,7 +62,9 @@ pub(super) async fn run_syncer(
                 wanted.push(k);
             }
         }
-        let full = Instant::now() >= next_poll || wanted.contains(&Kick::All);
+        // A one-shot sync has already listed and checked every folder. A slow
+        // backfill must not requeue completed folders at each poll deadline.
+        let full = full_check_due(once, next_poll, &wanted);
         if full || wanted.contains(&Kick::Local) {
             for fid in push_local(ctx, &mut link, &mut store).await? {
                 if let Some(name) = folders.iter().find(|(i, _)| *i == fid).map(|(_, n)| n.clone())
@@ -102,7 +104,7 @@ pub(super) async fn run_syncer(
                     Ok(next) => next,
                     Err(e) => {
                         if !ctx.network.online() || network::interrupted(&e) { return Err(e); }
-                        ctx.error(format!("{name}: IMAP object IDs: {e:#}"));
+                        ctx.error_detail("IMAP object IDs failed", format!("{name}: IMAP object IDs: {e:#}"));
                         link.reconnect().await?;
                         0
                     }
@@ -139,6 +141,21 @@ pub(super) async fn run_syncer(
         }, || store.release_idle_memory()).await?;
         if !keep_running { return Ok(()); }
     }
+}
+
+fn full_check_due(once: bool, next_poll: Instant, wanted: &[Kick]) -> bool {
+    !once && (Instant::now() >= next_poll || wanted.contains(&Kick::All))
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_backfill_does_not_restart_a_one_shot_check() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert!(!full_check_due(false, deadline, &[]));
+    assert!(full_check_due(false, deadline, &[Kick::All]));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(full_check_due(false, deadline, &[]));
+    assert!(!full_check_due(true, deadline, &[]));
+    assert!(!full_check_due(true, deadline, &[Kick::All]));
 }
 
 async fn list_folders(link: &mut Link, store: &mut Store, acct: &Account) -> Result<(Vec<(i64, String)>, bool)> {
@@ -227,7 +244,7 @@ async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid
     let started = std::time::Instant::now();
     match sync_folder(ctx, link, store, fid, name, full).await {
         Ok(()) => {
-            log::debug!(account = ctx.acct.name.as_str(); "{name} synced in {:.1}s", started.elapsed().as_secs_f32());
+            log::debug!(account = ctx.acct.name.as_str(), folder = name; "Folder synced in {:.1}s", started.elapsed().as_secs_f32());
             if store.folder_special(fid)?.as_deref() == Some("inbox") {
                 crate::actions::apply_blocked(link, store, &ctx.acct.name).await;
                 crate::rules::apply_new(link, store, &ctx.paths, &ctx.acct.name).await;
@@ -237,7 +254,7 @@ async fn sync_folder_isolated(ctx: &Ctx, link: &mut Link, store: &mut Store, fid
         Err(e) => {
             store.set_state(&ctx.acct.name, "archive.inventory", None)?;
             if !ctx.network.online() || network::interrupted(&e) { return Err(e); }
-            ctx.error(format!("{name}: {}", brief(&e)));
+            ctx.error_detail("IMAP folder sync failed", format!("{name}: {}", brief(&e)));
             link.c.session.noop().await.context("connection lost")?;
             Ok(false)
         }
@@ -266,7 +283,7 @@ async fn sync_folder(
     if st.uidvalidity != uidvalidity || replaced {
         // Zero identifies an uninitialized index whose cached files can still be relinked.
         if st.uidvalidity != 0 {
-            ctx.status(format!("{name}: mailbox identity changed, resyncing"));
+            ctx.folder_status(name, "mailbox identity changed, resyncing");
             store.reset_folder(fid)?;
         }
         st = FolderState { uidvalidity, ..Default::default() };
@@ -321,7 +338,7 @@ async fn sync_folder(
         store.insert_headers(fid, &headers)?;
         changed = true;
         if total > HEADER_CHUNK {
-            ctx.status(format!("{name}: headers {}/{total}", (i * HEADER_CHUNK + chunk.len())));
+            ctx.folder_status(name, format!("headers {}/{total}", (i * HEADER_CHUNK + chunk.len())));
             ctx.send(Event::Changed(fid));
         }
     }
@@ -334,7 +351,7 @@ async fn sync_folder(
         // generation before pushing, without advancing the sync cursor.
         if uidvalidity != 0 { store.set_folder_state(fid, st)?; }
         if n > 0 {
-            ctx.status(format!("{name}: relinked {n} Maildir files using current server flags"));
+            ctx.folder_status(name, format!("relinked {n} Maildir files using current server flags"));
         }
     }
 

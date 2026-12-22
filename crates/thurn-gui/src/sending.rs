@@ -7,7 +7,6 @@ pub(super) struct SendQueue {
     /// Messages waiting to be sent, each with its own Undo action.
     pub(super) pending: RefCell<Vec<Pending>>,
     pub(super) composers: RefCell<Vec<Rc<compose::Compose>>>,
-    pub(super) quit_after_compose: Cell<bool>,
 }
 
 pub(super) struct Pending {
@@ -20,21 +19,14 @@ pub(super) struct Pending {
 
 impl Gui {
     pub(crate) fn open_mailto(self: &Rc<Self>, uri: &str) {
-        let Some((to, subject, body)) = thurn_core::compose::parse_mailto(uri) else { return };
+        let Some(link) = thurn_core::compose::Mailto::parse(uri) else { return };
         let Some(account) = self.mail_account_for(self.list.selected().map(|r| r.folder_id)) else { return };
         let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg(), &account) else { return };
-        let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
-        for kv in query.split('&') {
-            if let Some((k, v)) = kv.split_once('=')
-                && k.eq_ignore_ascii_case("cc")
-            {
-                d.cc = thurn_core::compose::parse_addrs(&v.replace("%40", "@").replace("%20", " "));
-            }
-        }
-        d.to = thurn_core::compose::parse_addrs(&to);
-        d.subject = subject;
-        if !body.is_empty() {
-            d.body = format!("{body}{}", d.body);
+        d.to = thurn_core::compose::parse_addrs(&link.to);
+        d.cc = link.cc;
+        d.subject = link.subject;
+        if !link.body.is_empty() {
+            d.body.insert_str(0, &link.body);
         }
         self.window.present();
         compose::Compose::open(self, d, None, None);

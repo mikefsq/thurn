@@ -113,8 +113,8 @@ impl Store {
             if !maildir::intact(&dir) {
                 // Preserve the index while the Maildir is unavailable.
                 log::warn!(
-                    "{account}: {name}: {} or its cur/new is missing; no local deletions inferred, checking again on the next scan",
-                    dir.display()
+                    account, folder = name.as_str(), path:% = dir.display();
+                    "Maildir or its cur/new is missing. No local deletions inferred. Checking again on the next scan."
                 );
                 continue;
             }

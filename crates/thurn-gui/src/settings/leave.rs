@@ -168,11 +168,7 @@ impl Settings {
                     s.show_account(&page);
                     next(&s);
                 }
-                None => {
-                    if let Some(g) = s.gui.upgrade() {
-                        g.restart_requested.set(false);
-                    }
-                }
+                None => {}
             }
         });
     }
@@ -255,8 +251,20 @@ fn row_label(widget: &gtk::Widget) -> Option<String> {
 #[test]
 #[ignore = "requires GTK and a temporary THURN_HOME"]
 fn unsaved_settings() -> anyhow::Result<()> {
+    run_unsaved_settings()
+}
+
+#[cfg(test)]
+pub(crate) fn run_unsaved_settings() -> anyhow::Result<()> {
     use crate::live::tests::{click_dialog, test_mailboxes, wait};
     let (_app, g, _, _, _) = test_mailboxes()?;
+    let archive = || -> anyhow::Result<()> {
+        let request = thurn_core::store::verify::Request::read(
+            br#"{"proof":"test","folder":"test","calendars":null,"books":null}"#.as_slice()
+        )?;
+        g.begin_exit(crate::background::Exit::Archive(request));
+        Ok(())
+    };
     Settings::open(&g);
     let s = g.windows.settings.borrow().clone().unwrap();
     let field = |path: &[&str]| {
@@ -290,6 +298,11 @@ fn unsaved_settings() -> anyhow::Result<()> {
     assert_eq!(s.account.borrow().as_deref(), Some("second"));
     let port = field(&["imap", "port"]).downcast::<gtk::Entry>().unwrap();
     port.set_text("bad");
+    archive()?;
+    click_dialog("Save");
+    wait(|| !s.guard.asking.get());
+    assert!(s.guard.after.borrow().is_none() && g.pending_exit.borrow().is_none());
+    assert!(s.dirty() && !g.quitting.get());
     s.select_key("first");
     click_dialog("Save");
     wait(|| !s.guard.asking.get());
@@ -325,9 +338,10 @@ fn unsaved_settings() -> anyhow::Result<()> {
         .unwrap()
         .points
         .set_value(17.);
-    g.request_quit();
+    archive()?;
     click_dialog("Keep Editing");
     wait(|| !s.guard.asking.get());
+    assert!(s.guard.after.borrow().is_none() && g.pending_exit.borrow().is_none());
     assert!(s.dirty() && !g.quitting.get());
     Ok(())
 }

@@ -12,9 +12,10 @@ if [[ $1 == id ]]; then
         rustc -vV
         cargo -V
         case "$2" in
-            debian) cargo deb --version; dpkg-query -W ;;
-            ci) dpkg-query -W libgtk-4-dev libglib2.0-dev libgpgme-dev libical-dev clang mold ;;
-            macos|windows)
+            (debian) cargo deb --version; dpkg-query -W ;;
+            (e2e) dpkg-query -W; sha256sum packaging/Dockerfile.e2e ;;
+            (ci) dpkg-query -W libgtk-4-dev libglib2.0-dev libgpgme-dev libical-dev clang mold ;;
+            (macos|windows)
                 pkg-config --atleast-version=4.12 gtk4
                 pkg-config --atleast-version=1.24.2 gpgme
                 if [[ $2 == macos ]]; then
@@ -25,7 +26,7 @@ if [[ $1 == id ]]; then
                     pacman -Q "${packages[@]}" mingw-w64-ucrt-x86_64-glib2
                     pkg-config --modversion gio-2.0 cairo pango gdk-pixbuf-2.0 graphene-1.0
                 fi ;;
-            *) exit 2 ;;
+            (*) exit 2 ;;
         esac
     )
     printf '%s\n' "$versions" >&2

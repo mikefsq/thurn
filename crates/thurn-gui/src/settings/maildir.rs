@@ -184,7 +184,7 @@ password="unused"
         wait(|| !g.engine.applying.get());
         assert!(g.engine.available());
         assert_eq!(s.status.text(), "Settings applied.");
-        assert!(!g.restart_requested.get());
+        assert!(g.pending_exit.borrow().is_none());
     };
     let account_grid = field("display_name")
         .parent()

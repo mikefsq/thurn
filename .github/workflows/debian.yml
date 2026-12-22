@@ -2,21 +2,102 @@ name: Debian and Ubuntu packages
 
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
+  workflow_call:
+    secrets:
+      THURN_GOOGLE_CLIENT_ID:
+        required: false
+      THURN_GOOGLE_CLIENT_SECRET:
+        required: false
+      THURN_MICROSOFT_CLIENT_ID:
+        required: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: packages-linux-${{ github.sha }}
+  cancel-in-progress: true
+
 jobs:
-  security:
-    uses: ./.github/workflows/audit.yml
+  sbom:
+    uses: ./.github/workflows/sbom.yml
     with:
+      platform: linux
       targets: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 
+  # Run once per native architecture, shared by the Debian and Ubuntu packages.
+  # The full GTK suite already includes the cross-platform smoke cases.
+  gui:
+    name: Linux desktop (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            suite: --gtk-tests
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            suite: --gtk-smoke
+    timeout-minutes: 60
+    env:
+      CARGO_HOME: ${{ github.workspace }}/target/ci-cargo
+      # This runner only builds tests. Reuse the dependencies for the fixture desktop.
+      CARGO_TARGET_DIR: target/fixture
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install GTK and headless Wayland
+        shell: bash
+        run: |
+          sudo apt-get update
+          grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends \
+            weston xvfb xauth dbus-daemon bubblewrap poppler-utils fonts-dejavu-core \
+            python3-dbus python3-gi gir1.2-glib-2.0 gnupg gpgsm
+      - name: Check Blitz sandbox support
+        run: |
+          # Ubuntu 24.04 can deny the UID mapping needed by the reader sandbox.
+          # Load Ubuntu's restricted bubblewrap profile only on affected runners.
+          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
+            sudo apt-get install -y --no-install-recommends apparmor-profiles
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            bwrap --unshare-user --ro-bind / / /usr/bin/true
+          fi
+      - name: Identify the Linux toolchain
+        id: toolchain
+        run: |
+          echo "hash=$(bash scripts/ci-cargo-cache.sh id ci)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/cargo-downloads
+      - name: Restore compiled dependencies
+        id: cargo-cache
+        uses: ./.github/actions/cargo-deps-cache
+        with:
+          mode: restore
+          prefix: deps-v1-gui-${{ matrix.runner }}-pin
+          toolchain-hash: ${{ steps.toolchain.outputs.hash }}
+      - name: Test Blitz live reader and offline worker
+        run: scripts/test-gui.sh --blitz-tests
+      - name: Test Linux background behavior and GTK (${{ matrix.suite }})
+        run: scripts/test-gui.sh ${{ matrix.suite }}
+      - name: Save compiled dependencies
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/cargo-deps-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
   build:
-    timeout-minutes: 90
-    needs: security
+    timeout-minutes: 110
+    # Compile alongside both native GUI jobs. Check the matching one before upload.
+    needs: sbom
+    permissions:
+      contents: read
+      actions: read
     name: ${{ matrix.target }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     env:
@@ -88,6 +169,11 @@ jobs:
           prefix: deps-v2-${{ matrix.target }}-${{ matrix.arch }}
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
 
+      # Lint the Linux workspace once across the package matrix.
+      - name: Clippy
+        if: matrix.target == 'debian-13' && matrix.arch == 'amd64'
+        run: scripts/build-deb.sh --clippy-only
+
       - name: Compile release binaries and tests on a cache miss
         env:
           THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
@@ -138,10 +224,10 @@ jobs:
           python3 -I "$GITHUB_WORKSPACE/scripts/fixture.py" check --expect production \
             "$stage/thurn/usr/bin/thurn" "$stage/thurn-cli/usr/bin/thurn-cli"
 
-      - name: Verify runtime dependencies in a clean distribution
+      - name: Verify installed packages, Maildir, rendering and Linux keyring in a clean distribution
         working-directory: ${{ matrix.output }}
         run: |
-          docker run --rm -v "$PWD:/packages:ro" ${{ matrix.base }} sh -ec '
+          docker run --rm -v "$PWD:/packages:ro" -v "$GITHUB_WORKSPACE/scripts:/scripts:ro" ${{ matrix.base }} sh -ec '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
             apt-get install -y --no-install-recommends /packages/thurn-cli_*.deb /packages/thurn_*.deb
@@ -149,7 +235,19 @@ jobs:
             command -v bwrap
             thurn-cli --version
             thurn --version
+
+            # Install test-only tools after checking the package runtime on its own.
+            apt-get install -y --no-install-recommends dbus xvfb xauth fonts-dejavu-core
+            sh /scripts/test-installed-maildir.sh
+            apt-get install -y --no-install-recommends gnome-keyring libsecret-tools python3
+            THURN_TEST_CLI=/usr/bin/thurn-cli sh /scripts/e2e_credentials.sh
           '
+
+      - name: Require the matching desktop tests before upload
+        timeout-minutes: 65
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-wait-for-desktop.sh "${{ matrix.arch }}"
 
       - name: Upload desktop package and checksum
         uses: ./.github/actions/upload-package

@@ -184,6 +184,6 @@ fn restore_with_running_sync() -> anyhow::Result<()> {
     assert_eq!(Accounts::load(&g.paths)?.storage[0].name, "Saved files");
     assert!(g.paths.config_file.with_extension("toml.bak").is_file());
     // No key was included, so the GUI must prompt before restarting.
-    assert!(!g.restart_requested.get());
+    assert!(g.pending_exit.borrow().is_none());
     Ok(())
 }

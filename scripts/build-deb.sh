@@ -3,6 +3,7 @@
 # lintian and write the packages to dist/.
 #
 #   scripts/build-deb.sh            build from the committed tree (HEAD)
+#   scripts/build-deb.sh --clippy-only       lint the workspace in the build container
 #   scripts/build-deb.sh --package-only      run package checks and skip host service tests
 #   scripts/build-deb.sh --ubuntu --package-only   build for Ubuntu 26.04 LTS
 #   THURN_DEB_DIRTY=1 scripts/build-deb.sh   include uncommitted changes
@@ -10,7 +11,7 @@
 # Both invocations use the same commit timestamp unless SOURCE_DATE_EPOCH is set.
 set -eu
 run_e2e=yes
-compile_only=no
+mode=package
 target=debian-13
 base_image=debian:trixie
 revision=1
@@ -18,7 +19,8 @@ target_volume=thurn-deb-target
 OUT=dist
 for arg in "$@"; do
     case "$arg" in
-        --compile-only) compile_only=yes ;;
+        --compile-only) mode=compile ;;
+        --clippy-only) mode=clippy ;;
         --package-only) run_e2e=no ;;
         --ubuntu)
             target=ubuntu-26.04
@@ -27,10 +29,10 @@ for arg in "$@"; do
             target_volume=thurn-deb-target-ubuntu-26.04
             OUT=dist/ubuntu-26.04
             ;;
-        *) echo "Usage: $0 [--ubuntu] [--package-only | --compile-only]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--ubuntu] [--package-only | --compile-only | --clippy-only]" >&2; exit 2 ;;
     esac
 done
-if [ "$compile_only" = yes ] && [ -z "${THURN_DEB_CACHE:-}" ]; then
+if [ "$mode" = compile ] && [ -z "${THURN_DEB_CACHE:-}" ]; then
     echo "--compile-only requires a dedicated THURN_DEB_CACHE directory" >&2
     exit 2
 fi
@@ -99,7 +101,7 @@ docker run --rm \
     -v "$WORK/packages":/out \
     -v "$registry_volume":/opt/cargo/registry \
     -v "$target_volume":/target \
-    -e CARGO_TARGET_DIR="$build_dir" -e COMPILE_ONLY="$compile_only" \
+    -e CARGO_TARGET_DIR="$build_dir" -e BUILD_MODE="$mode" \
     "$IMAGE" sh -euc '
         ln -sfn "$CARGO_TARGET_DIR" /src/target
         # A fresh runner has only the dependency snapshot. In the same job
@@ -107,14 +109,20 @@ docker run --rm \
         if [ -d /target/ci-deps ] && [ ! -d "$CARGO_TARGET_DIR" ]; then
             bash scripts/ci-cargo-cache.sh restore /target/ci-deps
         fi
+        if [ "$BUILD_MODE" = clippy ]; then
+            cargo clippy --release --locked --workspace --all-targets -- -D warnings
+            exit 0
+        fi
         cargo build --release --locked --workspace
-        if [ "$COMPILE_ONLY" = yes ]; then
+        if [ "$BUILD_MODE" = compile ]; then
             cargo test --release --locked --workspace --no-run
             bash scripts/ci-cargo-cache.sh snapshot /target/ci-deps
             chown -R "$HOST_UID:$HOST_GID" /target/ci-deps
             exit 0
         fi
         cargo test --release --locked --workspace --quiet
+        sh scripts/test-calendar-zones.sh --release
+        sh scripts/test-crypto.sh --release
         mkdir -p "$CARGO_TARGET_DIR/man"
         sh packaging/manpages.sh "$CARGO_TARGET_DIR/release" "$CARGO_TARGET_DIR/man"
         # Match the changelog version to the generated snapshot package.
@@ -134,7 +142,7 @@ docker run --rm \
         chown "$HOST_UID:$HOST_GID" /out/*.deb
         ls -l /out
     '
-if [ "$compile_only" = yes ]; then
+if [ "$mode" != package ]; then
     exit 0
 fi
 # Test the same source snapshot with the host's mail and crypto services.

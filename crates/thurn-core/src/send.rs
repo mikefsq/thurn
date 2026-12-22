@@ -529,11 +529,15 @@ mod tests {
     #[tokio::test]
     async fn self_signed_certificates_are_rejected() {
         use tokio_rustls::{TlsAcceptor, rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer}};
-        crate::ensure_crypto();
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        let tls = ServerConfig::builder().with_no_client_auth().with_single_cert(
-            vec![cert.cert.der().clone()], PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        ).unwrap();
+        let tls = ServerConfig::builder_with_provider(crate::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()], PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
         let acceptor = TlsAcceptor::from(std::sync::Arc::new(tls));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

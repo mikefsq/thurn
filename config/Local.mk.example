@@ -1,0 +1,12 @@
+# Copy to config/Local.mk (ignored by Git). Only enter identity labels or
+# fingerprints and a Keychain profile name. Keep all credentials in Keychain.
+# List identities with security find-identity -v -p codesigning.
+
+# Apple Development identity for make app
+MAC_DEV_SIGN_ID =
+
+# Developer ID Application identity for make dmg and make notarize
+MAC_SIGN_ID =
+
+# Existing notarytool Keychain profile for make notarize
+MAC_NOTARY_PROFILE =

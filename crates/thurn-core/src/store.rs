@@ -527,8 +527,8 @@ impl Store {
                     maildir::create(&dir)?;
                 } else {
                     log::warn!(
-                        "{account}: {name}: {} or its cur/new is missing; not recreated. Restore it (or create empty cur/, new/ and tmp/ to delete its mail on the server)",
-                        dir.display()
+                        account, folder = name, path:% = dir.display();
+                        "Maildir or its cur/new is missing. Restore it (or create empty cur/, new/ and tmp/ to delete its mail on the server)."
                     );
                 }
             }
@@ -1316,6 +1316,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Deferred mail may have been moved or deleted since the last sync.
+    pub(crate) fn pending_inbox_ids(&self, account: &str, pending: &[i64]) -> Result<Vec<i64>> {
+        let mut stmt = self.db.prepare(
+            "SELECT m.id FROM messages m JOIN folders f ON f.id=m.folder_id
+             WHERE m.id IN (SELECT value FROM json_each(?1))
+               AND f.account=?2 AND f.special='inbox' ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map(params![serde_json::to_string(pending)?, account], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // Read-only clients can open a v7 index before a writer adds fts_body.
     fn has_body_index(&self, q: &crate::search::Query) -> Result<bool> {
         Ok(!q.words.is_empty() && self.db.table_exists(Some(rusqlite::MAIN_DB), c"fts_body")?)
@@ -1750,8 +1761,8 @@ impl Store {
                              outcome=CASE WHEN tries+1 >= 5 THEN 'failed' ELSE 'retry' END
                          WHERE applied.outcome='retry'", params![file, reason])?;
         let tries: i64 = self.db.query_row("SELECT tries FROM applied WHERE file=?1", [file], |r| r.get(0))?;
-        if tries == 5 { log::warn!("Invitation {file} needs manual review after five failed attempts: {reason}"); }
-        else { log::info!("Invitation {file}, attempt {tries}: {reason}"); }
+        if tries == 5 { log::warn!(path = file, detail = reason; "Invitation needs manual review after five failed attempts"); }
+        else { log::info!(path = file, detail = reason; "Invitation attempt {tries}"); }
         Ok(())
     }
 

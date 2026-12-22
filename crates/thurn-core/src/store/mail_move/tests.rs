@@ -1,6 +1,56 @@
 use crate::store::{*, test_util::*};
 
 #[test]
+fn private_logs_keep_mail_locations_out_of_diagnostics() -> anyhow::Result<()> {
+    use crate::{config::LogPrefs, logging, sync::Event};
+    use std::fs;
+    // Install the actual process-wide file logger in an isolated child.
+    if std::env::var_os("THURN_LOCATION_LOG_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "store::mail_move::tests::private_logs_keep_mail_locations_out_of_diagnostics"])
+            .env("THURN_LOCATION_LOG_CHILD", "1").env("THURN_LOG", "trace").status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let (dir, ctx, _db, _, _, events) = crate::sync::maildir_tests::fixture();
+    let path = logging::init(&ctx.paths)?;
+    let from = dir.path().join("Mallory Example");
+    let to = dir.path().join("Confidential Projects");
+    let file = "Acquisition Notes.eml";
+    fs::create_dir(&from)?;
+    fs::create_dir(&to)?;
+    fs::write(from.join(file), "original")?;
+    fs::write(to.join(file), "different")?;
+    let folder = "Clients/Project Étoile: “Review”";
+    let emit = || -> anyhow::Result<()> {
+        assert_eq!(super::retire_tree(&from, &to)?, 1);
+        ctx.folder_status(folder, "headers 3/5");
+        assert!(matches!(events.try_recv()?, Event::Status(msg) if msg.contains(folder)));
+        log::debug!(account = "Personal account", folder; "Folder synced in 0.3s");
+        log::warn!(detail = "selecting Private Meeting password=never-visible"; "Connection failed");
+        log::warn!(imap_error = "unknown mailbox Private Meeting"; "Headers failed, retrying in pieces");
+        log::logger().flush();
+        Ok(())
+    };
+    emit()?;
+    let private = fs::read_to_string(&path)?;
+    for name in ["Mallory", "Confidential", "Acquisition", "Clients", "Étoile", "Review",
+                 "Private Meeting", "Personal account", "never-visible"] {
+        assert!(!private.contains(name), "{name}");
+    }
+    assert!(private.contains("Unreadable IMAP response [reference "));
+    assert!(private.contains("[source_path ") && private.contains("[destination_path "));
+    assert!(private.contains("headers 3/5") && private.contains("Folder synced in 0.3s"));
+    assert_eq!(private.matches(&format!("[folder {}]", logging::request_ref(folder))).count(), 2);
+    logging::configure(&LogPrefs { level: None, redact: Some(false) });
+    emit()?;
+    let detailed = fs::read_to_string(path)?;
+    assert!(detailed.contains(folder) && detailed.contains("Mallory Example") && detailed.contains(file));
+    assert!(detailed.contains("Private Meeting") && !detailed.contains("never-visible"));
+    Ok(())
+}
+
+#[test]
 fn mail_moves_with_mail_dir() {
     let dir = std::env::temp_dir().join(format!("thurn-test-{}-maildir", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

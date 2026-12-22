@@ -4,7 +4,7 @@ FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 COPY debian/build-deps.txt /tmp/build-deps.txt
 RUN apt-get update && grep -v '^#' /tmp/build-deps.txt | xargs apt-get install -y --no-install-recommends \
-        curl ca-certificates git dpkg-dev lintian appstream desktop-file-utils \
+        curl ca-certificates git gnupg gpgsm dpkg-dev lintian appstream desktop-file-utils \
     && rm -rf /var/lib/apt/lists/*
 # The workspace requires a newer compiler than Debian 13 provides.
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH

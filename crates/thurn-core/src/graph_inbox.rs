@@ -587,7 +587,7 @@ async fn sync_folder(
         && remote_id == folder.id && window == policy && crate::graph::client::on_graph(&url, &base())
     {
         if url != first {
-            ctx.status(format!("{}: resuming Graph header sync from saved page", folder.name));
+            ctx.folder_status(&folder.name, "resuming Graph header sync from saved page");
         }
         url
     } else {
@@ -721,7 +721,7 @@ async fn sync_folder(
         }
         if !entries.is_empty() {
             if fresh {
-                ctx.status(format!("{}: checked {changes_checked} Graph entries, added {headers_added} headers", folder.name));
+                ctx.folder_status(&folder.name, format!("checked {changes_checked} Graph entries, added {headers_added} headers"));
             }
             ctx.send(Event::Changed(fid));
         }

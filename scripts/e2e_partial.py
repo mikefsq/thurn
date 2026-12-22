@@ -7,7 +7,7 @@ import glob, os, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e_lib as lib
 from e2e_lib import Checks, DOVECOT_IMAP, JMAP_URL, seed_dovecot
-from test_paths import CACHE, CLI as THURN
+from test_paths import CACHE, ROOT, CLI as THURN
 from scan_fixture import scan_message
 
 HOME = os.path.join(CACHE, "home-att")
@@ -117,8 +117,10 @@ def admin(path, body=None, method=None):
 
 user = f"att{int(time.time())}"  # Avoid Stalwart’s cached credentials for previously deleted accounts.
 admin("/api/principal", {"type": "individual", "name": user, "secrets": ["pass"], "emails": [f"{user}@example.com"], "roles": ["user"]})
-subprocess.run([os.path.join(CACHE, "stalwart-cli"), "-u", JMAP_URL, "-c", "admin:adminpass", "import", "messages",
-                "-f", "maildir", user, os.path.join(CACHE, "vmail/att/mail")], check=True, capture_output=True)
+seed = CACHE / "stalwart/seed/att"
+shutil.rmtree(seed, ignore_errors=True)
+shutil.copytree(CACHE / "vmail/att/mail", seed)
+subprocess.run([ROOT / "scripts/testserver.sh", "import-attachments", user], check=True, capture_output=True)
 shutil.rmtree(os.path.join(HOME, "data"), ignore_errors=True)
 with open(os.path.join(HOME, "config.toml"), "w") as fh:
     fh.write(f'''[filters]

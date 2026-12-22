@@ -312,7 +312,7 @@ impl Reminders {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -341,6 +341,10 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn local_calendar_replaces_and_cancels_queued_alerts() -> anyhow::Result<()> {
+        run_local_calendar_replaces_and_cancels_queued_alerts()
+    }
+
+    pub(crate) fn run_local_calendar_replaces_and_cancels_queued_alerts() -> anyhow::Result<()> {
         fn wait(stage: &str, condition: impl Fn() -> bool) {
             let start = std::time::Instant::now();
             while !condition() {

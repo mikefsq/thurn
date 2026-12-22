@@ -53,7 +53,8 @@ impl Link {
             Err(e) if network::interrupted(&e) => return Err(e),
             Err(e) => e,
         };
-        log::warn!(account = self.acct.name.as_str(); "structure of {} messages failed ({}); narrowing down", batch.len(), brief(&first));
+        log::warn!(account = self.acct.name.as_str(), imap_error = brief(&first);
+            "Structure of {} messages failed, narrowing down", batch.len());
         let (mut ok, mut bad) = (vec![], vec![]);
         for piece in batch.chunks(HEADER_RETRY_CHUNK) {
             self.reconnect().await?;
@@ -69,7 +70,8 @@ impl Link {
                             Ok(f) => ok.extend(read(f)),
                             Err(e) if network::interrupted(&e) => return Err(e),
                             Err(e) => {
-                                log::warn!(account = self.acct.name.as_str(); "UID {uid}: structure unreadable ({}); downloading it whole", brief(&e));
+                                log::warn!(account = self.acct.name.as_str(), imap_error = brief(&e);
+                                    "UID {uid}: structure unreadable, downloading it whole");
                                 bad.push(uid);
                                 self.reconnect().await?;
                             }
@@ -90,10 +92,9 @@ impl Link {
             Err(e) => e,
         };
         log::warn!(
-            account = self.acct.name.as_str(); "{name}: headers of UIDs {}-{} failed ({}); retrying in pieces",
+            account = self.acct.name.as_str(), folder = name, imap_error = brief(&first); "Headers of UIDs {}-{} failed, retrying in pieces",
             chunk[0],
-            chunk[chunk.len() - 1],
-            brief(&first)
+            chunk[chunk.len() - 1]
         );
         let mut out = vec![];
         for piece in chunk.chunks(HEADER_RETRY_CHUNK) {
@@ -103,10 +104,9 @@ impl Link {
                 Err(e) if network::interrupted(&e) => return Err(e),
                 Err(e) => {
                     log::warn!(
-                        account = self.acct.name.as_str(); "{name}: UIDs {}-{} again ({}); fetching them without their structure",
+                        account = self.acct.name.as_str(), folder = name, imap_error = brief(&e); "UIDs {}-{} failed again, fetching them without their structure",
                         piece[0],
-                        piece[piece.len() - 1],
-                        brief(&e)
+                        piece[piece.len() - 1]
                     );
                     self.reconnect().await?;
                     out.extend(self.uid_fetch(&uid_set(piece), HEADER_QUERY_PLAIN).await.with_context(|| {

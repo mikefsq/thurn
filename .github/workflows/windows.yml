@@ -1,18 +1,31 @@
 name: Windows desktop and CLI
 on:
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      THURN_GOOGLE_CLIENT_ID:
+        required: false
+      THURN_GOOGLE_CLIENT_SECRET:
+        required: false
+      THURN_MICROSOFT_CLIENT_ID:
+        required: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: packages-windows-${{ github.sha }}
+  cancel-in-progress: true
+
 jobs:
-  security:
-    uses: ./.github/workflows/audit.yml
+  sbom:
+    uses: ./.github/workflows/sbom.yml
     with:
+      platform: windows
       targets: x86_64-pc-windows-gnu
 
   native:
-    needs: security
+    needs: sbom
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -59,6 +72,10 @@ jobs:
         if: steps.cargo-cache.outputs.cache-matched-key != ''
         shell: msys2 {0}
         run: bash scripts/ci-cargo-cache.sh restore
+
+      - name: Clippy
+        shell: msys2 {0}
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Compile tests and release binaries on a cache miss
         env:

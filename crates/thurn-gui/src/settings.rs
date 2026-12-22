@@ -5,7 +5,7 @@ mod archive;
 mod setup;
 pub(super) use setup::install_welcome;
 mod google;
-mod leave;
+pub(crate) mod leave;
 mod maildir;
 mod registration;
 mod rules;
@@ -1055,7 +1055,7 @@ impl Settings {
             self.field(&g, 3, "", "Bogofilter spam filtering", &["filters", "spam"], Kind::FilterToggle, "Check messages for spam");
             let g = self.section(&t, "Log file");
             self.field(&g, 0, "", "Detail", &["logging", "level"], Kind::Choice(&["info", "debug", "trace", "warn", "error"]), "Log level for thurn.log. Use debug or trace for troubleshooting.");
-            self.field(&g, 1, "", "Personal details", &["logging", "redact"], Kind::CheckOn, "Hide sender names, address, subjects in logs.");
+            self.field(&g, 1, "", "Personal details", &["logging", "redact"], Kind::CheckOn, "Hide account names, addresses, subjects, folders and file paths in logs.");
             // Offer migration for credentials still stored in config.toml.
             let plain = cfg.plain_passwords();
             let g = self.section(&t, "Passwords");

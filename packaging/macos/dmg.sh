@@ -7,15 +7,19 @@ if [[ $# == 0 ]]; then
     cd "$here/../.."
     mode=source
     output=target/Thurn.dmg
+elif [[ $# == 1 && $1 == local ]]; then
+    cd "$here/../.."
+    mode=local
+    output=target/Thurn-local.dmg
 elif [[ $# == 3 && ( $1 == build || $1 == release ) && $3 == *.dmg ]]; then
     mode=$1
     input=$2
     output=$3
 else
-    echo "Usage: $0 [build INSTALL_PREFIX OUTPUT.dmg | release CI.dmg OUTPUT.dmg]" >&2
+    echo "Usage: $0 [local | build INSTALL_PREFIX OUTPUT.dmg | release CI.dmg OUTPUT.dmg]" >&2
     exit 2
 fi
-[[ ! -e "$output" ]] || { echo "Already exists: $output" >&2; exit 1; }
+[[ ! -e "$output" || ( $mode == local && -f "$output" ) ]] || { echo "Already exists: $output" >&2; exit 1; }
 work=$(mktemp -d)
 mount="$work/mount"
 mounted=no
@@ -29,8 +33,9 @@ trap cleanup EXIT
 mkdir "$work/image"
 app="$work/image/Thurn.app"
 identity=-
-options=(--timestamp=none)
-if [[ $mode != build ]]; then
+if [[ $mode == local ]]; then
+    identity=${THURN_CODESIGN_IDENTITY:--}
+elif [[ $mode == source || $mode == release ]]; then
     identity=${THURN_CODESIGN_IDENTITY:-}
     if [[ $mode == source && -z "$identity" ]]; then
         identity=$(security find-identity -v -p codesigning |
@@ -44,10 +49,13 @@ if [[ $mode != build ]]; then
         THURN_NOTARY_PROFILE=${THURN_NOTARY_PROFILE:-thurn-notary}
     fi
     : "${THURN_NOTARY_PROFILE:?Set a notarytool keychain profile name}"
+fi
+options=(--timestamp=none)
+if [[ $identity != - ]]; then
     options=(--options runtime --timestamp)
 fi
 
-if [[ $mode == source ]]; then
+if [[ $mode == source || $mode == local ]]; then
     input="$work/stage"
     brew_prefix=$(brew --prefix)
     if [[ ! -d "$brew_prefix/opt/gsettings-desktop-schemas" ]]; then
@@ -88,8 +96,10 @@ codesign --verify --strict --deep --verbose=2 "$app"
 ln -s /Applications "$work/image/Applications"
 dmg="$work/Thurn.dmg"
 hdiutil create -fs HFS+ -format UDZO -volname Thurn -srcfolder "$work/image" "$dmg"
-if [[ $mode != build ]]; then
+if [[ $identity != - ]]; then
     codesign --sign "$identity" --timestamp --identifier dev.thurn.Mail.dmg "$dmg"
+fi
+if [[ $mode == source || $mode == release ]]; then
     xcrun notarytool submit "$dmg" --keychain-profile "$THURN_NOTARY_PROFILE" --wait
     xcrun stapler staple "$dmg"
     xcrun stapler validate "$dmg"

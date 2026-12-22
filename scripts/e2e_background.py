@@ -1,6 +1,6 @@
 """Test a Linux desktop build with a private D-Bus and a loopback Graph server.
 
-Run with python3 -I scripts/e2e_background.py [--release] [--gtk-tests] [--profile SECONDS].
+Run with python3 -I scripts/e2e_background.py [--release] [--gtk-tests | --gtk-smoke] [--profile SECONDS].
 Builds both programs with --features graph-fixture --target-dir target/fixture.
 Only the disposable Thurn process sees the simulated desktop and power events.
 """
@@ -426,7 +426,7 @@ def check_render(root, address, cli):
     print("Render checks passed for text, HTML, failed load, blocked startup, empty and reused profiles")
 
 
-def gtk_tests(home, address, profile, cli):
+def gtk_tests(home, address, profile, cli, *, smoke):
     """Run each display test in its own process, including reader teardown."""
     build = subprocess.run(["cargo", "test", "--locked", "-p", "thurn-gui", "--no-run", *fixture.OPTIONS, "--profile", profile,
                             "--message-format=json-render-diagnostics"], cwd=ROOT,
@@ -542,10 +542,13 @@ def gtk_tests(home, address, profile, cli):
         "compose::quote::quoted_thread",
         "addressbook::contact_edits_survive_navigation_refresh_and_failed_save",
         "live::tests::delivery_preserves_mailbox_and_notification_opens_destination",
-        "calendar::reminders::tests::local_calendar_replaces_and_cancels_queued_alerts",
     ]
     if sys.platform == "linux":
         tests.append("preview::layout_tests::attachment_tiles_only_offer_safe_actions")
+    shared = (ROOT / "scripts/gtk-smoke.txt").read_text().splitlines()
+    assert shared and all(shared), "missing GTK smoke tests"
+    tests = shared if smoke else shared + tests
+    assert len(tests) == len(set(tests)), "duplicate GTK test in the selected suite"
     # A renamed test would otherwise silently succeed with zero matches.
     available = subprocess.check_output([binary, "--list", "--ignored"], env=gtk_env(home, address), text=True).splitlines()
     for case in tests:
@@ -612,7 +615,9 @@ conn.getresponse().read()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="use release binaries for the desktop scenario")
-    parser.add_argument("--gtk-tests", action="store_true", help="also build and run isolated GTK regression tests")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--gtk-smoke", action="store_true", help="also run the cross-platform GTK smoke tests")
+    suite.add_argument("--gtk-tests", action="store_true", help="also build and run isolated GTK regression tests")
     parser.add_argument("--profile", type=int, default=0, metavar="SECONDS", help="sample CPU and memory per phase")
     args = parser.parse_args()
     if args.profile < 0 or not __debug__:
@@ -632,7 +637,8 @@ def main():
                 run(args, home, server, address, cli)
                 if args.gtk_tests:
                     check_render(home, address, cli)
-                    gtk_tests(home, address, profile, cli)
+                if args.gtk_tests or args.gtk_smoke:
+                    gtk_tests(home, address, profile, cli, smoke=args.gtk_smoke)
             finally:
                 daemon.terminate()
 

@@ -52,7 +52,8 @@ pub(super) enum View {
 }
 
 impl App {
-    pub(super) fn merge_found(&mut self, mut ids: Vec<i64>) -> Result<()> {
+    pub(super) fn merge_found(&mut self, generation: u64, mut ids: Vec<i64>) -> Result<()> {
+        if generation != self.search_generation { return Ok(()); }
         let Some(q) = &self.query else { return Ok(()) };
         let mut known: HashSet<_> = self.rows.iter().map(|r| r.id).collect();
         ids.retain(|id| known.insert(*id));
@@ -101,6 +102,9 @@ impl App {
             Some(q) => self.store.search(&self.cfg.resolve_search(q), Some(&self.search_folders()), SEARCH_LIMIT)?,
             None => self.store.list(&self.view_folders(view))?,
         };
+        if reset || self.view != view || self.query != query {
+            self.search_generation = self.search_generation.wrapping_add(1);
+        }
         (self.view, self.query) = (view, query);
         let keep = if reset {
             (self.sel, self.top) = (0, 0);
@@ -180,7 +184,7 @@ impl App {
         }
         let path = self.ui_state_path();
         if thurn_core::save_ui_state(&path, &t).is_err() {
-            log::warn!("cannot save {}", path.display());
+            log::warn!(path:% = path.display(); "Cannot save UI state");
         }
     }
 

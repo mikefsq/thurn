@@ -282,4 +282,4 @@ impl MessageList {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

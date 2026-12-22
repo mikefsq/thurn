@@ -178,7 +178,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn silent_greeting_is_bounded_and_keepalive_is_enabled() -> anyhow::Result<()> {
         let (_dir, mut ctx, _, _, _, _) = crate::sync::maildir_tests::fixture();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -189,7 +189,19 @@ mod tests {
         let tcp = connect_socket(&im.host, im.port()).await?;
         assert!(socket2::SockRef::from(&tcp).keepalive()?);
         drop(listener.accept().await?);
-        let (result, _peer) = tokio::join!(super::super::connect(&ctx.acct, &ctx.paths), listener.accept());
+        drop(tcp);
+
+        // Start skipping time only once macOS has delivered the connection.
+        // Otherwise the client can time out and leave accept() waiting forever.
+        let silent_peer = async {
+            let (peer, _) = listener.accept().await?;
+            tokio::time::pause();
+            io::Result::Ok(peer)
+        };
+        let (result, peer) = tokio::time::timeout(Duration::from_secs(35), async {
+            tokio::join!(super::super::connect(&ctx.acct, &ctx.paths), silent_peer)
+        }).await?;
+        let _peer = peer?;
         assert!(result.err().unwrap().to_string().contains("connection timed out"));
         Ok(())
     }

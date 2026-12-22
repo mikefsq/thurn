@@ -37,6 +37,9 @@ pub struct Query {
     pub conditions: Vec<(String, Vec<String>)>,
     /// The plain words and phrases, for asking a server to search too.
     pub text: Vec<String>,
+    /// Account terms are conjunctive, just like their SQL predicates.
+    accounts: Vec<String>,
+    needs_content: bool,
 }
 
 fn quote(s: &str) -> String {
@@ -93,12 +96,7 @@ pub fn explicit_scope(q: &str) -> bool {
 
 /// Identify searches that require downloaded bodies or attachment metadata.
 pub fn needs_body(q: &str) -> bool {
-    tokens(q).iter().any(|tok| match tok.split_once(':') {
-        Some((k, v)) if !k.is_empty() && !k.starts_with('"') => {
-            matches!(k.to_ascii_lowercase().as_str(), "body" | "filename" | "has") && !v.trim_matches('"').is_empty()
-        }
-        _ => !tok.trim_matches('"').is_empty(),
-    })
+    parse(q).is_ok_and(|q| q.needs_content || !q.text.is_empty())
 }
 
 pub fn parse(q: &str) -> Result<Query> {
@@ -116,9 +114,14 @@ fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
             Some((k, v)) if !k.is_empty() && !k.starts_with('"') => (Some(k.to_ascii_lowercase()), v.trim_matches('"').to_string()),
             _ => (None, tok.trim_matches('"').to_string()),
         };
+        if key.as_deref() == Some("account") {
+            // An incomplete explicit account must never broaden a remote search.
+            q_out.accounts.push(val.clone());
+        }
         if val.is_empty() {
             continue;
         }
+        q_out.needs_content |= matches!(key.as_deref(), Some("body" | "filename" | "has"));
         let cond = |sql: &str, params: Vec<String>| (sql.to_string(), params);
         match key.as_deref() {
             None => {
@@ -171,12 +174,12 @@ fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
                 other => bail!("unknown has:{other} (attachment)"),
             },
             Some("in") => q_out.conditions.push(cond(
-                "(lower(f.name) = lower(?) OR lower(f.name) LIKE '%/' || lower(?) OR f.special = lower(?))",
-                vec![val.clone(), val.clone(), val],
+                "(lower(f.name) = lower(?) OR substr(lower(f.name), -length(?) - 1) = '/' || lower(?) OR f.special = lower(?))",
+                vec![val.clone(), val.clone(), val.clone(), val],
             )),
             Some("account") => q_out.conditions.push(cond("f.account = ?", vec![val])),
             // Stored tag searches use server keywords resolved from configured names.
-            Some("tag") => q_out.conditions.push(cond("(' ' || m.keywords || ' ') LIKE '% ' || ? || ' %'", vec![val])),
+            Some("tag") => q_out.conditions.push(cond("instr(' ' || lower(m.keywords) || ' ', ' ' || lower(?) || ' ') > 0", vec![val])),
             Some(k @ ("after" | "before" | "on")) => {
                 if k != "before" {
                     q_out.conditions.push(cond("m.date >= ?", vec![date(&val, zone, false)?.to_string()]));
@@ -203,6 +206,18 @@ fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
 }
 
 impl Query {
+    /// Pass a query parsed after Config::resolve_search. Filter before sending
+    /// any search terms, including when no enabled account matches the scope.
+    pub fn server_accounts<'a>(&'a self, cfg: &'a crate::config::Config) -> impl Iterator<Item = &'a crate::config::Account> {
+        cfg.mail_accounts().filter(|a| !self.text.is_empty() && self.accounts.iter().all(|name| name == &a.name))
+    }
+
+    pub(crate) fn accept_server_text(&mut self) {
+        // Only unqualified FTS terms are also in text. The server has not
+        // checked body:, short header prefixes or attachment names.
+        self.words.retain(|word| !word.starts_with('"'));
+    }
+
     pub fn is_empty(&self) -> bool {
         self.words.is_empty() && self.substrings.is_none() && self.conditions.is_empty()
     }
@@ -308,8 +323,33 @@ mod tests {
     }
 
     #[test]
+    fn server_scope_is_resolved_before_contacting_accounts() -> Result<()> {
+        let (_dir, ctx, ..) = crate::sync::maildir_tests::fixture();
+        let mut cfg: crate::config::Config = toml::from_str("")?;
+        let mut a = ctx.acct;
+        a.display_name = Some("Work mail".into());
+        let mut b = a.clone();
+        b.name = "b".into();
+        b.display_name = None;
+        cfg.accounts = vec![a, b];
+        let targets = |cfg: &crate::config::Config, input: &str| {
+            parse(&cfg.resolve_search(input)).unwrap().server_accounts(cfg)
+                .map(|a| a.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(targets(&cfg, "report"), ["a", "b"]);
+        assert_eq!(targets(&cfg, "account:\"Work mail\" report"), ["a"]);
+        assert_eq!(targets(&cfg, "account:b report"), ["b"]);
+        for input in ["account:a account:b report", "account:unknown report", "account: report", "is:read"] {
+            assert!(targets(&cfg, input).is_empty(), "{input}");
+        }
+        cfg.accounts[1].mail_enabled = false;
+        assert!(targets(&cfg, "report account:b").is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn which_searches_need_the_text() {
-        for q in ["invoice", "from:a body:paid", "\"quarterly report\"", "has:attachment", "filename:pdf", "subject:x total"] {
+        for q in ["invoice", "12:30", "https://example.org", "from:a body:paid", "\"quarterly report\"", "has:attachment", "filename:pdf", "subject:x total"] {
             assert!(needs_body(q), "{q}");
         }
         for q in ["from:github.com", "subject:\"[thurn]\" to:me", "is:unread tag:work", "from:a larger:1M"] {

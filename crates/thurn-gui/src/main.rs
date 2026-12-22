@@ -1,8 +1,3 @@
-//! GTK4 desktop mail window with folder navigation, search, message list, and preview.
-//! Uses thurn-core for mail operations and thurn-render for message display.
-
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-
 mod state;
 use state::*;
 mod rows;
@@ -382,8 +377,8 @@ struct Gui {
     spam_pending: RefCell<HashSet<i64>>,
     state_path: std::path::PathBuf,
     undo: gtk::Box,
-    restart_requested: Cell<bool>,
-    archive_request: RefCell<Option<thurn_core::store::verify::Request>>,
+    pending_exit: RefCell<Option<background::Exit>>,
+    pending_flags: Cell<usize>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
     #[cfg(feature = "blitz")]
     html: html_api::Reader,
@@ -481,14 +476,6 @@ fn menus(app: &gtk::Application) {
 fn build(app: &gtk::Application, screenshot: Option<std::path::PathBuf>, demo: Option<std::path::PathBuf>,
          demo_settings: Option<std::path::PathBuf>, archive: Option<anyhow::Result<String>>) -> anyhow::Result<()> {
     build_ui(app, screenshot, demo, demo_settings, archive, true)
-}
-
-fn main() -> glib::ExitCode {
-    #[cfg(feature = "blitz")]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--blitz-worker")) {
-        return blitz::worker();
-    }
-    startup::run()
 }
 
 fn demo_plain() -> bool {

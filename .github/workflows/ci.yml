@@ -4,13 +4,15 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -23,7 +25,7 @@ jobs:
       matrix:
         include:
           - compiler: pin
-            check: Clippy and tests
+            check: Workspace tests
           - compiler: minimum
             check: Minimum Rust
     defaults:
@@ -53,9 +55,7 @@ jobs:
           RUSTUP_TOOLCHAIN=$(scripts/rust-version.sh ${{ matrix.compiler }})
           export RUSTUP_TOOLCHAIN
           echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
-          components=()
-          if [[ ${{ matrix.compiler }} == pin ]]; then components=(--component clippy,rustfmt); fi
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update "${components[@]}"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
           hash=$(bash scripts/ci-cargo-cache.sh id ci)
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
@@ -75,17 +75,15 @@ jobs:
         if: matrix.compiler == 'minimum'
         run: cargo check --locked --workspace --all-targets
 
-      - name: Clippy
-        if: matrix.compiler == 'pin'
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
       - name: Workspace tests
         if: matrix.compiler == 'pin'
         run: cargo test --locked --workspace --no-fail-fast
 
-      - name: Fixture tests
-        if: matrix.compiler == 'pin'
-        run: cargo test --locked -p thurn-core --features graph-fixture --target-dir target/fixture
+      - name: Clippy
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.compiler == 'pin'
+        run: |
+          rustup component add clippy --toolchain "$RUSTUP_TOOLCHAIN"
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Save compiled dependencies
         if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'

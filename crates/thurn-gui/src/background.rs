@@ -4,6 +4,14 @@
 use crate::html_api::HtmlApi as _;
 use super::*;
 
+/// Owned by the continuation for one exit attempt. If an editor cancels,
+/// validation fails, or a task blocks quitting, the request is dropped.
+pub(super) enum Exit {
+    Quit,
+    Restart,
+    Archive(thurn_core::store::verify::Request),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action {
     Mail,
@@ -201,7 +209,16 @@ impl Gui {
     }
 
     pub(super) fn request_quit(&self) {
-        if self.quitting.get() {
+        self.begin_exit(Exit::Quit);
+    }
+
+    pub(super) fn resume_exit(&self) {
+        let pending = self.pending_exit.take();
+        if let Some(exit) = pending { self.begin_exit(exit); }
+    }
+
+    pub(super) fn begin_exit(&self, exit: Exit) {
+        if self.quitting.get() || self.pending_exit.borrow().is_some() {
             return;
         }
         if self.engine.applying.get() {
@@ -212,18 +229,23 @@ impl Gui {
             );
             return;
         }
+        if self.pending_flags.get() != 0 {
+            self.pending_exit.replace(Some(exit));
+            self.set_status("Saving message flags before quitting…", false);
+            return;
+        }
         if let Some(tasks) = self.windows.tasks.borrow().clone() && tasks.prevent_quit() { return; }
         let calendar = self.windows.calendar.borrow().clone();
         if let Some(calendar) = calendar.filter(|c| c.has_event_edits()) {
             calendar.window.present();
             let weak = self.weak.clone();
-            calendar.leave_editor(move |_| if let Some(g) = weak.upgrade() { g.request_quit(); });
+            calendar.leave_editor(move |_| if let Some(g) = weak.upgrade() { g.begin_exit(exit); });
             return;
         }
         let settings = self.windows.settings.borrow().clone();
         if let Some(s) = settings.filter(|s| s.dirty()) {
             let weak = self.weak.clone();
-            s.leave(move |_| if let Some(g) = weak.upgrade() { g.request_quit(); });
+            s.leave(move |_| if let Some(g) = weak.upgrade() { g.begin_exit(exit); });
             return;
         }
         let book = self.windows.address_book.borrow().clone();
@@ -232,18 +254,18 @@ impl Gui {
             let gui = book.gui();
             book.leave_form(move |book| {
                 book.window.close();
-                if let Some(g) = gui { g.request_quit(); }
+                if let Some(g) = gui { g.begin_exit(exit); }
             });
             return;
         }
         if !self.send_queue.pending.borrow().is_empty() {
             self.window.present();
-            self.send_queue.quit_after_compose.set(true);
+            self.pending_exit.replace(Some(exit));
             self.set_status("Thurn will quit after sending. Undo Send keeps it open.", false);
             return;
         }
         if self.send_queue.composers.borrow().iter().any(|c| c.busy()) {
-            self.send_queue.quit_after_compose.set(true);
+            self.pending_exit.replace(Some(exit));
             self.set_status("Waiting for the compose operation to finish…", false);
             return;
         }
@@ -260,11 +282,16 @@ impl Gui {
                 .iter()
                 .any(|other| Rc::ptr_eq(&c, other))
             {
-                self.send_queue.quit_after_compose.set(true);
+                self.pending_exit.replace(Some(exit));
                 return;
             }
         }
-        if self.restart_requested.replace(false) && let Err(e) = self.launch_replacement() {
+        let launch = match exit {
+            Exit::Quit => Ok(()),
+            Exit::Restart => self.launch_replacement(None),
+            Exit::Archive(request) => self.launch_replacement(Some(request)),
+        };
+        if let Err(e) = launch {
             self.window.present();
             self.set_status(&format!("Could not restart: {e}"), true);
             return;

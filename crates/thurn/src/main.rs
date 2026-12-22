@@ -241,7 +241,7 @@ fn main() -> std::process::ExitCode {
                 }
                 return std::process::ExitCode::from(2);
             }
-            log::error!("command failed: {error:?}");
+            log::error!(detail:? = error; "Command failed");
             std::process::ExitCode::FAILURE
         }
     }
@@ -608,10 +608,10 @@ fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
     let scope: Vec<_> = folders.iter().map(|f| f.id).collect();
     let mut rows = store.search(query, Some(&scope), 200)?;
     if server {
-        let words = thurn_core::search::parse(query)?.text;
+        let parsed = thurn_core::search::parse(query)?;
         let mut ids = vec![];
-        for acct in cfg.mail_accounts() {
-            match thurn_core::send::block_on(thurn_core::search::server(acct, paths, &words)) {
+        for acct in parsed.server_accounts(&cfg) {
+            match thurn_core::send::block_on(thurn_core::search::server(acct, paths, &parsed.text)) {
                 Ok(found) => ids.extend(found),
                 Err(e) => eprintln!("{}: server search failed: {e:#}", acct.label()),
             }

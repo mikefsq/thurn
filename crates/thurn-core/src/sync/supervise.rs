@@ -99,14 +99,14 @@ impl Worker for Push<'_> {
                 }
                 Ok(true) => return None,
                 Err(e) if network::interrupted(&e) => {}
-                Err(e) => self.ctx.status(format!("push for {folder} interrupted: {e:#}")),
+                Err(e) => self.ctx.status_detail("IMAP push interrupted", format!("push for {folder} interrupted: {e:#}")),
             }
             return Some(backoff(*attempt));
         }
         let result = crate::jmap::run_pusher(self.ctx, self.kick, attempt, &mut self.connected, crate::jmap::PUSH_IDLE).await;
         let delay = match result {
             Err(e) if !network::interrupted(&e) => {
-                self.ctx.status(format!("push interrupted: {e:#}"));
+                self.ctx.status_detail("JMAP push interrupted", format!("push interrupted: {e:#}"));
                 backoff(*attempt)
             }
             _ => retry::push_delay(*attempt),

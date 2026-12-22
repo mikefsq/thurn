@@ -2,7 +2,7 @@
 //! Linux publishes it over D-Bus. macOS uses the Dock and an optional status item.
 use super::{background::Action, *};
 #[cfg(target_os = "macos")]
-mod macos;
+pub(crate) mod macos;
 #[cfg(target_os = "linux")]
 use glib::Variant;
 #[cfg(target_os = "linux")]

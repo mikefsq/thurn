@@ -127,8 +127,7 @@ impl Settings {
                 let weak = s.gui.clone();
                 let dialog = archive_options(&s.window, v, gui.paths.clone(), move |request| {
                     if let Some(g) = weak.upgrade() {
-                        g.archive_request.replace(Some(request));
-                        g.restart();
+                        g.begin_exit(crate::background::Exit::Archive(request));
                     }
                 });
                 dialog.present();

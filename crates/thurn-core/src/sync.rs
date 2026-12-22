@@ -68,7 +68,7 @@ pub enum Event {
     /// `--once` mode: this account finished its sync.
     Done(String),
     /// Server search results (local message ids).
-    Found(Vec<i64>),
+    Found { generation: u64, ids: Vec<i64> },
 }
 
 #[derive(Debug)]
@@ -80,6 +80,8 @@ pub enum Cmd {
     Preview(i64, Option<tokio::sync::oneshot::Sender<()>>),
     Complete(i64),
     SetFlag { id: i64, flag: u8, on: bool },
+    /// The receipt confirms the local commit, independently of server latency.
+    SaveFlag { id: i64, flag: u8, on: bool, saved: tokio::sync::oneshot::Sender<()> },
     /// Tag or untag (an IMAP/JMAP keyword).
     SetKeyword { id: i64, keyword: String, on: bool },
     /// Send through this account (the draft's account).
@@ -91,13 +93,25 @@ pub enum Cmd {
     /// Delete / archive / move a message (server first, then locally).
     Act { id: i64, source: i64, target: crate::actions::Target },
     /// Ask the server to search text; answered with Event::Found.
-    ServerSearch(Vec<String>),
+    ServerSearch { generation: u64, words: Vec<String> },
     Folder(crate::actions::FolderOp),
     /// Send a message built elsewhere as it is (Redirect).
     Transmit(Box<crate::compose::Built>),
 }
 
 impl Cmd {
+    pub fn save_flag(id: i64, flag: u8, on: bool) -> (Self, impl std::future::Future<Output = bool>) {
+        let (saved, receipt) = tokio::sync::oneshot::channel();
+        (Self::SaveFlag { id, flag, on, saved }, async { receipt.await.is_ok() })
+    }
+
+    fn split_receipt(self) -> (Self, Option<tokio::sync::oneshot::Sender<()>>) {
+        match self {
+            Self::SaveFlag { id, flag, on, saved } => (Self::SetFlag { id, flag, on }, Some(saved)),
+            cmd => (cmd, None),
+        }
+    }
+
     /// A dropped command (including a disabled account) also ends the wait.
     /// The usual Body event still refreshes every window on success.
     pub fn preview(id: i64) -> (Self, impl std::future::Future<Output = bool>) {
@@ -418,7 +432,7 @@ impl Ctx {
                 self.send(Event::Folders);
                 "Offline · The change requires a connection"
             }
-            Cmd::ServerSearch(_) => "Offline · Server search requires a connection",
+            Cmd::ServerSearch { .. } => "Offline · Server search requires a connection",
             Cmd::Transmit(_) => "Offline · Message was not redirected",
             _ => return false,
         };
@@ -438,7 +452,7 @@ impl Ctx {
     pub(crate) fn retrying(&self, error: &anyhow::Error, once: bool, attempt: u32) -> Duration {
         let retry = backoff(attempt);
         if self.ev.reports && !once && self.network.online() {
-            log::warn!(account = self.acct.name.as_str(); "Mail sync: {error:#}");
+            log::warn!(account = self.acct.name.as_str(), detail:% = format_args!("{error:#}"); "Mail sync failed ({:?}). Retry in {}s", retry::classify(error), retry.as_secs());
             let detail = crate::logging::diagnostic(&format!("{error:#}"));
             let needs_sign_in = retry::needs_sign_in(error);
             self.send(Event::Mail(self.acct.name.clone(), MailUpdate::Failed { detail, retry, needs_sign_in }));
@@ -452,7 +466,7 @@ impl Ctx {
         if !once && !self.network.online() { return; }
         if !once && network::interrupted(error) {
             if attempt == 0 {
-                log::info!(account = self.acct.name.as_str(); "Sync interrupted: {error:#}");
+                log::info!(account = self.acct.name.as_str(), detail:% = format_args!("{error:#}"); "Sync interrupted");
                 self.status("Connection interrupted. Sync will retry.");
             }
         } else {
@@ -463,11 +477,32 @@ impl Ctx {
     pub(crate) fn status(&self, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
         log::info!(account = self.acct.name.as_str(); "{msg}");
-        let _ = self.ev.send(Event::Status(format!("{}: {}", self.acct.label(), crate::logging::diagnostic(&msg))));
+        self.show_status(&msg);
     }
+
+    // A user needs real folder names in progress messages. Only the file log
+    // receives a structured field, so no parsing of folder delimiters is needed.
+    pub(crate) fn folder_status(&self, folder: &str, progress: impl std::fmt::Display) {
+        log::info!(account = self.acct.name.as_str(), folder; "{progress}");
+        self.show_status(&format!("{folder}: {progress}"));
+    }
+
+    fn show_status(&self, msg: &str) {
+        let _ = self.ev.send(Event::Status(format!("{}: {}", self.acct.label(), crate::logging::diagnostic(msg))));
+    }
+
+    pub(crate) fn status_detail(&self, operation: &'static str, msg: impl std::fmt::Display) {
+        log::info!(account = self.acct.name.as_str(), detail:% = msg; "{operation}");
+        self.show_status(&msg.to_string());
+    }
+
     pub(crate) fn error(&self, msg: impl std::fmt::Display) {
+        self.error_detail("Mail operation failed", msg);
+    }
+
+    pub(crate) fn error_detail(&self, operation: &'static str, msg: impl std::fmt::Display) {
         let msg = msg.to_string();
-        log::error!(account = self.acct.name.as_str(); "{msg}");
+        log::error!(account = self.acct.name.as_str(), detail = msg.as_str(); "{operation}");
         let _ = self.ev.send(Event::Error(format!("{}: {}", self.acct.label(), crate::logging::diagnostic(&msg))));
     }
     pub(crate) fn send(&self, e: Event) {
@@ -532,7 +567,7 @@ impl OfflineProgress {
                     folder: name.into(), processed: self.processed, total,
                 }));
             } else {
-                ctx.status(format!("{name}: offline downloads · {} of {total} messages processed ({} remaining)", self.processed, self.remaining));
+                ctx.folder_status(name, format!("offline downloads · {} of {total} messages processed ({} remaining)", self.processed, self.remaining));
             }
             self.reported = Some(Instant::now());
         }

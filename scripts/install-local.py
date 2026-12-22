@@ -158,25 +158,31 @@ def mac_app(stage, binary, destination, identity, bundled_cli=None):
     print(f'Installed {destination}')
 
 
-def install(prefix, binaries, app_dir=None):
+def install(prefix, binaries, app_dir=None, *, app_only=False):
     with tempfile.TemporaryDirectory(prefix='thurn-install-') as temporary:
         stage = Path(temporary)
-        subprocess.run(['sh', str(ROOT / 'packaging/manpages.sh'),
-                        str(binaries['thurn-cli'].parent), str(stage)],
-                       cwd=ROOT, check=True, env={**os.environ, 'NO_GZIP': ''})
-        files = [
-            (ROOT / 'packaging/rules.toml', 'share/thurn/rules.toml', 0o644),
-            (stage / 'thurn.1.gz', 'share/man/man1/thurn.1.gz', 0o644),
-            (stage / 'thurn-cli.1.gz', 'share/man/man1/thurn-cli.1.gz', 0o644),
-        ]
+        if not app_only:
+            subprocess.run(['sh', str(ROOT / 'packaging/manpages.sh'),
+                            str(binaries['thurn-cli'].parent), str(stage)],
+                           cwd=ROOT, check=True, env={**os.environ, 'NO_GZIP': ''})
+            files = [
+                (ROOT / 'packaging/rules.toml', 'share/thurn/rules.toml', 0o644),
+                (stage / 'thurn.1.gz', 'share/man/man1/thurn.1.gz', 0o644),
+                (stage / 'thurn-cli.1.gz', 'share/man/man1/thurn-cli.1.gz', 0o644),
+            ]
         if sys.platform == 'darwin':
             app = (app_dir or prefix / 'Applications') / 'Thurn.app'
-            identity = mac_identity(stage, app)
+            signer_source = app
+            if app_only and not app.exists():
+                signer_source = Path.home() / 'Applications/Thurn.app'
+            identity = mac_identity(stage, signer_source)
             cli = stage / 'thurn-cli'
             install_file(binaries['thurn-cli'], cli, 0o755)
             mac_sign(cli, identity, 'dev.thurn.Mail.cli')
             if app_dir is not None:
                 mac_app(stage, binaries['thurn'], app, identity, bundled_cli=cli)
+                if app_only:
+                    return
             else:
                 # Explicit --prefix stages the CLI separately for macOS DMG packaging.
                 mac_app(stage, binaries['thurn'], app, identity)
@@ -209,14 +215,22 @@ def install(prefix, binaries, app_dir=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--prefix', type=Path,
-                        help='Installation prefix (macOS defaults to ~/Applications/Thurn.app '
-                             'with the CLI inside the app, Linux to ~/.local)')
+    location = parser.add_mutually_exclusive_group()
+    location.add_argument('--app-only', type=Path, metavar='DIR',
+                          help='Build a local Thurn.app with its CLI in DIR on macOS')
+    location.add_argument('--prefix', type=Path,
+                          help='Installation prefix (macOS defaults to ~/Applications/Thurn.app '
+                               'with the CLI inside the app, Linux to ~/.local)')
     args = parser.parse_args()
-    prefix = (args.prefix or Path.home() / '.local').expanduser().absolute()
+    if args.app_only and sys.platform != 'darwin':
+        parser.error('--app-only requires macOS')
+    prefix = (args.app_only or args.prefix or Path.home() / '.local').expanduser().absolute()
     if any(c in str(prefix) for c in '\n\r\t'):
         parser.error('Installation path must not contain newlines or tabs.')
     subprocess.run(['sh', str(ROOT / 'scripts/check-deps.sh')], cwd=ROOT, check=True)
+    if args.app_only:
+        install(prefix, build(), prefix, app_only=True)
+        return
     install(prefix, build(), None if args.prefix else Path.home() / 'Applications')
     print('\nInstallation complete. Existing mail settings and default applications were not changed.')
     if sys.platform != 'darwin' and str(prefix / 'bin') not in os.environ.get('PATH', '').split(os.pathsep):

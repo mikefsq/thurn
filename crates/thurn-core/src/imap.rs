@@ -219,7 +219,6 @@ pub fn uid_set(uids: &[u32]) -> String {
 
 #[test]
 fn tls_config_builds() {
-    // Two linked rustls providers require explicit provider selection.
     let _ = tls();
 }
 

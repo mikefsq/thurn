@@ -32,13 +32,16 @@ pub(super) async fn worker(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             };
             let result: Result<bool> = tokio::task::block_in_place(|| {
+                // A validation error must also release this command's receipt.
+                let command = cmd.take();
                 let cfg = Config::existing(&paths.config_file)?;
                 if !cfg.local.iter().any(|a| a.name == local.name && a.path == local.path) {
                     return Ok(false);
                 }
                 crate::store::local::validate_root(&paths, &local.path)?;
                 let mut changed = false;
-                if let Some(c) = cmd.take() {
+                if let Some(c) = command {
+                    let (c, saved) = c.split_receipt();
                     match c {
                         Cmd::SetFlag { id, flag, on } => store.local_flag(&local, id, flag, on)?,
                         Cmd::SetKeyword { id, keyword, on } => {
@@ -59,6 +62,7 @@ pub(super) async fn worker(
                         }
                         _ => anyhow::bail!("This operation requires a mail server"),
                     }
+                    if let Some(saved) = saved { let _ = saved.send(()); }
                     changed = true;
                 }
                 // Local commands already update the index. Reconcile the

@@ -561,7 +561,7 @@ impl Compose {
                     Ok(1) => c.postpone(),
                     Ok(2) => {
                         c.done();
-                        if let Some(g) = gui && g.send_queue.quit_after_compose.replace(false) { g.request_quit(); }
+                        if let Some(g) = gui { g.resume_exit(); }
                     }
                     _ => c.edit_again(),
                 }
@@ -1021,9 +1021,7 @@ impl Compose {
         self.window.set_sensitive(true);
         self.window.present();
         if let Some(g) = self.gui.upgrade() {
-            g.send_queue.quit_after_compose.set(false);
-            g.restart_requested.set(false);
-            g.archive_request.take();
+            g.pending_exit.take();
         }
     }
 
@@ -1387,7 +1385,7 @@ impl Compose {
                     };
                     g.set_status(&message, false);
                     editor.done();
-                    if g.send_queue.quit_after_compose.replace(false) { g.request_quit(); }
+                    g.resume_exit();
                 }
                 Err(error) => {
                     editor.edit_again();
@@ -1509,12 +1507,12 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
         UNLOCK.set(Some(rx));
         c.send();
         g.request_quit();
-        assert!(g.send_queue.quit_after_compose.get());
+        assert!(g.pending_exit.borrow().is_some());
         if cancel { tx.send(Err("Canceled".into()))?; }
         drop(tx);
         wait(|| c.state.get() == SendState::Editing);
         assert!(c.message.text().contains(if cancel { "Canceled" } else { "stopped" }));
-        assert!(!g.send_queue.quit_after_compose.get() && g.send_queue.pending.borrow().is_empty());
+        assert!(g.pending_exit.borrow().is_none() && g.send_queue.pending.borrow().is_empty());
     }
 
     c.editor.view.buffer().set_text("See the attached file.");
@@ -1702,7 +1700,7 @@ fn undo_staggered_sends() -> anyhow::Result<()> {
         g.send_queue.pending.borrow_mut()[0].due -= std::time::Duration::from_secs(4);
         let b = queue("bob");
         g.request_quit();
-        assert!(g.send_queue.quit_after_compose.get());
+        assert!(g.pending_exit.borrow().is_some());
         assert_eq!(g.send_queue.pending.borrow().len(), 2);
         g.set_status("Background sync failed", true);
         let row = if first { g.undo.first_child() } else { g.undo.last_child() }.unwrap();
@@ -1711,7 +1709,7 @@ fn undo_staggered_sends() -> anyhow::Result<()> {
         undo.emit_clicked(); // stale click must not touch the other send
         let (held, sending, who) = if first { (a, b, "bob") } else { (b, a, "alice") };
         assert!(held.window.is_visible() && held.window.is_sensitive());
-        assert!(!g.send_queue.quit_after_compose.get());
+        assert!(g.pending_exit.borrow().is_none());
         assert_eq!(sending.state.get(), SendState::Queued);
         let (tx, rx) = std::sync::mpsc::channel();
         g.connectivity.network.set_online(true);

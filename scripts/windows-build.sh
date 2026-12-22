@@ -50,20 +50,16 @@ credential_tests=$(test_binary windows_credentials)
 crypto_tests=$(test_binary crypto_roundtrip)
 
 # Run GTK tests in separate processes so each owns the GTK main thread.
-for test_name in bulk::bulk_local_maildir \
-    calendar::reminders::tests::local_calendar_replaces_and_cancels_queued_alerts \
-    list::tests::flexible_columns_fit_the_visible_pane \
-    list::tests::paged_swaps_and_deltas_keep_live_rows; do
+available=$("$gui_tests" --list --ignored | tr -d '\r')
+mapfile -t smoke < <(tr -d '\r' < scripts/gtk-smoke.txt)
+test "${#smoke[@]}" -gt 0
+for test_name in "${smoke[@]}"; do
+    grep -Fxq "$test_name: test" <<< "$available"
     # Let Thurn create the profile with its private Windows ACL.
     THURN_HOME="$(cygpath -aw "$profile/${test_name##*::}")" GSK_RENDERER=cairo \
         "$gui_tests" "$test_name" --ignored --exact
 done
-for TZ in UTC America/New_York Europe/Berlin; do
-    export TZ
-    "$core_tests" calendar
-    "$cli_tests" calendar
-done
-unset TZ
+sh scripts/test-calendar-zones.sh --binaries "$core_tests" "$cli_tests"
 rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/filter.exe"
 THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" "$core_tests" windows_filter_processes --ignored
 THURN_KEYRING=1 "$credential_tests" --ignored
@@ -79,28 +75,15 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 "$exe" db check
 objdump -p "$exe" | grep 'DLL Name'
 
-# Exercise the reader against the same offline Maildir. Check that GTK renders into a texture.
+# The live reader seeds its own empty profile. Keep the CLI Maildir for --check-render.
 desktop=target/windows/release/thurn.exe
-THURN_TEST_BLITZ_BIN="$(cygpath -aw "$desktop")" timeout 60s "$gui_tests" blitz::tests::offline_worker --ignored --exact
+for test_name in offline_worker live_reader_switch; do
+    THURN_HOME="$(cygpath -aw "$profile/$test_name")" THURN_KEYRING=0 GSK_RENDERER=cairo \
+        THURN_TEST_BLITZ_BIN="$(cygpath -aw "$desktop")" \
+        timeout 90s "$gui_tests" "blitz::tests::$test_name" --ignored --exact | tee "$profile/$test_name.log"
+    grep -q 'test result: ok. 1 passed' "$profile/$test_name.log"
+done
 objdump -p "$desktop" | grep 'DLL Name'
 GSK_RENDERER=cairo timeout 60s "$desktop" --check-render
 
-# Some Windows GnuPG distributions use a home beside the binaries even
-# when GNUPGHOME is set. Keep both locations inside this test run.
-# UCRT64 places agent sockets in gnupg even when the keyring lives in home.
-mkdir -p "$profile/crypto/bin" "$profile/crypto/gnupg"
-# Use GPGME's direct process launcher. The UCRT64 gpgme-w32spawn helper
-# loses the key listing when it passes handles to GnuPG.
-cp /ucrt64/bin/{gpg,gpgsm,gpgconf,gpg-agent,gpg-connect-agent,dirmngr,keyboxd}.exe \
-    /ucrt64/bin/libgpgme-*.dll "$profile/crypto/bin/"
-export PATH="$profile/crypto/bin:$PATH"
-keys="$profile/crypto/home"
-export GNUPGHOME="$(cygpath -aw "$keys")"
-actual=$(gpgconf --list-dirs homedir | tr -d '\r')
-if [[ "$(cygpath -aw "$actual")" != "$GNUPGHOME" ]]; then
-    echo 'GnuPG selected a home outside the test profile' >&2
-    exit 1
-fi
-trap 'gpgconf --kill all || true; rm -rf "$profile"' EXIT
-THURN_TEST_GNUPG="$keys" bash scripts/test_gnupg.sh
-"$crypto_tests" --ignored
+bash scripts/test-crypto.sh --binary "$crypto_tests"

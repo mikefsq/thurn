@@ -93,6 +93,11 @@ pub(super) fn publish(entries: &[Entry], status: bool, unread: i64) {
 #[test]
 #[ignore = "requires AppKit on the main thread and an empty THURN_HOME"]
 fn dock_actions_and_background_lifetime() -> anyhow::Result<()> {
+    run_dock_actions_and_background_lifetime()
+}
+
+#[cfg(test)]
+pub(crate) fn run_dock_actions_and_background_lifetime() -> anyhow::Result<()> {
     let (app, g, ..) = crate::live::tests::test_mailboxes()?;
     let mut prefs = (*g.cfg()).clone();
     assert!(g.background_enabled());

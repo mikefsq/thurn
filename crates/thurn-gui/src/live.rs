@@ -498,7 +498,8 @@ pub(crate) mod tests {
         seed: impl Fn(&Store, i64) -> anyhow::Result<()>,
     ) -> anyhow::Result<(gtk::Application, Rc<Gui>, Store, i64, i64)> {
         let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
-        assert!(home.is_absolute() && home.read_dir()?.next().is_none());
+        // Windows creates a missing profile with its private ACL during discovery.
+        assert!(home.is_absolute() && ((cfg!(windows) && !home.try_exists()?) || home.read_dir()?.next().is_none()));
         let paths = Paths::discover()?;
         assert_eq!(paths.config_file, home.join("config.toml"));
         let mut config = String::from("[view]\nnotify=false\n[filters]\nspam='off'\n");
@@ -764,7 +765,37 @@ password="unused"
 
     #[test]
     #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
+    fn flags_before_quit() -> anyhow::Result<()> {
+        run_flags_before_quit()
+    }
+
+    pub(crate) fn run_flags_before_quit() -> anyhow::Result<()> {
+        let (_app, g, db, _, _) = test_mailboxes()?;
+        wait(|| g.list.row_at(0).is_some());
+        let row = g.list.row_at(0).unwrap();
+        let engine = g.engine.current.take();
+        g.set_flags(vec![row.clone()], store::FLAGGED, true);
+        g.request_quit();
+        assert!(!g.quitting.get());
+        wait(|| g.pending_flags.get() == 0 && g.pending_exit.borrow().is_none());
+        assert!(!g.quitting.get());
+        wait(|| g.list.row_at(0).is_some_and(|r| r.id == row.id && r.flags & store::FLAGGED == 0));
+        g.engine.current.replace(engine);
+        g.set_flags(vec![row.clone()], store::FLAGGED, true);
+        g.request_quit();
+        assert!(!g.quitting.get());
+        wait(|| g.quitting.get());
+        assert_ne!(db.row(row.id)?.unwrap().flags & store::FLAGGED, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display and an empty temporary THURN_HOME"]
     fn quit_confirms_each_unsaved_draft() -> anyhow::Result<()> {
+        run_quit_confirms_each_unsaved_draft()
+    }
+
+    pub(crate) fn run_quit_confirms_each_unsaved_draft() -> anyhow::Result<()> {
         use crate::local_pim_test::find;
         let (_app, g, _db, _, _) = test_mailboxes()?;
         for _ in 0..2 {
@@ -779,12 +810,17 @@ password="unused"
             wait(|| button().is_some());
             button().unwrap().emit_clicked();
         };
-        g.request_quit();
+        let request = thurn_core::store::verify::Request::read(
+            br#"{"proof":"test","folder":"test","calendars":null,"books":null}"#.as_slice()
+        )?;
+        g.begin_exit(background::Exit::Archive(request));
         assert!(!g.quitting.get());
+        assert!(matches!(*g.pending_exit.borrow(), Some(background::Exit::Archive(_))));
         click("Keep Writing");
-        wait(|| !g.send_queue.quit_after_compose.get());
+        wait(|| g.pending_exit.borrow().is_none());
         assert_eq!(g.send_queue.composers.borrow().len(), 2);
         g.request_quit();
+        assert!(matches!(*g.pending_exit.borrow(), Some(background::Exit::Quit)));
         click("Discard");
         wait(|| g.send_queue.composers.borrow().len() == 1);
         assert!(!g.quitting.get());

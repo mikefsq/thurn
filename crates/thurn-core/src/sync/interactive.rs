@@ -22,12 +22,12 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
                 finish_compose(&ctx, &mut store, *draft, action, reply, &kick).await;
                 Ok(())
             }
-            Cmd::ServerSearch(words) => {
+            Cmd::ServerSearch { generation, words } => {
                 ctx.status("searching the server…");
                 match crate::search::server(&ctx.acct, &ctx.paths, &words).await {
                     Ok(ids) => {
                         ctx.status(format!("server: {} matches", ids.len()));
-                        ctx.send(Event::Found(ids));
+                        ctx.send(Event::Found { generation, ids });
                         Ok(())
                     }
                     Err(e) => Err(e.context("server search")),
@@ -48,7 +48,7 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
                 }
                 r.map(|msg| {
                     let _ = kick.send(Kick::All);
-                    ctx.status(msg)
+                    ctx.status_detail("Message action completed", msg)
                 })
             }
             Cmd::Folder(op) => {
@@ -61,9 +61,10 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
                 .await;
                 ctx.send(Event::Folders);
                 let _ = kick.send(Kick::All);
-                r.map(|msg| ctx.status(msg))
+                r.map(|msg| ctx.status_detail("Folder action completed", msg))
             }
-            mut cmd => {
+            cmd => {
+                let (mut cmd, saved) = cmd.split_receipt();
                 let operation = match &cmd {
                     Cmd::FetchBody(_) | Cmd::Preview(..) => "download message",
                     Cmd::Complete(_) => "download complete message",
@@ -73,6 +74,7 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
                 };
                 let result = async {
                     let Some(t) = prepare::<R>(&ctx, &store, &mut cmd)? else { return Ok(()) };
+                    if let Some(saved) = saved { let _ = saved.send(()); }
                     let first = handle(&ctx, &mut store, &mut remote, &mut cmd, &t).await;
                     if let Err(e) = &first && R::KIND == IdentityKind::Imap
                         && !network::interrupted(e) && !e.is::<FolderChanged>()
@@ -104,7 +106,7 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
         if let Err(e) = r {
             if let Some(FolderChanged(name)) = e.downcast_ref() { let _ = kick.send(Kick::Folder(name.clone())); }
             remote = None;
-            ctx.error(format!("{e:#}"));
+            ctx.error_detail("Interactive command failed", format!("{e:#}"));
         }
     }
 }
@@ -119,7 +121,7 @@ pub(crate) async fn finish_compose(
 ) {
     let result = crate::send::finish(&ctx.acct, &ctx.paths, store, draft, action).await.map_err(|e| format!("{e:#}"));
     match &result {
-        Ok(message) => ctx.status(message),
+        Ok(message) => ctx.status_detail("Compose action completed", message),
         Err(error) => ctx.error(error),
     }
     let _ = reply.send(result);

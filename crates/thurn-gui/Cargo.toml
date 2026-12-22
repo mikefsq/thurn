@@ -1,4 +1,5 @@
 [package]
+autobins = false
 name = "thurn-gui"
 version.workspace = true
 edition.workspace = true
@@ -11,9 +12,17 @@ description = "Mail, calendars, and contacts for Linux, macOS and Windows"
 
 [[bin]]
 name = "thurn"
-path = "src/main.rs"
+path = "src/desktop.rs"
+
+# AppKit requires a real process main thread, even for a single GTK test.
+[[test]]
+name = "macos-gui"
+path = "src/macos_gui.rs"
+harness = false
+required-features = ["macos-gui"]
 
 [features]
+macos-gui = ["blitz"]
 dev-shots = []
 graph-fixture = ["thurn-core/graph-fixture"]
 default = ["blitz"]

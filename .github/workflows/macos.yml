@@ -2,6 +2,14 @@ name: macOS desktop and CLI
 
 on:
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      THURN_GOOGLE_CLIENT_ID:
+        required: false
+      THURN_GOOGLE_CLIENT_SECRET:
+        required: false
+      THURN_MICROSOFT_CLIENT_ID:
+        required: false
 
 permissions:
   contents: read
@@ -13,15 +21,19 @@ env:
     pkgconf gtk4 libical librsvg gpgme libgpg-error gnupg
     adwaita-icon-theme gsettings-desktop-schemas shared-mime-info llvm
 
+concurrency:
+  group: packages-macos-${{ github.sha }}
+  cancel-in-progress: true
+
 jobs:
-  security:
-    if: github.event_name == 'workflow_dispatch'
-    uses: ./.github/workflows/audit.yml
+  sbom:
+    uses: ./.github/workflows/sbom.yml
     with:
+      platform: macos
       targets: aarch64-apple-darwin
 
   native:
-    needs: security
+    needs: sbom
     name: Apple Silicon
     runs-on: macos-15
     timeout-minutes: 60
@@ -86,6 +98,9 @@ jobs:
           prefix: deps-v2-macos-15-${{ runner.arch }}
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
 
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
       - name: Compile tests and release binaries on a cache miss
         env:
           THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
@@ -106,6 +121,19 @@ jobs:
       - name: Test the workspace
         run: cargo test --locked --workspace --no-fail-fast
 
+      - name: Test calendar behavior in three time zones
+        run: sh scripts/test-calendar-zones.sh
+
+      - name: Test OpenPGP, S/MIME and compressed message limits
+        timeout-minutes: 5
+        run: sh scripts/test-crypto.sh
+
+      - name: Test native Keychain storage, updates and deletion
+        timeout-minutes: 3
+        env:
+          THURN_KEYRING: '1'
+        run: cargo test --locked --workspace --test macos_keychain -- --ignored
+
       - name: Build a self-contained app and disk image
         env:
           THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
@@ -117,9 +145,21 @@ jobs:
           python3 scripts/install-local.py --prefix "$RUNNER_TEMP/thurn"
           packaging/macos/dmg.sh build "$RUNNER_TEMP/thurn" Thurn-macos-arm64.dmg
 
-      - name: Verify all Blitz modes in the isolated release worker
-        timeout-minutes: 5
-        run: THURN_TEST_BLITZ_BIN="$PWD/$CARGO_TARGET_DIR/release/thurn" cargo test --locked --workspace --bin thurn blitz::tests::offline_worker -- --ignored --exact
+      - name: Test Blitz, GTK, Dock actions and background lifetime
+        timeout-minutes: 10
+        run: |
+          export THURN_TEST_BLITZ_BIN="$PWD/$CARGO_TARGET_DIR/release/thurn"
+          export THURN_HOME="$(mktemp -d "$RUNNER_TEMP/blitz.XXXXXXXX")"
+          export GSK_RENDERER=cairo
+          cargo test --locked --workspace --bin thurn blitz::tests::offline_worker -- --ignored --exact
+          # AppKit must own the main thread. Use a new process and profile for each case.
+          test -s scripts/gtk-smoke.txt
+          cases=(blitz::tests::live_reader_switch tray::macos::dock_actions_and_background_lifetime)
+          while read -r name; do cases+=("$name"); done < scripts/gtk-smoke.txt
+          for case in "${cases[@]}"; do
+            THURN_HOME="$(mktemp -d "$RUNNER_TEMP/gtk.XXXXXXXX")" \
+              cargo test --locked --workspace --features thurn-gui/macos-gui --test macos-gui -- --ignored "$case"
+          done
 
       - name: Install from the DMG and test the app and CLI without Homebrew access
         timeout-minutes: 5

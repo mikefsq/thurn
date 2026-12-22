@@ -10,11 +10,6 @@ on:
     - cron: '23 8 * * *'
   workflow_dispatch:
   workflow_call:
-    inputs:
-      targets:
-        required: true
-        type: string
-
 permissions:
   contents: read
 
@@ -48,70 +43,11 @@ jobs:
           tar xf "$RUNNER_TEMP/deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 --wildcards '*/cargo-deny'
           PATH="$RUNNER_TEMP:$PATH" cargo deny --locked check advisories bans sources
 
-      - name: Generate and verify release inventories
-        if: inputs.targets
-        env:
-          TARGETS: ${{ inputs.targets }}
-        run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bom.txz" \
-            https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.10/cargo-cyclonedx-x86_64-unknown-linux-musl.tar.xz
-          echo "528be9dd99ae522c3ee14fb881fd0cbf51767e8f12b74248f437e6a66b1a3c1b  $RUNNER_TEMP/bom.txz" | sha256sum --check
-          tar xf "$RUNNER_TEMP/bom.txz" -C "$RUNNER_TEMP" --strip-components=1 --wildcards '*/cargo-cyclonedx'
-          read -ra targets <<< "$TARGETS"
-          PATH="$RUNNER_TEMP:$PATH" scripts/ci-sbom.sh "${targets[@]}"
-          git diff --exit-code -- Cargo.lock
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.targets
-        with:
-          name: sbom
-          path: target/sbom/*.cdx.json
-          if-no-files-found: error
-
-  controls:
-    if: "!inputs.targets && github.event_name != 'schedule'"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      THURN_KEYRING: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install GTK and headless Wayland
+      - name: Check GTK jobs for polling
+        if: github.event_name != 'schedule'
         shell: bash
         run: |
-          sudo apt-get update
-          grep -v '^#' packaging/debian/build-deps.txt | xargs sudo apt-get install -y --no-install-recommends \
-            weston xvfb xauth dbus-daemon bubblewrap poppler-utils \
-            python3-dbus python3-gi gir1.2-glib-2.0 fonts-dejavu-core
-      - name: Check Blitz sandbox support
-        run: |
-          # Ubuntu 24.04 can deny the UID mapping needed by the reader sandbox.
-          # Load Ubuntu's restricted bubblewrap profile only on affected runners.
-          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
-            sudo apt-get install -y --no-install-recommends apparmor-profiles
-            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
-            bwrap --unshare-user --ro-bind / / /usr/bin/true
-          fi
-      - name: Test security controls without release credentials
-        shell: bash
-        run: |
-          exec > >(tee "$RUNNER_TEMP/security-tests.log") 2>&1
-          git rev-parse HEAD
-          pkg-config --modversion gtk4 gpgme
           # One-result GTK jobs must wake the main loop, never poll for completion.
           if grep -rnE '\.try_recv\(' crates/thurn-gui/src --include='*.rs' | grep -vE 'self\.rx\.try_recv|/jobs.rs:|// test-only receiver'; then
             exit 1
           fi
-          cargo test --workspace --locked
-          python3 -I scripts/e2e_graph_mail.py
-          scripts/test-gui.sh
-          scripts/test-gui.sh --gtk-tests
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: security-tests
-          path: ${{ runner.temp }}/security-tests.log
-          if-no-files-found: error

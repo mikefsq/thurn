@@ -367,7 +367,7 @@ pub fn list_info(raw: &[u8]) -> Option<ListInfo> {
     let msg = MessageParser::default().parse_headers(raw)?;
     let get = |h: &str| msg.header_raw(h).map(|v| v.replace(['\r', '\n'], " "));
     let post = get("List-Post")
-        .and_then(|v| angle_list(&v).into_iter().find_map(|u| u.strip_prefix("mailto:").map(|a| a.split('?').next().unwrap_or(a).to_string())));
+        .and_then(|v| angle_list(&v).into_iter().find_map(|u| Mailto::parse(&u).map(|m| m.to)));
     let unsubscribe: Vec<String> = get("List-Unsubscribe")
         .map(|v| angle_list(&v).into_iter().filter(|u| u.starts_with("mailto:") || u.starts_with("https://") || u.starts_with("http://")).collect())
         .unwrap_or_default();
@@ -375,40 +375,38 @@ pub fn list_info(raw: &[u8]) -> Option<ListInfo> {
     (post.is_some() || !unsubscribe.is_empty() || id.is_some()).then_some(ListInfo { post, unsubscribe, id })
 }
 
-/// A mailto: link as (address, subject, body).
-pub fn parse_mailto(u: &str) -> Option<(String, String, String)> {
-    let rest = u.strip_prefix("mailto:")?;
-    let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let dec = |s: &str| percent(s.replace('+', " ").as_str());
-    let mut subject = String::new();
-    let mut body = String::new();
-    for kv in query.split('&') {
-        match kv.split_once('=') {
-            Some((k, v)) if k.eq_ignore_ascii_case("subject") => subject = dec(v),
-            Some((k, v)) if k.eq_ignore_ascii_case("body") => body = dec(v),
-            _ => {}
-        }
-    }
-    Some((dec(addr), subject, body))
+#[derive(Default)]
+pub struct Mailto {
+    pub to: String,
+    pub cc: Vec<Addr>,
+    pub subject: String,
+    pub body: String,
 }
 
-fn percent(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..(i + 3).min(b.len())]).unwrap_or(""), 16)
-        {
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
+impl Mailto {
+    pub fn parse(uri: &str) -> Option<Self> {
+        let (scheme, rest) = uri.split_once(':')?;
+        if !scheme.eq_ignore_ascii_case("mailto") { return None; }
+        let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
+        // Split before decoding so escaped delimiters stay in their field.
+        let decode = |s: &str| String::from_utf8_lossy(&thurn_render::links::percent_decode(s)).into_owned();
+        let mut link = Self { to: single_line(&decode(addr)), ..Self::default() };
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else { continue };
+            match key.to_ascii_lowercase().as_str() {
+                "cc" => link.cc.extend(parse_addrs(&single_line(&decode(value)))),
+                "subject" => link.subject = single_line(&decode(value)),
+                "body" => link.body = decode(value),
+                _ => {}
+            }
         }
+        Some(link)
     }
-    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A mailto: link as (address, subject, body).
+pub fn parse_mailto(uri: &str) -> Option<(String, String, String)> {
+    Mailto::parse(uri).map(|m| (m.to, m.subject, m.body))
 }
 
 fn addr_from(a: &mail_parser::Addr) -> Option<Addr> {
@@ -1691,6 +1689,16 @@ mod tests {
         assert_eq!(send_at_of(&sent), None, "what's sent doesn't");
         let reopened = Draft::edit_as_new(&cfg, "primary", &saved, true).unwrap();
         assert_eq!(reopened.send_at, Some(at));
+    }
+
+    #[test]
+    fn mailto_preserves_plus_and_decodes_each_field_once() {
+        let m = Mailto::parse("mailto:alex+work%40example.org?subject=C++%20%26%20caf%C3%A9&body=a+b%0D%0A%252B&cc=a%2Bb%40x.test%2Cc+d@x.test&CC=e@x.test").unwrap();
+        assert_eq!(parse_addrs(&m.to)[0].email, "alex+work@example.org");
+        assert_eq!(m.subject, "C++ & café");
+        assert_eq!(m.body, "a+b\r\n%2B");
+        assert_eq!(m.cc.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["a+b@x.test", "c+d@x.test", "e@x.test"]);
+        assert_eq!(parse_mailto("mailto:a%2Bb@x.test?subject=%2B").unwrap().1, "+");
     }
 
     #[test]

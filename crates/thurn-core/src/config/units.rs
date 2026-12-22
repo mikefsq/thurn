@@ -95,7 +95,22 @@ pub(super) fn de_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> 
     parse_size(&String::deserialize(d)?).map_err(serde::de::Error::custom)
 }
 pub(super) fn de_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-    parse_duration(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    let interval = parse_duration(&String::deserialize(d)?).map_err(serde::de::Error::custom)?;
+    if interval.is_zero() {
+        return Err(serde::de::Error::custom("Polling intervals must be at least 1s. Remove this setting to use the default."));
+    }
+    Ok(interval)
+}
+
+#[test]
+fn polling_intervals_must_be_positive() {
+    for field in ["poll_interval", "graph_inbox_interval"] {
+        let parse = |v| toml::from_str::<super::SyncPolicy>(&format!("{field} = '{v}'"));
+        for zero in ["0", "0s", "0m", "0h"] {
+            assert!(parse(zero).err().unwrap().to_string().contains("at least 1s"));
+        }
+        assert!(parse("1s").is_ok());
+    }
 }
 
 pub(crate) fn number_unit(s: &str) -> Result<(u64, &str)> {

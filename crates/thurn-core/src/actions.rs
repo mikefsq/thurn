@@ -53,8 +53,8 @@ pub(crate) async fn apply_blocked<R: Remote>(remote: &mut R, store: &mut Store, 
     };
     for id in ids {
         match apply(remote, store, account, id, &Target::Folder(junk.clone()), false).await {
-            Ok(_) => log::info!(account; "mail from a blocked sender moved to {junk}"),
-            Err(e) => log::warn!(account; "moving blocked mail: {e:#}"),
+            Ok(_) => log::info!(account, folder = junk; "Mail from a blocked sender moved"),
+            Err(e) => log::warn!(account, detail:% = format_args!("{e:#}"); "Moving blocked mail failed"),
         }
     }
 }

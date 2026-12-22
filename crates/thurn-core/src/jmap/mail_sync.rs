@@ -454,10 +454,10 @@ async fn full_sync<R: Remote>(ctx: &Ctx, client: &impl EmailReader, remote: &mut
         while let Some((chunk, page)) = ctx.network.read(pages.next(client, &HEADER_PROPS)).await? {
             updates.apply_page(ctx, store, &fid_of, chunk, page, true)?;
             if ids.len() > chunk.len() {
-                ctx.status(format!("{name}: headers {}/{}", ids.len() - pages.remaining.len(), ids.len()));
+                ctx.folder_status(name, format!("headers {}/{}", ids.len() - pages.remaining.len(), ids.len()));
             }
         }
-        ctx.status(format!("{name}: listed"));
+        ctx.folder_status(name, "listed");
     }
     // Absence from a date-limited query does not establish deletion. Request
     // current memberships and keywords, fetching headers only for new rows.
@@ -595,7 +595,7 @@ async fn list_mailbox(ctx: &Ctx, client: &impl EmailReader, store: &mut Store, f
         }
         store.insert_headers(fid, &headers)?;
         if total > chunk.len() {
-            ctx.status(format!("{name}: headers {}/{total}", total - pages.remaining.len()));
+            ctx.folder_status(name, format!("headers {}/{total}", total - pages.remaining.len()));
         }
         ctx.send(Event::Changed(fid));
     }

@@ -80,7 +80,7 @@ def seed_dovecot(user, count, attachment_kb):
         shutil.rmtree(root)
     subprocess.run([sys.executable, "-I", ROOT / "scripts/seed_maildir.py", root / "mail",
                     str(count), str(attachment_kb)], check=True, capture_output=True)
-    command = ["docker", "exec", "thurn-dovecot", "doveadm", "mailbox"]
+    command = [ROOT / "scripts/testserver.sh", "mailbox"]
     names = subprocess.check_output([*command, "list", "-u", user], text=True)
     for name in names.splitlines():
         subprocess.run([*command, "subscribe", "-u", user, name], check=True, capture_output=True)

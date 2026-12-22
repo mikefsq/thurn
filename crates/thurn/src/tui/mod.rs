@@ -106,6 +106,7 @@ struct App {
     hit: Hit,
     overlay: Option<Overlay>,
     query: Option<String>,
+    search_generation: u64,
     status: String,
     error: bool,
     list_h: usize,
@@ -163,6 +164,7 @@ fn new_app(cfg: Config, paths: Paths) -> Result<App> {
         hit: Hit::default(),
         overlay: None,
         query: None,
+        search_generation: 0,
         error: notice.is_some(),
         status: notice.unwrap_or_else(|| "starting sync…".into()),
         list_h: 20,
@@ -190,7 +192,7 @@ pub fn run(cfg: Config, paths: Paths) -> Result<()> {
 impl App {
     fn soft<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Option<T> {
         work(self).map_err(|e| {
-            log::warn!("tui: {e:#}");
+            log::warn!(detail:% = format_args!("{e:#}"); "Terminal UI operation failed");
             (self.status, self.error) = (format!("{e:#}"), true);
         }).ok()
     }
@@ -238,7 +240,7 @@ impl App {
                         dirty_rows |= self.query.is_none() && self.view_folders(self.view).contains(&fid);
                     }
                     Event::Body(id) => { self.soft(|a| a.body_ready(id)); }
-                    Event::Found(ids) => { self.soft(|a| a.merge_found(ids)); }
+                    Event::Found { generation, ids } => { self.soft(|a| a.merge_found(generation, ids)); }
                     Event::Done(_) | Event::Mail(..) | Event::Calendar(_) => {}
                 }
             }
@@ -362,12 +364,16 @@ impl App {
                 self.status = if self.threaded { "threaded view".into() } else { "flat view".into() };
             }
             KeyCode::Char('S') if self.query.is_some() => {
-                let words = self.query.as_deref().and_then(|q| thurn_core::search::parse(q).ok()).map(|q| q.text).unwrap_or_default();
-                if words.is_empty() {
+                let resolved = self.cfg.resolve_search(self.query.as_deref().unwrap_or_default());
+                let query = thurn_core::search::parse(&resolved)?;
+                self.search_generation = self.search_generation.wrapping_add(1);
+                if query.text.is_empty() {
                     self.status = "server search needs words (filters apply locally)".into();
                 } else {
-                    for a in &self.cfg.accounts {
-                        self.engine.send(&a.name, Cmd::ServerSearch(words.clone()));
+                    for a in query.server_accounts(&self.cfg) {
+                        self.engine.send(&a.name, Cmd::ServerSearch {
+                            generation: self.search_generation, words: query.text.clone(),
+                        });
                     }
                 }
             }
@@ -499,6 +505,22 @@ fn mailbox(dir: &std::path::Path) -> Result<App> {
 }
 
 #[test]
+fn late_server_results_do_not_cross_searches() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = mailbox(dir.path())?;
+    app.load_view(app.view, Some("alpha".into()), true)?;
+    let old = app.search_generation;
+    for query in ["beta", "alpha"] {
+        app.load_view(app.view, Some(query.into()), true)?;
+        app.merge_found(old, vec![1])?;
+        assert!(app.rows.is_empty());
+    }
+    app.merge_found(app.search_generation, vec![1])?;
+    assert_eq!(app.rows.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn server_results_keep_sort_and_selection() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut app = mailbox(dir.path())?;
@@ -506,7 +528,7 @@ fn server_results_keep_sort_and_selection() -> Result<()> {
         app.rows.retain(|r| r.id == 1);
         app.rebuild_lines(None);
         app.sort = Some((Col::From, asc));
-        app.merge_found(vec![1, 2, 3, 3])?;
+        app.merge_found(app.search_generation, vec![1, 2, 3, 3])?;
         assert_eq!(app.rows.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
         assert_eq!(app.cur().unwrap().id, 1);
     }

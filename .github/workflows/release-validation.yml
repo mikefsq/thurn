@@ -1,0 +1,66 @@
+name: Release validation
+run-name: Validate ${{ github.ref_name }} at ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.sha }}
+  cancel-in-progress: true
+
+# Local workflow calls use the same revision as this dispatch.
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  audit:
+    uses: ./.github/workflows/audit.yml
+
+  linux:
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/debian.yml
+    secrets:
+      THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
+      THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
+      THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
+
+  macos:
+    uses: ./.github/workflows/macos.yml
+    secrets:
+      THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
+      THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
+      THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
+
+  windows:
+    uses: ./.github/workflows/windows.yml
+    secrets:
+      THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
+      THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}
+      THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
+
+  integration:
+    uses: ./.github/workflows/e2e.yml
+
+  result:
+    name: Release validation result
+    needs: [ci, audit, linux, macos, windows, integration]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all six workflows to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          {
+            echo "## Release validation for $GITHUB_SHA"
+            echo "| Workflow | Result |"
+            echo "| --- | --- |"
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<< "$RESULTS"
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"

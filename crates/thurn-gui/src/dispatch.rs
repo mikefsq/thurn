@@ -114,7 +114,7 @@ impl Gui {
                         w.body_ready(self, id);
                     }
                 }
-                Event::Done(_) | Event::Found(_) => {}
+                Event::Done(_) | Event::Found { .. } => {}
             }
         }
         if started.elapsed() >= Duration::from_millis(6) { dispatch::wake(); }

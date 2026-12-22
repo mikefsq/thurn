@@ -5,6 +5,10 @@ use std::cell::Cell;
 #[test]
 #[ignore = "scripts/test-blitz.sh supplies a private desktop and the worker"]
 fn live_reader_switch() -> anyhow::Result<()> {
+    run_live_reader_switch()
+}
+
+pub(crate) fn run_live_reader_switch() -> anyhow::Result<()> {
     let (_app, g, db, folder, _) = test_mailboxes()?;
     g.window.set_opacity(1.0);
     wait(|| g.preview.root.width() > 8);

@@ -336,33 +336,25 @@ impl Gui {
         let thread = if self.threaded.get() { self.list.thread_of(row.id) } else { vec![row.clone()] };
         let ids: Vec<String> = thread.iter().filter_map(|r| r.message_id.clone()).collect();
         let Some(mid) = row.message_id.clone() else { return };
-        let on = !self.store.is_muted(&mid).unwrap_or(false);
+        let on = match self.store.is_muted(&mid) {
+            Ok(muted) => !muted,
+            Err(e) => return self.set_status(&format!("Could not check thread: {e:#}"), true),
+        };
         if let Err(e) = self.store.set_muted(&ids, on) {
             return self.set_status(&format!("{e:#}"), true);
         }
-        if on {
-            // Muting a thread also marks its current messages read.
-            for r in thread.iter().filter(|r| r.flags & store::SEEN == 0) {
-                if let Some(acct) = self.account_of(r.folder_id) {
-                    self.engine.send(&acct, Cmd::SetFlag { id: r.id, flag: store::SEEN, on: true });
-                }
-                self.update_row(r.clone(), |x| x.flags |= store::SEEN);
-            }
-        }
         self.set_status(if on { "thread muted: new replies arrive read" } else { "thread unmuted" }, false);
+        if on { self.set_flags(thread, store::SEEN, true); }
     }
 
     /// Block / unblock the selected message's sender (new mail goes to Spam).
     pub(super) fn toggle_block(self: &Rc<Self>) {
         let Some(row) = self.list.selected() else { return };
-        let addr = self.store.sender_addr(row.id).ok().flatten().unwrap_or_default();
-        if addr.is_empty() {
-            return;
-        }
-        if self.store.is_blocked(&addr).unwrap_or(false) {
-            let _ = self.store.set_blocked(&addr, false);
-            return self.set_status(&format!("{addr} is no longer blocked"), false);
-        }
+        let addr = match unblock_if_blocked(&self.store, row.id) {
+            Ok(BlockAction::Confirm(addr)) => addr,
+            Ok(BlockAction::Unblocked(addr)) => return self.set_status(&format!("{addr} is no longer blocked"), false),
+            Err(e) => return self.set_status(&format!("{e:#}"), true),
+        };
         let ask = gtk::AlertDialog::builder()
             .message(format!("Block {addr}?"))
             .detail("New mail from this address goes to the Spam folder, and the spam filter learns from it. Unblock it the same way.")
@@ -376,15 +368,15 @@ impl Gui {
             if !matches!(res, Ok(1 | 2)) {
                 return;
             }
-            if let Err(e) = g.store.set_blocked(&addr, true) {
-                return g.set_status(&format!("{e:#}"), true);
-            }
-            g.set_status(&format!("{addr} blocked: new mail goes to Spam"), false);
-            if res == Ok(2)
-                && let Some(acct) = g.account_of(row.folder_id)
-                && let Ok(Some((_, junk))) = g.store.special_folder(&acct, "junk")
-            {
-                g.act_on(vec![row.clone()], thurn_core::actions::Target::Folder(junk));
+            match block_sender(&g.store, &addr, row.id, res == Ok(2)) {
+                Ok(Some((acct, junk))) => {
+                    if !g.connectivity.network.online() && g.is_mail_account(&acct) {
+                        return g.set_status(&format!("{addr} blocked. The message stayed in place because Thurn is offline."), true);
+                    }
+                    g.act_on(vec![row], thurn_core::actions::Target::Folder(junk));
+                }
+                Ok(None) => g.set_status(&format!("{addr} blocked"), false),
+                Err(e) => g.set_status(&format!("{e:#}"), true),
             }
         });
     }
@@ -407,15 +399,42 @@ impl Gui {
             }
         }
         let affects_preview = self.shown.get().is_some_and(|(id, _)| rows.iter().any(|r| r.id == id));
+        let mut receipts = Vec::new();
         for row in rows {
             if (row.flags & flag != 0) == on {
                 continue;
             }
-            if let Some(acct) = self.account_of(row.folder_id) {
-                self.engine.send(&acct, Cmd::SetFlag { id: row.id, flag, on });
-            }
+            let Some(acct) = self.account_of(row.folder_id) else {
+                self.set_status("Could not change flags because the account is unavailable.", true);
+                continue;
+            };
+            let (cmd, saved) = Cmd::save_flag(row.id, flag, on);
+            self.engine.send(&acct, cmd);
+            receipts.push((row.folder_id, saved));
             self.update_row(row, |r| if on { r.flags |= flag } else { r.flags &= !flag });
         }
+        if receipts.is_empty() { return; }
+        self.pending_flags.set(self.pending_flags.get() + 1);
+        let weak = self.weak.clone();
+        glib::spawn_future_local(async move {
+            let mut failed = HashSet::new();
+            for (folder, saved) in receipts {
+                if !saved.await { failed.insert(folder); }
+            }
+            let Some(g) = weak.upgrade() else { return };
+            g.pending_flags.set(g.pending_flags.get() - 1);
+            if !failed.is_empty() {
+                g.pending_exit.take();
+                // A failed write has no change-log entry to invalidate a
+                // speculative row if the user switched folders meanwhile.
+                g.rows.cache.borrow_mut().remove_if(|k| k.folders.iter().any(|f| failed.contains(f)));
+                g.rows.active.take();
+                g.reload_rows();
+                g.set_status("Some message flags could not be saved. The list has been refreshed.", true);
+            } else if g.pending_flags.get() == 0 {
+                g.resume_exit();
+            }
+        });
         if flag == store::SEEN && affects_preview {
             self.preview.arm_read.set(false);
             self.shown_at.set(None);  // Suppress the preview's automatic read after an explicit mark-unread action.
@@ -463,4 +482,55 @@ pub(crate) struct UndoMove {
     key: UndoKey,
     to: String,
     from: String,
+}
+
+enum BlockAction {
+    Confirm(String),
+    Unblocked(String),
+}
+
+fn unblock_if_blocked(store: &Store, id: i64) -> anyhow::Result<BlockAction> {
+    use anyhow::Context;
+    let addr = store.sender_addr(id).context("Could not read the sender")?
+        .filter(|a| !a.is_empty()).context("This message has no sender address.")?;
+    if !store.is_blocked(&addr).context("Could not check the block list")? {
+        return Ok(BlockAction::Confirm(addr));
+    }
+    store.set_blocked(&addr, false).with_context(|| format!("Could not unblock {addr}"))?;
+    Ok(BlockAction::Unblocked(addr))
+}
+
+fn block_sender(store: &Store, addr: &str, id: i64, move_to_spam: bool) -> anyhow::Result<Option<(String, String)>> {
+    use anyhow::Context;
+    store.set_blocked(addr, true).with_context(|| format!("Could not block {addr}"))?;
+    if !move_to_spam { return Ok(None); }
+    let account = store.account_of(id)
+        .with_context(|| format!("{addr} blocked. Could not find the account"))?
+        .with_context(|| format!("{addr} blocked. The message is no longer available."))?;
+    let (_, junk) = store.special_folder(&account, "junk")
+        .with_context(|| format!("{addr} blocked. Could not find the Spam folder"))?
+        .with_context(|| format!("{addr} blocked. The message stayed in place because there is no Spam folder."))?;
+    Ok(Some((account, junk)))
+}
+
+#[test]
+fn sender_action_reports_partial_and_failed_changes() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("thurn-block-test-{}", glib::uuid_string_random()));
+    std::fs::create_dir(&dir)?;
+    let paths = Paths { data_dir: dir.clone(), config_file: dir.join("config.toml") };
+    let store = Store::open(&paths)?;
+    let folder = store.upsert_folder("test", "INBOX", None, Some("inbox"), true)?;
+    let raw = b"From: sender@example.org\r\nSubject: Test\r\n\r\n";
+    store.insert_headers(folder, &[store::parse_header(1, raw, None, raw.len() as u32, 0)])?;
+    let id = store.max_message_id()?;
+    let BlockAction::Confirm(addr) = unblock_if_blocked(&store, id)? else { panic!() };
+    assert!(block_sender(&store, &addr, id, true).unwrap_err().to_string().contains("no Spam folder"));
+    let reader = Store::open_reader(&paths)?;
+    assert!(unblock_if_blocked(&reader, id).is_err());
+    assert!(store.is_blocked(&addr)?);
+    assert!(matches!(unblock_if_blocked(&store, id)?, BlockAction::Unblocked(_)));
+    assert!(!store.is_blocked(&addr)?);
+    drop((reader, store));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }

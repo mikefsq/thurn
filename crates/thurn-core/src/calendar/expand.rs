@@ -307,7 +307,7 @@ impl Budget {
     fn spent(&self, o: &Object) -> bool {
         let spent = std::time::Instant::now() >= self.deadline;
         if spent && !self.warned.replace(true) {
-            log::warn!("calendar: stopped expanding the repeating events of {} after {:?}", o.url, EXPANSION_TIME);
+            log::warn!(path = o.url.as_str(); "Calendar stopped expanding repeating events after {:?}", EXPANSION_TIME);
         }
         spent
     }

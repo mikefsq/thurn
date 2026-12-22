@@ -83,6 +83,10 @@ pub(super) fn wait_for_layout(view: &gtk::ColumnView, ready: impl Fn() -> bool) 
 #[test]
 #[ignore = "requires a GTK display"]
 fn flexible_columns_fit_the_visible_pane() {
+    run_flexible_columns_fit_the_visible_pane()
+}
+
+pub(crate) fn run_flexible_columns_fit_the_visible_pane() {
     init_list_test();
     let list = MessageList::new();
     for (key, column) in &list.columns {
@@ -320,6 +324,10 @@ fn read_updates_preserve_scroll_selection_and_thread_scope() {
 #[test]
 #[ignore = "requires a GTK display"]
 fn paged_swaps_and_deltas_keep_live_rows() -> anyhow::Result<()> {
+    run_paged_swaps_and_deltas_keep_live_rows()
+}
+
+pub(crate) fn run_paged_swaps_and_deltas_keep_live_rows() -> anyhow::Result<()> {
     init_list_test();
     for threaded in [true, false] {
         check_paged_swaps(threaded)?;

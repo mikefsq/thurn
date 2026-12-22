@@ -108,43 +108,71 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Ctx, Store, i64, i64, mpsc::Recei
     (dir, ctx, store, inbox, archive, rx)
 }
 
-#[tokio::test]
-async fn watcher_detects_delivery_under_tmp() -> Result<()> {
-    let (_dir, ctx, _store, _, _, _) = fixture();
+// Give each operation its own directory and channel. A quiet interval does not
+// guarantee that FSEvents or the macOS snapshot watcher has finished reporting.
+fn watched_maildir(
+    prepare: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(impl Send, std::path::PathBuf, UnboundedReceiver<Kick>)> {
+    let (dir, ctx, _store, _, _, _) = fixture();
     let mut paths = ctx.paths;
     paths.data_dir.push("tmp");
     let account = ctx.acct.name.clone();
     let folder = paths.mail().join(maildir::folder_dir(&account, "Lists/Work", Some("/")));
     maildir::create(&folder)?;
-    let existing = folder.join("new/cur");
-    std::fs::write(&existing, b"original")?;
+    prepare(&folder)?;
     let mut cfg: Config = toml::from_str("")?;
     cfg.accounts.push(ctx.acct);
-    let (kick, mut kicks) = unbounded_channel();
+    let (kick, kicks) = unbounded_channel();
     let (cmd, _commands) = unbounded_channel();
     let accounts = HashMap::from([(account, Handles { cmd, kick, manual: tokio::sync::watch::channel(()).0 })]);
-    let _watcher = watch_maildir(&cfg, &paths, &accounts)?;
+    let watcher = watch_maildir(&cfg, &paths, &accounts)?;
+    Ok(((watcher, dir), folder, kicks))
+}
 
+#[tokio::test]
+async fn watcher_ignores_own_downloads() -> Result<()> {
+    let (_guard, folder, mut kicks) = watched_maildir(|_| Ok(()))?;
     let entry = maildir::new_entry(42, "0123456789abcdef", 42, 0);
     let path = maildir::deliver_download(&folder, &entry, b"download", None)?;
     let second = maildir::new_entry(42, "0123456789abcdef", 43, 0);
     maildir::deliver_download(&folder, &second, b"download", Some(&path))?;
     assert!(tokio::time::timeout(Duration::from_millis(200), kicks.recv()).await.is_err(),
             "our own downloads woke the watcher");
+    Ok(())
+}
 
-    // A message named "cur" must still report in-place edits.
-    std::fs::write(&existing, b"external edit")?;
-    assert_eq!(tokio::time::timeout(Duration::from_secs(3), kicks.recv()).await?, Some(Kick::Local));
-    while tokio::time::timeout(Duration::from_millis(100), kicks.recv()).await.is_ok() {}
+#[tokio::test]
+async fn watcher_detects_in_place_edit_of_message_named_cur() -> Result<()> {
+    // Exercise the complete watcher, including the macOS registration backstop.
+    let (_guard, folder, mut kicks) = watched_maildir(|dir| std::fs::write(dir.join("new/cur"), b"original"))?;
+    std::fs::write(folder.join("new/cur"), b"external edit")?;
+    let event = tokio::time::timeout(Duration::from_secs(3), kicks.recv())
+        .await
+        .context("Maildir watcher missed the in-place write to new/cur")?;
+    assert_eq!(event, Some(Kick::Local));
+    Ok(())
+}
 
-    // External flag changes to a fresh download must wake the watcher immediately.
+#[tokio::test]
+async fn watcher_detects_flag_change_on_fresh_download() -> Result<()> {
+    let entry = maildir::new_entry(42, "0123456789abcdef", 42, 0);
+    // Register the recent download before watching so only the rename can wake us.
+    let (_guard, folder, mut kicks) = watched_maildir(|dir| {
+        maildir::deliver_download(dir, &entry, b"download", None)?;
+        Ok(())
+    })?;
     maildir::rename(&folder, &entry, &entry.with_flags(store::SEEN))?;
     assert_eq!(tokio::time::timeout(Duration::from_secs(3), kicks.recv()).await?, Some(Kick::Local));
-    while tokio::time::timeout(Duration::from_millis(100), kicks.recv()).await.is_ok() {}
+    Ok(())
+}
 
+#[tokio::test]
+async fn watcher_detects_delivery_under_tmp() -> Result<()> {
+    let (_guard, folder, mut kicks) = watched_maildir(|_| Ok(()))?;
     let staged = folder.join("tmp/message");
     std::fs::write(&staged, b"Subject: test\r\n\r\nbody")?;
-    assert!(tokio::time::timeout(Duration::from_millis(200), kicks.recv()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), kicks.recv()).await.is_err(),
+            "writing to tmp/ woke the watcher");
     // A delivered message can itself be named "tmp".
     std::fs::rename(staged, folder.join("new/tmp"))?;
     assert_eq!(tokio::time::timeout(Duration::from_secs(3), kicks.recv()).await?, Some(Kick::Local));
@@ -285,6 +313,28 @@ fn selected(epoch: u32) -> String {
 fn target(store: &mut Store, fid: i64, uid: u32) -> Result<CapturedTarget> {
     store.insert_headers(fid, &[store::parse_header(uid, b"Subject: example\r\n\r\n", None, 20, 0)])?;
     Ok(store.capture(store.ids_for_uids(fid, &[uid])?[0], IdentityKind::Imap)?.unwrap())
+}
+
+#[tokio::test]
+async fn flag_receipts_require_local_persistence_even_offline() -> Result<()> {
+    let (_dir, ctx, mut db, fid, _, _events) = fixture();
+    let t = target(&mut db, fid, 7)?;
+    ctx.network.set_online(false);
+    let (tx, rx) = unbounded_channel();
+    let (kick, _) = unbounded_channel();
+    let (flag, saved) = Cmd::save_flag(t.id, store::FLAGGED, true);
+    let (missing, gone) = Cmd::save_flag(t.id + 1, store::FLAGGED, true);
+    let (dropped, rejected) = Cmd::save_flag(t.id, store::FLAGGED, false);
+    drop(dropped);
+    tx.send(flag)?;
+    tx.send(missing)?;
+    drop(tx);
+    interactive::<Link>(ctx, rx, kick, None).await;
+    assert!(saved.await);
+    assert!(!gone.await);
+    assert!(!rejected.await);
+    assert_eq!(db.row(t.id)?.unwrap().flags, store::FLAGGED);
+    Ok(())
 }
 
 #[tokio::test]
@@ -639,8 +689,8 @@ async fn interrupted_fetch_never_narrows_or_falls_back_to_full_messages() -> Res
     Ok(())
 }
 
-// Exercise the real connection, sync supervisor and IDLE loop. Only pause the
-// clock once the peer has received the command that is supposed to wait.
+// Exercise the real connection, sync supervisor and IDLE loop. Fast-forward
+// only while the client is waiting for a deliberately silent peer.
 #[tokio::test]
 async fn once_stalled_fetch_and_quiet_idle_use_different_deadlines() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -654,12 +704,14 @@ async fn once_stalled_fetch_and_quiet_idle_use_different_deadlines() -> Result<(
         let (tx, rx) = unbounded_channel();
         let client = async {
             if idle {
-                let e = run_idle(&ctx, "INBOX", &tx, &mut 0).await.unwrap_err();
+                let e = PAUSE_ON_IDLE.scope((), run_idle(&ctx, "INBOX", &tx, &mut 0)).await.unwrap_err();
                 assert!(network::interrupted(&e), "{e:#}");
             } else {
                 syncer(ctx, rx, true).await;
                 assert!(events.try_iter().any(|e| matches!(e, Event::Done(_))));
             }
+            // Let the kernel deliver DONE and EOF before the outer timeout can fire.
+            tokio::time::resume();
         };
         let server = async {
             let mut peer = BufReader::new(listener.accept().await?.0);
@@ -682,7 +734,6 @@ async fn once_stalled_fetch_and_quiet_idle_use_different_deadlines() -> Result<(
                 };
                 peer.get_mut().write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await?;
             }
-            tokio::time::pause();
             let start = Instant::now();
             if idle {
                 peer.get_mut().write_all(b"+ accepted\r\n").await?;
@@ -690,14 +741,15 @@ async fn once_stalled_fetch_and_quiet_idle_use_different_deadlines() -> Result<(
                 peer.read_line(&mut line).await?;
                 assert_eq!(line.trim(), "DONE");
                 assert!(start.elapsed() >= Duration::from_secs(1500));
+            } else {
+                tokio::time::pause();
             }
             line.clear();
             assert_eq!(peer.read_line(&mut line).await?, 0);
             let elapsed = start.elapsed().as_secs();
             // The FETCH timer starts before the peer sees the command and pauses time.
             let expected = if idle { 1620 } else { 120 };
-            assert!(elapsed.abs_diff(expected) <= 2, "{elapsed}");
-            tokio::time::resume();
+            assert!(elapsed.abs_diff(expected) <= 2, "idle={idle}: expected {expected}s, got {elapsed}s");
             anyhow::Ok(())
         };
         let (_, result) = tokio::time::timeout(Duration::from_secs(1700), async { tokio::join!(client, server) }).await?;

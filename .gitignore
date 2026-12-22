@@ -31,3 +31,6 @@ __pycache__/
 
 # Local desktop OAuth registrations for cargo --config
 /.cargo/oauth.*.toml
+
+# Per-developer macOS signing settings
+/config/Local.mk

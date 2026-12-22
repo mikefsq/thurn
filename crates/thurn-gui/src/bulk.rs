@@ -291,6 +291,11 @@ impl Gui {
 #[test]
 #[ignore = "requires a display and a new or empty THURN_HOME"]
 fn bulk_local_maildir() -> anyhow::Result<()> {
+    run_bulk_local_maildir()
+}
+
+#[cfg(test)]
+pub(crate) fn run_bulk_local_maildir() -> anyhow::Result<()> {
     let home = std::path::PathBuf::from(std::env::var("THURN_HOME")?);
     assert!(home.is_absolute() && (!home.try_exists()? || home.read_dir()?.next().is_none()));
     let paths = Paths::discover()?;

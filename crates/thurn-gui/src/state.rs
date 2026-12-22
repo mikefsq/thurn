@@ -164,7 +164,7 @@ impl UiState {
             t.push_str(&format!("order = {}\n", self.order.join(",")));
         }
         if thurn_core::save_ui_state(path, &t).is_err() {
-            log::warn!("cannot save {}", path.display());
+            log::warn!(path:% = path.display(); "Cannot save UI state");
         }
     }
 }

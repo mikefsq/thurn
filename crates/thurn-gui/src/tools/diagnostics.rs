@@ -208,7 +208,8 @@ fn activity_and_diagnostics() -> anyhow::Result<()> {
     gui.mail_activity("second".into(), MailUpdate::Checked("Current".into()));
     assert!(!banner.get_visible());
     let mut cfg = (*gui.cfg()).clone();
-    cfg.accounts[0].auth = serde_json::from_str(r#"{"method":"oauth2","provider":"microsoft"}"#)?;
+    // Exercise the registered-account action even on builds without publisher credentials.
+    cfg.accounts[0].auth = serde_json::from_str(r#"{"method":"oauth2","provider":"microsoft","client_id":"fixture"}"#)?;
     gui.cfg.replace(std::sync::Arc::new(cfg.clone()));
     fail("first");
     assert!(find(banner.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Sign In Again…")).is_some());

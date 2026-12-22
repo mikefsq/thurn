@@ -53,7 +53,7 @@ pub fn find_dictionary(lang: &str, own: &Path) -> Option<(PathBuf, PathBuf)> {
 
 fn load(own: &Path, lang: &str) -> Option<Speller> {
     let Some((aff, dic)) = find_dictionary(lang, own) else {
-        log::info!("spelling: no {lang} dictionary (install hunspell/myspell dictionaries, or put {lang}.aff and {lang}.dic in {})", own.display());
+        log::info!(path:% = own.display(); "Spelling dictionary missing for {lang}. Install hunspell/myspell dictionaries or add {lang}.aff and {lang}.dic to the dictionary directory.");
         return None;
     };
     let (aff, dic) = (std::fs::read_to_string(aff).ok()?, std::fs::read_to_string(dic).ok()?);

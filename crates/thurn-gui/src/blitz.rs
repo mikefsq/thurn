@@ -165,3 +165,6 @@ impl HtmlApi for Reader {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "macos", feature = "macos-gui"))]
+pub(crate) use tests::run_live_reader_switch;

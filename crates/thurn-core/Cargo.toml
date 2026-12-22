@@ -27,8 +27,8 @@ getrandom = { version = "0.4", features = ["std"] }
 gpgme = "0.11.0"
 httparse = "1.10.1"
 idna.workspace = true
-jmap-client = { version = "0.4.5", default-features = false, features = ["async", "ring"] }
-lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "ring", "webpki-roots", "smtp-transport"] }
+jmap-client = { version = "0.4.5", default-features = false, features = ["async", "aws-lc-rs"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport"] }
 libc.workspace = true
 log = { workspace = true, features = ["std", "kv"] }
 mail-builder = "2.0.1"
@@ -48,7 +48,7 @@ sha2 = "0.11.3"
 socket2 = { version = "0.6", features = ["all"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
 toml.workspace = true
 toml_edit = "0.25.21"
 uuid = { version = "1", features = ["v4", "v5"] }

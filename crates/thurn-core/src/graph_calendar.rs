@@ -182,6 +182,10 @@ const INDEX: [(&str, i32); 5] = [("first", 1), ("second", 2), ("third", 3), ("fo
 
 /// A Graph recurrence as an RRULE value.
 pub(crate) fn rrule_of(r: &Value) -> Option<String> {
+    rrule_in(r, Some(Tz::UTC))
+}
+
+fn rrule_in(r: &Value, zone: Option<Tz>) -> Option<String> {
     let p = &r["pattern"];
     let range = &r["range"];
     let interval = p["interval"].as_i64().unwrap_or(1).max(1);
@@ -193,6 +197,12 @@ pub(crate) fn rrule_of(r: &Value) -> Option<String> {
             let mut v = vec!["FREQ=WEEKLY".to_string()];
             if !days.is_empty() {
                 v.push(format!("BYDAY={}", days.join(",")));
+            }
+            // Graph defaults to Sunday, whereas an omitted iCalendar WKST means Monday.
+            let first = p["firstDayOfWeek"].as_str().unwrap_or("sunday");
+            let (_, code) = DAYS.iter().find(|(name, _)| name.eq_ignore_ascii_case(first))?;
+            if *code != "MO" {
+                v.push(format!("WKST={code}"));
             }
             v
         }
@@ -208,9 +218,13 @@ pub(crate) fn rrule_of(r: &Value) -> Option<String> {
     match s(range, "type") {
         "numbered" => parts.push(format!("COUNT={}", range["numberOfOccurrences"].as_i64().unwrap_or(1))),
         "endDate" => {
-            if let Ok(d) = Date::strptime("%Y-%m-%d", s(range, "endDate")) {
-                parts.push(format!("UNTIL={}T235959Z", d.strftime("%Y%m%d")));
-            }
+            let d = Date::strptime("%Y-%m-%d", s(range, "endDate")).ok()?;
+            // Graph's last date is inclusive in the series zone.
+            let until = match zone {
+                Some(z) => z.resolve(d.at(23, 59, 59, 0))?.strftime("%Y%m%dT%H%M%SZ").to_string(),
+                None => d.strftime("%Y%m%d").to_string(),
+            };
+            parts.push(format!("UNTIL={until}"));
         }
         _ => {}
     }
@@ -219,46 +233,83 @@ pub(crate) fn rrule_of(r: &Value) -> Option<String> {
 
 /// An RRULE (the simple kinds) as a Graph recurrence, starting on `start`.
 pub(crate) fn recurrence_of(rrule: &str, start: Date) -> Option<Value> {
-    let mut freq = "";
-    let (mut interval, mut count, mut until, mut byday, mut bymonthday, mut bymonth) = (1i64, None, None, vec![], None, None);
-    let fields = thurn_dav::ical::RRule::parse(rrule)?;
-    for (k, v) in fields.fields() {
+    recurrence_in(rrule, start.to_datetime(Time::MIN), Tz::UTC)
+}
+
+fn recurrence_in(rrule: &str, local_start: DateTime, zone: Tz) -> Option<Value> {
+    let start = local_start.date();
+    let rule = thurn_dav::ical::RRule::parse(rrule)?;
+    let freq = rule.get("FREQ")?.to_ascii_uppercase();
+    let interval = rule.interval().unwrap_or(1);
+    let count = rule.count();
+    let mut until = None;
+    let mut month = None;
+    let mut day = None;
+    let mut byday = None;
+    let mut first = "monday";
+    let day_name = |c: &str| DAYS.iter().find(|(_, code)| code.eq_ignore_ascii_case(c)).map(|(n, _)| *n);
+    for (k, v) in rule.fields() {
         match k.to_ascii_uppercase().as_str() {
-            "FREQ" => freq = match v.to_ascii_uppercase().as_str() {
-                "DAILY" => "daily",
-                "WEEKLY" => "weekly",
-                "MONTHLY" => "monthly",
-                "YEARLY" => "yearly",
-                _ => return None,
-            },
-            "INTERVAL" => interval = v.parse().ok()?,
-            "COUNT" => count = v.parse::<i64>().ok(),
-            "UNTIL" => until = v.get(..8).and_then(|s| Date::strptime("%Y%m%d", s).ok()),
-            "BYDAY" => byday = v.split(',').map(str::to_string).collect(),
-            "BYMONTHDAY" => bymonthday = v.parse::<i64>().ok(),
-            "BYMONTH" => bymonth = v.parse::<i64>().ok(),
-            "WKST" => {}
+            "FREQ" | "INTERVAL" | "COUNT" => {}
+            "UNTIL" if count.is_none() => {
+                let end = match v.len() {
+                    8 => Date::strptime("%Y%m%d", v).ok()?.at(23, 59, 59, 0),
+                    15 => DateTime::strptime("%Y%m%dT%H%M%S", v).ok()?,
+                    16 => {
+                        let utc = DateTime::strptime("%Y%m%dT%H%M%SZ", v).ok()?;
+                        zone.display(Tz::UTC.resolve(utc)?).datetime()
+                    }
+                    _ => return None,
+                };
+                // A cutoff before the meeting time excludes that day's slot.
+                let last = if end.time() < local_start.time() { end.date().yesterday().ok()? } else { end.date() };
+                if last < start { return None; }
+                until = Some(last);
+            }
+            "WKST" => first = day_name(v)?,
+            "BYDAY" if freq != "DAILY" => byday = Some(v),
+            "BYMONTHDAY" if freq == "MONTHLY" || freq == "YEARLY" => {
+                day = Some(v.parse::<i8>().ok().filter(|n| (1..=31).contains(n))?);
+            }
+            "BYMONTH" if freq == "YEARLY" => {
+                month = Some(v.parse::<i8>().ok().filter(|n| (1..=12).contains(n))?);
+            }
             _ => return None,
         }
     }
-    let day_name = |c: &str| DAYS.iter().find(|(_, x)| c.ends_with(x)).map(|(n, _)| *n);
-    let weekday = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][start.weekday().to_monday_zero_offset() as usize];
-    let ordinal = |c: &str| -> Option<&'static str> {
-        let n: i32 = c.trim_end_matches(|x: char| x.is_ascii_alphabetic()).parse().ok()?;
-        INDEX.iter().find(|(_, i)| *i == n).map(|(name, _)| *name)
-    };
-    let pattern = match freq {
-        "daily" => json!({"type": "daily", "interval": interval}),
-        "weekly" => {
-            let days: Vec<&str> = if byday.is_empty() { vec![weekday] } else { byday.iter().filter_map(|d| day_name(d)).collect() };
-            json!({"type": "weekly", "interval": interval, "daysOfWeek": days, "firstDayOfWeek": "monday"})
+    let pattern = match freq.as_str() {
+        "DAILY" => json!({"type": "daily", "interval": interval}),
+        "WEEKLY" => {
+            let days = match byday {
+                Some(list) => list.split(',').map(day_name).collect::<Option<Vec<_>>>()?,
+                None => vec![DAYS[start.weekday().to_monday_zero_offset() as usize].0],
+            };
+            json!({"type": "weekly", "interval": interval, "daysOfWeek": days, "firstDayOfWeek": first})
         }
-        "monthly" if !byday.is_empty() => {
-            json!({"type": "relativeMonthly", "interval": interval, "daysOfWeek": byday.iter().filter_map(|d| day_name(d)).collect::<Vec<_>>(), "index": byday.first().and_then(|d| ordinal(d)).unwrap_or("first")})
+        "MONTHLY" | "YEARLY" => {
+            let yearly = freq == "YEARLY";
+            // Without BYMONTH, yearly day selectors apply across the whole year.
+            if yearly && month.is_none() && (byday.is_some() || day.is_some()) {
+                return None;
+            }
+            let mut p = json!({"interval": interval});
+            if yearly { p["month"] = json!(month.unwrap_or(start.month())); }
+            if let Some(value) = byday {
+                // Graph can express a single ordinal, not every Monday or a
+                // union of independently numbered weekdays.
+                if day.is_some() { return None; }
+                let (ordinal, code) = value.split_at_checked(value.len().checked_sub(2)?)?;
+                let ordinal = ordinal.parse::<i32>().ok()?;
+                let (index, _) = INDEX.iter().find(|(_, n)| *n == ordinal)?;
+                p["type"] = json!(if yearly { "relativeYearly" } else { "relativeMonthly" });
+                p["daysOfWeek"] = json!([day_name(code)?]);
+                p["index"] = json!(index);
+            } else {
+                p["type"] = json!(if yearly { "absoluteYearly" } else { "absoluteMonthly" });
+                p["dayOfMonth"] = json!(day.unwrap_or(start.day()));
+            }
+            p
         }
-        "monthly" => json!({"type": "absoluteMonthly", "interval": interval, "dayOfMonth": bymonthday.unwrap_or(start.day() as i64)}),
-        "yearly" if !byday.is_empty() => json!({"type": "relativeYearly", "interval": interval, "month": bymonth.unwrap_or(start.month() as i64), "daysOfWeek": byday.iter().filter_map(|d| day_name(d)).collect::<Vec<_>>(), "index": byday.first().and_then(|d| ordinal(d)).unwrap_or("first")}),
-        "yearly" => json!({"type": "absoluteYearly", "interval": interval, "month": bymonth.unwrap_or(start.month() as i64), "dayOfMonth": bymonthday.unwrap_or(start.day() as i64)}),
         _ => return None,
     };
     let range = match (count, until) {
@@ -340,7 +391,8 @@ pub fn to_vevent(e: &Value) -> Component {
         v.set_text("X-THURN-EXCHANGE-FILES", &if names.is_empty() { "Attachments on Exchange".into() } else { names.join("\n") });
         v.set_text("X-THURN-OUTLOOK-URL", s(e,"webLink"));
     }
-    if let Some(r) = e.get("recurrence").filter(|r| !r.is_null()).and_then(rrule_of) {
+    let zone = (!all_day).then(|| v.get("DTSTART").and_then(|p| p.param("TZID")).map(calendar::zone).unwrap_or(Tz::UTC));
+    if let Some(r) = e.get("recurrence").filter(|r| !r.is_null()).and_then(|r| rrule_in(r, zone)) {
         v.set_raw("RRULE", &[], &r);
     }
     if e["isCancelled"].as_bool() == Some(true) {
@@ -653,7 +705,7 @@ fn graph_id(o: &Object) -> Result<String> {
 }
 
 /// An edit as Graph fields (times in the edit's zone).
-fn fields(e: &Edit, series: bool) -> Value {
+fn fields(e: &Edit, series: bool) -> Result<Value> {
     let zone = e.tz.clone().or_else(|| calendar::local_zone().map(|z| z.name().to_string())).unwrap_or_else(|| "UTC".into());
     let (start, end, zone) = if e.all_day {
         (e.start.date().at(0, 0, 0, 0), (e.end.date() + SignedDuration::from_hours(24)).at(0, 0, 0, 0), zone)
@@ -672,7 +724,8 @@ fn fields(e: &Edit, series: bool) -> Value {
         match &e.repeat {
             Repeat::Keep => {}
             Repeat::Never => v["recurrence"] = Value::Null,
-            r => v["recurrence"] = r.rule().and_then(|rule| recurrence_of(&rule, e.start.date())).unwrap_or(Value::Null),
+            r => v["recurrence"] = r.rule().and_then(|rule| recurrence_in(&rule, start, calendar::zone(&zone)))
+                .context("Exchange does not support this repeat rule")?,
         }
     }
     match e.alert {
@@ -689,12 +742,12 @@ fn fields(e: &Edit, series: bool) -> Value {
     if let Some(p) = e.private {
         v["sensitivity"] = json!(if p { "private" } else { "normal" });
     }
-    v
+    Ok(v)
 }
 
 pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> Result<String> {
     let g = graph(acct, paths).await?;
-    let (_, v) = g.call(Operation::Post, &format!("{}/events", cal.url), Some(&fields(e, true)), None).await?;
+    let (_, v) = g.call(Operation::Post, &format!("{}/events", cal.url), Some(&fields(e, true)?), None).await?;
     sync(acct, paths).await?;
     Ok(format!("{}/me/events/{}", base(), s(&v, "id")))
 }
@@ -769,12 +822,12 @@ pub(crate) async fn create_successor(acct: &Account, paths: &Paths, cal: &Calend
     anyhow::ensure!(source["hasAttachments"] != true && source["isOnlineMeeting"] != true,
         "this Exchange series contains attachments or an online meeting that cannot be copied");
     let changes = split_changes(&source, e, instance)?;
-    let mut payload = fields(e, true);
+    let mut payload = fields(e, true)?;
     anyhow::ensure!(e.repeat == Repeat::Never || !payload["recurrence"].is_null(), "Exchange does not support this repeat rule");
     for field in ["attendees", "categories", "showAs", "sensitivity", "isReminderOn", "reminderMinutesBeforeStart"] {
         if payload.get(field).is_none() && let Some(v) = source.get(field) { payload[field] = v.clone(); }
     }
-    if changed_fields(o, e, true).get("body").is_none() && let Some(body) = source.get("body") { payload["body"] = body.clone(); }
+    if changed_fields(o, e, true)?.get("body").is_none() && let Some(body) = source.get("body") { payload["body"] = body.clone(); }
     if o.ical.children_named("VEVENT").any(|c| c.get(crate::invite::X_ACCOUNT).is_some()) {
         payload["singleValueExtendedProperties"] = json!([{"id": EXT, "value": root.to_string()}]);
     }
@@ -815,19 +868,19 @@ async fn copy_split_exceptions(g: &Graph, id: &str, changes: Vec<(Date, Option<V
 }
 
 /// Preserve Exchange's HTML body and Teams links when the description is unchanged.
-fn changed_fields(o: &Object, e: &Edit, series: bool) -> Value {
-    let mut v = fields(e, series);
+fn changed_fields(o: &Object, e: &Edit, series: bool) -> Result<Value> {
+    let mut v = fields(e, series)?;
     let before = o.ical.master(None).map(|x| x.text("DESCRIPTION")).unwrap_or_default();
     if before.trim() == e.description.trim()
         && let Some(m) = v.as_object_mut() {
             m.remove("body");
         }
-    v
+    Ok(v)
 }
 
 pub async fn update(acct: &Account, paths: &Paths, o: &Object, e: &Edit) -> Result<()> {
     let g = graph(acct, paths).await?;
-    g.call(Operation::Patch, &format!("{}/me/events/{}", base(), graph_id(o)?), Some(&changed_fields(o, e, true)), condition(o)?).await?;
+    g.call(Operation::Patch, &format!("{}/me/events/{}", base(), graph_id(o)?), Some(&changed_fields(o, e, true)?), condition(o)?).await?;
     sync(acct, paths).await.map(|_| ())
 }
 
@@ -862,7 +915,7 @@ async fn instance_target<'a>(g: &Graph, o: &'a Object, occ: &Occurrence) -> Resu
 pub async fn update_one(acct: &Account, paths: &Paths, o: &Object, occ: &Occurrence, e: &Edit) -> Result<()> {
     let g = graph(acct, paths).await?;
     let (id, tag) = instance_target(&g, o, occ).await?;
-    g.call(Operation::Patch, &format!("{}/me/events/{id}", base()), Some(&changed_fields(o, e, false)), tag).await?;
+    g.call(Operation::Patch, &format!("{}/me/events/{id}", base()), Some(&changed_fields(o, e, false)?), tag).await?;
     sync(acct, paths).await.map(|_| ())
 }
 
@@ -1037,11 +1090,10 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
         tz: Some(tz),
         ..Default::default()
     };
-    let mut v = fields(&edit, false);
-    if let Some(r) = ev.get("RRULE")
-        && let Some(rec) = recurrence_of(&r.value, edit.start.date())
-    {
-        v["recurrence"] = rec;
+    let mut v = fields(&edit, false)?;
+    if let Some(r) = ev.get("RRULE") {
+        v["recurrence"] = recurrence_in(&r.value, edit.start, tzv)
+            .context("Exchange does not support this repeat rule")?;
     }
     if let Some(people) = invite {
         v["attendees"] = Value::Array(people.iter().map(|a| json!({"emailAddress": {"address": a.email, "name": a.name.clone().unwrap_or_default()}, "type": "required"})).collect());
@@ -1207,7 +1259,7 @@ mod tests {
     #[test]
     fn recurrence_both_ways() {
         let r = json!({"pattern": {"type": "weekly", "interval": 2, "daysOfWeek": ["monday", "thursday"]}, "range": {"type": "numbered", "startDate": "2026-12-07", "numberOfOccurrences": 6}});
-        assert_eq!(rrule_of(&r).unwrap(), "FREQ=WEEKLY;BYDAY=MO,TH;INTERVAL=2;COUNT=6");
+        assert_eq!(rrule_of(&r).unwrap(), "FREQ=WEEKLY;BYDAY=MO,TH;WKST=SU;INTERVAL=2;COUNT=6");
         let m = json!({"pattern": {"type": "relativeMonthly", "interval": 1, "daysOfWeek": ["tuesday"], "index": "last"}, "range": {"type": "endDate", "startDate": "2026-12-01", "endDate": "2027-06-30"}});
         assert_eq!(rrule_of(&m).unwrap(), "FREQ=MONTHLY;BYDAY=-1TU;UNTIL=20270630T235959Z");
         let back = recurrence_of("FREQ=MONTHLY;BYDAY=-1TU;UNTIL=20270630T235959Z", Date::new(2026, 12, 29).unwrap()).unwrap();
@@ -1216,6 +1268,56 @@ mod tests {
         assert_eq!(back["range"]["endDate"], "2027-06-30");
         let w = recurrence_of("FREQ=WEEKLY", Date::new(2026, 12, 10).unwrap()).unwrap();
         assert_eq!(w["pattern"]["daysOfWeek"][0], "thursday");
+        assert_eq!(w["pattern"]["firstDayOfWeek"], "monday");
+    }
+
+    #[test]
+    fn biweekly_series_keeps_sunday_boundary() {
+        let start = jiff::civil::date(2026, 12, 8).at(9, 0, 0, 0);
+        let r = json!({"pattern": {"type":"weekly", "interval":2, "daysOfWeek":["tuesday","sunday"],
+            "firstDayOfWeek":"sunday"}, "range":{"type":"noEnd", "startDate":"2026-12-08"}});
+        let rule = rrule_of(&r).unwrap();
+        assert_eq!(recurrence_of(&rule, start.date()).unwrap(), r);
+        let at = |d| jiff::civil::date(2026, 12, d).at(9, 0, 0, 0);
+        assert_eq!(calendar::preview_rule(&rule, start, start, Tz::UTC).unwrap(), [start, at(20), at(22)]);
+    }
+
+    #[test]
+    fn exchange_end_date_includes_the_last_local_evening() {
+        let event = json!({
+            "start":{"dateTime":"2026-03-07T22:00:00","timeZone":"America/Los_Angeles"},
+            "recurrence":{"pattern":{"type":"daily","interval":1},
+                "range":{"type":"endDate","startDate":"2026-03-07","endDate":"2026-03-08"}}
+        });
+        let master = to_vevent(&event);
+        let rule = &master.get("RRULE").unwrap().value;
+        assert_eq!(rule, "FREQ=DAILY;UNTIL=20260309T065959Z");
+        let at = |d| jiff::civil::date(2026, 3, d).at(22, 0, 0, 0);
+        let zone = calendar::zone("America/Los_Angeles");
+        assert_eq!(calendar::preview_rule(rule, at(7), at(7), zone).unwrap(), [at(7), at(8)]);
+        let edit = Edit {
+            start: at(7), end: at(7) + SignedDuration::from_hours(1),
+            tz: Some(zone.name().into()), repeat: Repeat::Custom(rule.clone()), ..Default::default()
+        };
+        assert_eq!(fields(&edit, true).unwrap()["recurrence"], event["recurrence"]);
+    }
+
+    #[test]
+    fn unsupported_recurrence_cannot_clear_or_replace_a_series() {
+        let mut edit = Edit::default();
+        assert!(fields(&edit, true).unwrap().get("recurrence").is_none());
+        edit.repeat = Repeat::Never;
+        assert_eq!(fields(&edit, true).unwrap().get("recurrence"), Some(&Value::Null));
+        for rule in [
+            "FREQ=MONTHLY;BYMONTHDAY=1,15", "FREQ=MONTHLY;BYDAY=MO",
+            "FREQ=MONTHLY;BYDAY=1MO,-1FR", "FREQ=MONTHLY;BYMONTHDAY=5;BYDAY=1MO",
+            "FREQ=DAILY;BYDAY=TU", "FREQ=WEEKLY;BYDAY=MO,XX", "FREQ=WEEKLY;WKST=XX",
+            "FREQ=YEARLY;BYMONTH=1,2", "FREQ=YEARLY;BYMONTHDAY=15",
+            "FREQ=DAILY;UNTIL=bad", "FREQ=DAILY;UNTIL=20270909;COUNT=2",
+        ] {
+            edit.repeat = Repeat::Custom(rule.to_string());
+            assert!(fields(&edit, true).is_err(), "{rule}");
+        }
     }
 
     #[test]

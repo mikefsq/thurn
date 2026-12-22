@@ -26,10 +26,7 @@ impl CalendarWin {
         crate::dialogs::unsaved(&self.window, "this event", move |save| {
             let Some(me) = weak.upgrade() else { return };
             if me.editor.child() != original { return; }
-            let Some(save) = save else {
-                if let Some(g) = me.gui() { g.restart_requested.set(false); }
-                return;
-            };
+            let Some(save) = save else { return };
             if save {
                 let action = me.guard.borrow().as_ref().map(|g| g.save.clone());
                 if let Some(action) = action { action(Some(Box::new(next))); }

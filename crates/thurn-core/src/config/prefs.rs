@@ -21,7 +21,7 @@ pub struct LogPrefs {
     /// Debug includes library diagnostics. Trace adds Thurn detail only.
     /// IMAP wire and HTML parser logs are limited to warnings and errors.
     pub level: Option<String>,
-    /// Redact addresses, names, and quoted text in logs. Enabled by default.
+    /// Redact names, addresses, quoted text, folders and file paths in logs. Enabled by default.
     pub redact: Option<bool>,
 }
 

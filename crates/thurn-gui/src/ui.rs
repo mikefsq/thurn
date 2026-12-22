@@ -436,8 +436,8 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         undo_act,
         last_act: RefCell::new(None),
         saved_btn,
-        restart_requested: Cell::new(false),
-        archive_request: RefCell::new(None),
+        pending_exit: RefCell::new(None),
+        pending_flags: Cell::new(0),
         #[cfg(feature = "blitz")]
         html: {
             let link = weak.clone();

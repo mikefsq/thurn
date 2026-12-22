@@ -85,11 +85,11 @@ impl Store {
     }
 
     /// Like `search`, restricted to these message ids (server search results)
-    /// and ignoring the words (the server already matched them).
+    /// and ignoring only the plain words the server already matched.
     pub fn search_in(&self, query: &str, folders: Option<&[i64]>, ids: Option<&[i64]>, limit: usize) -> Result<Vec<Row>> {
         let mut q = crate::search::parse(query)?;
         if ids.is_some() {
-            q.words.clear();
+            q.accept_server_text();
         }
         if q.is_empty() && ids.is_none() {
             return Ok(vec![]);

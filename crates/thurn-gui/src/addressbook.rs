@@ -592,9 +592,7 @@ impl AddressBook {
 
     fn cancel_leave(&self) {
         if let Some(g) = self.gui() {
-            g.send_queue.quit_after_compose.set(false);
-            g.restart_requested.set(false);
-            g.archive_request.take();
+            g.pending_exit.take();
         }
     }
 

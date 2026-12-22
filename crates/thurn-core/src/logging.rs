@@ -151,10 +151,30 @@ pub(crate) fn diagnostic(text: &str) -> String {
     if end == text.len() { text } else { format!("{} [redacted]", &text[..end]) }
 }
 
-/// Mask addresses, preceding display names and curly-quoted subjects or event titles in log
-/// output.
+// OS and library errors sometimes interpolate paths without quoting them.
+// Their last component can contain spaces, so don't guess where a path ends.
+fn path_start(line: &str) -> Option<usize> {
+    line.char_indices().find_map(|(i, c)| {
+        if i != 0 && !line[..i].ends_with(|ch: char| ch.is_whitespace() || "=:([{'\"".contains(ch)) {
+            return None;
+        }
+        let tail = &line[i..];
+        let bytes = tail.as_bytes();
+        let drive = c.is_ascii_alphabetic() && bytes.get(1) == Some(&b':') && matches!(bytes.get(2), Some(b'\\' | b'/'));
+        let root = c == '/' && bytes.get(1).is_some_and(|b| !b.is_ascii_whitespace());
+        (drive || root || tail.starts_with("\\\\") || tail.starts_with("~/") ||
+            tail.starts_with("./") || tail.starts_with("../") ||
+            tail.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("file:/"))).then_some(i)
+    })
+}
+
+/// Mask paths, addresses, preceding display names and quoted message and event titles.
 pub fn redact(line: &str) -> String {
-    let line = diagnostic(line);
+    let mut line = diagnostic(line);
+    if let Some(start) = path_start(&line) {
+        line.truncate(start);
+        line.push_str("[path redacted]");
+    }
     let c: Vec<char> = line.chars().collect();
     let local = |x: char| x.is_alphanumeric() || "._%+-'!#$&*=/^{}|`~?".contains(x);
     let host = |x: char| x.is_alphanumeric() || ".-".contains(x);
@@ -246,6 +266,27 @@ fn record_text(message: String, account: Option<&str>, private: bool, accounts: 
     format!("account {}: {text}", index + 1)
 }
 
+// Keep untrusted names out of the message template. The reference lets a
+// support log correlate operations without exposing the underlying value.
+fn format_record(r: &log::Record, private: bool, accounts: &Mutex<Vec<String>>) -> String {
+    use std::fmt::Write;
+    let fields = r.key_values();
+    let account = fields.get(log::kv::Key::from_str("account")).and_then(|v| v.to_borrowed_str());
+    let mut message = r.args().to_string();
+    for key in ["folder", "path", "source_path", "destination_path", "detail", "imap_error"] {
+        if let Some(value) = fields.get(log::kv::Key::from_str(key)) {
+            if private && key == "imap_error" {
+                let _ = write!(message, " Unreadable IMAP response [reference {}]", request_ref(&value.to_string()));
+            } else if private {
+                let _ = write!(message, " [{key} {}]", request_ref(&value.to_string()));
+            } else {
+                let _ = write!(message, " {key}={value}");
+            }
+        }
+    }
+    record_text(message, account, private, accounts)
+}
+
 fn open(path: &PathBuf) -> std::io::Result<std::fs::File> {
     private_log_file(crate::platform::permissions::private_file().create(true).append(true).open(path)?)
 }
@@ -279,8 +320,7 @@ impl log::Log for FileLog {
         {
             return;
         }
-        let account = r.key_values().get(log::kv::Key::from_str("account")).and_then(|v| v.to_borrowed_str());
-        let text = record_text(r.args().to_string(), account, REDACT.load(Ordering::Relaxed), &self.accounts);
+        let text = format_record(r, REDACT.load(Ordering::Relaxed), &self.accounts);
         let line = format!("{} {:<5} {}: {}\n", jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f"), r.level(), diagnostic(r.target()), text);
         let Ok(mut g) = self.out.lock() else { return };
         if g.1 + line.len() as u64 > MAX {
@@ -477,6 +517,26 @@ mod tests {
         assert_ne!(super::mask_urls(url), super::mask_urls(&format!("{url}2")));
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(super::load_key(dir.path()).unwrap(), super::load_key(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn paths_in_unstructured_errors_are_private() {
+        for path in [
+            "/Users/Alex Smith/Tax Planning/Mail",
+            "/home/Alex Smith/Tax Planning",
+            "file:///Volumes/Alex%20Smith/Tax%20Planning",
+            "~/Alex Smith/Tax Planning",
+            "../Alex Smith/Tax Planning",
+            r"C:\Users\Alex Smith\Tax Planning",
+            r"\\fileserver\Alex Smith\Tax Planning",
+        ] {
+            let err = format!("opening '{path}': permission denied");
+            let text = redact(&err);
+            assert!(text.starts_with("opening") && text.contains("[path redacted]"));
+            assert!(!text.contains("Alex") && !text.contains("Planning"));
+            assert_eq!(super::diagnostic(&err), err);
+        }
+        assert_eq!(redact("headers 23/75, IMAP/SMTP ready"), "headers 23/75, IMAP/SMTP ready");
     }
 
     #[test]

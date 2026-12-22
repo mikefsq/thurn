@@ -85,6 +85,9 @@ impl Store {
     pub fn open_draft(&self, cfg: &Config, paths: &Paths, account: &str, id: i64, raw: &[u8], reviewed_uncertain: bool) -> Result<Draft> {
         let mut d = Draft::edit_as_new(cfg, account, raw, true)?;
         let source = saved_source(account, raw);
+        // Reading the shared-file manifest can fail. Do it before cancelling
+        // delivery, then recheck the exact draft and sender claim under lock.
+        crate::sharing::restore(paths, &mut d, &source)?;
         // Keep staged files until the release commits so a rollback can recover them.
         let released = self.durably(|s| {
             ensure!(
@@ -120,11 +123,12 @@ impl Store {
         })?;
         self.signal(Self::OUTBOX_SIGNAL);
         if let Some(files) = released
-            && files.try_exists()?
+            && let Err(e) = fs::remove_dir_all(files)
+            && e.kind() != std::io::ErrorKind::NotFound
         {
-            fs::remove_dir_all(files)?;
+            // The release has committed. Cleanup must not prevent editing.
+            log::warn!("Could not clean up released outbox files: {e}");
         }
-        crate::sharing::restore(paths, &mut d, &source)?;
         d.replaces = Some(source);
         Ok(d)
     }
@@ -653,6 +657,16 @@ password="unused"
         drop(d);
         fs::remove_file(file)?;
         let id = index(&mut store, folder, &raw);
+        let manifest = fs::read_dir(paths.data_dir.join("shared-drafts"))?
+            .next().unwrap()?.path().join("manifest");
+        let contents = fs::read(&manifest)?;
+        fs::remove_file(&manifest)?;
+        assert!(store.open_draft(&cfg, &paths, "a", id, &raw, false).is_err());
+        assert_eq!(store.scheduled_messages()?, [id]);
+        fs::write(&manifest, b"invalid")?;
+        assert!(store.open_draft(&cfg, &paths, "a", id, &raw, false).is_err());
+        assert_eq!(store.row(id)?.unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
+        fs::write(&manifest, contents)?;
         crate::sharing::Accounts::remove(&paths, &settings.id)?;
         let reports = process_with(&cfg, &cfg.accounts[0], &paths,
             async |_: &Account, _: &Paths, _: &Built| panic!("must not submit without the shared file")

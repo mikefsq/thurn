@@ -3,14 +3,12 @@ use super::*;
 impl Gui {
     /// Wait for this process to exit before starting the replacement sync engines.
     pub(super) fn restart(&self) {
-        self.restart_requested.set(true);
-        self.request_quit();
+        self.begin_exit(background::Exit::Restart);
     }
 
-    pub(super) fn launch_replacement(&self) -> std::io::Result<()> {
+    pub(super) fn launch_replacement(&self, request: Option<thurn_core::store::verify::Request>) -> std::io::Result<()> {
         let exe = std::env::current_exe()?;
         let pid = std::process::id();
-        let request = self.archive_request.take();
         let input = match &request {
             Some(request) => std::process::Stdio::from(request.pipe()?),
             None => std::process::Stdio::null(),

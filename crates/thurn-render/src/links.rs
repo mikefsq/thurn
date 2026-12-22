@@ -44,7 +44,8 @@ fn proofpoint_v3(u: &Url) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+/// Decode URI escapes once, leaving literal plus signs intact.
+pub fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

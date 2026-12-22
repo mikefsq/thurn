@@ -10,39 +10,50 @@ use crate::store::{FLAGGED, SEEN, Store};
 use crate::sync::Remote;
 use anyhow::{Context, Result};
 
-/// Highest inbox row already evaluated by the automatic rules.
+/// Highest inbox row considered. Deferred messages have not run any actions.
 const MARK: &str = "rules_mark";
+const DEFERRED: &str = "rules_deferred";
 
 /// Apply rules to newly arrived inbox messages after sync. Log failures so one rule error cannot
 /// abort sync.
 pub(crate) async fn apply_new<R: Remote>(remote: &mut R, store: &mut Store, paths: &Paths, account: &str) {
-    let mark = store.state(account, MARK).ok().flatten().and_then(|m| m.parse::<i64>().ok());
-    let ids = match store.inbox_ids_after(account, mark.unwrap_or(0)) {
-        Ok(ids) => ids,
-        Err(e) => return log::warn!(account; "rules: {e:#}"),
-    };
-    let Some(&last) = ids.last() else {
-        if mark.is_none() {
-            let _ = store.set_state(account, MARK, Some("0"));
-        }
-        return;
-    };
-    // On first use, establish a baseline so existing inbox mail is unaffected.
-    if mark.is_some() {
-        let cfg = match Config::load(&paths.config_file) {
-            Ok(cfg) => cfg,
-            Err(e) => return log::warn!(account; "rules: {e:#}"),
-        };
-        let rules = rules_for(&cfg, account);
-        for batch in ids.chunks(128) {
-            for line in run(remote, store, &cfg, account, &rules, batch.to_vec()).await {
-                log::info!(account; "rule {line}");
-            }
-        }
-    }
-    if let Err(e) = store.set_state(account, MARK, Some(&last.to_string())) {
+    if let Err(e) = process_inbox(remote, store, paths, account).await {
         log::warn!(account; "rules: {e:#}");
     }
+}
+
+async fn process_inbox<R: Remote>(remote: &mut R, store: &mut Store, paths: &Paths, account: &str) -> Result<()> {
+    let mark = store.state(account, MARK)?.map(|m| m.parse::<i64>()).transpose()?;
+    let new = store.inbox_ids_after(account, mark.unwrap_or(0))?;
+    let last = new.last().copied().or(mark).unwrap_or(0);
+    if mark.is_none() {
+        // Only a genuinely new account should skip its existing mail.
+        return store.set_state(account, MARK, Some(&last.to_string()));
+    }
+    let pending = store.state(account, DEFERRED)?;
+    if pending.is_none() && new.is_empty() { return Ok(()); }
+    let mut ids = match pending {
+        Some(json) => store.pending_inbox_ids(account, &serde_json::from_str::<Vec<i64>>(&json)?)?,
+        None => Vec::new(),
+    };
+    ids.extend(new);
+    let cfg = Config::load(&paths.config_file)?;
+    let rules = rules_for(&cfg, account);
+    let mut retry = vec![];
+    for batch in ids.chunks(128) {
+        let outcome = run(remote, store, &cfg, account, &rules, batch.to_vec()).await;
+        retry.extend(outcome.deferred);
+        for line in outcome.lines {
+            log::info!(account, detail = line; "Mail rule result");
+        }
+    }
+    // Commit both together. A failed download must not hold back later mail
+    // or cause its successful actions to run again on the next sync.
+    let value = (!retry.is_empty()).then(|| serde_json::to_string(&retry)).transpose()?;
+    store.transaction(|s| {
+        s.set_state(account, DEFERRED, value.as_deref())?;
+        s.set_state(account, MARK, Some(&last.to_string()))
+    })
 }
 
 /// The enabled rules for this account's inbox, in order.
@@ -50,26 +61,46 @@ pub fn rules_for(cfg: &Config, account: &str) -> Vec<Rule> {
     cfg.rules.iter().filter(|r| r.enabled() && r.account.as_deref().is_none_or(|a| a == account)).cloned().collect()
 }
 
-/// Return an action summary for each rule that ran.
-async fn run<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account: &str, rules: &[Rule], mut ids: Vec<i64>) -> Vec<String> {
+struct Outcome {
+    lines: Vec<String>,
+    deferred: Vec<i64>,
+}
+
+async fn run<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account: &str, rules: &[Rule], mut ids: Vec<i64>) -> Outcome {
     let mut out = vec![];
+    let mut deferred = vec![];
     if rules.iter().any(|r| crate::search::needs_body(&r.when)) {
-        for id in &ids {
-            if let Err(e) = download(remote, store, *id).await {
-                log::warn!(account; "rules: message {id}: {e:#}");
+        // Exclude incomplete messages from every rule. In particular, a
+        // later move must not bypass an earlier content-dependent stop.
+        let mut ready = Vec::with_capacity(ids.len());
+        for id in ids {
+            match download(remote, store, id).await {
+                Ok(true) => ready.push(id),
+                Ok(false) => {} // Message was replaced while fetching it.
+                Err(e) => {
+                    log::warn!(account; "rules: message {id}: {e:#}");
+                    out.push(format!("Message {id} skipped: could not download its contents"));
+                    deferred.push(id);
+                }
             }
         }
+        ids = ready;
     }
+    let mut attempted = std::collections::HashSet::new();
     for rule in rules {
         let hits = match store.matching(&rule.when, &ids) {
             Ok(h) => h,
             Err(e) => {
                 out.push(format!("{}: {e:#}", rule.name));
-                continue;
+                // A failed match cannot establish that a stop rule missed.
+                // Only retry messages that have not had any actions applied.
+                deferred.extend(ids.iter().filter(|id| !attempted.contains(*id)).copied());
+                break;
             }
         };
         let mut finished = std::collections::HashSet::new();
         for id in hits {
+            attempted.insert(id);
             let subject = store.row(id).ok().flatten().map(|r| r.subject).unwrap_or_default();
             match act(remote, store, cfg, account, rule, id).await {
                 Ok(gone) => {
@@ -78,28 +109,33 @@ async fn run<R: Remote>(remote: &mut R, store: &mut Store, cfg: &Config, account
                         finished.insert(id);
                     }
                 }
-                Err(e) => out.push(format!("{}: “{subject}”: {e:#}", rule.name)),
+                Err(e) => {
+                    // A remote action may already have taken effect. Do not
+                    // repeat it or let another rule move this message.
+                    finished.insert(id);
+                    out.push(format!("{}: “{subject}”: {e:#}", rule.name));
+                }
             }
         }
         if !finished.is_empty() { ids.retain(|id| !finished.contains(id)); }
         if ids.is_empty() { break; }
     }
-    out
+    Outcome { lines: out, deferred }
 }
 
 /// Fetch the complete message when rules need missing content.
-pub(crate) async fn download<R: Remote>(remote: &mut R, store: &mut Store, id: i64) -> Result<()> {
+pub(crate) async fn download<R: Remote>(remote: &mut R, store: &mut Store, id: i64) -> Result<bool> {
     if store.load_body(id)?.is_some() && !store.is_partial(id)? {
-        return Ok(());
+        return Ok(true);
     }
     let t = store.capture(id, R::KIND)?.context("the message is gone")?;
     let raw = remote.fetch_message(&t).await?;
     if !store.store_body_for(&t, &raw, false)? {
         log::debug!("rules: skipped stale download for {id}");
-        return Ok(());
+        return Ok(false);
     }
     store.flush()?;
-    Ok(())
+    Ok(true)
 }
 
 /// Report whether the actions moved the message out of the inbox.
@@ -186,7 +222,7 @@ async fn run_filtered(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>
         ($connection:expr) => {{
             let mut remote = $connection;
             for batch in ids.chunks(128) {
-                emit(run(&mut remote, &mut store, cfg, &acct.name, rules, batch.to_vec()).await)?;
+                emit(run(&mut remote, &mut store, cfg, &acct.name, rules, batch.to_vec()).await.lines)?;
             }
         }}
     }
@@ -205,6 +241,77 @@ async fn run_filtered(cfg: &Config, acct: &Account, paths: &Paths, ids: Vec<i64>
 pub fn try_rule(store: &Store, account: &str, when: &str) -> Result<usize> {
     let ids = store.inbox_ids_after(account, 0)?;
     Ok(store.matching(when, &ids)?.len())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn deferred_mail_retries_after_restart_without_replaying_other_rules() -> Result<()> {
+    use crate::sync::maildir_tests::{Server, fixture};
+    let (_dir, ctx, mut db, inbox, archive, _) = fixture();
+    let mut server = Server::default();
+    std::fs::write(&ctx.paths.config_file, r#"
+        [[account]]
+        name = "a"
+        [[account.identity]]
+        address = "me@example.org"
+        [account.imap]
+        host = "unused.invalid"
+        user = "me"
+        [account.auth]
+        method = "password"
+        password = "unused"
+        [[rule]]
+        name = "stop"
+        when = "body:urgent"
+        flag = true
+        stop = true
+        [[rule]]
+        name = "fallback"
+        when = "subject:notice"
+        mark_read = true
+    "#)?;
+    process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+    let raw = b"Subject: notice\r\n\r\nurgent\r\n";
+    for uid in 1..=4 {
+        db.insert_headers(inbox, &[crate::store::parse_header(uid, raw, None, raw.len() as u32, 0)])?;
+        if uid == 1 || uid == 3 { db.store_body(inbox, uid, raw)?; }
+    }
+    let ids = db.inbox_ids_after("a", 0)?;
+    process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+    assert_eq!(db.row(ids[1])?.unwrap().flags, 0);
+    assert_eq!(db.row(ids[2])?.unwrap().flags, FLAGGED);
+    db.set_flag(ids[2], FLAGGED, false)?;
+    db.relocate(ids[3], archive)?;
+    drop(db);
+    let mut db = Store::open(&ctx.paths)?;
+    server.message = raw.to_vec();
+    process_inbox(&mut server, &mut db, &ctx.paths, "a").await?;
+    assert_eq!(db.row(ids[1])?.unwrap().flags, FLAGGED);
+    assert_eq!(db.row(ids[2])?.unwrap().flags, 0);
+    assert!(db.state("a", DEFERRED)?.is_none());
+    assert_eq!(db.state("a", MARK)?, Some(ids[3].to_string()));
+    db.set_state("a", MARK, Some("broken"))?;
+    assert!(process_inbox(&mut server, &mut db, &ctx.paths, "a").await.is_err());
+    assert_eq!(db.state("a", MARK)?.as_deref(), Some("broken"));
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_stop_action_cannot_trigger_a_fallback_rule() -> Result<()> {
+    use crate::sync::maildir_tests::{Server, fixture};
+    let (_dir, ctx, mut db, inbox, _, _) = fixture();
+    let mut cfg: Config = toml::from_str("")?;
+    cfg.accounts.push(ctx.acct);
+    let stop: Rule = toml::from_str("name='stop'\nwhen='subject:test'\nmove='missing'\nstop=true")?;
+    let fallback: Rule = toml::from_str("name='fallback'\nwhen='subject:test'\nmark_read=true")?;
+    db.insert_headers(inbox, &[crate::store::parse_header(1, b"Subject: test\r\n\r\n", None, 20, 0)])?;
+    let id = db.max_message_id()?;
+    let outcome = run(&mut Server::default(), &mut db, &cfg, "a", &[stop, fallback], vec![id]).await;
+    assert!(outcome.lines[0].contains("no folder"));
+    assert!(outcome.deferred.is_empty());
+    assert_eq!(db.row(id)?.unwrap().flags, 0);
+    Ok(())
 }
 
 #[cfg(test)]

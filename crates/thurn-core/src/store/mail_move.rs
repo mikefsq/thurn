@@ -66,7 +66,8 @@ fn retire_tree(from: &Path, to: &Path) -> Result<usize> {
         } else if same_file(&src, &dst)? || carry_over(&src, &dst)? {
             std::fs::remove_file(&src)?;
         } else {
-            log::warn!("{}: differs from {} or is already there under another name; left in place", src.display(), dst.display());
+            log::warn!(source_path:% = src.display(), destination_path:% = dst.display();
+                "Mail file differs from the destination or already exists under another name. Left in place.");
             left += 1;
         }
     }
@@ -108,7 +109,8 @@ fn carry_over(src: &Path, dst: &Path) -> Result<bool> {
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(dst)?;
     filesystem::sync_dir(dir)?;
-    log::info!("{}: arrived after the copy; carried over to {}", src.display(), dst.display());
+    log::info!(source_path:% = src.display(), destination_path:% = dst.display();
+        "Mail file arrived after the copy and was carried over");
     Ok(true)
 }
 
@@ -225,7 +227,8 @@ impl Store {
                 if !absent_or_empty(&to)? {
                     anyhow::bail!("{account}: can't move its mail to {}: there's already a folder with mail there", to.display());
                 }
-                log::info!(account = account.as_str(); "moving its mail from {} to {}", from.display(), to.display());
+                log::info!(account = account.as_str(), source_path:% = from.display(), destination_path:% = to.display();
+                    "Moving account mail");
                 eprintln!("thurn: moving {}'s mail to {} …", crate::terminal_text(&account, false), crate::terminal_text(&now.to_string_lossy(), false));
                 if !rename_tree(&from, &to).with_context(|| format!("{account}: moving its mail to {}", now.display()))? {
                     // Record the cross-device copy before writing so recovery can finish updating
@@ -305,9 +308,8 @@ impl Store {
             }
             if left > 0 {
                 log::warn!(
-                    "{account}: its mail is now at {}. {left} file(s) in the old folder {} differ from the copy and were left there: check them, then delete that folder",
-                    m.to.display(),
-                    m.from.display()
+                    account, source_path:% = m.from.display(), destination_path:% = m.to.display();
+                    "Mail moved. {left} file(s) differed from the copy and were left in the old folder for review."
                 );
                 eprintln!("thurn: {left} file(s) left in {}; see the log", crate::terminal_text(&m.from.to_string_lossy(), false));
             }
