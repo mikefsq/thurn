@@ -150,17 +150,15 @@ async fn lost_submission_response_never_replays_the_upload_or_send() -> Result<(
     Ok(())
 }
 
-#[test]
-fn jmap_upload_uses_progress_deadlines() -> Result<()> {
-    crate::sync::loopback_test(async {
-        let port = fake_jmap(|method, _| panic!("unexpected {method}")).await;
-        let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
-        crate::sync::transfer::tests::check_upload(async |url, bytes| {
-            client.mock_transfer("uploadUrl", &url, 1);
-            assert_eq!(client.upload(bytes).await?.take_blob_id(), "blob");
-            Ok(())
-        }).await
-    })
+#[tokio::test]
+async fn jmap_upload_uses_progress_deadlines() -> Result<()> {
+    let port = fake_jmap(|method, _| panic!("unexpected {method}")).await;
+    let client = session_with_credentials(&account(port), Credentials::bearer("test")).await?;
+    crate::sync::transfer::tests::check_upload(async |url, bytes| {
+        client.mock_transfer("uploadUrl", &url, 1);
+        assert_eq!(client.upload(bytes).await?.take_blob_id(), "blob");
+        Ok(())
+    }).await
 }
 
 #[tokio::test]

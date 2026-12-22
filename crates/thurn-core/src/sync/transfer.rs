@@ -48,6 +48,8 @@ pub(crate) async fn send_stream(
     tokio::pin!(send);
     loop {
         let (at, done) = *progress.borrow_and_update();
+        #[cfg(test)]
+        let _ = tests::LAST_PROGRESS.try_with(|last| last.set(at));
         let deadline = at + if done { wait } else { stall };
         tokio::select! {
             biased;
@@ -89,12 +91,19 @@ pub(crate) mod tests {
         time::sleep,
     };
 
+    // TCP can keep accepting buffered writes after the peer stops reading.
+    // Measure the timeout from the client's last progress, not the peer's.
+    tokio::task_local! {
+        pub(super) static LAST_PROGRESS: std::cell::Cell<Instant>;
+    }
+
     /// Drive the provider's actual upload request, including its choice of deadline.
     pub(crate) async fn check_upload(send: impl AsyncFn(String, Vec<u8>) -> Result<()>) -> Result<()> {
         for mode in ["blocked", "silent", "slow"] {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let url = format!("http://{}/v1.0/me/mailFolders/sent/messages", listener.local_addr()?);
             let size = if mode == "silent" { 65536 } else { 32 << 20 };
+            let start = Instant::now();
             let server = async {
                 let mut input = BufReader::new(listener.accept().await?.0);
                 let mut line = String::new();
@@ -104,7 +113,11 @@ pub(crate) mod tests {
                     input.read_exact(&mut buf).await?;
                     if mode == "blocked" { break; }
                     if mode == "slow" && i % 16 == 0 {
+                        // Advance only after progress. Leaving the clock paused
+                        // during real TCP reads can jump straight to a stall.
+                        tokio::time::pause();
                         tokio::time::advance(Duration::from_secs(6)).await;
+                        tokio::time::resume();
                     }
                 }
                 if mode == "slow" {
@@ -112,17 +125,21 @@ pub(crate) mod tests {
                     let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     input.get_mut().write_all(reply.as_bytes()).await?;
                 } else {
+                    // Only now is the peer intentionally silent.
+                    tokio::time::pause();
                     sleep(RESPONSE_WAIT * 2).await;
+                    tokio::time::resume();
                 }
                 anyhow::Ok(())
             };
-            let start = Instant::now();
-            let (result, served) = tokio::join!(async {
+            let client = LAST_PROGRESS.scope(std::cell::Cell::new(start), async {
                 let result = send(url, vec![b'a'; size]).await;
-                (result, start.elapsed())
-            }, server);
-            served?;
-            let (sent, elapsed) = result;
+                (result, start.elapsed(), LAST_PROGRESS.with(|last| last.get().elapsed()))
+            });
+            let ((sent, elapsed, idle), served) = tokio::join!(client, server);
+            served.map_err(|err| {
+                anyhow::anyhow!("{mode} upload server: {err:#}, client: {sent:?} after {elapsed:?}")
+            })?;
             if mode == "slow" {
                 sent?;
                 assert!(elapsed > RESPONSE_WAIT);
@@ -133,7 +150,7 @@ pub(crate) mod tests {
                     ("Upload response timed out", RESPONSE_WAIT)
                 };
                 assert_eq!(sent.unwrap_err().root_cause().to_string(), reason);
-                assert_eq!(elapsed.as_secs(), limit.as_secs());
+                assert_eq!(idle.as_secs(), limit.as_secs(), "{mode}: {elapsed:?} elapsed, {idle:?} idle");
             }
         }
         Ok(())

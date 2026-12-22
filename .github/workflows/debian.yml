@@ -60,6 +60,9 @@ jobs:
           docker buildx build --build-arg RUNNER_UID="$(id -u)" \
             --output "type=local,dest=$RUNNER_TEMP/thurn-desktop" \
             -f packaging/Dockerfile.gtk packaging
+          # The exported filesystem has no container runtime to supply /etc/hosts.
+          printf '%s\n' '127.0.0.1 localhost' '::1 localhost ip6-localhost ip6-loopback' \
+            > "$RUNNER_TEMP/thurn-desktop/etc/hosts"
       - name: Prepare the runner's Bubblewrap profile for Blitz
         run: |
           # Ubuntu 24.04 can deny the UID mapping needed by the reader sandbox.
@@ -77,6 +80,8 @@ jobs:
             echo "$PRETTY_NAME, GTK $(pkg-config --modversion gtk4)"
             test "$ID:$VERSION_ID" = debian:13
             test "$(id -un)" = tester
+            # The Microsoft callback needs IPv4 even on a loopback-only network.
+            getent --no-addrconfig ahostsv4 localhost | grep -wF 127.0.0.1
             bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev /usr/bin/true
           '
       - name: Identify the Debian desktop toolchain
