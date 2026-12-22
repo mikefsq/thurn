@@ -47,8 +47,9 @@ def suite(label, home, port, msgid):
     # Allow a full flag check to pick up the other client’s edit.
     p = subprocess.Popen([THURN, "sync"], env=profile_env(home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     import time
-    for _ in range(30):
-        time.sleep(1)
+    end = time.time() + lib.scaled(60)
+    while time.time() < end:
+        time.sleep(0.5)
         code, out = run(home, "tag", msgid, "-Personal")
         if "$label1" in out:
             break

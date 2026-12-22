@@ -68,31 +68,40 @@ check("#1234" in thurn("search", "unique-token-1234"), "search works after rebui
 
 print("5. live: EventSource push and the Maildir watcher")
 env = profile_env(HOME)
-proc = subprocess.Popen([THURN, "sync"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(3)
-m.append("INBOX", None, imaplib.Time2Internaldate(time.time()),
-         b"From: Push <p@example.org>\r\nTo: test@example.com\r\nSubject: pushed-jmap\r\nMessage-ID: <push-jmap@example.org>\r\n\r\nhi\r\n")
-t, got = time.time(), None
-while time.time() - t < 10 and not got:
-    time.sleep(0.2)
-    got = find(MAIL, "INBOX", "push-jmap@example.org")
-check(got is not None, f"new server mail arrived via push in {time.time() - t:.1f}s")
+proc = lib.sync_daemon(THURN, env)
+
+
+def pushed(msgid, secs):
+    m.append("INBOX", None, imaplib.Time2Internaldate(time.time()),
+             f"From: Push <p@example.org>\r\nTo: test@example.com\r\nSubject: pushed-jmap\r\nMessage-ID: <{msgid}>\r\n\r\nhi\r\n".encode())
+    t = time.time()
+    while time.time() - t < lib.scaled(secs):
+        time.sleep(0.2)
+        if find(MAIL, "INBOX", msgid):
+            return True
+
+
+# Push stream connects beside first check, with no signal. Probe until one arrives (poll is 1m).
+probe = 0
+while not pushed(f"push-probe-{probe}-{time.time()}@example.org", 3) and probe < 10:
+    probe += 1
+t = time.time()
+got = pushed("push-jmap@example.org", 10)
+check(got, f"new server mail arrived via push in {time.time() - t:.1f}s")
 p = find(MAIL, "INBOX", "m1961@example.com")
 add_flag(p, "F")
-ok = False
-for _ in range(40):
+t, ok = time.time(), False
+while not ok and time.time() - t < lib.scaled(8):
     time.sleep(0.2)
-    if "\\Flagged" in (server_flags(m, "INBOX", "m1961@example.com") or ""):
-        ok = True
-        break
+    ok = "\\Flagged" in (server_flags(m, "INBOX", "m1961@example.com") or "")
 proc.terminate()
-check(ok, "local rename reached the server within 8s")
+check(ok, f"local rename reached the server in {time.time() - t:.1f}s")
 
 print("6. send via JMAP submission")
 mailpit("/messages", "DELETE")
 out = thurn("reply", m1, answer="y\n", body="Thanks via JMAP.\n", to="carol@example.org", bcc="secret@example.org")
 check("sent to 2 recipients" in out, f"reply sent ({out.strip().splitlines()[-2] if out.strip() else out!r})")
-deadline = time.monotonic() + 15
+deadline = time.monotonic() + lib.scaled(15)
 msgs = mailpit("/messages")["messages"]
 while not msgs and time.monotonic() < deadline:
     time.sleep(0.25)

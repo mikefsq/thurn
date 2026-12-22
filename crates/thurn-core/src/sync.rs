@@ -653,13 +653,14 @@ impl RemoteIndex {
     }
 }
 
-/// Paused Tokio time can jump straight to a timeout before macOS delivers
+/// Paused Tokio time can jump straight to a timeout before the kernel delivers
 /// pending loopback events. Give the kernel a turn before each idle poll.
+/// shortcut: heuristic for async fake servers, use a blocking peer (spawn_blocking
+/// stops auto-advance) where the test can.
 #[cfg(test)]
 pub(crate) fn loopback_test(test: impl Future<Output = Result<()>>) -> Result<()> {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     runtime.enable_all().start_paused(true);
-    #[cfg(target_os = "macos")]
     runtime.on_thread_park(|| std::thread::sleep(Duration::from_millis(5)));
     runtime.build()?.block_on(test)
 }

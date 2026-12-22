@@ -1,8 +1,8 @@
 .DEFAULT_GOAL := build
 .PHONY: build help release clean docs clippy outdated update security sbom test e2e app dmg notarize
 
-build: ## Build the workspace with the incremental dev-fast profile (default)
-	cargo build --locked --workspace --profile dev-fast
+build: ## Build the workspace with the incremental dev profile (default)
+	cargo build --locked --workspace
 
 help: ## List targets and test groups
 	@awk -F ': ## ' '/^[a-z]+: ## / { printf "  %-12s %s\n", $$1, $$2 }' Makefile

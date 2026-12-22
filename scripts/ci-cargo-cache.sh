@@ -13,7 +13,6 @@ if [[ $1 == id ]]; then
         cargo -V
         case "$2" in
             (debian) cargo deb --version; dpkg-query -W ;;
-            (e2e) dpkg-query -W; sha256sum packaging/Dockerfile.e2e ;;
             (ci) dpkg-query -W libgtk-4-dev libglib2.0-dev libgpgme-dev libical-dev clang mold ;;
             (macos|windows)
                 pkg-config --atleast-version=4.12 gtk4

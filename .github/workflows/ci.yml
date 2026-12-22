@@ -35,10 +35,8 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/target/ci-cargo
       CARGO_TARGET_DIR: target/ci
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: '1'
-      THURN_KEYRING: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,7 +66,8 @@ jobs:
         uses: ./.github/actions/cargo-deps-cache
         with:
           mode: restore
-          prefix: deps-v1-ci-ubuntu-24.04-${{ matrix.compiler }}
+          # Linux test jobs in ci.yml, e2e.yml and debian.yml share the pin snapshot.
+          prefix: deps-v3-ubuntu-24.04-${{ runner.arch }}-${{ matrix.compiler }}
           toolchain-hash: ${{ steps.toolchain.outputs.hash }}
 
       - name: Check the minimum Rust release
@@ -77,13 +76,13 @@ jobs:
 
       - name: Workspace tests
         if: matrix.compiler == 'pin'
-        run: cargo test --locked --workspace --no-fail-fast
+        run: make test TESTS=workspace
 
       - name: Clippy
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.compiler == 'pin'
         run: |
           rustup component add clippy --toolchain "$RUSTUP_TOOLCHAIN"
-          cargo clippy --locked --workspace --all-targets -- -D warnings
+          make clippy
 
       - name: Save compiled dependencies
         if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'

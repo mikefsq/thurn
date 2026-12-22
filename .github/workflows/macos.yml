@@ -118,21 +118,20 @@ jobs:
           mode: save
           primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
+      # Same entry points as local make test.
       - name: Test the workspace
-        run: cargo test --locked --workspace --no-fail-fast
+        run: make test TESTS=workspace
 
       - name: Test calendar behavior in three time zones
-        run: sh scripts/test-calendar-zones.sh
+        run: make test TESTS=calendar
 
       - name: Test OpenPGP, S/MIME and compressed message limits
         timeout-minutes: 5
-        run: sh scripts/test-crypto.sh
+        run: make test TESTS=crypto
 
       - name: Test native Keychain storage, updates and deletion
         timeout-minutes: 3
-        env:
-          THURN_KEYRING: '1'
-        run: cargo test --locked --workspace --test macos_keychain -- --ignored
+        run: make test TESTS=keyring
 
       - name: Build a self-contained app and disk image
         env:
@@ -146,20 +145,8 @@ jobs:
           packaging/macos/dmg.sh build "$RUNNER_TEMP/thurn" Thurn-macos-arm64.dmg
 
       - name: Test Blitz, GTK, Dock actions and background lifetime
-        timeout-minutes: 10
-        run: |
-          export THURN_TEST_BLITZ_BIN="$PWD/$CARGO_TARGET_DIR/release/thurn"
-          export THURN_HOME="$(mktemp -d "$RUNNER_TEMP/blitz.XXXXXXXX")"
-          export GSK_RENDERER=cairo
-          cargo test --locked --workspace --bin thurn blitz::tests::offline_worker -- --ignored --exact
-          # AppKit must own the main thread. Use a new process and profile for each case.
-          test -s scripts/gtk-smoke.txt
-          cases=(blitz::tests::live_reader_switch tray::macos::dock_actions_and_background_lifetime)
-          while read -r name; do cases+=("$name"); done < scripts/gtk-smoke.txt
-          for case in "${cases[@]}"; do
-            THURN_HOME="$(mktemp -d "$RUNNER_TEMP/gtk.XXXXXXXX")" \
-              cargo test --locked --workspace --features thurn-gui/macos-gui --test macos-gui -- --ignored "$case"
-          done
+        timeout-minutes: 15
+        run: make test TESTS=blitz,gtk
 
       - name: Test the DMG without Homebrew and verify sandboxed HTML rendering
         timeout-minutes: 5

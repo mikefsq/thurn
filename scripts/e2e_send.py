@@ -3,11 +3,11 @@ fake_editor.py as the draft editor.
 
 Usage: scripts/testserver.sh seed 2000 && python3 -I -u scripts/e2e_send.py
 """
-import imaplib, os, subprocess, sys, time
+import imaplib, os, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import Checks, compose, imap, mailpit, search, profile_env
+from e2e_lib import Checks, compose, imap, mailpit, scaled, search, profile_env
 from test_paths import CACHE, CLI as THURN
 
 HOME = os.path.join(CACHE, "home")
@@ -35,7 +35,7 @@ print("0a. draft recovery")
 tmp = Path(HOME, "data", "tmp")
 drafts = set(tmp.glob("draft-*"))
 failed = subprocess.run(
-    [THURN, "compose"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+    [THURN, "compose"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=scaled(60),
     env=profile_env(HOME, VISUAL="""sh -c 'echo recovery >> "$1"; exit 3' sh"""),
 )
 saved = set(tmp.glob("draft-*")) - drafts
@@ -137,15 +137,19 @@ c.append('"Drafts"', "(\\Draft \\Seen)", imaplib.Time2Internaldate(time.time()),
 sync()
 env = profile_env(HOME)
 workers = [subprocess.Popen([THURN, "sync"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(2)]
-sent = None
+sent, end = None, time.time() + scaled(120)
 try:
-    for _ in range(120):
-        time.sleep(1)
+    while sent is None and time.time() < end:
+        time.sleep(0.5)
         m, raw = last_sent()
         if m["Subject"] == "due-e2e":
             sent = raw
-            break
-    time.sleep(3)
+    # Claim is atomic. Once no due row is open, the other worker has nothing left to send.
+    with sqlite3.connect(f"file:{HOME}/data/thurn.db?mode=ro", uri=True) as db:
+        while time.time() < end and db.execute(
+                "SELECT count(*) FROM outbox WHERE state IN ('scheduled','claimed','accepted') AND send_at <= ?",
+                (int(time.time()),)).fetchone()[0]:
+            time.sleep(0.2)
 finally:
     for worker in workers:
         worker.terminate()

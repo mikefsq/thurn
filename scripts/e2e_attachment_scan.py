@@ -14,7 +14,7 @@ import time
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import profile_env
+from e2e_lib import profile_env, scaled
 from test_paths import CLI
 
 
@@ -291,7 +291,7 @@ done
                     if before_answer:
                         before_answer()
                     os.write(master, answer + b"\n")
-                    return child.wait(timeout=5)
+                    return child.wait(timeout=scaled(15))
                 finally:
                     if child.poll() is None:
                         child.kill()
@@ -371,7 +371,7 @@ while IFS= read -r file; do echo "$file: OK"; done
                     assert reader.read(len(payload)) == payload
                     assert reader.read(4) == bytes(4)
                     conn.sendall(reply)
-            assert worker.wait(timeout=5) != 0
+            assert worker.wait(timeout=scaled(15)) != 0
             assert b"could not finish scanning 2 message" in worker.stderr.read()
     assert cached() is None and not calls.read_text()
     assert db.execute("SELECT signature FROM malware_scans WHERE digest=(SELECT sha256 FROM messages WHERE id=2501)").fetchone() is None

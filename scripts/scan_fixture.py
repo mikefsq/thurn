@@ -1,5 +1,6 @@
 """Run attachment checks with a local scanner fixture, independent of host filters."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,9 +9,11 @@ import tempfile
 def install_scanner(directory):
     tools = Path(directory)
     scanner = tools / "clamscan"
-    scanner.write_text("""#!/bin/sh
+    # PATH hold only this fixture, so grep need full path. macOS has no /bin/grep.
+    grep = shutil.which("grep")
+    scanner.write_text(f"""#!/bin/sh
 while IFS= read -r file; do
-    if /bin/grep -q 'EICAR-TEST' "$file"; then
+    if {grep} -q 'EICAR-TEST' "$file"; then
         printf '%s: Test-Signature FOUND\\n' "$file"
     else
         printf '%s: OK\\n' "$file"

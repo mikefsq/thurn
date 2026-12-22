@@ -47,7 +47,7 @@ jobs:
           msystem: UCRT64
           path-type: minimal
           update: true
-          install: git mingw-w64-ucrt-x86_64-jq mingw-w64-ucrt-x86_64-gnupg ${{ env.UCRT64_BUILD_PACKAGES }}
+          install: git make mingw-w64-ucrt-x86_64-gnupg ${{ env.UCRT64_BUILD_PACKAGES }}
       - name: Identify the UCRT64 toolchain
         id: toolchain
         shell: msys2 {0}
@@ -101,7 +101,28 @@ jobs:
           mode: save
           primary-key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-      - name: Build and test in a disposable Windows profile
+      # Same entry points as local make test.
+      - name: Test the workspace and Windows filter processes
+        shell: msys2 {0}
+        run: make test TESTS=workspace
+
+      - name: Test calendar behavior in three time zones
+        shell: msys2 {0}
+        run: make test TESTS=calendar
+
+      - name: Test OpenPGP, S/MIME and compressed message limits
+        shell: msys2 {0}
+        run: make test TESTS=crypto
+
+      - name: Test Windows Credential Manager storage
+        shell: msys2 {0}
+        run: make test TESTS=keyring
+
+      - name: Test Blitz and GTK smoke cases
+        shell: msys2 {0}
+        run: make test TESTS=blitz,gtk
+
+      - name: Build and smoke-test release binaries in a disposable Windows profile
         env:
           THURN_GOOGLE_CLIENT_ID: ${{ secrets.THURN_GOOGLE_CLIENT_ID }}
           THURN_GOOGLE_CLIENT_SECRET: ${{ secrets.THURN_GOOGLE_CLIENT_SECRET }}

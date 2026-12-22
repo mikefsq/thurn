@@ -115,7 +115,7 @@ cp "$1" "$1~"
 print("== edit here (in $EDITOR), conflict")
 ed = os.path.join(home, "ed.sh")
 with open(ed, "w") as f:
-    f.write("#!/bin/sh\nsed -i 's/^FN:Ann Lee/FN:Ann B. Lee/' \"$1\"\n")
+    f.write("#!/bin/sh\nperl -pi -e 's/^FN:Ann Lee/FN:Ann B. Lee/' \"$1\"\n")
 os.chmod(ed, 0o755)
 code, out = run(home, "contacts", "edit", "ann@dav.example", editor=ed)
 check(code == 0 and "saved Ann B. Lee" in out, f"edit → {out!r}")
@@ -133,7 +133,7 @@ check(ann_href is not None, f"server has the edited card at {ann_href}")
 _, ann = dav("GET", ann_href)
 dav("PUT", ann_href, ann.replace("FN:Ann B. Lee", "FN:Ann From Phone"), {"Content-Type": "text/vcard"})
 with open(os.path.join(home, "ed2.sh"), "w") as f:
-    f.write("#!/bin/sh\nsed -i 's/^FN:.*/FN:Ann Overwrite/' \"$1\"\n")
+    f.write("#!/bin/sh\nperl -pi -e 's/^FN:.*/FN:Ann Overwrite/' \"$1\"\n")
 os.chmod(os.path.join(home, "ed2.sh"), 0o755)
 code, out = run(home, "contacts", "edit", "ann@dav.example", editor=os.path.join(home, "ed2.sh"))
 check(code != 0 and "changed elsewhere" in out, f"stale edit refused → {out!r}")

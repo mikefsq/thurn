@@ -34,12 +34,17 @@ if [[ $selection != all ]]; then
 fi
 selected() { [[ $selection == all || ,$selection, == *",$1,"* ]]; }
 
+# Same parallel load on CI runners and local hosts: one test thread per online CPU.
+RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)}
+export RUST_TEST_THREADS
+
 if [[ $1 == e2e ]]; then
     # Start the services only after compiling both binaries. Reuse them across groups.
     assignments=$(python3 -I scripts/fixture.py env --profile dev)
     eval "$assignments"
-    export THURN_TEST_CLI THURN_FIXTURE_CLI
-    if [[ $selection == all ]]; then exec scripts/testserver.sh run; fi
+    export THURN_TEST_CLI THURN_FIXTURE_CLI THURN_TEST_GRAPH_STALL=1
+    # Full run checks fixture isolation and builds every test target before services start.
+    if [[ $selection == all ]]; then scripts/e2e.sh prepare; fi
     set --
     for name in $integration; do
         if selected "$name"; then set -- "$@" "$name"; fi
@@ -57,7 +62,8 @@ native_path() {
     esac
 }
 export THURN_KEYRING=0 GSK_RENDERER=cairo
-export THURN_HOME="$(native_path "$work/profile")"
+# Space and non-ASCII name catch path quoting bugs.
+export THURN_HOME="$(native_path "$work/Thurn Résumé")"
 workspace_test() { cargo test --locked --workspace "$@"; }
 
 # Take the executable path from Cargo, including custom target directories.
@@ -83,11 +89,19 @@ gui_case() {
     if [[ $os == Darwin && $name != blitz::tests::offline_worker ]]; then
         workspace_test --features thurn-gui/macos-gui --test macos-gui -- --ignored "$name"
     else
-        workspace_test --bin thurn "$name" -- --ignored --exact
+        # A renamed case would otherwise pass with zero matches.
+        workspace_test --bin thurn "$name" -- --ignored --exact | tee "$work/case.log"
+        grep -q 'test result: ok. 1 passed' "$work/case.log"
     fi
 }
 
-if selected workspace; then workspace_test --no-fail-fast; fi
+if selected workspace; then
+    workspace_test --no-fail-fast
+    if [[ $os == MINGW* || $os == MSYS* ]]; then
+        rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$work/filter.exe"
+        THURN_TEST_FILTER=$(native_path "$work/filter.exe") workspace_test --lib windows_filter_processes -- --ignored
+    fi
+fi
 if selected calendar; then sh scripts/test-calendar-zones.sh; fi
 if selected crypto; then bash scripts/test-crypto.sh; fi
 if selected maildir || { selected keyring && [[ $os == Linux ]]; }; then
@@ -115,12 +129,13 @@ if selected blitz; then
 fi
 if selected gtk; then
     if [[ $os == Linux ]]; then
-        sh scripts/test-gui.sh --gtk-tests
+        # CI arm64 runner set THURN_GTK_SUITE=--gtk-smoke.
+        sh scripts/test-gui.sh "${THURN_GTK_SUITE:---gtk-tests}"
     else
         while read -r name; do gui_case "$name" </dev/null; done < scripts/gtk-smoke.txt
         if [[ $os == Darwin ]]; then gui_case tray::macos::dock_actions_and_background_lifetime; fi
     fi
 fi
 if selected graph; then
-    cargo test --locked -p thurn-core --features graph-fixture --target-dir target/fixture
+    cargo test --locked -p thurn-core --features graph-fixture
 fi

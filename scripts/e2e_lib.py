@@ -11,7 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 import urllib.error
 import urllib.request
 
@@ -23,6 +23,14 @@ SMTP = 31025
 MAILPIT = f"http://{HOST}:31080/api/v1"
 DAV = f"http://{HOST}:31232"
 JMAP_URL = f"http://{HOST}:31880"
+# Stretch failure bounds on slow runners. Sleeps that always elapse stay unscaled.
+SCALE = float(os.environ.get("THURN_TEST_TIMEOUT_SCALE", "1"))
+
+
+def scaled(seconds):
+    return seconds * SCALE
+
+
 _editor = [sys.executable, "-I", str(Path(__file__).with_name("fake_editor.py").resolve())]
 FAKE_EDITOR = subprocess.list2cmdline(_editor) if os.name == "nt" else shlex.join(_editor)
 
@@ -58,10 +66,26 @@ def run(home, *args, timeout=120, env=None, strip=True, stdin=None, editor=None,
     if editor:
         settings["EDITOR"] = editor
         settings.pop("VISUAL", None)
-    p = subprocess.run([cli, *args], env=settings, capture_output=True, text=True, timeout=timeout,
+    p = subprocess.run([cli, *args], env=settings, capture_output=True, text=True, timeout=scaled(timeout),
                        umask=umask, input=stdin, stdin=subprocess.DEVNULL if stdin is None else None)
     output = p.stdout + p.stderr
     return p.returncode, output.strip() if strip else output
+
+
+def sync_daemon(cli, env, timeout=60):
+    """Start `sync` and return once its first check has finished."""
+    proc = subprocess.Popen([cli, "sync"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    ready = Event()
+
+    def drain():  # Keep reading so status lines never fill the pipe.
+        for line in proc.stdout:
+            if "up to date" in line:
+                ready.set()
+    Thread(target=drain, daemon=True).start()
+    if not ready.wait(scaled(timeout)):
+        proc.terminate()
+        raise TimeoutError(f"sync not up to date after {scaled(timeout)}s (exit={proc.poll()})")
+    return proc
 
 
 def compose(home, *args, answer="y\n", timeout=60, env=None, cli=None, **edits):
@@ -87,7 +111,7 @@ def seed_dovecot(user, count, attachment_kb):
 
 
 def imap(port=DOVECOT_IMAP, user="test"):
-    conn = imaplib.IMAP4(HOST, port, timeout=30)
+    conn = imaplib.IMAP4(HOST, port, timeout=scaled(30))
     conn.login(user, "pass")
     return conn
 
@@ -145,7 +169,7 @@ def add_flag(path, letter):
 
 def mailpit(path, method="GET", *, raw=False, timeout=10):
     request = urllib.request.Request(MAILPIT + path, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.urlopen(request, timeout=scaled(timeout)) as response:
         data = response.read()
     if data[:1] in (b"{", b"["):
         return json.loads(data)

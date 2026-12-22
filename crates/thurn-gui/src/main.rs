@@ -379,6 +379,8 @@ struct Gui {
     undo: gtk::Box,
     pending_exit: RefCell<Option<background::Exit>>,
     pending_flags: Cell<usize>,
+    /// Exit in pending_exit wait only on flag saves.
+    flags_exit: Cell<bool>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
     #[cfg(feature = "blitz")]
     html: html_api::Reader,

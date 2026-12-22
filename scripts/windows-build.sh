@@ -2,7 +2,7 @@
 # Run from the repository root in a native MSYS2 UCRT64 shell.
 set -euo pipefail
 test "$MSYSTEM" = UCRT64
-for tool in rustc cargo gcc pkg-config gpg gpgsm jq; do
+for tool in rustc cargo gcc pkg-config gpg gpgsm; do
     case "$(command -v "$tool")" in
         /ucrt64/bin/*) ;;
         *) echo "Missing UCRT64 tool $tool" >&2; exit 1 ;;
@@ -18,51 +18,18 @@ gpg --version
 gpgsm --version
 
 export CARGO_TARGET_DIR=target/windows
+release_build=(cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn)
+if [[ ${1:-} == --compile-only ]]; then
+    # Same test graph as make test, so the cache covers it.
+    cargo test --locked --workspace --no-run
+    "${release_build[@]}"
+    exit 0
+fi
+# Tests run through make test. Here only smoke-test the release binaries.
 profile=$(mktemp -d)
 export THURN_HOME="$(cygpath -aw "$profile/Thurn Résumé")"
 unset THURN_KEYRING
 trap 'rm -rf "$profile"' EXIT
-packages=(-p thurn-core -p thurn-dav -p thurn-render -p thurn -p thurn-gui)
-release_build=(cargo build --locked --release -p thurn --bin thurn-cli -p thurn-gui --bin thurn)
-cargo check --locked "${packages[@]}" --all-targets
-if [[ ${1:-} == --compile-only ]]; then
-    cargo test --locked "${packages[@]}" --no-run
-    "${release_build[@]}"
-    exit 0
-fi
-export PATH="$PWD/$CARGO_TARGET_DIR/debug:$PATH"
-# Keep Cargo's exact test paths. Reinvoking Cargo with different package
-# selections changes feature resolution and can rebuild the whole test graph.
-cargo test --locked "${packages[@]}" --no-fail-fast --message-format=json-render-diagnostics |
-    tee "$profile/tests.log" | sed -u '/^{"reason":/d'
-test_binary() {
-    local path
-    path=$(jq -berR --arg name "$1" '
-        fromjson? | select(.reason == "compiler-artifact" and .profile.test
-            and .target.name == $name and .executable) | .executable
-    ' "$profile/tests.log") || return 1
-    cygpath -u "$path"
-}
-gui_tests=$(test_binary thurn)
-core_tests=$(test_binary thurn_core)
-cli_tests=$(test_binary thurn-cli)
-credential_tests=$(test_binary windows_credentials)
-crypto_tests=$(test_binary crypto_roundtrip)
-
-# Run GTK tests in separate processes so each owns the GTK main thread.
-available=$("$gui_tests" --list --ignored | tr -d '\r')
-mapfile -t smoke < <(tr -d '\r' < scripts/gtk-smoke.txt)
-test "${#smoke[@]}" -gt 0
-for test_name in "${smoke[@]}"; do
-    grep -Fxq "$test_name: test" <<< "$available"
-    # Let Thurn create the profile with its private Windows ACL.
-    THURN_HOME="$(cygpath -aw "$profile/${test_name##*::}")" GSK_RENDERER=cairo \
-        "$gui_tests" "$test_name" --ignored --exact
-done
-sh scripts/test-calendar-zones.sh --binaries "$core_tests" "$cli_tests"
-rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$profile/filter.exe"
-THURN_TEST_FILTER="$(cygpath -aw "$profile/filter.exe")" "$core_tests" windows_filter_processes --ignored
-THURN_KEYRING=1 "$credential_tests" --ignored
 "${release_build[@]}"
 exe=target/windows/release/thurn-cli.exe
 "$exe" --version
@@ -75,15 +42,6 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 "$exe" db check
 objdump -p "$exe" | grep 'DLL Name'
 
-# The live reader seeds its own empty profile. Keep the CLI Maildir for --check-render.
 desktop=target/windows/release/thurn.exe
-for test_name in offline_worker live_reader_switch; do
-    THURN_HOME="$(cygpath -aw "$profile/$test_name")" THURN_KEYRING=0 GSK_RENDERER=cairo \
-        THURN_TEST_BLITZ_BIN="$(cygpath -aw "$desktop")" \
-        timeout 90s "$gui_tests" "blitz::tests::$test_name" --ignored --exact | tee "$profile/$test_name.log"
-    grep -q 'test result: ok. 1 passed' "$profile/$test_name.log"
-done
 objdump -p "$desktop" | grep 'DLL Name'
 GSK_RENDERER=cairo timeout 60s "$desktop" --check-render
-
-bash scripts/test-crypto.sh --binary "$crypto_tests"

@@ -1,7 +1,7 @@
 """Test a Linux desktop build with a private D-Bus and a loopback Graph server.
 
 Run with python3 -I scripts/e2e_background.py [--release] [--gtk-tests | --gtk-smoke] [--profile SECONDS].
-Builds both programs with --features graph-fixture --target-dir target/fixture.
+Builds both programs with --features graph-fixture.
 Only the disposable Thurn process sees the simulated desktop and power events.
 """
 import argparse
@@ -25,7 +25,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from e2e_lib import profile_env, serve
+from e2e_lib import profile_env, scaled, serve
 from e2e_graph_mail import Mailbox, message
 from profile_thurn import sample, TICKS
 import fixture
@@ -161,7 +161,7 @@ def run(args, home, server, address, cli):
     # A normal build must refuse the development driver before GTK starts.
     with gui.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as image:
         assert image.find(b"THURN_SHOT") == -1
-    refused = subprocess.run([gui, "--screenshot", os.devnull], env=env, capture_output=True, timeout=10)
+    refused = subprocess.run([gui, "--screenshot", os.devnull], env=env, capture_output=True, timeout=scaled(30))
     assert refused.returncode != 0 and b"built without the dev-shots feature" in refused.stderr
 
     def command(*argv):
@@ -180,7 +180,7 @@ def run(args, home, server, address, cli):
     proc = subprocess.Popen([gui, "--autostart"], env=env)
 
     def wait(condition, stage, timeout=12):
-        end = time.monotonic() + timeout
+        end = time.monotonic() + scaled(timeout)
         while not condition():
             if proc.poll() is not None or time.monotonic() > end:
                 raise RuntimeError(f"{stage}: exit={proc.poll()}, NM={network.queried}, "
@@ -363,7 +363,7 @@ END:VCALENDAR
             pump(4)
             measure("Hidden idle after recovery", args.profile)
         click("Quit")
-        assert proc.wait(timeout=8) == 0
+        assert proc.wait(timeout=scaled(20)) == 0
         print("Tray Quit passed")
     finally:
         if proc.poll() is None:

@@ -8,7 +8,7 @@ import os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import Checks, add_flag, files, find, imap, server_flags, profile_env
+from e2e_lib import Checks, add_flag, scaled, sync_daemon, files, find, imap, server_flags, profile_env
 from test_paths import CACHE, CLI as THURN
 
 HOME = os.path.join(CACHE, "home")
@@ -19,7 +19,7 @@ check = Checks()
 
 def sync():
     t = time.time()
-    out = subprocess.run([THURN, "sync", "--once"], env=ENV, capture_output=True, text=True, timeout=60)
+    out = subprocess.run([THURN, "sync", "--once"], env=ENV, capture_output=True, text=True, timeout=scaled(60))
     if out.stderr.strip():
         print(out.stderr.strip())
     return out.stdout, time.time() - t
@@ -92,17 +92,14 @@ s = subprocess.run([THURN, "search", "unique-token-4321"], env=ENV, capture_outp
 check("#4321" in s, "body search works after rebuild")
 
 print("5. live: watcher pushes a mutt change while thurn runs")
-proc = subprocess.Popen([THURN, "sync"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(3)
+proc = sync_daemon(THURN, ENV)
 p = find(MAIL, "INBOX", "m4961@example.com", limit=2000)
 add_flag(p, "F")
-ok = False
-for _ in range(30):
+t, ok = time.time(), False
+while not ok and time.time() - t < scaled(6):
     time.sleep(0.2)
-    if "\\Flagged" in (server_flags(m, "INBOX", "m4961@example.com") or ""):
-        ok = True
-        break
+    ok = "\\Flagged" in (server_flags(m, "INBOX", "m4961@example.com") or "")
 proc.terminate()
-check(ok, "flag reached the server within 6s of the rename")
+check(ok, f"flag reached the server {time.time() - t:.1f}s after the rename")
 
 check.finish()

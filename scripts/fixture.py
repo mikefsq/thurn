@@ -6,13 +6,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = ROOT / "target/fixture"
-OPTIONS = ["--features", "graph-fixture", "--target-dir", str(TARGET)]
+OPTIONS = ["--features", "graph-fixture"]
 SLOTS = {"THURN_TEST_CLI": "production", "THURN_FIXTURE_CLI": "fixture"}
 MARKER = re.compile(rb"thurn-build-features:([a-zA-Z0-9_,-]*);")
 
@@ -54,16 +54,20 @@ def build(profile, gui=False, *, kind="fixture"):
         cmd += ["-p", "thurn-gui"]
     if kind == "fixture":
         cmd += OPTIONS
-        target = TARGET
-    else:
-        metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)
-        target = Path(json.loads(metadata)["target_directory"])
+    metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)
+    target = Path(json.loads(metadata)["target_directory"])
     subprocess.run(cmd, cwd=ROOT, check=True, stdout=sys.stderr)
     directory = target / ("debug" if profile == "dev" else profile)
+    # Both kinds share one target dir, so next build overwrite these paths. Copy each kind to own dir.
+    stage = directory / kind
+    stage.mkdir(exist_ok=True)
     suffix = ".exe" if os.name == "nt" else ""
+    names = ["thurn-cli", "thurn"] if gui else ["thurn-cli"]
+    for name in names:
+        shutil.copy2(directory / (name + suffix), stage / (name + suffix))
     if gui:
-        require(directory / ("thurn" + suffix), kind)
-    return require(directory / ("thurn-cli" + suffix), kind, version=True)
+        require(stage / ("thurn" + suffix), kind)
+    return require(stage / ("thurn-cli" + suffix), kind, version=True)
 
 
 def supplied():

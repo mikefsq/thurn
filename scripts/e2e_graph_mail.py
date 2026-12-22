@@ -1,7 +1,7 @@
 """Exercise Graph receive through thurn-cli with an isolated mailbox and loopback Graph server.
 
 Run python3 -I scripts/e2e_graph_mail.py. Uses THURN_FIXTURE_CLI or builds
-with --features graph-fixture --target-dir target/fixture.
+with --features graph-fixture.
 """
 import json
 import os
@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from e2e_lib import QuietHandler, serve
+from e2e_lib import QuietHandler, scaled, serve
 import fixture
 
 DATE = "2026-12-11T12:00:00Z"
@@ -190,7 +190,7 @@ def recovery(cli_path):
         def cli(*args, ok=True):
             Mailbox.requests.clear()
             run = subprocess.run([cli_path, *args], env=env, capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL, timeout=100 if getattr(server, "stall", False) else 30)
+                                 stdin=subprocess.DEVNULL, timeout=scaled(100 if getattr(server, "stall", False) else 30))
             assert (run.returncode == 0) == ok, (run.stdout, run.stderr)
             return [p for p, _ in Mailbox.requests]
 
@@ -353,7 +353,7 @@ def main():
         worker = subprocess.Popen([CLI, "sync"], env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def wait_for(check):
-            until = time.monotonic() + 20
+            until = time.monotonic() + scaled(20)
             while not check():
                 assert worker.poll() is None and time.monotonic() < until, Mailbox.requests[-5:]
                 time.sleep(.05)
@@ -367,6 +367,8 @@ def main():
             source.rename(maildir / "cur" / (source.name.split(":2,")[0] + ":2,S"))
             wait_for(lambda: any(method == "PATCH" and path.endswith("/bulk-0") and data.get("isRead")
                                  for method, path, data in Mailbox.writes))
+            # Server see PATCH before worker commit ack. Kill before ack make next worker send it again.
+            wait_for(lambda: db.execute("select flags = synced_flags from messages where subject='bulk-0'").fetchone() == (1,))
             paths = [path for path, _ in Mailbox.requests]
             assert paths.count("mailFolders") == paths.count("child-cursor") == 1, paths
             downloads = [i for i, path in enumerate(paths) if path.endswith("/$value")]
@@ -374,7 +376,7 @@ def main():
             assert "saved-cursor" in paths[downloads[0]:downloads[-1]], paths
         finally:
             worker.terminate()
-            worker.wait(timeout=5)
+            worker.wait(timeout=scaled(15))
         # Compress the Inbox and other-folder timers. No hierarchy requests
         # should recur, and an idle tick should reuse the client without writes.
         config.write_text(config.read_text()+'poll_interval = "4s"\n')
@@ -384,6 +386,11 @@ def main():
         Mailbox.clients.clear()
         Mailbox.batches.clear()
         Mailbox.writes.clear()
+        # Scan cache only Maildir mtime older than 2s. Fresh dir from backfill
+        # make later scan on other-folder timer write scan_mtime during idle ticks.
+        mail = Path(home) / "data" / "mail"
+        newest = max(os.stat(d).st_mtime_ns for d, _, _ in os.walk(mail))
+        time.sleep(max(0, newest / 1e9 + 2.2 - time.time()))
         worker = subprocess.Popen([CLI, "sync"], env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -404,7 +411,7 @@ def main():
             assert "messages/arrival/$value" in paths
         finally:
             worker.terminate()
-            worker.wait(timeout=5)
+            worker.wait(timeout=scaled(15))
         # The real change following an empty page must survive a restart.
         Mailbox.requests.clear()
         cli("sync", "--once")

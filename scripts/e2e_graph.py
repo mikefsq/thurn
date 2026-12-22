@@ -4,7 +4,7 @@ Verify that invitations to another identity retain that identity when answered.
 Send mail through Graph: when set up for it, and when Microsoft refuses SMTP.
 
 Usage: python3 -I -u scripts/e2e_graph.py. Uses THURN_FIXTURE_CLI or builds
-with --features graph-fixture --target-dir target/fixture.
+with --features graph-fixture.
 """
 import atexit, imaplib, json, os, socketserver, subprocess, sys, threading, time, urllib.request
 
@@ -26,7 +26,7 @@ fake = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "scripts/fake_
 @atexit.register
 def stop_graph():
     fake.terminate()
-    fake.wait(timeout=5)
+    fake.wait(timeout=lib.scaled(15))
 
 
 port = int(fake.stdout.readline())

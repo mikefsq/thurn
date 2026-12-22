@@ -1,6 +1,6 @@
 #!/bin/sh
-# With no group, run all scenarios locally. CI runs each group in its own step
-# on the same runner with the same compiled binaries and disposable servers.
+# With no group, run all scenarios. make e2e (local and CI) runs each group in
+# turn through testserver.sh run, with the same binaries and disposable servers.
 set -eu
 # Captured CLI prompts are invisible to the caller. Scenarios that test
 # interactive commands supply their own input explicitly.
@@ -28,10 +28,10 @@ if [ "$group" = prepare ] || [ "$group" = all ]; then
     python3 -I scripts/test_fixture.py
 fi
 if [ "$group" = prepare ]; then
-    # Populate both dependency caches before any scenario can fail.
+    # Build every test target before any scenario can fail.
     test_rust -p thurn-core --lib --no-run
     test_rust -p thurn-dav --test radicale --no-run
-    test_rust -p thurn-core --features graph-fixture --target-dir target/fixture --no-run
+    test_rust -p thurn-core --features graph-fixture --no-run
     exit 0
 fi
 

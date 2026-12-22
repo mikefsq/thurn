@@ -108,7 +108,7 @@ class FixtureTests(unittest.TestCase):
                                       http_proxy=url, https_proxy=url, NO_PROXY="", no_proxy="")
             # Keep setup noninteractive even when make e2e runs in a terminal.
             code, out = run(home, "account", "add", "me@example.test", "--provider", "microsoft",
-                            "--client-id", "test-app", "--no-test", cli=prod, env=env, timeout=10)
+                            "--client-id", "test-app", "--no-test", cli=prod, env=env, timeout=30)
             self.assertEqual(code, 0, out)
             for binary in [prod, test]:
                 for settings in [dict(THURN_GRAPH_TOKEN=None), dict(THURN_GRAPH_URL=None),

@@ -32,7 +32,9 @@ authors = ["Thurn contributors <thurn@users.invalid>"]
 repository = "https://github.com/mikefsq/thurn"
 
 # Keep source locations in backtraces while reducing debug link time.
+# One local profile for build, test, clippy and e2e. Every local command share one dependency build.
 [profile.dev]
+opt-level = 2
 debug = "line-tables-only"
 
 # Optimize dependencies so debug builds can handle large mailboxes.
@@ -44,16 +46,6 @@ debug = false
 strip = true
 lto = "thin"
 codegen-units = 4
-
-# Optimized local builds with faster edit/build cycles than release.
-[profile.dev-fast]
-inherits = "release"
-opt-level = 2
-incremental = true
-lto = "off"
-codegen-units = 16
-debug = "line-tables-only"
-strip = "none"
 
 # Optimized binaries with source locations for sampled profiles.
 [profile.profiling]

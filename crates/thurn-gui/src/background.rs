@@ -209,6 +209,12 @@ impl Gui {
     }
 
     pub(super) fn request_quit(&self) {
+        // Second quit stop wait on slow flag saves. Engine stop still drain queued saves.
+        if self.flags_exit.take() {
+            let exit = self.pending_exit.take().unwrap_or(Exit::Quit);
+            self.continue_exit(exit);
+            return;
+        }
         self.begin_exit(Exit::Quit);
     }
 
@@ -231,9 +237,14 @@ impl Gui {
         }
         if self.pending_flags.get() != 0 {
             self.pending_exit.replace(Some(exit));
-            self.set_status("Saving message flags before quitting…", false);
+            self.flags_exit.set(true);
+            self.set_status("Saving message flags before quitting… Quit again to stop waiting.", false);
             return;
         }
+        self.continue_exit(exit);
+    }
+
+    fn continue_exit(&self, exit: Exit) {
         if let Some(tasks) = self.windows.tasks.borrow().clone() && tasks.prevent_quit() { return; }
         let calendar = self.windows.calendar.borrow().clone();
         if let Some(calendar) = calendar.filter(|c| c.has_event_edits()) {

@@ -133,11 +133,14 @@ impl Baseline {
         recent.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.mtime()));
         let mut remaining = MAX_ENTRIES;
         let mut samples = HashMap::new();
-        for (folder, _) in recent {
+        for (folder, snapshot) in recent {
             if remaining == 0 {
                 break;
             }
-            samples.insert(folder.clone(), Sample::read(folder, &mut remaining));
+            let mut sample = Sample::read(folder, &mut remaining);
+            // Change between snapshot and listing land in sample but not snapshot. Never suppress from it.
+            sample.complete &= Snapshot::read(folder).as_ref() == Some(snapshot);
+            samples.insert(folder.clone(), sample);
         }
         Self {
             directories,

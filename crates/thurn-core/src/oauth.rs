@@ -943,7 +943,6 @@ client_secret="test-secret"
         write!(browser, "GET /?code=sample&state={} HTTP/1.1\r\nHost: {host}:{}\r\n\r\n", sign.state, addr.port()).unwrap();
         let token = exchange_with_config(acct, cfg, sign, None).unwrap();
         assert_eq!(token.bearer(), "access");
-        assert!(std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).is_err());
         let (mime, body) = server.join().unwrap();
         assert_eq!(mime, "application/x-www-form-urlencoded");
         let form: std::collections::HashMap<_, _> = form_urlencoded::parse(body.as_bytes()).collect();

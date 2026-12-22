@@ -32,6 +32,29 @@ MAILPIT_IMAGE=docker.io/axllent/mailpit@sha256:e8e223dffcee725fc0e54371980e4c640
 RADICALE_IMAGE=docker.io/tomsquest/docker-radicale@sha256:e489999eac540f28aa22ffcac8efc629fcae9e678063ed6d8f1515d5a553331f
 STALWART_IMAGE=docker.io/stalwartlabs/mail-server@sha256:a5ce0615640b29a01c0a55b9fff6dd2c9dfa261ec87862c22e4db7e0254cdb1f
 
+# Poll up to 60s for slow runners, then fail loudly.
+wait_for() {
+    what=$1; shift
+    for _ in $(seq 300); do
+        "$@" >/dev/null 2>&1 && return
+        sleep 0.2
+    done
+    echo "$what did not come up within 60s" >&2
+    exit 1
+}
+
+# Subscribe fixture folders so the default sync includes them.
+subscribe_all() {
+    for u in test other; do
+        boxes=$("$engine" exec $NAME doveadm mailbox list -u $u) || return 1
+        while read -r box; do
+            "$engine" exec $NAME doveadm mailbox subscribe -u $u "$box" || return 1
+        done <<EOF
+$boxes
+EOF
+    done
+}
+
 running() {
     [ "$("$engine" inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || return 1
     case "${engine##*/}" in
@@ -188,10 +211,7 @@ stalwart_up() {
             --sysctl net.ipv4.ip_unprivileged_port_start=143 \
             -p 127.0.0.1:31880:31880 -p 127.0.0.1:31243:143 -p 127.0.0.1:31587:587 \
             -v "$DIR/stalwart:/opt/stalwart-mail" "$STALWART_IMAGE" >/dev/null
-        for _ in $(seq 50); do
-            curl -s -o /dev/null http://127.0.0.1:31880/.well-known/jmap && break
-            sleep 0.2
-        done
+        wait_for stalwart curl -s -o /dev/null http://127.0.0.1:31880/.well-known/jmap
         stalwart_user
     fi
     # Reapply settings to recover from interrupted setup and update existing containers.
@@ -248,10 +268,7 @@ CONF
         -p 127.0.0.1:31232:5232 \
         -v "$DIR/radicale/config:/config:ro" -v "$DIR/radicale/data:/data" \
         "$RADICALE_IMAGE" >/dev/null
-    for _ in $(seq 50); do
-        curl -s -o /dev/null http://127.0.0.1:31232/ && break
-        sleep 0.2
-    done
+    wait_for radicale curl -s -o /dev/null http://127.0.0.1:31232/
     radicale_books
 }
 
@@ -307,11 +324,7 @@ up() {
         -v "$DIR/zz-test.conf:/etc/dovecot/conf.d/zz-test.conf:ro" \
         -v "$DIR/vmail:/srv/vmail" \
         "$DOVECOT_IMAGE" >/dev/null
-    for _ in $(seq 50); do
-        python3 -I -c "import socket; socket.create_connection(('127.0.0.1', 31143), 1).recv(10)" 2>/dev/null && return
-        sleep 0.1
-    done
-    echo "dovecot did not come up" >&2; exit 1
+    wait_for dovecot python3 -I -c "import socket; socket.create_connection(('127.0.0.1', 31143), 1).recv(10)"
 }
 
 case "${1:-up}" in
@@ -344,9 +357,12 @@ case "${1:-up}" in
         trap 'exit 143' TERM
         up
         if [ "$#" -eq 0 ]; then set -- all; fi
+        # Run every group like CI, then report all failures.
+        failed=
         for group in "$@"; do
-            "$HERE/e2e.sh" "$group"
+            "$HERE/e2e.sh" "$group" || failed="$failed $group"
         done
+        if [ -n "$failed" ]; then echo "Failed e2e groups:$failed" >&2; exit 1; fi
         ;;
     up) up ;;
     import-attachments) import_maildir "$2" att ;;
@@ -356,20 +372,13 @@ case "${1:-up}" in
         rm -rf "$DIR/vmail/test" "$DIR/vmail/other" "$DIR/home/data" "$DIR/home-jmap/data"
         python3 -I "$HERE/seed_maildir.py" "$DIR/vmail/test/mail" "${2:-5000}"
         python3 -I "$HERE/seed_maildir.py" "$DIR/vmail/other/mail" 20
-        # Subscribe fixture folders so the default sync includes them.
-        for u in test other; do
-            "$engine" exec $NAME doveadm mailbox list -u $u | while read -r box; do
-                "$engine" exec $NAME doveadm mailbox subscribe -u $u "$box"
-            done
-        done
+        # Retry: Podman machine file sharing can briefly show the replaced tree as missing.
+        wait_for "dovecot subscriptions" subscribe_all
         curl -s -X DELETE http://127.0.0.1:31080/api/v1/messages >/dev/null || true
         stalwart_user
         # Stalwart caches logins by account; a recreated user needs a restart.
         "$engine" restart thurn-stalwart >/dev/null
-        for _ in $(seq 50); do
-            curl -s -o /dev/null -u test:pass http://127.0.0.1:31880/.well-known/jmap && break
-            sleep 0.2
-        done
+        wait_for "stalwart restart" curl -s -o /dev/null -u test:pass http://127.0.0.1:31880/.well-known/jmap
         rm -rf "$DIR/stalwart/seed"
         python3 -I "$HERE/seed_maildir.py" "$DIR/stalwart/seed/test" "${2:-5000}" >/dev/null
         import_maildir test test >/dev/null

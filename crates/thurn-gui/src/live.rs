@@ -469,7 +469,9 @@ pub(crate) mod tests {
     pub(crate) fn wait(ready: impl Fn() -> bool) {
         let start = Instant::now();
         while !ready() {
-            assert!(start.elapsed() < Duration::from_secs(10), "GTK update timed out");
+            // Generous: only a hung update waits this long, slow runners need
+            // well over 10s for large list loads.
+            assert!(start.elapsed() < Duration::from_secs(60), "GTK update timed out");
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(2));
         }

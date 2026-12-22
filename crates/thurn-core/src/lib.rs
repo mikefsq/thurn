@@ -1,7 +1,7 @@
 pub mod accounts;
 
 /// Build metadata: version, Git revision, nearest tag, branch, and build date.
-/// The revision includes +changes for a modified working tree.
+/// Revision has +changes only when packaging pass THURN_GIT_HASH with it.
 pub mod build {
     pub const VERSION: &str = env!("CARGO_PKG_VERSION");
     pub const HASH: &str = env!("THURN_GIT_HASH");

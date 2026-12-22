@@ -332,9 +332,14 @@ fn responsive_windows() -> anyhow::Result<()> {
         local_pim_test::find,
     };
     let (_app, g, _db, _, _) = test_mailboxes()?;
-    let settle = || {
-        let start = std::time::Instant::now();
-        wait(|| start.elapsed().as_millis() >= 150);
+    // Two painted frames: the first lays out pending changes, the second
+    // shows any idle follow-up. Frames, not wall time, bound the wait.
+    let settle = |window: &gtk::Window| {
+        let clock = window.frame_clock().expect("mapped window");
+        let target = clock.frame_counter() + 2;
+        clock.begin_updating();
+        wait(|| clock.frame_counter() >= target);
+        clock.end_updating();
     };
     #[track_caller]
     fn button(root: &impl IsA<gtk::Widget>, label: &str) -> gtk::Button {
@@ -365,7 +370,7 @@ fn responsive_windows() -> anyhow::Result<()> {
         wait(|| {
             window.width() > 0 && window.width() <= w && window.height() > 0 && window.height() <= h
         });
-        settle();
+        settle(window);
         assert!(window.width() <= w && window.height() <= h);
     };
     g.interface_points.set(Some(10));
@@ -389,8 +394,8 @@ fn responsive_windows() -> anyhow::Result<()> {
         let row = s.list.row_at_index(1).unwrap();
         assert!(row.tooltip_text().unwrap().contains("first"));
         s.list.select_row(Some(&row));
-        settle();
-        assert!(s.remove.get_visible() && s.test.get_visible());
+        wait(|| s.remove.get_visible() && s.test.get_visible());
+        settle(&s.window);
         assert!(add.grab_focus() && s.window.child_focus(gtk::DirectionType::TabForward));
         assert!(s.remove.has_focus());
         assert!(s.list.width() >= 195 && s.list.width() < 340);
@@ -398,11 +403,12 @@ fn responsive_windows() -> anyhow::Result<()> {
             s.page.nth_page(Some(*i)).and_then(|page| s.page.tab_label_text(&page)).as_deref() == Some("Advanced")
         }).unwrap();
         s.page.set_current_page(Some(advanced));
-        settle();
-        let pair = find(s.page.upcast_ref(), &|l: &gtk::Label| {
+        let active = || find(s.page.upcast_ref(), &|l: &gtk::Label| {
             l.is_mapped() && l.text() == "Active path"
-        })
-        .unwrap();
+        });
+        wait(|| active().is_some());
+        settle(&s.window);
+        let pair = active().unwrap();
         let grid = pair.parent().and_downcast::<gtk::Grid>().unwrap();
         assert_eq!(grid.query_child(&pair).2, 2);
         assert_eq!(pair.xalign(), 0.);
@@ -455,14 +461,14 @@ fn responsive_windows() -> anyhow::Result<()> {
     let later = menu_button("Send Later…");
     assert!(later.grab_focus());
     later.emit_clicked();
-    let dialog = gtk::Window::list_toplevels()
+    let send_later = || gtk::Window::list_toplevels()
         .into_iter()
         .filter_map(|w| w.downcast::<gtk::Window>().ok())
-        .find(|w| w.title().as_deref() == Some("Send Later"))
-        .unwrap();
-    settle();
-    let go = find(dialog.upcast_ref(), &|b: &gtk::Button| b.label().is_some_and(|l| l.starts_with("Send "))).unwrap();
-    assert!(go.is_sensitive() && go.label().unwrap().contains(':'));
+        .find(|w| w.title().as_deref() == Some("Send Later") && w.is_mapped());
+    wait(|| send_later().is_some());
+    let dialog = send_later().unwrap();
+    let go = || find(dialog.upcast_ref(), &|b: &gtk::Button| b.label().is_some_and(|l| l.starts_with("Send ")));
+    wait(|| go().is_some_and(|go| go.is_sensitive() && go.label().unwrap().contains(':')));
     button(&dialog, "Cancel").emit_clicked();
     g.interface_points.set(Some(10));
     g.apply_text_sizes();

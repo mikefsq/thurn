@@ -100,7 +100,7 @@ token = "fixture"
 ''')
     (root / 'config.toml').chmod(0o600)
     editor = root / 'editor'
-    editor.write_text('#!/bin/sh\nsed -i "s/Alpha Person/New Name/g" "$1"\n')
+    editor.write_text('#!/bin/sh\nperl -pi -e "s/Alpha Person/New Name/g" "$1"\n')
     editor.chmod(0o700)
 
     def contacts(*args, success=True):

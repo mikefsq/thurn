@@ -424,14 +424,15 @@ impl Gui {
             let Some(g) = weak.upgrade() else { return };
             g.pending_flags.set(g.pending_flags.get() - 1);
             if !failed.is_empty() {
-                g.pending_exit.take();
+                // Cancel only exit that wait on flags. Exit parked for send or composer stay.
+                if g.flags_exit.take() { g.pending_exit.take(); }
                 // A failed write has no change-log entry to invalidate a
                 // speculative row if the user switched folders meanwhile.
                 g.rows.cache.borrow_mut().remove_if(|k| k.folders.iter().any(|f| failed.contains(f)));
                 g.rows.active.take();
                 g.reload_rows();
                 g.set_status("Some message flags could not be saved. The list has been refreshed.", true);
-            } else if g.pending_flags.get() == 0 {
+            } else if g.pending_flags.get() == 0 && g.flags_exit.take() {
                 g.resume_exit();
             }
         });
