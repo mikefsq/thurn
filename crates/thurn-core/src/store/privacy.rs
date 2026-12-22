@@ -126,10 +126,26 @@ pub(super) fn protect_index(paths: &Paths) -> Result<()> {
         let path = paths.data_dir.join(name);
         let result = (|| -> io::Result<()> {
             let m = path.symlink_metadata()?;
-            if !m.is_file() || !owner(&m) || m.nlink() != 1 {
-                return Err(io::Error::other(
-                    "Expected an unshared database file owned by this user",
-                ));
+            // Linux stat can see nlink 0 while SQLite deletes the WAL on its last close.
+            // The file is gone, same as NotFound.
+            if m.nlink() == 0 {
+                log::warn!("{name} was deleted during the privacy check; skipped");
+                return Ok(());
+            }
+            // Name the failed check and its values, so a failure shows its cause.
+            let problem = if !m.is_file() {
+                Some("not a regular file".to_string())
+            } else if !owner(&m) {
+                Some(format!("owner uid {}, expected {}", m.uid(), rustix::process::geteuid().as_raw()))
+            } else if m.nlink() != 1 {
+                Some(format!("{} links, expected 1", m.nlink()))
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(io::Error::other(format!(
+                    "Expected an unshared database file owned by this user: {problem}"
+                )));
             }
             if m.mode() & 0o177 != 0 {
                 fs::set_permissions(&path, fs::Permissions::from_mode(m.mode() & 0o600))?;
