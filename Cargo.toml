@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/thurn-base", "crates/thurn-ical", "crates/thurn-render", "crates/thurn-auth", "crates/thurn-net",
-    "crates/thurn-store", "crates/thurn-mail", "crates/thurn-pim", "crates/thurn-blitz", "crates/thurn-app", "crates/thurn-core", "crates/thurn", "crates/thurn-gui",
+    "crates/thurn-store", "crates/thurn-mail", "crates/thurn-pim", "crates/thurn-blitz", "crates/thurn-app", "crates/thurn-cli", "crates/thurn-gtk",
 ]
 
 [workspace.dependencies]
@@ -10,7 +10,6 @@ thurn-app = { version = "0.1.0", path = "crates/thurn-app" }
 thurn-auth = { version = "0.1.0", path = "crates/thurn-auth" }
 thurn-base = { version = "0.1.0", path = "crates/thurn-base" }
 thurn-blitz = { version = "0.1.0", path = "crates/thurn-blitz" }
-thurn-core = { version = "0.1.0", path = "crates/thurn-core" }
 thurn-ical = { version = "0.1.0", path = "crates/thurn-ical" }
 thurn-mail = { version = "0.1.0", path = "crates/thurn-mail" }
 thurn-net = { version = "0.1.0", path = "crates/thurn-net" }

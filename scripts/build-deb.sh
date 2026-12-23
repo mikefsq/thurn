@@ -128,8 +128,8 @@ docker run --rm \
         # Match the changelog version to the generated snapshot package.
         printf "thurn (%s) unstable; urgency=medium\n\n  * Built from %s (branch %s, tag %s).\n\n -- Thurn contributors <thurn@users.invalid>  %s\n" \
             "$DEBVER" "$THURN_GIT_HASH" "$THURN_GIT_BRANCH" "$THURN_GIT_TAG" "$(date -u -R -d "@$SOURCE_DATE_EPOCH")" > packaging/debian/changelog
-        cargo deb --no-build --locked -p thurn-gui --deb-version "$DEBVER" -o /out
-        cargo deb --no-build --locked -p thurn --deb-version "$DEBVER" -o /out
+        cargo deb --no-build --locked -p thurn-gtk --deb-version "$DEBVER" -o /out
+        cargo deb --no-build --locked -p thurn-cli --deb-version "$DEBVER" -o /out
         # cargo-deb strips its own copies. Verify the actual package contents.
         stage=$(mktemp -d)
         dpkg-deb -x /out/thurn_*.deb "$stage/gui"

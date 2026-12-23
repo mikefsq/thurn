@@ -108,7 +108,7 @@ jobs:
           THURN_MICROSOFT_CLIENT_ID: ${{ secrets.THURN_MICROSOFT_CLIENT_ID }}
         if: steps.cargo-cache.outputs.cache-hit != 'true'
         run: |
-          cargo test --locked --workspace --features thurn-core/test-clock --no-run
+          cargo test --locked --workspace --features thurn-app/test-support --no-run
           RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --locked --workspace --release
 
       - name: Save compiled dependencies

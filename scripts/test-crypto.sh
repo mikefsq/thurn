@@ -35,5 +35,5 @@ THURN_TEST_GNUPG="$keys" sh scripts/test_gnupg.sh
 if [ "${1:-}" = --binary ]; then
     "$2" --ignored
 else
-    cargo test --locked --workspace --features thurn-core/test-clock "$@" --test crypto_roundtrip -- --ignored --test-threads=1
+    cargo test --locked --workspace --features thurn-app/test-support "$@" --test crypto_roundtrip -- --ignored --test-threads=1
 fi

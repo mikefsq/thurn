@@ -132,7 +132,7 @@ def stage(args, app):
 
     metadata = json.loads(args.metadata.read_text(encoding='utf-8'))
     notices(metadata, app)
-    version = next(pkg['version'] for pkg in metadata['packages'] if pkg['name'] == 'thurn-gui')
+    version = next(pkg['version'] for pkg in metadata['packages'] if pkg['name'] == 'thurn-gtk')
     manifest = {
         'version': version, 'commit': args.commit, 'target': 'x86_64-pc-windows-gnu',
         'ucrt64_build_packages': args.packages.read_text(encoding='utf-8').splitlines(),

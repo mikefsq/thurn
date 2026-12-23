@@ -2,7 +2,7 @@
 .PHONY: build help release clean docs clippy outdated update security sbom test e2e app dmg notarize
 
 build: ## Build the workspace with the incremental dev profile (default)
-	cargo build --locked --workspace --features thurn-core/test-clock
+	cargo build --locked --workspace --features thurn-app/test-support
 
 help: ## List targets and test groups
 	@awk -F ': ## ' '/^[a-z]+: ## / { printf "  %-12s %s\n", $$1, $$2 }' Makefile
@@ -48,7 +48,7 @@ security: ## Run RustSec, dependency policy and GTK polling checks
 	$(call require_cargo_tools,cargo-audit cargo-deny)
 	cargo audit --file Cargo.lock
 	cargo deny --locked check advisories bans sources
-	@find crates/thurn-gui/src crates/thurn-app/src -name '*.rs' -exec awk '/\.try_recv\(/ && !/self\.rx\.try_recv|\/\/ test-only receiver/ && FILENAME !~ /\/jobs\.rs$$/ \
+	@find crates/thurn-gtk/src crates/thurn-app/src -name '*.rs' -exec awk '/\.try_recv\(/ && !/self\.rx\.try_recv|\/\/ test-only receiver/ && FILENAME !~ /\/jobs\.rs$$/ \
 		{ print FILENAME ":" FNR ":" $$0; failed=1 } END { exit failed }' {} +
 
 sbom: ## Generate and verify host dependency inventories in target/sbom

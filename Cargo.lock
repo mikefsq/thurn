@@ -6173,28 +6173,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thurn"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "jiff",
- "libc",
- "log",
- "mail-parser",
- "ratatui",
- "ratatui-textarea",
- "rpassword",
- "tempfile",
- "thurn-core",
- "thurn-ical",
- "thurn-render",
- "toml 1.2.3+spec-1.1.0",
- "unicode-segmentation",
- "unicode-width",
-]
-
-[[package]]
 name = "thurn-app"
 version = "0.1.0"
 dependencies = [
@@ -6306,22 +6284,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "thurn-core"
+name = "thurn-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
+ "jiff",
+ "libc",
+ "log",
+ "mail-parser",
+ "ratatui",
+ "ratatui-textarea",
+ "rpassword",
+ "tempfile",
  "thurn-app",
  "thurn-auth",
  "thurn-base",
+ "thurn-ical",
  "thurn-mail",
- "thurn-net",
  "thurn-pim",
+ "thurn-render",
  "thurn-store",
- "uuid",
+ "toml 1.2.3+spec-1.1.0",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
-name = "thurn-gui"
+name = "thurn-gtk"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -6339,11 +6329,15 @@ dependencies = [
  "serde_json",
  "spellbook",
  "thurn-app",
+ "thurn-auth",
+ "thurn-base",
  "thurn-blitz",
- "thurn-core",
  "thurn-ical",
+ "thurn-mail",
  "thurn-net",
+ "thurn-pim",
  "thurn-render",
+ "thurn-store",
  "windows-sys 0.61.2",
 ]
 

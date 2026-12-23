@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def build(profile, gui=False):
     # --bin without -p keeps workspace feature set, so CI dependency cache matches.
     cmd = ["cargo", "build", "--locked", "--profile", profile,
-           "--features", "thurn-core/test-clock", "--bin", "thurn-cli"]
+           "--features", "thurn-app/test-support", "--bin", "thurn-cli"]
     if gui:
         cmd += ["--bin", "thurn"]
     metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)

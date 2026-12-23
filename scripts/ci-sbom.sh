@@ -19,8 +19,8 @@ mkdir -p target/sbom
 for target in "$@"; do
     cargo metadata --locked --format-version 1 --filter-platform "$target" >/dev/null
     cargo cyclonedx --format json --spec-version 1.6 --describe binaries --target "$target"
-    mv crates/thurn-gui/thurn_bin.cdx.json "target/sbom/thurn-$target.cdx.json"
-    mv crates/thurn/thurn-cli_bin.cdx.json "target/sbom/thurn-cli-$target.cdx.json"
+    mv crates/thurn-gtk/thurn_bin.cdx.json "target/sbom/thurn-$target.cdx.json"
+    mv crates/thurn-cli/thurn-cli_bin.cdx.json "target/sbom/thurn-cli-$target.cdx.json"
     "$python_bin" - "$target" <<'PY'
 import json, sys, tomllib
 from pathlib import Path

@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod activity;
 mod app;
+pub mod build;
 pub mod config;
 pub mod engine;
 #[cfg(test)]

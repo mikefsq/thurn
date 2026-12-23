@@ -48,6 +48,6 @@ jobs:
         shell: bash
         run: |
           # One-result GTK jobs must wake the main loop, never poll for completion.
-          if grep -rnE '\.try_recv\(' crates/thurn-gui/src --include='*.rs' | grep -vE 'self\.rx\.try_recv|/jobs.rs:|// test-only receiver'; then
+          if grep -rnE '\.try_recv\(' crates/thurn-gtk/src crates/thurn-app/src --include='*.rs' | grep -vE 'self\.rx\.try_recv|/jobs.rs:|// test-only receiver'; then
             exit 1
           fi

@@ -11,12 +11,12 @@ set --
 if [ -f .cargo/oauth.local.toml ]; then
     set -- --config .cargo/oauth.local.toml
 fi
-cargo "$@" build --locked --release -p thurn-gui
+cargo "$@" build --locked --release -p thurn-gtk
 for test in $tests; do
     THURN_HOME=$(mktemp -d "$XDG_RUNTIME_DIR/perf.XXXXXXXX")
     export THURN_HOME
     log="$THURN_HOME.test"
-    cargo "$@" test --locked --release -p thurn-gui --bin thurn "live::performance::$test" \
+    cargo "$@" test --locked --release -p thurn-gtk --bin thurn "live::performance::$test" \
         -- --exact --ignored --nocapture >"$log" || { cat "$log"; exit 1; }
     cat "$log"
     grep -q 'test result: ok. 1 passed' "$log"

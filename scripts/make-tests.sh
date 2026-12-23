@@ -64,12 +64,12 @@ native_path() {
 export THURN_KEYRING=0 GSK_RENDERER=cairo
 # Space and non-ASCII name catch path quoting bugs.
 export THURN_HOME="$(native_path "$work/Thurn Résumé")"
-# Dev builds always use test-clock, so build and test share one tokio build.
-workspace_test() { cargo test --locked --workspace --features thurn-core/test-clock "$@"; }
+# Dev builds always use test-support, so build and test share one tokio build.
+workspace_test() { cargo test --locked --workspace --features thurn-app/test-support "$@"; }
 
 # Take the executable path from Cargo, including custom target directories.
 build_binary() {
-    cargo build --locked --features thurn-core/test-clock --bin "$1" --message-format=json-render-diagnostics |
+    cargo build --locked --features thurn-app/test-support --bin "$1" --message-format=json-render-diagnostics |
         python3 -I -c 'import json, sys
 paths = [m["executable"] for m in map(json.loads, sys.stdin)
          if m.get("executable") and m["target"]["name"] == sys.argv[1]]
@@ -88,7 +88,7 @@ gui_case() {
     fi
     export THURN_HOME
     if [[ $os == Darwin && $name != blitz::tests::offline_worker ]]; then
-        workspace_test --features thurn-gui/macos-gui --test macos-gui -- --ignored "$name"
+        workspace_test --features thurn-gtk/macos-gui --test macos-gui -- --ignored "$name"
     else
         # A renamed case would otherwise pass with zero matches.
         workspace_test --bin thurn "$name" -- --ignored --exact | tee "$work/case.log"

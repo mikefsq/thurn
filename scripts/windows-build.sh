@@ -21,7 +21,7 @@ export CARGO_TARGET_DIR=target/windows
 release_build=(cargo build --locked --release --bin thurn-cli --bin thurn)
 if [[ ${1:-} == --compile-only ]]; then
     # Same test graph as make test, so the cache covers it.
-    cargo test --locked --workspace --features thurn-core/test-clock --no-run
+    cargo test --locked --workspace --features thurn-app/test-support --no-run
     "${release_build[@]}"
     exit 0
 fi
