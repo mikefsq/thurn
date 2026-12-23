@@ -2,9 +2,9 @@
 //! recheck the exact source before changing it. Never resurrect a retired public key.
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use futures::{StreamExt, TryStreamExt};
-use reqwest::{Method, Response};
-use std::collections::BTreeSet;
+use bytes::Bytes;
+use futures::{Stream, StreamExt, TryStreamExt};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -96,6 +96,36 @@ impl Object {
         }
         .placed(s, days)
     }
+    fn metadata(&self) -> BTreeMap<&'static str, String> {
+        let name = &self.name;
+        let fallback: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '%') || c == ' ' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let disposition = format!(
+            "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+            s3::encode(name)
+        );
+        let mut fields = BTreeMap::from([
+            ("content-disposition", disposition),
+            ("cache-control", "private, no-store".into()),
+            ("content-type", "application/octet-stream".into()),
+            ("x-amz-meta-thurn-name", URL_SAFE_NO_PAD.encode(name)),
+            ("x-amz-meta-thurn-sha256", self.sha256.clone()),
+            ("x-amz-meta-thurn-shared", self.shared.to_string()),
+            ("x-amz-meta-thurn-expires", self.expires.to_string()),
+        ]);
+        if let Some(uploaded) = self.uploaded {
+            fields.insert("x-amz-meta-thurn-uploaded", uploaded.to_string());
+        }
+        fields
+    }
 }
 pub(super) fn date(t: i64) -> String {
     jiff::Timestamp::from_second(t)
@@ -107,24 +137,48 @@ pub(super) fn date(t: i64) -> String {
         .unwrap_or_default()
 }
 
-pub struct Storage {
+/// Raw bucket operations. Share rules stay in `Storage`.
+// `pub` only because `Storage` is. Private module keeps trait inside `sharing`.
+pub trait ObjectStore: Send + Sync {
+    /// `size` only spares metadata reads. Callers still compare real size.
+    fn list(
+        &self,
+        prefix: &str,
+        size: Option<u64>,
+        probe: bool,
+    ) -> impl Future<Output = Result<BTreeSet<String>>> + Send;
+    /// Response headers, lowercase names.
+    fn head(&self, key: &str) -> impl Future<Output = Result<BTreeMap<String, String>>> + Send;
+    /// True only when storage reports no such object.
+    fn missing(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
+    /// Declared length and body chunks.
+    fn get(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = Result<(Option<u64>, impl Stream<Item = Result<Bytes>> + Send)>> + Send;
+    fn put(
+        &mut self,
+        key: &str,
+        file: tokio::fs::File,
+        size: u64,
+        sha256: &str,
+        fields: BTreeMap<&'static str, String>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Copy only while source still has `etag`.
+    fn copy(
+        &self,
+        from: &str,
+        etag: &str,
+        to: &str,
+        fields: BTreeMap<&'static str, String>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn delete(&self, key: &str) -> impl Future<Output = Result<()>> + Send;
+    fn signed_get(&self, key: &str, date: &str, seconds: u32) -> String;
+}
+
+pub struct Storage<R = s3::S3> {
     pub(super) s: Settings,
-    pub(super) secret: zeroize::Zeroizing<String>,
-    pub(super) client: reqwest::Client,
-}
-async fn xml(mut r: Response) -> Result<String> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = r.chunk().await.map_err(|e| e.without_url())? {
-        ensure!(
-            bytes.len() + chunk.len() <= 4_000_000,
-            "Storage response too large"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8(bytes)?)
-}
-fn field<'a>(n: roxmltree::Node<'a, 'a>, name: &str) -> Option<&'a str> {
-    n.children().find(|x| x.tag_name().name() == name)?.text()
+    pub(super) remote: R,
 }
 fn parts(s: &Settings, key: &str) -> Option<(String, bool)> {
     let (id, token) = key.strip_prefix(&s.namespace())?.split_once('/')?;
@@ -134,34 +188,27 @@ fn parts(s: &Settings, key: &str) -> Option<(String, bool)> {
 impl Storage {
     pub(super) fn new(s: Settings, secret: zeroize::Zeroizing<String>) -> Result<Self> {
         Ok(Self {
+            remote: s3::S3::new(s.clone(), secret)?,
             s,
-            secret,
-            client: s3::client(false)?,
         })
     }
     pub fn connect(paths: &Paths, id: &str) -> Result<Self> {
         let a = Accounts::load(paths)?;
         a.find(id)?.open(paths)
     }
+}
+impl<R: ObjectStore> Storage<R> {
     pub(super) fn link(&self, obj: &Object) -> Result<String> {
         ensure!(
             !self.s.read_only && obj.state() == State::Active,
             "This file has no active link"
         );
         let t = jiff::Timestamp::from_second(obj.shared)?;
-        Ok(self.s.signed_get(
-            &self.secret,
-            &self.path(&obj.key),
+        Ok(self.remote.signed_get(
+            &obj.key,
             &s3::timestamp(t),
             (obj.expires - obj.shared) as u32,
         ))
-    }
-    async fn fetch(&self, method: Method, key: &str, query: &str) -> Result<Response> {
-        Ok(self
-            .request(method, key, query, &sha_hex(b""), Default::default())
-            .send()
-            .await
-            .map_err(|e| e.without_url())?)
     }
     async fn list_keys(
         &self,
@@ -175,58 +222,8 @@ impl Storage {
             prefix.push_str(id);
             prefix.push('/');
         }
-        let mut keys = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut token = String::new();
-        loop {
-            let query = format!(
-                "{token}list-type=2&max-keys={}&prefix={}",
-                if probe { 1 } else { 1000 },
-                s3::encode(&prefix)
-            );
-            let response = self.fetch(Method::GET, "", &query).await?;
-            ensure!(
-                response.status() != reqwest::StatusCode::NOT_FOUND,
-                "Bucket not found (HTTP 404). Check the bucket name, region and HTTPS endpoint."
-            );
-            let text = xml(s3::checked(response)?).await?;
-            let doc = roxmltree::Document::parse(&text)?;
-            let root = doc.root_element();
-            ensure!(
-                root.tag_name().name() == "ListBucketResult",
-                "Unexpected storage listing"
-            );
-            if probe {
-                break;
-            }
-            for entry in root
-                .children()
-                .filter(|n| n.tag_name().name() == "Contents")
-            {
-                // Only fetch metadata for plausible matches. Never use the ETag
-                // as a content hash (multipart, encryption and provider differences).
-                if let Some(size) = size
-                    && let Some(listed) = field(entry, "Size")
-                    && listed.parse::<u64>()? != size
-                {
-                    continue;
-                }
-                let key = field(entry, "Key").context("Missing storage key")?;
-                if key.starts_with(&prefix) && parts(&self.s, key).is_some() {
-                    keys.insert(key.to_owned());
-                }
-            }
-            if field(root, "IsTruncated") != Some("true") {
-                break;
-            }
-            let next =
-                field(root, "NextContinuationToken").context("Incomplete storage listing")?;
-            ensure!(
-                !next.is_empty() && seen.insert(next.to_owned()),
-                "Repeated storage page"
-            );
-            token = format!("continuation-token={}&", s3::encode(next));
-        }
+        let mut keys = self.remote.list(&prefix, size, probe).await?;
+        keys.retain(|key| key.starts_with(&prefix) && parts(&self.s, key).is_some());
         Ok(keys.into_iter().collect())
     }
     pub async fn test(&self) -> Result<()> {
@@ -234,11 +231,10 @@ impl Storage {
     }
     async fn head(&self, key: &str) -> Result<Object> {
         let (id, private) = parts(&self.s, key).context("Invalid object path")?;
-        let r = s3::checked(self.fetch(Method::HEAD, key, "").await?)?;
+        let r = self.remote.head(key).await?;
         let get = |field: &str| {
-            r.headers()
-                .get(field)
-                .and_then(|v| v.to_str().ok())
+            r.get(field)
+                .map(String::as_str)
                 .context("Missing file metadata")
         };
         let meta = |k: &str| {
@@ -323,6 +319,20 @@ impl Storage {
         );
         Ok((checked, true))
     }
+    pub(super) async fn put(&mut self, p: &Pending, obj: &Object) -> Result<()> {
+        ensure!(!self.s.read_only, "Storage is read-only");
+        let file = tokio::fs::File::open(p.path())
+            .await
+            .context("Shared file missing. Attach it again.")?;
+        let meta = file.metadata().await?;
+        ensure!(
+            meta.is_file() && meta.len() == obj.size,
+            "Shared file changed. Attach it again."
+        );
+        self.remote
+            .put(&obj.key, file, meta.len(), &obj.sha256, obj.metadata())
+            .await
+    }
     pub async fn inventory(&self) -> Result<Vec<Object>> {
         let keys = self.list_keys(None, None, false).await?;
         let mut list: Vec<_> = futures::stream::iter(keys)
@@ -354,14 +364,9 @@ impl Storage {
             !self.s.read_only && parts(&self.s, key).is_some(),
             "Cannot delete this object"
         );
-        let r = self.fetch(Method::DELETE, key, "").await?;
+        self.remote.delete(key).await?;
         ensure!(
-            r.status().is_success(),
-            "Delete failed (HTTP {})",
-            r.status()
-        );
-        ensure!(
-            self.fetch(Method::HEAD, key, "").await?.status() == reqwest::StatusCode::NOT_FOUND,
+            self.remote.missing(key).await?,
             "Could not confirm removal. Check storage."
         );
         Ok(())
@@ -387,23 +392,9 @@ impl Storage {
             "File changed. Refresh first."
         );
         let target = old.clone().placed(&self.s, days)?;
-        let mut fields = self.metadata(&target);
-        fields.insert("x-amz-copy-source", self.path(&old.key));
-        fields.insert("x-amz-copy-source-if-match", old.etag.clone());
-        fields.insert("x-amz-metadata-directive", "REPLACE".to_owned());
-        let r = self
-            .request(Method::PUT, &target.key, "", &sha_hex(b""), fields)
-            .header("content-length", 0)
-            .send()
-            .await
-            .map_err(|e| e.without_url())?;
-        let text = xml(s3::checked(r)?).await?;
-        let doc = roxmltree::Document::parse(&text)?;
-        ensure!(
-            doc.root_element().tag_name().name() == "CopyObjectResult"
-                && !doc.descendants().any(|n| n.tag_name().name() == "Error"),
-            "Storage copy failed. Original retained."
-        );
+        self.remote
+            .copy(&old.key, &old.etag, &target.key, target.metadata())
+            .await?;
         let copied = self.head(&target.key).await?;
         ensure!(
             copied.size == target.size
@@ -443,7 +434,7 @@ impl Storage {
             self.head(&obj.key).await? == *obj,
             "File changed. Refresh first."
         );
-        let r = self.fetch(Method::GET, &obj.key, "").await?;
-        save_response(s3::checked(r)?, obj.size, &obj.sha256, paths, cfg, dest).await
+        let (length, body) = self.remote.get(&obj.key).await?;
+        save_response(length, body, obj.size, &obj.sha256, paths, cfg, dest).await
     }
 }

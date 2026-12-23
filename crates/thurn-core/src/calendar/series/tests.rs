@@ -1,4 +1,5 @@
-use crate::calendar::{*, tests::*};
+use crate::calendar::{*, fake::Fake, tests::*};
+use super::update_following_with;
 
 #[test]
 fn split_preserves_unknown_rule_parts() {
@@ -60,4 +61,45 @@ fn split_on_an_additional_date_keeps_the_regular_weekday() {
     let ical = successor_root(&o, "s", start.instant.as_second(), "new", &e, false, rules.next_slot).unwrap();
     let occ = occurrences(&[Object { ical, ..o }], day(2026, 12, 8), day(2026, 12, 31));
     assert_eq!(occ.iter().map(|o| o.start.date().day()).collect::<Vec<_>>(), [9, 14, 21]);
+}
+
+/// Edit SERIES from its occurrence on the given day of December onward.
+async fn split_on(fake: &Fake, date: i8) -> Result<()> {
+    let (acct, cal) = crate::calendar::backend::tests::inputs();
+    let paths = Paths { data_dir: Default::default(), config_file: Default::default() };
+    let o = obj(SERIES);
+    let occ = occurrences(std::slice::from_ref(&o), day(2026, 12, date), day(2026, 12, date + 1)).remove(0);
+    let edit = Edit { summary: "Changed".into(), start: occ.start.datetime(), end: occ.end.datetime(), tz: Some("UTC".into()), ..Default::default() };
+    update_following_with(fake, &acct, &paths, &cal, &o, &occ, &edit).await
+}
+
+#[tokio::test]
+async fn split_writes_successor_before_shortening() {
+    let fake = Fake::default();
+    split_on(&fake, 4).await.unwrap();
+    assert_eq!(fake.ops(), ["create_successor Calendar", "replace Calendar"]);
+    let calls = fake.calls.lock().unwrap();
+    let roots: Vec<_> = calls.iter().map(|(_, data)| ical::parse(data).unwrap()).collect();
+    let (successor, original) = (roots[0].master(None).unwrap(), roots[1].master(None).unwrap());
+    assert_eq!((successor.text("SUMMARY").as_str(), successor.text("RRULE").as_str()), ("Changed", "FREQ=DAILY;COUNT=7"));
+    assert_ne!(successor.text("UID"), "s1");
+    assert_eq!((original.text("UID").as_str(), original.text("SUMMARY").as_str(), original.text("RRULE").as_str()), ("s1", "Stand-up", "FREQ=DAILY;COUNT=3"));
+}
+
+#[tokio::test]
+async fn split_failures_never_lose_occurrences() {
+    let fake = Fake { fail: "create_successor", ..Default::default() };
+    split_on(&fake, 4).await.unwrap_err();
+    assert_eq!(fake.ops(), ["create_successor Calendar"]);
+
+    let fake = Fake { fail: "replace", ..Default::default() };
+    assert_eq!(format!("{:#}", split_on(&fake, 4).await.unwrap_err()),
+        "the successor was saved, but shortening the original series did not finish: replace failed");
+}
+
+#[tokio::test]
+async fn following_from_first_occurrence_edits_in_place() {
+    let fake = Fake::default();
+    split_on(&fake, 1).await.unwrap();
+    assert_eq!(fake.ops(), ["replace Calendar"]);
 }

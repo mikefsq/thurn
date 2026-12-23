@@ -803,11 +803,13 @@ impl Link {
                 .await
                 .map_err(|e| e.without_url())?,
         )?;
-        save_response(r, self.size, &self.sha256, paths, cfg, dest).await
+        let (length, body) = s3::body(r);
+        save_response(length, body, self.size, &self.sha256, paths, cfg, dest).await
     }
 }
 async fn save_response(
-    mut response: reqwest::Response,
+    length: Option<u64>,
+    body: impl futures::Stream<Item = Result<bytes::Bytes>>,
     size: u64,
     sha256: &str,
     paths: &Paths,
@@ -815,15 +817,17 @@ async fn save_response(
     dest: &Path,
 ) -> Result<Option<&'static str>> {
     ensure!(
-        response.content_length().is_none_or(|n| n == size),
+        length.is_none_or(|n| n == size),
         "Shared file size does not match the email"
     );
     let tmp = filesystem::stage(dest, &[])?;
     let mut out = tokio::fs::File::from_std(tmp.reopen()?);
     let mut digest = Sha256::new();
     let mut len = 0;
+    use futures::TryStreamExt;
     use tokio::io::AsyncWriteExt;
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
+    let mut body = std::pin::pin!(body);
+    while let Some(chunk) = body.try_next().await? {
         len += chunk.len() as u64;
         ensure!(len <= size, "Shared file exceeds the expected size");
         digest.update(&chunk);

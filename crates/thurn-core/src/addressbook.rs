@@ -1,6 +1,7 @@
 //! Sync CardDAV and Microsoft Graph address books to the local vCard index and write
 //! contact edits back to the server.
 
+mod backend;
 mod import;
 pub use crate::config::endpoints::contact_accounts as accounts;
 pub use crate::model::contact::{Book, Entry};
@@ -12,6 +13,7 @@ use crate::store::{Store, local_pim};
 use crate::config::LOCAL_PIM;
 use crate::Paths;
 use anyhow::Result;
+use backend::{ContactBackend, ContactFolders};
 use thurn_dav::vcard::Card;
 use thurn_dav::Kind;
 
@@ -39,14 +41,13 @@ async fn graph(acct: &Account, paths: &Paths) -> Result<crate::graph::client::Gr
 }
 
 /// Refresh the folder listing and store contacts whose ETags changed.
-async fn sync_graph(acct: &Account, paths: &Paths) -> Result<usize> {
-    let g = graph(acct, paths).await?;
+async fn sync_graph_with(g: &impl ContactFolders, account: &str, paths: &Paths) -> Result<usize> {
     let folders = g.folders().await?;
     let store = Store::open(paths)?;
     let mut keep = vec![];
     let mut changed = 0;
     for (url, name) in folders {
-        let id = graph_book(&store, &acct.name, &url, name.as_deref())?;
+        let id = graph_book(&store, account, &url, name.as_deref())?;
         keep.push(id);
         let have = store.cards(Some(id))?;
         let now = g.list(&url).await?;
@@ -62,7 +63,7 @@ async fn sync_graph(acct: &Account, paths: &Paths) -> Result<usize> {
             }
         }
     }
-    store.drop_books(&acct.name, &keep)?;
+    store.drop_books(account, &keep)?;
     Ok(changed)
 }
 
@@ -82,7 +83,7 @@ pub use crate::dav_client::{client, client_for};
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
     if acct.jmap_contacts() { return crate::jmap_contacts::sync(acct, paths).await.map(Into::into); }
     if uses_graph(acct) {
-        return sync_graph(acct, paths).await.map(Into::into);
+        return sync_graph_with(&graph(acct, paths).await?, &acct.name, paths).await.map(Into::into);
     }
     let c = client(acct, paths, Kind::Contacts).await?;
     let found = c.collections(Kind::Contacts).await.map_err(|e| hint(acct, e))?;
@@ -122,51 +123,44 @@ pub async fn save(acct: &Account, paths: &Paths, book: &Book, entry: Option<&Ent
     if book.account == LOCAL_PIM { return local_pim::save_card(paths, book, entry, card); }
     if acct.jmap_contacts() { return crate::jmap_contacts::save(acct, paths, book, entry, card).await; }
     if uses_graph(acct) {
-        let g = graph(acct, paths).await?;
-        let st = match entry {
-            Some(e) => g.update(&e.url, &e.etag, card).await?,
-            None => g.create(&book.url, card).await?,
-        };
-        let store = Store::open(paths)?;
-        store.put_card(book.id, &st.url, &st.etag, &st.data)?;
-        return Ok(st.url);
+        return save_with(&graph(acct, paths).await?, paths, None, book, entry, card).await;
     }
     let c = client(acct, paths, Kind::Contacts).await?;
     let store = Store::open(paths)?;
-    let data = card.to_string();
-    let (url, etag) = match entry {
-        Some(e) => {
-            let new = c.put(Kind::Contacts, &e.url, &data, Some(&e.etag)).await?;
-            (e.url.clone(), new)
-        }
-        None => {
-            let url = c.new_url(Kind::Contacts, &book.url, &card.uid())?;
-            let new = c.put(Kind::Contacts, &url, &data, None).await?;
-            (url, new)
-        }
+    save_with(&c, paths, Some(store), book, entry, card).await
+}
+
+/// `store`: index opened before server write (CardDAV). `None` opens it after (Graph).
+async fn save_with(b: &impl ContactBackend, paths: &Paths, store: Option<Store>, book: &Book, entry: Option<&Entry>, card: &Card) -> Result<String> {
+    let new = match entry {
+        Some(e) => b.update(&e.url, &e.etag, card).await?,
+        None => b.create(&book.url, card).await?,
     };
-    match etag {
-        Some(etag) => store.put_card(book.id, &url, &etag, &data)?,
+    let store = match store {
+        Some(s) => s,
+        None => Store::open(paths)?,
+    };
+    match new.etag {
+        Some(etag) => store.put_card(book.id, &new.url, &etag, &new.data)?,
         // Fetch the server copy when a write returns no ETag.
         None => {
-            for item in c.fetch(Kind::Contacts, &book.url, std::slice::from_ref(&url)).await? {
+            for item in b.fetch(&book.url, &new.url).await? {
                 store.put_card(book.id, &item.url, &item.etag, &item.data)?;
             }
         }
     }
-    Ok(url)
+    Ok(new.url)
 }
 
 pub async fn delete(acct: &Account, paths: &Paths, entry: &Entry) -> Result<()> {
     if acct.name == LOCAL_PIM { return local_pim::delete_card(paths, entry); }
     if acct.jmap_contacts() { return crate::jmap_contacts::delete(acct, paths, entry).await; }
-    if uses_graph(acct) {
-        graph(acct, paths).await?.delete(&entry.url, &entry.etag).await?;
-        Store::open(paths)?.delete_card(entry.book, &entry.url)?;
-        return Ok(());
-    }
-    let c = client(acct, paths, Kind::Contacts).await?;
-    c.delete(&entry.url, Some(&entry.etag)).await?;
+    if uses_graph(acct) { return delete_with(&graph(acct, paths).await?, paths, entry).await; }
+    delete_with(&client(acct, paths, Kind::Contacts).await?, paths, entry).await
+}
+
+async fn delete_with(b: &impl ContactBackend, paths: &Paths, entry: &Entry) -> Result<()> {
+    b.delete(&entry.url, &entry.etag).await?;
     Store::open(paths)?.delete_card(entry.book, &entry.url)?;
     Ok(())
 }
@@ -177,6 +171,10 @@ pub use crate::calendar::collections::{calendar_servers, calendars};
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use super::backend::fake::Fake;
+    use crate::send::block_on;
+
     #[test]
     fn export_keeps_raw_cards_and_only_the_selected_book() -> anyhow::Result<()> {
         use super::*;
@@ -288,6 +286,109 @@ mod tests {
         assert_eq!(store.books()?.iter().find(|b| b.id == book).map(|b| b.name.as_str()), Some("Work"));
         let new = graph_book(&store, "m", "https://graph.microsoft.com/v1.0/me/contactFolders/N/contacts", None)?;
         assert_eq!(store.books()?.iter().find(|b| b.id == new).map(|b| b.name.as_str()), Some("Contacts folder"));
+        Ok(())
+    }
+
+    /// Store with one book `/b/` that holds card `/b/1`, ETag `e1`, name `Old`.
+    fn indexed() -> anyhow::Result<(tempfile::TempDir, Paths, Book, Entry)> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
+        let store = Store::open(&paths)?;
+        let id = store.upsert_book("a", "/b/", "Book")?;
+        let card = Card::new("1", "Old");
+        store.put_card(id, "/b/1", "e1", &card.to_string())?;
+        let book = Book { id, account: "a".into(), url: "/b/".into(), name: "Book".into() };
+        let entry = Entry { id: store.cards(Some(id))?[0].id, book: id, url: "/b/1".into(), etag: "e1".into(), card };
+        Ok((dir, paths, book, entry))
+    }
+
+    /// URL, ETag and name of every cached card, sorted.
+    fn cached(paths: &Paths) -> Vec<(String, String, String)> {
+        let mut all: Vec<_> = Store::open(paths).unwrap().cards(None).unwrap().into_iter()
+            .map(|c| (c.url, c.etag, thurn_dav::vcard::parse(&c.data).unwrap().name())).collect();
+        all.sort();
+        all
+    }
+
+    fn row(url: &str, etag: &str, name: &str) -> (String, String, String) { (url.into(), etag.into(), name.into()) }
+
+    #[test]
+    fn failed_server_writes_leave_the_index_untouched() -> anyhow::Result<()> {
+        let (_dir, paths, book, entry) = indexed()?;
+        let new = Card::new("2", "New");
+        for (fail, sent) in [("create", "create /b/"), ("update", "update /b/1 e1"), ("delete", "delete /b/1 e1")] {
+            // CardDAV opens index first, Graph opens it after write.
+            for early in [true, false] {
+                let fake = Fake { fail: Some(fail), etag: Some("e2"), ..Fake::default() };
+                let store = early.then(|| Store::open(&paths)).transpose()?;
+                let result = match fail {
+                    "create" => block_on(save_with(&fake, &paths, store, &book, None, &new)).map(|_| ()),
+                    "update" => block_on(save_with(&fake, &paths, store, &book, Some(&entry), &new)).map(|_| ()),
+                    _ => block_on(delete_with(&fake, &paths, &entry)),
+                };
+                assert!(result.is_err(), "{fail}");
+                assert_eq!(*fake.calls.lock().unwrap(), [sent]);
+                assert_eq!(cached(&paths), [row("/b/1", "e1", "Old")], "{fail}");
+            }
+        }
+        let fake = Fake::default();
+        block_on(delete_with(&fake, &paths, &entry))?;
+        assert!(cached(&paths).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn write_without_an_etag_stores_the_server_copy() -> anyhow::Result<()> {
+        let (_dir, paths, book, entry) = indexed()?;
+        let sent = Card::new("1", "Sent");
+        let copy = vec![thurn_dav::Item { url: "/b/1".into(), etag: "s1".into(), data: Card::new("1", "Server").to_string() }];
+        let fake = Fake { copy: copy.clone(), ..Fake::default() };
+        let url = block_on(save_with(&fake, &paths, Some(Store::open(&paths)?), &book, Some(&entry), &sent))?;
+        assert_eq!(url, "/b/1");
+        assert_eq!(*fake.calls.lock().unwrap(), ["update /b/1 e1", "fetch /b/ /b/1"]);
+        assert_eq!(cached(&paths), [row("/b/1", "s1", "Server")]);
+        // ETag in reply: sent card is stored, nothing fetched.
+        let fake = Fake { etag: Some("e2"), copy, ..Fake::default() };
+        block_on(save_with(&fake, &paths, Some(Store::open(&paths)?), &book, Some(&entry), &sent))?;
+        assert_eq!(*fake.calls.lock().unwrap(), ["update /b/1 e1"]);
+        assert_eq!(cached(&paths), [row("/b/1", "e2", "Sent")]);
+        Ok(())
+    }
+
+    #[test]
+    fn graph_sync_stores_changes_and_drops_only_after_a_complete_listing() -> anyhow::Result<()> {
+        let (_dir, paths, book, _) = indexed()?;
+        let store = Store::open(&paths)?;
+        store.put_card(book.id, "/b/2", "e1", &Card::new("2", "Old").to_string())?;
+        store.put_card(book.id, "/b/3", "e1", &Card::new("3", "Old").to_string())?;
+        let gone = store.upsert_book("a", "/gone/", "Gone")?;
+        store.put_card(gone, "/gone/1", "e1", &Card::new("g", "Old").to_string())?;
+        let other = store.upsert_book("other", "/other/", "Other")?;
+        store.put_card(other, "/other/1", "e1", &Card::new("o", "Old").to_string())?;
+        let before = cached(&paths);
+        // `/b/1` unchanged, `/b/2` edited, `/b/3` vanished, `/n/1` new.
+        let mut fake = Fake {
+            folders: vec![("/b/", "Book"), ("/n/", "New")],
+            cards: vec![("/b/", "/b/1", "e1"), ("/b/", "/b/2", "e2"), ("/n/", "/n/1", "e1")],
+            ..Fake::default()
+        };
+        for fail in ["folders", "list /b/"] {
+            fake.fail = Some(fail);
+            assert!(block_on(sync_graph_with(&fake, "a", &paths)).is_err());
+            assert_eq!(cached(&paths), before, "{fail}");
+        }
+        // First folder is committed, vanished book waits for complete pass.
+        fake.fail = Some("list /n/");
+        assert!(block_on(sync_graph_with(&fake, "a", &paths)).is_err());
+        assert!(store.books()?.iter().any(|b| b.id == gone));
+        assert_eq!(cached(&paths), [row("/b/1", "e1", "Old"), row("/b/2", "e2", "Server e2"), row("/gone/1", "e1", "Old"), row("/other/1", "e1", "Old")]);
+        store.put_card(book.id, "/b/2", "e1", &Card::new("2", "Old").to_string())?;
+        store.put_card(book.id, "/b/3", "e1", &Card::new("3", "Old").to_string())?;
+        fake.fail = None;
+        assert_eq!(block_on(sync_graph_with(&fake, "a", &paths))?, 3);
+        assert_eq!(cached(&paths), [row("/b/1", "e1", "Old"), row("/b/2", "e2", "Server e2"), row("/n/1", "e1", "Server e1"), row("/other/1", "e1", "Old")]);
+        assert!(!store.books()?.iter().any(|b| b.id == gone));
+        assert_eq!(block_on(sync_graph_with(&fake, "a", &paths))?, 0);
         Ok(())
     }
 

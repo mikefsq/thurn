@@ -2,6 +2,27 @@
 //! collection when available, even when the account has several services.
 use super::*;
 
+/// Event and collection writes to one provider.
+pub(super) trait CalendarBackend {
+    async fn rename_collection(&self, acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()>;
+    async fn delete_collection(&self, acct: &Account, paths: &Paths, cal: &Calendar, remove_contents: bool) -> Result<()>;
+    async fn remove(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()>;
+    async fn replace(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, root: Component) -> Result<()>;
+    /// None: provider already has this event.
+    async fn insert(&self, acct: &Account, paths: &Paths, cal: &Calendar, root: &mut Component, uid: &str) -> Result<Option<String>>;
+    /// None: provider cannot move in place, copy then delete.
+    #[allow(clippy::too_many_arguments)]
+    async fn move_within(&self, from_acct: &Account, to_acct: &Account, paths: &Paths, from: &Calendar, to: &Calendar, o: &Object, root: &mut Component) -> Result<Option<String>>;
+    /// Fail early when move source cannot be removed.
+    async fn check_source(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    async fn create_successor(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, edit: &Edit, root: &mut Component, uid: &str, instance: i64) -> Result<()>;
+    /// Graph only: edit changed fields of whole series.
+    async fn update_fields(&self, acct: &Account, paths: &Paths, o: &Object, e: &Edit) -> Result<()>;
+    /// Graph only: replace repeat rule of series.
+    async fn set_rule(&self, acct: &Account, paths: &Paths, o: &Object, rule: &str, root: &Component, instance: i64) -> Result<()>;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Backend { Local, Jmap, Graph, CalDav }
 
@@ -12,8 +33,10 @@ impl Backend {
         else if acct.jmap_calendars() && !cal.is_some_and(|c| c.details.service==Service::CalDav) { Self::Jmap }
         else { Self::CalDav }
     }
+}
 
-    pub(super) async fn rename_collection(self, acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
+impl CalendarBackend for Backend {
+    async fn rename_collection(&self, acct: &Account, paths: &Paths, cal: &Calendar, name: &str, color: &str) -> Result<()> {
         match self {
             Backend::Local => return local_pim::set_calendar(paths, cal, name, color),
             Backend::Jmap => return crate::jmap_calendar::change_calendar(acct, paths, cal, name, color, None).await,
@@ -28,7 +51,7 @@ impl Backend {
         Ok(())
     }
 
-    pub(super) async fn delete_collection(self, acct: &Account, paths: &Paths, cal: &Calendar, remove_contents: bool) -> Result<()> {
+    async fn delete_collection(&self, acct: &Account, paths: &Paths, cal: &Calendar, remove_contents: bool) -> Result<()> {
         match self {
             Backend::Local => return local_pim::delete_calendar(paths, cal),
             Backend::Jmap => return crate::jmap_calendar::change_calendar(acct, paths, cal, "", "", Some(remove_contents)).await,
@@ -47,7 +70,7 @@ impl Backend {
         store.drop_calendars(&cal.account, &keep)
     }
 
-    pub(super) async fn remove(self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
+    async fn remove(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
         match self {
             Backend::Local => return local_pim::delete_event(paths, cal, o),
             Backend::Graph => return crate::graph_calendar::delete(acct, paths, cal, o).await,
@@ -61,7 +84,7 @@ impl Backend {
         Ok(())
     }
 
-    async fn replace(self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, mut root: Component) -> Result<()> {
+    async fn replace(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, mut root: Component) -> Result<()> {
         match self {
             Backend::Local => return local_pim::save_event(paths, cal, Some(o), &root).map(drop),
             Backend::Graph => return crate::graph_calendar::put_ical(acct, paths, cal, &root, Some(o)).await.map(drop),
@@ -79,7 +102,7 @@ impl Backend {
 
     // A duplicate Graph invitation opens the existing appointment. For a move
     // the same outcome must be an error so the source is never deleted.
-    async fn insert(self, acct: &Account, paths: &Paths, cal: &Calendar, root: &mut Component, uid: &str) -> Result<Option<String>> {
+    async fn insert(&self, acct: &Account, paths: &Paths, cal: &Calendar, root: &mut Component, uid: &str) -> Result<Option<String>> {
         match self {
             Self::Local => local_pim::save_event(paths, cal, None, root).map(Some),
             Self::Graph => crate::graph_calendar::write_ical(acct, paths, cal, root, None).await,
@@ -89,6 +112,41 @@ impl Backend {
             }
             Self::CalDav => insert_dav(acct, paths, cal, root, uid, false).await.map(Some),
         }
+    }
+
+    // A move within one backend can preserve the original remote identity.
+    async fn move_within(&self, from_acct: &Account, to_acct: &Account, paths: &Paths, from: &Calendar, to: &Calendar, o: &Object, root: &mut Component) -> Result<Option<String>> {
+        if *self == Backend::Local && from.is_local() { return local_pim::move_event(paths, from, to, o, root).map(Some); }
+        if *self == Backend::Jmap && from_acct.jmap_calendars() && from.account == to.account && crate::jmap_calendar::same_source(from, to)? {
+            no_scheduling(root);
+            return crate::jmap_calendar::put(to_acct, paths, to, root, Some(o), Some(from)).await.map(Some);
+        }
+        Ok(None)
+    }
+
+    async fn check_source(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
+        if *self == Backend::Jmap {
+            crate::jmap_calendar::check_remove(acct, paths, cal, o).await?;
+        }
+        Ok(())
+    }
+
+    async fn create_successor(&self, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, edit: &Edit, root: &mut Component, uid: &str, instance: i64) -> Result<()> {
+        match self {
+            // Local split writes both halves in one transaction.
+            Backend::Local => unreachable!(),
+            Backend::Jmap => crate::jmap_calendar::create_successor(acct, paths, cal, o, root).await,
+            Backend::Graph => crate::graph_calendar::create_successor(acct, paths, cal, o, edit, root, instance).await,
+            Backend::CalDav => insert_dav(acct, paths, cal, root, uid, true).await.map(drop),
+        }
+    }
+
+    async fn update_fields(&self, acct: &Account, paths: &Paths, o: &Object, e: &Edit) -> Result<()> {
+        crate::graph_calendar::update(acct, paths, o, e).await
+    }
+
+    async fn set_rule(&self, acct: &Account, paths: &Paths, o: &Object, rule: &str, root: &Component, instance: i64) -> Result<()> {
+        crate::graph_calendar::set_rule(acct, paths, o, rule, root, instance).await
     }
 }
 
@@ -102,13 +160,21 @@ pub(super) async fn check_remove(c: &Client, acct: &Account, cal: &Calendar) -> 
 }
 
 pub(crate) async fn insert_invitation(acct: &Account, paths: &Paths, cal: &Calendar, root: &mut Component, uid: &str) -> Result<Option<String>> {
-    anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
-    cal.require_add(root.children_named("VTODO").next().is_some())?;
-    Backend::of(acct, Some(cal)).insert(acct, paths, cal, root, uid).await
+    insert_invitation_with(&Backend::of(acct, Some(cal)), acct, paths, cal, root, uid).await
 }
 
-pub(super) async fn insert(acct: &Account, paths: &Paths, cal: &Calendar, mut root: Component, uid: &str) -> Result<String> {
-    insert_invitation(acct, paths, cal, &mut root, uid).await?
+async fn insert_invitation_with(backend: &impl CalendarBackend, acct: &Account, paths: &Paths, cal: &Calendar, root: &mut Component, uid: &str) -> Result<Option<String>> {
+    anyhow::ensure!(acct.name == cal.account, "Calendar account changed");
+    cal.require_add(root.children_named("VTODO").next().is_some())?;
+    backend.insert(acct, paths, cal, root, uid).await
+}
+
+pub(super) async fn insert(acct: &Account, paths: &Paths, cal: &Calendar, root: Component, uid: &str) -> Result<String> {
+    insert_with(&Backend::of(acct, Some(cal)), acct, paths, cal, root, uid).await
+}
+
+async fn insert_with(backend: &impl CalendarBackend, acct: &Account, paths: &Paths, cal: &Calendar, mut root: Component, uid: &str) -> Result<String> {
+    insert_invitation_with(backend, acct, paths, cal, &mut root, uid).await?
         .context("This event already exists in Microsoft 365. The calendar has been refreshed.")
 }
 
@@ -171,9 +237,13 @@ pub(crate) async fn store_after_put(c: &Client, paths: &Paths, cal: &Calendar, u
 
 /// Require the cached server version before replacing the event.
 pub(crate) async fn put_back(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, root: Component) -> Result<()> {
+    put_back_with(&Backend::of(acct, Some(cal)), acct, paths, cal, o, root).await
+}
+
+pub(super) async fn put_back_with(backend: &impl CalendarBackend, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, root: Component) -> Result<()> {
     anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     anyhow::ensure!(cal.can_update(), "{} is read only", cal.name);
-    Backend::of(acct, Some(cal)).replace(acct, paths, cal, o, root).await
+    backend.replace(acct, paths, cal, o, root).await
 }
 
 /// Return the URL assigned to the created event.
@@ -195,21 +265,30 @@ pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> 
 
 /// Editing the master affects the whole series.
 pub async fn update(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, e: &Edit) -> Result<()> {
+    update_with(&Backend::of(acct, Some(cal)), acct, paths, cal, o, uid, e).await
+}
+
+pub(super) async fn update_with(backend: &impl CalendarBackend, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object, uid: &str, e: &Edit) -> Result<()> {
     anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     if crate::graph_calendar::is_graph(cal) {
         if !cal.can_edit() {
             bail!("{} is read only", cal.name);
         }
-        return crate::graph_calendar::update(acct, paths, o, e).await;
+        return backend.update_fields(acct, paths, o, e).await;
     }
     let mut root = o.ical.clone();
     apply_series(&mut root, uid, e, Some((acct, paths)))?;
-    put_back(acct, paths, cal, o, root).await
+    put_back_with(backend, acct, paths, cal, o, root).await
 }
 
 /// Apply pending edits and store the whole series at the destination before deleting the source.
 #[allow(clippy::too_many_arguments)]
 pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from: &Calendar, to: &Calendar, o: &Object, uid: &str, edit: Option<&Edit>) -> Result<String> {
+    move_with(&Backend::of(from_acct, Some(from)), &Backend::of(to_acct, Some(to)), from_acct, to_acct, paths, from, to, o, uid, edit).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn move_with(source: &impl CalendarBackend, dest: &impl CalendarBackend, from_acct: &Account, to_acct: &Account, paths: &Paths, from: &Calendar, to: &Calendar, o: &Object, uid: &str, edit: Option<&Edit>) -> Result<String> {
     anyhow::ensure!(from_acct.name == from.account && to_acct.name == to.account && o.calendar == from.id, "Calendar changed");
     anyhow::ensure!(from.can_remove() && (edit.is_none() || from.can_edit()), "{} is read only", from.name);
     to.require_add(false)?;
@@ -223,20 +302,12 @@ pub async fn move_to(from_acct: &Account, to_acct: &Account, paths: &Paths, from
     if let Some(e) = edit {
         apply_series(&mut root, uid, e, Some((from_acct, paths)))?;
     }
-    // A move within one backend can preserve the original remote identity.
-    let dest = Backend::of(to_acct, Some(to));
-    if dest == Backend::Local && from.is_local() { return local_pim::move_event(paths, from, to, o, &root); }
-    if dest == Backend::Jmap && from_acct.jmap_calendars() && from.account == to.account && crate::jmap_calendar::same_source(from, to)? {
-        no_scheduling(&mut root);
-        return crate::jmap_calendar::put(to_acct, paths, to, &root, Some(o), Some(from)).await;
-    }
+    if let Some(url) = dest.move_within(from_acct, to_acct, paths, from, to, o, &mut root).await? { return Ok(url); }
     // Avoid making a copy when the source cannot be removed. The actual
     // deletion repeats the check after the destination write.
-    if Backend::of(from_acct, Some(from)) == Backend::Jmap {
-        crate::jmap_calendar::check_remove(from_acct, paths, from, o).await?;
-    }
-    let url = backend::insert(to_acct, paths, to, root, uid).await.with_context(|| format!("adding it to {}", to.name))?;
-    delete(from_acct, paths, from, o).await.with_context(|| format!("it is now in {} too, but removing it from {} failed", to.name, from.name))?;
+    source.check_source(from_acct, paths, from, o).await?;
+    let url = insert_with(dest, to_acct, paths, to, root, uid).await.with_context(|| format!("adding it to {}", to.name))?;
+    delete_with(source, from_acct, paths, from, o).await.with_context(|| format!("it is now in {} too, but removing it from {} failed", to.name, from.name))?;
     Ok(url)
 }
 
@@ -272,9 +343,13 @@ pub async fn update_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Objec
 
 /// Delete the entire series, including exceptions.
 pub async fn delete(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
+    delete_with(&Backend::of(acct, Some(cal)), acct, paths, cal, o).await
+}
+
+async fn delete_with(backend: &impl CalendarBackend, acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
     anyhow::ensure!(acct.name == cal.account && o.calendar == cal.id, "Calendar changed");
     anyhow::ensure!(cal.can_remove(), "{} is read only", cal.name);
-    Backend::of(acct, Some(cal)).remove(acct, paths, cal, o).await
+    backend.remove(acct, paths, cal, o).await
 }
 
 /// Add an EXDATE for the selected slot.
@@ -298,10 +373,10 @@ pub async fn delete_one(acct: &Account, paths: &Paths, cal: &Calendar, o: &Objec
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(super) mod tests {
+    use super::{*, fake::Fake};
 
-    fn inputs() -> (Account, Calendar) {
+    pub(in crate::calendar) fn inputs() -> (Account, Calendar) {
         let (_, ctx, ..) = crate::sync::maildir_tests::fixture();
         let cal = Calendar { id:1, account:"a".into(), url:"https://dav.example/cal".into(), name:"Calendar".into(),
             color:String::new(), readonly:false, delegated:false, details: Default::default(), visible: true, sync_enabled: true, components:vec![] };
@@ -327,5 +402,43 @@ mod tests {
         let paths = Paths { data_dir: Default::default(), config_file: Default::default() };
         let err = create_task(&acct, &paths, &cal, "test", None).await.unwrap_err();
         assert!(err.to_string().contains("Tasks are not supported on JMAP"));
+    }
+
+    /// Move one event from Calendar to Archive.
+    async fn run_move(fake: &Fake) -> Result<String> {
+        let (acct, from) = inputs();
+        let to = Calendar { id: 2, url: "https://dav.example/archive".into(), name: "Archive".into(), ..from.clone() };
+        let o = crate::calendar::tests::obj(crate::calendar::tests::SERIES);
+        let paths = Paths { data_dir: Default::default(), config_file: Default::default() };
+        move_with(fake, fake, &acct, &acct, &paths, &from, &to, &o, "s1", None).await
+    }
+
+    #[tokio::test]
+    async fn move_writes_destination_before_deleting_source() {
+        let fake = Fake::default();
+        assert_eq!(run_move(&fake).await.unwrap(), "new");
+        assert_eq!(fake.ops(), ["move_within Archive", "check_source Calendar", "insert Archive", "remove Calendar"]);
+    }
+
+    #[tokio::test]
+    async fn move_keeps_source_when_destination_is_not_written() {
+        let fake = Fake { fail: "insert", ..Default::default() };
+        assert_eq!(format!("{:#}", run_move(&fake).await.unwrap_err()), "adding it to Archive: insert failed");
+        assert!(!fake.ops().contains(&"remove Calendar".into()));
+
+        let fake = Fake { duplicate: true, ..Default::default() };
+        assert!(format!("{:#}", run_move(&fake).await.unwrap_err()).contains("already exists"));
+        assert!(!fake.ops().contains(&"remove Calendar".into()));
+
+        let fake = Fake { fail: "check_source", ..Default::default() };
+        run_move(&fake).await.unwrap_err();
+        assert!(!fake.ops().contains(&"insert Archive".into()));
+    }
+
+    #[tokio::test]
+    async fn move_reports_both_copies_when_source_delete_fails() {
+        let fake = Fake { fail: "remove", ..Default::default() };
+        assert_eq!(format!("{:#}", run_move(&fake).await.unwrap_err()),
+            "it is now in Archive too, but removing it from Calendar failed: remove failed");
     }
 }

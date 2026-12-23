@@ -2,6 +2,7 @@
 
 pub mod outbox;
 mod recovery;
+pub(crate) mod submit;
 pub use recovery::{EditorCopy, unconfirmed_id};
 
 use crate::Paths;
@@ -9,6 +10,7 @@ use crate::compose::{Built, Draft, DraftSource};
 use crate::config::{Account, Auth, Security};
 use crate::store::{self, Store};
 use crate::{imap, oauth};
+use submit::{Submit, Transport};
 use anyhow::{Context, Result};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
@@ -200,7 +202,11 @@ fn client_files_sent_smtp(acct: &Account) -> bool {
 /// Sends a message built elsewhere and files its Sent copy (when the
 /// server doesn't); the copy reaches the server with the next sync.
 pub async fn transmit_and_file(acct: &Account, paths: &Paths, built: &Built) -> Result<()> {
-    let route = transmit(acct, paths, built).await?;
+    transmit_and_file_with(acct, paths, built, &Transport).await
+}
+
+async fn transmit_and_file_with(acct: &Account, paths: &Paths, built: &Built, server: &impl Submit) -> Result<()> {
+    let route = server.submit(acct, paths, built).await?;
     if files_copy(acct, route) {
         let store = Store::open(paths)?;
         if store.deliver_local(&acct.name, "sent", &built.sent_copy, store::SEEN)?.is_none() {
@@ -212,13 +218,13 @@ pub async fn transmit_and_file(acct: &Account, paths: &Paths, built: &Built) -> 
 
 /// Build and transmit the draft, file the Sent copy and mark the source answered. The caller
 /// handles recovery on failure.
-async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Draft) -> Result<String> {
+async fn send_draft(acct: &Account, paths: &Paths, store: &mut Store, draft: &Draft, server: &impl Submit) -> Result<String> {
     acct.require_mail()?;
     anyhow::ensure!(acct.name == draft.account, "draft belongs to account {}", draft.account);
     let built = crate::sharing::build(paths, draft).await?;
     let previous = unconfirmed_id(paths, draft)?;
     recovery::record(paths, draft, Some(&built.message_id)).context("Cannot record delivery attempt")?;
-    let route = match transmit(acct, paths, &built).await {
+    let route = match server.submit(acct, paths, &built).await {
         Ok(route) => route,
         Err(e) if e.downcast_ref::<NotSent>().is_some() || not_sent(&e) => {
             // A rejected retry cannot settle an earlier ambiguous attempt.
@@ -288,12 +294,16 @@ pub fn postpone(store: &Store, draft: &Draft) -> Result<Option<std::path::PathBu
 pub enum ComposeAction { Send, Save, Schedule }
 
 /// Acknowledge submission or persistence before the editor releases its draft.
-pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft: Draft, action: ComposeAction) -> Result<String> {
+pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, draft: Draft, action: ComposeAction) -> Result<String> {
+    finish_with(acct, paths, store, draft, action, &Transport).await
+}
+
+async fn finish_with(acct: &Account, paths: &Paths, store: &mut Store, mut draft: Draft, action: ComposeAction, server: &impl Submit) -> Result<String> {
     acct.require_mail()?;
     anyhow::ensure!(acct.name == draft.account, "Draft account has changed");
     let key = recovery_key(&draft);
     let mut message = match action {
-        ComposeAction::Send => match send_draft(acct, paths, store, &draft).await {
+        ComposeAction::Send => match send_draft(acct, paths, store, &draft, server).await {
             Ok(summary) => summary,
             Err(e) if draft.check().is_err() => return Err(e),
             Err(e) => {
@@ -423,6 +433,7 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::submit::fake::Fake;
 
     /// Exercise TLS setup with the crypto providers linked into the production binary.
     #[tokio::test]
@@ -511,19 +522,94 @@ mod tests {
         let (cfg, draft) = local_draft(fake_smtp(Script::DropAfterData).await);
         let raw = draft.build_unchecked()?.sent_copy;
         let mut store = Store::open(&paths)?;
-        send_draft(&cfg.accounts[0], &paths, &mut store, &draft).await.unwrap_err();
+        send_draft(&cfg.accounts[0], &paths, &mut store, &draft, &Transport).await.unwrap_err();
         let id = unconfirmed_id(&paths, &draft)?.unwrap();
         drop(store);
         let reopened = Draft::edit_as_new(&cfg, "a", &raw, true)?;
         assert_eq!(unconfirmed_id(&paths, &reopened)?.as_ref(), Some(&id));
         let mut store = Store::open(&paths)?;
         let (reject, _) = local(fake_smtp(Script::RefuseData).await);
-        assert!(send_draft(&reject, &paths, &mut store, &reopened).await.is_err());
+        assert!(send_draft(&reject, &paths, &mut store, &reopened, &Transport).await.is_err());
         assert_eq!(unconfirmed_id(&paths, &reopened)?, Some(id));
         assert!(unconfirmed_id(&paths, &Draft::new(&cfg, "a")?)?.is_none());
         let (ok, _) = local(fake_smtp(Script::Accept).await);
-        send_draft(&ok, &paths, &mut store, &reopened).await?;
+        send_draft(&ok, &paths, &mut store, &reopened, &Transport).await?;
         assert!(unconfirmed_id(&paths, &reopened)?.is_none());
+        Ok(())
+    }
+
+    /// Store with Drafts, Sent and an INBOX message that draft answers.
+    fn answering() -> Result<(tempfile::TempDir, Paths, Account, Store, Draft, [PathBuf; 2])> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths { data_dir: dir.path().into(), config_file: dir.path().join("config.toml") };
+        let (cfg, mut draft) = local_draft(1);
+        let store = Store::open(&paths)?;
+        let drafts = store.upsert_folder("a", "Drafts", Some("/"), Some("drafts"), true)?;
+        let sent = store.upsert_folder("a", "Sent", Some("/"), Some("sent"), true)?;
+        let inbox = store.upsert_folder("a", "INBOX", Some("/"), Some("inbox"), true)?;
+        let raw = b"Message-ID: <orig@example.org>\r\n\r\nhi";
+        store.insert_headers(inbox, &[store::parse_header(1, raw, None, raw.len() as u32, 0)])?;
+        draft.answers = Some(store.uids_in(inbox)?[0].0);
+        let folders = [store.dir(drafts)?, store.dir(sent)?];
+        Ok((dir, paths, cfg.accounts[0].clone(), store, draft, folders))
+    }
+
+    fn files(dir: &std::path::Path) -> Vec<Vec<u8>> {
+        crate::maildir::list(dir).unwrap().iter().map(|e| std::fs::read(dir.join(e.rel())).unwrap()).collect()
+    }
+
+    fn answered(store: &Store, draft: &Draft) -> bool {
+        store.row(draft.answers.unwrap()).unwrap().unwrap().flags & store::ANSWERED != 0
+    }
+
+    #[tokio::test]
+    async fn failed_send_keeps_text_and_only_ambiguous_one_keeps_receipt() -> Result<()> {
+        for ambiguous in [true, false] {
+            let (_dir, paths, acct, mut store, draft, [drafts, sent]) = answering()?;
+            let server = Fake::new(|built| {
+                // Crash during submission must leave receipt behind.
+                assert_eq!(unconfirmed_id(&paths, &draft).unwrap().as_ref(), Some(&built.message_id));
+                let e = anyhow::anyhow!("connection lost");
+                Err(if ambiguous { e } else { e.context(NotSent) })
+            });
+            let err = finish_with(&acct, &paths, &mut store, draft.clone(), ComposeAction::Send, &server).await.unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("Text kept in Drafts"), "{text}");
+            assert_eq!(text.contains("Delivery unconfirmed"), ambiguous, "{text}");
+            assert_eq!(not_sent(&err), !ambiguous);
+            assert_eq!(unconfirmed_id(&paths, &draft)?, ambiguous.then(|| server.sent()[0].clone()));
+            let kept = files(&drafts);
+            assert!(kept.len() == 1 && String::from_utf8_lossy(&kept[0]).contains("hello"));
+            assert!(files(&sent).is_empty() && !answered(&store, &draft));
+            assert_eq!(server.calls(), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn accepted_send_marks_answered_and_files_copy_unless_graph_did() -> Result<()> {
+        for (route, copies) in [(Route::Smtp, 1), (Route::Graph, 0)] {
+            let (_dir, paths, acct, mut store, draft, [drafts, sent]) = answering()?;
+            let server = Fake::new(|_| Ok(route));
+            let said = finish_with(&acct, &paths, &mut store, draft.clone(), ComposeAction::Send, &server).await?;
+            assert_eq!(said.contains("(copy in Sent)"), copies == 1, "{said}");
+            assert_eq!(said.contains("Exchange keeps the copy"), copies == 0, "{said}");
+            assert_eq!(files(&sent).len(), copies);
+            assert!(files(&drafts).is_empty() && answered(&store, &draft));
+            assert!(unconfirmed_id(&paths, &draft)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transmit_and_file_copies_only_accepted_mail_graph_did_not_file() -> Result<()> {
+        for (route, copies) in [(Some(Route::Smtp), 1), (Some(Route::Graph), 0), (None, 0)] {
+            let (_dir, paths, acct, _store, draft, [_, sent]) = answering()?;
+            let built = draft.build()?;
+            let server = Fake::new(|_| route.context("refused"));
+            assert_eq!(transmit_and_file_with(&acct, &paths, &built, &server).await.is_ok(), route.is_some());
+            assert_eq!(files(&sent), vec![built.sent_copy.clone(); copies]);
+        }
         Ok(())
     }
 

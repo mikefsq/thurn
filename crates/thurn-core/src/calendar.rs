@@ -39,6 +39,8 @@ pub mod collections;
 pub mod input;
 mod backend;
 pub use backend::*;
+#[cfg(test)]
+mod fake;
 
 /// A single occurrence in the requested display zone.
 #[derive(Clone, Debug)]

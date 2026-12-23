@@ -246,7 +246,7 @@ async fn correcting_a_bucket_reuses_the_saved_key_only_on_save_or_test() -> Resu
     assert!(!error.contains("expiry") && !error.contains(&s.endpoint));
     s.bucket = "bucket".into();
     let test = s.check(&paths, "")?;
-    assert_eq!(test.secret.as_str(), "synthetic");
+    assert_eq!(test.remote.secret.as_str(), "synthetic");
     test.test().await?;
     assert_eq!(fs::read(Settings::file(&paths))?, before);
     assert!(s.open(&paths).is_err());
@@ -558,7 +558,7 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
     // Age the provider metadata, without sleeping or changing the machine clock.
     {
         let mut b = bucket.lock().unwrap();
-        let (meta, _) = b.data.get_mut(&storage.path(&last.key)).unwrap();
+        let (meta, _) = b.data.get_mut(&storage.remote.path(&last.key)).unwrap();
         *meta = meta
             .replace(
                 &format!("thurn-shared: {}", last.shared),
@@ -584,7 +584,7 @@ async fn scheduled_upload_and_verified_save() -> Result<()> {
     let extra = format!("/bucket/thurn/files/{}/{}", obj.id, "9".repeat(32));
     {
         let mut b = bucket.lock().unwrap();
-        let copy = b.data[&storage.path(&last.key)].clone();
+        let copy = b.data[&storage.remote.path(&last.key)].clone();
         b.data.insert(extra.clone(), copy);
     }
     assert!(storage.renew(&last, 3).await.is_err());
@@ -812,5 +812,204 @@ fn discard_after_account_removal_cleans_only_that_editors_files() -> Result<()> 
     other.clear(&paths)?;
     assert_eq!(fs::read_dir(staging(&paths))?.count(), 0);
     assert_eq!(fs::read(file)?, BYTES);
+    Ok(())
+}
+
+type Fields = std::collections::BTreeMap<String, String>;
+
+/// In-memory bucket. `fail` names operation that errors, or "verify" / "kept" for silent faults.
+#[derive(Default)]
+pub(crate) struct Fake {
+    pub data: std::sync::Mutex<std::collections::BTreeMap<String, (Fields, Vec<u8>)>>,
+    pub calls: std::sync::Mutex<Vec<String>>,
+    pub fail: &'static str,
+}
+impl Fake {
+    fn call(&self, op: &str, key: &str) -> Result<()> {
+        self.calls.lock().unwrap().push(format!("{op} {key}"));
+        ensure!(self.fail != op, "fake {op} failed");
+        Ok(())
+    }
+    fn store(&self, key: &str, fields: Fields, bytes: Vec<u8>) {
+        let mut fields = fields;
+        fields.insert("content-length".into(), bytes.len().to_string());
+        fields.insert("etag".into(), "\"tag\"".into());
+        self.data
+            .lock()
+            .unwrap()
+            .insert(key.into(), (fields, bytes));
+    }
+    fn read(&self, key: &str) -> Result<(Fields, Vec<u8>)> {
+        let data = self.data.lock().unwrap();
+        data.get(key).cloned().context("fake object missing")
+    }
+}
+fn owned(fields: std::collections::BTreeMap<&'static str, String>) -> Fields {
+    fields.into_iter().map(|(k, v)| (k.into(), v)).collect()
+}
+impl objects::ObjectStore for Fake {
+    // Size hint ignored, so share rules must compare size themselves.
+    async fn list(
+        &self,
+        prefix: &str,
+        _size: Option<u64>,
+        _probe: bool,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        self.call("list", prefix)?;
+        Ok(self.data.lock().unwrap().keys().cloned().collect())
+    }
+    async fn head(&self, key: &str) -> Result<Fields> {
+        self.call("head", key)?;
+        Ok(self.read(key)?.0)
+    }
+    async fn missing(&self, key: &str) -> Result<bool> {
+        self.call("missing", key)?;
+        Ok(!self.data.lock().unwrap().contains_key(key))
+    }
+    async fn get(
+        &self,
+        key: &str,
+    ) -> Result<(
+        Option<u64>,
+        impl futures::Stream<Item = Result<bytes::Bytes>> + Send,
+    )> {
+        self.call("get", key)?;
+        let bytes = self.read(key)?.1;
+        Ok((
+            Some(bytes.len() as u64),
+            futures::stream::iter([Ok(bytes.into())]),
+        ))
+    }
+    async fn put(
+        &mut self,
+        key: &str,
+        mut file: tokio::fs::File,
+        _size: u64,
+        _sha256: &str,
+        fields: std::collections::BTreeMap<&'static str, String>,
+    ) -> Result<()> {
+        self.call("put", key)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await?;
+        self.store(key, owned(fields), bytes);
+        Ok(())
+    }
+    async fn copy(
+        &self,
+        from: &str,
+        etag: &str,
+        to: &str,
+        fields: std::collections::BTreeMap<&'static str, String>,
+    ) -> Result<()> {
+        self.call("copy", to)?;
+        let (old, bytes) = self.read(from)?;
+        ensure!(old["etag"] == etag, "fake source changed");
+        let mut fields = owned(fields);
+        if self.fail == "verify" {
+            fields.insert("x-amz-meta-thurn-sha256".into(), "0".repeat(64));
+        }
+        self.store(to, fields, bytes);
+        Ok(())
+    }
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.call("delete", key)?;
+        if self.fail != "kept" {
+            self.data.lock().unwrap().remove(key);
+        }
+        Ok(())
+    }
+    fn signed_get(&self, key: &str, date: &str, seconds: u32) -> String {
+        format!("fake:{key}?{date}&{seconds}")
+    }
+}
+
+/// One private upload in fake bucket, call log cleared.
+async fn stored(paths: &Paths, s: Settings) -> Result<(Storage<Fake>, Object)> {
+    let file = paths.data_dir.join("report.pdf");
+    fs::write(&file, BYTES)?;
+    let mut storage = Storage {
+        s,
+        remote: Fake::default(),
+    };
+    let (obj, uploaded) = storage.upload_private(paths, &file).await?;
+    assert!(uploaded);
+    storage.remote.calls.lock().unwrap().clear();
+    Ok((storage, obj))
+}
+
+#[tokio::test]
+async fn failed_copy_or_verification_never_deletes_the_original() -> Result<()> {
+    for (fail, reason) in [
+        ("copy", "fake copy failed"),
+        ("verify", "Copy verification failed. Original retained."),
+    ] {
+        let (_dir, paths, _, s, _) = fixture()?;
+        let (mut storage, old) = stored(&paths, s).await?;
+        storage.remote.fail = fail;
+        let error = storage.renew(&old, 2).await.unwrap_err();
+        assert_eq!(error.to_string(), reason);
+        assert_eq!(storage.remote.read(&old.key)?.1, BYTES);
+        let calls = storage.remote.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.starts_with("copy ")));
+        assert!(!calls.iter().any(|c| c.starts_with("delete ")));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfirmed_removal_after_copy_reports_both_and_gives_no_link() -> Result<()> {
+    for (fail, cause) in [
+        ("delete", "fake delete failed"),
+        ("kept", "Could not confirm removal. Check storage."),
+    ] {
+        let (_dir, paths, _, s, _) = fixture()?;
+        let (mut storage, old) = stored(&paths, s).await?;
+        storage.remote.fail = fail;
+        let error = storage.renew(&old, 2).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Copy created but prior link removal was not confirmed. Refresh before retrying."
+        );
+        assert_eq!(error.root_cause().to_string(), cause);
+        // Interrupted copy stays discoverable and blocks next rotation.
+        assert_eq!(storage.inventory().await?.len(), 2);
+        let again = storage.renew(&old, 2).await.unwrap_err().to_string();
+        assert!(again.starts_with("Multiple copies found."), "{again}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_storage_refuses_changes_without_any_request() -> Result<()> {
+    let (_dir, paths, _, s, _) = fixture()?;
+    let (mut storage, obj) = stored(&paths, s).await?;
+    storage.s.read_only = true;
+    let file = paths.data_dir.join("report.pdf");
+    for error in [
+        storage.delete(&obj).await.unwrap_err(),
+        storage.renew(&obj, 2).await.unwrap_err(),
+        storage.upload_private(&paths, &file).await.unwrap_err(),
+    ] {
+        assert_eq!(error.to_string(), "Storage account is read-only");
+    }
+    assert!(storage.remote.calls.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn matching_needs_both_hash_and_size() -> Result<()> {
+    let (_dir, paths, _, s, _) = fixture()?;
+    let (storage, obj) = stored(&paths, s).await?;
+    let p = Pending::snapshot(&paths, &storage.s, &paths.data_dir.join("report.pdf"))?;
+    assert_eq!(storage.matching(&p).await?, Some(obj.clone()));
+    let (fields, _) = storage.remote.read(&obj.key)?;
+    storage
+        .remote
+        .store(&obj.key, fields.clone(), b"short".to_vec());
+    assert_eq!(storage.matching(&p).await?, None);
+    let mut other = fields;
+    other.insert("x-amz-meta-thurn-sha256".into(), sha_hex(b"other"));
+    storage.remote.store(&obj.key, other, BYTES.to_vec());
+    assert_eq!(storage.matching(&p).await?, None);
     Ok(())
 }

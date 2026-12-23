@@ -4,6 +4,7 @@ use crate::config::{Account, Config};
 use crate::platform::{filesystem, permissions};
 use crate::store::{self, Store, lock_account, outbox::{CleanupStep, private_dir, staged}, sha_hex};
 use crate::sync::Remote;
+use super::submit::{Submit, Transport};
 use crate::{Paths, maildir, send};
 use anyhow::{Context, Result, ensure};
 use std::fs;
@@ -68,7 +69,7 @@ type Notices = Vec<Result<String, String>>;
 /// Commit the claim before contacting the server. After a crash, the account lock allows
 /// cleanup while the unresolved claim prevents resubmission.
 pub(crate) async fn process(cfg: &Config, acct: &Account, paths: &Paths, network: &crate::sync::network::Network) -> Result<Option<Notices>> {
-    process_jobs(cfg, acct, paths, || network.online(), send::transmit).await
+    process_jobs(cfg, acct, paths, || network.online(), &Transport).await
 }
 
 #[cfg(test)]
@@ -76,9 +77,9 @@ async fn process_with(
     cfg: &Config,
     acct: &Account,
     paths: &Paths,
-    transmit: impl AsyncFn(&Account, &Paths, &Built) -> Result<send::Route>,
+    server: &impl Submit,
 ) -> Result<Notices> {
-    process_jobs(cfg, acct, paths, || true, transmit).await?.context("Outbox busy")
+    process_jobs(cfg, acct, paths, || true, server).await?.context("Outbox busy")
 }
 
 async fn process_jobs(
@@ -86,7 +87,7 @@ async fn process_jobs(
     acct: &Account,
     paths: &Paths,
     online: impl Fn() -> bool,
-    transmit: impl AsyncFn(&Account, &Paths, &Built) -> Result<send::Route>,
+    server: &impl Submit,
 ) -> Result<Option<Notices>> {
     let dir = private_dir(paths)?;
     let Some(_lock) = lock_account(&dir, &acct.name)? else {
@@ -124,7 +125,7 @@ async fn process_jobs(
                         return Err(e.context("Draft held for review"));
                     }
                 };
-                let route = match transmit(acct, paths, &built).await {
+                let route = match server.submit(acct, paths, &built).await {
                     Ok(route) => route,
                     // Reschedule confirmed transient failures. Hold permanent refusals for
                     // review. An interrupted claim stays uncertain to prevent duplicate delivery.
@@ -288,7 +289,7 @@ mod tests {
     use super::*;
     use crate::compose::{DraftSchedule, parse_addrs};
     use crate::store::outbox::next_due;
-    use anyhow::bail;
+    use crate::send::submit::fake::Fake;
     use crate::store::{FolderState, parse_header};
 
     fn fixture() -> (tempfile::TempDir, Paths, Config, Store, i64) {
@@ -373,7 +374,7 @@ password="unused"
         fs::write(&manifest, contents)?;
         crate::sharing::Accounts::remove(&paths, &settings.id)?;
         let reports = process_with(&cfg, &cfg.accounts[0], &paths,
-            async |_: &Account, _: &Paths, _: &Built| panic!("must not submit without the shared file")
+            &Fake::new(|_| panic!("must not submit without the shared file"))
         ).await?;
         assert!(reports[0].as_ref().is_err_and(|s| s.contains("File sharing is disabled")));
         let reopened = open_draft(&store, &cfg, &paths, "a", id, &raw, false)?;
@@ -448,14 +449,12 @@ password="unused"
         let id = index(&mut store, folder, &raw);
         assert_eq!(store.row(original).unwrap().unwrap().sent_actions, 0);
         let acct = &cfg.accounts[0];
-        let calls = std::cell::Cell::new(0);
-        let accept = async |_: &Account, _: &Paths, built: &Built| {
-            calls.set(calls.get() + 1);
+        let accept = Fake::new(|built| {
+            let store = Store::open(&paths).unwrap();
             assert!(open_draft(&store, &cfg, &paths, "a", id, &raw, true).is_err());
             assert!(!built.message.windows(15).any(|s| s.eq_ignore_ascii_case(b"X-Thurn-Send-At")));
-            tokio::task::yield_now().await;
             Ok(send::Route::Smtp)
-        };
+        });
         let worker = || process_jobs(&cfg, acct, &paths, || true, &accept);
         let (first, second) = tokio::join!(worker(), worker());
         let (first, second) = (first.unwrap(), second.unwrap());
@@ -466,11 +465,11 @@ password="unused"
                 .iter()
                 .any(|n| n.as_ref().is_err_and(|e| e.contains("Waiting for the Sent folder")))
         );
-        assert_eq!(calls.get(), 1);
+        assert_eq!(accept.calls(), 1);
         assert_eq!(store.row(original).unwrap().unwrap().sent_actions, 2);
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Accepted));
         process_with(&cfg, acct, &paths, &accept).await.unwrap();
-        assert_eq!(calls.get(), 1);
+        assert_eq!(accept.calls(), 1);
     }
 
     #[tokio::test]
@@ -480,16 +479,12 @@ password="unused"
             let (_dir, paths, cfg, mut store, folder) = fixture();
             let raw = fs::read(send::postpone(&store, &draft(&cfg)).unwrap().unwrap()).unwrap();
             let id = index(&mut store, folder, &raw);
-            let calls = std::cell::Cell::new(0);
-            let submit = async |_: &Account, _: &Paths, _: &Built| {
-                calls.set(calls.get() + 1);
-                after_accept(Operation::Post, status).await?;
-                panic!("Graph submission replayed");
-            };
+            let error = std::sync::Mutex::new(Some(after_accept(Operation::Post, status).await.unwrap_err()));
+            let submit = Fake::new(|_| Err(error.lock().unwrap().take().expect("Graph submission replayed")));
             for _ in 0..2 {
                 process_with(&cfg, &cfg.accounts[0], &paths, &submit).await.unwrap();
             }
-            assert_eq!(calls.get(), 1);
+            assert_eq!(submit.calls(), 1);
             assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Uncertain));
         }
     }
@@ -501,17 +496,15 @@ password="unused"
         let id = index(&mut store, folder, &raw);
         let key = store.row(id).unwrap().unwrap().message_id.unwrap();
         let files = staged(&private_dir(&paths).unwrap(), "a", &key);
-        let calls = std::cell::Cell::new(0);
-        let lost_ack = async |_: &Account, _: &Paths, built: &Built| {
-            calls.set(calls.get() + 1);
+        let lost_ack = Fake::new(|built| {
             assert_eq!(fs::read(files.join("outgoing")).unwrap(), built.message);
             assert_eq!(fs::read(files.join("sent")).unwrap(), built.sent_copy);
-            bail!("connection closed while awaiting acceptance")
-        };
+            Err(anyhow::anyhow!("connection closed while awaiting acceptance"))
+        });
         for _ in 0..2 {
             process_with(&cfg, &cfg.accounts[0], &paths, &lost_ack).await.unwrap();
         }
-        assert_eq!(calls.get(), 1);
+        assert_eq!(lost_ack.calls(), 1);
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Uncertain));
         assert!(open_draft(&store, &cfg, &paths, "a", id, &raw, false).is_err());
         let edited = open_draft(&store, &cfg, &paths, "a", id, &raw, true).unwrap();
@@ -797,7 +790,7 @@ password="unused"
         let paths = Paths { config_file: data_dir.join("config.toml"), data_dir };
         let cfg = fixture().2;
         let notes = process_with(&cfg, &cfg.accounts[0], &paths,
-            async |_, _, _| Err(anyhow::anyhow!("451 temporary failure").context(send::NotSent))).await?;
+            &Fake::new(|_| Err(anyhow::anyhow!("451 temporary failure").context(send::NotSent)))).await?;
         assert!(matches!(notes.as_slice(), [Err(e)] if e.contains("Trying again")));
         Ok(())
     }
@@ -819,16 +812,12 @@ password="unused"
         let store = Store::open(&paths)?;
         assert_eq!(next_due(&store, "a")?, Some(due));
         assert!(!store.claim("a", &key)?);
-        let calls = std::cell::Cell::new(0);
-        let accept = async |_: &Account, _: &Paths, _: &Built| {
-            calls.set(calls.get() + 1);
-            Ok(send::Route::Smtp)
-        };
+        let accept = Fake::new(|_| Ok(send::Route::Smtp));
         assert!(process_with(&cfg, &cfg.accounts[0], &paths, &accept).await?.is_empty());
-        assert_eq!(calls.get(), 0);
+        assert_eq!(accept.calls(), 0);
         store.test_db().execute("UPDATE outbox SET retry_at=unixepoch()-1", [])?;
         process_with(&cfg, &cfg.accounts[0], &paths, &accept).await?;
-        assert_eq!(calls.get(), 1);
+        assert_eq!(accept.calls(), 1);
         assert_eq!(store.row(id)?.unwrap().draft_schedule, Some(DraftSchedule::Accepted));
         Ok(())
     }
@@ -840,27 +829,23 @@ password="unused"
         let id = index(&mut store, folder, &raw);
         let key = store.row(id).unwrap().unwrap().message_id.unwrap();
         let files = staged(&private_dir(&paths).unwrap(), "a", &key);
-        let calls = std::cell::Cell::new(0);
-        let offline = async |_: &Account, _: &Paths, _: &Built| -> Result<send::Route> {
-            calls.set(calls.get() + 1);
-            Err(anyhow::anyhow!("could not resolve the server").context(send::NotSent))
-        };
+        let offline = Fake::new(|_| Err(anyhow::anyhow!("could not resolve the server").context(send::NotSent)));
         let deferred = process_jobs(&cfg, &cfg.accounts[0], &paths, || false, &offline).await.unwrap();
         assert!(deferred.unwrap().is_empty());
-        assert_eq!(calls.get(), 0);
+        assert_eq!(offline.calls(), 0);
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         for _ in 0..2 {
             let notes = process_with(&cfg, &cfg.accounts[0], &paths, &offline).await.unwrap();
             assert!(notes.iter().all(|n| n.as_ref().is_err_and(|e| e.contains("Trying again"))));
         }
-        assert_eq!(calls.get(), 1);
+        assert_eq!(offline.calls(), 1);
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         assert!(!files.exists());
         // A prolonged outage must never exhaust the retries for a confirmed unsent message.
         for attempt in 2..=20 {
             store.test_db().execute("UPDATE outbox SET retry_at=0", []).unwrap();
             process_with(&cfg, &cfg.accounts[0], &paths, &offline).await.unwrap();
-            assert_eq!(calls.get(), attempt);
+            assert_eq!(offline.calls(), attempt);
             assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         }
         store.test_db().execute("UPDATE outbox SET retry_at=0", []).unwrap();
@@ -868,7 +853,7 @@ password="unused"
         assert!(notes.iter().all(|n| n.as_ref().is_err_and(|e| e.contains("Trying again"))), "{notes:?}");
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Scheduled(100)));
         store.test_db().execute("UPDATE outbox SET retry_at=0", []).unwrap();
-        let accept = async |_: &Account, _: &Paths, _: &Built| Ok(send::Route::Smtp);
+        let accept = Fake::new(|_| Ok(send::Route::Smtp));
         process_with(&cfg, &cfg.accounts[0], &paths, &accept).await.unwrap();
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::Accepted));
     }
@@ -879,16 +864,12 @@ password="unused"
         let (_dir, paths, cfg, mut store, folder) = fixture();
         let raw = fs::read(send::postpone(&store, &draft(&cfg)).unwrap().unwrap()).unwrap();
         let id = index(&mut store, folder, &raw);
-        let calls = std::cell::Cell::new(0);
-        let rejected = async |_: &Account, _: &Paths, _: &Built| -> Result<send::Route> {
-            calls.set(calls.get() + 1);
-            Err(anyhow::anyhow!("550 no such user").context(send::Refused).context(send::NotSent))
-        };
+        let rejected = Fake::new(|_| Err(anyhow::anyhow!("550 no such user").context(send::Refused).context(send::NotSent)));
         let notes = process_with(&cfg, &cfg.accounts[0], &paths, &rejected).await.unwrap();
         assert!(notes.iter().all(|n| n.as_ref().is_err_and(|e| e.contains("held for review") && e.contains("550"))), "{notes:?}");
         assert_eq!(store.row(id).unwrap().unwrap().draft_schedule, Some(DraftSchedule::NeedsReview));
         process_with(&cfg, &cfg.accounts[0], &paths, &rejected).await.unwrap();
-        assert_eq!(calls.get(), 1, "not tried again");
+        assert_eq!(rejected.calls(), 1, "not tried again");
     }
 
     #[tokio::test]
