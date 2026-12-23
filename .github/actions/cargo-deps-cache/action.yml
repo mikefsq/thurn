@@ -53,8 +53,11 @@ runs:
       shell: bash
       run: |
         bash scripts/ci-cargo-cache.sh pin
-        # yeslogic-fontconfig-sys watches the multiarch library directory.
-        sudo touch -d @946684800 "/usr/lib/$(gcc -dumpmachine)"
+        # yeslogic-fontconfig-sys watches the multiarch library directory. Cargo
+        # checks every file in it and follows links. A link loop fails find, not CI.
+        lib="/usr/lib/$(gcc -dumpmachine)"
+        sudo find -L "$lib" -exec touch -c -d @946684800 {} + || true
+        sudo find "$lib" -exec touch -h -d @946684800 {} +
     - if: inputs.mode == 'save' && inputs.primary-key != '' && inputs.cache-hit != 'true' && runner.os != 'Windows' && inputs.path == 'target/ci-deps'
       shell: bash
       run: bash scripts/ci-cargo-cache.sh snapshot
