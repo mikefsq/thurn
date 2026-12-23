@@ -291,3 +291,17 @@ fn task_done_requires_one_title_within_the_selected_list() {
     assert!(run(&["calendar", "task-done", "Same", "--undo", "--calendar", "Work"], 1).contains("Multiple tasks"));
     assert!(run(&["calendar", "tasks", "--all"], 0).contains("[x] Same [Work]"));
 }
+
+#[test]
+fn calendar_import_accepts_vcalendar_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = profile(&dir);
+    let run = |args: &[&str], code| invoke(&home, args, code);
+    run(&["calendar", "new-local", "Work"], 0);
+    let file = home.join("legacy.vcs");
+    std::fs::write(&file, "BEGIN:VCALENDAR\r\nVERSION:1.0\r\nBEGIN:VEVENT\r\nUID:example\r\nDTSTART:20261215T090000Z\r\nDTEND:20261215T100000Z\r\nRRULE:D1 #4\r\nSUMMARY:Daily meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+    let result = run(&["calendar", "import", file.to_str().unwrap(), "--calendar", "Work"], 0);
+    assert!(result.contains("imported 1 items into Work"), "{result}");
+    let text = run(&["calendar", "export", "Work"], 0);
+    assert!(text.contains("FREQ=DAILY") && text.contains("COUNT=4") && !text.contains("D1 #4"), "{text}");
+}

@@ -11,12 +11,12 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use crate::graph::client::Operation;
-use reqwest::Url;
+use crate::graph::client::endpoint;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::{mpsc::UnboundedReceiver, watch};
 use tokio::time::{Instant, sleep_until};
 
 const FIELDS: &str = "id,parentFolderId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,internetMessageId,isRead,isDraft,flag,categories,importance,hasAttachments,internetMessageHeaders";
@@ -31,23 +31,6 @@ const ROLES: &[(&str, &str)] = &[
     ("drafts", "drafts"),
     ("archive", "archive"),
 ];
-
-fn endpoint(parts: &[&str]) -> Result<Url> {
-    let mut url = Url::parse(&base())?;
-    let mut path = url
-        .path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Invalid Graph endpoint"))?;
-    path.pop_if_empty().push("me");
-    for part in parts {
-        ensure!(
-            !matches!(*part, "" | "." | ".."),
-            "Invalid Graph identifier"
-        );
-        path.push(part);
-    }
-    drop(path);
-    Ok(url)
-}
 
 pub(crate) async fn test(acct: &Account, paths: &Paths) -> Result<()> {
     Graph::for_mail(acct, paths)
@@ -1102,68 +1085,64 @@ async fn sync_once(
     Ok(None)
 }
 
-pub(crate) async fn syncer(ctx: Ctx, mut kicks: UnboundedReceiver<Kick>, once: bool) {
-    let mut attempt = 0;
-    let mut check = Check::Discover;
-    let mut session = None;
-    let mut schedule = Schedule::new(Instant::now());
-    let mut progress = sync::OfflineProgress::default();
+/// Survives a retry. The session does not, so each retry starts with discovery.
+pub(crate) struct Progress {
+    schedule: Schedule,
+    offline: sync::OfflineProgress,
+}
+
+impl Progress {
+    pub(crate) fn new() -> Self {
+        Self { schedule: Schedule::new(Instant::now()), offline: Default::default() }
+    }
+}
+
+/// Wait during backoff or offline. Return false when the channel closes.
+pub(crate) async fn wait_for_retry(kicks: &mut UnboundedReceiver<Kick>) -> bool {
     loop {
-        let mut connection = ctx.network.connected().await;
-        match sync_once(&ctx, &mut kicks, check, &mut session, &mut schedule, once, &mut progress).await {
-            Ok(next) => {
-                attempt = 0;
-                if let Some(next) = next { check = next; continue; }
-            }
-            Err(e) => {
-                session = None;
-                check = Check::Discover;
-                if connection.has_changed().unwrap_or(false) { attempt = 0; continue; }
-                let delay = ctx.retrying(&e, once, attempt);
-                if !once {
-                    let retry_at = Instant::now() + delay;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = connection.changed() => { attempt = 0; break; }
-                            _ = sleep_until(retry_at) => { attempt += 1; break; }
-                            kick = kicks.recv() => match kick {
-                                Some(Kick::Local) => {}
-                                Some(_) => break,
-                                None => return,
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
+        match kicks.recv().await {
+            Some(Kick::Local) => {}
+            kick => return kick.is_some(),
         }
-        if once { ctx.send(Event::Done(ctx.acct.name.clone())); return; }
-        enum Wait { NetworkChanged, Check(Check), Closed }
-        let wake = sync::cache::wait(async {
-            tokio::select! {
-                biased;
-                _ = connection.changed() => Wait::NetworkChanged,
-                _ = sleep_until(schedule.deadline()) => Wait::Check(schedule.next(Instant::now())),
-                k = kicks.recv() => {
-                    let Some(kick) = k else { return Wait::Closed; };
-                    let mut wake = Wakeups::default();
-                    wake.add(kick);
-                    wake.drain(&mut kicks);
-                    Wait::Check(if wake.check { Check::Discover } else { Check::Local })
-                }
-            }
-        }, || {
+    }
+}
+
+async fn next_check(kicks: &mut UnboundedReceiver<Kick>, schedule: &Schedule, connection: &watch::Receiver<bool>) -> Result<Option<Check>> {
+    // Leave the change unseen in the original, so the supervisor resets its attempts.
+    let mut connection = connection.clone();
+    tokio::select! {
+        biased;
+        _ = connection.changed() => bail!(sync::network::NetworkChanged),
+        _ = sleep_until(schedule.deadline()) => Ok(Some(schedule.next(Instant::now()))),
+        kick = kicks.recv() => {
+            let Some(kick) = kick else { return Ok(None) };
+            let mut wake = Wakeups::default();
+            wake.add(kick);
+            wake.drain(kicks);
+            Ok(Some(if wake.check { Check::Discover } else { Check::Local }))
+        }
+    }
+}
+
+pub(crate) async fn run_syncer(ctx: &Ctx, kicks: &mut UnboundedReceiver<Kick>, once: bool, attempt: &mut u32, connection: &watch::Receiver<bool>, progress: &mut Progress) -> Result<()> {
+    let Progress { schedule, offline } = progress;
+    let mut session = None;
+    let mut check = Check::Discover;
+    // Discovery covers every request queued before it starts.
+    while kicks.try_recv().is_ok() {}
+    loop {
+        let next = sync_once(ctx, kicks, check, &mut session, schedule, once, offline).await?;
+        *attempt = 0;
+        if let Some(next) = next { check = next; continue; }
+        if once { return Ok(()); }
+        let next = sync::cache::wait(next_check(kicks, schedule, connection), || {
             if let Some(session) = session.as_mut() {
                 session.store.release_idle_memory();
                 session.remote.index.release_idle_memory();
             }
-        }).await;
-        check = match wake {
-            Wait::NetworkChanged => { session = None; Check::Discover }
-            Wait::Check(check) => check,
-            Wait::Closed => return,
-        };
+        }).await?;
+        let Some(next) = next else { return Ok(()) };
+        check = next;
     }
 }
 
@@ -1226,5 +1205,52 @@ mod tests {
         schedule.advance(Check::Discover, &SyncPolicy::default(), false, start);
         assert_eq!(schedule.deadline(), start + Duration::from_secs(300));
         assert_eq!(schedule.next(schedule.deadline()), Check::Poll { inbox: false, others: true });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_wait_coalesces_kicks_and_leaves_a_network_change_unseen() -> Result<()> {
+        let start = Instant::now();
+        let mut schedule = Schedule::new(start);
+        schedule.advance(Check::Discover, &SyncPolicy::default(), true, start);
+        let network = sync::network::Network::new(true);
+        let connection = network.subscribe();
+        let (tx, mut kicks) = tokio::sync::mpsc::unbounded_channel();
+        for (queued, check) in [
+            (vec![Kick::Local, Kick::Local], Check::Local),
+            (vec![Kick::Local, Kick::Folder("a".into()), Kick::All], Check::Discover),
+        ] {
+            for kick in queued { tx.send(kick)?; }
+            assert_eq!(next_check(&mut kicks, &schedule, &connection).await?, Some(check));
+            assert!(kicks.is_empty());
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(next_check(&mut kicks, &schedule, &connection).await?, Some(Check::Poll { inbox: true, others: false }));
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        network.set_online(false);
+        assert!(next_check(&mut kicks, &schedule, &connection).await.unwrap_err().is::<sync::network::NetworkChanged>());
+        assert!(connection.has_changed()?);
+        let connection = network.subscribe();
+        drop(tx);
+        schedule.advance(Check::Discover, &SyncPolicy::default(), true, Instant::now());
+        assert_eq!(next_check(&mut kicks, &schedule, &connection).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_pass_keeps_deadlines_and_attempts() -> Result<()> {
+        let (_dir, ctx, ..) = sync::maildir_tests::fixture();
+        std::fs::write(ctx.paths.data_dir.join("graph-mail-sync"), "")?;
+        let (tx, mut kicks) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(Kick::All)?;
+        let mut progress = Progress::new();
+        progress.schedule.advance(Check::Discover, &SyncPolicy::default(), true, Instant::now());
+        progress.schedule.retry = Some(Instant::now() + Duration::from_secs(5));
+        let deadlines = |s: &Schedule| (s.retry, s.folders, s.inbox, s.others);
+        let before = deadlines(&progress.schedule);
+        let mut attempt = 3;
+        assert!(run_syncer(&ctx, &mut kicks, false, &mut attempt, &ctx.network.subscribe(), &mut progress).await.is_err());
+        assert_eq!((attempt, deadlines(&progress.schedule)), (3, before));
+        assert!(kicks.is_empty());
+        Ok(())
     }
 }

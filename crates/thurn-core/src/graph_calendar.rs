@@ -7,7 +7,7 @@
 use crate::Paths;
 use crate::calendar::{self, Calendar, Edit, Object, Occurrence, Repeat, Tz};
 use crate::config::{Account, Auth, Config, Provider};
-use crate::graph::client::{Graph, base};
+use crate::graph::client::{Graph, base, endpoint, object_url};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp, civil::{Date, DateTime, Time}};
@@ -43,17 +43,9 @@ impl EventAttachment {
 }
 
 fn attachment_url(event: &str, file: Option<&str>) -> Result<reqwest::Url> {
-    let mut url = reqwest::Url::parse(&base())?;
-    let valid = |id: &str| !matches!(id, "" | "." | "..");
-    anyhow::ensure!(valid(event) && file.is_none_or(valid), "Invalid Exchange attachment identifier");
-    {
-        let mut parts = url.path_segments_mut().map_err(|_| anyhow::anyhow!("Invalid Graph base URL"))?;
-        parts.pop_if_empty().extend(["me", "events", event, "attachments"]);
-        if let Some(file) = file { parts.extend([file, "$value"]); }
-    }
-    if file.is_none() {
-        url.query_pairs_mut().append_pair("$select", "id,name,contentType,size");
-    }
+    if let Some(file) = file { return endpoint(&["events", event, "attachments", file, "$value"]); }
+    let mut url = endpoint(&["events", event, "attachments"])?;
+    url.query_pairs_mut().append_pair("$select", "id,name,contentType,size");
     Ok(url)
 }
 
@@ -458,7 +450,7 @@ pub(crate) async fn store_reply(acct: &Account, paths: &Paths, o: &Object, root:
     anyhow::ensure!(!exchange_meeting(o), "Exchange manages replies to this meeting");
     let g = graph(acct, paths).await?;
     let properties = json!({"singleValueExtendedProperties": [{"id": EXT, "value": root.to_string()}]});
-    g.call(Operation::Patch, &format!("{}/me/events/{}", base(), graph_id(o)?), Some(&properties), condition(o)?).await?;
+    g.call(Operation::Patch, endpoint(&["events", &graph_id(o)?])?.as_str(), Some(&properties), condition(o)?).await?;
     sync(acct, paths).await?;
     Ok(())
 }
@@ -476,7 +468,6 @@ pub(crate) async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<calendar
 
 fn graph_calendar(acct: &Account, c: &Value) -> Result<calendar::AvailableCalendar> {
     let key = s(c, "id");
-    anyhow::ensure!(!matches!(key, "" | "." | "..") && !key.contains(['/', '?', '#', '%', '\\']), "Invalid calendar ID");
     let owner = s(&c["owner"], "address");
     let default_calendar = c["isDefaultCalendar"].as_bool();
     let owned = if owner.is_empty() { default_calendar.filter(|v| *v) } else {
@@ -491,7 +482,7 @@ fn graph_calendar(acct: &Account, c: &Value) -> Result<calendar::AvailableCalend
         ..Default::default()
     };
     Ok(calendar::AvailableCalendar {
-        url: format!("{}/me/calendars/{key}", base()), name: s(c, "name").into(), owner: owner.into(),
+        url: object_url("calendars", key).context("Invalid calendar ID")?, name: s(c, "name").into(), owner: owner.into(),
         readonly: edit != Some(true), subscribed: true, may_share: share == Some(true),
         components: vec!["VEVENT".into()], delegated: owned != Some(true),
         details: calendar::Details { service: calendar::Service::Graph, rights, owned, default_calendar,
@@ -547,10 +538,13 @@ pub async fn sync(acct: &Account, paths: &Paths) -> Result<usize> {
         // Consume each response after projection instead of retaining its JSON
         // through the database commit alongside the converted event.
         for e in events.into_iter().filter(|e| s(e, "type") != "occurrence" && s(e, "type") != "exception") {
-            let series_id = s(&e, "id");
+            // One unusable ID must not stop the other events from syncing.
+            let Ok(obj_url) = object_url("events", s(&e, "id")) else {
+                log::warn!("{}: skipped a calendar event with an invalid ID", acct.name);
+                continue;
+            };
             let (root, versions) = project(&e, &view, lo, hi);
             let versions = serde_json::to_string(&versions)?;
-            let obj_url = format!("{b}/me/events/{series_id}");
             let data = root.to_string();
             let etag = s(&e, "@odata.etag");
             if !remaining.remove(&obj_url).is_some_and(|(tag, old, v)| tag == etag && old == data && v.as_ref() == Some(&versions)) {
@@ -749,7 +743,12 @@ pub async fn create(acct: &Account, paths: &Paths, cal: &Calendar, e: &Edit) -> 
     let g = graph(acct, paths).await?;
     let (_, v) = g.call(Operation::Post, &format!("{}/events", cal.url), Some(&fields(e, true)?), None).await?;
     sync(acct, paths).await?;
-    Ok(format!("{}/me/events/{}", base(), s(&v, "id")))
+    created_url(&v)
+}
+
+fn created_url(event: &Value) -> Result<String> {
+    object_url("events", s(event, "id"))
+        .context("The event was created, but Microsoft 365 returned an invalid ID. Sync and check the calendar before trying again.")
 }
 
 /// Exchange identifies a recurrence slot by its original date in the series zone.
@@ -760,7 +759,7 @@ fn slot_date(id: &Value) -> Result<Date> {
 
 async fn split_master(g: &Graph, id: &str) -> Result<Value> {
     let select = "id,changeKey,subject,body,start,end,occurrenceId,isAllDay,recurrence,originalStartTimeZone,isOrganizer,attendees,location,isReminderOn,reminderMinutesBeforeStart,showAs,sensitivity,categories,hasAttachments,isOnlineMeeting,cancelledOccurrences,exceptionOccurrences";
-    let (_, master) = g.call(Operation::Get, &format!("{}/me/events/{id}?$select={select}&$expand=exceptionOccurrences", base()), None, None).await?;
+    let (_, master) = g.call(Operation::Get, &format!("{}?$select={select}&$expand=exceptionOccurrences", endpoint(&["events", id])?), None, None).await?;
     anyhow::ensure!(master["exceptionOccurrences"].is_array() && master["cancelledOccurrences"].is_array(), "Exchange did not confirm the series exceptions");
     anyhow::ensure!(master.get("exceptionOccurrences@odata.nextLink").is_none(), "Exchange returned an incomplete list of exceptions");
     Ok(master)
@@ -851,7 +850,7 @@ async fn copy_split_exceptions(g: &Graph, id: &str, changes: Vec<(Date, Option<V
         let instance = if let Some(&ex) = existing.get(&date) { ex } else {
             let lo = date.yesterday().context("invalid exception date")?;
             let hi = date.checked_add(SignedDuration::from_hours(48)).context("invalid exception date")?;
-            instances = all(g, format!("{}/me/events/{id}/instances?startDateTime={lo}T00:00:00Z&endDateTime={hi}T00:00:00Z&$select=id,changeKey,occurrenceId", base())).await?;
+            instances = all(g, format!("{}?startDateTime={lo}T00:00:00Z&endDateTime={hi}T00:00:00Z&$select=id,changeKey,occurrenceId", endpoint(&["events", id, "instances"])?)).await?;
             let Some(instance) = instances.iter().find(|v| slot_date(&v["occurrenceId"]).ok() == Some(date)) else {
                 bail!("the successor has no matching Exchange instance on {date}; the original series is intact");
             };
@@ -860,8 +859,8 @@ async fn copy_split_exceptions(g: &Graph, id: &str, changes: Vec<(Date, Option<V
         let target = instance["id"].as_str().context("missing successor instance ID")?;
         let tag = valid_tag(s(instance, "@odata.etag"));
         anyhow::ensure!(tag.is_some() || overwrite, Conflict::Unverifiable);
-        let url = format!("{}/me/events/{target}", base());
-        g.call(if patch.is_some() { Operation::Patch } else { Operation::Delete }, &url, patch.as_ref(), tag).await
+        let url = endpoint(&["events", target])?;
+        g.call(if patch.is_some() { Operation::Patch } else { Operation::Delete }, url.as_str(), patch.as_ref(), tag).await
             .context("could not copy an Exchange exception; the original series is intact")?;
     }
     Ok(())
@@ -880,7 +879,7 @@ fn changed_fields(o: &Object, e: &Edit, series: bool) -> Result<Value> {
 
 pub async fn update(acct: &Account, paths: &Paths, o: &Object, e: &Edit) -> Result<()> {
     let g = graph(acct, paths).await?;
-    g.call(Operation::Patch, &format!("{}/me/events/{}", base(), graph_id(o)?), Some(&changed_fields(o, e, true)?), condition(o)?).await?;
+    g.call(Operation::Patch, endpoint(&["events", &graph_id(o)?])?.as_str(), Some(&changed_fields(o, e, true)?), condition(o)?).await?;
     sync(acct, paths).await.map(|_| ())
 }
 
@@ -889,8 +888,8 @@ async fn instance_id(g: &Graph, master: &str, instance: i64) -> Result<String> {
     let t = Timestamp::from_second(instance).context("bad time")?;
     let (lo, hi) = (t - SignedDuration::from_hours(24), t + SignedDuration::from_hours(24));
     // Use sync's slot calculation so all-day occurrences have the same key.
-    let (_, series) = g.call(Operation::Get, &format!("{}/me/events/{master}?$select=isAllDay,originalStartTimeZone", base()), None, None).await?;
-    let list = all(g, format!("{}/me/events/{master}/instances?startDateTime={}&endDateTime={}&$select=id,type,originalStart,start", base(), lo.strftime("%Y-%m-%dT%H:%M:%SZ"), hi.strftime("%Y-%m-%dT%H:%M:%SZ"))).await?;
+    let (_, series) = g.call(Operation::Get, &format!("{}?$select=isAllDay,originalStartTimeZone", endpoint(&["events", master])?), None, None).await?;
+    let list = all(g, format!("{}?startDateTime={}&endDateTime={}&$select=id,type,originalStart,start", endpoint(&["events", master, "instances"])?, lo.strftime("%Y-%m-%dT%H:%M:%SZ"), hi.strftime("%Y-%m-%dT%H:%M:%SZ"))).await?;
     let refs: Vec<&Value> = list.iter().collect();
     let offset = all_day_offset(&refs);
     list.iter()
@@ -915,12 +914,12 @@ async fn instance_target<'a>(g: &Graph, o: &'a Object, occ: &Occurrence) -> Resu
 pub async fn update_one(acct: &Account, paths: &Paths, o: &Object, occ: &Occurrence, e: &Edit) -> Result<()> {
     let g = graph(acct, paths).await?;
     let (id, tag) = instance_target(&g, o, occ).await?;
-    g.call(Operation::Patch, &format!("{}/me/events/{id}", base()), Some(&changed_fields(o, e, false)?), tag).await?;
+    g.call(Operation::Patch, endpoint(&["events", &id])?.as_str(), Some(&changed_fields(o, e, false)?), tag).await?;
     sync(acct, paths).await.map(|_| ())
 }
 
 async fn remove(g: &Graph, id: &str, tag: Option<&str>) -> Result<()> {
-    match g.call(Operation::Delete, &format!("{}/me/events/{id}", base()), None, tag).await {
+    match g.call(Operation::Delete, endpoint(&["events", id])?.as_str(), None, tag).await {
         Err(e) if crate::graph::client::is_not_found(&e) => Ok(()),
         r => r.map(|_| ()),
     }
@@ -948,7 +947,7 @@ pub(crate) async fn delete_one(acct: &Account, paths: &Paths, cal: &Calendar, o:
 /// Sets a series' repeat rule (e.g. to end it earlier).
 pub(crate) async fn set_rule(acct: &Account, paths: &Paths, o: &Object, rule: &str, root: &Component, instance: i64) -> Result<()> {
     let g = graph(acct, paths).await?;
-    let url = format!("{}/me/events/{}", base(), graph_id(o)?);
+    let url = endpoint(&["events", &graph_id(o)?])?;
     let (_, source) = g.call(Operation::Get, &format!("{url}?$select=recurrence,start,isAllDay,originalStartTimeZone"), None, None).await?;
     let mut rec = source["recurrence"].clone();
     anyhow::ensure!(rec["range"].is_object() && rec["pattern"].is_object(), "Exchange did not return the series rule");
@@ -970,7 +969,7 @@ pub(crate) async fn set_rule(acct: &Account, paths: &Paths, o: &Object, rule: &s
     if root.children_named("VEVENT").any(|c| c.get(crate::invite::X_ACCOUNT).is_some()) {
         patch["singleValueExtendedProperties"] = json!([{"id": EXT, "value": root.to_string()}]);
     }
-    g.call(Operation::Patch, &url, Some(&patch), condition(o)?).await?;
+    g.call(Operation::Patch, url.as_str(), Some(&patch), condition(o)?).await?;
     sync(acct, paths).await.map(|_| ())
 }
 
@@ -989,7 +988,7 @@ pub async fn respond(acct: &Account, paths: &Paths, o: &Object, instance: Option
     if let Some((s, e)) = propose {
         body["proposedNewTime"] = json!({"start": {"dateTime": s.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}, "end": {"dateTime": e.strftime("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"}});
     }
-    g.call(Operation::Post, &format!("{}/me/events/{id}/{verb}", base()), Some(&body), None).await?;
+    g.call(Operation::Post, endpoint(&["events", &id, verb])?.as_str(), Some(&body), None).await?;
     sync(acct, paths).await.map(|_| ())
 }
 
@@ -1007,7 +1006,7 @@ pub async fn forward(acct: &Account, paths: &Paths, o: &Object, instance: Option
     let g = graph(acct, paths).await?;
     let id = event_id(&g, o, instance).await?;
     let body = json!({"toRecipients": [{"emailAddress": {"address": to.email, "name": to.name.clone().unwrap_or_default()}}], "comment": comment});
-    g.call(Operation::Post, &format!("{}/me/events/{id}/forward", base()), Some(&body), None).await?;
+    g.call(Operation::Post, endpoint(&["events", &id, "forward"])?.as_str(), Some(&body), None).await?;
     Ok(())
 }
 
@@ -1103,7 +1102,7 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
     v["singleValueExtendedProperties"] = json!([{"id": EXT, "value": keep.to_string()}]);
     let url = match existing {
         Some(o) => {
-            g.call(Operation::Patch, &format!("{}/me/events/{}", base(), graph_id(o)?), Some(&v), condition(o)?).await?;
+            g.call(Operation::Patch, endpoint(&["events", &graph_id(o)?])?.as_str(), Some(&v), condition(o)?).await?;
             o.url.clone()
         }
         None => {
@@ -1117,7 +1116,7 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
                 return Ok(None);
             }
             let (_, made) = g.call(Operation::Post, &format!("{}/events", cal.url), Some(&v), None).await?;
-            format!("{}/me/events/{}", base(), s(&made, "id"))
+            created_url(&made)?
         }
     };
     sync(acct, paths).await?;
@@ -1128,7 +1127,7 @@ pub(crate) async fn write_event(acct: &Account, paths: &Paths, cal: &Calendar, r
 pub(crate) async fn cancel(acct: &Account, paths: &Paths, cal: &Calendar, o: &Object) -> Result<()> {
     let g = graph(acct, paths).await?;
     anyhow::ensure!(cal.id == o.calendar && current_calendar(&g, acct, cal).await?.rights.remove == Some(true), "Calendar is read only");
-    g.call(Operation::Post, &format!("{}/me/events/{}/cancel", base(), graph_id(o)?), Some(&json!({"comment": ""})), None).await?;
+    g.call(Operation::Post, endpoint(&["events", &graph_id(o)?, "cancel"])?.as_str(), Some(&json!({"comment": ""})), None).await?;
     Store::open(paths)?.delete_event(o.calendar, &o.url)?;
     Ok(())
 }

@@ -5,10 +5,7 @@ fn graph_time(v: &Value) -> Result<Option<TaskDate>> {
         return Ok(None);
     }
     let zone = field(v, "timeZone")?;
-    let zone = windows_zones::WINDOWS_ZONES
-        .iter()
-        .find(|(k, _)| *k == zone)
-        .map_or(zone, |(_, z)| *z);
+    let zone = windows_zone(zone).unwrap_or(zone);
     Ok(Some(TaskDate::Time {
         local: field(v, "dateTime")?.trim_end_matches('Z').parse()?,
         zone: Some(zone.into()),

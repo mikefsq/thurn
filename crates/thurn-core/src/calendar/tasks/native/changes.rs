@@ -104,7 +104,7 @@ pub(super) async fn google_tasks(g: &google::Api, id: &str, since: &str) -> Resu
 }
 
 pub(super) async fn graph(g: &Graph, id: &str, cursor: &str) -> Result<(Batch, String)> {
-    let first = format!("{}{TODO}/{}/tasks/delta", base(), segment(id)?);
+    let first = String::from(endpoint(&["todo", "lists", id, "tasks", "delta"])?);
     let mut batch = Batch {
         full: cursor.is_empty(),
         ..Default::default()

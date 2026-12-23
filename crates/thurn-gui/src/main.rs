@@ -45,7 +45,6 @@ mod calact;
 mod jobs;
 mod calendar;
 mod tasks;
-mod vcalendar;
 mod vault;
 mod complete;
 mod connectivity;
@@ -228,6 +227,9 @@ fn context_popover(menu: &gio::Menu, parent: &impl IsA<gtk::Widget>) -> gtk::Pop
     let pop = gtk::PopoverMenu::from_model_full(menu, gtk::PopoverMenuFlags::NESTED);
     pop.set_parent(parent);
     pop.set_has_arrow(false);
+    // Set before any menu rebuild. GTK 4.14 keeps pointer to old menu box
+    // and reads it when position changes: crash.
+    pop.set_position(gtk::PositionType::Right);
     let p = pop.clone();
     parent.connect_destroy(move |_| p.unparent());
     pop

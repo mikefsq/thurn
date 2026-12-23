@@ -178,14 +178,31 @@ impl App {
                     if let Some(c) = &mut self.composer {
                         c.say(format!("it says “{w}” but nothing is attached — Send again to send anyway"), true);
                     }
-                } else if d.send_at.is_some() {
-                    self.submit_compose(*d, thurn_core::send::ComposeAction::Schedule);
-                } else if thurn_core::crypto::needs_unlock(&d.security, &d.from.email) {
-                    self.send_after_unlock = Some(*d);  // Release the terminal before prompting for a passphrase.
                 } else {
-                    self.send_now(*d);
+                    match thurn_core::send::unconfirmed_id(&self.paths, &d) {
+                        Ok(None) => self.send_reviewed(*d),
+                        Ok(Some(_)) => {
+                            if let Some(c) = &mut self.composer { c.review_resend(); }
+                        }
+                        Err(e) => {
+                            if let Some(c) = &mut self.composer {
+                                c.say(format!("cannot check the previous delivery attempt: {e:#}"), true);
+                            }
+                        }
+                    }
                 }
             }
+            Outcome::Resend(d) => self.send_reviewed(*d),
+        }
+    }
+
+    fn send_reviewed(&mut self, d: thurn_core::compose::Draft) {
+        if d.send_at.is_some() {
+            self.submit_compose(d, thurn_core::send::ComposeAction::Schedule);
+        } else if thurn_core::crypto::needs_unlock(&d.security, &d.from.email) {
+            self.send_after_unlock = Some(d);  // Release the terminal before prompting for a passphrase.
+        } else {
+            self.send_now(d);
         }
     }
 
@@ -227,4 +244,111 @@ impl App {
         };
         self.detached.push(Detached { rx, compose_id, editor });
     }
+}
+
+#[cfg(test)]
+fn composing(dir: &std::path::Path) -> Result<App> {
+    let mut app = mailbox(dir)?;
+    app.cfg = toml::from_str(
+        r#"
+        [[account]]
+        name = "a"
+        identity = [{address="me@example.org"}]
+        imap = {host="unused.invalid", user="u"}
+        auth = {method="password"}
+        [[account]]
+        name = "b"
+        identity = [{address="me@example.org"}, {address="other@example.org"}]
+        imap = {host="unused.invalid", user="u"}
+        auth = {method="password"}
+        "#,
+    )?;
+    Ok(app)
+}
+
+#[test]
+fn unconfirmed_delivery_is_reviewed_before_another_copy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = composing(dir.path())?;
+    let mut d = thurn_core::compose::Draft::new(&app.cfg, "a")?;
+    d.to = thurn_core::compose::parse_addrs("you@example.org");
+    let receipts = app.paths.data_dir.join("editor-recovery");
+    std::fs::create_dir_all(&receipts)?;
+    let key = format!("{:?}", (&d.account, &d.compose_id));
+    std::fs::write(receipts.join(format!("{}.attempt", store::digest(key.as_bytes()))), "pending")?;
+    assert!(thurn_core::send::unconfirmed_id(&app.paths, &d)?.is_some());
+    for send_at in [None, Some(4_000_000_000)] {
+        d.send_at = send_at;
+        app.composer = Some(crate::compose_tui::ComposeView::new(&app.cfg, d.clone(), None, None, Default::default()));
+        let send = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        app.on_key(send)?;
+        assert!(app.compose_result.is_none());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))?;
+        term.draw(|f| app.draw(f))?;
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("y = another copy, other key = keep writing"));
+        app.on_key(key('n'))?;
+        app.on_key(key('y'))?;
+        assert!(app.compose_result.is_none(), "declining ends the review");
+        app.on_key(send)?;
+        app.on_key(key('y'))?;
+        assert!(app.compose_result.take().is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn from_cycles_through_one_address_in_two_accounts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = composing(dir.path())?;
+    let d = thurn_core::compose::Draft::new(&app.cfg, "b")?;
+    let mut c = crate::compose_tui::ComposeView::new(&app.cfg, d, None, None, Default::default());
+    c.key(&app.cfg, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));  // To -> From
+    let mut seen = vec![];
+    for _ in 0..3 {
+        c.key(&app.cfg, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let d = c.draft();
+        seen.push((d.account, d.from.email));
+    }
+    let want = [("b", "other@example.org"), ("a", "me@example.org"), ("b", "me@example.org")];
+    assert_eq!(seen, want.map(|(a, e)| (a.to_string(), e.to_string())));
+    Ok(())
+}
+
+#[test]
+fn external_edit_keeps_the_sending_account() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = composing(dir.path())?;
+    app.cfg.accounts[1].identities[0].address = "*@example.org".into();
+    let d = thurn_core::compose::Draft::new(&app.cfg, "a")?;
+    let mut c = crate::compose_tui::ComposeView::new(&app.cfg, d.clone(), None, None, Default::default());
+    let mut edited = d;
+    edited.account = "b".into();
+    c.reload(edited);
+    c.key(&app.cfg, KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE));  // To -> From
+    for code in [KeyCode::Right, KeyCode::Left] {
+        c.key(&app.cfg, KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    assert_eq!(c.draft().account, "b");
+    Ok(())
+}
+
+#[test]
+fn changing_from_updates_signature_and_key() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut app = composing(dir.path())?;
+    let ids = &mut app.cfg.accounts[1].identities;
+    (ids[0].signature, ids[0].pgp_key) = (Some("Me".into()), Some("KEY1".into()));
+    (ids[1].signature, ids[1].pgp_key) = (Some("Other".into()), Some("KEY2".into()));
+    let mut d = thurn_core::compose::Draft::new(&app.cfg, "b")?;
+    d.body = format!("Hello{}", d.body);
+    let mut c = crate::compose_tui::ComposeView::new(&app.cfg, d, None, None, Default::default());
+    let mut press = |code| { c.key(&app.cfg, KeyEvent::new(code, KeyModifiers::NONE)); c.draft() };
+    press(KeyCode::BackTab);  // To -> From
+    let d = press(KeyCode::Right);
+    assert_eq!((d.from.email.as_str(), d.body.as_str(), d.security.key.as_deref()), ("other@example.org", "Hello\n\n-- \nOther\n", Some("KEY2")));
+    let d = press(KeyCode::Left);
+    assert_eq!((d.body.as_str(), d.security.key.as_deref()), ("Hello\n\n-- \nMe\n", Some("KEY1")));
+    Ok(())
 }

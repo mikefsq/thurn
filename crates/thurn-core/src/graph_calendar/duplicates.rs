@@ -163,7 +163,7 @@ pub async fn remove_imported_copy(
     let load = async |o: &Object| -> Result<Value> {
         let id = graph_id(o)?;
         anyhow::ensure!(
-            o.url == format!("{}/me/events/{id}", base()) && !id.contains(['/', '?', '#']),
+            object_url("events", &id).is_ok_and(|url| url == o.url),
             "Invalid event address"
         );
         let url = format!("{}?$expand=singleValueExtendedProperties($filter=id eq '{EXT}')", o.url);

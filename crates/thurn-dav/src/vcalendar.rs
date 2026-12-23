@@ -1,6 +1,8 @@
 //! Convert legacy vCalendar 1.0 files before preview and import.
 use anyhow::{Result, anyhow, ensure};
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char, c_ulong, c_void};
+use std::sync::Mutex;
 
 #[link(name = "icalvcal")]
 unsafe extern "C" {
@@ -17,12 +19,27 @@ unsafe extern "C" {
     fn icalmemory_free_buffer(buffer: *mut c_void);
 }
 
-/// The legacy MIME parser uses global state. Only call it on GTK's main thread.
-pub(super) fn convert(text: &str) -> Result<String> {
+/// Parse_MIME uses global state.
+static PARSER: Mutex<()> = Mutex::new(());
+
+/// Calendar text without a byte order mark, converted if it is vCalendar 1.0.
+pub fn upgrade(text: &str) -> Result<Cow<'_, str>> {
+    let text = text.trim_start_matches('\u{feff}');
+    if !crate::ical::parse(text).is_some_and(|root| root.name == "VCALENDAR" && root.text("VERSION").trim() == "1.0") {
+        return Ok(text.into());
+    }
+    let converted = convert(text)?;
+    ensure!(crate::ical::parse(&converted).is_some(), "Cannot read the converted events.");
+    Ok(converted.into())
+}
+
+fn convert(text: &str) -> Result<String> {
     let input = CString::new(text)?;
     let len = input.as_bytes().len().try_into()?;
-    // SAFETY: input stays alive throughout parsing. The converted component owns
-    // its data, and the serialized buffer is freed with libical's allocator.
+    let _guard = PARSER.lock().unwrap();
+    // SAFETY: PARSER serializes all use of the parser's global state. input stays
+    // alive throughout parsing. The converted component owns its data, and the
+    // serialized buffer is freed with libical's allocator.
     unsafe {
         let objects = Parse_MIME(input.as_ptr(), len);
         ensure!(!objects.is_null(), "Invalid vCalendar 1.0 file");
@@ -51,9 +68,9 @@ pub(super) fn convert(text: &str) -> Result<String> {
 mod tests {
     #[test]
     fn converts_vcalendar_recurrence_before_import() {
-        let input = "BEGIN:VCALENDAR\r\nVERSION:1.0\r\nBEGIN:VEVENT\r\nUID:example\r\nDTSTART:20261215T090000Z\r\nDTEND:20261215T100000Z\r\nRRULE:D1 #4\r\nSUMMARY:Daily meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let text = super::convert(input).unwrap();
-        let calendar = thurn_core::calendar::parse_ical(&text).unwrap();
+        let input = "\u{feff}BEGIN:VCALENDAR\r\nVERSION:1.0\r\nBEGIN:VEVENT\r\nUID:example\r\nDTSTART:20261215T090000Z\r\nDTEND:20261215T100000Z\r\nRRULE:D1 #4\r\nSUMMARY:Daily meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let text = super::upgrade(input).unwrap();
+        let calendar = crate::ical::parse(&text).unwrap();
         let event = calendar.children_named("VEVENT").next().unwrap();
         assert_eq!(event.text("SUMMARY"), "Daily meeting");
         assert_eq!(event.text("DTSTART"), "20261215T090000Z");
@@ -62,5 +79,6 @@ mod tests {
             rule.contains("FREQ=DAILY") && rule.contains("COUNT=4"),
             "{rule}"
         );
+        assert_eq!(super::upgrade(&text).unwrap(), text);
     }
 }

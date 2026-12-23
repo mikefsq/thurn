@@ -65,9 +65,8 @@ pub(super) async fn expand(
     batch: &mut changes::Batch,
 ) -> Result<()> {
     let url = format!(
-        "{}{TODO}/{}/tasks?$select=id&$expand=extensions($filter=id%20eq%20'{ID}')",
-        base(),
-        segment(list)?
+        "{}?$select=id&$expand=extensions($filter=id%20eq%20'{ID}')",
+        endpoint(&["todo", "lists", list, "tasks"])?
     );
     let items = g
         .pages(url)
@@ -143,7 +142,7 @@ async fn parent_key(g: &Graph, p: &Paths, c: &Calendar, uid: &str) -> Result<Str
         // Persist the legacy derived key before publishing any child
         // reference. This also preserves links made by older clients.
         let list = c.url.splitn(4, ':').nth(3).context("Missing task list")?;
-        let path = format!("{}{TODO}/{}/tasks/{}", base(), segment(list)?, segment(uid)?);
+        let path = endpoint(&["todo", "lists", list, "tasks", uid])?;
         let current = g
             .call(
                 Operation::Get,

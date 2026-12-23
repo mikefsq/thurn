@@ -224,7 +224,7 @@ impl Engine {
                 activity: activity.clone(),
             };
             if acct.receives_graph() {
-                rt.spawn(crate::graph_inbox::syncer(ctx.clone(), kick_rx, once));
+                rt.spawn(supervise::syncer(ctx.clone(), kick_rx, once, check));
                 if !once {
                     drain.push(rt.spawn(interactive::<crate::graph_inbox::GraphRemote>(ctx.clone(), cmd_rx, kick_tx.clone(), None)));
                     drain.push(rt.spawn(scheduler(ctx.clone(), settings.clone(), stop.subscribe(), outbox.clone())));
@@ -671,4 +671,31 @@ pub(crate) mod maildir_tests;
 #[test]
 fn account_backoff_is_bounded() {
     assert_eq!([0, 1, 5, 6, u32::MAX].map(|n| backoff(n).as_secs()), [15, 30, 480, 480, 480]);
+}
+
+#[test]
+fn a_manual_check_reaches_a_graph_account_in_backoff() -> Result<()> {
+    let (_dir, ctx, store, ..) = maildir_tests::fixture();
+    let cfg: Config = toml::from_str(r#"
+        [[account]]
+        name = "g"
+        graph = { receive = true }
+        [[account.identity]]
+        address = "me@example.org"
+        [account.auth]
+        method = "oauth2"
+        provider = "microsoft"
+    "#)?;
+    // A file in place of the lock directory fails each pass before any network use.
+    std::fs::write(ctx.paths.data_dir.join("graph-mail-sync"), "")?;
+    let (tx, events) = mpsc::channel();
+    let engine = Engine::start_with_store(&cfg, &ctx.paths, tx, false, &store)?;
+    let failed = || loop {
+        if let Event::Error(e) = events.recv_timeout(backoff(0) / 2)? { return anyhow::Ok(e); }
+    };
+    let first = failed()?;
+    // Without a kick, only the manual signal can end the wait.
+    engine.accounts["g"].manual.send(())?;
+    assert_eq!(failed()?, first);
+    Ok(())
 }

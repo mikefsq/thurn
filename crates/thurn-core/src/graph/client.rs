@@ -47,6 +47,27 @@ pub fn base() -> String {
     }
 }
 
+/// Build a `/me/...` address. IDs are percent-encoded and cannot leave their segment.
+pub(crate) fn endpoint(parts: &[&str]) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(&base())?;
+    let mut path = url.path_segments_mut().map_err(|_| anyhow::anyhow!("Invalid Graph endpoint"))?;
+    path.pop_if_empty().push("me");
+    for part in parts {
+        // The URL parser drops tabs and newlines, so ".\t." would become "..".
+        anyhow::ensure!(!matches!(*part, "" | "." | "..") && !part.chars().any(char::is_control), "Invalid Graph identifier");
+        path.push(part);
+    }
+    drop(path);
+    Ok(url)
+}
+
+/// Address saved as a cached object's identity. Saved rows hold the raw ID, so
+/// refuse an ID that encoding would change.
+pub(crate) fn object_url(kind: &str, id: &str) -> Result<String> {
+    let url = String::from(endpoint(&[kind, id])?);
+    anyhow::ensure!(url.ends_with(&format!("/{id}")), "Invalid Graph identifier");
+    Ok(url)
+}
 
 /// POST is a mutation unless the caller declares a read-only operation
 /// (an all-GET batch or an availability query).
@@ -430,6 +451,24 @@ pub(crate) mod tests {
             }
         }
         after_accept(Post, 429).await.unwrap();
+    }
+
+    #[test]
+    fn ids_stay_in_their_path_segment() {
+        let id = "AAMkAGI2_TG-93+x/AAA=";
+        assert_eq!(endpoint(&["events", id, "accept"]).unwrap().as_str(), format!("{}/me/events/AAMkAGI2_TG-93+x%2FAAA=/accept", base()));
+        for bad in ["", ".", "..", ".\t.", "a\nb"] {
+            assert!(endpoint(&["events", bad, "accept"]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn saved_addresses_keep_the_raw_id() {
+        let id = "AAMkAGI2TG93AAA_-x+y.z~0==";
+        assert_eq!(object_url("events", id).unwrap(), format!("{}/me/events/{id}", base()));
+        for bad in ["", ".", "..", "a/b", "../messages/x", "a?b", "a#b", "a\\b", "%2e%2e", "a\tb"] {
+            assert!(object_url("events", bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

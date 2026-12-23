@@ -31,18 +31,13 @@ impl CalendarWin {
                 Err(e) => return error(e.message()),
             };
             let Ok(text) = std::str::from_utf8(&bytes) else { return error("The file is not valid UTF-8.") };
-            let text = text.trim_start_matches('\u{feff}');
-            let Some(mut root) = cal::parse_ical(text).filter(|root| root.name == "VCALENDAR") else {
+            let text = match thurn_dav::vcalendar::upgrade(text) {
+                Ok(text) => text,
+                Err(e) => return error(&e.to_string()),
+            };
+            let Some(root) = cal::parse_ical(&text).filter(|root| root.name == "VCALENDAR") else {
                 return error("The file does not contain an iCalendar calendar.");
             };
-            if root.text("VERSION").trim() == "1.0" {
-                let converted = match crate::vcalendar::convert(text) {
-                    Ok(text) => text,
-                    Err(e) => return error(&e.to_string()),
-                };
-                let Some(calendar) = cal::parse_ical(&converted) else { return error("Cannot read the converted events.") };
-                root = calendar;
-            }
             let mut events = Vec::new();
             for event in root.children_named("VEVENT") {
                 let summary = event.text("SUMMARY");

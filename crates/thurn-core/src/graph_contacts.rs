@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use thurn_dav::contact::Field;
 use thurn_dav::vcard::{self, Card, Prop};
 use serde_json::{Value, json};
-use crate::graph::client::{Graph, Operation, base, is_not_found};
+use crate::graph::client::{Graph, Operation, base, is_not_found, object_url};
 
 const SELECT: &str = "id,displayName,givenName,middleName,surname,emailAddresses,businessPhones,homePhones,mobilePhone,companyName,department,jobTitle,personalNotes,homeAddress,businessAddress,otherAddress,title,generation,nickName,birthday,businessHomePage,spouseName,children,manager,assistantName,imAddresses,yomiGivenName,yomiSurname";
 
@@ -17,13 +17,17 @@ pub struct Stored {
 }
 
 /// Retain folders with IDs even when their names are missing, so sync preserves cached cards.
-fn folder_entries(items: &[Value], base: &str) -> Vec<(String, Option<String>)> {
+fn folder_entries(items: &[Value]) -> Vec<(String, Option<String>)> {
     items
         .iter()
         .filter_map(|f| {
             let id = f["id"].as_str()?;
             let name = f["displayName"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-            Some((format!("{base}/me/contactFolders/{id}/contacts"), name))
+            let Ok(url) = object_url("contactFolders", id) else {
+                log::warn!("Skipped a contact folder with an invalid ID");
+                return None;
+            };
+            Some((format!("{url}/contacts"), name))
         })
         .collect()
 }
@@ -33,7 +37,7 @@ impl Graph {
     pub async fn folders(&self) -> Result<Vec<(String, Option<String>)>> {
         let b = base();
         let mut out = vec![(format!("{b}/me/contacts"), Some("Contacts".to_string()))];
-        out.extend(folder_entries(&self.pages(format!("{b}/me/contactFolders?$top=100")).await?, &b));
+        out.extend(folder_entries(&self.pages(format!("{b}/me/contactFolders?$top=100")).await?));
         Ok(out)
     }
 
@@ -67,9 +71,12 @@ impl Graph {
 }
 
 fn stored(c: &Value) -> Option<Stored> {
-    let id = c["id"].as_str()?;
+    let Ok(url) = object_url("contacts", c["id"].as_str()?) else {
+        log::warn!("Skipped a contact with an invalid ID");
+        return None;
+    };
     Some(Stored {
-        url: format!("{}/me/contacts/{id}", base()),
+        url,
         etag: c["@odata.etag"].as_str().or(c["changeKey"].as_str()).unwrap_or("").to_string(),
         data: to_card(c).to_string(),
     })
@@ -248,12 +255,21 @@ pub(crate) mod tests {
     /// An unnamed contact folder still owns its cached cards.
     #[test]
     fn folders_without_names_are_kept_by_id() {
-        let items = vec![json!({"id": "A", "displayName": "Work"}), json!({"id": "B"}), json!({"id": "C", "displayName": 7}), json!({"id": "D", "displayName": " "})];
-        let got = folder_entries(&items, "https://g/v1.0");
+        let items = vec![json!({"id": "A", "displayName": "Work"}), json!({"id": "B"}), json!({"id": "C", "displayName": 7}), json!({"id": "D", "displayName": " "}), json!({"id": ".."}), json!({"id": "a/b"})];
+        let got = folder_entries(&items);
         assert_eq!(got.len(), 4);
-        assert_eq!(got[0], ("https://g/v1.0/me/contactFolders/A/contacts".to_string(), Some("Work".to_string())));
+        assert_eq!(got[0], (format!("{}/me/contactFolders/A/contacts", base()), Some("Work".to_string())));
         assert!(got[1..].iter().all(|(_, n)| n.is_none()), "{got:?}");
-        assert_eq!(got[1].0, "https://g/v1.0/me/contactFolders/B/contacts");
+        assert_eq!(got[1].0, format!("{}/me/contactFolders/B/contacts", base()));
+    }
+
+    #[test]
+    fn saved_contact_address_is_the_raw_id_or_nothing() {
+        let id = "AAMkAGI2TG93_AAA-x+y==";
+        assert_eq!(stored(&json!({"id": id})).unwrap().url, format!("{}/me/contacts/{id}", base()));
+        for bad in ["", ".", "..", "a/b", "a?b", "a#b"] {
+            assert!(stored(&json!({"id": bad})).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

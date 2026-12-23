@@ -1,7 +1,7 @@
 //! Native lists have independent cursors and opaque IDs. VTODO is a local
 //! projection only. Writes patch the fields that changed on the original JSON.
 use super::*;
-use crate::graph::client::{Graph, Operation, base};
+use crate::graph::client::{Graph, Operation, base, endpoint};
 use crate::jmap::collections::{CollectionApi, array, field, revision, set_result};
 use Service::{GoogleTasks, GraphTasks, JmapTasks};
 use permissions::segment;
@@ -360,7 +360,7 @@ pub(in crate::calendar) async fn change_list(a: &Account, p: &Paths, c: &Calenda
                 } else {
                     Operation::Delete
                 },
-                &format!("{}{TODO}/{part}", base()),
+                endpoint(&["todo", "lists", key])?.as_str(),
                 name.map(|n| json!({"displayName":n})).as_ref(),
                 list["@odata.etag"].as_str(),
             )
@@ -466,8 +466,9 @@ pub(super) async fn write(
             } else {
                 Operation::Delete
             };
-            let url = format!("{}{TODO}/{part}/tasks{suffix}", base());
-            graph_tree::write(g, p, c, old, &url, op, patch).await?
+            let mut parts = vec!["todo", "lists", list, "tasks"];
+            parts.extend(id);
+            graph_tree::write(g, p, c, old, endpoint(&parts)?.as_str(), op, patch).await?
         }
         Api::Jmap(j) => {
             let mut data = patch;
@@ -601,6 +602,21 @@ mod tests {
         let patch = fields::patch(GraphTasks, Some(&base), &local)?;
         assert!(patch["tree"]["parent"].is_null());
         assert_eq!(patch["tree"]["order"], "12");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_zone_names_ignore_case_and_padding() -> Result<()> {
+        for (name, zone) in [
+            ("Pacific Standard Time", "America/Los_Angeles"),
+            (" pacific standard TIME ", "America/Los_Angeles"),
+            ("Europe/Paris", "Europe/Paris"),
+        ] {
+            let v = json!({"id":"1","title":"Hello","startDateTime":{"dateTime":"2027-01-09T12:15:00","timeZone":name}});
+            let (_, root) = fields::project(GraphTasks, &v)?;
+            let start = root.children[0].get("DTSTART").context("Missing start")?;
+            assert_eq!(Component::param(start, "TZID"), Some(zone), "{name:?}");
+        }
         Ok(())
     }
 

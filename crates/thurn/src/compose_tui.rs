@@ -16,6 +16,8 @@ use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 pub enum Outcome {
     Nothing,
     Send(Box<Draft>),
+    /// Send another copy after the unconfirmed-delivery review.
+    Resend(Box<Draft>),
     Postpone(Box<Draft>),
     Cancel,
     /// Edit the draft in $EDITOR (the TUI suspends the screen).
@@ -70,8 +72,16 @@ pub struct ComposeView {
     pick: usize,
     suggest_hits: Vec<Rect>,
     confirm_discard: bool,
+    confirm_resend: bool,
     message: Option<(String, bool)>,
     pristine: String,
+}
+
+fn body_field(text: &str) -> TextArea<'static> {
+    let mut body = TextArea::new(text.lines().map(str::to_string).collect());
+    body.set_wrap_mode(WrapMode::WordOrGlyph);
+    body.set_cursor_line_style(Style::new());
+    body
 }
 
 fn line_field(text: &str) -> TextArea<'static> {
@@ -95,22 +105,8 @@ impl ComposeView {
             (None, None) => "New message",
         }
         .to_string();
-        // Offer concrete identities and keep the wildcard match only for the active sender
-        // address.
-        let mut identities: Vec<(String, Addr)> = vec![];
-        for a in cfg.mail_accounts() {
-            for id in &a.identities {
-                if !id.address.contains('*') {
-                    identities.push((a.name.clone(), Addr { name: id.name.clone(), email: id.address.clone() }));
-                }
-            }
-        }
-        if !identities.iter().any(|(_, a)| a.email.eq_ignore_ascii_case(&draft.from.email)) {
-            identities.insert(0, (draft.account.clone(), draft.from.clone()));
-        }
-        let mut body = TextArea::new(draft.body.lines().map(str::to_string).collect());
-        body.set_wrap_mode(WrapMode::WordOrGlyph);
-        body.set_cursor_line_style(Style::new());
+        let identities = thurn_core::compose::sender_identities(cfg, &draft);
+        let body = body_field(&draft.body);
         let mut buttons = vec![Button::Send, Button::Draft, Button::Cancel];
         if kind.is_some() {
             buttons.push(Button::Toggle);
@@ -132,6 +128,7 @@ impl ComposeView {
             hits: vec![],
             body_area: Rect::default(),
             confirm_discard: false,
+            confirm_resend: false,
             message: None,
             pristine: String::new(),
             contacts,
@@ -183,14 +180,16 @@ impl ComposeView {
         self.cc = line_field(&list(&d.cc));
         self.bcc = line_field(&list(&d.bcc));
         self.subject = line_field(&d.subject);
-        let mut body = TextArea::new(d.body.lines().map(str::to_string).collect());
-        body.set_wrap_mode(WrapMode::WordOrGlyph);
-        body.set_cursor_line_style(Style::new());
-        self.body = body;
-        if !self.identities.iter().any(|(_, a)| a.email.eq_ignore_ascii_case(&d.from.email)) {
-            self.identities.insert(0, (d.account.clone(), d.from.clone()));
-        }
+        self.body = body_field(&d.body);
         self.draft = d;
+        if self.identity_index().is_none() {
+            self.identities.insert(0, (self.draft.account.clone(), self.draft.from.clone()));
+        }
+    }
+
+    fn identity_index(&self) -> Option<usize> {
+        let d = &self.draft;
+        self.identities.iter().position(|(acct, a)| *acct == d.account && a.email.eq_ignore_ascii_case(&d.from.email))
     }
 
     /// Complete only the fragment following the last comma.
@@ -235,6 +234,10 @@ impl ComposeView {
 
     pub fn say(&mut self, msg: impl Into<String>, error: bool) {
         self.message = Some((msg.into(), error));
+    }
+
+    pub fn review_resend(&mut self) {
+        self.confirm_resend = true;
     }
 
     fn order(&self) -> Vec<Field> {
@@ -302,15 +305,26 @@ impl ComposeView {
         }
     }
 
-    fn cycle_from(&mut self, by: i32) {
+    fn cycle_security(&mut self) {
+        self.draft.security.cycle();
+        self.draft.message_security = true;
+    }
+
+    fn cycle_from(&mut self, cfg: &Config, by: i32) {
         let n = self.identities.len() as i32;
-        if n == 0 {
+        if n < 2 {
             return;
         }
-        let i = self.identities.iter().position(|(_, a)| a.email.eq_ignore_ascii_case(&self.draft.from.email)).unwrap_or(0) as i32;
+        let i = self.identity_index().unwrap_or(0) as i32;
         let (account, addr) = self.identities[((i + by).rem_euclid(n)) as usize].clone();
-        self.draft.account = account;
-        self.draft.from = addr;
+        let body = self.body.lines().join("\n");
+        self.draft.body = body.clone();
+        self.draft.set_sender(cfg, account, addr);
+        if self.draft.body != body {
+            let at = self.body.cursor();
+            self.body = body_field(&self.draft.body);
+            self.body.move_cursor(CursorMove::Jump(at.0 as u16, at.1 as u16));
+        }
     }
 
     pub fn key(&mut self, cfg: &Config, k: KeyEvent) -> Outcome {
@@ -319,6 +333,9 @@ impl ComposeView {
         if self.confirm_discard {
             self.confirm_discard = false;
             return if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) { Outcome::Cancel } else { Outcome::Nothing };
+        }
+        if std::mem::take(&mut self.confirm_resend) {
+            return if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) { Outcome::Resend(Box::new(self.draft())) } else { Outcome::Nothing };
         }
         if let Some(input) = &mut self.adding {
             match k.code {
@@ -396,19 +413,20 @@ impl ComposeView {
                 _ => {}
             },
             Field::From => match k.code {
-                KeyCode::Left => self.cycle_from(-1),
-                KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => self.cycle_from(1),
+                KeyCode::Left => self.cycle_from(cfg, -1),
+                KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => self.cycle_from(cfg, 1),
                 KeyCode::Up => self.step(-1),
                 KeyCode::Down => self.step(1),
                 _ => {}
             },
             Field::Security => match k.code {
-                KeyCode::Char(' ') | KeyCode::Enter => self.draft.security.cycle(),
+                KeyCode::Char(' ') | KeyCode::Enter => self.cycle_security(),
                 KeyCode::Left | KeyCode::Right => {
                     let p = if self.draft.security.protocol == Protocol::Pgp { Protocol::Smime } else { Protocol::Pgp };
                     self.draft.security.protocol = p;
                     let id = cfg.account(&self.draft.account).ok().and_then(|a| a.identity(&self.draft.from.email));
                     self.draft.security.key = id.and_then(|i| i.key_for(p));
+                    self.draft.message_security = true;
                 }
                 KeyCode::Up => self.step(-1),
                 KeyCode::Down => self.step(1),
@@ -450,7 +468,7 @@ impl ComposeView {
         let inside = |r: Rect| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.confirm_discard {
+                if self.confirm_discard || self.confirm_resend {
                     return Outcome::Nothing;
                 }
                 if let Some(i) = self.suggest_hits.iter().position(|r| inside(*r)) {
@@ -462,8 +480,8 @@ impl ComposeView {
                 self.focus = f;
                 match f {
                     Field::Button(i) => return self.press(cfg, self.buttons[i]),
-                    Field::From => self.cycle_from(1),
-                    Field::Security => self.draft.security.cycle(),
+                    Field::From => self.cycle_from(cfg, 1),
+                    Field::Security => self.cycle_security(),
                     Field::Body => {
                         let (top, left) = self.body.scroll_offset();
                         let row = (m.row - r.y) as usize + top as usize;
@@ -622,6 +640,8 @@ impl ComposeView {
         let r = row(inner.height.saturating_sub(1));
         let line = if self.confirm_discard {
             Line::styled("Discard this message? y = discard, any other key = keep writing", Style::new().fg(Color::Yellow))
+        } else if self.confirm_resend {
+            Line::styled("Delivery unconfirmed. Check Sent. y = another copy, other key = keep writing", Style::new().fg(Color::Yellow))
         } else if let Some((m, err)) = &self.message {
             Line::styled(m.clone(), Style::new().fg(if *err { Color::Red } else { Color::Green }))
         } else {

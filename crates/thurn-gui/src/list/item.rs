@@ -122,10 +122,3 @@ pub(super) fn date_format(date: jiff::civil::Date, today: jiff::civil::Date) -> 
         _ => "%Y-%m-%d",
     }
 }
-
-pub(super) fn sorter(key: impl Fn(&Item, &Item) -> std::cmp::Ordering + 'static) -> gtk::CustomSorter {
-    gtk::CustomSorter::new(move |a, b| match (item_of(a), item_of(b)) {
-        (Some(a), Some(b)) => key(&a, &b).into(),
-        _ => gtk::Ordering::Equal,
-    })
-}

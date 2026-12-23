@@ -330,6 +330,12 @@ fn reset_columns_keeps_mail_context() -> anyhow::Result<()> {
     let saved = UiState::load(&g.state_path);
     assert!(saved.extra.is_empty() && saved.hidden.is_empty());
     assert!(saved.order.iter().map(String::as_str).eq(g.list.columns.iter().map(|(k, _)| *k)));
+    let mut sorts = std::collections::HashSet::new();
+    for (key, column) in g.list.columns.iter().filter(|(k, _)| *k != "account-color") {
+        g.list.view.sort_by_column(Some(column), gtk::SortType::Ascending);
+        let (sort, ascending) = g.list.sort_order().unwrap();
+        assert!(ascending && sorts.insert(format!("{sort:?}")), "{key}");
+    }
     Ok(())
 }
 

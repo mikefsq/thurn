@@ -309,6 +309,20 @@ pub fn signature_block(cfg: &Config, account: &str, from: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Replace the old identity's signature or add it after the reply area.
+fn swap_signature(body: &str, old: &str, new: &str, below: bool) -> String {
+    if !old.is_empty() && body.contains(old) {
+        return body.replacen(old, new, 1);
+    }
+    if new.is_empty() {
+        return body.into();
+    }
+    if below {
+        return format!("{body}\n\n{new}\n");
+    }
+    with_signature(new, body.trim_start_matches('\n'))
+}
+
 /// Leave space for new text above the signature and place quoted or forwarded content below it.
 fn with_signature(sig: &str, rest: &str) -> String {
     match (sig.is_empty(), rest.is_empty()) {
@@ -477,6 +491,22 @@ pub fn choose_identity(cfg: &Config, msg_account: &str, delivered: &[String]) ->
     Ok((home.name.clone(), Addr { name: id.name.clone(), email: id.address.clone() }))
 }
 
+/// Every concrete identity of every account (patterns only as the address in use).
+pub fn sender_identities(cfg: &Config, draft: &Draft) -> Vec<(String, Addr)> {
+    let mut v: Vec<(String, Addr)> = vec![];
+    for a in cfg.mail_accounts() {
+        for id in &a.identities {
+            if !id.address.contains('*') {
+                v.push((a.name.clone(), Addr { name: id.name.clone(), email: id.address.clone() }));
+            }
+        }
+    }
+    if !v.iter().any(|(acct, a)| acct == &draft.account && a.email.eq_ignore_ascii_case(&draft.from.email)) {
+        v.insert(0, (draft.account.clone(), draft.from.clone()));
+    }
+    v
+}
+
 /// Combine identity defaults with the protection and protocol of the original message.
 fn answer_security(cfg: &Config, account: &str, from: &str, original: &crate::crypto::Report) -> Security {
     let id = cfg.account(account).ok().and_then(|a| a.identity(from));
@@ -541,6 +571,28 @@ pub(crate) fn message_builder(from: &Addr, user_agent: bool) -> MessageBuilder<'
 }
 
 impl Draft {
+    /// Switch identity with its signature and signing key.
+    pub fn set_sender(&mut self, cfg: &Config, account: String, from: Addr) {
+        let old = signature_block(cfg, &self.account, &self.from.email);
+        let new = signature_block(cfg, &account, &from.email);
+        if old != new {
+            self.body = swap_signature(&self.body, &old, &new, self.reply_line != 0);
+        }
+        (self.account, self.from) = (account, from);
+        let email = self.from.email.clone();
+        self.apply_sender_security(cfg, &email);
+    }
+
+    /// Take the identity's policy. Keep one chosen for this message, with the identity's key.
+    pub fn apply_sender_security(&mut self, cfg: &Config, from: &str) {
+        let id = cfg.account(&self.account).ok().and_then(|a| a.identity(from));
+        if self.message_security {
+            self.security.key = id.and_then(|i| i.key_for(self.security.protocol));
+        } else {
+            self.security = id.map(|i| i.security()).unwrap_or_default();
+        }
+    }
+
     pub fn new(cfg: &Config, account: &str) -> Result<Self> {
         let acct = cfg.account(account)?;
         acct.require_mail()?;
@@ -1006,6 +1058,8 @@ impl Draft {
             .find(|a| a.name == self.account && a.is_me(&from.email))
             .or_else(|| cfg.mail_accounts().find(|a| a.is_me(&from.email)))
             .with_context(|| format!("{} is not one of your identities", from.email))?;
+        // An edited policy belongs to this message and survives a later sender change.
+        self.message_security |= security.header() != self.security.header();
         // Re-select the signing key when the identity or protocol changes.
         let id = acct.identity(&from.email);
         if !from.email.eq_ignore_ascii_case(&self.from.email)
@@ -1364,6 +1418,62 @@ mod tests {
         let raw = mail("From: shop+john=x.example@alex.alias.example\r\nTo: shop@alex.alias.example\r\n");
         let draft = Draft::reply(&cfg(), "primary", None, &raw, ReplyKind::Sender).unwrap();
         assert_eq!(draft.from.email, "shop@alex.alias.example");
+    }
+
+    #[test]
+    fn changing_sender_changes_signature_and_key() {
+        let mut c = cfg();
+        c.accounts[0].identities[0].sign = true;
+        c.accounts[0].identities[0].pgp_key = Some("KEY1".into());
+        let id = &mut c.accounts[1].identities[0];
+        (id.signature, id.pgp_key, id.smime_key) = (Some("M F".into()), Some("KEY2".into()), Some("CERT2".into()));
+        let to = |a: usize| (c.accounts[a].name.clone(), Addr { name: None, email: c.accounts[a].identities[0].address.clone() });
+        let switch = |d: &mut Draft, a| { let (acct, from) = to(a); d.set_sender(&c, acct, from); };
+
+        let mut d = Draft::new(&c, "primary").unwrap();
+        d.body = format!("Hello{}", d.body);
+        switch(&mut d, 1);
+        assert_eq!((d.account.as_str(), d.body.as_str()), ("secondary", "Hello\n\n-- \nM F\n"));
+        assert_eq!((d.security.sign, d.security.key.as_deref()), (false, Some("KEY2")));
+        switch(&mut d, 0);
+        assert_eq!(d.body, "Hello\n\n-- \nAlex\nExample Co.\n");
+        assert_eq!((d.security.sign, d.security.key.as_deref()), (true, Some("KEY1")));
+
+        // A choice made for this message stays. Only the key follows the sender.
+        d.message_security = true;
+        (d.security.encrypt, d.security.protocol) = (true, crate::crypto::Protocol::Smime);
+        switch(&mut d, 1);
+        assert!(d.security.sign && d.security.encrypt);
+        assert_eq!(d.security.key.as_deref(), Some("CERT2"));
+
+        let mut d = Draft::new(&c, "secondary").unwrap();
+        let text = d.to_text();
+        d.apply_text(&c, &text).unwrap();
+        assert!(!d.message_security);
+        assert!(text.contains("Security: none"));
+        d.apply_text(&c, &text.replace("Security: none", "Security: encrypt")).unwrap();
+        switch(&mut d, 0);
+        assert_eq!((d.security.encrypt, d.security.sign, d.security.key.as_deref()), (true, false, Some("KEY1")));
+    }
+
+    #[test]
+    fn a_new_signature_goes_after_the_reply_area() {
+        assert_eq!(swap_signature("", "", "-- \nA", false), "\n\n-- \nA\n");
+        assert_eq!(swap_signature("\n\n> quoted\n", "", "-- \nA", false), "\n\n-- \nA\n\n> quoted\n");
+        assert_eq!(swap_signature("> quoted\n\nreply", "", "-- \nA", true), "> quoted\n\nreply\n\n-- \nA\n");
+        assert_eq!(swap_signature("x\n\n-- \nA\n", "-- \nA", "", false), "x\n\n\n");
+        assert_eq!(swap_signature("edited", "-- \nA", "", false), "edited");
+    }
+
+    #[test]
+    fn sender_identities_keep_one_address_apart_per_account() {
+        let mut c = cfg();
+        let draft = Draft::new(&c, "secondary").unwrap();
+        c.accounts[0].identities[0].address = "Alex@Secondary.example".into();
+        let accounts = |c: &Config| sender_identities(c, &draft).into_iter().map(|(a, _)| a).collect::<Vec<_>>();
+        assert_eq!(accounts(&c), ["primary", "secondary"]);
+        c.accounts[1].identities[0].address = "*@secondary.example".into();
+        assert_eq!(accounts(&c), ["secondary", "primary"]);
     }
 
     #[test]

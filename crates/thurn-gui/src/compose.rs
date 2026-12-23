@@ -167,7 +167,7 @@ impl Compose {
     }
 
     fn build_headers(gui: &Rc<Gui>, draft: &Draft) -> Headers {
-        let identities = identities(&gui.cfg(), draft);
+        let identities = thurn_core::compose::sender_identities(&gui.cfg(), draft);
         let mut names: Vec<String> = identities.iter().map(|(acct, a)| format!("{a}   ({})", gui.account_label(acct))).collect();
         names.push("Other address…".into());
         let from = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
@@ -729,13 +729,7 @@ impl Compose {
         let Some(gui) = self.gui.upgrade() else { return };
         let addr = self.sender();
         let mut draft = self.draft.borrow_mut();
-        let cfg = gui.cfg();
-        let id = cfg.account(&draft.account).ok().and_then(|a| a.identity(&addr.email));
-        if draft.message_security {
-            draft.security.key = id.and_then(|i| i.key_for(draft.security.protocol));
-        } else {
-            draft.security = id.map(|i| i.security()).unwrap_or_default();
-        }
+        draft.apply_sender_security(&gui.cfg(), &addr.email);
         drop(draft);
         self.load_security();
     }
@@ -1459,22 +1453,6 @@ fn swap_signature(buf: &gtk::TextBuffer, old: &str, new: &str, below: bool) {
     let rest_empty = text[lead..].is_empty();
     let insert = if lead >= 2 { format!("{new}\n{}", if rest_empty { "" } else { "\n" }) } else { format!("\n\n{new}\n\n") };
     buf.insert(&mut at, &insert);
-}
-
-/// Every concrete identity of every account (patterns only as the address in use).
-fn identities(cfg: &thurn_core::config::Config, draft: &Draft) -> Vec<(String, Addr)> {
-    let mut v: Vec<(String, Addr)> = vec![];
-    for a in cfg.mail_accounts() {
-        for id in &a.identities {
-            if !id.address.contains('*') {
-                v.push((a.name.clone(), Addr { name: id.name.clone(), email: id.address.clone() }));
-            }
-        }
-    }
-    if !v.iter().any(|(acct, a)| acct == &draft.account && a.email.eq_ignore_ascii_case(&draft.from.email)) {
-        v.insert(0, (draft.account.clone(), draft.from.clone()));
-    }
-    v
 }
 
 #[cfg(feature = "dev-shots")]

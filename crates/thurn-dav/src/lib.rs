@@ -4,6 +4,7 @@
 
 pub mod ical;
 pub mod contact;
+pub mod vcalendar;
 pub mod vcard;
 pub mod xml;
 mod origins;

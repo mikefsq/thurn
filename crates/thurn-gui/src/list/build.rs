@@ -7,7 +7,6 @@ impl MessageList {
         let targets = input::CellTargets::default();
         use thurn_core::compose::Priority;
         let flag = cells::flag_column(&targets);
-        flag.set_sorter(Some(&sorter(|a, b| (a.row.flags & store::FLAGGED).cmp(&(b.row.flags & store::FLAGGED)))));
         let priority = label_column(&targets, "!!", 0.5, |i| match i.row.priority {
             Priority::High => "!!",
             Priority::Low => "↓",
@@ -20,26 +19,17 @@ impl MessageList {
             },
             ..Style::default()
         });
-        priority.set_sorter(Some(&sorter(|a, b| a.row.priority.cmp(&b.row.priority))));
         let attach = label_column(&targets, "📎", 0.5, |i| if i.row.attachment { "📎".into() } else { "".into() }, dim);
-        attach.set_sorter(Some(&sorter(|a, b| a.row.attachment.cmp(&b.row.attachment))));
 
         let selection = gtk::MultiSelection::new(Some(model::RowModel::new()));
         let tags: Tags = Default::default();
         let subject = subject_column(&targets, &selection, &tags, None);
-        subject.set_sorter(Some(&sorter(|a, b| {
-            thurn_core::threads::base_subject(&a.row.subject).cmp(&thurn_core::threads::base_subject(&b.row.subject))
-        })));
         let status = status_column(&targets);
-        status.set_sorter(Some(&sorter(|a, b| (a.row.flags & store::SEEN).cmp(&(b.row.flags & store::SEEN)))));
         let sent_folders: Rc<RefCell<std::collections::HashSet<i64>>> = Default::default();
         let sf = sent_folders.clone();
         let from = label_column(&targets, "Correspondents", 0.0, move |i| cells::correspondent(i, &sf), cells::sender_style);
-        from.set_sorter(Some(&sorter(|a, b| a.row.sender.to_lowercase().cmp(&b.row.sender.to_lowercase()))));
         let to = label_column(&targets, "Recipients", 0.0, |i| names_only(&i.row.recipients).into(), unread);
-        to.set_sorter(Some(&sorter(|a, b| a.row.recipients.to_lowercase().cmp(&b.row.recipients.to_lowercase()))));
         let size = label_column(&targets, "Size", 1.0, |i| human_size(i.row.size).into(), dim);
-        size.set_sorter(Some(&sorter(|a, b| a.row.size.cmp(&b.row.size))));
         let tag_names = tags.clone();
         let tagcol = label_column(
             &targets,
@@ -52,7 +42,6 @@ impl MessageList {
             },
             |_| Style::default(),
         );
-        tagcol.set_sorter(Some(&sorter(|a, b| a.row.keywords.cmp(&b.row.keywords))));
         let acct_names = mailboxes.clone();
         let account = label_column(
             &targets,
@@ -61,16 +50,9 @@ impl MessageList {
             move |i| acct_names.borrow().get(&i.row.folder_id).map(|m| m.account.clone()).unwrap_or_default().into(),
             dim,
         );
-        account.set_sorter(Some(&sorter(|a, b| a.row.folder_id.cmp(&b.row.folder_id))));
         let date = label_column(&targets, "Date", 0.0, |i| short_date(i.date).into(), unread);
-        date.set_sorter(Some(&sorter(|a, b| a.date.cmp(&b.date).then(a.row.id.cmp(&b.row.id)))));
 
-        let names2 = mailboxes.clone();
         let mailbox = mailbox_column(&targets, &mailboxes, false);
-        mailbox.set_sorter(Some(&sorter(move |a, b| {
-            let n = names2.borrow();
-            n.get(&a.row.folder_id).map(|x| &x.name).cmp(&n.get(&b.row.folder_id).map(|x| &x.name))
-        })));
 
         let columns = vec![
             ("account-color", mailbox_column(&targets, &mailboxes, true)),
@@ -101,6 +83,10 @@ impl MessageList {
         let header_menu = crate::menus::column_menu();
         for (key, c) in &columns {
             c.set_header_menu(Some(&header_menu));
+            // GTK only tracks the clicked header. `item::compare` and the paged query order rows.
+            if sort_key(key).is_some() {
+                c.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
+            }
             c.set_resizable(*key != "account-color");
             c.set_fixed_width(super::resize::default_width(key));
             view.append_column(c);

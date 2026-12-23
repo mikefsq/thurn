@@ -5,6 +5,9 @@ use tokio::sync::watch;
 
 trait Worker {
     async fn run(&mut self, attempt: &mut u32, connection: &mut watch::Receiver<bool>) -> Option<Duration>;
+
+    /// A queued request that may cut a wait short. False when its channel closes.
+    async fn requested(&mut self) -> bool { std::future::pending().await }
 }
 
 enum Wake<'a> {
@@ -29,6 +32,8 @@ async fn supervise(network: &Network, mut worker: impl Worker, mut wake: Wake<'_
             biased;
             connection = network.connected() => connection,
             manual = wake.manual_or_closed() => if manual { continue } else { return },
+            // The first pass after reconnecting covers this request.
+            open = worker.requested() => if open { continue } else { return },
         };
         let delay = match &mut wake {
             Wake::Manual(check) => {
@@ -51,16 +56,19 @@ async fn supervise(network: &Network, mut worker: impl Worker, mut wake: Wake<'_
             _ = connection.changed() => attempt = 0,
             manual = wake.manual_or_closed() => if !manual { return },
             _ = sleep(delay) => attempt = attempt.saturating_add(1),
+            open = worker.requested() => if !open { return },
         }
     }
 }
 
-struct Mail<'a> { ctx: &'a Ctx, kicks: UnboundedReceiver<Kick>, once: bool }
+struct Mail<'a> { ctx: &'a Ctx, kicks: UnboundedReceiver<Kick>, once: bool, graph: crate::graph_inbox::Progress }
 
 impl Worker for Mail<'_> {
     async fn run(&mut self, attempt: &mut u32, connection: &mut watch::Receiver<bool>) -> Option<Duration> {
         let ctx = self.ctx;
-        let run = if ctx.acct.is_jmap() {
+        let run = if ctx.acct.receives_graph() {
+            crate::graph_inbox::run_syncer(ctx, &mut self.kicks, self.once, attempt, connection, &mut self.graph).await
+        } else if ctx.acct.is_jmap() {
             crate::jmap::run_syncer(ctx, &mut self.kicks, self.once, attempt, connection).await
         } else {
             run_syncer(ctx, &mut self.kicks, self.once, attempt, connection).await
@@ -76,10 +84,15 @@ impl Worker for Mail<'_> {
         ctx.send(Event::Done(ctx.acct.name.clone()));
         None
     }
+
+    async fn requested(&mut self) -> bool {
+        if !self.ctx.acct.receives_graph() { return std::future::pending().await; }
+        crate::graph_inbox::wait_for_retry(&mut self.kicks).await
+    }
 }
 
 pub(super) async fn syncer(ctx: Ctx, kicks: UnboundedReceiver<Kick>, once: bool, check: watch::Receiver<()>) {
-    supervise(&ctx.network, Mail { ctx: &ctx, kicks, once }, Wake::Manual(check)).await;
+    supervise(&ctx.network, Mail { ctx: &ctx, kicks, once, graph: crate::graph_inbox::Progress::new() }, Wake::Manual(check)).await;
 }
 
 struct Push<'a> {
@@ -177,6 +190,75 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), supervise(&network, Stub(tx), wake)).await.unwrap();
             assert_eq!(rx.recv().await, None);
         }
+    }
+
+    // Every pass fails before any network use: a file replaces the lock directory.
+    fn graph() -> (tempfile::TempDir, Ctx, mpsc::Receiver<Event>) {
+        let (dir, mut ctx, _, _, _, events) = maildir_tests::fixture();
+        ctx.acct.imap = None;
+        ctx.acct.graph = Some(toml::from_str("receive = true").unwrap());
+        std::fs::write(ctx.paths.data_dir.join("graph-mail-sync"), "").unwrap();
+        (dir, ctx, events)
+    }
+
+    async fn passes(events: &mpsc::Receiver<Event>, after: Duration) -> usize {
+        sleep(after).await;
+        events.try_iter().filter(|e| matches!(e, Event::Error(_))).count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graph_waits_end_on_requests_and_network_changes() {
+        const SOON: Duration = Duration::from_secs(1);
+        let (_dir, ctx, events) = graph();
+        let network = ctx.network.clone();
+        let (kick, kicks) = unbounded_channel();
+        let (check, signal) = watch::channel(());
+        let task = tokio::spawn(syncer(ctx, kicks, false, signal));
+        assert_eq!(passes(&events, SOON).await, 1);
+        assert_eq!(passes(&events, backoff(0)).await, 1);
+        // Attempt 1 waits 30 seconds. A local change leaves that wait alone.
+        kick.send(Kick::Local).unwrap();
+        assert_eq!(passes(&events, SOON).await, 0);
+        check.send(()).unwrap();
+        assert_eq!(passes(&events, SOON).await, 1);
+        kick.send(Kick::Folder("INBOX".into())).unwrap();
+        assert_eq!(passes(&events, SOON).await, 1);
+        // `check_now` sends both. One pass answers them.
+        kick.send(Kick::All).unwrap();
+        check.send(()).unwrap();
+        assert_eq!(passes(&events, SOON).await, 1);
+
+        network.set_online(false);
+        assert_eq!(passes(&events, SOON).await, 0);
+        kick.send(Kick::All).unwrap();
+        check.send(()).unwrap();
+        assert_eq!(passes(&events, backoff(9)).await, 0);
+        network.set_online(true);
+        assert_eq!(passes(&events, SOON).await, 1);
+        // The attempt count restarted.
+        assert_eq!(passes(&events, backoff(0)).await, 1);
+        drop(kick);
+        tokio::time::timeout(SOON, task).await.unwrap().unwrap();
+        drop(check);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_graph_exits_when_kicks_close() {
+        let (_dir, ctx, _events) = graph();
+        ctx.network.set_online(false);
+        let (_check, signal) = watch::channel(());
+        let (_, kicks) = unbounded_channel();
+        tokio::time::timeout(Duration::from_secs(1), syncer(ctx, kicks, false, signal)).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graph_once_reports_one_failure_and_one_done() {
+        let (_dir, ctx, events) = graph();
+        let (_check, signal) = watch::channel(());
+        let (_kick, kicks) = unbounded_channel();
+        tokio::time::timeout(Duration::from_secs(1), syncer(ctx, kicks, true, signal)).await.unwrap();
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(matches!(&events[..], [Event::Error(_), Event::Done(_)]), "{events:?}");
     }
 
     #[test]
