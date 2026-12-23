@@ -272,7 +272,7 @@ impl CalendarWin {
                         .as_ref()
                         .is_some_and(|s| (!s.has_events() || !me.hidden.borrow().contains(&s.id))
                             && (!s.has_tasks() || me.gui().is_some_and(|g| s.tasks_visible(&g.store).unwrap_or(false))));
-                    if let Some(key) = c.google_subscription(&provider) {
+                    if let Some(key) = cal::google_subscription(&c, &provider) {
                         let remove = gtk::Button::builder().label("Unsubscribe…").valign(gtk::Align::Center).build();
                         let (weak, dlg, acct, name) = (weak.clone(), dialog.downgrade(), provider.clone(), c.name.clone());
                         remove.connect_clicked(move |_| {

@@ -233,3 +233,31 @@ pub fn without_account_text(text: &str, name: &str) -> Result<String> {
     }
     Ok(doc.to_string())
 }
+
+/// Append only missing examples on request. Preserve existing edits and rule order.
+pub fn add_rule_examples(config_file: &Path) -> Result<Option<usize>> {
+    let examples = example_rules()?;
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
+    let rules = doc.entry("rule").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()))
+        .as_array_of_tables_mut().context("Expected [[rule]] sections")?;
+    let first = rules.len();
+    for rule in examples {
+        if !rules.iter().any(|t| t.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(&rule.name))) {
+            rules.push(rule_table(&rule));
+        }
+    }
+    if first == rules.len() { return Ok(None); }
+    file.save(&doc.to_string())?;
+    Ok(Some(first))
+}
+
+/// Preserve rule order because it controls evaluation.
+pub fn set_rules(config_file: &Path, rules: &[Rule]) -> Result<Config> {
+    let (file, mut doc) = ConfigEdit::open(config_file)?;
+    if rules.is_empty() {
+        doc.remove("rule");
+    } else {
+        doc.insert("rule", toml_edit::Item::ArrayOfTables(rules.iter().map(rule_table).collect()));
+    }
+    file.save(&doc.to_string())
+}

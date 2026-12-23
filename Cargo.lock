@@ -6255,42 +6255,24 @@ dependencies = [
  "anyhow",
  "async-imap",
  "base64 0.23.1",
- "bytes",
- "calcard-next",
- "directories",
- "futures",
- "gpgme",
- "idna",
- "inotify",
- "jiff",
- "jmap-client",
- "lettre",
- "libc",
  "log",
- "mail-builder",
- "mail-parser",
- "notify",
- "rcgen",
  "reqwest",
- "roxmltree",
  "rusqlite",
- "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.3",
- "socket2",
  "tempfile",
  "thurn-auth",
  "thurn-base",
  "thurn-ical",
+ "thurn-mail",
  "thurn-net",
+ "thurn-pim",
  "thurn-render",
+ "thurn-store",
  "tokio",
- "tokio-rustls",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.22+spec-1.1.0",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -6341,6 +6323,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "thurn-mail"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-imap",
+ "base64 0.23.1",
+ "bytes",
+ "directories",
+ "futures",
+ "gpgme",
+ "idna",
+ "jiff",
+ "jmap-client",
+ "lettre",
+ "libc",
+ "log",
+ "mail-builder",
+ "mail-parser",
+ "notify",
+ "rcgen",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "socket2",
+ "tempfile",
+ "thurn-auth",
+ "thurn-base",
+ "thurn-ical",
+ "thurn-net",
+ "thurn-render",
+ "thurn-store",
+ "tokio",
+ "tokio-rustls",
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "thurn-net"
 version = "0.1.0"
 dependencies = [
@@ -6373,6 +6396,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "thurn-pim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "calcard-next",
+ "jiff",
+ "jmap-client",
+ "log",
+ "mail-builder",
+ "mail-parser",
+ "reqwest",
+ "roxmltree",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thurn-auth",
+ "thurn-base",
+ "thurn-ical",
+ "thurn-mail",
+ "thurn-net",
+ "thurn-render",
+ "thurn-store",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
 name = "thurn-render"
 version = "0.1.0"
 dependencies = [
@@ -6386,6 +6441,33 @@ dependencies = [
  "mail-parser",
  "psl",
  "url",
+]
+
+[[package]]
+name = "thurn-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "idna",
+ "inotify",
+ "jiff",
+ "libc",
+ "log",
+ "mail-parser",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thurn-auth",
+ "thurn-base",
+ "thurn-ical",
+ "thurn-render",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]

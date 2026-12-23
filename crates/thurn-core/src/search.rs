@@ -8,7 +8,7 @@ mod tests {
 
     #[test]
     fn search_input_is_bound() -> Result<()> {
-        let (_dir, ctx, store, folder, _, _) = crate::sync::maildir_tests::fixture();
+        let (_dir, ctx, store, folder, _, _) = crate::sync::testing::fixture();
         let header = crate::store::parse_header(1, b"Subject: marker\r\n\r\n", None, 19, 0);
         store.insert_headers(folder, &[header])?;
         let conn = rusqlite::Connection::open(ctx.paths.db())?;
@@ -30,7 +30,7 @@ mod tests {
 
     #[test]
     fn server_scope_is_resolved_before_contacting_accounts() -> Result<()> {
-        let (_dir, ctx, ..) = crate::sync::maildir_tests::fixture();
+        let (_dir, ctx, ..) = crate::sync::testing::fixture();
         let mut cfg: crate::config::Config = toml::from_str("")?;
         let mut a = ctx.acct;
         a.display_name = Some("Work mail".into());

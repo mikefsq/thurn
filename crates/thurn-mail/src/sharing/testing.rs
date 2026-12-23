@@ -1,0 +1,167 @@
+//! A scripted storage server and one account for tests here and in the crates above.
+use super::*;
+use crate::{compose::parse_addrs, config::Config};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+pub const BYTES: &[u8] = b"attachment data";
+
+pub fn fixture() -> Result<(tempfile::TempDir, Paths, Config, Settings, Draft)> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths {
+        data_dir: dir.path().to_owned(),
+        config_file: dir.path().join("config.toml"),
+    };
+    let cfg: Config = toml::from_str(
+        r#"[[account]]
+name="a"
+[[account.identity]]
+address="sender@example.org"
+[account.imap]
+host="unused.invalid"
+user="a"
+[account.auth]
+method="password"
+password="unused"
+"#,
+    )?;
+    let mut d = Draft::new(&cfg, "a")?;
+    d.to = parse_addrs("friend@example.org");
+    d.body = "Please review.".into();
+    d.html = Some("<html><body>Please review.</body></html>".into());
+    let s = Settings {
+        enabled: true,
+        name: "Storage".into(),
+        bucket: "bucket".into(),
+        access_key: "EXAMPLE".into(),
+        ..Settings::default()
+    };
+    Ok((dir, paths, cfg, s, d))
+}
+
+pub fn automatic(s: &Settings) -> Rule {
+    Rule {
+        storage: s.id.clone(),
+        mode: Mode::Automatic,
+        ..Rule::off()
+    }
+}
+#[derive(Default)]
+pub struct Bucket {
+    pub data: std::collections::BTreeMap<String, (String, Vec<u8>)>,
+    pub fail_upload: bool,
+    pub lose_ack: bool,
+    pub fail_copy: bool,
+    pub uploads: usize,
+    pub copies: usize,
+    pub tamper: bool,
+}
+impl Bucket {
+    fn serve(&mut self, headers: &str, bytes: Vec<u8>) -> (&'static str, String, Vec<u8>) {
+        let mut req = headers.split_whitespace();
+        let method = req.next().unwrap();
+        let url = Url::parse(&format!("http://mock{}", req.next().unwrap())).unwrap();
+        let path = url.path().to_owned();
+        let header = |key: &str| headers.lines().find_map(|h| h.strip_prefix(key));
+        let missing = ("404 Not Found", String::new(), vec![]);
+        let ok = ("200 OK", String::new(), vec![]);
+        if method != "GET" || url.query_pairs().any(|(k, _)| k == "list-type") {
+            assert!(headers.contains("authorization: AWS4-HMAC-SHA256 Credential=EXAMPLE/"));
+        }
+        if method == "GET" && path == "/bucket" {
+            let pairs = url
+                .query_pairs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let prefix = format!("/bucket/{}", pairs["prefix"]);
+            let mut xml = "<ListBucketResult><Contents><Key>unrelated</Key></Contents>".to_owned();
+            if !pairs.contains_key("continuation-token") {
+                xml.push_str("<IsTruncated>true</IsTruncated><NextContinuationToken>x+y</NextContinuationToken>");
+            } else {
+                assert_eq!(pairs["continuation-token"], "x+y");
+                for key in self.data.keys().filter(|k| k.starts_with(&prefix)) {
+                    xml += &format!(
+                        "<Contents><Key>{}</Key><Size>{}</Size></Contents>",
+                        &key[8..],
+                        self.data[key].1.len()
+                    );
+                }
+            }
+            xml += "</ListBucketResult>";
+            return ("200 OK", String::new(), xml.into_bytes());
+        }
+        if method == "PUT" {
+            assert!(headers.contains("filename*=UTF-8''R%C3%A9sum%C3%A9%20%26%20budget.xlsx"));
+            let meta = headers
+                .lines()
+                .filter(|l| l.starts_with("x-amz-meta-"))
+                .map(|l| format!("{l}\r\n"))
+                .collect();
+            if let Some(src) = header("x-amz-copy-source: ") {
+                assert!(bytes.is_empty());
+                assert_eq!(header("x-amz-copy-source-if-match: "), Some("\"tag\""));
+                if std::mem::take(&mut self.fail_copy) {
+                    return ("200 OK", String::new(), b"<Error/>".to_vec());
+                }
+                self.copies += 1;
+                let data = self.data[src].1.clone();
+                self.data.insert(path, (meta, data));
+                return ("200 OK", String::new(), b"<CopyObjectResult/>".to_vec());
+            }
+            if std::mem::take(&mut self.fail_upload) {
+                return ("403 Forbidden", String::new(), b"secret error".to_vec());
+            }
+            assert!(headers.contains(&format!("x-amz-content-sha256: {}", sha_hex(&bytes))));
+            assert_eq!(bytes, BYTES);
+            self.uploads += 1;
+            self.data.insert(path, (meta, bytes));
+            if std::mem::take(&mut self.lose_ack) {
+                return ("", String::new(), vec![]);
+            }
+            return ok;
+        }
+        if method == "DELETE" {
+            self.data.remove(&path);
+            return ("204 No Content", String::new(), vec![]);
+        }
+        let Some((meta, bytes)) = self.data.get(&path) else {
+            return missing;
+        };
+        let mut bytes = bytes.clone();
+        if method == "GET" && self.tamper {
+            bytes[0] ^= 1;
+        }
+        ("200 OK", meta.clone(), bytes)
+    }
+}
+pub async fn mock(
+    listener: TcpListener,
+    bucket: std::sync::Arc<std::sync::Mutex<Bucket>>,
+) -> Result<()> {
+    loop {
+        let (sock, _) = listener.accept().await?;
+        let mut r = BufReader::new(sock);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(r.read_line(&mut headers).await?, 0)
+        }
+        let mut bytes = vec![
+            0;
+            headers
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap_or("0")
+                .parse()?
+        ];
+        r.read_exact(&mut bytes).await?;
+        let (status, meta, body) = bucket.lock().unwrap().serve(&headers, bytes);
+        if status.is_empty() {
+            continue;
+        }
+        r.get_mut().write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"tag\"\r\n{meta}Content-Length: {}\r\n\r\n",body.len()).as_bytes()).await?;
+        if !headers.starts_with("HEAD ") {
+            r.get_mut().write_all(&body).await?;
+        }
+    }
+}

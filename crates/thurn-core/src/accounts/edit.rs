@@ -46,65 +46,6 @@ pub struct DavSpec {
     pub oauth_account: Option<String>,
 }
 
-pub fn add_local(paths: &Paths, name: &str, directory: &Path) -> Result<Config> {
-    let path = directory.canonicalize().context("Open the Maildir folder")?;
-    crate::store::local::validate_root(paths, &path)?;
-    register_local(paths, name, &path, false)
-}
-
-/// Initialize a new or empty directory as a private Maildir and attach it.
-pub fn create_local(paths: &Paths, name: &str, directory: &Path) -> Result<Config> {
-    anyhow::ensure!(directory.is_absolute(), "Choose a folder or enter its full path");
-    let path = if directory.try_exists()? {
-        directory.canonicalize()?
-    } else {
-        let parent = directory.parent().context("Choose a folder for the archive")?;
-        parent.canonicalize().context("Choose an existing parent folder")?
-            .join(directory.file_name().context("Enter a name for the archive folder")?)
-    };
-    crate::store::local::validate_location(paths, &path)?;
-    register_local(paths, name, &path, true)
-}
-
-fn register_local(paths: &Paths, name: &str, path: &Path, create: bool) -> Result<Config> {
-    let store = crate::store::Store::open(paths)?;
-    let (file, mut doc) = ConfigEdit::open(&paths.config_file)?;
-    let mut table = toml_edit::Table::new();
-    table["id"] = toml_edit::value(uuid::Uuid::new_v4().to_string());
-    table["display_name"] = toml_edit::value(name.trim());
-    table["path"] = toml_edit::value(path.to_str().context("Maildir path must be UTF-8")?);
-    doc.entry("local").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()))
-        .as_array_of_tables_mut().context("expected [[local]]")?.push(table);
-    let cfg = validate_text(&doc.to_string())?;
-    store.check_local_source(cfg.local.last().unwrap())?;
-    let mut created = Vec::new();
-    let result = (|| -> Result<()> {
-        if create {
-            let dir = crate::platform::permissions::private_dir();
-            if path.try_exists()? {
-                anyhow::ensure!(path.is_dir() && path.read_dir()?.next().is_none(), "Choose an empty folder or enter a new folder path");
-            } else {
-                dir.create(path).context("Create the archive folder")?;
-                created.push(path.to_owned());
-            }
-            for sub in ["cur", "new", "tmp"] {
-                let child = path.join(sub);
-                dir.create(&child).with_context(|| format!("Create Maildir directory {sub}"))?;
-                created.push(child);
-            }
-        }
-        file.write(&doc.to_string())
-    })();
-    if let Err(error) = result {
-        for dir in created.iter().rev() {
-            // A delivery made during setup belongs to the user.
-            let _ = std::fs::remove_dir(dir);
-        }
-        return Err(error);
-    }
-    Ok(cfg)
-}
-
 pub fn add_dav(config_file: &Path, spec: &DavSpec) -> Result<Config> {
     let (file, mut doc) = ConfigEdit::open(config_file)?;
     let mut t = toml_edit::Table::new();
@@ -571,34 +512,6 @@ pub fn edit_search_folder(path: &Path, previous: Option<&str>, name: Option<&str
         }
     } else {
         folders.push(name.context("Enter a folder name.")?);
-    }
-    file.save(&doc.to_string())
-}
-
-/// Append only missing examples on request. Preserve existing edits and rule order.
-pub fn add_rule_examples(config_file: &Path) -> Result<Option<usize>> {
-    let examples = example_rules()?;
-    let (file, mut doc) = ConfigEdit::open(config_file)?;
-    let rules = doc.entry("rule").or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()))
-        .as_array_of_tables_mut().context("Expected [[rule]] sections")?;
-    let first = rules.len();
-    for rule in examples {
-        if !rules.iter().any(|t| t.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(&rule.name))) {
-            rules.push(rule_table(&rule));
-        }
-    }
-    if first == rules.len() { return Ok(None); }
-    file.save(&doc.to_string())?;
-    Ok(Some(first))
-}
-
-/// Preserve rule order because it controls evaluation.
-pub fn set_rules(config_file: &Path, rules: &[crate::config::Rule]) -> Result<Config> {
-    let (file, mut doc) = ConfigEdit::open(config_file)?;
-    if rules.is_empty() {
-        doc.remove("rule");
-    } else {
-        doc.insert("rule", toml_edit::Item::ArrayOfTables(rules.iter().map(rule_table).collect()));
     }
     file.save(&doc.to_string())
 }

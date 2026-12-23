@@ -1,0 +1,59 @@
+[package]
+name = "thurn-mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Mail sync, sending, composing and filtering for thurn"
+
+[features]
+# Scripted mail and storage servers for tests in the crates above.
+test-support = ["thurn-net/test-support", "thurn-store/test-support", "dep:toml"]
+
+[dependencies]
+anyhow.workspace = true
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
+base64.workspace = true
+bytes = "1"
+futures = "0.3.34"
+gpgme = "0.11.0"
+idna.workspace = true
+jiff.workspace = true
+jmap-client = { version = "0.4.5", default-features = false, features = ["async", "aws-lc-rs"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport"] }
+log = { workspace = true, features = ["kv"] }
+mail-builder = "2.0.1"
+mail-parser.workspace = true
+notify = "9.0.0"
+reqwest = { workspace = true, features = ["json", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11.3"
+socket2 = { version = "0.6", features = ["all"] }
+tempfile.workspace = true
+thurn-auth.workspace = true
+thurn-base.workspace = true
+thurn-ical.workspace = true
+thurn-net.workspace = true
+thurn-render.workspace = true
+thurn-store.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
+toml = { workspace = true, optional = true }
+uuid = { version = "1", features = ["v4", "v5"] }
+zeroize = "1.9"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+directories = "6.0.0"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+thurn-net = { workspace = true, features = ["test-support"] }
+thurn-store = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
+toml.workspace = true

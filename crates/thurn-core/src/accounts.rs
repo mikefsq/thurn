@@ -9,6 +9,8 @@ mod spec;
 pub use spec::*;
 mod edit;
 pub use edit::*;
+pub use crate::config::edit::{add_rule_examples, set_rules};
+pub use crate::store::local::{add_local, create_local};
 mod google;
 pub use google::*;
 mod doctor;
@@ -118,6 +120,12 @@ fn apply_removal(paths: &Paths, name: &str, purge: bool, reviewed: Option<&Remov
 
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod archive_tests;
+#[cfg(test)]
+mod storage_tests;
+#[cfg(test)]
+mod sharing_tests;
 #[cfg(test)]
 mod spec_tests;
 #[cfg(test)]

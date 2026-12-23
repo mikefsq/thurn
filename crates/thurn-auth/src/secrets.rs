@@ -29,7 +29,8 @@ pub fn use_desktop_store() {
     DESKTOP.store(true, Ordering::Relaxed);
 }
 
-pub(crate) fn isolated() -> bool {
+/// Whether credentials stay in memory, as in every test.
+pub fn isolated() -> bool {
     cfg!(any(test, feature = "test-support")) && !DESKTOP.load(Ordering::Relaxed)
 }
 

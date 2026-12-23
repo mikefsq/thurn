@@ -99,7 +99,7 @@ gui_case() {
 if selected workspace; then
     workspace_test --no-fail-fast
     if [[ $os == MINGW* || $os == MSYS* ]]; then
-        rustc --edition 2024 crates/thurn-core/tests/fixtures/filter.rs -o "$work/filter.exe"
+        rustc --edition 2024 crates/thurn-mail/tests/fixtures/filter.rs -o "$work/filter.exe"
         THURN_TEST_FILTER=$(native_path "$work/filter.exe") workspace_test --lib windows_filter_processes -- --ignored
     fi
 fi

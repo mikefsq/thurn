@@ -1,0 +1,46 @@
+[package]
+name = "thurn-pim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Calendars, tasks, invitations and contacts for thurn"
+
+[features]
+# Upward test builds need the scripted servers of every layer below.
+test-support = ["thurn-mail/test-support"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+calcard-next = "3.0.1"
+jiff.workspace = true
+jmap-client = { version = "0.4.5", default-features = false, features = ["async", "aws-lc-rs"] }
+log = { workspace = true, features = ["kv"] }
+mail-builder = "2.0.1"
+mail-parser.workspace = true
+reqwest = { workspace = true, features = ["json", "stream"] }
+roxmltree = "0.21"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11.3"
+tempfile.workspace = true
+thurn-auth.workspace = true
+thurn-base.workspace = true
+thurn-ical.workspace = true
+thurn-mail.workspace = true
+thurn-net.workspace = true
+thurn-render.workspace = true
+thurn-store.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+toml_edit = "0.25.21"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+thurn-mail = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+toml.workspace = true
