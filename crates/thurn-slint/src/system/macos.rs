@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn thurn_paper(width: *mut f64, height: *mut f64);
     fn thurn_print(path: *const c_char) -> bool;
     fn thurn_keep_menu(main: bool);
+    fn thurn_track_titles(edges: *const f32, count: usize, top: f32, bottom: f32, open: i32, next: extern "C" fn(i32));
     fn thurn_set_parent(view: *mut c_void, parent: *mut c_void);
     fn thurn_drag_files(paths: *const *const c_char, count: usize) -> bool;
 }
@@ -118,6 +119,14 @@ pub fn print(path: &std::path::Path) -> bool {
 pub fn keep_menu(main: bool) {
     // SAFETY: main thread, no pointers.
     if live() { unsafe { thurn_keep_menu(main) } }
+}
+
+/// Call right before a menu of the menu strip opens. `edges` has one more entry than there are titles.
+pub fn track_titles(edges: &[f32], top: f32, bottom: f32, open: i32) {
+    if !live() || edges.is_empty() { return; }
+    extern "C" fn next(title: i32) { post(Event::Title(title)); }
+    // SAFETY: main thread, AppKit code copies the edges before it returns. The callback is static and only queues an event.
+    unsafe { thurn_track_titles(edges.as_ptr(), edges.len(), top, bottom, open, next) }
 }
 
 /// Views of a dialog and of the window it belongs to.

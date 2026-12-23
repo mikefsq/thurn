@@ -378,6 +378,20 @@ fn menu_bar_in_the_window_can_be_hidden() -> anyhow::Result<()> {
     let shell = shell(&s.gui);
     assert!(shell.get_menu_strip());
     s.shot(&w, "menu-strip");
+    let opened = Rc::new(Cell::new((0, -1)));
+    let seen = opened.clone();
+    // The other menu bar has the same titles.
+    let title = ElementHandle::find_by_accessible_label(&w, "Go").find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::Button));
+    title.expect("title in the strip").mock_single_click(slint::platform::PointerEventButton::Left);
+    s.settle();
+    assert_eq!(s.gui.mail.shell.titles.borrow().len(), 9);
+    shell.on_track_titles(move |edges, _, _, open| seen.set((edges.row_count(), open)));
+    w.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: Key::Escape.into() });
+    s.settle();
+    open_title(&s.gui, 5);
+    assert_eq!(opened.get(), (10, 5));
+    w.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: Key::Escape.into() });
+    s.settle();
     s.gui.state.borrow_mut().hide_menu_bar = true;
     s.gui.apply_view();
     s.settle();

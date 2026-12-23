@@ -388,6 +388,45 @@ static NSEvent *routeKey(NSEvent *event) {
 // Call after each focus change.
 void thurn_keep_menu(bool main) { menuLent = !main && mainMenu.numberOfItems > 1; }
 
+// A popup menu takes all mouse events, so poll. Over another title this menu closes and `next` opens that one.
+void thurn_track_titles(const float *edges, size_t count, float top, float bottom, int32_t open, void (*next)(int32_t)) {
+    NSWindow *window = NSApp.keyWindow;
+    if (!window) return;
+    NSData *copy = [NSData dataWithBytes:edges length:count * sizeof *edges];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    __block NSTimer *timer;
+    __block id begin, end;
+    void (^stop)(void) = ^{
+        [timer invalidate];
+        if (begin) [center removeObserver:begin];
+        if (end) [center removeObserver:end];
+        begin = end = nil;
+    };
+    begin = [center addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        if (timer) return;
+        NSMenu *menu = note.object;
+        timer = [NSTimer timerWithTimeInterval:0.03 repeats:YES block:^(__unused NSTimer *tick) {
+            NSPoint screen = NSEvent.mouseLocation;
+            // The menu can lie over the titles near the lower screen edge.
+            if ([NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0] != window.windowNumber) return;
+            NSPoint at = [window.contentView convertPoint:[window convertPointFromScreen:screen] fromView:nil];
+            if (at.y < top || at.y >= bottom) return;
+            const float *x = copy.bytes;
+            for (size_t i = 0; i + 1 < count; i++) {
+                if (at.x < x[i] || at.x >= x[i + 1] || (int32_t)i == open) continue;
+                stop();
+                [menu cancelTrackingWithoutAnimation];
+                next((int32_t)i);
+                return;
+            }
+        }];
+        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+    }];
+    end = [center addObserverForName:NSMenuDidEndTrackingNotification object:nil queue:nil usingBlock:^(__unused NSNotification *note) { stop(); }];
+    // The menu opens before the queue runs again. An empty one never does.
+    dispatch_async(dispatch_get_main_queue(), ^{ if (!timer) stop(); });
+}
+
 void thurn_set_parent(void *view, void *parent) {
     NSWindow *child = ((__bridge NSView *)view).window;
     NSWindow *owner = ((__bridge NSView *)parent).window;

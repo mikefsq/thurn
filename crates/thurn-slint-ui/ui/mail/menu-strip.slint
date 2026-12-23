@@ -11,8 +11,13 @@ export component MenuStrip inherits HorizontalLayout {
     padding-left: 4px;
     pure function on(name: string) -> bool { !Frame.blocked && !Shell.editing && Cmd.enabled(Cmd.rev, name) }
     pure function checked(name: string, target: string) -> bool { Cmd.checked(Cmd.rev + root.picks, name, target) }
+    /// Rust watches the pointer while this menu is open, since the window gets no mouse events then.
+    function track(open: int) {
+        Shell.track-titles([file.absolute-position.x, edit.absolute-position.x, view.absolute-position.x, go.absolute-position.x, folder.absolute-position.x, message.absolute-position.x, tools.absolute-position.x, window.absolute-position.x, help.absolute-position.x, help.absolute-position.x + help.width],
+            root.absolute-position.y, root.absolute-position.y + root.height, open);
+    }
     function pick(name: string, target: string) { Cmd.run(name, target); root.picks += 1; }
-    Rectangle {
+    file := Rectangle {
         file-area := ContextMenuArea {
             Menu {
                 Menu {
@@ -42,9 +47,9 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuItem { title: "Quit"; enabled: root.on("quit"); activated => { Cmd.run("quit", ""); } }
             }
         }
-        ToolButton { text: "File"; clicked => { file-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "File"; clicked => { root.track(0); file-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    edit := Rectangle {
         edit-area := ContextMenuArea {
             Menu {
                 MenuItem { title: "Undo"; enabled: root.on("edit-undo"); activated => { Cmd.run("edit-undo", ""); } }
@@ -70,9 +75,9 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuItem { title: "Settings…"; enabled: root.on("settings"); activated => { Cmd.run("settings", ""); } }
             }
         }
-        ToolButton { text: "Edit"; clicked => { edit-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "Edit"; clicked => { root.track(1); edit-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    view := Rectangle {
         view-area := ContextMenuArea {
             Menu {
                 Menu {
@@ -187,9 +192,9 @@ export component MenuStrip inherits HorizontalLayout {
                 }
             }
         }
-        ToolButton { text: "View"; clicked => { view-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "View"; clicked => { root.track(2); view-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    go := Rectangle {
         go-area := ContextMenuArea {
             Menu {
                 Menu {
@@ -215,9 +220,9 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuItem { title: "Today (Calendar)"; enabled: root.on("today"); activated => { Cmd.run("today", ""); } }
             }
         }
-        ToolButton { text: "Go"; clicked => { go-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "Go"; clicked => { root.track(3); go-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    folder := Rectangle {
         folder-area := ContextMenuArea {
             Menu {
                 MenuItem { title: "Get Mail for This Folder"; enabled: root.on("sync-folder"); activated => { Cmd.run("sync-folder", ""); } }
@@ -237,9 +242,9 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuItem { title: "Rebuild Search Index"; enabled: root.on("reindex-folder"); activated => { Cmd.run("reindex-folder", ""); } }
             }
         }
-        ToolButton { text: "Folder"; clicked => { folder-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "Folder"; clicked => { root.track(4); folder-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    message := Rectangle {
         message-area := ContextMenuArea {
             Menu {
                 MenuItem { title: "Reply"; enabled: root.on("reply"); activated => { Cmd.run("reply", ""); } }
@@ -304,9 +309,9 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuItem { title: "Apply Rules"; enabled: root.on("apply-rules"); activated => { Cmd.run("apply-rules", ""); } }
             }
         }
-        ToolButton { text: "Message"; clicked => { message-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "Message"; clicked => { root.track(5); message-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    tools := Rectangle {
         tools-area := ContextMenuArea {
             Menu {
                 MenuItem { title: "Address Book"; enabled: root.on("address-book"); activated => { Cmd.run("address-book", ""); } }
@@ -328,9 +333,9 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuItem { title: "Open Log File"; enabled: root.on("open-log"); activated => { Cmd.run("open-log", ""); } }
             }
         }
-        ToolButton { text: "Tools"; clicked => { tools-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "Tools"; clicked => { root.track(6); tools-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    window := Rectangle {
         window-area := ContextMenuArea {
             Menu {
                 if root.mac: MenuItem { title: "Minimize"; enabled: Cmd.enabled(Cmd.rev, "minimize"); activated => { Cmd.run("minimize", ""); } }
@@ -343,9 +348,9 @@ export component MenuStrip inherits HorizontalLayout {
                 }
             }
         }
-        ToolButton { text: "Window"; clicked => { window-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "Window"; clicked => { root.track(7); window-area.show({ x: 0px, y: self.height }); } }
     }
-    Rectangle {
+    help := Rectangle {
         help-area := ContextMenuArea {
             Menu {
                 MenuItem { title: "Keyboard Shortcuts"; enabled: root.on("shortcuts"); activated => { Cmd.run("shortcuts", ""); } }
@@ -358,6 +363,6 @@ export component MenuStrip inherits HorizontalLayout {
                 MenuItem { title: "About Thurn"; enabled: root.on("about"); activated => { Cmd.run("about", ""); } }
             }
         }
-        ToolButton { text: "Help"; clicked => { help-area.show({ x: 0px, y: self.height }); } }
+        ToolButton { text: "Help"; clicked => { root.track(8); help-area.show({ x: 0px, y: self.height }); } }
     }
 }

@@ -50,6 +50,8 @@ export global Shell {
     in property <bool> editing;
     /// Menu bar inside the window next to the one of macOS.
     in property <bool> menu-strip;
+    /// A menu of the strip opens now. Edges of all titles from left to right, and which title.
+    callback track-titles(edges: [length], top: length, bottom: length, open: int);
 }
 
 component Small inherits Label { font-size: Theme.small; }

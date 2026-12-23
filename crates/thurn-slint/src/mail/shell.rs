@@ -19,6 +19,9 @@ pub struct State {
     /// When the status text goes away.
     expires: Cell<Option<Instant>>,
     foreground: Cell<bool>,
+    /// Middle of each title in the menu strip.
+    #[cfg(target_os = "macos")]
+    titles: RefCell<Vec<slint::LogicalPosition>>,
     /// Accounts the server refused.
     blocked: RefCell<HashSet<String>>,
     side: sidebar::State,
@@ -45,6 +48,16 @@ pub fn install(gui: &Rc<Gui>) {
     s.on_repair(move |account, sign_in| if let Some(g) = g.upgrade() { g.repair_account(&account, sign_in); });
     let g = gui.weak();
     s.on_refresh_tip(move || if let Some(g) = g.upgrade() { shell(&g).set_check_tip(g.check_tooltip().into()); });
+
+    #[cfg(target_os = "macos")]
+    {
+        let g = gui.weak();
+        s.on_track_titles(move |edges, top, bottom, open| if let Some(g) = g.upgrade() {
+            let edges: Vec<f32> = slint::Model::iter(&edges).collect();
+            g.mail.shell.titles.replace(edges.windows(2).map(|e| slint::LogicalPosition::new((e[0] + e[1]) / 2., (top + bottom) / 2.)).collect());
+            crate::system::macos::track_titles(&edges, top, bottom, open);
+        });
+    }
 
     let c = &gui.commands;
     c.add("sync", |g, _| {
@@ -81,6 +94,16 @@ pub fn install(gui: &Rc<Gui>) {
     reader::set_zoom(gui, gui.state.borrow().zoom);
     refresh_config(gui);
     windows_changed(gui);
+}
+
+/// The pointer moved to another title of the menu strip while a menu was open. Click it.
+#[cfg(target_os = "macos")]
+pub fn open_title(gui: &Gui, title: usize) {
+    use slint::platform::{PointerEventButton::Left, WindowEvent::{PointerPressed, PointerReleased}};
+    let Some(position) = gui.mail.shell.titles.borrow().get(title).copied() else { return };
+    let window = gui.main_window();
+    window.window().dispatch_event(PointerPressed { position, button: Left });
+    window.window().dispatch_event(PointerReleased { position, button: Left });
 }
 
 /// Status bar text on the right, such as "Inbox · 12 messages".

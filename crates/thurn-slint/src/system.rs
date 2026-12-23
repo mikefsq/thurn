@@ -40,6 +40,9 @@ pub enum Event {
     Quit,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menu(i32),
+    /// Title of the menu strip under the pointer.
+    #[cfg(target_os = "macos")]
+    Title(i32),
 }
 
 static EVENTS: LazyLock<(async_channel::Sender<Event>, async_channel::Receiver<Event>)> = LazyLock::new(async_channel::unbounded);
@@ -80,6 +83,11 @@ pub fn handle(gui: &Rc<Gui>, event: Event) {
         }
         Event::Quit => request_quit(gui),
         Event::Menu(id) => tray::select(gui, id),
+        #[cfg(target_os = "macos")]
+        Event::Title(_title) => {
+            #[cfg(feature = "mail")]
+            crate::mail::shell::open_title(gui, _title as usize);
+        }
     }
 }
 
