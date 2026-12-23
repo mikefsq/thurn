@@ -2,6 +2,10 @@
 mod unix;
 #[cfg(unix)]
 pub(crate) use unix::*;
+#[cfg(unix)]
+mod private;
+#[cfg(unix)]
+pub(crate) use private::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -55,14 +59,14 @@ pub(crate) fn private_log_file(file: std::fs::File) -> std::io::Result<std::fs::
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(std::io::Error::other("Expected a regular log file without other links"));
         }
-        crate::store::privacy::restrict(&file, &meta).map_err(std::io::Error::other)?;
+        restrict(&file, &meta).map_err(std::io::Error::other)?;
     }
     Ok(file)
 }
 
 pub(crate) fn private_state_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    crate::store::privacy::directory(dir).map_err(std::io::Error::other)?;
+    directory(dir).map_err(std::io::Error::other)?;
     #[cfg(windows)]
     profile(dir)?;
     Ok(())

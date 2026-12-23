@@ -48,6 +48,7 @@ pub mod maildir;
 pub mod oauth;
 pub mod partial;
 mod platform;
+mod model;
 pub mod rules;
 pub mod search;
 pub mod secrets;

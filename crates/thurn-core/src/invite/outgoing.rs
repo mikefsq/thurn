@@ -223,7 +223,7 @@ pub(super) fn build(cfg: &Config, account: &str, from: &Addr, to: &[Addr], subje
     let recipients: Vec<String> = to.iter().map(|a| a.email.clone()).collect();
     let (mut message, mut sent_copy, mut security_note) = (message.clone(), message, None);
     if let Some(mut sec) = security_of(cfg, account, from) {
-        sec.resolve(&recipients);
+        crate::crypto::resolve(&mut sec, &recipients);
         if sec.sign || sec.encrypt {
             let (m, s, note) = crate::crypto::seal(&sec, &from.email, &recipients, false, &message, &sent_copy)?;
             (message, sent_copy, security_note) = (m, s, Some(note));

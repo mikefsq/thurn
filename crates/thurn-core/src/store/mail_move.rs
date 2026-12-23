@@ -233,7 +233,7 @@ impl Store {
                 if !rename_tree(&from, &to).with_context(|| format!("{account}: moving its mail to {}", now.display()))? {
                     // Record the cross-device copy before writing so recovery can finish updating
                     // mail_root.
-                    let m = MailMove { id: crate::compose::random_hex(8)?, from, to, root: now.clone(), placed: false };
+                    let m = MailMove { id: crate::ids::random_hex(8)?, from, to, root: now.clone(), placed: false };
                     self.set_mail_move(&account, Some(&m))?;
                     self.finish_mail_move(&account, m)?;
                     continue;

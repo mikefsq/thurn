@@ -611,7 +611,7 @@ impl Compose {
         d.html = self.editor.is_rich().then(|| self.editor.to_html());
         d.inline = if self.editor.is_rich() { self.editor.inline_parts() } else { vec![] };
         let recipients = d.recipients();
-        d.security.resolve(&recipients);
+        thurn_core::crypto::resolve(&mut d.security, &recipients);
         d
     }
 

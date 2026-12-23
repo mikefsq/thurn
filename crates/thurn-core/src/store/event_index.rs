@@ -1,7 +1,7 @@
 //! Derived calendar data. One resource can contain several UIDs, a series and
 //! its exceptions, or both events and tasks. Keep the original resource intact.
 use super::{ObjectRow, Store};
-use crate::calendar::{self, Lookup, Object, When};
+use crate::model::calendar::{self, Lookup, Object, When};
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
@@ -113,7 +113,7 @@ pub(super) fn flush(db: &Connection) -> Result<()> {
             };
             let organizer = component
                 .get("ORGANIZER")
-                .map(crate::invite::Person::of)
+                .map(crate::model::invite::Person::of)
                 .map(|p| p.email)
                 .unwrap_or_default();
             insert.execute(params![
@@ -254,6 +254,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use crate::calendar;
     use super::*;
     use crate::Paths;
 
@@ -320,7 +321,7 @@ mod tests {
         let c=calendar::calendars(&store)?.remove(0);
         assert_eq!(store.db.query_row("SELECT parent_uid FROM task_index WHERE status='open' AND due='20270101'",[],|r|r.get::<_,String>(0))?,"parent");
         let o=store.task_source(cal,"task","r1","k")?;
-        let op=store.enqueue_task(&c,"k",Some(&o),Some(&data.replace("old","new")))?;
+        let op=store.enqueue_task(&c,"k",Some(&o),Some(&data.replace("old","new")), crate::calendar::same_fields)?;
         assert!(store.claim_task(&op)?);
         store.postpone_task(&op,120)?;
         assert!(!Store::open(&paths)?.claim_task(&op)?);

@@ -1,19 +1,6 @@
+use crate::config::endpoints::feed_url;
+pub(crate) use crate::config::endpoints::checked_feed_url;
 use super::*;
-
-pub(super) fn feed_url(url: &str) -> String {
-    let u = url.trim();
-    match u.split_once("://") {
-        Some((s, rest)) if s.eq_ignore_ascii_case("webcal") || s.eq_ignore_ascii_case("webcals") => format!("https://{rest}"),
-        Some(_) => u.to_string(),
-        None => format!("https://{u}"),
-    }
-}
-
-pub(crate) fn checked_feed_url(raw: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(&feed_url(raw))?;
-    thurn_dav::require_https(&url)?;
-    Ok(url)
-}
 
 /// Refresh due feeds, or all feeds when forced. Remove unsubscribed feeds and return the changed
 /// count.

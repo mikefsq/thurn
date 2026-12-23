@@ -13,10 +13,21 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Instant;
 
 mod callback;
+pub mod credentials;
 pub(crate) mod revoke;
+pub(crate) mod secret_file;
 pub use revoke::notice as sign_out_notice;
 pub(crate) mod store_key;
 pub use store_key::migrate;
+
+/// Mark rejected credentials at the protocol boundary. A timeout during login or
+/// a server response containing words like "sign in" must not trigger a prompt.
+#[derive(Debug)]
+pub(crate) struct SignInRequired(pub String);
+
+impl std::fmt::Display for SignInRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
 
 /// Tokens must not be printable by diagnostic logging.
 /// ```compile_fail,E0277
@@ -170,7 +181,7 @@ fn oauth_cfg(acct: &Account) -> Result<OAuthCfg<'_>> {
                     None => None,
                 }),
                 None => build_registration(*provider).map(|(id, secret)| (id, secret.map(str::to_owned)))
-                    .with_context(|| crate::sync::retry::SignInRequired(format!(
+                    .with_context(|| SignInRequired(format!(
                     "This build has no {provider:?} OAuth registration. Set your credentials in Account Settings → Servers → Sign-in."
                 )))?,
             };
@@ -460,7 +471,7 @@ impl Token {
     }
 
     pub fn store(&self, acct: &Account, paths: &Paths) -> Result<Option<&'static str>> {
-        let file = crate::accounts::ConfigEdit::lock(&paths.config_file)?;
+        let file = crate::config::edit::ConfigEdit::lock(&paths.config_file)?;
         let held = store_key::lock(paths)?;
         held.sign_in(acct, self.clone())?;
         let tasks = self.denied.tasks && acct.tasks_enabled();
@@ -640,7 +651,7 @@ pub async fn graph_send_token(acct: &Account, paths: &Paths) -> Result<String> {
 }
 
 async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str>, what: &'static str, rejected: Option<&str>) -> Result<String> {
-    if let Some(t) = crate::graph::client::fixture_token()? {
+    if let Some(t) = crate::config::graph_endpoint::fixture_token()? {
         return Ok(t);
     }
     anyhow::ensure!(acct.is_microsoft(), "Graph requires Microsoft OAuth");
@@ -689,7 +700,7 @@ async fn graph_token_for(acct: &Account, paths: &Paths, scopes: Vec<&'static str
                 };
                 // Preserve the AADSTS code so users can distinguish missing consent from required admin approval.
                 e.context(format!("{} hasn't allowed {what} through Microsoft Graph yet: {first}sign in again (Account Settings → Servers → Sign In Again; if Microsoft says \"Approval required\", an administrator of your organization has to approve it first)", acct.name))
-            } else if e.is::<crate::sync::retry::SignInRequired>() {
+            } else if e.is::<SignInRequired>() {
                 e.context(format!("Microsoft could not renew access for {what}. Please sign in again in Account Settings → Servers."))
             } else {
                 e.context(format!("getting a Microsoft 365 token for {}", acct.name))

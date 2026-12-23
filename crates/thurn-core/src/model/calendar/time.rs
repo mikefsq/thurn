@@ -11,7 +11,7 @@ fn parse_date(value: &str) -> Option<When> {
     When::date(d)
 }
 
-pub(super) fn parse_stamp(value: &str, tz: Tz) -> Option<When> {
+pub(crate) fn parse_stamp(value: &str, tz: Tz) -> Option<When> {
     let v = value.trim();
     if v.len() == 8 {
         return parse_date(v);
@@ -34,7 +34,7 @@ pub(crate) fn when(p: &Prop) -> Option<When> {
     parse_stamp(&p.value, tz)
 }
 
-pub(super) fn tzid_of(p: &Prop) -> Option<String> {
+pub(crate) fn tzid_of(p: &Prop) -> Option<String> {
     if Component::param(p, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE")) || p.value.trim().len() == 8 {
         return None;
     }
@@ -94,23 +94,23 @@ pub fn day_bounds(tz: Tz, date: Date) -> Result<(CalendarTime, CalendarTime)> {
 impl When {
     // Civil dates extend a little beyond Jiff's representable UTC range.
     // All-day recurrence keys must have a representable midnight.
-    pub(super) fn date(d: civil::Date) -> Option<Self> {
+    pub(crate) fn date(d: civil::Date) -> Option<Self> {
         Tz::UTC.resolve(d.at(0, 0, 0, 0))?;
         Some(Self::Date(d))
     }
 
-    pub(super) fn zone(self) -> Tz {
+    pub(crate) fn zone(self) -> Tz {
         match self { Self::Date(_) => Tz::UTC, Self::At(_, z) => z }
     }
 
-    pub(super) fn instant(self) -> Timestamp {
+    pub(crate) fn instant(self) -> Timestamp {
         match self {
             Self::At(t, _) => t,
             Self::Date(d) => Tz::UTC.resolve(d.at(0, 0, 0, 0)).expect("valid calendar date"),
         }
     }
 
-    pub(super) fn local(self, tz: Tz) -> civil::DateTime {
+    pub(crate) fn local(self, tz: Tz) -> civil::DateTime {
         match self {
             Self::At(t, _) => tz.rules().to_datetime(t),
             Self::Date(d) => d.at(0, 0, 0, 0),
@@ -132,7 +132,7 @@ pub(crate) fn key(w: When) -> i64 {
 }
 
 /// The values of an EXDATE/RDATE line (may hold several, comma separated).
-pub(super) fn stamps(p: &Prop) -> Vec<When> {
+pub(crate) fn stamps(p: &Prop) -> Vec<When> {
     let tz = Component::param(p, "TZID").map(zone).unwrap_or(Tz::LOCAL);
     let date = Component::param(p, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
     p.value
@@ -141,7 +141,7 @@ pub(super) fn stamps(p: &Prop) -> Vec<When> {
         .collect()
 }
 
-pub(super) fn date_values(p: &Prop) -> Result<Vec<When>> {
+pub(crate) fn date_values(p: &Prop) -> Result<Vec<When>> {
     let values = stamps(p);
     anyhow::ensure!(values.len() == p.value.split(',').count(), "cannot edit unsupported {} value", p.name);
     Ok(values)

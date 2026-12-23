@@ -2,7 +2,6 @@
 //! `:2,<flags>` suffix in cur/. External clients can change flags without losing the
 //! UID.
 
-use crate::store::{ANSWERED, DELETED, DRAFT, FLAGGED, FORWARDED, SEEN};
 use std::collections::VecDeque;
 use crate::platform::{filesystem, permissions};
 use std::fs;
@@ -10,6 +9,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+pub const SEEN: u8 = 1;
+pub const ANSWERED: u8 = 2;
+pub const FLAGGED: u8 = 4;
+pub const DELETED: u8 = 8;
+pub const DRAFT: u8 = 16;
+pub const FORWARDED: u8 = 32;
 
 pub(crate) const MAILDIR_BITS: u8 = DRAFT | FLAGGED | FORWARDED | ANSWERED | SEEN | DELETED;
 

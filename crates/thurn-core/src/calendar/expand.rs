@@ -62,19 +62,6 @@ fn filtered_occurrences(objects: &[Object], from: CalendarTime, to: CalendarTime
     out
 }
 
-pub(crate) fn span(e: &Component) -> Option<(When, SignedDuration)> {
-    let start = when(e.get("DTSTART")?)?;
-    let len = match (e.get("DTEND").and_then(when), e.get("DURATION").and_then(|d| parse_duration(&d.value))) {
-        (Some(end), _) => SignedDuration::from_secs(key(end) - key(start)),
-        (None, Some(d)) => d,
-        (None, None) => match start {
-            When::Date(_) => SignedDuration::from_hours(24),
-            When::At(..) => SignedDuration::ZERO,
-        },
-    };
-    Some((start, len.max(SignedDuration::ZERO)))
-}
-
 #[derive(Clone, Copy)]
 enum Trigger {
     Relative { offset: SignedDuration, from_end: bool },

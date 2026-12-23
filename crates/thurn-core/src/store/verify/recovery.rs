@@ -1,8 +1,10 @@
 //! SQLite owns the handoff. Before commit the online account is intact. After
 //! commit, finish publication from the journal without repeating the conversion.
+use crate::config::edit;
+use crate::oauth::credentials;
 use super::{profile_lock, sha_hex, utf8};
 use crate::{
-    Paths, accounts,
+    Paths,
     store::{SCHEMA_VERSION, Store, deletion, local},
 };
 use crate::platform::filesystem;
@@ -28,9 +30,9 @@ pub(super) struct Pending {
 // Keep credentials out of SQLite. Rebuild the same settings from the verified
 // input, including the original display name and the already committed UUID.
 fn settings(text: &str, key: &str, id: &str, target: &Path) -> Result<String> {
-    let cfg = accounts::validate_text(text)?;
+    let cfg = edit::validate_text(text)?;
     let acct = cfg.account(key)?;
-    let mut doc: toml_edit::DocumentMut = accounts::without_account_text(text, key)?.parse()?;
+    let mut doc: toml_edit::DocumentMut = edit::without_account_text(text, key)?.parse()?;
     let mut table = toml_edit::Table::new();
     table["id"] = toml_edit::value(id);
     table["display_name"] = toml_edit::value(acct.label());
@@ -41,7 +43,7 @@ fn settings(text: &str, key: &str, id: &str, target: &Path) -> Result<String> {
         .context("Invalid local mailbox list")?
         .push(table);
     let updated = doc.to_string();
-    accounts::validate_text(&updated)?;
+    edit::validate_text(&updated)?;
     Ok(updated)
 }
 
@@ -153,9 +155,9 @@ impl Pending {
         Ok(())
     }
 
-    pub(super) fn finish(&self, db: &Connection, paths: &Paths, file: &accounts::ConfigEdit) -> Result<Option<&'static str>> {
+    pub(super) fn finish(&self, db: &Connection, paths: &Paths, file: &edit::ConfigEdit) -> Result<Option<&'static str>> {
         let mut text = fs::read_to_string(&file.path)?;
-        let provider = accounts::validate_text(&text)?.account(&self.key).ok().and_then(|a| a.oauth_provider());
+        let provider = edit::validate_text(&text)?.account(&self.key).ok().and_then(|a| a.oauth_provider());
         if !self.published {
             let hash = sha_hex(text.as_bytes());
             ensure!(
@@ -182,7 +184,7 @@ impl Pending {
                 "The archive index does not match the pending conversion."
             );
             self.publish_maildir()?;
-            file.publish_removal(paths, &text, &updated)?;
+            credentials::publish_removal(file, paths, &text, &updated)?;
             text = updated;
             #[cfg(test)]
             crate::store::checkpoint("settings");
@@ -192,8 +194,8 @@ impl Pending {
                 [&self.id],
             )?;
         }
-        let warning = accounts::credentials::after_removal(paths, &self.key, &text, provider);
-        if warning == Some(accounts::credentials::RETRY) { return Ok(warning); }
+        let warning = credentials::after_removal(paths, &self.key, &text, provider);
+        if warning == Some(credentials::RETRY) { return Ok(warning); }
         #[cfg(test)]
         crate::store::checkpoint("credentials");
         db.execute(
@@ -313,7 +315,7 @@ pub fn recover(paths: &Paths) -> Result<Option<String>> {
                 notices.push("Finished the interrupted archive conversion.");
             }
             retry = item
-                .finish(db, paths, &accounts::ConfigEdit::lock(&paths.config_file)?)
+                .finish(db, paths, &edit::ConfigEdit::lock(&paths.config_file)?)
                 .context("Cannot finish the pending archive conversion")?
                 .or(retry);
         }

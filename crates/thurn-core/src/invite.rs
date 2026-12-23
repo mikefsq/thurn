@@ -3,6 +3,7 @@
 //! events without sending mail.
 
 mod parse;
+pub use crate::model::invite::Person;
 pub use parse::*;
 mod identity;
 pub use identity::*;
@@ -41,40 +42,6 @@ use mail_builder::mime::MimePart;
 /// Private event properties identifying the sending account and address.
 pub const X_ACCOUNT: &str = "X-THURN-ACCOUNT";
 pub const X_FROM: &str = "X-THURN-FROM";
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Person {
-    pub email: String,
-    pub name: Option<String>,
-    /// NEEDS-ACTION, ACCEPTED, TENTATIVE, DECLINED, DELEGATED
-    pub partstat: String,
-}
-
-impl Person {
-    pub(crate) fn of(p: &Prop) -> Person {
-        let value = p.value.trim();
-        let email = value.split_once(':').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("mailto")).map_or(value, |(_, address)| address);
-        Person {
-            email: email.to_owned(),
-            // Outlook can repeat the address in the display-name field.
-            name: Component::param(p, "CN").filter(|n| !n.contains('@')).map(str::to_string),
-            partstat: Component::param(p, "PARTSTAT").unwrap_or("NEEDS-ACTION").to_ascii_uppercase(),
-        }
-    }
-    pub fn addr(&self) -> Addr {
-        Addr { name: self.name.clone(), email: self.email.clone() }
-    }
-    /// Display labels for attendee response states.
-    pub fn status(&self) -> &'static str {
-        match self.partstat.as_str() {
-            "ACCEPTED" => "accepted",
-            "TENTATIVE" => "maybe",
-            "DECLINED" => "declined",
-            "DELEGATED" => "delegated",
-            _ => "no answer yet",
-        }
-    }
-}
 
 /// Busy time from a free/busy answer (UTC). `kind`: BUSY,
 /// BUSY-TENTATIVE or BUSY-UNAVAILABLE.

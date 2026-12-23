@@ -1,5 +1,5 @@
 use super::*;
-use crate::{compose::parse_addrs, config::Config, store::outbox::saved_source};
+use crate::{compose::parse_addrs, config::Config, send::outbox::saved_source};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,

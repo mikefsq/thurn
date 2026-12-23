@@ -182,7 +182,7 @@ impl Gui {
             let strict = cfg.view.vip_verified;
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || {
-                    Store::open_reader(&paths)?.vip_alerts(&cfg, upto.saturating_add(1)..=max, launched, &synced, &pending)
+                    thurn_core::checks::vip_alerts(&Store::open_reader(&paths)?, &cfg, upto.saturating_add(1)..=max, launched, &synced, &pending)
                 }).await;
                 let Some(g) = weak.upgrade() else { return };
                 g.notification_pending.set(false);

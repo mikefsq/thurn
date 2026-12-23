@@ -2,81 +2,15 @@
 //! message history. Sender-only addresses inform message checks but are excluded from
 //! completion.
 
+pub use crate::model::contact::Contact;
 use crate::Paths;
 use crate::checks::History;
-use crate::compose::Addr;
 use crate::config::Config;
 use crate::store::Store;
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Contact {
-    pub name: Option<String>,
-    pub email: String,
-    pub sent: u32,
-    pub received: u32,
-    /// Most recent message either way (unix time).
-    pub last: i64,
-    /// In one of your address books.
-    pub in_book: bool,
-    /// A group from an address book: its members (`email` is empty).
-    pub members: Vec<Addr>,
-    /// Hide from completion until the next outgoing message. Retain history for sender checks.
-    pub forgotten: bool,
-    /// Most recent message you sent them.
-    pub last_sent: i64,
-}
-
-impl Contact {
-    pub fn addr(&self) -> Addr {
-        Addr { name: self.name.clone(), email: self.email.clone() }
-    }
-
-    /// Completion and Collected Addresses include saved contacts and outgoing recipients the user
-    /// has kept.
-    pub fn offered(&self) -> bool {
-        self.in_book || (self.sent > 0 && !self.forgotten && !self.email.is_empty())
-    }
-
-    /// What goes into an address field: the address, or a group's members.
-    pub fn insert_text(&self) -> String {
-        if self.members.is_empty() {
-            self.addr().to_string()
-        } else {
-            self.members.iter().map(Addr::to_string).collect::<Vec<_>>().join(", ")
-        }
-    }
-
-    pub fn label(&self) -> String {
-        if self.members.is_empty() {
-            self.addr().to_string()
-        } else {
-            format!("{} ({} people)", self.name.as_deref().unwrap_or(""), self.members.len())
-        }
-    }
-
-    fn automated(&self) -> bool {
-        let e = self.email.to_ascii_lowercase();
-        ["noreply", "no-reply", "no_reply", "donotreply", "do-not-reply", "notification", "mailer-daemon", "bounce"]
-            .iter()
-            .any(|p| e.contains(p))
-    }
-
-    /// Rank prior recipients and recent correspondents above automated senders.
-    #[cfg(test)]
-    fn score(&self, now: i64) -> f64 {
-        let years = ((now - self.last).max(0) as f64) / (365.0 * 86_400.0);
-        self.score_base() / (1.0 + years)
-    }
-
-    pub(crate) fn score_base(&self) -> f64 {
-        let base = self.sent as f64 * 10.0 + (self.received as f64).ln_1p() + if self.in_book { 15.0 } else { 0.0 };
-        if self.automated() { base / 50.0 } else { base }
-    }
-}
 
 /// A shared query handle. History lives in SQLite, not in a process-wide snapshot.
 #[derive(Clone, Default)]
@@ -88,12 +22,6 @@ struct BookInner {
     paths: Mutex<Option<Paths>>,
     ready: AtomicBool,
     invalidated: AtomicBool,
-}
-
-#[derive(Default)]
-pub(crate) struct Directory {
-    pub(crate) people: Vec<Addr>,
-    pub(crate) groups: Vec<Contact>,
 }
 
 impl Book {
@@ -143,58 +71,6 @@ impl Book {
 pub fn load(store: &Store, cfg: &Config) -> Result<Vec<Contact>> {
     store.refresh_contacts(cfg, false)?;
     store.all_contacts()
-}
-
-impl Directory {
-    pub(crate) fn read(store: &Store, cfg: &Config) -> Result<Self> {
-        let mut directory = Self::default();
-        let entries = crate::addressbook::entries(store, &crate::addressbook::books(store, cfg)?)?;
-        let mut groups = vec![];
-        for e in &entries {
-            if e.card.is_group() {
-                groups.push(e);
-                continue;
-            }
-            let name = e.card.name();
-            for (_, email) in e.card.emails() {
-                if !email.contains('@') {
-                    continue;
-                }
-                directory.people.push(Addr {
-                    name: (!name.is_empty() && name != email).then(|| name.clone()),
-                    email,
-                });
-            }
-        }
-        let now = jiff::Timestamp::now().as_second();
-        for g in groups {
-            let members: Vec<Addr> = g
-                .card
-                .members()
-                .iter()
-                .filter_map(|uid| entries.iter().find(|e| e.book == g.book && e.card.uid() == *uid))
-                .filter_map(|m| {
-                    let email = m.card.emails().first()?.1.clone();
-                    let name = m.card.name();
-                    Some(Addr { name: (!name.is_empty() && name != email).then_some(name), email })
-                })
-                .collect();
-            if !members.is_empty() {
-                directory.groups.push(Contact {
-                    name: Some(g.card.name()),
-                    email: String::new(),
-                    sent: 0,
-                    received: 0,
-                    last: now,
-                    in_book: true,
-                    members,
-                    forgotten: false,
-                    last_sent: 0,
-                });
-            }
-        }
-        Ok(directory)
-    }
 }
 
 /// Contacts for what's been typed: the start of any word of the name, of the

@@ -25,7 +25,7 @@ impl Config {
     pub(crate) fn validate_transports(&self, previous: Option<&Config>) -> Result<()> {
         for a in &self.accounts {
             if previous.is_some_and(|old| old.accounts.contains(a)) { continue; }
-            anyhow::ensure!(crate::oauth::store_key::safe(&a.name), "Invalid account storage key");
+            anyhow::ensure!(endpoints::storage_key(&a.name), "Invalid account storage key");
             if let Some(im) = &a.imap {
                 im.security.connect_host(&im.host, "IMAP").with_context(|| a.label().to_owned())?;
             }
@@ -33,7 +33,7 @@ impl Config {
                 smtp.security.connect_host(&smtp.host, "SMTP").with_context(|| a.label().to_owned())?;
             }
             if let Some(jmap) = &a.jmap {
-                crate::jmap::server_url(&jmap.url).with_context(|| format!("{} JMAP", a.label()))?;
+                endpoints::jmap_url(&jmap.url).with_context(|| format!("{} JMAP", a.label()))?;
             }
             for (service, dav) in [("CardDAV", &a.dav), ("CalDAV", &a.cal)] {
                 if let Some(dav) = dav {
@@ -44,12 +44,12 @@ impl Config {
         }
         for d in &self.dav {
             if previous.is_some_and(|old| old.dav.contains(d)) { continue; }
-            anyhow::ensure!(crate::oauth::store_key::safe(&d.name), "Invalid account storage key");
+            anyhow::ensure!(endpoints::storage_key(&d.name), "Invalid account storage key");
             validate_dav(Some(&d.url), &d.allowed_origins).with_context(|| format!("DAV account {}", d.name))?;
         }
         for s in &self.subscriptions {
             if previous.is_some_and(|old| old.subscriptions.contains(s)) { continue; }
-            crate::calendar::checked_feed_url(&s.url).with_context(|| format!("Calendar feed {}", s.name))?;
+            endpoints::checked_feed_url(&s.url).with_context(|| format!("Calendar feed {}", s.name))?;
         }
         Ok(())
     }
@@ -68,7 +68,7 @@ impl Config {
             if let Some(leaf) = &a.maildir_name { crate::maildir::validate_name(leaf)?; }
             anyhow::ensure!(!a.mail_archived || !a.mail_enabled,
                 "Mail was archived for {}. Add a new account to sync mail again.", a.label());
-            crate::dav_client::validate_oauth(cfg, a)?;
+            endpoints::validate_oauth(cfg, a)?;
             if let Some(cal) = &a.cal && let Some(name) = cal.mail_accounts.iter().find(|n| cfg.account(n).is_err()) {
                 bail!("account {}: calendar invitation source {name:?} is not a configured mail account", a.name);
             }
@@ -141,7 +141,7 @@ impl Config {
             }
             if let Some(source) = &d.oauth_account {
                 let kind = if d.kind == DavKind::Caldav { thurn_dav::Kind::Calendars } else { thurn_dav::Kind::Contacts };
-                crate::dav_client::check_bearer(cfg.account(source)?, &d.url, &d.settings(), kind)?;
+                endpoints::check_bearer(cfg.account(source)?, &d.url, &d.settings(), kind)?;
             }
             if let Some(m) = &d.mail_accounts {
                 if d.kind != DavKind::Caldav && !m.is_empty() {

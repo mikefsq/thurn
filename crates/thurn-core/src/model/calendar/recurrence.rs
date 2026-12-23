@@ -11,7 +11,7 @@ use calcard_next::{
 };
 use jiff::{SignedDuration, Timestamp, civil};
 
-pub(super) struct Rule {
+pub(crate) struct Rule {
     start: When,
     rule: ICalendarRecurrenceRule,
     pub until: Option<Timestamp>,
@@ -196,7 +196,7 @@ fn conversion_stays_at_parser_boundaries() {
             let p = file.unwrap().path();
             if p.is_dir() { check(&p); }
             else if p.extension().is_some_and(|e| e == "rs") &&
-                !["calendar/recurrence.rs", "calendar/zone.rs", "jmap_calendar.rs", "jmap_contacts.rs"].iter().any(|s| p.ends_with(s)) {
+                !["model/calendar/recurrence.rs", "model/calendar/zone.rs", "jmap_calendar.rs", "jmap_contacts.rs"].iter().any(|s| p.ends_with(s)) {
                 assert!(!std::fs::read_to_string(&p).unwrap().contains("calcard_next::"), "{}", p.display());
             }
         }

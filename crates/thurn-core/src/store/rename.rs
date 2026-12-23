@@ -1,7 +1,8 @@
 //! Rename a synced account directory without changing account IDs, folder IDs or message files.
+use crate::config::edit;
 use super::{Store, local, maildir, maildir_lock};
 use crate::{
-    Paths, accounts,
+    Paths,
     config::{Config, account_id},
 };
 use crate::platform::filesystem;
@@ -295,9 +296,9 @@ impl Store {
         let s = Self::open_index(paths, false)?;
         let _lock = maildir_lock();
         let _location = location_lock(paths, true)?;
-        let file = accounts::ConfigEdit::lock(&paths.config_file)?;
+        let file = edit::ConfigEdit::lock(&paths.config_file)?;
         let text = fs::read_to_string(&file.path)?;
-        let cfg = accounts::validate_text(&text)?;
+        let cfg = edit::validate_text(&text)?;
         let account = cfg.account(key)?;
         let old = account.maildir_leaf();
         let parent = s.root(key);
@@ -337,14 +338,14 @@ impl Store {
             }
         }
         let mut doc: toml_edit::DocumentMut = text.parse()?;
-        let table = accounts::find_account(&mut doc, key)?;
+        let table = edit::find_account(&mut doc, key)?;
         if Path::new(name) == maildir::account_dir(key) {
             table.remove(NAME);
         } else {
             table[NAME] = toml_edit::value(name);
         }
         let updated = doc.to_string();
-        accounts::validate_text(&updated)?;
+        edit::validate_text(&updated)?;
         let tx = Transaction::new_unchecked(&s.db, TransactionBehavior::Immediate)?;
         s.set_leaf(key, &old, Path::new(name))?;
         let marker = source.join(OWNER);

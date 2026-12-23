@@ -1,5 +1,6 @@
 //! OAuth storage. Lock order: profile/config (when needed), refresh, credentials,
 //! vault. Check ownership before reading legacy entries for migration, backup or revocation.
+pub(crate) use crate::config::endpoints::storage_key as safe;
 use super::{REFRESH, Token, decode_token};
 use crate::{
     Paths,
@@ -84,13 +85,6 @@ impl Entry {
         ensure!(entry.v == 2 && &entry.key == key, "Saved sign-in belongs to another account or purpose");
         Ok(entry)
     }
-}
-
-pub(crate) fn safe(owner: &str) -> bool {
-    !matches!(owner, "" | "." | "..")
-        && !owner.contains(['/', '\\', ':'])
-        && !owner.chars().any(char::is_control)
-        && !crate::maildir::windows_reserved(owner)
 }
 
 pub(crate) fn owners(cfg: &Config) -> impl Iterator<Item = &str> {
@@ -235,7 +229,7 @@ impl Locked<'_> {
     }
 
     pub fn sign_in(&self, acct: &crate::config::Account, token: Token) -> Result<()> {
-        let cfg = crate::accounts::validate_text(&fs::read_to_string(&self.paths.config_file)?)?;
+        let cfg = crate::config::edit::validate_text(&fs::read_to_string(&self.paths.config_file)?)?;
         ensure!(cfg.account(&acct.name)?.auth == acct.auth, "Account settings changed during sign-in");
         // The selected Microsoft user may have changed. No access token
         // minted for the old sign-in may outlive this replacement.
@@ -280,7 +274,7 @@ impl Locked<'_> {
             let Some(s) = secrets::lookup("oauth", name)? else { return Ok(None) };
             (s.into_bytes(), None)
         };
-        let origin = Origin { name: name.into(), file, sha256: crate::store::sha_hex(&bytes) };
+        let origin = Origin { name: name.into(), file, sha256: crate::ids::sha_hex(&bytes) };
         let token = serde_json::from_slice(decode_token(&bytes)?.as_ref()).context("Invalid legacy sign-in")?;
         Ok(Some(Snapshot { origin, id, token }))
     }
@@ -293,7 +287,7 @@ impl Locked<'_> {
         if let Some(ref entry) = current
             && !entry.origin.as_ref().is_some_and(|o| o.name == name && o.file == file)
         {
-            return Ok(Some(crate::store::sha_hex(&serde_json::to_vec(&(key, src.origin))?)));
+            return Ok(Some(crate::ids::sha_hex(&serde_json::to_vec(&(key, src.origin))?)));
         }
         if current.as_ref().and_then(|e| e.origin.as_ref()) != Some(&src.origin) {
             self.publish(Entry { v: 2, key: key.clone(), origin: Some(src.origin), token: src.token })?;
@@ -345,7 +339,7 @@ impl Locked<'_> {
         if let Some(entry) = read(self.paths, key)? {
             return Ok(entry.token);
         }
-        let cfg = crate::accounts::validate_text(&fs::read_to_string(&self.paths.config_file)?)?;
+        let cfg = crate::config::edit::validate_text(&fs::read_to_string(&self.paths.config_file)?)?;
         let inv = Inventory::profile(self.paths, owners(&cfg))?;
         let stem = key.legacy(owner);
         let name = format!("{stem}.json");
@@ -356,7 +350,7 @@ impl Locked<'_> {
         if read(self.paths, key)?.is_none() && inv.ring.get(&stem).and_then(Option::as_ref) == Some(key) {
             self.migrate_one(key, &name, false)?;
         }
-        Ok(read(self.paths, key)?.with_context(|| crate::sync::retry::SignInRequired(
+        Ok(read(self.paths, key)?.with_context(|| crate::oauth::SignInRequired(
             "Sign in again to store this account’s sign-in separately".into()))?.token)
     }
 }
@@ -366,11 +360,11 @@ impl Locked<'_> {
 pub fn migrate(paths: &Paths) -> Result<Vec<String>> {
     // A Graph test uses its supplied token. Reject malformed overrides before
     // inventorying the profile, even if sync hasn't made its first request.
-    if crate::graph::client::fixture_token()?.is_some() {
+    if crate::config::graph_endpoint::fixture_token()?.is_some() {
         return Ok(Vec::new());
     }
     let held = lock(paths)?;
-    let cfg = crate::accounts::validate_text(&fs::read_to_string(&paths.config_file)?)?;
+    let cfg = crate::config::edit::validate_text(&fs::read_to_string(&paths.config_file)?)?;
     let inv = Inventory::profile(paths, owners(&cfg))?;
     inv.preserve(&held)?;
     let mut problems = BTreeSet::new();

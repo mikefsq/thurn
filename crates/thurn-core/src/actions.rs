@@ -3,33 +3,12 @@
 
 pub mod archive;
 
+pub use crate::model::mail::{FolderOp, Target};
 use crate::Paths;
 use crate::config::{Account, Config, LocalMailbox};
 use crate::store::Store;
 use crate::sync::Remote;
 use anyhow::{Context, Result, bail};
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Target {
-    Trash,
-    Archive,
-    Junk,
-    Folder(String),
-    /// Permanently delete a superseded message, including a draft outside Trash.
-    Delete,
-}
-
-impl Target {
-    pub(crate) fn moved_to(&self, name: &str) -> String {
-        match self {
-            Self::Trash => "moved to Trash".into(),
-            Self::Junk => "moved to Spam".into(),
-            Self::Archive => "archived".into(),
-            Self::Delete => "deleted".into(),
-            Self::Folder(_) => format!("moved to {name}"),
-        }
-    }
-}
 
 // Serialize direct commands with the archive worker and account removal. Recheck the
 // attachment under the lock so a settings change cannot redirect an old command.
@@ -57,17 +36,6 @@ pub(crate) async fn apply_blocked<R: Remote>(remote: &mut R, store: &mut Store, 
             Err(e) => log::warn!(account, detail:% = format_args!("{e:#}"); "Moving blocked mail failed"),
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub enum FolderOp {
-    /// An absent parent creates a top-level folder.
-    Create { parent: Option<String>, name: String },
-    /// Change only the final path component, preserving the parent folder.
-    Rename { folder: String, name: String },
-    Delete { folder: String },
-    /// Permanently delete all messages in Trash or Junk.
-    Empty { folder: String },
 }
 
 fn valid_name(name: &str, delim: &str) -> Result<()> {

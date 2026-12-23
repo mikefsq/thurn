@@ -1,4 +1,5 @@
 //! Delay calculation is shared. Only the caller knows whether replay is safe.
+pub(crate) use crate::oauth::SignInRequired;
 use std::time::Duration;
 
 fn delay(base_ms: u64, attempt: u32, limit: u64) -> Duration {
@@ -49,15 +50,6 @@ pub(crate) fn classify(e: &anyhow::Error) -> Class {
 }
 
 pub(crate) fn unauthorized(e: &anyhow::Error) -> bool { http_status(e) == Some(401) }
-
-/// Mark rejected credentials at the protocol boundary. A timeout during login or
-/// a server response containing words like "sign in" must not trigger a prompt.
-#[derive(Debug)]
-pub(crate) struct SignInRequired(pub String);
-
-impl std::fmt::Display for SignInRequired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
-}
 
 pub(crate) fn needs_sign_in(error: &anyhow::Error) -> bool {
     error.is::<SignInRequired>() || unauthorized(error)

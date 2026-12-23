@@ -1,7 +1,9 @@
 //! Keep a committed tombstone until both SQLite and config.toml agree.
 //! No database write transaction spans a recursive filesystem deletion.
+use crate::config::edit;
+use crate::oauth::credentials;
 use super::{Store, local, lock_account, rename, sha_hex};
-use crate::{Paths, accounts};
+use crate::Paths;
 use crate::platform::filesystem;
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
@@ -166,10 +168,10 @@ pub(crate) fn remove(
     if let Some(counts) = reviewed {
         ensure!(store.outbox_counts(key)? == counts, "The outbox changed. Review the account before removing it.");
     }
-    let file = accounts::ConfigEdit::lock(&paths.config_file)?;
+    let file = edit::ConfigEdit::lock(&paths.config_file)?;
     let id = Uuid::new_v4();
     let plan = Plan {
-        provider: accounts::validate_text(original)?.account(key).ok().and_then(|a| a.oauth_provider()),
+        provider: edit::validate_text(original)?.account(key).ok().and_then(|a| a.oauth_provider()),
         original: sha_hex(original.as_bytes()),
         updated: sha_hex(updated.as_bytes()),
         local,
@@ -214,7 +216,7 @@ impl Plan {
         &self,
         store: &Store,
         paths: &Paths,
-        file: &accounts::ConfigEdit,
+        file: &edit::ConfigEdit,
         key: &str,
         id: Uuid,
         phase: &str,
@@ -228,7 +230,7 @@ impl Plan {
                 "Settings changed during removal. Restore the matching config.toml and restart Thurn."
             );
             let updated = if hash == self.original {
-                accounts::without_account_text(&text, key)?
+                edit::without_account_text(&text, key)?
             } else {
                 text.clone()
             };
@@ -236,7 +238,7 @@ impl Plan {
                 sha_hex(updated.as_bytes()) == self.updated,
                 "Removal settings no longer match."
             );
-            accounts::validate_text(&updated)?;
+            edit::validate_text(&updated)?;
             if !cleared {
                 if self.purge && !self.local {
                     if let Some(cache) = &self.cache {
@@ -259,7 +261,7 @@ impl Plan {
                 #[cfg(test)]
                 super::checkpoint("index_cleared");
             }
-            file.publish_removal(paths, &text, &updated)?;
+            credentials::publish_removal(file, paths, &text, &updated)?;
             text = updated;
             #[cfg(test)]
             super::checkpoint("delete_settings");
@@ -269,9 +271,9 @@ impl Plan {
             )?;
         }
         let warning = if self.local { None } else {
-            accounts::credentials::after_removal(paths, key, &text, self.provider)
+            credentials::after_removal(paths, key, &text, self.provider)
         };
-        if warning == Some(accounts::credentials::RETRY) { return Ok(warning); }
+        if warning == Some(credentials::RETRY) { return Ok(warning); }
         #[cfg(test)]
         super::checkpoint("delete_credentials");
         store.db.execute(
@@ -312,7 +314,7 @@ pub(super) fn resume(store: &Store, paths: &Paths) -> Result<(bool, Option<&'sta
         } else {
             None
         };
-        let file = accounts::ConfigEdit::lock(&paths.config_file)?;
+        let file = edit::ConfigEdit::lock(&paths.config_file)?;
         retry = plan
             .finish(store, paths, &file, &key, Uuid::parse_str(&id)?, &phase)?
             .or(retry);

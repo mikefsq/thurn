@@ -45,7 +45,7 @@ pub(super) fn provider_error(error: &str, description: &str) -> anyhow::Error {
     if matches!(name, "invalid_grant" | "invalid_token" | "interaction_required" | "login_required" | "consent_required" | "account_selection_required")
         || matches!(code, Some("AADSTS65001" | "AADSTS70000"))
     {
-        anyhow::Error::msg(crate::sync::retry::SignInRequired(message))
+        anyhow::Error::msg(crate::oauth::SignInRequired(message))
     } else {
         anyhow::Error::msg(message)
     }

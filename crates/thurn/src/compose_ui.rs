@@ -165,7 +165,7 @@ fn find_keys(cfg: &Config, draft: &mut Draft) {
         }
     }
     let recipients = draft.recipients();
-    draft.security.resolve(&recipients);
+    crypto::resolve(&mut draft.security, &recipients);
 }
 
 /// Keep the draft editable until the user sends, postpones or discards it.

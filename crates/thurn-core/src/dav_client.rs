@@ -1,4 +1,5 @@
 //! Shared DAV credential and origin selection.
+use crate::config::endpoints::{check_bearer, dav_base, google_host};
 use crate::config::{Account, Auth};
 use crate::Paths;
 use anyhow::{Context, Result, bail};
@@ -11,19 +12,6 @@ pub async fn client(acct: &Account, paths: &Paths, kind: Kind) -> Result<Client>
         Kind::Calendars => &acct.cal,
     }.as_ref().context("DAV service is not configured")?;
     client_for(acct, paths, dav, kind).await
-}
-
-fn dav_base(acct: &Account, dav: &crate::config::Dav, kind: Kind) -> Result<String> {
-    let user = dav.user.clone().unwrap_or_else(|| acct.user().to_string());
-    match &dav.url {
-        Some(u) => Ok(u.clone()),
-        None if matches!(acct.auth, Auth::Oauth2 { provider: crate::config::Provider::Google, .. }) =>
-            Ok(thurn_dav::google_url(&user, kind)),
-        None if acct.fastmail_server() => thurn_dav::preset("fastmail.com", kind).context("Fastmail DAV preset missing"),
-        // Never guess a server from the address: the credential would go to whatever answers there.
-        None => bail!("{}: enter the {} server address in Account Settings", acct.name,
-            if kind == Kind::Contacts { "CardDAV" } else { "CalDAV" }),
-    }
 }
 
 /// A configured service that is switched on.
@@ -90,39 +78,6 @@ async fn keyring_password(acct: &Account, kind: Kind) -> Result<Option<(String, 
     }
 }
 
-pub(crate) fn validate_oauth(cfg: &crate::config::Config, acct: &Account) -> Result<()> {
-    for (settings, kind) in [(&acct.dav, Kind::Contacts), (&acct.cal, Kind::Calendars)] {
-        // A switched-off service without a server address has no destination to check.
-        let Some(dav) = settings.as_ref().filter(|d| d.url.is_some() || d.enabled != Some(false)) else { continue };
-        let source = match &dav.oauth_account {
-            Some(name) => cfg.account(name)?,
-            None if acct.oauth_provider().is_none() || dav.password.is_some() || dav.password_cmd.is_some() => continue,
-            None if dav.jmap || (acct.is_microsoft() && dav.url.is_none()) => {
-                anyhow::ensure!(dav.allowed_origins.is_empty(), "{}: OAuth does not allow extra DAV origins", acct.label());
-                continue;
-            }
-            None => acct,
-        };
-        check_bearer(source, &dav_base(acct, dav, kind)?, dav, kind)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn check_bearer(acct: &Account, base: &str, dav: &crate::config::Dav, kind: Kind) -> Result<()> {
-    use crate::config::Provider;
-    let provider = acct.oauth_provider().context("The linked account must use OAuth")?;
-    let url = thurn_dav::server_url(base)?;
-    let host = url.host_str().unwrap_or_default();
-    let allowed = match provider {
-        Provider::Google => matches!(host, "apidata.googleusercontent.com" | "www.googleapis.com"),
-        Provider::Microsoft => host == "graph.microsoft.com",
-        Provider::Fastmail => host == if kind == Kind::Contacts { "carddav.fastmail.com" } else { "caldav.fastmail.com" },
-    };
-    anyhow::ensure!(allowed && url.scheme() == "https" && url.port().is_none() && dav.allowed_origins.is_empty(),
-        "{}: {provider:?} sign-in requires a {provider:?} HTTPS server without extra origins. Check {host} or set a separate DAV credential.", acct.label());
-    Ok(())
-}
-
 /// A client for these DAV settings (`[account.dav]` or `[account.cal]`).
 pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav, kind: Kind) -> Result<Client> {
     let user = dav.user.clone().unwrap_or_else(|| acct.user().to_string());
@@ -159,7 +114,7 @@ pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav,
         crate::imap::normalize_icloud_password(password)?;
     }
     // Google DAV requires OAuth even when the account has an app password.
-    if matches!(auth, thurn_dav::Auth::Basic(..)) && google_dav(&base) {
+    if matches!(auth, thurn_dav::Auth::Basic(..)) && google_host(&base) {
         anyhow::bail!(
             "Google {} only work with Google sign-in, not an app password (which is for mail only). \
              Turn them off for this account, subscribe to the calendar's secret address in iCal format \
@@ -168,11 +123,5 @@ pub async fn client_for(acct: &Account, paths: &Paths, dav: &crate::config::Dav,
         );
     }
     Client::with_origins(&base, auth, &dav.allowed_origins, shared_scope)
-}
-
-pub(crate) fn google_dav(base: &str) -> bool {
-    reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).is_some_and(|h| {
-        ["googleapis.com", "googleusercontent.com", "google.com"].iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
-    })
 }
 

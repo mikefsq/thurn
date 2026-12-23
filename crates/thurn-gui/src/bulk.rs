@@ -7,7 +7,7 @@ pub(super) fn train_spam(store: &Store, cfg: &Config, paths: &Paths, rows: &[Row
     let filters = thurn_core::filters::Filters::spam_only(cfg, paths);
     let timer = crate::profile::Timer::start();
     let mut postponed = false;
-    for row in rows { postponed |= store.mark_spam_verdict(row.id, spam, &filters)?; }
+    for row in rows { postponed |= filters.mark_spam_verdict(store, row.id, spam)?; }
     timer.record("gtk_spam_training", rows.len());
     Ok(postponed)
 }

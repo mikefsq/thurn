@@ -6,9 +6,10 @@ pub(crate) use super::locks::{profile_lock, sync_guard};
 pub use recovery::{recover, recovery_needed};
 pub(crate) use recovery::ensure_published;
 
+use crate::config::edit;
 use super::{Store, local, local_pim, sha_hex};
 use crate::{
-    Paths, accounts,
+    Paths,
     config::{Account, Config, Window, account_id},
     maildir,
 };
@@ -427,31 +428,12 @@ pub fn verify(
     progress: impl FnMut(usize, usize) -> bool,
 ) -> Result<Verified> {
     let text = fs::read_to_string(&paths.config_file)?;
-    let cfg = accounts::validate_text(&text)?;
+    let cfg = edit::validate_text(&text)?;
     let store = Store::open_reader(paths)?;
     Ok(audit(&store, cfg.account(key)?, &text, true, progress)?.0)
 }
 
-pub fn convert(paths: &Paths, request: &Request) -> Result<String> {
-    convert_with_sync(paths, request, |acct, calendars, contacts| {
-        crate::ensure_crypto();
-        crate::send::block_on(async {
-            if calendars {
-                crate::calendar::sync_for_archive(acct, paths)
-                    .await
-                    .context("Final calendar sync failed. The online account was kept.")?;
-            }
-            if contacts {
-                crate::addressbook::sync(acct, paths)
-                    .await.and_then(crate::SyncOutcome::complete)
-                    .context("Final contact sync failed. The online account was kept.")?;
-            }
-            Ok(())
-        })
-    })
-}
-
-fn convert_with_sync(
+pub(crate) fn convert_with_sync(
     paths: &Paths,
     request: &Request,
     sync: impl FnOnce(&Account, bool, bool) -> Result<()>,
@@ -462,7 +444,7 @@ fn convert_with_sync(
         .context("Another Thurn process is syncing. Close it and verify again.")?;
     recovery::check_profile(paths)?;
     let text = fs::read_to_string(&paths.config_file)?;
-    let cfg = accounts::validate_text(&text)?;
+    let cfg = edit::validate_text(&text)?;
     let (id, rest) = proof
         .split_once(':')
         .context("Invalid archive verification")?;
@@ -493,7 +475,7 @@ fn convert_with_sync(
     }
     let store = Store::open_index(paths, false)?;
     store.db.pragma_update(None, "synchronous", "FULL")?;
-    let file = accounts::ConfigEdit::lock(&paths.config_file)?;
+    let file = edit::ConfigEdit::lock(&paths.config_file)?;
     let pending = store.transaction(|s| {
         let pending = convert_locked(s, paths, request, &text, acct, &cfg)?;
         ensure!(
@@ -603,6 +585,7 @@ fn utf8(path: &Path) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
+    use crate::accounts;
     use super::*;
     use crate::store::{FolderState, SEEN, parse_header};
 
@@ -845,7 +828,7 @@ mod tests {
         assert!(!recovery_needed(&paths)?);
         // An inaccessible token directory produces the same retry as a locked keyring.
         fs::write(paths.tokens(), "unavailable")?;
-        let notice = convert(&paths, &checked.request(false, false))?;
+        let notice = accounts::convert_archive(&paths, &checked.request(false, false))?;
         assert!(notice.contains("db clean"));
         assert!(recovery_needed(&paths)?);
         let cfg = Config::load(&paths.config_file)?;
@@ -887,7 +870,7 @@ mod tests {
         assert_eq!(s.dir(f)?, dest.join("INBOX"));
         assert_eq!(file_id(&s.dir(f)?)?, inode);
         assert_eq!(s.load_complete_body(id)?.as_deref(), Some(RAW));
-        assert!(convert(&paths, &initial.request(false, false)).is_err());
+        assert!(accounts::convert_archive(&paths, &initial.request(false, false)).is_err());
         let cfg = Config::load(&paths.config_file)?;
         assert_eq!(cfg.accounts[0].name, "test");
         assert_eq!(cfg.accounts[0].label(), "test");
@@ -1013,7 +996,7 @@ mod tests {
         }
         let v = verify(&paths, "test", |_, _| true)?;
         assert_eq!(v.maildir, dest);
-        convert(&paths, &v.request(false, false))?;
+        accounts::convert_archive(&paths, &v.request(false, false))?;
         assert_eq!(Config::load(&paths.config_file)?.local[0].path, dest);
         Ok(())
     }
@@ -1159,10 +1142,10 @@ mod tests {
             fs::write(&token, "fixture")?;
             fs::write(&other, "keep")?;
             let guard = sync_guard(&paths, &cfg)?;
-            assert!(convert(&paths, &v.request(true, true)).is_err());
+            assert!(accounts::convert_archive(&paths, &v.request(true, true)).is_err());
             assert!(token.exists());
             drop(guard);
-            convert(&paths, &v.request(false, false))?;
+            accounts::convert_archive(&paths, &v.request(false, false))?;
             assert!(!token.exists());
             assert!(other.exists());
             assert!(sync_guard(&paths, &cfg).is_err());
@@ -1338,7 +1321,7 @@ mod tests {
         fs::write(&paths.config_file, text)?;
         let v = verify(&paths, "test", |_, _| true)?;
         assert_eq!((v.calendars, v.books), (Some(0), Some(0)));
-        convert(&paths, &v.request(true, true))?;
+        accounts::convert_archive(&paths, &v.request(true, true))?;
         assert!(
             s.calendars()?
                 .iter()
@@ -1421,7 +1404,7 @@ mod tests {
         s.store_body(f, 1, RAW)?;
         let dir = s.dir(f)?;
         let file = dir.join(maildir::list(&dir)?[0].rel());
-        convert(
+        accounts::convert_archive(
             &paths,
             &verify(&paths, "test", |_, _| true)?.request(true, true),
         )?;
@@ -1475,7 +1458,7 @@ mod tests {
         fs::remove_file(extra)?;
         fs::write(&path, b"corrupt")?;
         assert!(check().is_err());
-        assert!(convert(&paths, &proof).is_err());
+        assert!(accounts::convert_archive(&paths, &proof).is_err());
         fs::remove_file(path)?;
         assert!(check().is_err());
         assert_eq!(fs::read(&paths.config_file)?, before);
@@ -1515,7 +1498,7 @@ mod tests {
                 s.set_state("test", "jmap.membership_verified", Some("1"))?;
             }
             let verified = verify(&paths, "test", |_, _| true)?;
-            convert(&paths, &verified.request(true, true))?;
+            accounts::convert_archive(&paths, &verified.request(true, true))?;
             assert!(s.rid_for(f, 1)?.is_none());
             assert_eq!(
                 s.load_complete_body(s.max_message_id()?)?.as_deref(),
@@ -1541,7 +1524,7 @@ mod tests {
             &paths.config_file,
             format!("{}\n# edited", fs::read_to_string(&paths.config_file)?),
         )?;
-        assert!(convert(&paths, &proof).is_err());
+        assert!(accounts::convert_archive(&paths, &proof).is_err());
         s.set_state("test", INVENTORY, None)?;
         assert!(check().is_err());
         Ok(())

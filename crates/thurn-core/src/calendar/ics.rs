@@ -1,12 +1,5 @@
 use super::*;
 
-/// Resolve embedded timezone definitions when reading iCalendar text.
-pub fn parse_ical(text: &str) -> Option<Component> {
-    let mut c = ical::parse(text)?;
-    normalize_zones(&mut c);
-    Some(c)
-}
-
 /// The selected destination and exact UID versions reviewed before import.
 /// Recurrences count once, including their detached instances.
 pub struct ImportPlan {
@@ -16,8 +9,6 @@ pub struct ImportPlan {
     pub skipped: Vec<String>,
     pub replacements: Vec<String>,
 }
-
-pub(crate) type ImportVersions = std::collections::HashMap<String, Option<(String, String)>>;
 
 impl ImportPlan {
     pub fn new_count(&self) -> usize { self.expected.len() - self.replacements.len() }
@@ -32,14 +23,6 @@ impl ImportPlan {
         drop(store);
         import_root(cfg, paths, &current, self.root, Some(&self.expected)).await
     }
-}
-
-pub(crate) fn check_import(expected: Option<&ImportVersions>, uid: &str, old: Option<&Object>) -> Result<()> {
-    if let Some(expected) = expected {
-        let version = old.map(|o| (o.url.clone(), o.etag.clone()));
-        anyhow::ensure!(expected.get(uid) == Some(&version), "Calendar item changed. Review the import again.");
-    }
-    Ok(())
 }
 
 pub fn review_import(store: &Store, cal: &Calendar, mut root: Component) -> Result<ImportPlan> {

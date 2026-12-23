@@ -1,5 +1,6 @@
 //! Device preferences and transactional changes shared by the two task surfaces.
 //! Never put a message identifier or a local workflow preference into provider notes.
+use crate::store::calendar_rows::{record_task_activity, task_activity};
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -144,33 +145,12 @@ impl Workflow {
     }
 }
 
-// A bounded journal per account. Keep only stable task IDs, times and verbs.
-// Never copy titles or notes into activity, or use it to decide write safety.
-const ACTIVITY: &str = "task.activity.v1";
-type Log = Vec<(String, i64, String)>;
-fn recent(s: &Store, account: &str) -> Result<Log> {
-    Ok(s.state(account, ACTIVITY)?
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default())
-}
-pub(crate) fn record_task_activity(
-    s: &Store,
-    account: &str,
-    changes: impl IntoIterator<Item = (String, &'static str)>,
-) -> Result<()> {
-    let mut log = recent(s, account)?;
-    let now = Timestamp::now().as_millisecond();
-    log.extend(changes.into_iter().map(|(id, verb)| (id, now, verb.to_string())));
-    let keep = log.len().saturating_sub(512);
-    s.set_state(account, ACTIVITY, Some(&serde_json::to_string(&log[keep..])?))
-}
-
 pub fn task_items(s: &Store, lists: &[Calendar]) -> Result<Vec<TaskItem>> {
     let objects = lookup(s, lists, Lookup::Tasks)?;
     let by_id: HashMap<_, _> = lists.iter().map(|c| (c.id, c)).collect();
     let mut activity = HashMap::new();
     for account in lists.iter().map(|c| &c.account).collect::<HashSet<_>>() {
-        for (id, ms, verb) in recent(s, account)?.into_iter().rev() {
+        for (id, ms, verb) in task_activity(s, account)?.into_iter().rev() {
             if let Ok(at) = Timestamp::from_millisecond(ms) {
                 activity.entry((account, id)).or_insert_with(Vec::new).push((at, verb));
             }
@@ -417,7 +397,7 @@ impl TaskReceipt {
                 self.previous.insert(id.to_owned(), before);
             }
             let draft = root.map(ToString::to_string);
-            let op = s.enqueue_task(c, uid, old.as_ref(), draft.as_deref())?;
+            let op = s.enqueue_task(c, uid, old.as_ref(), draft.as_deref(), same_fields)?;
             if self.previous.contains_key(&op) && s.task_operation(Some(c), &op)?.is_none() {
                 self.cancelled.insert(op.clone());
             }
@@ -496,7 +476,7 @@ pub fn save_task_batch(
                 c.tasks_visible(s)? && Workflow::read(s, c, t)? == target.workflow,
                 "Destination changed. Refresh and try again."
             );
-            checked_root(c, &s.editable_task(c, t)?, t, TaskChange::SetDone(t.done))?;
+            checked_root(c, &s.editable_task(c, &t.binding, &t.revision)?, t, TaskChange::SetDone(t.done))?;
         }
         let mut receipt = TaskReceipt::default();
         let mut filed;
@@ -660,7 +640,7 @@ pub fn save_task_batch(
                 Workflow::read(s, c, t)? == row.workflow,
                 "Task preferences changed. Refresh and try again."
             );
-            let o = s.editable_task(c, t)?;
+            let o = s.editable_task(c, &t.binding, &t.revision)?;
             let root = if let TaskAction::Edit(_, edit, w) = action {
                 ensure!(
                     w.repeat_days == 0 || c.is_local(),

@@ -29,7 +29,7 @@ impl Store {
 
     /// The preview supplies the digest of the displayed bytes (possibly decrypted).
     /// Sender checks use the indexed digest of the original message.
-    pub(crate) fn malware_detections(&self, id: i64, digest: Option<&str>) -> Result<Vec<crate::filters::Detection>> {
+    pub(crate) fn malware_detections(&self, id: i64, digest: Option<&str>) -> Result<Vec<crate::model::checks::Detection>> {
         let details: Option<String> = self.db.query_row(
             "SELECT detections FROM malware_scans WHERE digest=coalesce(?1,(SELECT sha256 FROM messages WHERE id=?2))",
             params![digest, id], |r| r.get(0)).optional()?.flatten();
@@ -40,7 +40,7 @@ impl Store {
         self.save_scan(id, digest, signature, None)
     }
 
-    pub(crate) fn record_detections(&self, id: i64, digest: &str, hits: &[crate::filters::Detection]) -> Result<()> {
+    pub(crate) fn record_detections(&self, id: i64, digest: &str, hits: &[crate::model::checks::Detection]) -> Result<()> {
         let Some(first) = hits.first() else { return self.record_malware_scan(id, digest, None) };
         self.save_scan(id, digest, Some(&first.signature), Some(&serde_json::to_string(hits)?))
     }
@@ -147,12 +147,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// True if the verdict was saved but the external trainer failed and must retry.
-    pub fn mark_spam_verdict(&self, id: i64, spam: bool, filters: &crate::filters::Filters) -> Result<bool> {
-        self.record_spam_verdict(id, spam)?;
-        self.train_message(id, spam, filters)
-    }
-
     pub fn record_spam_verdict(&self, id: i64, spam: bool) -> Result<()> {
         self.transaction(|_| {
             self.db.execute("INSERT INTO filters(message,spam,spamicity,scanned) VALUES(?1,?2,NULL,1)
@@ -169,9 +163,8 @@ impl Store {
 
     // A crashed trainer's lease expires after an hour. Bogofilter can't commit
     // with SQLite, so a crash after training can count a correction twice.
-    pub(crate) fn train_message(&self, id: i64, spam: bool, filters: &crate::filters::Filters) -> Result<bool> {
-        if !filters.can_train() { return Ok(false); }
-        let owner = crate::compose::random_hex(16)?;
+    pub(crate) fn train_message(&self, id: i64, spam: bool, train: impl FnOnce(&Path, bool, Option<bool>) -> Result<()>) -> Result<bool> {
+        let owner = crate::ids::random_hex(16)?;
         let job = self.transaction(|s| {
             let Some(file) = s.file_path(id)? else { return Ok(None) };
             let claimed = s.db.execute(
@@ -193,7 +186,7 @@ impl Store {
             Ok(Some((file,account,digest,before)))
         })?;
         let Some((file,account,digest,before)) = job else { return Ok(false) };
-        let result = filters.train(&file, spam, before);
+        let result = train(&file, spam, before);
         #[cfg(test)]
         if result.is_ok() { checkpoint("spam-trained"); }
         self.transaction(|s| {
@@ -217,7 +210,7 @@ impl Store {
 }
 
 impl Store {
-    fn encode_findings(r: &crate::checks::Report) -> String {
+    fn encode_findings(r: &crate::model::checks::Report) -> String {
         let findings: Vec<String> = r.findings.iter().map(|f| {
             let tag = if f.bogofilter_spam { ":bogofilter" } else { "" };
             format!("{}{tag}\t{}", f.level, f.text.replace(['\n', '\t'], " "))
@@ -225,42 +218,42 @@ impl Store {
         findings.join("\n")
     }
 
-    pub fn save_checks(&self, id: i64, r: &crate::checks::Report) -> Result<()> {
+    pub fn save_checks(&self, id: i64, r: &crate::model::checks::Report) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO checks (message, level, findings, new_sender, auth_version) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, r.level, Self::encode_findings(r), r.new_sender, crate::checks::AUTH_VERSION],
+            params![id, r.level, Self::encode_findings(r), r.new_sender, crate::model::checks::AUTH_VERSION],
         )?;
         Ok(())
     }
 
-    pub(crate) fn refresh_legacy_checks(&self, id: i64, r: &crate::checks::Report) -> Result<()> {
+    pub(crate) fn refresh_legacy_checks(&self, id: i64, r: &crate::model::checks::Report) -> Result<()> {
         // Don't resurrect a cache entry invalidated by a concurrent scan or spam correction.
         self.db.execute(
             "UPDATE checks SET level=?2, findings=?3, new_sender=?4, auth_version=?5 WHERE message=?1 AND auth_version<?5",
-            params![id, r.level, Self::encode_findings(r), r.new_sender, crate::checks::AUTH_VERSION],
+            params![id, r.level, Self::encode_findings(r), r.new_sender, crate::model::checks::AUTH_VERSION],
         )?;
         Ok(())
     }
 
     /// The stored check results of a message, if it was checked.
-    pub fn load_checks(&self, id: i64) -> Result<Option<crate::checks::Report>> {
+    pub fn load_checks(&self, id: i64) -> Result<Option<crate::model::checks::Report>> {
         Ok(self.versioned_checks(id)?.map(|(report, _)| report))
     }
 
-    pub(crate) fn versioned_checks(&self, id: i64) -> Result<Option<(crate::checks::Report, i64)>> {
+    pub(crate) fn versioned_checks(&self, id: i64) -> Result<Option<(crate::model::checks::Report, i64)>> {
         let row: Option<(u8, String, bool, i64)> = self
             .db
             .query_row("SELECT level, findings, new_sender, auth_version FROM checks WHERE message = ?1", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()?;
-        Ok(row.map(|(level, text, new_sender, version)| (crate::checks::Report {
+        Ok(row.map(|(level, text, new_sender, version)| (crate::model::checks::Report {
             level,
             new_sender,
             findings: text
                 .lines()
                 .filter_map(|l| l.split_once('\t'))
-                .map(|(tag, text)| crate::checks::Finding::from_cache(tag, text))
+                .map(|(tag, text)| crate::model::checks::Finding::from_cache(tag, text))
                 .collect(),
         }, version)))
     }
@@ -277,7 +270,7 @@ impl Store {
                 "INSERT OR IGNORE INTO pending_checks(message,date)
                  SELECT c.message,m.date FROM checks c CROSS JOIN messages m ON m.id=c.message
                  WHERE c.auth_version=2 AND instr(c.findings,?1)>0 AND m.body_state IN (1,3)",
-                [crate::checks::AUTH_CONFLICT])?;
+                [crate::model::checks::AUTH_CONFLICT])?;
             s.db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('auth_v2_conflicts_queued',1)", [])?;
             Ok(())
         })

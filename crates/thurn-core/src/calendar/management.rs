@@ -1,4 +1,5 @@
 //! Collection creation, identity and local preferences shared by all front ends.
+pub use crate::config::endpoints::google_dav;
 use super::*;
 use anyhow::ensure;
 
@@ -76,14 +77,6 @@ impl Calendar {
     pub fn show_tasks(&self, store: &Store, show: bool) -> Result<()> {
         store.set_state(&self.account, &self.visibility_key(), (!show).then_some("1"))
     }
-}
-
-pub fn google_dav(acct: &Account) -> bool {
-    if Backend::of(acct, None) != Backend::CalDav { return false; }
-    acct.cal.as_ref().and_then(|c| c.url.as_deref()).and_then(|s| reqwest::Url::parse(s).ok())
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .map_or_else(|| acct.google_server() || acct.oauth_provider() == Some(crate::config::Provider::Google),
-            |host| matches!(host.as_str(), "apidata.googleusercontent.com" | "www.google.com" | "calendar.google.com" | "caldav.googleapis.com" | "www.googleapis.com"))
 }
 
 pub fn supports_creation(acct: &Account, kind: CollectionKind) -> bool {

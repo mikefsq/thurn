@@ -1,4 +1,4 @@
-pub(super) const WINDOWS_ZONES: &[(&str, &str)] = &[
+pub(crate) const WINDOWS_ZONES: &[(&str, &str)] = &[
     ("Dateline Standard Time", "Etc/GMT+12"),
     ("UTC-11", "Etc/GMT+11"),
     ("Aleutian Standard Time", "America/Adak"),

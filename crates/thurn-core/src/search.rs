@@ -26,6 +26,16 @@ use crate::config::{parse_size, parse_window, Window};
 use anyhow::{Result, bail};
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 
+// Both search and folder queries alias the message and its folder as m and f.
+macro_rules! local_mark {
+    ($field:literal) => {
+        concat!("(SELECT ", $field, " FROM message_marks WHERE account=f.account
+            AND message_key=coalesce(nullif(m.message_id,''),m.id))")
+    };
+}
+pub(crate) use local_mark;
+pub(crate) const FLAG_COLOR_SQL: &str = concat!("coalesce(", local_mark!("color"), ",'Orange')");
+
 /// Parsed filters and full-text expressions for SQL generation.
 #[derive(Debug, Default, PartialEq)]
 pub struct Query {
@@ -146,11 +156,11 @@ fn parse_in(q: &str, zone: &TimeZone) -> Result<Query> {
             Some("from-address") => q_out.conditions.push(cond("m.sender_addr = ? COLLATE NOCASE", vec![val])),
             Some("body") => words.push(format!("body:{}", quote(&val))),
             Some("flag") => {
-                let color = crate::store::FlagColor::ALL.into_iter()
+                let color = crate::model::mail::FlagColor::ALL.into_iter()
                     .find(|c| c.name().eq_ignore_ascii_case(&val))
                     .ok_or_else(|| anyhow::anyhow!("unknown flag color: {val}"))?;
                 q_out.conditions.push(cond("m.flags & 4 != 0", vec![]));
-                q_out.conditions.push((format!("{} = ?", crate::store::FLAG_COLOR_SQL), vec![color.name().into()]));
+                q_out.conditions.push((format!("{} = ?", FLAG_COLOR_SQL), vec![color.name().into()]));
             }
             Some("is") => q_out.conditions.push(match val.to_ascii_lowercase().as_str() {
                 "unread" | "new" => cond("m.flags & 1 = 0", vec![]),
@@ -262,38 +272,6 @@ impl Query {
         }
         (sql, params)
     }
-}
-
-/// Ask the server to search message text (for bodies that aren't local).
-/// Returns local message ids; their headers are always local.
-pub async fn server(acct: &crate::config::Account, paths: &crate::Paths, words: &[String]) -> Result<Vec<i64>> {
-    use crate::store::Store;
-    if words.is_empty() {
-        return Ok(vec![]);
-    }
-    let store = Store::open(paths)?;
-    let mut out = vec![];
-    if acct.is_jmap() || acct.receives_graph() {
-        let ids = if acct.receives_graph() { crate::graph_inbox::search(acct, paths, words).await? } else { crate::jmap::search_text(acct, paths, words).await? };
-        for rid in ids {
-            for (fid, uid) in store.rows_for_rid(&acct.name, &rid)? {
-                out.extend(store.ids_for_uids(fid, &[uid])?);
-            }
-        }
-    } else {
-        let folders: Vec<(i64, String)> = store
-            .folders()?
-            .into_iter()
-            .filter(|f| f.account == acct.name && f.selectable)
-            .map(|f| (f.id, f.name))
-            .collect();
-        let mut link = crate::sync::Link::connect(acct, paths).await?;
-        for (fid, name) in folders {
-            let uids = link.search_text(&name, words).await?;
-            out.extend(store.ids_for_uids(fid, &uids)?);
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

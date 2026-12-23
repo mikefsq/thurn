@@ -611,7 +611,7 @@ fn search(paths: &Paths, query: &str, server: bool, ids: bool) -> Result<()> {
         let parsed = thurn_core::search::parse(query)?;
         let mut ids = vec![];
         for acct in parsed.server_accounts(&cfg) {
-            match thurn_core::send::block_on(thurn_core::search::server(acct, paths, &parsed.text)) {
+            match thurn_core::send::block_on(thurn_core::sync::search::search(acct, paths, &parsed.text)) {
                 Ok(found) => ids.extend(found),
                 Err(e) => eprintln!("{}: server search failed: {e:#}", acct.label()),
             }
@@ -691,7 +691,7 @@ fn compose_cli(cfg: &Config, paths: &Paths, cmd: &str, opts: &accounts_ui::Args)
                     if uncertain && !compose_ui::ask("Delivery is uncertain. After checking Sent and the outgoing server, release this draft for editing? [y/N] ").eq_ignore_ascii_case("y") {
                         return Ok(());
                     }
-                    let draft = store.open_draft(cfg, paths, &account, id, &raw, uncertain)?;
+                    let draft = thurn_core::send::outbox::open_draft(&store, cfg, paths, &account, id, &raw, uncertain)?;
                     if thurn_core::compose::draft_schedule(&raw).is_some() {
                         eprintln!("Automatic delivery is on hold. Set Send-At to schedule this draft.");
                     }
@@ -814,7 +814,7 @@ fn show(paths: &Paths, msgid: &str, opts: &accounts_ui::Args) -> Result<()> {
     }
     // Evaluate the outer headers as received.
     {
-        let history = thurn_core::checks::History::for_store(&store, &cfg)?;
+        let history = thurn_core::checks::history(&store, &cfg)?;
         for f in thurn_core::checks::get(&store, &cfg, &history, id, &raw)?.findings {
             let mark = match f.level {
                 0 => "[ok]  ",

@@ -13,7 +13,7 @@ impl Store {
             }
             None => None,
         };
-        use crate::compose::SentAction::{Forward, Reply};
+        use crate::model::mail::SentAction::{Forward, Reply};
         let id = r.get(0)?;
         let sent_actions = r.get(19)?;
         // Only mixed histories need a date comparison while paging through headers.

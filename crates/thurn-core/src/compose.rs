@@ -1,6 +1,9 @@
 //! Create drafts for new messages, replies, and forwards. Select a sending identity,
 //! support plain-text editing in `$EDITOR`, and build MIME messages.
 
+pub use crate::model::mail::{Addr, DraftSchedule, DraftSource, MessageOrigin, Priority, SentAction, draft_schedule, parse_addrs};
+use crate::model::mail::{DRAFT_REVIEW_NOTICE, SECURITY_HEADER, SEND_AT_HEADER, addrs, single_line};
+pub use crate::ids::random_hex;
 use crate::crypto::Security;
 use crate::config::{Config, Format};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -11,28 +14,6 @@ use mail_builder::headers::address::Address as MbAddress;
 use mail_builder::headers::date::Date;
 use mail_parser::{MessageParser, MimeHeaders};
 use std::path::PathBuf;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Addr {
-    pub name: Option<String>,
-    pub email: String,
-}
-
-impl std::fmt::Display for Addr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.name {
-            Some(n) if !n.is_empty() => {
-                let needs_quotes = n.contains(|c: char| ",;:<>@\"()[]\\".contains(c));
-                if needs_quotes {
-                    write!(f, "\"{}\" <{}>", n.replace('\\', "\\\\").replace('"', "\\\""), self.email)
-                } else {
-                    write!(f, "{n} <{}>", self.email)
-                }
-            }
-            _ => f.write_str(&self.email),
-        }
-    }
-}
 
 /// Attachments retained from the source message during forwarding.
 #[derive(Clone, Debug)]
@@ -48,24 +29,6 @@ pub struct OriginalMessage {
     pub account: String,
     pub folder_role: Option<String>,
     pub raw: Vec<u8>,
-}
-
-/// A sent action belongs to the source account even if another identity sends it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum SentAction { Reply = 1, Forward = 2 }
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct MessageOrigin {
-    pub account: String,
-    pub message_id: String,
-    pub action: SentAction,
-}
-
-impl MessageOrigin {
-    fn from_message(account: &str, raw: &[u8], action: SentAction) -> Option<Self> {
-        let msg = MessageParser::default().parse_headers(raw)?;
-        Some(Self { account: account.into(), message_id: msg.message_id()?.to_owned(), action })
-    }
 }
 
 /// Editor input only. Never serialize sender HTML directly into an outgoing message.
@@ -96,14 +59,6 @@ fn original_format(msg: &mail_parser::Message) -> Format {
     } else {
         Format::Plain
     }
-}
-
-/// Identity of a stored draft across index rebuilds.
-#[derive(Clone, Debug)]
-pub struct DraftSource {
-    pub account: String,
-    pub message_id: Option<String>,
-    pub digest: String,
 }
 
 #[derive(Clone, Debug)]
@@ -155,47 +110,6 @@ pub struct Draft {
     pub(crate) user_agent: bool,
 }
 
-/// X-Priority / Importance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(i8)]
-pub enum Priority {
-    Low = -1,
-    #[default]
-    Normal = 0,
-    High = 1,
-}
-
-impl Priority {
-    pub fn of(raw: &[u8]) -> Self {
-        let Some(m) = MessageParser::default().parse_headers(raw) else { return Self::Normal };
-        Self::from_message(&m)
-    }
-
-    pub(crate) fn from_message(m: &mail_parser::Message<'_>) -> Self {
-        Self::from_fields(m.header_raw("X-Priority"), m.header_raw("Importance"), m.header_raw("Priority"))
-    }
-
-    pub(crate) fn from_fields(x: Option<&str>, importance: Option<&str>, priority: Option<&str>) -> Self {
-        let x = x.and_then(|v| v.trim_start().chars().next());
-        let level = importance.or(priority).unwrap_or_default().trim();
-        if matches!(x, Some('1' | '2')) || level.eq_ignore_ascii_case("high") || level.eq_ignore_ascii_case("urgent") {
-            Self::High
-        } else if matches!(x, Some('4' | '5')) || level.eq_ignore_ascii_case("low") || level.eq_ignore_ascii_case("non-urgent") {
-            Self::Low
-        } else {
-            Self::Normal
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Normal => "normal",
-            Self::High => "high",
-            Self::Low => "low",
-        }
-    }
-}
-
 /// Format a scheduled send time in the local time zone.
 pub fn fmt_send_at(t: i64) -> String {
     crate::format_local(t, "%Y-%m-%d %H:%M")
@@ -229,8 +143,6 @@ fn parse_send_at(v: &str, now: jiff::Timestamp) -> Result<Option<i64>> {
     Ok(Some(at))
 }
 
-const SEND_AT_HEADER: &str = "X-Thurn-Send-At";
-const SECURITY_HEADER: &str = "X-Thurn-Security";
 const COMPOSE_ID_HEADER: &str = "X-Thurn-Compose-Id";
 /// One per attachment whose file was gone when the draft was saved
 /// (percent-encoded path). Reopening restores it, still missing.
@@ -243,39 +155,6 @@ use crate::platform::filesystem::{decode_path, encode_path};
 
 fn new_compose_id() -> Result<String> {
     random_hex(12)
-}
-
-const DRAFT_REVIEW_NOTICE: &str = "Needs review. Check signing and encryption before scheduling this draft again.";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DraftSchedule {
-    Scheduled(i64),
-    NeedsReview,
-    Submitting,
-    Accepted,
-    Uncertain,
-}
-
-impl DraftSchedule {
-    pub fn notice(self) -> Option<&'static str> {
-        match self {
-            Self::Scheduled(_) => None,
-            Self::NeedsReview => Some(DRAFT_REVIEW_NOTICE),
-            Self::Submitting => Some("Submission in progress. Editing is unavailable."),
-            Self::Accepted => Some("Sent. Draft cleanup is pending."),
-            Self::Uncertain => Some("Delivery is uncertain. Check Sent and the outgoing server before sending another copy."),
-        }
-    }
-}
-
-pub fn draft_schedule(raw: &[u8]) -> Option<DraftSchedule> {
-    let msg = MessageParser::default().parse_headers(raw)?;
-    let at = msg.header_raw(SEND_AT_HEADER)?.trim().parse().ok()?;
-    if msg.header_raw(SECURITY_HEADER).is_some_and(|s| !s.trim().is_empty()) {
-        Some(DraftSchedule::Scheduled(at))
-    } else {
-        Some(DraftSchedule::NeedsReview)
-    }
 }
 
 /// Scheduled delivery time for drafts eligible for automatic submission.
@@ -423,33 +302,8 @@ pub fn parse_mailto(uri: &str) -> Option<(String, String, String)> {
     Mailto::parse(uri).map(|m| (m.to, m.subject, m.body))
 }
 
-fn addr_from(a: &mail_parser::Addr) -> Option<Addr> {
-    let email = a.address()?.trim().to_string();
-    if !email.contains('@') || email.chars().any(char::is_control) {
-        return None;
-    }
-    Some(Addr { name: a.name().map(|n| single_line(n.trim())).filter(|n| !n.is_empty()), email })
-}
-
-fn single_line(value: &str) -> String {
-    value.replace(char::is_control, " ")
-}
-
 fn mailboxes(addresses: &[Addr]) -> MbAddress<'static> {
     MbAddress::new_list(addresses.iter().map(|a| MbAddress::new_address(a.name.clone(), a.email.clone())).collect())
-}
-
-fn addrs(a: Option<&mail_parser::Address>) -> Vec<Addr> {
-    a.map(|a| a.iter().filter_map(addr_from).collect()).unwrap_or_default()
-}
-
-/// Accept both bare mailboxes and display-name addresses.
-pub fn parse_addrs(s: &str) -> Vec<Addr> {
-    if s.trim().is_empty() {
-        return vec![];
-    }
-    let raw = format!("To: {}\r\n\r\n", s.trim());
-    MessageParser::default().parse_headers(raw.as_bytes()).map(|m| addrs(m.to())).unwrap_or_default()
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -664,7 +518,7 @@ impl Draft {
         let to = dedupe(to, &[]);
         let cc = dedupe(cc, &to);
         let mut security = security;
-        security.resolve(&to.iter().chain(&cc).map(|a| a.email.clone()).collect::<Vec<_>>());
+        crate::crypto::resolve(&mut security, &to.iter().chain(&cc).map(|a| a.email.clone()).collect::<Vec<_>>());
 
         let mut references: Vec<String> = msg.references().as_text_list().map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
         if references.is_empty()
@@ -961,7 +815,7 @@ impl Draft {
             }
             draft.security.key = id.and_then(|identity| identity.key_for(draft.security.protocol));
             let recipients = draft.recipients();
-            draft.security.resolve(&recipients);
+            crate::crypto::resolve(&mut draft.security, &recipients);
         }
         Ok(draft)
     }
@@ -1076,7 +930,7 @@ impl Draft {
         self.unresolved = unresolved;
         self.shared = shared.into_iter().map(|i| self.shared[i].clone()).collect();
         let recipients = self.recipients();
-        self.security.resolve(&recipients);
+        crate::crypto::resolve(&mut self.security, &recipients);
         self.body = body.to_string();
         Ok(())
     }
@@ -1289,12 +1143,6 @@ pub fn redirect(cfg: &Config, msg_account: &str, raw: &[u8], to: Vec<Addr>) -> R
     ))
 }
 
-pub fn random_hex(bytes: usize) -> Result<String> {
-    let mut buf = vec![0u8; bytes];
-    crate::platform::random::fill(&mut buf)?;
-    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 fn content_type_for(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
@@ -1495,7 +1343,7 @@ mod tests {
         let mut report = crate::crypto::Report::default();
         report.encrypted = Some(crate::crypto::Protocol::Pgp);
         let mut policy = answer_security(&c, "primary", "alex@primary.example", &report);
-        policy.resolve(&[]);
+        crate::crypto::resolve(&mut policy, &[]);
         assert!(policy.encrypt && !policy.auto);
     }
 

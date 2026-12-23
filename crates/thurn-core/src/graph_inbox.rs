@@ -1,5 +1,6 @@
 //! Exchange mailbox sync. Baseline scans checkpoint each applied page. A folder's
 //! final delta link is committed after reconciliation and pending local changes.
+use crate::model::mail::graph_verb;
 use crate::store::{CapturedTarget, EditDelta, IdentityKind};
 use crate::sync::body_batch::{Body, BodyBatch};
 use crate::{
@@ -158,10 +159,6 @@ impl sync::IndexedRemote for GraphRemote {
 }
 
 const VERBS: u8 = store::ANSWERED | store::FORWARDED;
-
-pub(crate) fn graph_verb(flags: u8) -> u8 {
-    if flags & store::FORWARDED != 0 { flags & !store::ANSWERED } else { flags }
-}
 
 pub(crate) fn verb_delta(flags: u8) -> EditDelta {
     let verb = graph_verb(flags) & VERBS;

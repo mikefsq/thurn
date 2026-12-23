@@ -1,8 +1,10 @@
 //! Account configuration, connection tests, local data removal, and encrypted import and
 //! export. Configuration edits preserve comments.
 
-pub mod credentials;
+pub use crate::oauth::credentials;
 
+mod archive;
+pub use archive::*;
 mod spec;
 pub use spec::*;
 mod edit;

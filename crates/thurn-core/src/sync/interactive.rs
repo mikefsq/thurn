@@ -24,7 +24,7 @@ pub(crate) async fn interactive<R: IndexedRemote>(ctx: Ctx, mut rx: UnboundedRec
             }
             Cmd::ServerSearch { generation, words } => {
                 ctx.status("searching the server…");
-                match crate::search::server(&ctx.acct, &ctx.paths, &words).await {
+                match super::search::search(&ctx.acct, &ctx.paths, &words).await {
                     Ok(ids) => {
                         ctx.status(format!("server: {} matches", ids.len()));
                         ctx.send(Event::Found { generation, ids });

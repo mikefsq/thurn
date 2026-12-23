@@ -1,7 +1,8 @@
 //! Run inside the same transaction as the Maildir handoff. Use fresh collection
 //! IDs so a delayed server response can never overwrite a local object.
 use super::*;
-use crate::{calendar, config::Account, graph_calendar};
+use crate::{config::Account, model::calendar};
+use crate::store::calendar_rows;
 use anyhow::Context;
 use std::collections::HashSet;
 
@@ -40,7 +41,7 @@ pub(crate) fn archive_collections(
     contacts: bool,
 ) -> Result<()> {
     if calendars {
-        let all = calendar::calendars(s)?;
+        let all = calendar_rows::calendars(s)?;
         let mut names = all
             .iter()
             .filter(|c| c.is_local())
@@ -68,8 +69,8 @@ pub(crate) fn archive_collections(
                 {
                     // Keep meeting links and embedded attachments. Exchange download
                     // handles aren't usable after the online account is removed.
-                    event.remove(graph_calendar::X_GRAPH_ID);
-                    event.remove(graph_calendar::ATTACHMENT_DATA);
+                    event.remove(calendar::X_GRAPH_ID);
+                    event.remove(calendar::ATTACHMENT_DATA);
                     if event.text("UID").is_empty() {
                         event.set_text("UID", &Uuid::new_v4().to_string());
                     }

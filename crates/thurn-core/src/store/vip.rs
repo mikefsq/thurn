@@ -1,6 +1,6 @@
 //! Profile-local address preferences. A VIP never bypasses message checks.
 use super::{Store, header_backfill};
-use crate::{checks, config::Config};
+use crate::config::{Account, Config};
 use anyhow::{Result, ensure};
 use rusqlite::params;
 
@@ -23,7 +23,7 @@ impl Store {
         let address = address.trim();
         let tx = self.db.unchecked_transaction()?;
         let changed = if on {
-            ensure!(crate::accounts::valid_mailbox(address) && !address.contains('"'), "Enter one email address.");
+            ensure!(crate::config::valid_mailbox(address) && !address.contains('"'), "Enter one email address.");
             tx.execute("INSERT OR IGNORE INTO vip_senders(address) VALUES(?1)", [address])?
         } else {
             tx.execute("DELETE FROM vip_senders WHERE address=?1", [address])?
@@ -56,7 +56,8 @@ impl Store {
     /// Filter before applying the alert limit. Only inspect bounded local headers,
     /// without fetching bodies, marking messages read or trusting display names.
     pub fn vip_alerts(&self, cfg: &Config, arrivals: std::ops::RangeInclusive<i64>,
-        launched: i64, synced: &[i64], pending: &[i64]) -> Result<VipAlerts>
+        launched: i64, synced: &[i64], pending: &[i64],
+        allow: impl Fn(&mail_parser::Message, &Account, &str) -> bool) -> Result<VipAlerts>
     {
         let since = jiff::Timestamp::now().as_second() - 86_400;
         let mut stmt = self.db.prepare(
@@ -81,7 +82,7 @@ impl Store {
             let Ok(Some(raw)) = header_backfill::read_header(&path) else { continue };
             let Some(msg) = mail_parser::MessageParser::default().parse_headers(raw.as_slice()) else { continue };
             let address: String = row.get(6)?;
-            if checks::allow_vip_alert(&msg, &checks::trust_for(acct), &address, cfg.view.vip_verified) {
+            if allow(&msg, acct, &address) {
                 alerts.messages.push((id, row.get(4)?, row.get(5)?));
                 if alerts.messages.len() == 51 { break; }
             }
@@ -159,18 +160,18 @@ mod tests {
         add(6, alice, pass, SEEN)?;
         let later = add(7, alice, pass, 0)?;
         let max = s.max_message_id()?;
-        let alerts = s.vip_alerts(&cfg, 1..=max, now, &[], &[])?;
+        let alerts = crate::checks::vip_alerts(&s, &cfg, 1..=max, now, &[], &[])?;
         assert_eq!(alerts.messages.iter().map(|r| r.2.as_str()).collect::<Vec<_>>(), ["4","1"]);
         assert_eq!(alerts.pending, [max]);
         cfg.view.vip_verified = true;
-        let strict = s.vip_alerts(&cfg, 1..=max, now, &[], &[])?;
+        let strict = crate::checks::vip_alerts(&s, &cfg, 1..=max, now, &[], &[])?;
         assert_eq!(strict.messages.len(), 1);
         assert_eq!(strict.messages[0].2, "1");
         s.store_body(inbox, 7, later.as_bytes())?;
-        let retry = s.vip_alerts(&cfg, max+1..=max, now, &[], &strict.pending)?;
+        let retry = crate::checks::vip_alerts(&s, &cfg, max+1..=max, now, &[], &strict.pending)?;
         assert_eq!(retry.messages[0].2, "7");
         assert!(retry.pending.is_empty());
-        assert!(s.vip_alerts(&cfg, 1..=max, now+10, &[], &[])?.messages.is_empty());
+        assert!(crate::checks::vip_alerts(&s, &cfg, 1..=max, now+10, &[], &[])?.messages.is_empty());
         Ok(())
     }
 }

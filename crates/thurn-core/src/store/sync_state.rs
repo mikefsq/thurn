@@ -29,7 +29,7 @@ impl Store {
             for (uid, (id, local, base, file)) in rows {
                 let server = *reported.get(&uid).unwrap_or(&base);
                 let graph = kind == IdentityKind::Graph;
-                let project = |f| if graph { crate::graph_inbox::graph_verb(f) } else { f };
+                let project = |f| if graph { crate::model::mail::graph_verb(f) } else { f };
                 let dirty = project(local) ^ project(base);
                 let mut merged = (local & dirty) | (server & !dirty);
                 if graph {

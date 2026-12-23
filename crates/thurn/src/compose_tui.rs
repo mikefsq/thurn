@@ -170,7 +170,7 @@ impl ComposeView {
         }
         d.body = body;
         let recipients = d.recipients();
-        d.security.resolve(&recipients);
+        thurn_core::crypto::resolve(&mut d.security, &recipients);
         d
     }
 

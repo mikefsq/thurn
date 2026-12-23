@@ -1,96 +1,5 @@
 use super::*;
 
-/// The local snapshot and the server-confirmed revision for a compensating edit.
-pub struct TaskHistory {
-    pub id: String,
-    pub account: String,
-    pub list: String,
-    pub uid: String,
-    pub address: String,
-    pub revision: String,
-    pub original: Option<String>,
-    pub confirmed: Option<String>,
-    pub source: Option<String>,
-}
-
-impl TaskHistory {
-    pub fn action(&self) -> &'static str {
-        if self.source.is_some() {
-            "move"
-        } else if self.original.is_none() {
-            "create"
-        } else if self.confirmed.is_none() {
-            "delete"
-        } else {
-            "edit"
-        }
-    }
-    pub fn summary(&self) -> String {
-        self.confirmed
-            .as_ref()
-            .or(self.original.as_ref())
-            .and_then(|raw| parse_ical(raw))
-            .and_then(|r| {
-                r.children_named("VTODO")
-                    .find(|t| t.text("UID") == self.uid)
-                    .map(|t| t.text("SUMMARY"))
-            })
-            .unwrap_or_else(|| self.uid.clone())
-    }
-}
-
-/// On lease expiry, compare the refreshed provider snapshot to the base
-/// and draft before considering another conditional request.
-pub struct TaskOperation {
-    pub id: String,
-    pub account: String,
-    pub list: String,
-    pub uid: String,
-    pub address: String,
-    pub revision: String,
-    pub original: Option<String>,
-    pub draft: Option<String>,
-    pub state: String,
-    pub destination: Option<String>,
-    pub prerequisite: Option<String>,
-    pub retry_at: i64,
-    pub receipt: Option<String>,
-}
-
-impl TaskOperation {
-    pub(crate) fn cancels(&self, c: &Calendar, draft: Option<&str>) -> bool {
-        if draft.is_none() {
-            return self.original.is_none();
-        }
-        // Toggling completion twice leaves local timestamps but no native
-        // patch. Cancel that draft instead of queuing an empty PATCH.
-        c.details.service.native_tasks()
-            && self.original.as_deref().and_then(ical::parse_for_edit)
-                .zip(draft.and_then(ical::parse_for_edit))
-                .is_some_and(|(base, next)| native::same_fields(c.details.service, &base, &next))
-    }
-
-    // Use a different revision for every draft. Never pass this synthetic
-    // revision to a provider or replace the base used for a three-way merge.
-    pub(crate) fn draft_revision(&self) -> Option<String> {
-        let raw = self.draft.as_ref()?;
-        (self.state == "pending" && self.destination.is_none() && self.receipt.is_none())
-            .then(|| format!("pending:{}:{}", self.action(), crate::store::digest(raw.as_bytes())))
-    }
-
-    pub fn action(&self) -> &'static str {
-        if self.destination.is_some() {
-            "move"
-        } else if self.original.is_none() {
-            "create"
-        } else if self.draft.is_none() {
-            "delete"
-        } else {
-            "edit"
-        }
-    }
-}
-
 pub(in crate::calendar) fn overlay(store: &Store, c: &Calendar, objects: &mut Vec<Object>) -> Result<()> {
     if c.is_local() || !c.has_tasks() {
         return Ok(());
@@ -159,7 +68,7 @@ pub(super) async fn submit(
     offline: bool,
 ) -> Result<String> {
     let store = Store::open(p)?;
-    let id = store.enqueue_task(c, uid, old, root.map(ToString::to_string).as_deref())?;
+    let id = store.enqueue_task(c, uid, old, root.map(ToString::to_string).as_deref(), same_fields)?;
     if offline || !store.task_ready(&id)? {
         return Ok(id);
     }
@@ -378,7 +287,7 @@ fn confirm(store: &Store, dest: &Calendar, op: &TaskOperation, key: &str) -> Res
             "The provider returned different notes. Review the saved change."
         );
         ensure!(
-            outline::parent(desired) == outline::parent(actual)
+            task_parent(desired) == task_parent(actual)
                 && desired.text("X-APPLE-SORT-ORDER") == actual.text("X-APPLE-SORT-ORDER"),
             "Task hierarchy was not confirmed. Review the saved change."
         );
@@ -500,11 +409,11 @@ async fn deliver(a: &Account, p: &Paths, c: &Calendar, op: &TaskOperation) -> Re
     if let Some(item) = root
         .as_ref()
         .and_then(|r| r.children_named("VTODO").find(|t| t.text("UID") == op.uid))
-        && let Some(uid) = outline::parent(item)
+        && let Some(uid) = task_parent(item)
         && old
             .as_ref()
             .and_then(|o| o.ical.children_named("VTODO").find(|t| t.text("UID") == op.uid))
-            .and_then(outline::parent)
+            .and_then(task_parent)
             .as_ref()
             != Some(&uid)
     {
@@ -610,7 +519,7 @@ pub(super) fn queue_undo(store: &Store, a: &Account, id: &str) -> Result<(Calend
                 !rows.iter().any(|o| o
                     .ical
                     .children_named("VTODO")
-                    .any(|t| outline::parent(t).as_ref() == Some(&entry.uid))),
+                    .any(|t| task_parent(t).as_ref() == Some(&entry.uid))),
                 "Undo child tasks first"
             );
         } else if current.is_some() {
@@ -621,7 +530,7 @@ pub(super) fn queue_undo(store: &Store, a: &Account, id: &str) -> Result<(Calend
         } else {
             None
         };
-        let op = s.enqueue_task(c, &entry.uid, current.as_ref(), draft)?;
+        let op = s.enqueue_task(c, &entry.uid, current.as_ref(), draft, same_fields)?;
         if let Some(to) = target {
             to.require_add(true)?;
             s.plan_task_move(&op, to, None)?;

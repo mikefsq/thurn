@@ -95,7 +95,7 @@ impl Store {
                 }
             }
             let staging =
-                s.folder_path(account, "", None)?.with_file_name(format!(".thurn-jmap-{}", crate::compose::random_hex(12)?));
+                s.folder_path(account, "", None)?.with_file_name(format!(".thurn-jmap-{}", crate::ids::random_hex(12)?));
             ensure!(!root.join(&staging).try_exists()?, "Mailbox staging directory already exists");
             let plan = Plan {
                 staging,

@@ -1,3 +1,7 @@
+pub(crate) mod edit;
+pub(crate) mod endpoints;
+pub(crate) mod graph_endpoint;
+pub mod protection;
 mod account;
 pub use account::*;
 mod provider;
@@ -262,7 +266,7 @@ impl Config {
     }
 
     pub fn keyserver(&self) -> &str {
-        self.keyserver.as_deref().unwrap_or(crate::crypto::DEFAULT_KEYSERVER)
+        self.keyserver.as_deref().unwrap_or(protection::DEFAULT_KEYSERVER)
     }
 }
 
@@ -293,7 +297,7 @@ impl Config {
         if !path.exists() {
             let dir = path.parent().context("Missing configuration directory")?;
             crate::platform::permissions::private_dir().recursive(true).create(dir)?;
-            match crate::platform::filesystem::publish_new(dir, path, crate::accounts::initial_config().as_bytes()) {
+            match crate::platform::filesystem::publish_new(dir, path, edit::initial_config().as_bytes()) {
                 Ok(()) => {},
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),

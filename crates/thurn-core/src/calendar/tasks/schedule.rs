@@ -35,7 +35,7 @@ impl Schedule {
                 "EXDATE" => &mut schedule.excluded,
                 _ => continue,
             };
-            let dates = time::date_values(p).ok()?;
+            let dates = date_values(p).ok()?;
             set.extend(dates.into_iter().map(When::instant));
             if set.len() > 512 {
                 return None;

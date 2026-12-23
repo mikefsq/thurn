@@ -3,23 +3,18 @@
 
 pub mod outbox;
 mod vip;
+pub use crate::ids::digest;
+pub(crate) use crate::ids::{hash_string, sha_hex};
 pub use vip::{Vip, VipAlerts};
 mod marks;
 pub use marks::{FlagColor, Mark};
 
-// Both search and folder queries alias the message and its folder as m and f.
-macro_rules! local_mark {
-    ($field:literal) => {
-        concat!("(SELECT ", $field, " FROM message_marks WHERE account=f.account
-            AND message_key=coalesce(nullif(m.message_id,''),m.id))")
-    };
-}
-pub(crate) const FLAG_COLOR_SQL: &str = concat!("coalesce(", local_mark!("color"), ",'Orange')");
+use crate::search::FLAG_COLOR_SQL;
 macro_rules! effective_priority {
-    () => { concat!("coalesce(", local_mark!("priority"), ",m.priority)") };
+    () => { concat!("coalesce(", $crate::search::local_mark!("priority"), ",m.priority)") };
 }
 macro_rules! mark_columns {
-    () => { concat!(", ", effective_priority!(), ", ", local_mark!("color")) };
+    () => { concat!(", ", effective_priority!(), ", ", $crate::search::local_mark!("color")) };
 }
 pub mod browse;
 pub mod local;
@@ -81,11 +76,13 @@ mod test_util;
 
 mod remote_folders;
 mod imap_ids;
+pub(crate) mod address_books;
+pub(crate) mod calendar_rows;
 mod contact_index;
 mod cache;
 
 use crate::Paths;
-use crate::compose::{DraftSchedule, Priority, draft_schedule};
+use crate::model::mail::{DraftSchedule, Priority, draft_schedule};
 use crate::maildir::{self, Entry};
 use crate::platform::{filesystem, permissions};
 use anyhow::{Context, Result};
@@ -98,12 +95,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_BODY_ATTEMPTS: i64 = 6;
 
-pub const SEEN: u8 = 1;
-pub const ANSWERED: u8 = 2;
-pub const FLAGGED: u8 = 4;
-pub const DELETED: u8 = 8;
-pub const DRAFT: u8 = 16;
-pub const FORWARDED: u8 = 32;
+pub use crate::maildir::{SEEN, ANSWERED, FLAGGED, DELETED, DRAFT, FORWARDED};
 
 fn changes_cover(db: &Connection, since: i64) -> Result<bool> {
     let first: Option<i64> = db.query_row("SELECT min(seq) FROM changes", [], |r| r.get(0))?;
@@ -160,7 +152,7 @@ pub struct CalendarRow {
     pub readonly: bool,
     pub delegated: bool,
     pub components: String,
-    pub details: crate::calendar::Details,
+    pub details: crate::model::calendar::Details,
     pub visible: bool,
     pub sync_enabled: bool,
 }
@@ -175,7 +167,7 @@ pub struct ObjectRow {
 }
 
 impl ObjectRow {
-    pub(crate) fn versions(&self) -> crate::graph_calendar::Versions {
+    pub(crate) fn versions(&self) -> crate::model::calendar::Versions {
         self.graph_versions.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
     }
 
@@ -196,11 +188,6 @@ pub struct InviteSource {
     pub part: usize,
     /// SHA-256 of that part's decoded bytes, in hex.
     pub sha256: String,
-}
-
-/// SHA-256 of some bytes, in hex (as `invite_sources` and the index keep it).
-pub fn digest(bytes: &[u8]) -> String {
-    sha_hex(bytes)
 }
 
 #[cfg(test)]
@@ -268,7 +255,7 @@ pub struct Row {
     pub draft_schedule: Option<DraftSchedule>,
     pub sent_actions: u8,
     /// Newest linked reply or forward by sent date. Server flags alone are undated.
-    pub latest_sent_action: Option<crate::compose::SentAction>,
+    pub latest_sent_action: Option<crate::model::mail::SentAction>,
     pub flags: u8,
     pub has_body: bool,
     pub message_id: Option<String>,
@@ -368,20 +355,6 @@ fn checkpoint(step: &str) {
     if std::env::var("THURN_TEST_CRASH_AT").as_deref() == Ok(step) {
         std::process::exit(86);
     }
-}
-
-pub(crate) fn sha_hex(raw: &[u8]) -> String {
-    hash_string(&Sha256::digest(raw))
-}
-
-pub(crate) fn hash_string(hash: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(hash.len() * 2);
-    for byte in hash {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 15) as usize] as char);
-    }
-    out
 }
 
 impl Store {
@@ -770,6 +743,9 @@ impl Store {
     // wake listeners (including other processes), which recheck SQLite.
     pub const SCAN_SIGNAL: &str = ".scan-changed";
     pub const CALENDAR_SIGNAL: &str = ".calendar-changed";
+    #[cfg(test)]
+    pub(crate) fn test_db(&self) -> &Connection { &self.db }
+
     pub(crate) const OUTBOX_SIGNAL: &str = ".outbox-changed";
 
     pub(crate) fn signal(&self, name: &str) {
@@ -1036,7 +1012,7 @@ impl Store {
 
     fn deliver_new(&self, fid: i64, raw: &[u8], flags: u8) -> Result<PathBuf> {
         let dir = self.dir(fid)?;
-        let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::compose::random_hex(8)?);
+        let base = format!("{}.{}.local", jiff::Timestamp::now().as_second(), crate::ids::random_hex(8)?);
         let e = Entry { sub: "new", suffix: "", base, info: String::new() }.with_flags(flags);
         let path = maildir::deliver(&dir, &e, raw, None)?;
         self.flush()?;
@@ -1066,7 +1042,7 @@ impl Store {
     /// disabled account still owns its data. Never infer removal from absence.
     pub(crate) fn forget_account(&self, account: &str) -> Result<()> {
         self.transaction(|_| {
-            anyhow::ensure!(!matches!(account, crate::config::LOCAL_PIM | crate::calendar::SUBSCRIPTIONS),
+            anyhow::ensure!(!matches!(account, crate::config::LOCAL_PIM | crate::model::calendar::SUBSCRIPTIONS),
                 "Cannot remove shared local collections as an account");
             // Preserve other accounts' drafts, even when replying to this account.
             self.db.execute("DELETE FROM outbox WHERE account=?1", [account])?;
@@ -1494,12 +1470,12 @@ impl Store {
         format!("calendar.{field}.{}", digest(url.as_bytes()))
     }
 
-    pub fn calendar_reminders_since(&self, cal: &crate::calendar::Calendar) -> Result<i64> {
+    pub fn calendar_reminders_since(&self, cal: &crate::model::calendar::Calendar) -> Result<i64> {
         Ok(self.state(&cal.account, &Self::collection_key(&cal.url, "since"))?
             .map_or(i64::MIN, |s| s.parse().unwrap_or(i64::MAX)))
     }
 
-    pub fn set_calendar_sync(&self, cal: &crate::calendar::Calendar, enabled: bool) -> Result<()> {
+    pub fn set_calendar_sync(&self, cal: &crate::model::calendar::Calendar, enabled: bool) -> Result<()> {
         anyhow::ensure!(!cal.is_subscription() && !cal.is_local(), "Choose a server calendar or task list");
         self.transaction(|s| {
             let n = s.db.execute("UPDATE calendars SET sync_enabled=?4 WHERE id=?1 AND account=?2 AND url=?3 AND sync_enabled=?5",
@@ -1519,7 +1495,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn discover_calendar(&self, account: &str, cal: &crate::calendar::AvailableCalendar, color: &str) -> Result<(i64, bool)> {
+    pub(crate) fn discover_calendar(&self, account: &str, cal: &crate::model::calendar::AvailableCalendar, color: &str) -> Result<(i64, bool)> {
         self.transaction(|s| {
             let id = s.upsert_calendar(account, &cal.url, &cal.name, color, cal.readonly, cal.delegated)?;
             let hidden = Self::collection_key(&cal.url, "hidden");
@@ -1532,7 +1508,7 @@ impl Store {
                 params![id, cal.components.join(","), serde_json::to_string(&cal.details)?, enabled])?;
             let key = Self::collection_key(&cal.url, "since");
             let inactive = !cal.subscribed || cal.details.rights.read == Some(false)
-                || (cal.details.service == crate::calendar::Service::Jmap && cal.details.rights.read != Some(true));
+                || (cal.details.service == crate::model::calendar::Service::Jmap && cal.details.rights.read != Some(true));
             if inactive {
                 // Never leave a continuation or a "current" ctag pointing at an empty cache.
                 s.set_dav_progress(thurn_dav::Kind::Calendars, id, &DavState::default())?;
@@ -1567,7 +1543,7 @@ impl Store {
     }
 
     /// Forgets the account's calendars other than `keep` (with their events).
-    pub(crate) fn prune_service(&self, account:&str, service:crate::calendar::Service, mut keep:Vec<i64>) -> Result<()> {
+    pub(crate) fn prune_service(&self, account:&str, service:crate::model::calendar::Service, mut keep:Vec<i64>) -> Result<()> {
         self.transaction(|s| {
             keep.extend(s.calendars()?.into_iter().filter(|c| c.account == account && c.details.service != service).map(|c| c.id));
             s.drop_calendars(account,&keep)
@@ -1581,7 +1557,7 @@ impl Store {
             let mut stmt = s.db.prepare(&format!("SELECT url,visible FROM calendars WHERE {condition}"))?;
             for row in stmt.query_map([account], |r| Ok((r.get::<_,String>(0)?, r.get::<_,bool>(1)?)))? {
                 let (url, visible) = row?;
-                if account != crate::config::LOCAL_PIM && account != crate::calendar::SUBSCRIPTIONS {
+                if account != crate::config::LOCAL_PIM && account != crate::model::calendar::SUBSCRIPTIONS {
                     // A background sync can discover a successful create after
                     // its own refresh failed. Don't reuse that URL after removal.
                     s.db.execute("DELETE FROM account_state WHERE account=?1 AND key GLOB 'calendar.created.*'
@@ -1766,7 +1742,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn add_calendar_log(&self, r: &crate::calendar_activity::Record) -> Result<()> {
+    pub fn add_calendar_log(&self, r: &crate::model::invite::Record) -> Result<()> {
         self.db.execute(
             "INSERT INTO calendar_log (at, direction, outcome, method, account, uid, instance, summary, people, detail, message_id, file)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -1776,13 +1752,13 @@ impl Store {
     }
 
     /// The calendar log, newest first.
-    pub fn calendar_log(&self, limit: usize) -> Result<Vec<crate::calendar_activity::Record>> {
+    pub fn calendar_log(&self, limit: usize) -> Result<Vec<crate::model::invite::Record>> {
         let mut stmt = self.db.prepare(
             "SELECT at, direction, outcome, method, account, uid, instance, summary, people, detail, message_id, file
              FROM calendar_log ORDER BY at DESC, id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |r| {
-            Ok(crate::calendar_activity::Record {
+            Ok(crate::model::invite::Record {
                 at: r.get(0)?,
                 direction: r.get(1)?,
                 outcome: r.get(2)?,

@@ -1,6 +1,6 @@
 //! Pending work must outlive a discarded snapshot or a revoked list.
 use super::Store;
-use crate::calendar::{Calendar, Object, TaskHistory, TaskOperation};
+use crate::model::calendar::{Calendar, Object, SameFields, TaskBinding, TaskHistory, TaskOperation};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 
@@ -13,12 +13,11 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn editable_task(&self, c: &Calendar, t: &crate::calendar::Task) -> Result<Object> {
-        let b = &t.binding;
+    pub(crate) fn editable_task(&self, c: &Calendar, b: &TaskBinding, revision: &str) -> Result<Object> {
         let mut o = if let Some(id) = b.provider_id.strip_prefix("pending:") {
             let op = self
                 .task_operation(Some(c), id)?
-                .filter(|op| op.uid == b.uid && op.draft_revision().as_ref() == Some(&t.revision))
+                .filter(|op| op.uid == b.uid && op.draft_revision().as_deref() == Some(revision))
                 .context("Task changed or is syncing. Refresh the list.")?;
             let ical = op
                 .draft
@@ -28,14 +27,14 @@ impl Store {
             Object {
                 calendar: c.id,
                 url: op.address,
-                etag: t.revision.clone(),
+                etag: revision.into(),
                 ical,
                 task_key: None,
                 id: -1,
                 graph: Default::default(),
             }
         } else {
-            self.task_source(c.id, &b.provider_id, &t.revision, &b.uid)?
+            self.task_source(c.id, &b.provider_id, revision, &b.uid)?
         };
         self.bind_tasks(c, std::slice::from_mut(&mut o))?;
         o.url.clone_from(&b.provider_id);
@@ -48,19 +47,20 @@ impl Store {
         uid: &str,
         old: Option<&Object>,
         draft: Option<&str>,
+        same_fields: SameFields,
     ) -> Result<String> {
         let id = crate::ids::new_uid();
         let parent = draft.and_then(thurn_dav::ical::parse_for_edit).and_then(|r| {
             r.children_named("VTODO")
                 .find(|t| t.text("UID") == uid)
-                .and_then(crate::calendar::task_parent)
+                .and_then(crate::model::calendar::task_parent)
         });
         self.transaction(|s| {
             if let Some(o) = old && let Some(id) = o.url.strip_prefix("pending:") {
                 let op = s.task_operation(Some(c), id)?
                     .filter(|op| op.uid == uid && op.draft_revision().as_ref() == Some(&o.etag))
                     .context("Task changed or is syncing. Refresh the list.")?;
-                if op.cancels(c, draft) && !s.is_task_undo(id)? {
+                if op.cancels(c, draft, same_fields) && !s.is_task_undo(id)? {
                     s.discard_task_operation(id)?;
                 } else {
                     s.replace_pending(id, draft, parent.as_deref())?;
@@ -102,7 +102,7 @@ impl Store {
             .and_then(|r| {
                 r.children_named("VTODO")
                     .find(|t| t.text("UID") == op.uid)
-                    .and_then(crate::calendar::task_parent)
+                    .and_then(crate::model::calendar::task_parent)
             });
         self.replace_pending(&op.id, op.draft.as_deref(), parent.as_deref())
     }
@@ -233,7 +233,7 @@ impl Store {
 }
 
 impl Store {
-    pub(crate) fn move_task_row(&self, dest: i64, o: &Object, t: &crate::calendar::TaskBinding) -> Result<()> {
+    pub(crate) fn move_task_row(&self, dest: i64, o: &Object, t: &TaskBinding) -> Result<()> {
         ensure!(
             self.db.execute(
                 "UPDATE events SET calendar=?1,url=?2,etag=?3,data=?4
@@ -276,7 +276,7 @@ impl Store {
                 (r.get::<_, String>(1)?, r.get::<_, String>(2)?.parse()?),
             );
         }
-        if c.details.service == crate::calendar::Service::GraphTasks && c.details.task_extensions {
+        if c.details.service == crate::model::calendar::Service::GraphTasks && c.details.task_extensions {
             for o in objects.iter_mut().filter(|o| o.calendar == c.id) {
                 if let Some(t) = o.ical.children_named("VTODO").next()
                     && let Ok(id) = t.text("X-THURN-GRAPH-KEY").parse::<uuid::Uuid>()
@@ -381,7 +381,7 @@ impl Store {
                 let id:Option<String>=s.db.query_row("SELECT task_id FROM task_bindings WHERE list_id=? AND address=? AND uid=?",
                     params![list,address,uid],|r|r.get(0)).optional()?;
                 let id=id.unwrap_or_else(||uuid::Uuid::new_v5(&dest.task_list_id().id,uid.as_bytes()).to_string());
-                crate::calendar::record_task_activity(s,&op.account,[(id,"Provider confirmed")])?;
+                super::calendar_rows::record_task_activity(s,&op.account,[(id,"Provider confirmed")])?;
             }
             if op.destination.is_some() || confirmed.is_none(){
                 s.db.execute("DELETE FROM task_bindings WHERE list_id=? AND address=? AND uid=?",params![op.list,op.address,op.uid])?;

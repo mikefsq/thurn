@@ -251,13 +251,13 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
-    pub(crate) fn start(store: &Store, paths: &Paths, once: bool, events: crate::sync::EventSender) -> Self {
+    pub(crate) fn start(store: &Store, once: bool,
+        scan: impl FnOnce(std::sync::mpsc::Receiver<i64>, &std::sync::atomic::AtomicBool) + Send + 'static) -> Self {
         let profile = store.downloads.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = stop.clone();
-        let paths = paths.clone();
-        let worker = std::thread::spawn(move || crate::filters::scan_incoming(&paths, rx, &cancel, events));
+        let worker = std::thread::spawn(move || scan(rx, &cancel));
         crate::store::lock(&profile).incoming = Some(tx);
         Self {
             profile,

@@ -2,7 +2,7 @@
 use super::*;
 use crate::crypto::{self, Protocol};
 use crate::platform::{filesystem, permissions};
-use crate::store::outbox::saved_source;
+use super::outbox::saved_source;
 use std::{fs, io::ErrorKind};
 
 fn directory(paths: &Paths) -> PathBuf {

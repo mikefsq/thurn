@@ -5,18 +5,14 @@ pub(super) mod native;
 pub(super) mod queue;
 mod transfer;
 pub use transfer::move_tasks;
+pub(crate) use native::same_fields;
 pub use native::graph_tree::set_task_hierarchy;
 pub use queue::*;
 mod outline;
 pub use outline::*;
-mod identity;
 mod workspace;
 mod schedule;
 pub use workspace::*;
-pub use identity::*;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TaskProvider { Local, CalDav, Native(Service) }
 
 pub fn task_service(a:&Account) -> Option<Service> {
     use crate::config::Provider;
@@ -31,33 +27,9 @@ pub fn task_service(a:&Account) -> Option<Service> {
     })
 }
 
-impl Service {
-    pub fn native_tasks(self)->bool { matches!(self,Service::GraphTasks|Service::GoogleTasks|Service::JmapTasks) }
-}
-
 
 impl Calendar {
-    fn task_provider(&self) -> Option<TaskProvider> {
-        let explicit = self.components.iter().any(|c| c.eq_ignore_ascii_case("VTODO"));
-        if self.is_local() {
-            return explicit.then_some(TaskProvider::Local);
-        }
-        if self.is_subscription() || self.details.component_status.is_some_and(|s| s != 404) {
-            return None;
-        }
-        match self.details.service {
-            s if s.native_tasks() && explicit => Some(TaskProvider::Native(s)),
-            Service::CalDav if explicit || (self.components.is_empty() && self.details.component_status == Some(404)) => Some(TaskProvider::CalDav),
-            // Older cached collections have no discovery details.
-            Service::Unknown if explicit && (self.url.starts_with("https://") || self.url.starts_with("http://")) => Some(TaskProvider::CalDav),
-            _ => None,
-        }
-    }
-
-    pub fn has_tasks(&self) -> bool { self.task_provider().is_some() }
-    pub fn can_create_task(&self) -> bool { self.has_tasks() && self.can_add() }
-
-    fn task_writer(&self, acct: &Account) -> Result<TaskProvider> {
+    pub(crate) fn task_writer(&self, acct: &Account) -> Result<TaskProvider> {
         ensure!(acct.name == self.account, "Task account changed");
         if !self.is_local() {
             ensure!(!acct.jmap_calendars() || acct.tasks_enabled(),"Tasks are not supported on JMAP calendars without a separate task connection");
@@ -125,19 +97,6 @@ const CANCELLED: &str = "Cancelled tasks cannot be completed or reopened.";
 
 fn recurring(t: &Component) -> bool {
     ["RRULE", "RDATE", "EXRULE", "EXDATE", "RECURRENCE-ID"].iter().any(|p| t.get(p).is_some())
-}
-
-fn state(t: &Component) -> (bool, bool) {
-    let status = |value: &str| t.all("STATUS").any(|p| p.value.trim().eq_ignore_ascii_case(value));
-    let cancelled = status("CANCELLED");
-    let complete = status("COMPLETED") || t.all("COMPLETED").any(|p| !p.value.trim().is_empty())
-        || t.all("PERCENT-COMPLETE").any(|p| p.value.trim().parse::<u8>() == Ok(100));
-    (complete && !cancelled, cancelled)
-}
-
-pub(crate) fn task_parent(t:&Component) -> Option<String> { outline::parent(t) }
-pub(crate) fn task_status(t:&Component) -> &'static str {
-    match state(t) { (true,_)=>"completed", (_,true)=>"cancelled", _=>"open" }
 }
 
 impl Task {
@@ -238,7 +197,7 @@ pub fn tasks(calendars: &[Calendar], objects: &[Object]) -> Vec<Task> {
                 description: t.text("DESCRIPTION"),
                 start: t.get("DTSTART").and_then(TaskDate::read),
                 planned: t.get("X-THURN-PLANNED-V1").and_then(TaskDate::read).and_then(|d| if let TaskDate::Day(day) = d { Some(day) } else { None }),
-                depth: 0, parent: outline::parent(t), hierarchy_issue: outline::invalid_parent(t, graph),
+                depth: 0, parent: task_parent(t), hierarchy_issue: outline::invalid_parent(t, graph),
                 position:t.text("X-THURN-POSITION"),
                 order: t.text("X-APPLE-SORT-ORDER").parse().ok(),
                 categories: t.all("CATEGORIES").map(Prop::text).collect(),
@@ -401,7 +360,7 @@ pub async fn update_task(acct:&Account, paths:&Paths, cal:&Calendar, task:&Task,
         let store = Store::open_reader(paths)?;
         let current = calendars(&store)?.into_iter().find(|c| c.id == cal.id).context("Task list was removed")?;
         ensure!(current.task_writer(acct)? == provider, "Task service changed");
-        let o = store.editable_task(&current, task)?;
+        let o = store.editable_task(&current, &task.binding, &task.revision)?;
         (current, o)
     };
     let root = if let Some(edit) = edit {

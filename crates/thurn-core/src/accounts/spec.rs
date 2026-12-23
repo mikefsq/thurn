@@ -1,3 +1,4 @@
+pub use crate::config::valid_mailbox;
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,11 +72,6 @@ pub struct Spec {
     pub oauth: Option<(crate::config::Provider, Option<String>)>,
     /// Client secret associated with a custom OAuth registration.
     pub client_secret: Option<String>,
-}
-
-/// Setup accepts a single mailbox, without display names or address lists.
-pub fn valid_mailbox(address: &str) -> bool {
-    address.parse::<lettre::Address>().is_ok()
 }
 
 impl Spec {

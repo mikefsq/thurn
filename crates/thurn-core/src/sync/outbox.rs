@@ -37,7 +37,7 @@ pub(super) async fn scheduler(ctx: Ctx, settings: tokio::sync::watch::Receiver<A
         if stop.has_changed().unwrap_or(true) || !ctx.network.online() { continue; }
         retry_delay = 30; // Avoid spinning on failed filing or a missing draft.
         let cfg = settings.borrow().clone();
-        match crate::store::outbox::process(&cfg, &ctx.acct, &ctx.paths, &ctx.network).await {
+        match crate::send::outbox::process(&cfg, &ctx.acct, &ctx.paths, &ctx.network).await {
             Ok(None) => retry_delay = 1,
             Ok(Some(notes)) if !notes.is_empty() => {
                 for note in notes {

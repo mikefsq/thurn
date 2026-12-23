@@ -1,7 +1,7 @@
 //! Backup restore stages encrypted files on Windows. Unix uses the keyring rollback list.
 use crate::{Paths, oauth::store_key};
 use anyhow::Result;
-#[cfg(windows)] use super::filesystem::stage;
+#[cfg(windows)] use crate::platform::filesystem::stage;
 #[cfg(windows)] use std::path::PathBuf;
 
 #[derive(Default)]

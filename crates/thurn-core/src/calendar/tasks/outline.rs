@@ -52,16 +52,6 @@ impl Calendar {
     }
 }
 
-fn is_parent(p: &Prop) -> bool {
-    p.name.eq_ignore_ascii_case("RELATED-TO") && p.param("RELTYPE").is_none_or(|v| v.eq_ignore_ascii_case("PARENT"))
-}
-
-pub(super) fn parent(t: &Component) -> Option<String> {
-    let mut parents = t.props.iter().filter(|p| is_parent(p));
-    let key = parents.next()?.text();
-    (!key.trim().is_empty() && parents.next().is_none()).then_some(key)
-}
-
 pub(super) fn invalid_parent(t: &Component, graph: bool) -> Option<&'static str> {
     let mut parents = t.props.iter().filter(|p| is_parent(p));
     let Some(first) = parents.next() else {
@@ -372,7 +362,7 @@ impl TaskEdit {
             if c.details.service == Service::GoogleTasks {
                 ensure!(n >= 0, "Choose a zero-based Google sibling position");
                 let uid = t.text("UID");
-                let parent = parent(t);
+                let parent = task_parent(t);
                 let lists = std::slice::from_ref(c);
                 let siblings = tasks(lists, &lookup(store, lists, Lookup::Tasks)?);
                 let previous = if n == 0 {

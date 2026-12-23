@@ -88,7 +88,7 @@ impl Api {
         };
         ensure!(source.oauth_provider() == Some(crate::config::Provider::Google), "Use Google sign-in to manage calendars");
         ensure!(dav.password.is_none() && dav.password_cmd.is_none(), "Use Google sign-in to manage calendars");
-        crate::dav_client::check_bearer(source, dav.url.as_deref().unwrap_or(API), dav, Kind::Calendars)?;
+        crate::config::endpoints::check_bearer(source, dav.url.as_deref().unwrap_or(API), dav, Kind::Calendars)?;
         let token = crate::oauth::access_token(source, paths).await?;
         Self::connect(API,token)
     }

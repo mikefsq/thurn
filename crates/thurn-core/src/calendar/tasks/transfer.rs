@@ -101,7 +101,7 @@ pub(super) fn queue_move(store:&Store, a:&Account,from:&Calendar,to:&Calendar,ro
                 !t.shared_resource && s.calendar_matches(to.id, &Lookup::TaskUid(&t.binding.uid))?.is_empty(),
                 "Shared resource or duplicate task in destination"
             );
-            let id = s.enqueue_task(from, &t.binding.uid, Some(&o), None)?;
+            let id = s.enqueue_task(from, &t.binding.uid, Some(&o), None, same_fields)?;
             s.plan_task_move(&id, to, ids.last().map(String::as_str))?;
             ids.push(id);
         }

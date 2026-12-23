@@ -2,10 +2,12 @@
 //! Authentication-Results headers added by a trusted server. Check sender history,
 //! display names, lookalike domains, Reply-To mismatches, and attachment types.
 
+pub use crate::model::checks::{Finding, History, Report, SenderNotice, finding, site};
+pub(crate) use crate::model::checks::{AUTH_CONFLICT, AUTH_VERSION};
+use crate::model::checks::{DMARC_FAILURE, DMARC_PASS, FIRST_CONTACT, UNCONFIRMED, attachment_finding, found, label, skeleton};
 use crate::config::Account;
-use crate::crypto::Tone;
 use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Select the account's trusted source of Authentication-Results.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,159 +53,11 @@ pub fn trust_for(acct: &Account) -> Trust {
     }
 }
 
-/// One finding, for display next to the signature lines.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Finding {
-    pub tone: Tone,
-    pub bogofilter_spam: bool,
-    pub text: String,
-    /// Severity ranges from 0 (informational or verified) to 3 (failed or dangerous), with 1 for
-    /// notices and 2 for suspicion.
-    pub level: u8,
-}
-
-impl Finding {
-    pub fn is_malware(&self) -> bool {
-        self.text.starts_with("Virus found: ")
-    }
-
-    pub(crate) fn from_cache(tag: &str, text: &str) -> Self {
-        if let Some(level) = tag.strip_suffix(":bogofilter") {
-            return Self { bogofilter_spam: true, ..found(level.parse().unwrap_or(2), text.into()) };
-        }
-        // Older caches stored severity and the displayed sentence only.
-        let level = tag.parse().unwrap_or(1);
-        if level == 2
-            && let Some(score) = text.strip_prefix("The spam filter thinks this is spam (bogofilter").and_then(|s| s.strip_suffix(')'))
-        {
-            return crate::filters::spam_finding(score.strip_prefix(", ").and_then(|s| s.parse().ok()));
-        }
-        let text = if let Some(domain) = text.strip_prefix("Your mail server couldn't confirm this email really came from ") {
-            format!("{UNCONFIRMED}{domain}")
-        } else if let Some(attachment) = text.strip_prefix("The attachment ") {
-            let old_name = attachment.strip_suffix(" contains macros (programs inside an Office file)")
-                .or_else(|| attachment.strip_suffix(" is a disk image, often used to sneak in programs"))
-                .or_else(|| attachment.strip_suffix(" is a program or script"))
-                .or_else(|| attachment.strip_suffix(", which can run as a program")?.rsplit_once(" pretends to be a .").map(|(name, _)| name));
-            match old_name.and_then(attachment_finding) {
-                Some(finding) => finding.text,
-                None => text.into(),
-            }
-        } else {
-            text.into()
-        };
-        found(level, text)
-    }
-}
-
-pub fn finding(level: u8, text: String) -> Finding {
-    found(level, text)
-}
-
-fn found(level: u8, text: String) -> Finding {
-    let tone = match level {
-        0 => Tone::Good,
-        1 | 2 => Tone::Warn,
-        _ => Tone::Bad,
-    };
-    Finding { tone, text, level, bogofilter_spam: false }
-}
-
 /// Webmail domains used to flag business messages that redirect replies to a personal mailbox.
 const WEBMAIL: &[&str] = &[
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "aol.com", "icloud.com",
     "me.com", "proton.me", "protonmail.com", "gmx.com", "gmx.net", "mail.com", "yandex.com", "yandex.ru", "mail.ru", "zoho.com",
 ];
-
-/// Highest finding severity for display and search.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Report {
-    pub findings: Vec<Finding>,
-    pub level: u8,
-    /// First message from this sender, or from anyone at their domain.
-    pub new_sender: bool,
-}
-
-// Existing caches store only the level and sentence for these findings.
-// Keep the prefixes shared with authentication() so cached and fresh mail
-// follow the same display rules without rechecking a whole mailbox.
-const DMARC_PASS: &str = "Sender verified by your server (DMARC pass for ";
-const DMARC_FAILURE: &str = "This email failed the sender check (DMARC)";
-const UNCONFIRMED: &str = "Your mail server couldn't verify the sender domain ";
-
-const FIRST_CONTACT: &str = "This is the first email from ";
-
-/// Presentation only. Never use these cached descriptions to authorize an action.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SenderNotice<'a> {
-    FirstContact(&'a str),
-    Unconfirmed(&'a str),
-    Failed,
-}
-
-impl Finding {
-    pub fn sender_notice(&self) -> Option<SenderNotice<'_>> {
-        match self.level {
-            3 if self.text.starts_with(DMARC_FAILURE) => Some(SenderNotice::Failed),
-            1 | 2 => self.text.strip_prefix(FIRST_CONTACT).map(SenderNotice::FirstContact)
-                .or_else(|| self.text.strip_prefix(UNCONFIRMED).map(SenderNotice::Unconfirmed)),
-            _ => None,
-        }
-    }
-}
-
-impl Report {
-    /// A trusted pass is silent. A failed or unconfirmed check has its own
-    /// warning. A DKIM, SPF or Microsoft result alone isn't a DMARC pass.
-    pub fn needs_dmarc_notice(&self) -> bool {
-        !self.findings.iter().any(|f| (f.level == 0 && f.text.starts_with(DMARC_PASS))
-            || matches!(f.sender_notice(), Some(SenderNotice::Unconfirmed(_) | SenderNotice::Failed)))
-    }
-}
-
-/// Local message history used to evaluate senders.
-#[derive(Default)]
-pub struct History {
-    indexed: bool,
-    /// Known recipient addresses grouped by lowercase display name.
-    pub names: HashMap<String, Vec<String>>,
-    /// Sites (example.com) you correspond with.
-    pub sites: HashSet<String>,
-    /// Addresses you've written to.
-    pub written: HashSet<String>,
-}
-
-impl History {
-    /// Resolve only the relationships needed by each message from SQLite.
-    pub fn database() -> Self { Self { indexed: true, ..Self::default() } }
-
-    pub fn for_store(store: &crate::store::Store, cfg: &crate::config::Config) -> anyhow::Result<Self> {
-        store.refresh_contacts(cfg, false)?;
-        Ok(Self::database())
-    }
-
-    pub fn from_contacts(contacts: &[crate::contacts::Contact]) -> Self {
-        let mut h = History::default();
-        for c in contacts {
-            let email = c.email.to_ascii_lowercase();
-            if !c.members.is_empty() {
-                continue;
-            }
-            // Address-book membership counts as an established sender relationship.
-            if c.sent > 0 || c.in_book {
-                h.written.insert(email.clone());
-                if let Some(n) = &c.name {
-                    h.names.entry(n.trim().to_lowercase()).or_default().push(email.clone());
-                }
-            }
-            if (c.sent > 0 || c.in_book || c.received >= 5)
-                && let Some((_, d)) = email.rsplit_once('@') {
-                    h.sites.insert(site(d));
-                }
-        }
-        h
-    }
-}
 
 /// Reference domains used to detect lookalikes of common brands.
 const BRANDS: &[(&str, &[&str])] = &[
@@ -226,45 +80,6 @@ const BRANDS: &[(&str, &[&str])] = &[
     ("netflix", &["netflix.com"]),
     ("irs", &["irs.gov"]),
 ];
-
-/// example.com from mail.example.com (and example.co.uk from x.example.co.uk).
-pub fn site(domain: &str) -> String {
-    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = d.split('.').collect();
-    let n = labels.len();
-    let take = if n >= 3 && labels[n - 2].len() <= 3 && labels[n - 1].len() == 2 { 3 } else { 2 };
-    labels[n.saturating_sub(take)..].join(".")
-}
-
-/// The part that names the site: "paypal" of paypal.co.uk.
-fn label(site: &str) -> &str {
-    site.split('.').next().unwrap_or(site)
-}
-
-/// Letters that look alike, folded together (rn→m, 0→o, Cyrillic а→a…).
-pub(crate) fn skeleton(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.to_lowercase().chars() {
-        out.push(match c {
-            '0' => 'o',
-            '1' | 'i' | '|' => 'l',
-            '5' => 's',
-            'а' => 'a',
-            'е' => 'e',
-            'о' | 'ο' => 'o',
-            'р' | 'ρ' => 'p',
-            'с' => 'c',
-            'х' => 'x',
-            'у' => 'y',
-            'і' | 'ι' => 'l',
-            'ѕ' => 's',
-            'ԁ' => 'd',
-            'ɡ' => 'g',
-            c => c,
-        });
-    }
-    out.replace("rn", "m").replace("vv", "w").replace("cl", "d").replace('-', "")
-}
 
 /// Accept a single insertion, deletion, substitution or transposition.
 fn one_edit(a: &str, b: &str) -> bool {
@@ -594,37 +409,12 @@ fn authentication(msg: &mail_parser::Message, trust: &Trust, from_site: &str, ou
     }
 }
 
-const RISKY: &[&str] = &[
-    "exe", "scr", "com", "pif", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp", "jar", "ps1", "psm1",
-    "lnk", "reg", "cpl", "iso", "img", "vhd", "vhdx", "html", "htm", "shtml", "svg", "docm", "xlsm", "pptm", "dotm", "xlam",
-    "one", "chm",
-];
-
 fn attachments(msg: &mail_parser::Message, out: &mut Vec<Finding>) {
     for a in msg.attachments() {
         let Some(name) = a.attachment_name() else { continue };
         if let Some(finding) = attachment_finding(name) {
             out.push(finding);
         }
-    }
-}
-
-fn attachment_finding(name: &str) -> Option<Finding> {
-    let lower = name.to_lowercase();
-    let parts: Vec<&str> = lower.rsplit('.').collect();
-    let ext = parts.first().copied().unwrap_or("");
-    if parts.len() >= 3 && RISKY.contains(&ext) && ["pdf", "doc", "docx", "xls", "xlsx", "jpg", "png", "txt", "zip"].contains(&parts[1]) {
-        Some(found(3, format!("The filename {name} ends in .{ext}. The .{} before it is part of the name.", parts[1])))
-    } else if RISKY.contains(&ext) {
-        let what = match ext {
-            "html" | "htm" | "shtml" | "svg" => "can show a fake sign-in page",
-            "docm" | "xlsm" | "pptm" | "dotm" | "xlam" => "has a file type that can contain macros",
-            "iso" | "img" | "vhd" | "vhdx" => "has a disk image extension and may contain programs",
-            _ => "has a potentially unsafe file extension",
-        };
-        Some(found(2, format!("The attachment {name} {what}")))
-    } else {
-        None
     }
 }
 
@@ -808,9 +598,6 @@ pub fn get(store: &crate::store::Store, cfg: &crate::config::Config, history: &H
     }
 }
 
-pub(crate) const AUTH_VERSION: i64 = 3;
-pub(crate) const AUTH_CONFLICT: &str = "Your server reported conflicting authentication results.";
-
 /// Refresh older authentication rules on access. The background checker
 /// also revisits cached conflicts so unopened rows lose stale warnings.
 pub fn cached(
@@ -833,6 +620,19 @@ pub fn cached(
         report.level = report.findings.iter().map(|f| f.level).max().unwrap_or(0);
     }
     Ok(Some(report))
+}
+
+/// Sender history read from SQLite for each message.
+pub fn history(store: &crate::store::Store, cfg: &crate::config::Config) -> anyhow::Result<History> {
+    store.refresh_contacts(cfg, false)?;
+    Ok(History::database())
+}
+
+/// New mail from VIP senders that passes the sender checks.
+pub fn vip_alerts(store: &crate::store::Store, cfg: &crate::config::Config, arrivals: std::ops::RangeInclusive<i64>,
+    launched: i64, synced: &[i64], pending: &[i64]) -> anyhow::Result<crate::store::VipAlerts> {
+    store.vip_alerts(cfg, arrivals, launched, synced, pending,
+        |msg, acct, address| allow_vip_alert(msg, &trust_for(acct), address, cfg.view.vip_verified))
 }
 
 /// Check a stored message and remember the result (for the list and search).
@@ -903,6 +703,7 @@ pub fn backfill(store: &crate::store::Store, cfg: &crate::config::Config, histor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::checks::Tone;
 
     fn seen(n: u64) -> Seen {
         Seen { address: Some(n), domain: Some(n) }

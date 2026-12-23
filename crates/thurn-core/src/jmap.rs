@@ -5,6 +5,7 @@
 
 pub(crate) mod collections;
 mod mail_sync;
+pub(crate) use crate::config::endpoints::jmap_url as server_url;
 pub(crate) use mail_sync::*;
 mod remote;
 pub(crate) use remote::*;
@@ -103,14 +104,6 @@ pub(crate) fn sign_in_error(error: anyhow::Error) -> anyhow::Error {
     if unauthorized(&error) {
         error.context("JMAP rejected the credentials. Check the account sign-in in Settings.")
     } else { error }
-}
-
-pub(crate) fn server_url(base: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(base).context("Invalid JMAP server URL")?;
-    thurn_dav::require_https(&url)?;
-    anyhow::ensure!(url.path().trim_end_matches('/').is_empty() && url.query().is_none() && url.fragment().is_none(),
-        "Enter the JMAP server base URL, e.g. https://api.fastmail.com");
-    Ok(url)
 }
 
 fn check_endpoint(base: &reqwest::Url, endpoint: &str) -> Result<()> {

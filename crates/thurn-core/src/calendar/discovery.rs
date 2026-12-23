@@ -1,31 +1,5 @@
 use super::*;
 
-/// A server calendar, including calendars not yet added to this device.
-#[derive(Clone, Debug)]
-pub struct AvailableCalendar {
-    pub name: String,
-    pub url: String,
-    pub owner: String,
-    pub readonly: bool,
-    pub subscribed: bool,
-    pub may_share: bool,
-    pub details: Details,
-    pub components: Vec<String>,
-    pub delegated: bool,
-}
-
-impl AvailableCalendar {
-    pub fn contents(&self) -> &'static str {
-        let unrestricted = self.details.service == Service::CalDav && self.components.is_empty()
-            && self.details.component_status == Some(404);
-        let has = |kind: &str| unrestricted || self.components.iter().any(|c| c.eq_ignore_ascii_case(kind));
-        match (has("VEVENT"), has("VTODO")) {
-            (true, true) => "Events and tasks", (true, false) => "Events",
-            (false, true) => "Tasks", _ => "Unknown contents",
-        }
-    }
-}
-
 pub async fn browse(acct: &Account, paths: &Paths) -> Result<Vec<AvailableCalendar>> {
     if Backend::of(acct, None) == Backend::Jmap {
         return crate::jmap_calendar::browse(acct, paths).await;

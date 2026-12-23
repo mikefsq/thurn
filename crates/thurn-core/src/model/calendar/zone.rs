@@ -1,7 +1,7 @@
 //! One source of timezone rules for calendar data, editors and display.
 //! Jiff checks system zoneinfo first, with calcard's bundled tzdb as fallback.
 use super::*;
-pub(super) use calcard_next::common::timezone::IanaTz;
+pub(crate) use calcard_next::common::timezone::IanaTz;
 use jiff::{SignedDuration, Timestamp, civil, tz};
 use std::{
     cmp::Ordering,
@@ -16,7 +16,7 @@ impl Tz {
     pub const LOCAL: Self = Self(None);
     pub const UTC: Self = Self(Some(IanaTz::UTC));
 
-    pub(super) fn named(id: &str) -> Option<Self> {
+    pub(crate) fn named(id: &str) -> Option<Self> {
         IanaTz::from_name(id).map(|z| Self(Some(z)))
     }
 
@@ -141,7 +141,7 @@ impl Sub for CalendarTime {
 }
 
 /// Map Exchange time zone names using CLDR windowsZones.
-pub(super) fn windows_zone(name: &str) -> Option<&'static str> {
+pub(crate) fn windows_zone(name: &str) -> Option<&'static str> {
 
     super::windows_zones::WINDOWS_ZONES.iter().find(|(w, _)| w.eq_ignore_ascii_case(name.trim())).map(|(_, z)| *z)
 }
@@ -165,7 +165,7 @@ pub fn zone(tzid: &str) -> Tz {
     Tz::LOCAL
 }
 
-pub(super) fn parse_offset(s: &str) -> Option<i32> {
+pub(crate) fn parse_offset(s: &str) -> Option<i32> {
     let s = s.trim();
     let (sign, rest) = match s.as_bytes().first()? {
         b'-' => (-1, &s[1..]),
@@ -182,7 +182,7 @@ pub(super) fn parse_offset(s: &str) -> Option<i32> {
 }
 
 /// Return the UTC transition instant and the offset that takes effect in the specified year.
-pub(super) fn onset(part: &Component, year: i16) -> Option<(Timestamp, i32)> {
+pub(crate) fn onset(part: &Component, year: i16) -> Option<(Timestamp, i32)> {
     let to = parse_offset(&part.text("TZOFFSETTO"))?;
     let from = parse_offset(&part.text("TZOFFSETFROM")).unwrap_or(to);
     let start = civil::DateTime::strptime("%Y%m%dT%H%M%S", part.get("DTSTART")?.value.trim()).ok()?;
@@ -199,7 +199,7 @@ pub(super) fn onset(part: &Component, year: i16) -> Option<(Timestamp, i32)> {
 }
 
 /// Match custom VTIMEZONE definitions by their offsets and transition dates for the year.
-pub(super) fn match_vtimezone(vtz: &Component) -> Option<&'static str> {
+pub(crate) fn match_vtimezone(vtz: &Component) -> Option<&'static str> {
     let year = Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).year();
     let std = vtz.children_named("STANDARD").find_map(|p| onset(p, year));
     let dst = vtz.children_named("DAYLIGHT").find_map(|p| onset(p, year));
@@ -220,7 +220,7 @@ pub(super) fn match_vtimezone(vtz: &Component) -> Option<&'static str> {
 }
 
 /// Replace vendor-defined zone references with IANA names that follow the same rules.
-pub(super) fn normalize_zones(root: &mut Component) {
+pub(crate) fn normalize_zones(root: &mut Component) {
     let mut renames: Vec<(String, &'static str)> = vec![];
     for vtz in root.children_named("VTIMEZONE") {
         let id = vtz.text("TZID");

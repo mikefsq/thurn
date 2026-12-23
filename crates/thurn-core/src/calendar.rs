@@ -1,27 +1,24 @@
 //! Cache CalDAV events and read-only subscribed feeds as iCalendar objects. Expand recurrences in
 //! the display zone. Local edits suppress server scheduling mail.
 
+pub use crate::model::calendar::*;
+pub use crate::store::calendar_rows::calendars;
 use crate::config::{Account, Config, Subscription};
 use crate::store::{Store, local_pim};
 use crate::config::LOCAL_PIM;
 use crate::Paths;
 use anyhow::{Context, Result, bail};
-use jiff::civil::{Date, DateTime, Time};
+use jiff::civil::{Date, DateTime};
 use thurn_dav::ical::{self, Component};
 use thurn_dav::vcard::Prop;
 use thurn_dav::{Client, Kind};
-use jiff::{SignedDuration, Timestamp, ToSpan, civil};
-mod access;
-pub use access::*;
+use jiff::{SignedDuration, Timestamp, ToSpan};
 mod management;
 pub use management::*;
 mod discovery;
 pub use discovery::*;
 mod subscriptions;
 pub use subscriptions::*;
-mod windows_zones;
-mod time;
-pub use time::*;
 mod expand;
 pub use expand::*;
 mod edit;
@@ -33,7 +30,6 @@ pub use tasks::*;
 mod ics;
 pub use ics::*;
 
-mod zone;
 pub use crate::jmap_calendar::{set_provider_default, Access, Share, Sharing, find_shared, membership};
 mod permissions;
 pub use permissions::*;
@@ -43,52 +39,6 @@ pub mod collections;
 pub mod input;
 mod backend;
 pub use backend::*;
-mod recurrence;
-pub use zone::*;
-
-/// Reserved account name for feed subscriptions in the index.
-pub const SUBSCRIPTIONS: &str = "#subscriptions";
-
-#[derive(Clone, Debug)]
-pub struct Calendar {
-    pub id: i64,
-    pub account: String,
-    pub url: String,
-    pub name: String,
-    /// Server color as #rrggbb, or empty if unspecified.
-    pub color: String,
-    /// Read-only collections include subscriptions and shared calendars without write access.
-    pub readonly: bool,
-    pub delegated: bool,
-    /// Supported iCalendar components. An empty list means the server declared no restriction.
-    pub components: Vec<String>,
-    pub details: Details,
-    pub visible: bool,
-    pub sync_enabled: bool,
-}
-
-impl Calendar {
-    pub fn is_local(&self) -> bool { self.account == LOCAL_PIM }
-    pub fn is_subscription(&self) -> bool {
-        self.account == SUBSCRIPTIONS
-    }
-    pub fn has_events(&self) -> bool {
-        (self.components.is_empty() && !self.details.component_status.is_some_and(|s| s != 404)) || self.components.iter().any(|c| c.eq_ignore_ascii_case("VEVENT"))
-    }
-}
-
-/// One stored calendar object (an event series with its exceptions).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Object {
-    /// Local binding for a confirmed task create or move. Never serialized into ICS.
-    pub task_key: Option<(String, uuid::Uuid)>,
-    pub graph: crate::graph_calendar::Versions,
-    pub id: i64,
-    pub calendar: i64,
-    pub url: String,
-    pub etag: String,
-    pub ical: Component,
-}
 
 /// A single occurrence in the requested display zone.
 #[derive(Clone, Debug)]
@@ -128,23 +78,6 @@ pub struct Occurrence {
     pub exchange_event_id: String,
     pub exchange_attachments: Option<Vec<crate::graph_calendar::EventAttachment>>,
     pub outlook_url: String,
-}
-
-pub fn calendars(store: &Store) -> Result<Vec<Calendar>> {
-    Ok(store
-        .calendars()?
-        .into_iter()
-        .map(|mut r| {
-            match r.account.as_str() {
-                LOCAL_PIM => r.details.service = Service::Local,
-                SUBSCRIPTIONS => r.details.service = Service::Feed,
-                _ => {}
-            }
-            Calendar { id: r.id, name: if r.account == LOCAL_PIM { r.name } else { display_name(&r.name) }, account: r.account, url: r.url, color: r.color, readonly: r.readonly, delegated: r.delegated,
-            details: r.details, visible: r.visible, sync_enabled: r.sync_enabled,
-            components: r.components.split(',').filter(|x| !x.is_empty()).map(str::to_owned).collect() }
-        })
-        .collect())
 }
 
 pub fn visible_calendars(store: &Store, cfg: &Config) -> Result<Vec<Calendar>> {
@@ -197,19 +130,6 @@ fn project_resource(cal: &Calendar, o: &mut Object) -> bool {
     o.ical.children_named("VTODO").next().is_some()
 }
 
-/// Narrow the resources to parse before expanding events or opening an editor.
-pub enum Lookup<'a> {
-    TaskUid(&'a str),
-    Uid(&'a str),
-    Url(&'a str),
-    Title(&'a str),
-    /// An event or task identified by UID, title or resource URL.
-    Key(&'a str),
-    Tasks,
-    /// Candidates only. Pass these to occurrences() for exact timezone and recurrence handling.
-    Range(CalendarTime, CalendarTime),
-}
-
 pub fn lookup(store: &Store, calendars: &[Calendar], query: Lookup<'_>) -> Result<Vec<Object>> {
     let mut objects = Vec::new();
     for cal in calendars {
@@ -242,20 +162,6 @@ pub fn calendar_objects(store: &Store, calendars: &[Calendar]) -> Result<Vec<Obj
         tasks::queue::overlay(store,calendar,&mut objects)?;
     }
     Ok(objects)
-}
-
-/// Translate placeholder collection names returned by Cyrus on Fastmail.
-fn display_name(name: &str) -> String {
-    match name.strip_prefix("DEFAULT_").and_then(|n| n.strip_suffix("_NAME")) {
-        Some("TASK_CALENDAR") | Some("TASKS") => "Tasks".into(),
-        Some("CALENDAR") => "Calendar".into(),
-        Some(other) if other.chars().all(|c| c.is_ascii_uppercase() || c == '_') => {
-            let words = other.to_lowercase().replace('_', " ");
-            let mut c = words.chars();
-            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-        }
-        _ => name.to_string(),
-    }
 }
 
 pub fn objects(store: &Store) -> Result<Vec<Object>> {
@@ -306,16 +212,14 @@ pub fn accounts(cfg: &Config) -> Vec<Account> {
     v
 }
 
-pub use recurrence::{describe_rule, preview_rule, DAY_CODES, NTH};
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn placeholder_names() {
-        assert_eq!(super::display_name("DEFAULT_TASK_CALENDAR_NAME"), "Tasks");
-        assert_eq!(super::display_name("DEFAULT_CALENDAR_NAME"), "Calendar");
-        assert_eq!(super::display_name("DEFAULT_NOTES_NAME"), "Notes");
-        assert_eq!(super::display_name("Work"), "Work");
+        assert_eq!(crate::store::calendar_rows::display_name("DEFAULT_TASK_CALENDAR_NAME"), "Tasks");
+        assert_eq!(crate::store::calendar_rows::display_name("DEFAULT_CALENDAR_NAME"), "Calendar");
+        assert_eq!(crate::store::calendar_rows::display_name("DEFAULT_NOTES_NAME"), "Notes");
+        assert_eq!(crate::store::calendar_rows::display_name("Work"), "Work");
     }
 
     use super::*;
@@ -349,6 +253,6 @@ mod tests {
         assert_eq!(parse_duration("-PT15M"), Some(-SignedDuration::from_mins(15)));
         assert_eq!(zone("/mozilla.org/20050126_1/Europe/Berlin").name(), "Europe/Berlin");
         assert_eq!(zone("Pacific Standard Time").name(), "America/Los_Angeles");
-        assert_eq!(feed_url("webcal://example.org/h.ics"), "https://example.org/h.ics");
+        assert_eq!(crate::config::endpoints::feed_url("webcal://example.org/h.ics"), "https://example.org/h.ics");
     }
 }

@@ -228,10 +228,10 @@ pub struct Identity {
     /// Encrypt new messages: "never" (default), "always", or "when-possible"
     /// (every recipient has a key in your keyring).
     #[serde(default)]
-    pub encrypt: crate::crypto::EncryptPolicy,
+    pub encrypt: protection::EncryptPolicy,
     /// "pgp" (default) or "smime": what `sign` and encryption use.
     #[serde(default)]
-    pub crypto: crate::crypto::Protocol,
+    pub crypto: protection::Protocol,
     /// OpenPGP key to sign with (fingerprint or key id). Default: the key
     /// whose user id is this address.
     pub pgp_key: Option<String>,
@@ -252,9 +252,9 @@ pub struct Identity {
 
 impl Identity {
     /// Signing/encryption defaults for mail from this identity.
-    pub fn security(&self) -> crate::crypto::Security {
-        use crate::crypto::EncryptPolicy;
-        crate::crypto::Security {
+    pub fn security(&self) -> protection::Security {
+        use protection::EncryptPolicy;
+        protection::Security {
             sign: self.sign,
             encrypt: self.encrypt == EncryptPolicy::Always,
             auto: self.encrypt == EncryptPolicy::WhenPossible,
@@ -263,10 +263,10 @@ impl Identity {
         }
     }
 
-    pub fn key_for(&self, p: crate::crypto::Protocol) -> Option<String> {
+    pub fn key_for(&self, p: protection::Protocol) -> Option<String> {
         match p {
-            crate::crypto::Protocol::Pgp => self.pgp_key.clone(),
-            crate::crypto::Protocol::Smime => self.smime_key.clone(),
+            protection::Protocol::Pgp => self.pgp_key.clone(),
+            protection::Protocol::Smime => self.smime_key.clone(),
         }
     }
 
@@ -334,7 +334,7 @@ impl Account {
 
     pub fn tasks_enabled(&self) -> bool {
         self.tasks_enabled.unwrap_or_else(|| self.calendars_enabled() && !self.jmap_calendars()
-            && !crate::graph_calendar::uses_graph(self) && !crate::calendar::google_dav(self))
+            && !endpoints::uses_graph(self) && !endpoints::google_dav(self))
     }
 
     pub fn jmap_calendars(&self) -> bool {

@@ -4,9 +4,12 @@
 //! server attendees, retaining invitation data in a private property so thurn can reply
 //! from the correct address.
 
+pub use crate::model::calendar::X_GRAPH_ID;
+pub(crate) use crate::model::calendar::{ATTACHMENT_DATA, Versions};
+pub use crate::config::endpoints::uses_graph;
 use crate::Paths;
 use crate::calendar::{self, Calendar, Edit, Object, Occurrence, Repeat, Tz};
-use crate::config::{Account, Auth, Config, Provider};
+use crate::config::{Account, Config};
 use crate::graph::client::{Graph, base, endpoint, object_url};
 use crate::store::Store;
 use anyhow::{Context, Result, bail};
@@ -18,10 +21,6 @@ use serde_json::{Value, json};
 
 /// Exchange extended property holding the original imported invitation.
 const EXT: &str = "String {00020329-0000-0000-C000-000000000046} Name thurn-ical";
-/// The Graph id of the event an object came from.
-pub const X_GRAPH_ID: &str = "X-THURN-GRAPH-ID";
-
-pub(crate) const ATTACHMENT_DATA: &str = "X-THURN-EXCHANGE-ATTACHMENTS";
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EventAttachment {
@@ -106,11 +105,6 @@ fn exchange_attachment_handoff() -> Result<()> {
     }
     assert_eq!(calls,2);
     Ok(())
-}
-
-/// Microsoft 365 calendars come from Graph (unless a CalDAV server is set).
-pub fn uses_graph(acct: &Account) -> bool {
-    matches!(acct.auth, Auth::Oauth2 { provider: Provider::Microsoft, .. }) && acct.cal.as_ref().is_some_and(|d| d.url.is_none() && d.enabled != Some(false))
 }
 
 pub fn is_graph(cal: &Calendar) -> bool {
@@ -603,16 +597,6 @@ fn slot(master: &Value, x: &Value, offset: Option<i64>) -> Option<i64> {
 /// window.
 pub fn series_root(e: &Value, view: &[Value], lo: Timestamp, hi: Timestamp) -> Component {
     project(e, view, lo, hi).0
-}
-
-/// Kept beside the projection in SQLite, never exported in calendar files.
-/// Only the editor or CLI may grant permission to overwrite.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Versions {
-    change_key: String,
-    instances: std::collections::BTreeMap<i64, (String, String)>,
-    #[serde(skip)]
-    pub overwrite: bool,
 }
 
 fn project(e: &Value, view: &[Value], lo: Timestamp, hi: Timestamp) -> (Component, Versions) {

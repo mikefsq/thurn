@@ -1,8 +1,8 @@
 //! Clean up sign-ins owned by Thurn. A single filename can be both a Graph
 //! token for one legacy key and the primary token for another account.
 use crate::oauth::store_key::{self, Key, Inventory};
-use crate::{Paths, config::Config, secrets};
-use anyhow::{Result, ensure};
+use crate::{Paths, config::{Config, edit::{ConfigEdit, validate_text}}, secrets};
+use anyhow::{Context, Result, ensure};
 use std::{collections::HashSet, fs, io::ErrorKind, path::Path};
 
 pub const RETRY: &str =
@@ -212,9 +212,9 @@ fn plan_for<'a>(paths: &Paths, cfg: &Config, removed: impl IntoIterator<Item = &
 
 /// Explicit sign-out keeps the account, its local data and its OAuth registration.
 pub fn sign_out(paths: &Paths, account: &str) -> Result<Option<&'static str>> {
-    let _edit = super::ConfigEdit::lock(&paths.config_file)?;
+    let _edit = ConfigEdit::lock(&paths.config_file)?;
     let text = fs::read_to_string(&paths.config_file)?;
-    let cfg = super::validate_text(&text)?;
+    let cfg = validate_text(&text)?;
     let provider = cfg.account(account)?.oauth_provider();
     ensure!(provider.is_some(), "This account does not use OAuth.");
     clear(paths, account, &text, &cfg, provider, true)
@@ -254,10 +254,23 @@ fn clear(paths: &Paths, account: &str, text: &str, cfg: &Config,
 /// A remote failure is advisory. Only unfinished local cleanup needs a retry.
 pub(crate) fn after_removal(paths: &Paths, account: &str, updated: &str,
     provider: Option<crate::config::Provider>) -> Option<&'static str> {
-    let result = super::validate_text(updated)
+    let result = validate_text(updated)
         .and_then(|cfg| clear(paths, account, updated, &cfg, provider, false));
     result.unwrap_or_else(|_| {
         log::warn!("{RETRY}");
         Some(RETRY)
     })
+}
+
+// Both recovery journals require a durable config before advancing, even
+// if a previous attempt already replaced the file before a crash.
+pub(crate) fn publish_removal(file: &ConfigEdit, paths: &Paths, original: &str, updated: &str) -> Result<()> {
+    let held = if original != updated { Some(store_key::lock(paths)?) } else { None };
+    ensure!(fs::read_to_string(&file.path)? == original, "Settings changed during account removal");
+    if let Some(held) = held {
+        Inventory::profile(paths, store_key::owners(&validate_text(original)?))?.preserve(&held)?;
+        file.write(updated)?;
+    }
+    crate::platform::filesystem::sync_dir(file.path.parent().context("Missing configuration directory")?)?;
+    Ok(())
 }

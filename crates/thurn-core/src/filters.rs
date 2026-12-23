@@ -5,6 +5,7 @@
 mod clamd;
 mod scanner;
 
+pub(crate) use crate::model::checks::Detection;
 use crate::Paths;
 use crate::platform::launch::which;
 use scanner::{MessageVerdict, Scanner, ScannerSession};
@@ -53,6 +54,17 @@ impl Filters {
     }
 
     pub fn can_train(&self) -> bool { self.bogofilter.is_some() }
+
+    /// True if the verdict was saved but the external trainer failed and must retry.
+    pub fn mark_spam_verdict(&self, store: &Store, id: i64, spam: bool) -> Result<bool> {
+        store.record_spam_verdict(id, spam)?;
+        self.train_message(store, id, spam)
+    }
+
+    pub(crate) fn train_message(&self, store: &Store, id: i64, spam: bool) -> Result<bool> {
+        if !self.can_train() { return Ok(false); }
+        store.train_message(id, spam, |file, spam, before| self.train(file, spam, before))
+    }
 
     fn bogo(&self) -> Option<Command> {
         let p = self.bogofilter.as_ref()?;
@@ -110,14 +122,6 @@ impl Filters {
 pub enum AttachmentAccess {
     Allowed,
     ConfirmUnscanned,
-}
-
-/// Index into Message::attachments(), bound to the exact bytes by the scan
-/// digest. Resolve names at display time so decrypted filenames stay out of SQLite.
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Detection {
-    pub index: usize,
-    pub signature: String,
 }
 
 pub fn malware_warning(store: &Store, id: i64, digest: Option<&str>, signature: &str,
@@ -437,7 +441,7 @@ pub fn pass(store: &Store, f: &Filters, limit: usize) -> Result<usize> {
     }
     let since = jiff::Timestamp::now().as_second() - RECENT_DAYS * 86_400;
     for (id, as_spam, _) in store.to_train(since, limit)? {
-        store.train_message(id, as_spam, f)?;
+        f.train_message(store, id, as_spam)?;
     }
     let mut classified = 0;
     for (id, _) in store.unfiltered(since, limit)? {
@@ -451,14 +455,6 @@ pub fn pass(store: &Store, f: &Filters, limit: usize) -> Result<usize> {
     Ok(classified)
 }
 
-pub(crate) fn spam_finding(score: Option<f64>) -> crate::checks::Finding {
-    let mut text = String::from("Bogofilter marked this message as spam.");
-    if let Some(score) = score.filter(|s| s.is_finite()) {
-        text.push_str(&format!(" Score: {score:.2}"));
-    }
-    crate::checks::Finding { bogofilter_spam: true, ..crate::checks::finding(2, text) }
-}
-
 /// Convert stored filter verdicts into findings for the message report.
 pub fn findings(store: &Store, id: i64, mode: ClamMode, msg: Option<&mail_parser::Message>) -> Result<Vec<crate::checks::Finding>> {
     let mut out = vec![];
@@ -469,7 +465,7 @@ pub fn findings(store: &Store, id: i64, mode: ClamMode, msg: Option<&mail_parser
             out.push(crate::checks::finding(3, format!("Virus found: {warning}")));
         }
         if spam.as_deref() == Some("S") {
-            out.push(spam_finding(score));
+            out.push(crate::model::checks::spam_finding(score));
         }
     }
     Ok(out)

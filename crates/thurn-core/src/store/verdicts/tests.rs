@@ -74,7 +74,7 @@ fn spam_queries_skip_history_but_honor_explicit_corrections() -> Result<()> {
 fn train_in_child() -> Result<()> {
     let dir = PathBuf::from(std::env::var_os("THURN_TRAIN_TEST").unwrap());
     let s = Store::open(&Paths { config_file: dir.join("config.toml"), data_dir: dir.clone() })?;
-    assert!(!s.mark_spam_verdict(1, true, &crate::filters::Filters::stub(&dir))?);
+    assert!(!crate::filters::Filters::stub(&dir).mark_spam_verdict(&s, 1, true)?);
     Ok(())
 }
 
@@ -107,7 +107,7 @@ sleep 0.3
     assert_eq!(claims, usize::from(crash));
     if crash {
         assert_eq!(s.to_train(0, 10)?, [(1, true, None)]);
-        assert!(!s.train_message(1, true, &crate::filters::Filters::stub(&dir))?);
+        assert!(!crate::filters::Filters::stub(&dir).train_message(&s, 1, true)?);
         assert_eq!(std::fs::read_to_string(dir.join("stub.calls"))?, "-s\n-s\n");
         assert!(s.to_train(0, 10)?.is_empty());
     }
@@ -145,7 +145,7 @@ sleep 0.35
         for _ in 0..200 {
             if log.exists() {
                 other.db.execute_batch("BEGIN IMMEDIATE; COMMIT")?;
-                other.mark_spam_verdict(id, true, &filters)?;
+                filters.mark_spam_verdict(&other, id, true)?;
                 return other.record_spam_verdict(id, false);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -153,7 +153,7 @@ sleep 0.35
         anyhow::bail!("trainer never started")
     });
     let start = std::time::Instant::now();
-    s.mark_spam_verdict(id, true, &crate::filters::Filters::stub(&dir))?;
+    crate::filters::Filters::stub(&dir).mark_spam_verdict(&s, id, true)?;
     eprintln!("mark_spam_verdict took {:?}",start.elapsed());
     worker.join().unwrap()?;
     assert_eq!(std::fs::read_to_string(dir.join("calls"))?.lines().count(), 1);
@@ -170,13 +170,13 @@ fn training_failure_retains_verdict_and_backs_off() -> Result<()> {
     add(&mut s, f, 1, &msg(1, "spam"), SEEN);
     let id = s.ids_for_uids(f, &[1])?[0];
     let filters = crate::filters::Filters::stub(&dir);
-    assert!(s.mark_spam_verdict(id, true, &filters)?);
+    assert!(filters.mark_spam_verdict(&s, id, true)?);
     assert_eq!(s.filtered(id)?.unwrap().0.as_deref(), Some("S"));
     assert!(s.to_train(0, 10)?.is_empty());
     s.db.execute("UPDATE spam_training SET retry_at=0,claimed=unixepoch()-3601", [])?;
     assert_eq!(s.to_train(0, 10)?, [(id,true,None)]);
     crate::write_script(&dir.join("stub"), "#!/bin/sh\nexit 0\n")?;
-    assert!(!s.train_message(id,true,&filters)?);
+    assert!(!filters.train_message(&s, id, true)?);
     s.record_spam_verdict(id,false)?;
     assert_eq!(s.to_train(0,10)?, [(id,false,Some(true))]);
     std::fs::remove_dir_all(dir)?;
@@ -193,11 +193,11 @@ fn correcting_spam_clears_the_verdict_and_preserves_virus_findings() {
     add(&mut s, folder, 1, &msg(1, "correct me"), SEEN);
     let id = s.ids_for_uids(folder, &[1]).unwrap()[0];
     s.save_filtered(id, Some(("S", 1.0)), Some("fixture")).unwrap();
-    s.mark_spam_verdict(id, false, &filters).unwrap();
-    s.mark_spam_verdict(id, false, &filters).unwrap();
+    filters.mark_spam_verdict(&s, id, false).unwrap();
+    filters.mark_spam_verdict(&s, id, false).unwrap();
     assert_eq!(s.filtered(id).unwrap(), Some((Some("H".into()), None, Some("fixture".into()))));
     assert!(s.search("is:spam", None, 10).unwrap().is_empty());
-    s.mark_spam_verdict(id, true, &filters).unwrap();
+    filters.mark_spam_verdict(&s, id, true).unwrap();
     let junk = s.upsert_folder("a", "Spam", Some("/"), Some("junk"), true).unwrap();
     add(&mut s, junk, 2, &msg(1, "correct me"), SEEN);
     let copy = s.ids_for_uids(junk, &[2]).unwrap()[0];
@@ -209,7 +209,7 @@ fn correcting_spam_clears_the_verdict_and_preserves_virus_findings() {
     } else {
         assert!(pending.iter().any(|&(msg, spam, _)| msg == copy && spam));
     }
-    s.mark_spam_verdict(copy, false, &filters).unwrap();
+    filters.mark_spam_verdict(&s, copy, false).unwrap();
     s.save_filtered(id, Some(("S", 1.0)), None).unwrap();
     assert!(s.search("is:spam", None, 10).unwrap().is_empty());
     let _ = std::fs::remove_dir_all(dir);
@@ -327,7 +327,7 @@ fn check_results_are_stored_and_reused() {
     let old = "2\tThe spam filter thinks this is spam (bogofilter, 0.99)\n1\tYour mail server couldn't confirm this email really came from example.org";
     s.db.execute("UPDATE checks SET findings=? WHERE message=?", params![old, id]).unwrap();
     let mut cached = s.load_checks(id).unwrap().unwrap();
-    assert_eq!(cached.findings[0], crate::filters::spam_finding(Some(0.99)));
+    assert_eq!(cached.findings[0], crate::model::checks::spam_finding(Some(0.99)));
     assert_eq!(cached.findings[1].text, "Your mail server couldn't verify the sender domain example.org");
     cached.findings[0].text = "Changed display text".into();
     s.save_checks(id, &cached).unwrap();

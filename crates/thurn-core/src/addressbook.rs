@@ -2,6 +2,9 @@
 //! contact edits back to the server.
 
 mod import;
+pub use crate::config::endpoints::contact_accounts as accounts;
+pub use crate::model::contact::{Book, Entry};
+pub use crate::store::address_books::{books, entries};
 pub use import::{CardImport, ImportOptions};
 
 use crate::config::{Account, Auth};
@@ -11,30 +14,6 @@ use crate::Paths;
 use anyhow::Result;
 use thurn_dav::vcard::Card;
 use thurn_dav::Kind;
-
-#[derive(Clone, Debug)]
-pub struct Book {
-    pub id: i64,
-    pub account: String,
-    pub url: String,
-    pub name: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub id: i64,
-    pub book: i64,
-    pub url: String,
-    pub etag: String,
-    pub card: Card,
-}
-
-pub fn books(store: &Store, cfg: &crate::config::Config) -> Result<Vec<Book>> {
-    let enabled = accounts(cfg);
-    let mut books: Vec<_> = store.books()?.into_iter().filter(|b| b.account == LOCAL_PIM || enabled.iter().any(|a| a.name == b.account)).map(|b| Book { id: b.id, account: b.account, url: b.url, name: b.name }).collect();
-    books.sort_by_key(|b| b.account == LOCAL_PIM);
-    Ok(books)
-}
 
 /// Preserve photos, groups and provider-specific properties the editor doesn't expose.
 pub fn export_vcards(store: &Store, book: &Book) -> Result<(String, usize)> {
@@ -48,27 +27,6 @@ pub fn export_vcards(store: &Store, book: &Book) -> Result<(String, usize)> {
         output.push_str("\r\n");
     }
     Ok((output, cards.len()))
-}
-
-pub fn entries(store: &Store, books: &[Book]) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    for book in books {
-        entries.extend(store.cards(Some(book.id))?.into_iter().filter_map(|r| Some(Entry {
-            id: r.id, book: r.collection, url: r.url, etag: r.etag, card: thurn_dav::vcard::parse(&r.data)?,
-        })));
-    }
-    Ok(entries)
-}
-
-/// Include enabled mail-account address books and standalone CardDAV accounts.
-pub fn accounts(cfg: &crate::config::Config) -> Vec<Account> {
-    let mut v: Vec<Account> = cfg.accounts.iter().filter(|a| a.dav.as_ref().is_some_and(|d| d.enabled != Some(false))).cloned().collect();
-    for d in cfg.dav.iter().filter(|d| d.kind == crate::config::DavKind::Carddav && d.enabled != Some(false)) {
-        if let Ok(a) = cfg.pim_account(&d.name) {
-            v.push(a);
-        }
-    }
-    v
 }
 
 /// Microsoft 365 contacts go through Graph (unless a CardDAV server is set).
@@ -118,7 +76,7 @@ fn graph_book(store: &Store, account: &str, url: &str, name: Option<&str>) -> Re
 }
 
 pub use crate::dav_client::{client, client_for};
-#[cfg(test)] use crate::dav_client::{google_dav, identical_dav_scopes, select_password};
+#[cfg(test)] use crate::dav_client::{identical_dav_scopes, select_password};
 
 /// Synchronize one account. Large collections can continue on a later pass.
 pub async fn sync(acct: &Account, paths: &Paths) -> Result<crate::SyncOutcome> {
@@ -242,11 +200,11 @@ mod tests {
 
     #[test]
     fn google_dav_hosts() {
-        use super::google_dav;
-        assert!(google_dav("https://apidata.googleusercontent.com/caldav/v2/me@gmail.com/user"));
-        assert!(google_dav("https://www.googleapis.com/carddav/v1/principals/me@gmail.com/"));
-        assert!(!google_dav("https://caldav.fastmail.com/"));
-        assert!(!google_dav("https://notgoogle.com.example/"));
+        use crate::config::endpoints::google_host;
+        assert!(google_host("https://apidata.googleusercontent.com/caldav/v2/me@gmail.com/user"));
+        assert!(google_host("https://www.googleapis.com/carddav/v1/principals/me@gmail.com/"));
+        assert!(!google_host("https://caldav.fastmail.com/"));
+        assert!(!google_host("https://notgoogle.com.example/"));
     }
 
     #[test]

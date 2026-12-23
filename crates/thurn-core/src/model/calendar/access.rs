@@ -58,7 +58,7 @@ pub struct Details {
 }
 
 impl Details {
-    pub(super) fn dav(col: &thurn_dav::Collection) -> Self {
+    pub(crate) fn dav(col: &thurn_dav::Collection) -> Self {
         let d = &col.discovery;
         let failed = d.privileges.status.is_some_and(|s| s != 404);
         let allow = |p| if d.proxy_readonly { Some(false) } else { d.privileges.allows(p) };
@@ -142,7 +142,7 @@ impl Details {
 }
 
 impl Calendar {
-    pub(super) fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.sync_enabled
             && self.details.subscribed != Some(false)
             && match self.details.service {
@@ -153,7 +153,7 @@ impl Calendar {
 
     // DAV servers without ACL support still enforce normal writes themselves.
     // A denied privilege lookup is never treated as missing ACL support.
-    pub(super) fn allowed(&self, permission: Option<bool>) -> bool {
+    pub(crate) fn allowed(&self, permission: Option<bool>) -> bool {
         if self.is_subscription() || !self.active() {
             return false;
         }
@@ -198,7 +198,7 @@ impl Calendar {
     pub fn remote_label(&self) -> Option<&str> {
         self.details.account_label.as_deref().filter(|_| self.details.primary == Some(false))
     }
-    pub(super) fn require_add(&self, task: bool) -> Result<()> {
+    pub(crate) fn require_add(&self, task: bool) -> Result<()> {
         anyhow::ensure!(self.can_add(), "{} is read only for new items", self.name);
         anyhow::ensure!(
             if task { self.has_tasks() } else { self.has_events() },

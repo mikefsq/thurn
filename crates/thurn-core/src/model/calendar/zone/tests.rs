@@ -1,4 +1,6 @@
-use crate::calendar::{*, tests::*};
+use crate::calendar::*;
+use jiff::{Timestamp, civil::date};
+use thurn_dav::ical::Component;
 
 #[test]
 fn outlook_zones() {
@@ -12,7 +14,7 @@ fn outlook_zones() {
     let z = Component::param(ev.get("DTSTART").unwrap(), "TZID").unwrap().to_string();
     assert!(z.starts_with("America/"), "an Eastern-rules zone: {z}");
     let o = vec![Object { task_key: None, graph: Default::default(), id: 1, calendar: 1, url: "u".into(), etag: "e".into(), ical: root }];
-    let occ = occurrences(&o, day(2026, 12, 10), day(2026, 12, 11));
+    let occ = occurrences(&o, midnight(Tz::UTC, date(2026, 12, 10)), midnight(Tz::UTC, date(2026, 12, 11)));
     assert_eq!(occ[0].start.strftime("%H:%M").to_string(), "19:00", "14:00 Eastern is 19:00 UTC");
     let ist = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:My Zone\r\nBEGIN:STANDARD\r\nDTSTART:16010101T000000\r\nTZOFFSETFROM:+0530\r\nTZOFFSETTO:+0530\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
     let r = parse_ical(ist).unwrap();

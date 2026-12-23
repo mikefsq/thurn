@@ -95,7 +95,7 @@ fn login_error(error: async_imap::error::Error) -> anyhow::Error {
             "invalid password", "invalid login", "authenticate failed", "authorizationfailed"]
             .iter().any(|s| detail.contains(s))
         {
-            return anyhow::Error::new(error).context(crate::sync::retry::SignInRequired("IMAP rejected the sign-in".into()));
+            return anyhow::Error::new(error).context(crate::oauth::SignInRequired("IMAP rejected the sign-in".into()));
         }
     }
     anyhow::Error::new(error).context("IMAP login failed")

@@ -1,9 +1,11 @@
 //! Explicit database and credential maintenance. Never initialize a profile, relocate mail,
 //! resume a file operation or run schema migrations from these commands.
+use crate::config::edit;
+use crate::oauth::credentials;
 use super::{SCHEMA_VERSION, Store, verify::profile_lock};
 use crate::{
-    Paths, accounts,
-    calendar::SUBSCRIPTIONS,
+    Paths,
+    model::calendar::SUBSCRIPTIONS,
     config::{Config, LOCAL_PIM},
 };
 use anyhow::{Context, Result, ensure};
@@ -30,7 +32,7 @@ pub struct Orphan {
 pub struct Report {
     pub space: Space,
     pub orphans: Vec<Orphan>,
-    pub credentials: accounts::credentials::Cleanup,
+    pub credentials: credentials::Cleanup,
 }
 
 pub(super) fn open(paths: &Paths, flags: OpenFlags) -> Result<Store> {
@@ -155,15 +157,15 @@ pub fn check(paths: &Paths) -> Result<Report> {
         violations == 0,
         "SQLite found {violations} foreign key violations"
     );
-    let cfg = accounts::validate_text(&config_text(paths)?)?;
+    let cfg = edit::validate_text(&config_text(paths)?)?;
     let mut preview = report(&tx, &cfg)?;
     drop(tx);
     preview.credentials = credentials(paths, &cfg, &preview);
     Ok(preview)
 }
 
-fn credentials(paths: &Paths, cfg: &Config, report: &Report) -> accounts::credentials::Cleanup {
-    accounts::credentials::plan(
+fn credentials(paths: &Paths, cfg: &Config, report: &Report) -> credentials::Cleanup {
+    credentials::plan(
         paths,
         cfg,
         report.orphans.iter().map(|o| o.account.as_str()),
@@ -179,7 +181,7 @@ pub fn clean(
 ) -> Result<(usize, usize)> {
     let _lock = exclusive(paths)?;
     let text = config_text(paths)?;
-    let cfg = accounts::validate_text(&text)?;
+    let cfg = edit::validate_text(&text)?;
     let store = open(paths, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let version = || {
         store

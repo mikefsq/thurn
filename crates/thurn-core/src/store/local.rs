@@ -3,7 +3,7 @@ use super::{Store, parse_header, sha_hex};
 use crate::platform::filesystem::rename_new;
 use crate::{
     Paths,
-    actions::Target,
+    model::mail::{FolderOp, Target},
     config::LocalMailbox,
     maildir::{self, Entry},
 };
@@ -398,7 +398,7 @@ impl Store {
             "cur"
         };
         let mut entry = Entry::parse(sub, filename);
-        entry.base = format!("{}.thurn", crate::compose::random_hex(16)?);
+        entry.base = format!("{}.thurn", crate::ids::random_hex(16)?);
         let next = entry.rel();
         rename_new(&dir.join(rel), &destdir.join(&next))?;
         self.db.execute(
@@ -413,9 +413,9 @@ impl Store {
     pub(crate) fn local_folder_action(
         &self,
         local: &LocalMailbox,
-        op: &crate::actions::FolderOp,
+        op: &FolderOp,
     ) -> Result<()> {
-        use crate::actions::FolderOp;
+        use FolderOp;
         use std::path::Component;
         let dirs = folders(&local.path)?;
         let get = |name: &str| dirs.get(name).context("Local folder is missing");

@@ -343,7 +343,7 @@ impl Gui {
         if is_draft && matches!(mode, "edit" | "scheduled" | "send-again") {
             let g = self.clone();
             let edit = move |reviewed| {
-                match g.store.open_draft(&g.cfg(), &g.paths, &account, row.id, &raw, reviewed) {
+                match thurn_core::send::outbox::open_draft(&g.store, &g.cfg(), &g.paths, &account, row.id, &raw, reviewed) {
                     Ok(draft) => {
                         let editor = compose::Compose::open(&g, draft, None, None);
                         if row.draft_schedule.is_some() {

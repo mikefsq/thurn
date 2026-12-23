@@ -1,6 +1,6 @@
 //! Local links between originals and sent copies. Neither side depends on a folder UID.
 use super::{Row, Store};
-use crate::compose::{MessageOrigin, SentAction};
+use crate::model::mail::{MessageOrigin, SentAction};
 use anyhow::Result;
 use mail_parser::MessageParser;
 use rusqlite::{Connection, OptionalExtension, params};

@@ -1,8 +1,7 @@
 //! Durable, incrementally maintained history; queries return only their results.
 use super::*;
-use crate::compose::{Addr, parse_addrs};
-use crate::config::Config;
-use crate::contacts::{Contact, Directory};
+use crate::config::{Config, endpoints::contact_accounts};
+use crate::model::{checks::{History, site as site_of, skeleton}, contact::Contact, mail::{Addr, parse_addrs}};
 use std::collections::BTreeSet;
 
 pub(super) const SCHEMA: &str = include_str!("contact_index.sql");
@@ -106,7 +105,7 @@ impl Store {
             .iter()
             .flat_map(|a| a.identities.iter().map(|i| i.address.as_str()))
             .collect();
-        let books: Vec<_> = crate::addressbook::accounts(cfg)
+        let books: Vec<_> = contact_accounts(cfg)
             .into_iter()
             .map(|a| a.name.clone())
             .collect();
@@ -176,7 +175,7 @@ impl Store {
         }
         if directory {
             tx.execute_batch("INSERT OR IGNORE INTO contact_dirty SELECT key FROM contact_directory; DELETE FROM contact_directory;")?;
-            let data = Directory::read(self, cfg)?;
+            let data = address_books::directory(self, cfg)?;
             for a in data.people {
                 let key = a.email.trim().to_ascii_lowercase();
                 tx.execute("INSERT INTO contact_directory(key,name,email) VALUES(?1,?2,?3)
@@ -309,7 +308,7 @@ impl Store {
         let site = c
             .email
             .rsplit_once('@')
-            .map(|(_, d)| crate::checks::site(d))
+            .map(|(_, d)| site_of(d))
             .unwrap_or_default();
         self.db.execute("INSERT INTO contact_people(key,name,name_key,email,email_key,sent,received,last,last_sent,in_book,members,is_self,site,score_base)
             VALUES(?1,?2,?3,?4,?14,?5,?6,?7,?8,?9,?10,?11,?12,?13)
@@ -350,7 +349,7 @@ impl Store {
             let label = site.split('.').next().unwrap_or("");
             if self.db.execute(
                 "INSERT OR IGNORE INTO contact_sites VALUES(?1,?2)",
-                params![site, crate::checks::skeleton(label)],
+                params![site, skeleton(label)],
             )? == 0
             {
                 continue;
@@ -374,13 +373,13 @@ impl Store {
         name: Option<&str>,
         from: &str,
         reply: Option<&str>,
-    ) -> Result<crate::checks::History> {
+    ) -> Result<History> {
         // Several small lookups must see the same published generation.
         let _snapshot = if self.db.is_autocommit() { Some(self.db.unchecked_transaction()?) } else { None };
-        let mut h = crate::checks::History::default();
+        let mut h = History::default();
         let from = from.to_ascii_lowercase();
         let domain = idna::domain_to_unicode(from.rsplit_once('@').map_or("", |(_, d)| d)).0;
-        let site = crate::checks::site(&domain);
+        let site = site_of(&domain);
         for address in std::iter::once(from.clone()).chain(reply.map(str::to_ascii_lowercase)) {
             let known:bool=self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM contact_people WHERE key=?1 AND is_self=0 AND (sent>0 OR in_book=1))")?
                 .query_row([&address],|r|r.get(0))?;
@@ -428,7 +427,7 @@ impl Store {
         let mut sk = self
             .db
             .prepare_cached("SELECT site FROM contact_sites WHERE skeleton=?1")?;
-        for s in sk.query_map([crate::checks::skeleton(label)], |r| r.get::<_, String>(0))? {
+        for s in sk.query_map([skeleton(label)], |r| r.get::<_, String>(0))? {
             h.sites.insert(s?);
         }
         let mut parts = self

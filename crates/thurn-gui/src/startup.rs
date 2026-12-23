@@ -85,7 +85,7 @@ pub(super) fn finish_archive(requested: bool) -> anyhow::Result<Option<anyhow::R
     let paths = Paths::discover()?;
     if requested {
         let result = verify::Request::read(std::io::stdin().lock())
-            .and_then(|request| verify::convert(&paths, &request));
+            .and_then(|request| thurn_core::accounts::convert_archive(&paths, &request));
         if result.is_ok() {
             return Ok(Some(result));
         }

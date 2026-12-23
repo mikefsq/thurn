@@ -2,30 +2,16 @@
 //! user's GnuPG keyrings and agent. Message processing runs offline without keyserver, WKD, CRL,
 //! or OCSP lookups. Decrypted content stays out of disk storage and the search index.
 
+pub use crate::model::checks::Tone;
+pub use crate::config::protection::{DEFAULT_KEYSERVER, EncryptPolicy, Protocol, Security};
 use anyhow::{Context as _, Result, anyhow};
 use gpgme::{Context, Protocol as GProto, SignatureSummary, Validity};
 use mail_parser::{MessageParser, MimeHeaders};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Protocol {
-    #[default]
-    Pgp,
-    Smime,
-}
-
-impl Protocol {
-    fn gpgme(self) -> GProto {
-        match self {
-            Protocol::Pgp => GProto::OpenPgp,
-            Protocol::Smime => GProto::Cms,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Protocol::Pgp => "OpenPGP",
-            Protocol::Smime => "S/MIME",
-        }
+fn gpgme(p: Protocol) -> GProto {
+    match p {
+        Protocol::Pgp => GProto::OpenPgp,
+        Protocol::Smime => GProto::Cms,
     }
 }
 
@@ -108,13 +94,6 @@ impl Report {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Tone {
-    Good,
-    Warn,
-    Bad,
-}
-
 fn short(fpr: &str) -> String {
     let f = fpr.replace(' ', "");
     if f.len() > 16 { f[f.len() - 16..].to_string() } else { f }
@@ -127,7 +106,7 @@ pub struct Opened {
 }
 
 pub(crate) fn context(p: Protocol) -> Result<Context> {
-    let mut ctx = Context::from_protocol(p.gpgme()).context("GnuPG (gpgme) not available")?;
+    let mut ctx = Context::from_protocol(gpgme(p)).context("GnuPG (gpgme) not available")?;
     ctx.set_offline(true);  // Keep verification offline, including certificate revocation checks.
     Ok(ctx)
 }
@@ -502,86 +481,13 @@ fn unwrap(outer: &[u8], entity: &[u8], report: &mut Report, depth: u8) -> Option
     }
 }
 
-/// When an identity encrypts new messages.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum EncryptPolicy {
-    #[default]
-    Never,
-    Always,
-    /// Whenever every recipient has a key in your keyring.
-    WhenPossible,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Security {
-    pub sign: bool,
-    pub encrypt: bool,
-    /// Encrypt if every recipient has a key (`encrypt` follows, see `resolve`).
-    pub auto: bool,
-    pub protocol: Protocol,
-    /// Key to sign with and encrypt to self (fingerprint, key id or address).
-    /// None: the key for the From address.
-    pub key: Option<String>,
-}
-
-impl Security {
-    /// For the editor's `Security:` line: "none", "sign pgp", "sign encrypt smime"…
-    pub fn header(&self) -> String {
-        if !self.sign && !self.encrypt && !self.auto {
-            return "none".into();
-        }
-        let mut w = vec![];
-        if self.sign {
-            w.push("sign");
-        }
-        if self.auto {
-            w.push("auto");
-        } else if self.encrypt {
-            w.push("encrypt");
-        }
-        w.push(if self.protocol == Protocol::Smime { "smime" } else { "pgp" });
-        w.join(" ")
-    }
-
-    /// Read the editor's `Security:` line. Returns the protocol if one was named.
-    pub fn parse(&mut self, v: &str) -> Result<Option<Protocol>> {
-        let (mut sign, mut encrypt, mut auto, mut proto) = (false, false, false, None);
-        for w in v.split([' ', ',', '+']).filter(|w| !w.is_empty()) {
-            match w.to_ascii_lowercase().as_str() {
-                "none" | "off" | "plain" => {}
-                "sign" | "signed" => sign = true,
-                "encrypt" | "encrypted" => encrypt = true,
-                "auto" | "when-possible" => auto = true,
-                "pgp" | "openpgp" | "gpg" => proto = Some(Protocol::Pgp),
-                "smime" | "s/mime" => proto = Some(Protocol::Smime),
-                other => anyhow::bail!("Security: unknown word {other:?} (use: none, sign, encrypt, auto, pgp, smime)"),
-            }
-        }
-        (self.sign, self.encrypt, self.auto) = (sign, encrypt, auto && !encrypt);
-        if let Some(p) = proto {
-            self.protocol = p;
-        }
-        Ok(proto)
-    }
-
-    /// "auto": encrypt exactly when every recipient has a usable key.
-    pub fn resolve(&mut self, recipients: &[String]) {
-        if self.auto {
-            self.encrypt = !recipients.is_empty() && missing_keys(self.protocol, recipients).is_ok_and(|m| m.is_empty());
-        }
-    }
-
-    /// The send prompt's toggle: none → sign → sign + encrypt → none.
-    pub fn cycle(&mut self) {
-        (self.sign, self.encrypt) = match (self.sign, self.encrypt) {
-            (false, _) => (true, false),
-            (true, false) => (true, true),
-            (true, true) => (false, false),
-        };
-        self.auto = false;
+/// "auto": encrypt exactly when every recipient has a usable key.
+pub fn resolve(s: &mut Security, recipients: &[String]) {
+    if s.auto {
+        s.encrypt = !recipients.is_empty() && missing_keys(s.protocol, recipients).is_ok_and(|m| m.is_empty());
     }
 }
+
 
 impl Report {
     /// OpenPGP keys that signed this but aren't in the keyring (to look up).
@@ -603,8 +509,6 @@ pub fn missing_keys(p: Protocol, recipients: &[String]) -> Result<Vec<String>> {
 fn find_recipient(ctx: &mut Context, r: &str) -> Option<gpgme::Key> {
     ctx.find_keys([r]).ok().and_then(|mut it| it.find_map(|k| k.ok().filter(|k| usable(k) && k.can_encrypt() && has_address(k, r))))
 }
-
-pub const DEFAULT_KEYSERVER: &str = "hkps://keys.openpgp.org";
 
 /// The gpg command that looks up one address, fingerprint or key ID. Addresses come from
 /// messages: a valid address can start with `--` and contain `=` and `/`, so it must never be

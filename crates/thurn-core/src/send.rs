@@ -1,5 +1,6 @@
 //! Submit outgoing messages through SMTP, JMAP or Microsoft Graph and handle sent copies and reply flags.
 
+pub mod outbox;
 mod recovery;
 pub use recovery::{EditorCopy, unconfirmed_id};
 
@@ -273,7 +274,7 @@ pub fn postpone(store: &Store, draft: &Draft) -> Result<Option<std::path::PathBu
     let built = draft.build_unchecked()?;
     crate::sharing::preserve(draft, &built.sent_copy)?;
     let result = if draft.send_at.is_some() {
-        store.save_scheduled(draft, &built)
+        outbox::save_scheduled(store, draft, &built)
     } else {
         store.deliver_local(&draft.account, "drafts", &built.sent_copy, store::DRAFT | store::SEEN)
     };
@@ -304,7 +305,7 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
                 let kept = match postpone(store, &recovery) {
                     Ok(Some(path)) => {
                         if let Ok(raw) = std::fs::read(&path) {
-                            let source = crate::store::outbox::saved_source(&recovery.account, &raw);
+                            let source = outbox::saved_source(&recovery.account, &raw);
                             let earlier = RECOVERY.lock().unwrap().insert(key.clone(), (source, path));
                             if let Some(earlier) = earlier {
                                 discard_recovery(acct, paths, store, earlier).await;
@@ -348,10 +349,10 @@ pub async fn finish(acct: &Account, paths: &Paths, store: &mut Store, mut draft:
     if let Some(source) = &draft.replaces {
         let cleanup = async {
             if source.account == acct.name {
-                crate::store::outbox::remove_draft(store, acct, paths, source).await
+                outbox::remove_draft(store, acct, paths, source).await
             } else {
                 let cfg = crate::config::Config::load(&paths.config_file)?;
-                crate::store::outbox::remove_draft(store, cfg.account(&source.account)?, paths, source).await
+                outbox::remove_draft(store, cfg.account(&source.account)?, paths, source).await
             }
         }.await;
         if let Err(e) = cleanup { message.push_str(&format!(" Previous draft cleanup failed: {e:#}")); }
@@ -391,7 +392,7 @@ fn recovery_key(d: &Draft) -> String {
 /// or the local file if the sync hasn't picked it up yet.
 async fn discard_recovery(acct: &Account, paths: &Paths, store: &mut Store, (source, path): (DraftSource, PathBuf)) {
     let result = async {
-        if !crate::store::outbox::remove_draft(store, acct, paths, &source).await? && path.is_file() {
+        if !outbox::remove_draft(store, acct, paths, &source).await? && path.is_file() {
             std::fs::remove_file(&path)?;
             crate::sharing::forget(paths, &source);
         }

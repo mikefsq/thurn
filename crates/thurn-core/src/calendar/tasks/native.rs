@@ -497,7 +497,7 @@ pub(super) async fn write(
     Ok(key)
 }
 
-pub(super) fn same_fields(s: Service, base: &Component, draft: &Component) -> bool {
+pub(crate) fn same_fields(s: Service, base: &Component, draft: &Component) -> bool {
     fields::patch(s, Some(base), draft).is_ok_and(|v| v == json!({}))
 }
 

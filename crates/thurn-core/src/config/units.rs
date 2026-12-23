@@ -118,3 +118,8 @@ pub(crate) fn number_unit(s: &str) -> Result<(u64, &str)> {
     let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     Ok((n.parse().with_context(|| format!("Invalid quantity {s:?}"))?, unit.trim_start()))
 }
+
+/// Setup accepts a single mailbox, without display names or address lists.
+pub fn valid_mailbox(address: &str) -> bool {
+    address.parse::<lettre::Address>().is_ok()
+}

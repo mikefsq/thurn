@@ -2,6 +2,7 @@
 //! devices. Record outgoing messages, delivery failures, applied changes, and
 //! dismissals. Sending a calendar reply requires user action.
 
+pub use crate::model::invite::{Record, method_name};
 use crate::Paths;
 use crate::calendar::{self, Object};
 use crate::config::Config;
@@ -9,38 +10,6 @@ use crate::invite::{self, Elsewhere, Invite, Person};
 use crate::store::Store;
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Record {
-    pub at: i64,
-    /// Incoming records describe received mail. Outgoing records include send decisions.
-    pub direction: String,
-    /// Delivery or processing outcome shown in Calendar Activity.
-    pub outcome: String,
-    /// REPLY, REQUEST, CANCEL, COUNTER, DECLINECOUNTER, …
-    pub method: String,
-    pub account: String,
-    pub uid: String,
-    pub instance: i64,
-    pub summary: String,
-    /// Recipient for outgoing mail or sender for incoming mail.
-    pub people: String,
-    /// One display line per change.
-    pub detail: String,
-    pub message_id: String,
-    /// Queue filename for incoming activity.
-    pub file: String,
-}
-
-impl Record {
-    pub fn new(direction: &str, outcome: &str, method: &str) -> Self {
-        Record { at: Timestamp::now().as_second(), direction: direction.into(), outcome: outcome.into(), method: method.into(), ..Default::default() }
-    }
-    /// Activity label, independent of the outcome and details.
-    pub fn what(&self) -> &str {
-        method_name(&self.method)
-    }
-}
 
 /// A logging failure must not interrupt the calendar action.
 pub fn record(paths: &Paths, r: Record) {
@@ -51,20 +20,6 @@ pub fn record(paths: &Paths, r: Record) {
 
 pub fn history(paths: &Paths, limit: usize) -> Result<Vec<Record>> {
     Store::open(paths)?.calendar_log(limit)
-}
-
-pub fn method_name(method: &str) -> &str {
-    match method {
-        "REQUEST" => "Invitation",
-        "REPLY" => "Answer",
-        "CANCEL" => "Cancellation",
-        "COUNTER" => "New time proposed",
-        "DECLINECOUNTER" => "Proposal declined",
-        "ADD" => "Added times",
-        "REFRESH" => "Asked for the latest",
-        "PUBLISH" => "Published event",
-        other => other,
-    }
 }
 
 /// Incoming calendar mail awaiting review.

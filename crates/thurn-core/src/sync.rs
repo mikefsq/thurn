@@ -30,6 +30,7 @@ mod macos;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod trim;
 pub mod network;
+pub mod search;
 use network::Network;
 
 use crate::config::{Account, Config, LocalDelete, Window};
@@ -208,7 +209,10 @@ impl Engine {
         };
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let activity = (!once).then(|| trim::Activity::new(rt.handle()));
-        let incoming = cfg.filters.scan_incoming().then(|| store::Incoming::start(store, paths, once, ev.clone()));
+        let incoming = cfg.filters.scan_incoming().then(|| {
+            let (paths, events) = (paths.clone(), ev.clone());
+            store::Incoming::start(store, once, move |rx, stop| crate::filters::scan_incoming(&paths, rx, stop, events))
+        });
         for acct in cfg.mail_accounts() {
             if let Err(e) = store.check_graph_cache(acct) {
                 let _ = ev.send(Event::Error(format!("{e:#}")));

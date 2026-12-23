@@ -7,8 +7,8 @@ pub(crate) use archive::archive_collections;
 use super::{Store, digest};
 use crate::{
     Paths,
-    addressbook::{Book, Entry},
-    calendar::{Calendar, Object},
+    model::contact::{Book, Entry},
+    model::calendar::{Calendar, Object},
     config::LOCAL_PIM,
 };
 use anyhow::{Result, ensure};
@@ -300,7 +300,7 @@ pub(crate) fn split_series(
 // Keep exceptions with their series. Reimporting a UID updates the local copy,
 // matching the existing calendar import behaviour.
 pub(crate) fn import_calendar(
-    paths: &Paths, cal: &Calendar, root: Component, expected: Option<&crate::calendar::ImportVersions>,
+    paths: &Paths, cal: &Calendar, root: Component, expected: Option<&crate::model::calendar::ImportVersions>,
 ) -> Result<usize> {
     let mut items = std::collections::BTreeMap::new();
     let zones: Vec<_> = root.children_named("VTIMEZONE").cloned().collect();
@@ -324,8 +324,8 @@ pub(crate) fn import_calendar(
     write(paths, |s| {
         for (uid, item) in &items {
             let url = format!("{}/{}.ics", cal.url, digest(uid.as_bytes()));
-            let existing = s.calendar_matches(cal.id, &crate::calendar::Lookup::Url(&url))?;
-            crate::calendar::check_import(expected, uid, existing.first())?;
+            let existing = s.calendar_matches(cal.id, &crate::model::calendar::Lookup::Url(&url))?;
+            crate::model::calendar::check_import(expected, uid, existing.first())?;
             put(s, cal, existing.first(), item)?;
         }
         Ok(items.len())

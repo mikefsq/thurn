@@ -233,7 +233,7 @@ fn install_snapshot(snapshot: PreparedImport, paths: &Paths, force: bool) -> Res
         let owners = store_key::owners(&previous).chain(store_key::owners(&cfg)).collect::<std::collections::BTreeSet<_>>();
         Inventory::profile(paths, owners)?.preserve(&held)?;
     }
-    let mut tokens = crate::platform::secret_file::Tokens::default();
+    let mut tokens = crate::oauth::secret_file::Tokens::default();
     for (key, value) in grants {
         tokens.stage(paths, key, value)?;
     }

@@ -51,7 +51,7 @@ impl Account {
             // The Graph fallback test uses an unauthenticated SMTP refusal stub.
             // Plain SMTP never sends credentials (see smtp_login).
             if provider == Provider::Microsoft && self.receives_graph() && s.security == Security::Plain
-                && s.host == "127.0.0.1" && crate::graph::client::fixture_token()?.is_some() {
+                && s.host == "127.0.0.1" && graph_endpoint::fixture_token()?.is_some() {
                 return Ok(());
             }
             check(&s.host, s.security, smtp)?;

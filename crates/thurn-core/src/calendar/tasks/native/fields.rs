@@ -254,7 +254,7 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
         && let Some(p) = t.get("X-THURN-PREVIOUS-V1")
     {
         data["previous"] = json!(p.text().strip_prefix("id:").context("Invalid sibling")?);
-        data["parent"] = json!(outline::parent(t));
+        data["parent"] = json!(task_parent(t));
     }
     let parent_changed = old
         .into_iter()
@@ -265,10 +265,10 @@ pub(super) fn patch(s: Service, old: Option<&Component>, new: &Component) -> Res
             outline::invalid_parent(t, true).is_none(),
             "Resolve the missing parent before reordering"
         );
-        data["tree"] = json!({"parent":outline::parent(t),"order":t.get("X-APPLE-SORT-ORDER").map(Prop::text),
+        data["tree"] = json!({"parent":task_parent(t),"order":t.get("X-APPLE-SORT-ORDER").map(Prop::text),
             "key":t.text("X-THURN-GRAPH-KEY"),"uid":t.text("UID")});
     } else if parent_changed {
-        data["parent"] = json!(outline::parent(t));
+        data["parent"] = json!(task_parent(t));
     }
     if changed("PRIORITY") {
         data["priority"] = json!(t.text("PRIORITY").parse::<u8>()?);
