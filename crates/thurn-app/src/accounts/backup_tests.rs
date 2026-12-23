@@ -100,7 +100,7 @@ fn export_import_roundtrip() {
     let s = Spec { name: "a".into(), email: "a@x.example".into(), imap_host: "h".into(), password: Some(secret.into()), ..Default::default() };
     let key = add(&p.config_file, &s).unwrap().accounts[0].name.clone();
     write_private(&p.tokens().join(format!("{key}.json")), crate::oauth::encode_token(TEST_TOKEN.as_bytes()).unwrap().as_ref()).unwrap();
-    let file = p.data_dir.join("bundle.age");
+    let file = p.data_dir.join("bundle.backup");
     assert_eq!(export(&p, &file, "correct horse").unwrap(), 2);
     assert!(!std::fs::read(&file).unwrap().windows(secret.len()).any(|w| w == secret.as_bytes()), "encrypted");
 
@@ -142,7 +142,7 @@ fn storage_backup_rebinds_only_opted_in_keys_and_preserves_rules() -> Result<()>
     Accounts::save(&source, s.clone(), secret)?;
     let rule = Rule { storage: s.id.clone(), mode: Mode::Ask, days: 3, threshold_mb: 12, allow_switch: true };
     Accounts::set_rule(&source, &mail, rule.clone())?;
-    let file = source.data_dir.join("bundle.age");
+    let file = source.data_dir.join("bundle.backup");
     assert_eq!(export(&source, &file, "example")?, 0);
     let snapshot = prepare_import(&file, "example")?;
     assert_eq!(snapshot.account_count(), 2);

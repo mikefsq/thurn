@@ -77,7 +77,7 @@ try:
     check(" messages, " in out and "local     0 messages" not in out, "list shows local message counts")
 
     print("3. export / import")
-    bundle = os.path.join(home, "thurn-export.age")
+    bundle = os.path.join(home, "thurn-export.backup")
     for short in ("short", "é" * 7):
         code, out = run(home, "export", bundle, THURN_PASSPHRASE=short)
         check(code != 0 and "at least 8" in out and not os.path.exists(bundle), "reject short passphrases before export")

@@ -294,7 +294,7 @@ fn restore_renamed_maildir_on_a_fresh_profile() -> Result<()> {
     s.store_body(f, 1, RAW)?;
     let old = paths.mail().join("test");
     let source = Store::rename_maildir(&paths, "test", &old, "Work mail")?;
-    let backup = tmp.path().join("settings.age");
+    let backup = tmp.path().join("settings.backup");
     accounts::export(&paths, &backup, "fixture")?;
     let fresh = Paths {
         config_file: tmp.path().join("fresh/config.toml"),
@@ -335,7 +335,7 @@ fn restore_named_maildir_checks_ownership_and_custom_parent() -> Result<()> {
         &format!("name='test'\nmaildir_name='Work mail'\nmail_dir='{}'", parent.display()),
     );
     fs::write(&paths.config_file, config)?;
-    let backup = tmp.path().join("settings.age");
+    let backup = tmp.path().join("settings.backup");
     accounts::export(&paths, &backup, "fixture")?;
     let fresh = Paths {
         config_file: tmp.path().join("fresh/config.toml"),
@@ -686,7 +686,7 @@ fn final_sync_from_radicale_before_conversion() -> Result<()> {
 fn old_settings_cannot_reclaim_a_converted_archive() -> Result<()> {
     let (_tmp, paths, s, f) = fixture(false)?;
     let before = fs::read(&paths.config_file)?;
-    let backup = paths.data_dir.join("before.age");
+    let backup = paths.data_dir.join("before.backup");
     accounts::export(&paths, &backup, "fixture")?;
     s.store_body(f, 1, RAW)?;
     let dir = s.dir(f)?;

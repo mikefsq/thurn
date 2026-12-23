@@ -12,6 +12,7 @@ mod backend;
 mod mock;
 
 mod vault;
+pub use vault::{open_backup, seal_backup};
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_vault(paths: &crate::Paths, create: bool) -> Result<Option<String>> {

@@ -13,7 +13,6 @@ description = "Accounts, mailbox, compose and calendar state for thurn, without 
 test-support = ["thurn-pim/test-support"]
 
 [dependencies]
-age = "0.13.0"
 anyhow.workspace = true
 async-channel = "2.3"
 jiff.workspace = true

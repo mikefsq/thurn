@@ -8,7 +8,7 @@ use thurn_app::{accounts, runtime::spawn};
 pub fn export(gui: &Rc<Gui>) {
     let g = gui.clone();
     spawn(async move {
-        let Some(path) = g.save_file(g.main_frame().as_ref(), "Export Accounts", "thurn-accounts.age", &[]).await else { return };
+        let Some(path) = g.save_file(g.main_frame().as_ref(), "Export Accounts", "thurn-accounts.backup", &[]).await else { return };
         passphrase(&g, "Export Accounts", "Choose a backup passphrase. You’ll need it to restore your settings and sign-ins. Mail and stored files are excluded.", true, move |g, pass, keys| {
             let (g, path) = (g.clone(), path.clone());
             g.set_status("Encrypting account backup…", false);

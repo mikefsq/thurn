@@ -118,7 +118,8 @@ fn large_mailbox() -> anyhow::Result<()> {
         eprintln!("perf {style} lines={lines} excerpts={} rss_kib={} wal_changed={}", excerpts(), rss(), written()? != before);
         assert_eq!(s.db.change_seq()?, seq, "scrolling changed the store");
         if lines == "0" { assert_eq!(excerpts(), 0); } else {
-            let row = view::rows(g).borrow_mut().line(view::visible(g).start).unwrap().row.id;
+            let first = view::visible(g).start;
+            let row = view::rows(g).borrow_mut().line(first).unwrap().row.id;
             s.wait(|| state(g).view.excerpts.borrow().get(&row).is_some_and(|t| t.contains("locally cached")));
         }
         assert_eq!(super::selected_count(g), 0);

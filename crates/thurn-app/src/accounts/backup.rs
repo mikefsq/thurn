@@ -18,7 +18,7 @@ pub(super) struct Bundle {
     pub(super) storage_keys: BTreeMap<String, String>,
 }
 
-/// Bundle the config and OAuth tokens in one passphrase-encrypted age file.
+/// Bundle the config and OAuth tokens in one passphrase-encrypted file.
 pub fn export(paths: &Paths, file: &Path, passphrase: &str) -> Result<usize> {
     export_with_storage(paths, file, passphrase, false)
 }
@@ -56,13 +56,8 @@ pub fn export_with_storage(paths: &Paths, file: &Path, passphrase: &str, include
     let n = tokens.len() + secrets.len() + storage_keys.len();
     drop(sharing_lock);
     drop(held);
-    let plain = serde_json::to_vec(&Bundle { version: 3, config, tokens, secrets, scoped_contacts, sharing: Some(sharing), storage_keys })?;
-    let mut recipient = age::scrypt::Recipient::new(passphrase.to_owned().into());
-    if cfg!(test) {
-        recipient.set_work_factor(10);
-    }
-    let enc = age::encrypt(&recipient, &plain)?;
-    write_private(file, &enc)?;
+    let plain = crate::secrets::MasterPassword::new(serde_json::to_string(&Bundle { version: 3, config, tokens, secrets, scoped_contacts, sharing: Some(sharing), storage_keys })?);
+    write_private(file, &crate::secrets::seal_backup(passphrase, plain.as_bytes())?)?;
     Ok(n)
 }
 
@@ -82,8 +77,7 @@ pub struct PreparedImport {
 
 pub fn prepare_import(file: &Path, passphrase: &str) -> Result<PreparedImport> {
     let enc = std::fs::read(file)?;
-    let plain = age::decrypt(&age::scrypt::Identity::new(passphrase.to_owned().into()), &enc)
-        .map_err(|e| anyhow::anyhow!("cannot decrypt {} (wrong passphrase?): {e}", file.display()))?;
+    let plain = crate::secrets::open_backup(passphrase, &enc).with_context(|| format!("cannot decrypt {}", file.display()))?;
     let b: Bundle = serde_json::from_slice(&plain).context("not a thurn-cli export")?;
     prepare(b)
 }

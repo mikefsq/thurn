@@ -68,7 +68,8 @@ fn reader_and_windows() -> anyhow::Result<()> {
         assert_eq!(extra.len(), 4);
         let owners: Vec<_> = extra.iter().map(Rc::downgrade).collect();
         let reader = { let weak = Rc::downgrade(&reader); drop(reader); weak };
-        for frame in extra { frame.close(); }
+        // As the title bar button does. A composer leaves its list only then.
+        for frame in extra { frame.ask_close(); }
         pump(&s, 250);
         s.wait(|| reader.strong_count() == 0 && owners.iter().all(|f| f.strong_count() == 0));
         s.wait(|| !std::path::Path::new(&format!("/proc/{worker}")).exists());

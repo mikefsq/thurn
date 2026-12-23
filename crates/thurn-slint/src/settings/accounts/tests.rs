@@ -549,7 +549,7 @@ fn setup_adds_mail_archives_and_calendars() -> anyhow::Result<()> {
 #[test]
 fn a_backup_needs_its_passphrase_and_a_confirmation() -> anyhow::Result<()> {
     let s = Session::new(1)?;
-    let file = s.dir.path().join("backup.age");
+    let file = s.dir.path().join("backup.backup");
     let queue = || crate::files::ANSWERS.with_borrow_mut(|a| a.push_back(vec![file.clone()]));
     queue();
     s.run("accounts-export");
@@ -590,7 +590,7 @@ fn accounts_are_restored_while_mail_runs() -> anyhow::Result<()> {
     secrets::open_vault(&g.paths, secrets::MasterPassword::new("temporary vault".into()), true)?;
     let file = g.paths.data_dir.join("file-sharing.json");
     std::fs::write(&file, r#"{"storage":[{"name":"Saved files","enabled":true,"id":"d65c3a95-d61f-40b3-ab78-2a9c035fd849","bucket":"offline","access_key":"example","endpoint":"https://unused.invalid"}],"rules":{}}"#)?;
-    let backup = s.dir.path().join("export.age");
+    let backup = s.dir.path().join("export.backup");
     thurn_app::accounts::export(&g.paths, &backup, "temporary password")?;
     let snapshot = thurn_app::accounts::prepare_import(&backup, "temporary password")?;
     std::fs::remove_file(&file)?;

@@ -38,6 +38,45 @@ pub(super) struct Vault {
     key: Zeroizing<[u8; 32]>,
 }
 
+// Backup file, same layout as v1 but with its own magic.
+const BACKUP: &[u8; 8] = b"THURNB01";
+
+fn derive(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0; 32]);
+    let cost = if super::isolated() { 10 } else { 17 };
+    let params = scrypt::Params::new(cost, 8, 1).expect("fixed scrypt parameters");
+    scrypt::scrypt(password.as_bytes(), salt, &params, &mut key[..])
+        .map_err(|_| anyhow::anyhow!("Could not derive the encryption key"))?;
+    Ok(key)
+}
+
+fn encrypt(magic: &[u8; 8], salt: &[u8; 16], key: &[u8; 32], plain: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; 24];
+    random::fill(&mut nonce)?;
+    let encrypted = XChaCha20Poly1305::new(key.into())
+        .encrypt((&nonce).into(), plain)
+        .map_err(|_| anyhow::anyhow!("Could not encrypt credentials"))?;
+    Ok([&magic[..], salt, &nonce, &encrypted].concat())
+}
+
+/// None for a wrong key or changed bytes. Caller checks length and magic.
+fn decrypt(key: &[u8; 32], bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let nonce: &[u8; 24] = bytes[24..HEADER].try_into().unwrap();
+    XChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), &bytes[HEADER..]).ok().map(Zeroizing::new)
+}
+
+/// Encrypt an account backup with a passphrase.
+pub fn seal_backup(passphrase: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    let mut salt = [0; 16];
+    random::fill(&mut salt)?;
+    encrypt(BACKUP, &salt, &*derive(passphrase, &salt)?, plain)
+}
+
+pub fn open_backup(passphrase: &str, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(bytes.len() >= HEADER + 16 && bytes.starts_with(BACKUP), "Not a Thurn account backup");
+    decrypt(&*derive(passphrase, &bytes[8..24])?, bytes).context("wrong passphrase or damaged file")
+}
+
 fn read(path: &std::path::Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     permissions::open_regular(path)?
@@ -65,11 +104,7 @@ impl Vault {
             salt.copy_from_slice(&bytes[8..24]);
             Some(bytes)
         };
-        let mut key = Zeroizing::new([0; 32]);
-        let cost = if super::isolated() { 10 } else { 17 };
-        let params = scrypt::Params::new(cost, 8, 1).expect("fixed scrypt parameters");
-        scrypt::scrypt(password.as_bytes(), &salt, &params, &mut key[..])
-            .map_err(|_| anyhow::anyhow!("Could not derive the vault key"))?;
+        let key = derive(password, &salt)?;
         let vault = Self { path, salt, key };
         if let Some(bytes) = existing {
             vault.decrypt(&bytes)?;
@@ -84,18 +119,10 @@ impl Vault {
     }
 
     fn encrypt(&self, records: &[Record]) -> Result<Vec<u8>> {
-        let mut nonce = [0u8; 24];
-        random::fill(&mut nonce)?;
         let plain = Zeroizing::new(serde_json::to_vec(records)?);
-        let cipher = XChaCha20Poly1305::new((&*self.key).into());
-        let encrypted = cipher
-            .encrypt((&nonce).into(), plain.as_slice())
-            .map_err(|_| anyhow::anyhow!("Could not encrypt credentials"))?;
-        ensure!(
-            (HEADER + encrypted.len()) as u64 <= LIMIT,
-            "Credential vault is full"
-        );
-        Ok([&MAGIC[..], &self.salt, &nonce, &encrypted].concat())
+        let bytes = encrypt(MAGIC, &self.salt, &self.key, &plain)?;
+        ensure!(bytes.len() as u64 <= LIMIT, "Credential vault is full");
+        Ok(bytes)
     }
 
     fn decrypt(&self, bytes: &[u8]) -> Result<Vec<Record>> {
@@ -103,11 +130,8 @@ impl Vault {
             bytes[8..24] == self.salt,
             "The vault changed. Restart Thurn to unlock it."
         );
-        let nonce: &[u8; 24] = bytes[24..HEADER].try_into().unwrap();
-        let cipher = XChaCha20Poly1305::new((&*self.key).into());
-        let plain = Zeroizing::new(cipher.decrypt(nonce.into(), &bytes[HEADER..]).map_err(
-            |_| anyhow::anyhow!("Incorrect master password or damaged credential vault."),
-        )?);
+        let plain = decrypt(&self.key, bytes)
+            .context("Incorrect master password or damaged credential vault.")?;
         Ok(serde_json::from_slice(&plain)?)
     }
 
@@ -139,6 +163,20 @@ impl Vault {
             Ok(())
         })
     }
+}
+
+#[test]
+fn backup_needs_its_passphrase_and_intact_bytes() -> Result<()> {
+    let mut file = seal_backup("correct horse", b"private")?;
+    assert!(!file.windows(7).any(|w| w == b"private"));
+    assert_eq!(**open_backup("correct horse", &file)?, *b"private");
+    assert!(open_backup("wrong horse", &file).is_err());
+    assert_ne!(seal_backup("correct horse", b"private")?, file);
+    assert!(open_backup("correct horse", &file[..HEADER]).is_err());
+    *file.last_mut().unwrap() ^= 1;
+    assert!(open_backup("correct horse", &file).is_err());
+    assert!(open_backup("correct horse", b"age-encryption.org/v1").is_err());
+    Ok(())
 }
 
 #[test]

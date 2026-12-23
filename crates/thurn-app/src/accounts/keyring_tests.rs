@@ -12,7 +12,7 @@ auth = {method="oauth2", provider="google", client_id="custom", client_secret="i
 "#;
     let cfg = check_and_write(&p.config_file, original)?;
     assert_eq!(cfg.plain_passwords(), ["legacy: OAuth client secret"]);
-    let legacy = p.data_dir.join("old.age");
+    let legacy = p.data_dir.join("old.backup");
     export(&p, &legacy, "backup")?;
     crate::secrets::fail_next_write();
     assert!(move_passwords_to_keyring(&p.config_file).is_err());
@@ -33,7 +33,7 @@ auth = {method="oauth2", provider="google", client_id="custom", client_secret="i
     let changed = update(&p.config_file, "legacy", &edits)?;
     assert_eq!(crate::oauth::stored_client_secret(changed.account("legacy")?)?, "replacement-fixture");
     assert!(!std::fs::read_to_string(&p.config_file)?.contains("replacement-fixture"));
-    let backup = p.data_dir.join("new.age");
+    let backup = p.data_dir.join("new.backup");
     assert_eq!(export(&p, &backup, "backup")?, 1);
     let reset = update(&p.config_file, "legacy", &[(vec!["auth", "client_id"], Value::Remove)])?;
     assert!(!reset.account("legacy")?.has_stored_client_secret());
@@ -49,7 +49,7 @@ auth = {method="oauth2", provider="google", client_id="custom", client_secret="i
         assert_eq!(crate::oauth::stored_client_secret(cfg.account("legacy")?)?, expected);
         assert!(cfg.plain_passwords().is_empty());
         crate::secrets::delete("client_secret", "legacy")?;
-        assert!(export(&q, &q.data_dir.join("missing.age"), "backup").is_err());
+        assert!(export(&q, &q.data_dir.join("missing.backup"), "backup").is_err());
     }
     Ok(())
 }
