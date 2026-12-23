@@ -55,11 +55,11 @@ pub fn demo(gui: &Rc<Gui>, dir: std::path::PathBuf) {
             c.subject.set_text("must not be sent");
             c.send();
         })),
-        (1500, Box::new(|g, _| g.undo_send())),
+        (1500, Box::new(|g, _| g.undo_first_send())),
         (800, Box::new(|g, d| {
             let open = g.send_queue.composers.borrow().len();
             let subject = g.send_queue.composers.borrow().last().map(|c| c.subject.text().to_string()).unwrap_or_default();
-            eprintln!("demo: after undo {open} compose window open ({subject:?}), {} waiting", g.send_queue.pending.borrow().len());
+            eprintln!("demo: after undo {open} compose window open ({subject:?}), {} waiting", g.outbox.pending.borrow().len());
             let last = g.send_queue.composers.borrow().last().cloned();  // Release the borrow before closing invokes window callbacks.
             if let Some(c) = last {
                 snapshot(&c.window, &d.join("compose-6-undone.png"));

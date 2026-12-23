@@ -32,7 +32,7 @@ impl MessageList {
         let moved = top.roots.iter().any(|&(id, pos)| model.line_of(id).is_some_and(|p| p as u32 > pos));
         // A reply to the first conversation replaces its row without moving it.
         let replied = top.roots.first().is_some_and(|&(id, pos)| pos == 0
-            && matches!(model.place(id), Some(model::Place::Reply(..)))
+            && matches!(model.place(id), Some(Place::Reply(..)))
             && model.line_of(id).is_none());
         if !top.scrolled || moved || replied {
             self.pending_scroll.set(None);

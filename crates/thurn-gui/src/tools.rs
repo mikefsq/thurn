@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 mod activity;
 mod diagnostics;
-pub(crate) use diagnostics::{copy_button, failure, diagnostics_auth_error, DoctorReport};
-pub(crate) use activity::{ActivityWindow, Entry, PimBatch, Service};
+pub(crate) use diagnostics::{copy_button, DoctorReport};
+pub(crate) use activity::{ActivityWindow, diagnostics_auth_error, failure};
 
 impl Gui {
     pub(crate) fn keys_window(self: &Rc<Self>) {

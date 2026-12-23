@@ -4,9 +4,9 @@ impl MessageList {
     /// The line a message is on now (its thread opened if `open`).
     pub(super) fn line_for(&self, id: i64, open: bool) -> Option<u32> {
         match self.lines().place(id)? {
-            model::Place::Root(p) => Some(p as u32),
-            model::Place::Reply(_, _, Some(p)) => Some(p as u32),
-            model::Place::Reply(root, idx, None) => {
+            Place::Root(p) => Some(p as u32),
+            Place::Reply(_, _, Some(p)) => Some(p as u32),
+            Place::Reply(root, idx, None) => {
                 if !open {
                     return None;
                 }
@@ -116,7 +116,7 @@ impl MessageList {
         let mut slots = Vec::new();
         for pos in std::iter::once(first).chain(rest) {
             let pos = pos as usize;
-            let start = pos / paged::PAGE * paged::PAGE;
+            let start = pos / PAGE * PAGE;
             if start != base {
                 slots = page.slots(start)?;
                 base = start;
@@ -270,8 +270,8 @@ impl MessageList {
             return p.index.thread_summary(id).ok().flatten();
         }
         let root = match model.place(id)? {
-            model::Place::Root(_) => id,
-            model::Place::Reply(root, _, _) => root,
+            Place::Root(_) => id,
+            Place::Reply(root, _, _) => root,
         };
         model.kids().get(&root).map(|kids| (root, kids.len()))
     }
@@ -281,8 +281,8 @@ impl MessageList {
             return p.thread(id);
         }
         let root = match self.lines().place(id) {
-            Some(model::Place::Root(_)) => id,
-            Some(model::Place::Reply(r, _, _)) => r,
+            Some(Place::Root(_)) => id,
+            Some(Place::Reply(r, _, _)) => r,
             None => return vec![],
         };
         let mut out: Vec<Row> = match self.lines().kids().get(&root) {

@@ -419,7 +419,7 @@ pub(super) fn mailbox_column(
         bind_cell(li, move |item| {
             let names = names.borrow();
             let mailbox = item.and_then(|i| names.get(&i.row.folder_id));
-            let next = mailbox.and_then(|m| m.color);
+            let next = mailbox.and_then(|m| gtk::gdk::RGBA::parse(&m.color).ok());
             if color.replace(next) != next {
                 dot.queue_draw();
             }

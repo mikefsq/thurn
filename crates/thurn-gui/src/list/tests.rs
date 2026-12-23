@@ -172,7 +172,7 @@ fn scroll_recycled_rows() {
         column.set_visible(!crate::OPTIONAL_COLUMNS.contains(key));
     }
     list.tags.borrow_mut().push(("work".into(), "#3070cc".into(), "Work".into()));
-    list.mailboxes.borrow_mut().insert(1, Mailbox { name: "Example/INBOX".into(), account: "Example".into(), color: gtk::gdk::RGBA::parse("#118855").ok() });
+    list.mailboxes.borrow_mut().insert(1, Mailbox { name: "Example/INBOX".into(), account: "Example".into(), color: "#118855".into() });
     let rows = (1..=4096).rev().map(|id| {
         let mut r = row(id);
         r.date = 1_800_000_000 + id * 60;

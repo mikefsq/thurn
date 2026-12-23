@@ -1,46 +1,6 @@
 use super::*;
+use dates::{date, date_text, reminder, repeat_preview};
 use std::collections::BTreeMap;
-
-pub(super) fn date_text(value: &Option<TaskDate>) -> String {
-    match value {
-        Some(TaskDate::Day(d)) => d.to_string(),
-        Some(TaskDate::Time { local, zone }) => format!(
-            "{}{}",
-            local.strftime("%F %T"),
-            zone.as_ref().map(|v| format!(" {v}")).unwrap_or_default()
-        ),
-        None => String::new(),
-    }
-}
-pub(super) fn date(text: &str) -> Result<Option<TaskDate>> {
-    if text.is_empty() {
-        return Ok(None);
-    }
-    if let Ok(d) = text.parse::<Date>() {
-        return Ok(Some(TaskDate::Day(d)));
-    }
-    let parts = text.split_whitespace().collect::<Vec<_>>();
-    ensure!(
-        (2..=3).contains(&parts.len()),
-        "Enter YYYY-MM-DD, optionally followed by HH:MM and a time zone"
-    );
-    let local = parts[0].parse::<Date>()?.to_datetime(parts[1].parse()?);
-    let zone = parts.get(2).map(|z| z.to_string());
-    if let Some(z) = &zone {
-        jiff::tz::TimeZone::get(z)?;
-    }
-    Ok(Some(TaskDate::Time { local, zone }))
-}
-fn reminder(r: &TaskItem) -> String {
-    r.task
-        .alarms
-        .first()
-        .and_then(|a| a.get("TRIGGER"))
-        .and_then(cal::when_of)
-        .and_then(|s| Timestamp::from_second(s).ok())
-        .map(|t| t.to_string())
-        .unwrap_or_default()
-}
 
 struct Field {
     display: gtk::Widget,
@@ -61,7 +21,7 @@ pub(super) struct Form {
     original_parent: u32,
     destination: Option<picker::Destination>,
     project_button: gtk::Button,
-    tag_edits: picker::Edits,
+    tag_edits: organize::Edits,
     tag_button: gtk::Button,
     mode: gtk::DropDown,
     paused: gtk::CheckButton,
@@ -143,10 +103,10 @@ impl Form {
                 }
             }
         }
-        picker::apply(&mut tags, &self.tag_edits);
+        organize::apply(&mut tags, &self.tag_edits);
         tags
     }
-    pub(super) fn apply_tags(&mut self, edits: &picker::Edits) {
+    pub(super) fn apply_tags(&mut self, edits: &organize::Edits) {
         let field = &self.fields["Tags"];
         if field.mixed {
             self.tag_edits.extend(edits.clone());
@@ -154,7 +114,7 @@ impl Form {
                 .set_label(&format!("{} tag changes…", self.tag_edits.len()));
         } else {
             let mut tags = self.assigned_tags(self.rows.first());
-            picker::apply(&mut tags, edits);
+            organize::apply(&mut tags, edits);
             field.entry.set_text(&tags.join(", "));
             field.entry.emit_activate();
         }
@@ -529,7 +489,7 @@ impl TaskWindow {
                     note(container, &why);
                     if j != i {
                         let show = button("Show Blocker", "Go to the task blocking this action");
-                        self.click(&show, m.source_jump(j));
+                        self.click(&show, rows::source_jump(&m, j));
                         container.append(&show);
                     }
                 } else if ctx.first_available {
@@ -547,7 +507,7 @@ impl TaskWindow {
                     let msg = format!("{what} · from {}", m.items[j].task.summary);
                     let show = button(&msg, "Go to the source task");
                     show.set_child(Some(&label(&msg)));
-                    self.click(&show, m.source_jump(j));
+                    self.click(&show, rows::source_jump(&m, j));
                     container.append(&show);
                 }
             }
@@ -1252,28 +1212,4 @@ impl TaskWindow {
             }
         }
     }
-}
-
-fn repeat_preview(flow: &cal::Workflow, dates: [&str; 3], today: Date) -> Result<String> {
-    let anchor = dates
-        .into_iter()
-        .find(|s| !s.trim().is_empty())
-        .map(|s| s.split_whitespace().next().unwrap().parse::<Date>())
-        .transpose()?
-        .unwrap_or(today);
-    let next = flow.next_date(anchor, today, false)?;
-    let interval = i64::from(flow.repeat_days).days();
-    let second = next.checked_add(interval)?;
-    let third = second.checked_add(interval)?;
-    let when = if anchor < today {
-        "If completed today (late)"
-    } else if flow.from_completion {
-        "If completed today"
-    } else {
-        "Next dates"
-    };
-    Ok(format!(
-        "{when} · {next}, {second}, {third}\nSkip once · {}",
-        flow.next_date(anchor, today, true)?
-    ))
 }

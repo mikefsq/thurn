@@ -48,7 +48,7 @@ security: ## Run RustSec, dependency policy and GTK polling checks
 	$(call require_cargo_tools,cargo-audit cargo-deny)
 	cargo audit --file Cargo.lock
 	cargo deny --locked check advisories bans sources
-	@find crates/thurn-gui/src -name '*.rs' -exec awk '/\.try_recv\(/ && !/self\.rx\.try_recv|\/\/ test-only receiver/ && FILENAME !~ /\/jobs\.rs$$/ \
+	@find crates/thurn-gui/src crates/thurn-app/src -name '*.rs' -exec awk '/\.try_recv\(/ && !/self\.rx\.try_recv|\/\/ test-only receiver/ && FILENAME !~ /\/jobs\.rs$$/ \
 		{ print FILENAME ":" FNR ":" $$0; failed=1 } END { exit failed }' {} +
 
 sbom: ## Generate and verify host dependency inventories in target/sbom

@@ -16,7 +16,7 @@ impl Gui {
         }
         let prefs = self.cfg().calendar.clone();
         let tz_support = prefs.timezone_support;
-        TWELVE.with(|t| t.set(prefs.twelve_hour()));
+        text::set_twelve_hour(prefs.twelve_hour());
         let window = gtk::Window::builder().title("Calendar — thurn").default_width(1180).default_height(800).build();
         window.set_application(self.window.application().as_ref());
         let bar = gtk::CenterBox::new();

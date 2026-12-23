@@ -53,7 +53,7 @@ impl MessageList {
     /// Update or remove a reply and its visible row if the thread is expanded.
     pub(super) fn set_reply(&self, root: i64, idx: usize, row: Option<Row>) {
         let line = match self.lines().place(root) {
-            Some(model::Place::Root(p)) if self.lines().line(p).is_some_and(|i| i.open) => Some(p + 1 + idx),
+            Some(Place::Root(p)) if self.lines().line(p).is_some_and(|i| i.open) => Some(p + 1 + idx),
             _ => None,
         };
         let changed = {
@@ -99,7 +99,7 @@ impl MessageList {
         }
         if offset > 0.0 && let Some(id) = anchor {
             let pos = match model.place(id) {
-                Some(model::Place::Reply(root, _, None)) => model.line_of(root).map(|p| p as u32),
+                Some(Place::Reply(root, _, None)) => model.line_of(root).map(|p| p as u32),
                 _ => self.line_for(id, false),
             };
             self.restore_scroll_rows(&model, pos.unwrap_or(top) as f64 + offset.fract());
@@ -134,7 +134,7 @@ impl MessageList {
             if threaded && in_thread(id) {
                 return false;  // Removing a member can change the representative row.
             }
-            if let Some(model::Place::Root(p)) = self.lines().place(id) {
+            if let Some(Place::Root(p)) = self.lines().place(id) {
                 self.lines().remove(p);
             }
         }

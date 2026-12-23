@@ -83,7 +83,7 @@ impl TaskWindow {
         let fmt = |s: &Option<String>| {
             s.as_ref()
                 .and_then(|v| v.parse().ok())
-                .map(|d| widgets::relative(d, today))
+                .map(|d| dates::relative(d, today))
                 .unwrap_or_else(|| "Never".into())
         };
         let last = label(&format!("Last reviewed · {}", fmt(&flow.last_review)));

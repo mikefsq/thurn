@@ -3,18 +3,10 @@ use super::*;
 impl Gui {
     /// List templates across all accounts and open the selection as a new composition.
     pub(crate) fn template_dialog(self: &Rc<Self>) {
-        let mut items: Vec<(i64, String, String)> = vec![];
-        for f in self.store.folders().unwrap_or_default().into_iter().filter(|f| f.special.as_deref() == Some("templates")) {
-            for (id, _) in self.store.uids_in(f.id).unwrap_or_default() {
-                if let Ok(Some(r)) = self.store.row(id) {
-                    items.push((id, f.account.clone(), r.subject));
-                }
-            }
-        }
+        let items = self.templates();
         if items.is_empty() {
             return self.set_status("no templates yet: write a message and choose Save as Template", false);
         }
-        items.sort_by_cached_key(|item| item.2.to_lowercase());
         let dlg = gtk::Window::builder().title("New Message from Template").transient_for(&self.window).modal(true).default_width(460).default_height(360).build();
         let list = gtk::ListBox::new();
         for (id, acct, subject) in &items {

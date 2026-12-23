@@ -28,7 +28,6 @@ default = ["blitz"]
 blitz = ["dep:thurn-blitz"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 
 anyhow.workspace = true
@@ -37,6 +36,7 @@ gtk = { version = "0.10", package = "gtk4", features = ["v4_12"] }
 async-channel = "2.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gio = { version = "0.21", features = ["v2_74"] } # ListStore::find
+thurn-app.workspace = true
 thurn-blitz = { workspace = true, optional = true }
 thurn-core.workspace = true
 thurn-net.workspace = true
@@ -51,6 +51,9 @@ pangocairo = "0.21"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+thurn-app = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc.workspace = true

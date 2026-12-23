@@ -1,11 +1,9 @@
 //! A transient overlay. Keep editors in their own windows and load only the
 //! active tab from local data. Late results cannot replace another selection.
 use super::*;
-use jiff::{ToSpan, civil::Date};
-use thurn_core::{
-    addressbook as ab,
-    calendar::{self as cal, Tz},
-};
+use jiff::civil::Date;
+use thurn_core::calendar::Tz;
+use thurn_app::sidebar::{Data, Entry, agenda, files, people};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tab {
@@ -413,7 +411,7 @@ impl Gui {
                         Calendar => agenda(&db, &cfg, date, filter, &query),
                         Contacts => people(&db, &cfg, &rows, &query),
                         Tasks => Ok(Data {
-                            items: crate::tasks::sidebar_tasks(&db, &cfg, &query)?
+                            items: thurn_app::tasks::sidebar_tasks(&db, &cfg, &query)?
                                 .into_iter()
                                 .map(Entry::Task)
                                 .collect(),
@@ -447,130 +445,6 @@ impl Gui {
         });
         s.pending.replace(Some(timer));
     }
-}
-
-#[derive(Default)]
-struct Data {
-    calendars: Vec<(i64, String)>,
-    items: Vec<Entry>,
-    empty: &'static str,
-}
-enum Entry {
-    Event(Box<cal::Occurrence>),
-    Person(String, String, Option<i64>),
-    Task(crate::tasks::SidebarTask),
-    Message(Box<Row>, Vec<String>),
-}
-
-fn agenda(
-    db: &Store,
-    cfg: &Config,
-    date: Date,
-    filter: Option<i64>,
-    query: &str,
-) -> anyhow::Result<Data> {
-    let mut calendars = cal::visible_calendars(db, cfg)?;
-    let mut data = Data {
-        calendars: calendars.iter().map(|c| (c.id, c.name.clone())).collect(),
-        empty: "No matching events in the next 30 days.",
-        ..Default::default()
-    };
-    if calendars.iter().any(|c| Some(c.id) == filter) {
-        calendars.retain(|c| Some(c.id) == filter);
-    }
-    let from = cal::midnight(Tz::LOCAL, date);
-    let until = cal::midnight(Tz::LOCAL, date.checked_add(30.days())?);
-    let objects = cal::lookup(db, &calendars, cal::Lookup::Range(from, until))?;
-    data.items = cal::agenda(&objects, &calendars, cfg, from, until)
-        .into_iter()
-        .filter(|e| {
-            query.is_empty()
-                || e.summary.to_lowercase().contains(query)
-                || e.location.to_lowercase().contains(query)
-        })
-        .map(|e| Entry::Event(Box::new(e)))
-        .collect();
-    Ok(data)
-}
-
-fn people(db: &Store, cfg: &Config, rows: &[Row], query: &str) -> anyhow::Result<Data> {
-    let mut data = Data {
-        empty: "No matching contacts.",
-        ..Default::default()
-    };
-    if query.is_empty() {
-        data.empty = "Select a conversation or search your contacts.";
-        let mut seen = std::collections::HashSet::new();
-        for row in rows.iter().rev() {
-            let mut add = |name: String, email: String| {
-                if !email.is_empty() && seen.insert(email.to_lowercase()) {
-                    data.items.push(Entry::Person(name, email, None));
-                }
-            };
-            if let Some(email) = db.sender_addr(row.id)? {
-                add(row.sender.clone(), email);
-            }
-            for a in thurn_core::compose::parse_addrs(&row.recipients) {
-                add(a.name.unwrap_or_default(), a.email);
-            }
-        }
-    } else {
-        for e in ab::entries(db, &ab::books(db, cfg)?)? {
-            let name = e.card.name();
-            let emails = e.card.emails();
-            let matching = emails
-                .iter()
-                .find(|(_, a)| a.to_lowercase().contains(query));
-            if e.card.matches(query) {
-                let email = matching
-                    .or_else(|| emails.first())
-                    .map(|(_, a)| a.clone())
-                    .unwrap_or_default();
-                data.items.push(Entry::Person(name, email, Some(e.id)));
-            }
-        }
-        data.items.sort_by_cached_key(|item| match item {
-            Entry::Person(n, _, _) => n.to_lowercase(),
-            _ => String::new(),
-        });
-    }
-    Ok(data)
-}
-
-fn files(db: &Store, rows: Vec<Row>, scanning: bool) -> anyhow::Result<Data> {
-    let mut data = Data {
-        empty: if rows.is_empty() {
-            "Select a conversation to see attachments."
-        } else {
-            "No known attachments in this conversation."
-        },
-        ..Default::default()
-    };
-    for row in rows.into_iter().rev().filter(|r| r.attachment) {
-        let mut labels = vec![];
-        for file in db.attachment_summaries(row.id)? {
-            let state = match file.scan {
-                Some(Some(_)) => "Threat detected",
-                _ if !scanning => "Scanning off",
-                Some(None) => "Scanned",
-                None => "No scan recorded",
-            };
-            let location = if file.on_server {
-                "On server"
-            } else {
-                "Downloaded"
-            };
-            labels.push(format!(
-                "{} · {}\n{location} · {state}",
-                file.name,
-                preview::size_text(file.size)
-            ));
-        }
-        if !labels.is_empty() {
-            data.items.push(Entry::Message(Box::new(row), labels));
-        }
-    }
-    Ok(data)
 }
 
 impl Gui {
@@ -726,6 +600,7 @@ impl Gui {
 #[test]
 #[ignore = "requires isolated GTK"]
 fn sidebar_keeps_mail_layout_and_selection() -> anyhow::Result<()> {
+    use thurn_core::calendar as cal;
     use live::tests::{test_mailboxes, wait};
     let (_app, g, db, first, _) = test_mailboxes()?;
     wait(|| g.rows.load.borrow().is_none() && g.list.total() == 400 && g.search.width() > 0);
@@ -756,7 +631,7 @@ fn sidebar_keeps_mail_layout_and_selection() -> anyhow::Result<()> {
     );
     db.transaction(|s| s.put_event(calendar, "one", "v1", &event))?;
     store::local_pim::create_book(&g.paths, "People")?;
-    let book = ab::books(&db, &g.cfg())?.remove(0);
+    let book = thurn_core::addressbook::books(&db, &g.cfg())?.remove(0);
     store::local_pim::import_cards(
         &g.paths,
         &book,

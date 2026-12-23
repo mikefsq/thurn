@@ -1,26 +1,12 @@
 // Both the outline shortcuts and the inspector stage changes in the same
 // editor. Escape abandons the picker. Apply preserves unrelated assignments.
 use super::*;
-use std::collections::BTreeMap;
+use thurn_app::tasks::organize::Edits;
 
 #[derive(Clone)]
 pub(super) enum Destination {
     Existing(Option<cal::TaskBinding>),
     Create(String),
-}
-pub(super) type Edits = BTreeMap<String, bool>;
-
-pub(super) fn apply(tags: &mut Vec<String>, edits: &Edits) {
-    for (tag, add) in edits {
-        let same = |s: &String| s.to_lowercase() == tag.to_lowercase();
-        if *add {
-            if !tags.iter().any(same) {
-                tags.push(tag.clone())
-            }
-        } else {
-            tags.retain(|s| !same(s));
-        }
-    }
 }
 
 #[derive(Clone)]

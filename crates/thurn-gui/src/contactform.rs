@@ -4,6 +4,7 @@
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use thurn_ical::contact::{self, Address, Field};
+use thurn_app::people::{displayed_name_parts, store_name};
 use thurn_ical::vcard::Card;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -347,38 +348,12 @@ impl ContactForm {
         s.rows.borrow_mut().push(Row { root, label: pick, value: value_e, more, old: adr.cloned() });
     }
 
-    fn displayed_name_parts(card: &Card) -> [String; 5] {
-        let mut parts = card.name_parts();
-        if parts.iter().all(|p| p.is_empty()) && !card.is_company() {
-            // Fall back to the display name when a card lacks a structured name.
-            let n = card.name();
-            let mut w: Vec<&str> = n.split_whitespace().collect();
-            if let Some(last) = (w.len() > 1).then(|| w.pop()).flatten() {
-                parts[3] = last.to_string();
-            }
-            parts[1] = w.join(" ");
-        }
-        parts
-    }
-
-    fn store_name(card: &mut Card, parts: &[String; 5], company: &str, department: &str, is_company: bool) {
-        let name_changed = parts != &Self::displayed_name_parts(card)
-            || is_company != card.is_company()
-            || (is_company && company != card.company().0)
-            || card.text("FN").is_empty();
-        card.set_company(company, department);
-        card.set_is_company(is_company);
-        if name_changed {
-            card.set_name_parts(parts);
-        }
-    }
-
     pub fn focus_name(&self) { self.parts[1].grab_focus(); }
 
     pub fn load(&self, card: &Card, new: bool) {
         self.add_field.popdown();
         self.show_photo(card.photo());
-        for (e, v) in self.parts.iter().zip(Self::displayed_name_parts(card).iter()) {
+        for (e, v) in self.parts.iter().zip(displayed_name_parts(card).iter()) {
             e.set_text(v);
         }
         self.nickname.set_text(&card.text("NICKNAME"));
@@ -462,7 +437,7 @@ impl ContactForm {
             return Err("give it a name or a company".into());
         }
         let is_company = self.company_card.is_active() && !company.is_empty();
-        Self::store_name(card, &parts, &company, self.department.text().trim(), is_company);
+        store_name(card, &parts, &company, self.department.text().trim(), is_company);
         card.set_text("TITLE", self.job.text().trim());
         card.set_text("NICKNAME", self.nickname.text().trim());
         card.set_text("X-MAIDENNAME", self.maiden.text().trim());
@@ -515,24 +490,5 @@ impl ContactForm {
             card.set_photo(photo.as_ref().map(|(b, m)| (b.as_slice(), m.as_str())));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unrelated_edits_preserve_a_custom_formatted_name() {
-        let mut card = Card::new("uid", "Alice Doe");
-        let mut parts = ["", "Alice", "", "Doe", ""].map(str::to_string);
-        card.set_name_parts(&parts);
-        card.set_text("FN", "Doe, Alice");
-        ContactForm::store_name(&mut card, &parts, "Example", "Sales", false);
-        assert_eq!(card.text("FN"), "Doe, Alice");
-
-        parts[1] = "Alex".into();
-        ContactForm::store_name(&mut card, &parts, "Example", "Sales", false);
-        assert_eq!(card.text("FN"), "Alex Doe");
     }
 }

@@ -1,18 +1,8 @@
 // Keep the editor's change tracking and provider checks common to capture,
 // single selection and bulk edits. A picker emits one complete value on Apply.
 use super::*;
+use dates::shown_date;
 use jiff::tz::TimeZone;
-
-fn shown_date(value: &str, reminder: bool) -> Option<TaskDate> {
-    if !reminder {
-        return editor::date(value).ok().flatten();
-    }
-    let instant = value.parse::<Timestamp>().ok()?;
-    Some(TaskDate::Time {
-        local: instant.to_zoned(TimeZone::system()).datetime(),
-        zone: None,
-    })
-}
 
 pub(super) fn date_button(
     w: &Rc<TaskWindow>,
@@ -27,10 +17,10 @@ pub(super) fn date_button(
         let today = jiff::Zoned::now().date();
         match shown_date(s, reminder) {
             None => "Choose date…".into(),
-            Some(TaskDate::Day(day)) => widgets::relative(day, today),
+            Some(TaskDate::Day(day)) => dates::relative(day, today),
             Some(TaskDate::Time { local, zone }) => format!(
                 "{}  {} {}",
-                widgets::relative(local.date(), today),
+                dates::relative(local.date(), today),
                 local.strftime("%H:%M"),
                 zone.unwrap_or_default()
             ),
@@ -69,7 +59,7 @@ pub(super) fn date_button(
                     }
                     z.timestamp().to_string()
                 } else {
-                    editor::date_text(&d)
+                    dates::date_text(&d)
                 };
                 if input.text().as_str() != value || mixed {
                     input.set_text(&value);

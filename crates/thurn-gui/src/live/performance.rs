@@ -2,6 +2,7 @@
 //! Timings are observations, never gates on the host's CPU or compositor.
 use super::*;
 use crate::live::tests::{seeded_mailboxes, test_mailboxes, wait};
+use thurn_core::sync::Event;
 
 fn pump(ms: u64) {
     let start = Instant::now();
@@ -118,7 +119,7 @@ fn allocation_snapshot() -> anyhow::Result<()> {
     app.register(gio::Cancellable::NONE)?;
     crate::build(&app, None, None, None, None)?;
     let g = GUI.with(|g| g.borrow().clone()).unwrap();
-    g.connectivity.network.set_online(false);
+    g.network.set_online(false);
     let start = Instant::now();
     while g.rows.load.borrow().is_some() || g.list.total() != 350000 {
         anyhow::ensure!(

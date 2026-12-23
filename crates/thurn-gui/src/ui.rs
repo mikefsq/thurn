@@ -208,7 +208,7 @@ fn build_chrome(app: &gtk::Application, st: &UiState, connectivity: &connectivit
         .start_child(&messages).end_child(&preview.root)
         .vexpand(true)
         .resize_start_child(false).shrink_start_child(false).build();
-    st.layout.apply(&preview_paned);
+    layout::apply(st.layout, &preview_paned);
     preview_paned.set_wide_handle(true);
     // Keep the search controls independent of the list/preview divider.
     let mail = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -315,18 +315,12 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &account_style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     gtk::style_context_add_provider_for_display(&gdk::Display::default().expect("display"), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
-    let (tx, rx) = mpsc::channel();
-    let tx = thurn_core::sync::EventSender::notifying(tx, dispatch::wake).with_reports();
-    let store = Store::open(&paths)?;
-    #[cfg(unix)]
-    thurn_core::store::privacy::upgrade_in_background(&paths);
-    let launched = jiff::Timestamp::now().as_second();
-    let notified_upto = store.max_message_id()?;
-    let synced_inboxes = store.synced_inbox_ids()?;
     let connectivity = connectivity::Connectivity::new();
-    let engine = Engine::start_with_network(&cfg, &paths, tx.clone(), false, &store, connectivity.network.clone())?;
+    app_ui::install_runtime();
+    let core = App::start(paths, cfg, sync::network::Network::new(connectivity.available()))?;
+    let (paths, cfg) = (&core.paths, core.cfg());
     let state_path = paths.data_dir.join("gui-state");
-    let mut st = UiState::load(&state_path);
+    let mut st = load_state(&state_path);
     if !state_path.exists() && cfg.accounts.is_empty() && cfg.dav.is_empty()
         && gtk::gdk::Display::default().and_then(|d| d.monitors().item(0))
             .and_downcast::<gtk::gdk::Monitor>().is_some_and(|m| m.geometry().width() >= 1280)
@@ -340,43 +334,20 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
     #[cfg(target_os = "macos")]
     let menubar = chrome.menubar;
     let Chrome { sync, workspace, sidebar, window, folders, list, preview, search, toggles, status, scope, count, list_spinner, feedback, folders_paned, preview_paned, undo, undo_act, saved_btn, .. } = chrome;
-    let checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
-    let mark_dirty = {
-        let dirty = checks_dirty.clone();
-        move || {
-            if !dirty.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                dispatch::wake();
-            }
-        }
-    };
-    Store::start_header_backfill(cfg.mail_accounts().map(|a| a.name.clone()).collect(), paths.clone(), mark_dirty.clone());
-    let contacts = thurn_core::contacts::Book::default();
-    let checks = thurn_core::checks::start_background(contacts.clone(), &paths, mark_dirty);
-
     let default_view_action = gio::SimpleAction::new_stateful(
         "default-body-view", Some(glib::VariantTy::STRING), &cfg.view.default.as_str().to_variant(),
     );
     let gui = Rc::new_cyclic(|weak| Gui {
+        app: core,
         application: app.downgrade(),
         rows: Default::default(),
-        folder_state: folders_view::FolderState { excluded: RefCell::new(st.excluded_accounts.clone()), collapsed: RefCell::new(st.collapsed.clone()), ..Default::default() },
         send_queue: Default::default(),
         windows: Default::default(),
         account_style,
-        calendar_timer: Default::default(),
-        reminders: Default::default(),
+        calendar_watch: Default::default(),
         timer: Default::default(),
         weak: weak.clone(),
-        spam_pending: Default::default(),
-        cfg: RefCell::new(Arc::new(cfg)),
-        paths,
-        store,
-        engine: live::LiveSync::new(engine, tx),
         connectivity,
-        contact_sync: Default::default(),
-        invite_check_due: Cell::new(false),
-        calendar_sync: Default::default(),
-        rx,
         window: window.clone(),
         #[cfg(target_os = "macos")]
         menubar,
@@ -398,8 +369,6 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         preview_paned,
         layout: Cell::new(st.layout),
         sidebar,
-        view: Cell::new(View::Unified(INBOX)),
-        threaded: Cell::new(st.threads),
         compose_headers: RefCell::new(st.compose_headers.clone()),
         shown: Cell::new(None),
         shown_at: Cell::new(None),
@@ -414,30 +383,20 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
         theme_timer: Cell::new(None),
         status_at: Cell::new(Instant::now()),
         foreground_status: Cell::new(false),
-        manual_scan: RefCell::default(),
-        activity: RefCell::new(Default::default()),
         menu_state: Default::default(),
-        notified_upto: Cell::new(notified_upto),
-        launched, synced_inboxes, notification_pending: Cell::new(false),
         #[cfg(unix)]
         badge: badge::Badge::new(app),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         tray: Default::default(),
         quitting: Cell::new(false),
         next_file_id: Cell::new(-1),
-        files: RefCell::new(Default::default()),
         zoom: Cell::new(st.zoom),
         zoom_css: gtk::CssProvider::new(),
-        contacts,
-        contacts_generation: Cell::new(0),
-        checks, checks_dirty,
         state_path,
         undo,
         undo_act,
-        last_act: RefCell::new(None),
         saved_btn,
         pending_exit: RefCell::new(None),
-        pending_flags: Cell::new(0),
         flags_exit: Cell::new(false),
         #[cfg(feature = "blitz")]
         html: {
@@ -456,6 +415,7 @@ fn new_gui(app: &gtk::Application) -> anyhow::Result<Startup> {
             html_api::Reader::new(on_link, on_hover)
         },
     });
+    gui.app.attach(gui.weak.clone());
     let weak = gui.weak.clone();
     sync.connect_query_tooltip(move |_, _, _, _, tip| {
         let Some(gui) = weak.upgrade() else { return false };
@@ -624,7 +584,7 @@ fn connect_signals(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) {
         let Some(g) = g.upgrade() else { return };
         if g.folder_state.restoring.get() { return; }
         let Some(node) = g.folders.selected() else { return };
-        if searches::tree::is_search(&node.key) {
+        if is_search(&node.key) {
             if node.special.as_deref() == Some("query") { g.open_search(&node.label); }
             return;
         }
@@ -714,7 +674,7 @@ fn install_actions(gui: &Rc<Gui>, app: &gtk::Application, st: &UiState) -> gio::
     let add = |name: &str, f: GuiAction| add_action(window, gui, name, f);
     add("sync", Box::new(|g| {
         g.engine.check_now(None, None);
-        g.set_status(if g.connectivity.network.online() { "Checking for new mail…" } else { "Offline · Mail will sync on reconnect" }, false);
+        g.set_status(if g.network.online() { "Checking for new mail…" } else { "Offline · Mail will sync on reconnect" }, false);
     }));
     add("find", Box::new(|g| {
         g.search.grab_focus();
@@ -1047,7 +1007,7 @@ fn install_context_menus(gui: &Rc<Gui>, tag_menu: &gio::Menu) {
     *gui.folders.context.borrow_mut() = Some(Rc::new(move |pos, w, x, y| {
         let Some(g) = g.upgrade() else { return };
         let Some(node) = g.folders.node_at(pos) else { return };
-        if searches::tree::is_search(&node.key)
+        if is_search(&node.key)
         {
             special.set_child(Some(&g.search_menu(&special, &node)));
             popup_at(&special, w, &g.folders.view, x, y);

@@ -1,4 +1,5 @@
-use super::{Item, Paged, PreparedRows, RowObject, paged::{ItemsChanged, Load, PAGE}};
+use super::paged::PagedSelection as _;
+use super::{Item, ItemsChanged, Load, PAGE, Paged, Place, PreparedRows, RowObject};
 use gtk::glib::subclass::prelude::*;
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -73,15 +74,6 @@ mod imp {
 
 glib::wrapper! {
     pub struct RowModel(ObjectSubclass<imp::RowModel>) @implements gio::ListModel;
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Place {
-    /// a thread's first line (or a flat line), at this line
-    Root(usize),
-    /// a reply: its thread's first message, its index among the replies,
-    /// and its line if the thread is open
-    Reply(i64, usize, Option<usize>),
 }
 
 impl Default for RowModel {

@@ -3,8 +3,7 @@
 use crate::html_api::HtmlApi as _;
 use super::*;
 
-pub(super) const MIN_PT: i32 = 9;
-pub(super) const MAX_PT: i32 = 24;
+pub(super) use thurn_app::ui_state::{MAX_PT, MIN_PT};
 
 // Read the desktop font before applying any window CSS.
 pub(super) fn font_points() -> i32 {

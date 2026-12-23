@@ -3,7 +3,7 @@
 
 mod lists;
 mod transfer;
-use lists::{MemberIndex, member_label};
+use thurn_app::people::{Item, MAX_COLLECTED, MemberIndex, member_label};
 use crate::Gui;
 use thurn_core::{config::LOCAL_PIM, store::local_pim};
 use gtk::prelude::*;
@@ -31,15 +31,6 @@ enum Pick {
     Book(Book),
     Collected,
 }
-
-#[derive(Clone, Copy)]
-enum Item {
-    Card(usize),
-    Collected(usize),
-}
-
-/// Collected addresses shown at most (search finds the rest).
-const MAX_COLLECTED: usize = 1000;
 
 struct People {
     rows: gio::ListStore,
@@ -112,7 +103,7 @@ pub struct AddressBook {
     loading: Cell<bool>,
     sidebar_request: RefCell<Option<SidebarRequest>>,
     again: Cell<bool>,
-    jobs: crate::jobs::Serial<Self>,
+    pub(crate) jobs: crate::jobs::Serial<Self>,
     title: gtk::Label,
     empty: gtk::Box,
     hint: gtk::Label,
@@ -138,7 +129,7 @@ pub struct AddressBook {
     save: gtk::Button,
     revert: gtk::Button,
     add: gtk::Button,
-    status: gtk::Label,
+    pub(crate) status: gtk::Label,
 }
 
 fn text_of(t: &gtk::TextView) -> String {
@@ -192,16 +183,8 @@ impl AddressBook {
         self.collected_generation.set(self.collected_generation.get().wrapping_add(1));
         let generation = self.collected_generation.get();
         let query = self.search.text().to_string();
-        let (books, entries, collected) = gio::spawn_blocking(move || {
-            let timer = crate::profile::Timer::start();
-            let store = thurn_core::store::Store::open_reader(&paths)?;
-            let books = ab::books(&store, &cfg)?;
-            let mut entries = ab::entries(&store, &books)?;
-            entries.sort_by_key(|e| (e.card.name().to_lowercase(), e.id));
-            timer.record("gtk_load_contacts", entries.len());
-            let collected = store.collected_contacts(&query, MAX_COLLECTED + 1)?;
-            anyhow::Ok((books, entries, collected))
-        }).await.map_err(|_| anyhow::anyhow!("Contact worker interrupted"))??;
+        let (books, entries, collected) = gio::spawn_blocking(move || thurn_app::people::read(&paths, &cfg, &query))
+            .await.map_err(|_| anyhow::anyhow!("Contact worker interrupted"))??;
         if !self.current() || self.again.get() { return Ok(()); }
         // Rows point into the old vectors. Capture identities before replacing them.
         let selected_people = self.selected_items().into_iter().map(|i| self.person_key(i)).collect::<Vec<_>>();
@@ -998,7 +981,7 @@ impl AddressBook {
             return;
         }
         g.contact_sync.request();
-        self.status.set_text(if g.connectivity.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
+        self.status.set_text(if g.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
     }
 
     fn supports_lists(&self, book: &Book) -> bool {
@@ -1050,7 +1033,6 @@ impl AddressBook {
             }
         });
     }
-
 }
 
 struct Widgets {
@@ -1408,84 +1390,6 @@ impl Gui {
         let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg(), &account) else { return };
         d.to = to;
         crate::compose::Compose::open(self, d, None, None);
-    }
-
-    /// Rebuilds the completion list (and the checks' history) from the index.
-    pub(crate) fn reload_contacts(self: &Rc<Self>) {
-        let generation = self.contacts_generation.get() + 1;
-        self.contacts_generation.set(generation);
-        let rx = self.contacts.reload(&self.paths);
-        let g = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            if crate::jobs::reply(rx).await.is_err() { return; }
-            if let Some(g) = g.upgrade() && g.contacts_generation.get() == generation {
-                g.refresh_sidebar(crate::sidebar::Tab::Contacts);
-                if let Some(w) = g.windows.address_book.borrow().as_ref() { w.reload(); }
-            }
-        });
-    }
-
-    /// Refresh address books on startup and every 15 minutes. Report errors in Activity.
-    pub(crate) fn start_contacts_sync(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || {
-            if let Some(g) = weak.upgrade() { g.contact_sync.request(); }
-        });
-        let weak = Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_secs(15 * 60), move || {
-            let Some(g) = weak.upgrade() else { return glib::ControlFlow::Break };
-            g.contact_sync.request();
-            glib::ControlFlow::Continue
-        });
-    }
-
-    pub(crate) fn refresh_contacts_if_due(self: &Rc<Self>) {
-        if self.windows.address_book.borrow().as_ref().is_some_and(|w| w.jobs.busy()) || !self.contact_sync.start() { return; }
-        let accounts = ab::accounts(&self.cfg());
-        if accounts.is_empty() { self.contact_sync.finish(false); return; }
-        let network = self.connectivity.network.clone();
-        let paths = self.paths.clone();
-        let weak = Rc::downgrade(self);
-        crate::jobs::run("contact-sync", move || {
-            let mut batch = crate::tools::PimBatch::default();
-            let mut retry = false;
-            for a in accounts {
-                if !network.online() { retry = true; break; }
-                let result = thurn_core::send::block_on(network.read(ab::sync(&a, &paths)));
-                retry |= batch.add(a.name, result);
-            }
-            Ok((batch, retry))
-        }, move |result| {
-            let Some(g) = weak.upgrade() else { return };
-            let mut lines = vec![];
-            g.engine.pim_sync_finished();
-            let (batch, retry) = result.unwrap_or_else(|e| {
-                g.record_activity(&e, true);
-                lines.push((e, true));
-                (Default::default(), false)
-            });
-            g.contact_sync.finish(retry);
-            batch.finish(&g, crate::tools::Service::Contacts, &mut lines);
-            if let Some(book) = g.windows.address_book.borrow().as_ref() {
-                book.reload();
-                book.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
-            }
-            if lines.iter().any(|(_, error)| !error) { g.reload_contacts(); }
-        });
-    }
-}
-
-#[cfg(test)]
-mod group_tests {
-    use super::*;
-
-    #[test]
-    fn preserves_and_removes_unresolved_members_by_uid() {
-        let book = Book { id: 1, account: "test".into(), url: String::new(), name: "Contacts".into() };
-        let original = vec!["missing-a".into(), "missing-b".into()];
-        let index = MemberIndex::new(book.id, &[], &original);
-        assert_eq!(index.review("missing-b").validated().unwrap(), ["missing-b"]);
-        assert!(index.review("unknown").validated().is_err());
     }
 }
 

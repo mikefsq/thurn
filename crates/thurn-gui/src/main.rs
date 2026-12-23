@@ -4,17 +4,16 @@ mod rows;
 use rows::*;
 mod folders_view;
 mod unified;
+use thurn_app::{App, mailbox::{View, flagged, folders::notification_text, searches::is_search, unified::{INBOX, Unified}}};
 mod vip;
-mod flagged;
+mod app_ui;
 mod brand;
-use unified::{Unified, INBOX};
 mod display;
 pub(crate) use display::*;
 mod attachments;
 mod sharing;
 mod sending;
 mod actions;
-pub(crate) use actions::*;
 mod searches;
 mod edit;
 use edit::*;
@@ -89,11 +88,11 @@ use thurn_core::compose::OriginalMessage;
 use thurn_core::Paths;
 use thurn_core::config::{Config, DefaultView};
 use thurn_core::store::{self, Folder, Row, Store};
-use thurn_core::sync::{Cmd, Engine, Event};
+use thurn_core::sync::{self, Cmd};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -208,14 +207,6 @@ columnview.messages > header > button:not(:first-child), .column-grip {
 .section-title { font-weight: bold; margin-top: 10px; border-bottom: 1px solid alpha(currentColor, 0.15); padding-bottom: 2px; }
 "#;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum View {
-    Unified(Unified),
-    Vip(i64),
-    Flagged(Option<store::FlagColor>),
-    Folder(i64),
-}
-
 fn add_action(map: &impl IsA<gio::ActionMap>, gui: &Rc<Gui>, name: &str, f: impl Fn(&Rc<Gui>) + 'static) {
     let action = gio::SimpleAction::new(name, None);
     let weak = Rc::downgrade(gui);
@@ -286,24 +277,15 @@ struct Windows {
 }
 
 struct Gui {
+    app: Rc<App>,
     application: glib::WeakRef<gtk::Application>,
     windows: Windows,
     send_queue: sending::SendQueue,
-    folder_state: folders_view::FolderState,
     rows: rows::RowState,
-    reminders: calendar::reminders::Reminders,
+    calendar_watch: RefCell<Option<calendar::reminders::CalendarWatch>>,
     timer: RefCell<Option<(Instant, glib::SourceId)>>,
-    cfg: RefCell<Arc<Config>>,
     account_style: gtk::CssProvider,
-    calendar_timer: RefCell<Option<glib::SourceId>>,
-    paths: Paths,
-    store: Store,
-    engine: live::LiveSync,
     connectivity: connectivity::Connectivity,
-    contact_sync: connectivity::Refresh,
-    invite_check_due: Cell<bool>,
-    calendar_sync: connectivity::Refresh,
-    rx: mpsc::Receiver<Event>,
     window: gtk::ApplicationWindow,
     #[cfg(target_os = "macos")]
     menubar: gtk::PopoverMenuBar,
@@ -324,8 +306,6 @@ struct Gui {
     preview_paned: gtk::Paned,
     layout: Cell<layout::Layout>,
     sidebar: sidebar::Sidebar,
-    view: Cell<View>,
-    threaded: Cell<bool>,
     compose_headers: RefCell<Vec<String>>,
     /// The message shown, its Text/HTML choice, and when it was shown.
     shown: Cell<Option<(i64, thurn_render::Choice)>>,
@@ -333,26 +313,15 @@ struct Gui {
     render_check: Cell<startup::RenderCheck>,
     /// Per-message preference for the sender's Original layout.
     original: Cell<bool>,
-    /// Retain the original folder for each moved message until the undo action expires.
-    last_act: RefCell<Option<(Vec<UndoMove>, Instant)>>,
     undo_act: gtk::Button,
     saved_btn: gtk::MenuButton,
-    /// Notify only for messages above this inbox ID watermark.
-    notified_upto: Cell<i64>,
-    notification_pending: Cell<bool>,
     #[cfg(unix)]
     badge: Rc<badge::Badge>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tray: tray::Tray,
     quitting: Cell<bool>,
-    launched: i64,
-    synced_inboxes: Vec<i64>,
     /// Negative IDs identify .eml files opened outside the store.
     next_file_id: Cell<i64>,
-    pub(crate) files: RefCell<std::collections::HashMap<i64, Arc<Vec<u8>>>>,
-    /// what thurn has done, for Tools → Activity (and the window while open)
-    manual_scan: RefCell<Option<Arc<AtomicBool>>>,
-    pub(crate) activity: RefCell<std::collections::VecDeque<tools::Entry>>,
     pub(crate) menu_state: menus::State,
     /// Time the status display independently of the activity history.
     status_at: Cell<Instant>,
@@ -371,16 +340,10 @@ struct Gui {
     /// message text size (View → Zoom), and the style that applies it
     zoom: Cell<f64>,
     zoom_css: gtk::CssProvider,
-    contacts: thurn_core::contacts::Book,
-    contacts_generation: Cell<u64>,
-    checks: thurn_core::checks::Background,
-    checks_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     weak: std::rc::Weak<Gui>,
-    spam_pending: RefCell<HashSet<i64>>,
     state_path: std::path::PathBuf,
     undo: gtk::Box,
     pending_exit: RefCell<Option<background::Exit>>,
-    pending_flags: Cell<usize>,
     /// Exit in pending_exit wait only on flag saves.
     flags_exit: Cell<bool>,
     /// The message's own HTML, rendered (cleaned, nothing can load).
@@ -388,9 +351,12 @@ struct Gui {
     html: html_api::Reader,
 }
 
-impl Gui {
-    fn cfg(&self) -> Arc<Config> { self.cfg.borrow().clone() }
+impl std::ops::Deref for Gui {
+    type Target = App;
+    fn deref(&self) -> &App { &self.app }
+}
 
+impl Gui {
     fn rc(&self) -> Rc<Self> {
         self.weak.upgrade().expect("live GUI")
     }
@@ -418,23 +384,6 @@ thread_local! {
     static GUI: RefCell<Option<Rc<Gui>>> = const { RefCell::new(None) };
 }
 
-/// Freedesktop notification servers (KDE, XFCE, dunst, mako) read the body as markup, so a
-/// subject such as `<a href=…>` would become a clickable link. Other backends show plain text,
-/// where escaping would show `&lt;`. Replace the markup characters with look-alikes everywhere,
-/// and drop control, bidi and zero-width characters that reorder or hide text.
-fn notification_text(s: &str) -> String {
-    s.chars()
-        .filter_map(|c| match c {
-            '<' => Some('\u{2039}'),
-            '>' => Some('\u{203a}'),
-            '&' => Some('\u{ff06}'),
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => None,
-            c if c.is_control() => Some(' '),
-            c => Some(c),
-        })
-        .collect()
-}
-
 fn notify(app: &gtk::Application, key: &str, title: &str, body: &str, message: Option<i64>) {
     let (title, body) = (notification_text(title), notification_text(body));
     #[cfg(target_os = "macos")]
@@ -458,12 +407,6 @@ fn send_notification(app: &gtk::Application, key: &str, title: &str, body: &str,
 
 #[cfg(test)]
 mod notification_tests {
-    #[test]
-    fn notification_text_cannot_form_markup() {
-        let s = super::notification_text("<a href=\"https://x\">Q&A</a>\u{202e}fdp.exe\r\nnext\u{200b}");
-        assert_eq!(s, "\u{2039}a href=\"https://x\"\u{203a}Q\u{ff06}A\u{2039}/a\u{203a}fdp.exe  next");
-        assert!(!s.contains(['<', '>', '&', '\u{202e}', '\r', '\n', '\u{200b}']));
-    }
 }
 
 fn menus(app: &gtk::Application) {

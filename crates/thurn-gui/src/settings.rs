@@ -13,6 +13,7 @@ mod sync;
 mod storage;
 
 use google::GoogleForm;
+use thurn_app::settings::{AcctType, oauth_in_use};
 use registration::OAuthRegistration;
 use crate::{Gui, PRIVACY_URL};
 use gtk::prelude::*;
@@ -27,40 +28,6 @@ const SECRET_HINT: &str = "Save securely on this device";
 /// DAV credentials can use a separate keyring entry from the mail account.
 fn secret_kind(path: &[&str]) -> &'static str {
     match path.first() { Some(&"dav") => "dav", Some(&"cal") => "cal", _ => "password" }
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum AcctType {
-    Imap,
-    Gmail,
-    ICloud,
-    Microsoft,
-    Jmap,
-}
-
-impl AcctType {
-    fn of(a: &thurn_core::config::Account) -> Self {
-        use thurn_core::config::{Auth, Provider};
-        match &a.auth {
-            _ if a.jmap.is_some() => AcctType::Jmap,
-            Auth::Oauth2 { provider: Provider::Google, .. } => AcctType::Gmail,
-            Auth::Password { .. } if a.icloud_server() => AcctType::ICloud,
-            Auth::Password { .. } if a.google_server()
-                && [&a.cal, &a.dav].iter().all(|d| d.as_ref().is_none_or(|d| d.enabled == Some(false))) => AcctType::Gmail,
-            Auth::Oauth2 { provider: Provider::Microsoft, .. } => AcctType::Microsoft,
-            _ => AcctType::Imap,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            AcctType::Imap => "IMAP",
-            AcctType::Gmail => "Google",
-            AcctType::ICloud => "iCloud",
-            AcctType::Microsoft => "Microsoft 365",
-            AcctType::Jmap => "JMAP",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1124,7 +1091,7 @@ impl Settings {
 
         let signed_in = acct.oauth_provider().is_some() && self.gui.upgrade()
             .is_some_and(|gui| thurn_core::oauth::signed_in(&acct, &gui.paths));
-        if acct.oauth_provider().is_some() && (signed_in || kind != AcctType::Gmail || google::oauth_in_use(&cfg, &acct)) {
+        if acct.oauth_provider().is_some() && (signed_in || kind != AcctType::Gmail || oauth_in_use(&cfg, &acct)) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             row.append(&gtk::Label::new(Some(if signed_in { "Signed in" } else { "Signed out" })));
             let button = gtk::Button::with_label(if signed_in { "Sign Out…" } else { "Sign In…" });

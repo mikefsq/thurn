@@ -1,43 +1,11 @@
 use super::*;
 
-impl Model {
-    pub(super) fn block_reason(&self, i: usize) -> Option<(String, usize)> {
-        use cal::TaskBlock::*;
-        if self.items[i].finished() {
-            return None;
-        }
-        let title = |j: usize| &self.items[j].task.summary;
-        let deferred = |j: usize| match &self.items[j].task.start {
-            Some(TaskDate::Day(d)) => format!("Deferred until {d}"),
-            Some(TaskDate::Time { local, zone }) => format!(
-                "Deferred until {} {}",
-                local.strftime("%F %H:%M"),
-                zone.as_deref().unwrap_or("local")
-            ),
-            None => "Deferred".into(),
-        };
-        Some(match self.context[i].blocker? {
-            Paused(j) if j == i => ("Paused".into(), j),
-            Paused(j) => (format!("Paused by {}", title(j)), j),
-            Deferred(j) if j == i => (deferred(j), j),
-            Deferred(j) => (format!("{} · from {}", deferred(j), title(j)), j),
-            Predecessor(j) => {
-                let why = match self.context[j].blocker {
-                    Some(Deferred(k)) => format!(" · {}", deferred(k)),
-                    Some(Paused(_)) => " · paused".into(),
-                    _ if self.items[j].finished() => " · unfinished subtasks".into(),
-                    _ => String::new(),
-                };
-                (format!("Waiting for {}{why}", title(j)), j)
-            }
-        })
-    }
-    pub(super) fn source_jump(&self, source: usize) -> impl Fn(&Rc<TaskWindow>) + use<> {
-        let row = &self.items[source];
-        let id = row.id();
-        let list = row.task.binding.list.id;
-        move |w| w.jump(list.to_string(), &id)
-    }
+/// Opens the list of the task that causes a block or an inherited date.
+pub(super) fn source_jump(m: &Model, source: usize) -> impl Fn(&Rc<TaskWindow>) + use<> {
+    let row = &m.items[source];
+    let id = row.id();
+    let list = row.task.binding.list.id;
+    move |w| w.jump(list.to_string(), &id)
 }
 impl TaskWindow {
     pub(super) fn row_contents(
@@ -220,7 +188,7 @@ impl TaskWindow {
             } else {
                 "Due"
             };
-            let mut when = widgets::relative(date, day);
+            let mut when = dates::relative(date, day);
             if !planned
                 && ctx.dates.deadline.is_some_and(|(_, j)| m.items[j].task.due_has_time())
                 && let Some(dt) = due

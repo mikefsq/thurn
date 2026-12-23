@@ -55,24 +55,6 @@ impl TaskWindow {
     }
 }
 
-pub(super) fn relative(day: Date, today: Date) -> String {
-    if day == today {
-        return "Today".into();
-    }
-    if today.checked_add(1.day()).ok() == Some(day) {
-        return "Tomorrow".into();
-    }
-    if today.checked_sub(1.day()).ok() == Some(day) {
-        return "Yesterday".into();
-    }
-    day.strftime(if day.year() == today.year() {
-        "%b %-d"
-    } else {
-        "%b %-d, %Y"
-    })
-    .to_string()
-}
-
 // Date-only values stay civil dates. Retain a timed deadline's original zone
 // (including floating time) when only the day changes.
 pub(super) fn pick(

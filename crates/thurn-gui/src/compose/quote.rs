@@ -2,7 +2,6 @@
 use super::*;
 use crate::richtext::RichEditor;
 use thurn_core::compose::RichQuote;
-use thurn_core::config::{ComposePrefs, Format, ReplyFormat};
 
 pub(crate) struct Response {
     pub(super) original: OriginalMessage,
@@ -44,20 +43,6 @@ impl Compose {
             });
             Self::open(&gui, draft, Some(Response { original, quote }), kind);
         });
-    }
-}
-
-pub(super) fn start_rich(prefs: &ComposePrefs, draft: &Draft) -> bool {
-    if draft.html.is_some() {
-        return true;
-    }
-    match draft.original_format {
-        Some(original) => match prefs.reply_format {
-            ReplyFormat::Original => original == Format::Rich,
-            ReplyFormat::Plain => false,
-            ReplyFormat::Rich => true,
-        },
-        None => draft.replaces.is_none() && prefs.format == Format::Rich,
     }
 }
 
@@ -189,6 +174,7 @@ fn response(g: &Rc<Gui>, draft: Draft, raw: &[u8], kind: Option<ReplyKind>) -> R
 #[test]
 #[ignore = "requires GTK, a temporary THURN_HOME and THURN_TEST_BLITZ_BIN"]
 fn quoted_formats() -> anyhow::Result<()> {
+    use thurn_core::config::{ComposePrefs, ReplyFormat};
     let (_app, g, _db, _, _) = crate::live::tests::test_mailboxes()?;
     let raw = concat!(
         "From: Sender <sender@example.net>\r\nTo: first@example.org\r\nSubject: Report\r\n",

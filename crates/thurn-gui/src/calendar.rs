@@ -9,7 +9,6 @@ mod files;
 mod sidebar;
 mod views;
 mod timeline;
-use timeline::*;
 mod jobs;
 mod window;
 #[cfg(feature = "dev-shots")]
@@ -26,6 +25,7 @@ use thurn_core::compose::Addr;
 use thurn_core::config::Config;
 use thurn_core::invite;
 use thurn_core::graph_calendar::{self, EventAttachment};
+use thurn_app::events::{layout::{self, *}, save::{self, Scope}, text::{self, *}};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
@@ -42,27 +42,6 @@ enum View {
 const HOUR: f64 = 48.0;
 /// Width of the hours column.
 const GUTTER: f64 = 56.0;
-/// Times snap to quarter hours when dragging.
-const SNAP: i64 = 15;
-/// Minimum clickable height for short or zero-duration events, measured in minutes.
-const MIN_EVENT_MINUTES: i64 = 20;
-
-#[derive(Clone)]
-enum Drag {
-    /// Offset from event start to the pointer in minutes, preserving the grab position during a
-    /// drag.
-    Move { occ: Occurrence, grab: i64 },
-    Resize { occ: Occurrence },
-    Create { day: usize, at: i64 },
-}
-
-/// Where a drag would put things: (day column, start and end minutes).
-#[derive(Clone, Copy)]
-struct Ghost {
-    day: usize,
-    start: i64,
-    end: i64,
-}
 
 type MenuAction = Box<dyn Fn(&Rc<CalendarWin>)>;
 type WinFn = fn(&Rc<CalendarWin>);
@@ -103,8 +82,8 @@ pub struct CalendarWin {
     mini_quiet: Cell<bool>,
     body: gtk::Box,
     search: gtk::SearchEntry,
-    status: gtk::Label,
-    jobs: crate::jobs::Serial<Self>,
+    pub(crate) status: gtk::Label,
+    pub(crate) jobs: crate::jobs::Serial<Self>,
     toggles: RefCell<Vec<(View, gtk::ToggleButton)>>,
     area: RefCell<Option<gtk::DrawingArea>>,
     hits: RefCell<Vec<Hit>>,
@@ -132,11 +111,6 @@ pub struct CalendarWin {
     new_task: gtk::Entry,
 }
 
-pub(crate) fn palette(i: usize) -> &'static str {
-    const P: [&str; 8] = ["#3b82f6", "#16a34a", "#d97706", "#db2777", "#7c3aed", "#0891b2", "#dc2626", "#65a30d"];
-    P[i % P.len()]
-}
-
 /// A calendar's color: its own, else one from the palette that stays the same.
 fn rgba_of(c: &Calendar) -> gtk::gdk::RGBA {
     gtk::gdk::RGBA::parse(if c.color.len() == 7 { c.color.as_str() } else { palette(c.id as usize) }).unwrap_or(gtk::gdk::RGBA::BLUE)
@@ -144,16 +118,6 @@ fn rgba_of(c: &Calendar) -> gtk::gdk::RGBA {
 
 fn hex(c: &gtk::gdk::RGBA) -> String {
     format!("#{:02x}{:02x}{:02x}", (c.red() * 255.0).round() as u8, (c.green() * 255.0).round() as u8, (c.blue() * 255.0).round() as u8)
-}
-
-thread_local! {
-    /// `[calendar] time_format = "12h"`: times as 2:30 PM.
-    static TWELVE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// The format for a time of day (14:30, or 2:30 PM).
-fn hm() -> &'static str {
-    if TWELVE.with(Cell::get) { "%-I:%M %p" } else { "%H:%M" }
 }
 
 use thurn_core::calendar::input::typed_time as parse_time;
@@ -176,21 +140,12 @@ impl CalendarWin {
         self.cals.borrow().iter().find(|c| c.id == id).cloned()
     }
 
-    /// The first day of the week holding `d` (Monday, or Sunday by setting).
     fn week_start(&self, d: Date) -> Date {
-        if self.prefs.borrow().sunday_first() {
-            d - i64::from(d.weekday().to_sunday_zero_offset()).days()
-        } else {
-            cal::week_start(d)
-        }
+        layout::week_start(&self.prefs.borrow(), d)
     }
 
     fn weekday_names(&self, short: bool) -> Vec<&'static str> {
-        let mut v = if short { vec!["M", "T", "W", "T", "F", "S", "S"] } else { vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] };
-        if self.prefs.borrow().sunday_first() {
-            v.rotate_right(1);
-        }
-        v
+        layout::weekday_names(&self.prefs.borrow(), short)
     }
 
     fn default_len(&self) -> SignedDuration {
@@ -275,7 +230,7 @@ impl CalendarWin {
     pub(super) fn apply_preferences(self: &Rc<Self>, prefs: &thurn_core::config::CalendarPrefs, collections: bool) {
         let old = self.prefs.replace(prefs.clone());
         if old.day_start != prefs.day_start { self.timeline_offset.set(None); }
-        if old.time_format != prefs.time_format { TWELVE.with(|t| t.set(prefs.twelve_hour())); }
+        if old.time_format != prefs.time_format { text::set_twelve_hour(prefs.twelve_hour()); }
         if old.timezone_support != prefs.timezone_support {
             self.zone_selector.set_visible(prefs.timezone_support);
             if !prefs.timezone_support { self.zone_selector.set_selected(0); }
@@ -325,27 +280,6 @@ impl CalendarWin {
 
 }
 
-/// A tooltip: when, where, what.
-fn describe(o: &Occurrence) -> String {
-    let when = if o.all_day {
-        let last = last_day(o.end);
-        if last > o.start.date() { format!("{} – {}", o.start.strftime("%a %-d %b"), last.strftime("%a %-d %b")) } else { format!("{} (all day)", o.start.strftime("%a %-d %b")) }
-    } else {
-        format!("{} {}–{}", o.start.strftime("%a %-d %b"), o.start.strftime(hm()), o.end.strftime(hm()))
-    };
-    let mut s = format!("{}\n{when}", o.summary);
-    if !o.location.is_empty() {
-        s += &format!("\n{}", o.location);
-    }
-    if let Some(z) = &o.tzid {
-        s += &format!("\n({z})");
-    }
-    if o.recurring {
-        s += "\n(repeats)";
-    }
-    s
-}
-
 impl Gui {
     pub(crate) fn show_calendar_invitation(self: &Rc<Self>, calendar: i64, id: i64, inv: &invite::Invite) {
         let already_open = self.windows.calendar.borrow().is_some();
@@ -373,33 +307,6 @@ impl Gui {
 #[cfg(test)]
 mod time_tests {
     use super::*;
-
-    #[test]
-    fn displayed_calendar_days_across_dst() {
-        let tz = cal::zone("America/Los_Angeles");
-        for day in [(2026, 3, 8), (2026, 11, 1)] {
-            let date = Date::new(day.0, day.1, day.2).unwrap();
-            let end = cal::midnight(tz, date.tomorrow().unwrap());
-            assert_eq!(last_day(end), date);
-            assert_eq!(wall_minutes(end, date), 1440);
-            let noon = cal::at_local(tz, date.at(12, 0, 0, 0)).unwrap();
-            assert_eq!(wall_minutes(noon, date), 720);
-        }
-    }
-
-    #[test]
-    fn short_events_get_room() {
-        // Cover events shorter than the minimum visible height.
-        let l = day_layout(&[(540, 540), (550, 555), (560, 600)]);
-        assert_eq!(l[0], (0, 540, 560, 0, 2));
-        assert_eq!(l[1], (1, 550, 570, 1, 2));
-        assert_eq!(l[2], (2, 560, 600, 0, 2));
-        // Adjacent display boxes can use the full column width.
-        let l = day_layout(&[(600, 600), (620, 620)]);
-        assert_eq!(l, vec![(0, 600, 620, 0, 1), (1, 620, 640, 0, 1)]);
-        // Keep the minimum display height within the day boundary.
-        assert_eq!(day_layout(&[(1440, 1440)]), vec![(0, 1420, 1440, 0, 1)]);
-    }
 
     #[test]
     fn typed_times() {

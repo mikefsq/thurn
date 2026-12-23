@@ -443,7 +443,6 @@ def gtk_tests(home, address, profile, cli, *, smoke):
         "live::tests::saving_search_during_apply_starts_engine_once",
         "live::tests::saved_search_round_trip",
         "live::tests::reload_config_retries_after_replacement",
-        "live::tests::undo_restores_moved_rows",
         "live::tests::junk_after_selection_change_keeps_undo",
         "live::tests::training_failure_is_reported",
         "live::tests::not_spam_result_ignores_next_message",

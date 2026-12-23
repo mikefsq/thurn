@@ -3,16 +3,16 @@ use crate::{Gui, dialogs};
 use anyhow::{Context, Result, ensure};
 use gtk::{gdk, glib, prelude::*};
 use jiff::{Timestamp, ToSpan, civil::Date};
-use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     rc::{Rc, Weak},
 };
 use thurn_core::{
-    calendar::{self as cal, Calendar, MailSource, TaskAction, TaskChange, TaskContext, TaskDate, TaskEdit, TaskItem},
+    calendar::{self as cal, Calendar, MailSource, TaskAction, TaskChange, TaskDate, TaskEdit, TaskItem},
     store::Row,
 };
+use thurn_app::tasks::{Model, PREFS, Prefs, VIEWS, dates};
 
 mod capture;
 mod changes;
@@ -33,137 +33,6 @@ mod search;
 mod tests;
 mod views;
 mod widgets;
-
-const PREFS: &str = "tasks.window.v1";
-const VIEWS: [&str; 12] = [
-    "Inbox",
-    "Today",
-    "Upcoming",
-    "Available",
-    "All Tasks",
-    "Projects",
-    "Review",
-    "Completed",
-    "Changed",
-    "Flagged",
-    "Tags",
-    "Untagged",
-];
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Prefs {
-    width: i32,
-    height: i32,
-    left: i32,
-    right: i32,
-    hide_nav: bool,
-    hide_inspector: bool,
-    view: String,
-    collapsed: HashSet<String>,
-    nav_closed: HashSet<String>,
-    nav_open: HashSet<String>,
-    exclude_all: HashSet<String>,
-    exclude_today: HashSet<String>,
-    mini_calendar: bool,
-    compact: bool,
-    hide_events: bool,
-    organize: organize::Catalogue,
-    saved: Vec<views::Saved>,
-}
-impl Prefs {
-    fn includes(&self, view: &str, item: &TaskItem) -> bool {
-        let hidden = match view {
-            "All Tasks" => &self.exclude_all,
-            "Today" => &self.exclude_today,
-            _ => return true,
-        };
-        hidden.is_empty() || !hidden.contains(&item.task.binding.list.id.to_string())
-    }
-}
-#[derive(Default)]
-struct Model {
-    lists: Vec<Calendar>,
-    labels: Vec<String>,
-    items: Vec<TaskItem>,
-    context: Vec<TaskContext>,
-}
-impl Model {
-    fn index(&self, id: i64) -> usize {
-        self.lists
-            .iter()
-            .position(|c| c.id == id)
-            .expect("task belongs to loaded list")
-    }
-    fn load(store: &thurn_core::store::Store, cfg: &thurn_core::config::Config) -> Result<Self> {
-        let mut lists = Vec::new();
-        let mut labels = Vec::new();
-        for c in cal::visible_calendars(store, cfg)? {
-            if !c.has_tasks() || !c.tasks_visible(store)? {
-                continue;
-            }
-            labels.push(format!(
-                "{} · {}",
-                c.display_label(),
-                if c.is_local() {
-                    "On this computer".into()
-                } else {
-                    cfg.account_label(&c.account).to_owned()
-                }
-            ));
-            lists.push(c);
-        }
-        let items = cal::task_items(store, &lists)?;
-        let context = cal::task_context(&items, Timestamp::now());
-        Ok(Self {
-            items,
-            lists,
-            labels,
-            context,
-        })
-    }
-}
-
-pub(super) struct SidebarTask {
-    pub id: String,
-    pub title: String,
-    pub detail: String,
-}
-
-// Run on the sidebar's reader thread. Reuse the outline's list visibility,
-// effective dates and search terms without creating a Tasks window.
-pub(super) fn sidebar_tasks(
-    db: &thurn_core::store::Store,
-    cfg: &thurn_core::config::Config,
-    query: &str,
-) -> Result<Vec<SidebarTask>> {
-    let m = Model::load(db, cfg)?;
-    let today = jiff::Zoned::now().date();
-    let words = search::terms(query);
-    let mut open: Vec<_> = m
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| !r.finished() && search::matches(&m, *i, &words, today))
-        .collect();
-    open.sort_by_key(|(i, _)| m.context[*i].dates.due().map_or(i64::MAX, |d| d.instant.as_second()));
-    Ok(open
-        .into_iter()
-        .map(|(i, r)| {
-            let dates = m.context[i].dates;
-            let mut detail = m.lists[m.index(r.task.calendar)].display_label();
-            if let Some(d) = dates.due() {
-                detail = format!("Due {} · {detail}", widgets::relative(d.date(), today));
-            } else if let Some(d) = dates.planned() {
-                detail = format!("Planned {} · {detail}", widgets::relative(d, today));
-            }
-            SidebarTask {
-                id: r.id(),
-                title: r.task.summary.clone(),
-                detail,
-            }
-        })
-        .collect())
-}
 
 pub(crate) struct TaskWindow {
     gui: Weak<Gui>,

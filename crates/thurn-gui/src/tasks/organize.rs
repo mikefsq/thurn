@@ -1,138 +1,8 @@
 // Folders, tag definitions and personal order are local. Only an explicit
 // assignment, rename or deletion changes a provider's task categories.
 use super::*;
+pub(super) use thurn_app::tasks::organize::*;
 use std::collections::{BTreeMap, HashMap};
-
-#[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct Catalogue {
-    pub tags: BTreeMap<String, Tag>,
-    pub folders: BTreeMap<String, String>,
-    pub filing: HashMap<String, String>,
-    pub projects: HashSet<String>,
-    pub selected: HashSet<String>,
-    pub all: bool,
-    pub retired: bool,
-}
-
-#[derive(Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct Tag {
-    pub name: String,
-    pub parent: String,
-    pub dropped: bool,
-    pub order: Vec<String>,
-}
-
-pub(super) struct TagUndo {
-    key: String,
-    before: Tag,
-    after: Option<String>,
-    children: Vec<String>,
-}
-
-pub(super) fn has(r: &TaskItem, name: &str) -> bool {
-    r.task
-        .categories
-        .iter()
-        .any(|s| s.to_lowercase() == name.to_lowercase())
-}
-
-impl Model {
-    pub(super) fn project_of(&self, i: usize) -> Option<usize> {
-        std::iter::successors(Some(i), |&j| self.context[j].parent).find(|&j| self.items[j].workflow.project)
-    }
-    pub(super) fn path(&self, i: usize) -> String {
-        let mut path = std::iter::successors(Some(i), |&j| self.context[j].parent)
-            .map(|j| self.items[j].task.summary.as_str())
-            .collect::<Vec<_>>();
-        path.push(&self.labels[self.index(self.items[i].task.calendar)]);
-        path.reverse();
-        path.join(" › ")
-    }
-}
-
-impl Catalogue {
-    pub fn import(&mut self, m: &Model) {
-        let mut known: HashSet<_> = self.tags.values().map(|t| t.name.to_lowercase()).collect();
-        for name in m.items.iter().flat_map(|r| &r.task.categories) {
-            if !name.is_empty() && known.insert(name.to_lowercase()) {
-                self.insert(name, "");
-            }
-        }
-    }
-    pub fn insert(&mut self, name: &str, parent: &str) -> String {
-        let key = glib::uuid_string_random().to_string();
-        self.tags.insert(
-            key.clone(),
-            Tag {
-                name: name.into(),
-                parent: parent.into(),
-                ..Default::default()
-            },
-        );
-        key
-    }
-    pub fn find(&self, name: &str) -> Option<String> {
-        self.tags
-            .iter()
-            .find(|(_, t)| t.name.to_lowercase() == name.to_lowercase())
-            .map(|(id, _)| id.clone())
-    }
-    pub fn path(&self, id: &str) -> String {
-        let mut names = vec![];
-        let mut next = self.tags.get(id);
-        while let Some(tag) = next {
-            if names.len() >= self.tags.len() {
-                break;
-            }
-            names.push(tag.name.as_str());
-            next = self.tags.get(&tag.parent);
-        }
-        names.reverse();
-        names.join(" › ")
-    }
-    pub fn ordered(&self) -> Vec<String> {
-        let mut ids: Vec<_> = self
-            .tags
-            .iter()
-            .filter(|(_, t)| !t.dropped || self.retired)
-            .map(|(k, _)| k.clone())
-            .collect();
-        ids.sort_by_cached_key(|id| self.path(id).to_lowercase());
-        ids
-    }
-    pub fn includes_project(&self, id: &str, view: &str) -> bool {
-        if let Some(folder) = view.strip_prefix("folder:") {
-            return self.filing.get(id).is_some_and(|f| f == folder);
-        }
-        self.projects.is_empty() || self.projects.contains(id)
-    }
-    pub fn folder_label(&self, view: &str) -> Option<String> {
-        self.folders.get(view.strip_prefix("folder:")?).cloned()
-    }
-    pub fn includes_task(&self, r: &TaskItem) -> bool {
-        if self.selected.is_empty() && (self.retired || !self.tags.values().any(|t| t.dropped)) {
-            return !r.task.categories.is_empty();
-        }
-        let mut tags = self.tags.iter().filter(|(id, t)| {
-            (!t.dropped || self.retired) && (self.selected.is_empty() || self.selected.contains(*id))
-        });
-        if self.all && !self.selected.is_empty() {
-            tags.clone().next().is_some() && tags.all(|(_, t)| has(r, &t.name))
-        } else {
-            tags.any(|(_, t)| has(r, &t.name))
-        }
-    }
-    pub fn sort(&self, key: &str, m: &Model, rows: &mut [(usize, bool)]) {
-        if let Some(t) = self.tags.get(key)
-            && !t.order.is_empty()
-        {
-            let rank: HashMap<_, _> = t.order.iter().enumerate().map(|(n, id)| (id, n)).collect();
-            rows.sort_by_cached_key(|(i, _)| rank.get(&m.items[*i].id()).copied().unwrap_or(usize::MAX));
-        }
-    }
-}
 
 impl TaskWindow {
     pub(super) fn reorganize(self: &Rc<Self>, f: impl FnOnce(&mut Catalogue)) {
@@ -399,37 +269,7 @@ impl TaskWindow {
         lists: &HashSet<i64>,
         m: &Model,
     ) {
-        let mut actions = vec![];
-        let mut partial = false;
-        for r in &m.items {
-            if !has(r, old) {
-                continue;
-            }
-            if !lists.contains(&r.task.calendar) {
-                partial = true;
-                continue;
-            }
-            let tags = r
-                .task
-                .categories
-                .iter()
-                .filter_map(|s| {
-                    if s.to_lowercase() == old.to_lowercase() {
-                        new.clone()
-                    } else {
-                        Some(s.clone())
-                    }
-                })
-                .collect();
-            actions.push(TaskAction::Edit(
-                Box::new(r.clone()),
-                TaskEdit {
-                    categories: Some(tags),
-                    ..Default::default()
-                },
-                r.workflow.clone(),
-            ));
-        }
+        let (actions, partial) = m.tag_actions(old, new.as_deref(), lists);
         if actions.is_empty() {
             if !partial {
                 self.finish_tag(key, old, new.as_deref());
@@ -441,82 +281,26 @@ impl TaskWindow {
         let (key, old) = (key.to_owned(), old.to_owned());
         self.save_batch(actions, false, None, move |w| {
             if !partial {
-                let p = w.prefs.borrow();
-                if let Some(t) = p.organize.tags.get(&key)
+                let undo = w.prefs.borrow().organize.tag_undo(&key, new.clone());
+                if let Some(undo) = undo
                     && let Some(entry) = w.undo.borrow_mut().last_mut()
                 {
-                    entry.tag = Some(TagUndo {
-                        key: key.clone(),
-                        before: t.clone(),
-                        after: new.clone(),
-                        children: p
-                            .organize
-                            .tags
-                            .iter()
-                            .filter(|(_, t)| t.parent == key)
-                            .map(|(id, _)| id.clone())
-                            .collect(),
-                    });
+                    entry.tag = Some(undo);
                 }
-                drop(p);
                 w.finish_tag(&key, &old, new.as_deref());
             }
         });
     }
     pub(super) fn restore_tag(&self, d: &TagUndo) {
-        let mut p = self.prefs.borrow_mut();
-        let cat = &mut p.organize;
-        // A later local edit can reuse the old name. Never overwrite it.
-        if cat.find(&d.before.name).is_some_and(|k| k != d.key) {
-            return;
-        }
-        if let Some(new) = &d.after {
-            if cat.tags.get(&d.key).is_some_and(|tag| tag.name == *new) {
-                drop(p);
-                self.finish_tag(&d.key, new, Some(&d.before.name));
-            }
-        } else {
-            cat.tags.insert(d.key.clone(), d.before.clone());
-            for k in &d.children {
-                if let Some(t) = cat.tags.get_mut(k)
-                    && t.parent == d.before.parent
-                {
-                    t.parent = d.key.clone();
-                }
-            }
-            drop(p);
-            self.persist();
+        let restored = self.prefs.borrow_mut().organize.restore_tag(d);
+        match restored {
+            Restored::Renamed(new) => self.finish_tag(&d.key, &new, Some(&d.before.name)),
+            Restored::Recreated => self.persist(),
+            Restored::Unchanged => {}
         }
     }
     fn finish_tag(&self, key: &str, old: &str, new: Option<&str>) {
-        let mut p = self.prefs.borrow_mut();
-        let cat = &mut p.organize;
-        if let Some(name) = new {
-            if let Some(t) = cat.tags.get_mut(key) {
-                t.name = name.to_owned();
-            }
-        } else {
-            cat.selected.remove(key);
-            if let Some(t) = cat.tags.remove(key) {
-                for child in cat.tags.values_mut().filter(|c| c.parent == key) {
-                    child.parent = t.parent.clone();
-                }
-            }
-        }
-        let dest = new.map_or_else(|| "Tags".into(), |n| format!("tag:{n}"));
-        let target = format!("tag:{old}");
-        if p.view == target {
-            p.view = dest.clone();
-        }
-        for saved in &mut p.saved {
-            if saved.scope == target && new.is_some() {
-                saved.scope = dest.clone();
-            }
-            if let Some(n) = new {
-                saved.rename_tag(old, n);
-            }
-        }
-        drop(p);
+        self.prefs.borrow_mut().finish_tag(key, old, new);
         if let Some(n) = new {
             let query = rename_terms(&self.search.text(), old, n);
             if query != self.search.text() {
@@ -525,22 +309,6 @@ impl TaskWindow {
         }
         self.persist();
     }
-}
-
-pub(super) fn rename_terms(query: &str, old: &str, new: &str) -> String {
-    let mut changed = false;
-    let words = search::terms(query)
-        .into_iter()
-        .map(|s| {
-            if s.trim_start_matches('-').to_lowercase() == format!("tag:{}", old.to_lowercase()) {
-                changed = true;
-                search::term(if s.starts_with('-') { "-tag" } else { "tag" }, new)
-            } else {
-                search::term("", &s)[1..].to_owned()
-            }
-        })
-        .collect::<Vec<_>>();
-    if changed { words.join(" ") } else { query.to_owned() }
 }
 
 impl TaskWindow {

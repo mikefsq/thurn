@@ -1,63 +1,24 @@
 //! Independent list and reading pane choices for the mail window.
 use super::*;
+pub(super) use thurn_app::ui_state::{Layout, Pane};
 
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(super) enum Pane {
-    #[default]
-    Bottom,
-    Right,
-    Hidden,
-}
-
-impl Pane {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "bottom" => Some(Self::Bottom),
-            "right" => Some(Self::Right),
-            "hidden" => Some(Self::Hidden),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Bottom => "bottom",
-            Self::Right => "right",
-            Self::Hidden => "hidden",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct Layout {
-    pub pane: Pane,
-    pub multiline: bool,
-    pub preview_lines: u32,
-    pub folders_hidden: bool,
-    pub folder_width: Option<i32>,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-}
-
-impl Layout {
-    pub fn apply(self, paned: &gtk::Paned) {
-        let right = self.pane == Pane::Right;
-        paned
-            .end_child()
-            .unwrap()
-            .set_visible(self.pane != Pane::Hidden);
-        if self.pane != Pane::Hidden {
-            paned.set_orientation(if right {
-                gtk::Orientation::Horizontal
-            } else {
-                gtk::Orientation::Vertical
-            });
-            paned.set_position(if right {
-                self.width.unwrap_or(370)
-            } else {
-                self.height.unwrap_or(330)
-            });
-        }
+pub(super) fn apply(layout: Layout, paned: &gtk::Paned) {
+    let right = layout.pane == Pane::Right;
+    paned
+        .end_child()
+        .unwrap()
+        .set_visible(layout.pane != Pane::Hidden);
+    if layout.pane != Pane::Hidden {
+        paned.set_orientation(if right {
+            gtk::Orientation::Horizontal
+        } else {
+            gtk::Orientation::Vertical
+        });
+        paned.set_position(if right {
+            layout.width.unwrap_or(370)
+        } else {
+            layout.height.unwrap_or(330)
+        });
     }
 }
 
@@ -82,7 +43,7 @@ impl Gui {
         let old = layout.pane;
         layout.pane = pane;
         self.layout.set(layout);
-        layout.apply(&self.preview_paned);
+        apply(layout, &self.preview_paned);
         if pane == Pane::Hidden {
             self.shown.set(None);
             self.shown_at.set(None);
@@ -262,7 +223,7 @@ fn account_colors_follow_messages() -> anyhow::Result<()> {
     for (id, name) in [(first, "first"), (second, "second")] {
         assert_eq!(
             names[&id].color,
-            Some(gtk::gdk::RGBA::parse(g.cfg().account_color(name))?)
+            g.cfg().account_color(name)
         );
     }
     assert_ne!(names[&first].color, names[&second].color);

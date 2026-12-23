@@ -1,6 +1,7 @@
 //! Google sign-in: an app password for mail, OAuth for the ticked services, or both.
 use super::{Kind, SECRET_HINT, Settings, Value, accounts};
 use accounts::GoogleAccess;
+use thurn_app::settings::oauth_in_use;
 use gtk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -26,15 +27,6 @@ pub(super) struct GoogleForm {
     /// Mail, Calendar, Contacts, Tasks.
     services: [gtk::CheckButton; 4],
     pub needs_sign_in: bool,
-}
-
-/// Whether anything signs in through this account's Google OAuth grant.
-pub(super) fn oauth_in_use(cfg: &Config, acct: &Account) -> bool {
-    let name = Some(acct.name.as_str());
-    GoogleAccess::of(acct).oauth()
-        || cfg.dav.iter().any(|d| d.enabled != Some(false) && d.oauth_account.as_deref() == name)
-        || cfg.accounts.iter().flat_map(|a| [&a.dav, &a.cal]).flatten()
-            .any(|d| d.enabled != Some(false) && d.oauth_account.as_deref() == name)
 }
 
 impl GoogleForm {

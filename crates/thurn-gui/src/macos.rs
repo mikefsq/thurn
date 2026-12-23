@@ -161,11 +161,8 @@ pub(super) fn follow_appearance() {
     unsafe { thurn_follow_appearance(apply) };
 }
 
-pub(super) fn legacy_points(value: &str) -> Option<i32> {
-    let percent = value
-        .parse::<i32>()
-        .ok()
-        .filter(|p| (80..=200).contains(p))?;
+pub(super) fn legacy_points(percent: i32) -> Option<i32> {
+    if !(80..=200).contains(&percent) { return None; }
     Some(((crate::theme::font_points() * percent + 50) / 100).clamp(crate::theme::MIN_PT, crate::theme::MAX_PT))
 }
 
@@ -174,7 +171,7 @@ fn appearance_migrates_percentages_and_preserves_reader_zoom() -> std::io::Resul
     let dir = std::env::temp_dir().join(format!("thurn-size-{}", gtk::glib::uuid_string_random()));
     std::fs::create_dir(&dir)?;
     let path = dir.join("gui-state");
-    let initial = crate::UiState::load(&path);
+    let initial = crate::load_state(&path);
     assert_eq!(initial.interface_points, None);
     assert!(!initial.hide_menu_bar);
     for (name, percent, points) in [
@@ -182,18 +179,18 @@ fn appearance_migrates_percentages_and_preserves_reader_zoom() -> std::io::Resul
         ("interface_text_size", 110, 13),
     ] {
         std::fs::write(&path, format!("{name} = {percent}\n"))?;
-        let mut state = crate::UiState::load(&path);
+        let mut state = crate::load_state(&path);
         assert_eq!(state.interface_points, Some(points));
         state.hide_menu_bar = true;
         state.zoom = 1.5;
         state.save(&path);
-        let saved = crate::UiState::load(&path);
+        let saved = crate::load_state(&path);
         assert_eq!(saved.interface_points, Some(points));
         assert!(saved.hide_menu_bar);
         assert_eq!(saved.zoom, 1.5);
     }
     std::fs::write(&path, "interface_points = 0\n")?;
-    assert_eq!(crate::UiState::load(&path).interface_points, None);
+    assert_eq!(crate::load_state(&path).interface_points, None);
     std::fs::remove_file(path)?;
     std::fs::remove_dir(dir)
 }

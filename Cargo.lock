@@ -6195,6 +6195,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "thurn-app"
+version = "0.1.0"
+dependencies = [
+ "age",
+ "anyhow",
+ "async-channel 2.5.0",
+ "async-imap",
+ "base64 0.23.1",
+ "futures-executor",
+ "futures-util",
+ "jiff",
+ "log",
+ "mail-parser",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thurn-auth",
+ "thurn-base",
+ "thurn-ical",
+ "thurn-mail",
+ "thurn-net",
+ "thurn-pim",
+ "thurn-render",
+ "thurn-store",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
 name = "thurn-auth"
 version = "0.1.0"
 dependencies = [
@@ -6276,27 +6309,14 @@ dependencies = [
 name = "thurn-core"
 version = "0.1.0"
 dependencies = [
- "age",
  "anyhow",
- "async-imap",
- "base64 0.23.1",
- "log",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
+ "thurn-app",
  "thurn-auth",
  "thurn-base",
- "thurn-ical",
  "thurn-mail",
  "thurn-net",
  "thurn-pim",
- "thurn-render",
  "thurn-store",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "toml_edit 0.25.22+spec-1.1.0",
  "uuid",
 ]
 
@@ -6316,9 +6336,9 @@ dependencies = [
  "mail-parser",
  "pangocairo",
  "resvg",
- "serde",
  "serde_json",
  "spellbook",
+ "thurn-app",
  "thurn-blitz",
  "thurn-core",
  "thurn-ical",

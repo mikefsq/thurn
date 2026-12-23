@@ -117,9 +117,8 @@ impl Gui {
             Action::Sync => {
                 self.engine.sync_now();
                 self.calendar_sync.request();
-                self.refresh_calendar_if_due();
                 self.contact_sync.request();
-                self.refresh_contacts_if_due();
+                self.sync_pim_if_due();
             }
             #[cfg(target_os = "linux")]
             Action::Quit => self.request_quit(),
@@ -156,7 +155,7 @@ impl Gui {
             let Some(g) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if !g.send_queue.pending.borrow().is_empty() {
+            if !g.outbox.pending.borrow().is_empty() {
                 if !g.background_enabled() { g.request_quit(); return glib::Propagation::Stop; }
                 g.set_status("Wait for pending sends or undo them before hiding Mail.", false);
                 return glib::Propagation::Stop;
@@ -269,7 +268,7 @@ impl Gui {
             });
             return;
         }
-        if !self.send_queue.pending.borrow().is_empty() {
+        if !self.outbox.pending.borrow().is_empty() {
             self.window.present();
             self.pending_exit.replace(Some(exit));
             self.set_status("Thurn will quit after sending. Undo Send keeps it open.", false);

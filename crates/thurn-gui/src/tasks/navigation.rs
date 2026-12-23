@@ -1,36 +1,20 @@
 use super::*;
+use thurn_app::tasks::outline::{Count, Counts};
 use std::collections::HashMap;
 
-impl Model {
-    pub(super) fn project(&self, scope: &str) -> Option<usize> {
-        let id = scope.strip_prefix("project:")?;
-        self.items.iter().position(|r| r.workflow.project && r.id() == id)
+fn append_count(count: Count, b: &gtk::Box) {
+    if count.late > 0 {
+        let late = label(&format!("{} late", count.late));
+        late.add_css_class("error");
+        late.set_tooltip_text(Some(&format!("{} overdue", count.late)));
+        b.append(&late);
+        b.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     }
-}
-#[derive(Default, Clone, Copy)]
-struct Count {
-    total: usize,
-    late: usize,
-}
-impl Count {
-    fn add(&mut self, overdue: bool) {
-        self.total += 1;
-        self.late += usize::from(overdue);
-    }
-    fn append(self, b: &gtk::Box) {
-        if self.late > 0 {
-            let late = label(&format!("{} late", self.late));
-            late.add_css_class("error");
-            late.set_tooltip_text(Some(&format!("{} overdue", self.late)));
-            b.append(&late);
-            b.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        }
-        if self.total > 0 {
-            let total = label(&self.total.to_string());
-            total.add_css_class("dim-label");
-            total.set_tooltip_text(Some(&format!("{} tasks", self.total)));
-            b.append(&total);
-        }
+    if count.total > 0 {
+        let total = label(&count.total.to_string());
+        total.add_css_class("dim-label");
+        total.set_tooltip_text(Some(&format!("{} tasks", count.total)));
+        b.append(&total);
     }
 }
 
@@ -79,7 +63,7 @@ impl TaskWindow {
         title.set_hexpand(true);
         title.set_tooltip_text(Some(text));
         b.append(&title);
-        count.append(b);
+        append_count(count, b);
         let row = gtk::ListBoxRow::new();
         row.set_child(Some(b));
         pad(b, 3);
@@ -190,26 +174,7 @@ impl TaskWindow {
         let Some(g) = self.gui.upgrade() else { return };
         let cfg = g.cfg();
         let today = jiff::Zoned::now().date();
-        let mut counts = [Count::default(); VIEWS.len()];
-        let mut lists = HashMap::<i64, Count>::new();
-        let mut projects = HashMap::<i64, Vec<usize>>::new();
-        for (i, r) in m.items.iter().enumerate() {
-            let late = !r.finished() && m.context[i].dates.due().is_some_and(|v| v.date() < today);
-            for (n, view) in VIEWS.iter().enumerate() {
-                if (matches!(*view, "Completed" | "Changed") || !r.finished())
-                    && self.prefs.borrow().includes(view, r)
-                    && outline::matches_view(view, r, &m.context[i], today)
-                {
-                    counts[n].add(late);
-                }
-            }
-            if !r.finished() {
-                lists.entry(r.task.calendar).or_default().add(late);
-            }
-            if r.workflow.project && (!r.finished() || self.prefs.borrow().view == "Projects") {
-                projects.entry(r.task.calendar).or_default().push(i);
-            }
-        }
+        let Counts { views, lists, projects } = m.counts(&self.prefs.borrow(), today);
         let icons = [
             "mail-unread-symbolic",
             "weather-clear-symbolic",
@@ -224,7 +189,7 @@ impl TaskWindow {
             "bookmark-new-symbolic",
             "edit-clear-symbolic",
         ];
-        for ((view, icon), count) in VIEWS.into_iter().zip(icons).zip(counts) {
+        for ((view, icon), count) in VIEWS.into_iter().zip(icons).zip(views) {
             let b = line();
             b.append(&gtk::Image::from_icon_name(icon));
             self.nav_row(&b, view, view, count, None);

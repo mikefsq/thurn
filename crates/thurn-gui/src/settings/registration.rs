@@ -1,15 +1,8 @@
 //! Provider-specific OAuth overrides for account setup and sign-in settings.
 use super::{Settings, Value, accounts};
 use gtk::prelude::*;
+use thurn_app::settings::registration_keys as keys;
 use thurn_core::{config::Provider, oauth};
-
-fn keys(provider: Provider) -> &'static [&'static str] {
-    match provider {
-        Provider::Microsoft => &["client_id", "tenant"],
-        Provider::Google => &["client_id", "client_secret"],
-        Provider::Fastmail => &["client_id"],
-    }
-}
 
 pub(super) struct OAuthRegistration {
     pub toggle: gtk::CheckButton,

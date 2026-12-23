@@ -3,6 +3,7 @@
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::{cell::RefCell, rc::Rc};
+pub use thurn_app::sidebar::size_text;
 use thurn_core::crypto::Tone;
 use thurn_render::{Kind, Link, Rendered};
 
@@ -954,11 +955,6 @@ impl Preview {
             self.images.append(&pic);
         }
     }
-}
-
-pub fn size_text(bytes: usize) -> String {
-    let kb = bytes.div_ceil(1024);
-    if kb >= 1024 { format!("{:.1} MB", kb as f64 / 1024.0) } else { format!("{kb} KB") }
 }
 
 pub fn attachment_tile(

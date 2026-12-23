@@ -76,7 +76,7 @@ impl Gui {
     }
 
     pub(crate) fn folder_new(self: &Rc<Self>, node: Option<&Node>) {
-        if node.is_some_and(|n| searches::tree::is_search(&n.key)) {
+        if node.is_some_and(|n| is_search(&n.key)) {
             return self.name_search_folder(None);
         }
         let parent = self.resolve_folder(node.filter(|n| n.depth > 0));
@@ -98,7 +98,7 @@ impl Gui {
     }
 
     pub(crate) fn folder_rename(self: &Rc<Self>, node: Option<&Node>) {
-        if let Some(n) = node && n.special.as_deref() == Some("search-folder") && searches::tree::is_search(&n.key) {
+        if let Some(n) = node && n.special.as_deref() == Some("search-folder") && is_search(&n.key) {
             return self.name_search_folder(Some(n.label.clone()));
         }
         let Some(f) = self.resolve_folder(node) else { return self.set_status("choose a folder first", false) };
@@ -113,7 +113,7 @@ impl Gui {
     }
 
     pub(crate) fn folder_delete(self: &Rc<Self>, node: Option<&Node>) {
-        if let Some(n) = node && n.special.as_deref() == Some("search-folder") && searches::tree::is_search(&n.key) {
+        if let Some(n) = node && n.special.as_deref() == Some("search-folder") && is_search(&n.key) {
             return self.delete_search_folder(&n.label);
         }
         let Some(f) = self.resolve_folder(node) else { return self.set_status("choose a folder first", false) };

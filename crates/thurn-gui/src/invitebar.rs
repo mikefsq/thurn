@@ -15,33 +15,6 @@ thread_local! {
     static LAST_CAL: Cell<i64> = const { Cell::new(0) };
 }
 
-fn when(inv: &Invite) -> String {
-    match (inv.start, inv.end) {
-        (Some(s), Some(e)) if inv.all_day => {
-            let last = e.date().yesterday().unwrap_or(s.date());
-            if last > s.date() { format!("{} – {}", s.strftime("%a %-d %b"), last.strftime("%a %-d %b %Y")) } else { s.strftime("%a %-d %b %Y, all day").to_string() }
-        }
-        (Some(s), _) if inv.all_day => s.strftime("%a %-d %b %Y, all day").to_string(),
-        (Some(s), end) => {
-            let start = s.in_zone(cal::Tz::LOCAL);
-            let mut text = start.strftime("%a %-d %b %Y %H:%M").to_string();
-            if let Some(end) = end {
-                let end = end.in_zone(cal::Tz::LOCAL);
-                let format = if end.date() == start.date() { "–%H:%M" } else { " – %a %-d %b %Y %H:%M" };
-                if start.strftime("%Z").to_string() != end.strftime("%Z").to_string() {
-                    text.push_str(&start.strftime(" %Z").to_string());
-                }
-                text.push_str(&end.strftime(format).to_string());
-                text.push_str(&end.strftime(" %Z").to_string());
-            } else {
-                text.push_str(&start.strftime(" %Z").to_string());
-            }
-            text
-        }
-        _ => String::new(),
-    }
-}
-
 struct Request {
     inv: Invite,
     account: String,
@@ -138,7 +111,7 @@ impl Gui {
     }
 
     fn invitation_details(&self, inv: &Invite, account: &str) -> String {
-        let mut details = when(inv);
+        let mut details = thurn_app::events::text::invitation_time(inv);
         if !account.is_empty() {
             if !details.is_empty() { details.push_str(" · "); }
             details.push_str(&self.account_label(account));

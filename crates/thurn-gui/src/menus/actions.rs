@@ -91,7 +91,7 @@ pub(crate) fn install(gui: &Rc<Gui>, app: &gtk::Application) {
     // Send Again copies the original recipients, body and attachments into a fresh composition.
     add("send-again", Box::new(|g| g.compose_from_message("send-again")));
     add("move-again", Box::new(|g| {
-        let last = g.menu_state.last_move.borrow().clone();
+        let last = g.last_move.borrow().clone();
         match last {
             Some((acct, folder)) => {
                 let destination = g.folder_state.list.borrow().iter().find(|f| f.selectable && f.account == acct && f.name == folder).cloned();

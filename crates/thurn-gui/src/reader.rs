@@ -430,7 +430,7 @@ impl Gui {
                     let Some(acct) = g.account_of(row.folder_id) else {
                         return pane.p.show_problem("This message is unavailable");
                     };
-                    if !g.connectivity.network.online() {
+                    if !g.network.online() {
                         return pane.p.show_problem("Offline · This message hasn’t been downloaded");
                     }
                     pane.p.show_status("Loading message…");
@@ -629,7 +629,7 @@ virus="auto"
         app.register(gio::Cancellable::NONE)?;
         crate::build(&app, None, None, None, None)?;
         let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
-        g.connectivity.network.set_online(false);
+        g.network.set_online(false);
         wait(|| g.list.is_paged() && g.list.len() == 599);
         g.list.go_to(201);
         wait(|| !g.preview.empty.is_visible() && g.preview.subject.text() == "Pending files");
@@ -739,11 +739,11 @@ virus="auto"
         assert!(g.preview.empty.is_visible());
         g.list.go_to(600);
         wait(|| !p.empty.is_visible() && !p.holding_content());
-        g.connectivity.network.set_online(true);
+        g.network.set_online(true);
         g.list.go_to(599);
         assert!(!p.empty.is_visible() && p.subject.text() == "Previous");
         wait(|| p.empty.is_visible() && p.retry.get_visible() && p.empty.text().contains("Couldn’t download"));
-        g.connectivity.network.set_online(false);
+        g.network.set_online(false);
         p.retry.emit_clicked();
         wait(|| p.empty.text().contains("Offline") && p.retry.get_visible());
         db.store_body(folder, 599, b"Subject: Recovered\r\n\r\nAvailable now")?;

@@ -233,7 +233,7 @@ impl MessageWindow {
                     "task-from-message" => g.capture_message(&row, Some(&w.pane())),
                     "reply" | "reply-all" | "reply-list" | "forward" => g.compose_for_row(&name, Some(row), &w.pane()),
                     "flag-color" | "set-priority" => {
-                        if let Some(mark) = crate::marks::parse(&name, arg)
+                        if let Some(mark) = arg.and_then(|v| crate::marks::parse(&name, v.str()?))
                             && let Err(e) = g.apply_mark(vec![row], mark)
                         {
                             g.set_status(&format!("Could not update message: {e:#}"), true);

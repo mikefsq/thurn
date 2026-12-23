@@ -4,26 +4,6 @@ use super::*;
 use std::fmt::Write;
 use thurn_core::accounts::{Check, Step};
 
-pub(crate) fn diagnostics_auth_error(text: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    ["sign in", "sign-in", "invalid_grant", "invalid_token", "unauthorized", "authentication failed",
-     "authenticationfailed", "authentication failure", "login failed", "access token", "refresh token",
-     "token expired", "401 ", "http 401", "535 "].iter().any(|s| t.contains(s))
-}
-
-pub(crate) fn failure(text: &str) -> &'static str {
-    let t = text.to_ascii_lowercase();
-    if t.contains("api is turned off") { "API turned off" }
-    else if diagnostics_auth_error(&t) { "Check sign-in" }
-    else if t.contains("certificate") || t.contains("tls") { "Secure connection failed" }
-    else if t.contains("dns") || t.contains("name resolution") { "DNS lookup failed" }
-    else if t.contains("timed out") || t.contains("timeout") { "Timed out" }
-    else if t.contains("429") || t.contains("rate limit") { "Rate limited" }
-    else if t.contains("403") || t.contains("permission denied") { "Access denied" }
-    else if t.contains("connect") || t.contains("network") { "Connection failed" }
-    else { "Failed" }
-}
-
 #[derive(Default)]
 pub(crate) struct DoctorReport(Vec<(&'static str, &'static str, Option<u128>)>);
 
@@ -41,7 +21,7 @@ impl DoctorReport {
 impl Gui {
     fn diagnostics(&self, report: Option<&DoctorReport>) -> String {
         use thurn_core::build::{HASH, VERSION};
-        let network = if self.connectivity.network.online() { "online" } else { "offline" };
+        let network = if self.network.online() { "online" } else { "offline" };
         let mut out = format!("Thurn {VERSION} ({HASH}) · {} {} · GTK {}.{}.{} · {network}\n",
             std::env::consts::OS, std::env::consts::ARCH, gtk::major_version(), gtk::minor_version(), gtk::micro_version());
         if let Some(report) = report {
@@ -152,17 +132,17 @@ fn activity_and_diagnostics() -> anyhow::Result<()> {
     assert_eq!(gui.status.text(), "User error");
     gui.mail_activity("first".into(), MailUpdate::Download { folder: "Sensitive".into(), processed: 3, total: 5 });
     assert!(find(window.upcast_ref(), &|p: &gtk::ProgressBar| p.fraction() == 0.6).is_some());
-    let mut batch = super::PimBatch::default();
+    let mut batch = thurn_app::activity::PimBatch::default();
     let mut lines = vec![];
     assert!(!batch.add("first".into(), Ok(0.into())));
-    batch.finish(&gui, super::Service::Calendar, &mut lines);
+    batch.finish(&gui, thurn_app::activity::Service::Calendar, &mut lines);
     assert!(lines.is_empty());
-    let mut batch = super::PimBatch::default();
+    let mut batch = thurn_app::activity::PimBatch::default();
     let offline = std::io::Error::from(std::io::ErrorKind::TimedOut);
     assert!(batch.add("first".into(), Err(offline.into())));
-    gui.connectivity.network.set_online(true);
+    gui.network.set_online(true);
     gui.calendar_sync.finish(true);
-    batch.finish(&gui, super::Service::Calendar, &mut lines);
+    batch.finish(&gui, thurn_app::activity::Service::Calendar, &mut lines);
     assert!(lines[0].1);
     let data = gui.diagnostics(None);
     let calendar = data.lines().find(|l| l.contains("Calendar")).unwrap();
@@ -173,17 +153,17 @@ fn activity_and_diagnostics() -> anyhow::Result<()> {
         let data = gui.diagnostics(None);
         data.lines().find(|l| l.contains(&format!("· {service} ·"))).unwrap_or_default().to_owned()
     };
-    let mut batch = super::PimBatch::default();
+    let mut batch = thurn_app::activity::PimBatch::default();
     let mut lines = vec![];
     let failed = TaskSyncFailed { calendars: Some(0.into()) };
     assert!(!batch.add("first".into(), Err(anyhow::anyhow!("403 Forbidden").context(failed))));
-    batch.finish(&gui, super::Service::Calendar, &mut lines);
+    batch.finish(&gui, thurn_app::activity::Service::Calendar, &mut lines);
     assert!(lines.len() == 1 && lines[0].1 && lines[0].0.contains("Tasks: Task sync failed: 403"), "{lines:?}");
     assert!(state("Calendar").contains("OK"));
     assert!(state("Tasks").contains("Access denied"));
-    let mut batch = super::PimBatch::default();
+    let mut batch = thurn_app::activity::PimBatch::default();
     batch.add("first".into(), Ok(0.into()));
-    batch.finish(&gui, super::Service::Calendar, &mut vec![]);
+    batch.finish(&gui, thurn_app::activity::Service::Calendar, &mut vec![]);
     assert!(state("Tasks").contains("OK"));
     let mut report = DoctorReport::default();
     let steps = thurn_core::accounts::doctor_plan(&gui.cfg());

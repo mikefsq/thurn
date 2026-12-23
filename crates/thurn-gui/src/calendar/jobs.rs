@@ -84,104 +84,15 @@ impl CalendarWin {
             return;
         }
         g.calendar_sync.request();
-        self.status.set_text(if g.connectivity.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
+        self.status.set_text(if g.network.online() { "Syncing…" } else { "Offline · Sync will resume on reconnect" });
     }
 }
 
 impl Gui {
-    /// Sync calendar data and subscribed feeds in the background. Report failures in Activity.
-    pub(crate) fn start_calendar_sync(self: &Rc<Self>) {
-        let g = Rc::downgrade(self);
-        if let Some(timer) = self.calendar_timer.take() { timer.remove(); }
-        let minutes = self.cfg().calendar.sync_minutes.unwrap_or(15).max(1);
-        let timer = glib::timeout_add_local(std::time::Duration::from_secs(minutes * 60), move || {
-            let Some(g) = g.upgrade() else { return glib::ControlFlow::Break };
-            g.invite_check_due.set(true);
-            g.calendar_sync.request();
-            glib::ControlFlow::Continue
-        });
-        self.calendar_timer.replace(Some(timer));
-    }
-
-    /// One calendar sync (and, after it, invitations applied if that's
-    /// on, and answers given on another device found).
-    pub(crate) fn refresh_calendar_if_due(self: &Rc<Self>) {
-        if self.windows.calendar.borrow().as_ref().is_some_and(|w| w.jobs.busy()) || !self.calendar_sync.start() { return; }
-        {
-            let g = self.clone();
-            let (cfg, paths) = (g.cfg(), g.paths.clone());
-            let accounts = g.calendar_sync.take_accounts();
-            if cal::accounts(&cfg).is_empty() && cfg.subscriptions.is_empty() {
-                g.calendar_sync.finish(false);
-                return;
-            }
-            let network = g.connectivity.network.clone();
-            let check_invites = g.invite_check_due.replace(false);
-            let w = Rc::downgrade(&g);
-            crate::jobs::run("calendar-sync", move || {
-                let mut out = vec![];
-                let mut retry = false;
-                let mut batch = crate::tools::PimBatch::default();
-                for a in cal::accounts(&cfg) {
-                    if !accounts.is_empty() && !accounts.contains(&a.name) { continue; }
-                    if !network.online() { retry = true; break; }
-                    let result = thurn_core::send::block_on(network.read(cal::sync(&a, &paths)));
-                    retry |= batch.add(a.name, result);
-                }
-                if accounts.is_empty() && network.online() && let Ok(now) = Config::load(&paths.config_file)
-                    && !now.subscriptions.is_empty()
-                {
-                    match thurn_core::send::block_on(network.read(cal::sync_subscriptions(&now, &paths, false))) {
-                        Ok(n) if n > 0 => out.push((format!("calendar subscriptions: {n} changed"), false)),
-                        Ok(_) => {}
-                        Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
-                        Err(e) => out.push((format!("calendar subscriptions: {e:#}"), true)),
-                    }
-                }
-                // Settings may have changed since the window opened.
-                let now = Config::load(&paths.config_file).map(std::sync::Arc::new).unwrap_or(cfg);
-                let mut elsewhere = vec![];
-                if check_invites && network.online() {
-                    match thurn_core::send::block_on(invite::auto_apply(&now, &paths)) {
-                        Ok(done) => out.extend(done.into_iter().map(|m| (format!("calendar: applied: {m}"), false))),
-                        Err(e) if thurn_core::sync::network::interrupted(&e) => retry = true,
-                        Err(e) => out.push((format!("calendar: applying invitations: {e:#}"), true)),
-                    }
-                    elsewhere = invite::answered_elsewhere(&now, &paths).unwrap_or_default();
-                }
-                Ok((out, elsewhere, retry, batch))
-            }, move |result| {
-                let Some(g) = w.upgrade() else { return };
-                // This job also reconciles native tasks and queued task edits.
-                // Its worker has dropped response bodies on both success and failure.
-                g.engine.pim_sync_finished();
-                let (mut lines, elsewhere, retry, batch) = result.unwrap_or_else(|e| (vec![(e, true)], vec![], false, Default::default()));
-                g.calendar_sync.finish(retry);
-                if retry && check_invites { g.invite_check_due.set(true); }
-                for (l, err) in &lines {
-                    g.record_activity(l, *err);
-                }
-                batch.finish(&g, crate::tools::Service::Calendar, &mut lines);
-                let win = g.windows.calendar.borrow().clone();
-                if win.is_none() { g.refresh_tasks(); }
-                if let Some(tasks) = g.windows.tasks.borrow().as_ref() {
-                    tasks.sync_status(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
-                }
-                if let Some(win) = win {
-                    win.reload();
-                    win.status.set_text(crate::connectivity::refresh_status(&lines, retry, g.connectivity.network.online()));
-                }
-                g.refresh_invitations();
-                g.refresh_sidebar(crate::sidebar::Tab::Calendar);
-                g.ask_elsewhere(elsewhere);
-            });
-        }
-    }
-
     /// Answers you gave on another device: send them from the address the
     /// invitation came to? (Asked once per run each; "Later" asks again
     /// next time thurn starts.)
-    pub(super) fn ask_elsewhere(self: &Rc<Self>, mut list: Vec<invite::Elsewhere>) {
+    pub(crate) fn ask_elsewhere(self: &Rc<Self>, mut list: Vec<invite::Elsewhere>) {
         thread_local! {
             static ASKED: RefCell<std::collections::HashSet<(String, i64, String)>> = RefCell::new(Default::default());
         }

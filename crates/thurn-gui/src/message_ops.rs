@@ -3,33 +3,12 @@ use crate::dialogs::{ask_text, confirm};
 #[cfg(feature = "blitz")]
 use crate::html_api::HtmlApi as _;
 use std::cell::RefCell;
+use thurn_app::export;
 
 const EML_TITLE: &str = "Save Original EML with All Headers and Attachments";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Output { Print, Pdf, Eml }
-
-/// Never overwrite another export or an existing file, even if subjects collide.
-pub(super) fn export_eml(dir: &std::path::Path, base: &str, raw: &[u8],
-                         suffixes: &mut std::collections::HashMap<String, usize>) -> std::io::Result<std::path::PathBuf> {
-    let n = suffixes.entry(base.to_owned()).or_default();
-    loop {
-        *n += 1;
-        let path = dir.join(if *n == 1 { format!("{base}.eml") } else { format!("{base} ({n}).eml") });
-        match std::fs::File::create_new(&path) {
-            Ok(mut file) => {
-                if let Err(e) = std::io::Write::write_all(&mut file, raw) {
-                    drop(file);
-                    let _ = std::fs::remove_file(path);
-                    return Err(e);
-                }
-                return Ok(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
 
 fn save_message(status: gtk::Label, path: std::path::PathBuf,
                 read: impl FnOnce() -> anyhow::Result<std::sync::Arc<Vec<u8>>> + Send + 'static) {
@@ -396,50 +375,13 @@ impl Gui {
         let label = format!("Redirect “{}” with the original sender. Replies go to that sender. Redirect to", row.subject);
         ask_text(self.window.upcast_ref(), "Redirect", &label, "", "Redirect", move |to| {
             let Some(g) = g.upgrade() else { return };
-            let addrs = thurn_core::compose::parse_addrs(&to);
-            match thurn_core::compose::redirect(&g.cfg(), &account, &raw, addrs) {
-                Ok((acct, built)) => {
-                    g.engine.send(&acct, Cmd::Transmit(Box::new(built)));
-                    g.set_status("redirecting…", false);
-                }
-                Err(e) => g.set_status(&format!("{e:#}"), true),
-            }
+            g.redirect(&account, &raw, &to);
         });
     }
 
-    // Finish pending downloads before opening a file dialog. Hold only IDs
-    // until the user has selected the destination.
-    fn with_complete_messages(&self, ids: Vec<i64>, done: impl FnOnce(&Gui, Vec<i64>) + 'static) {
-        if ids.len() == 1 && ids[0] < 0 { return done(self, ids); }
-        if ids.is_empty() { return self.set_status("Select a message first", false); }
+    fn with_complete_messages(&self, ids: Vec<i64>, done: impl FnOnce(&Rc<Self>, Vec<i64>) + 'static) {
         let weak = self.weak.clone();
-        glib::spawn_future_local(async move {
-            let Some(g) = weak.upgrade() else { return };
-            let result = async {
-                for batch in ids.chunks(crate::bulk::BATCH) {
-                    let mut accounts = std::collections::HashSet::new();
-                    for (&id, meta) in batch.iter().zip(g.store.selection_meta(batch,None)?) {
-                        if !meta.complete {
-                            let acct = g.account_of(meta.folder).ok_or_else(|| anyhow::anyhow!("Account unavailable"))?;
-                            g.engine.send(&acct, Cmd::Complete(id));
-                            accounts.insert(acct);
-                        }
-                    }
-                    if !accounts.is_empty() {
-                        g.set_status("Downloading complete messages…", false);
-                        g.wait_for_batch(accounts).await?;
-                        anyhow::ensure!(g.store.selection_meta(batch,None)?.iter().all(|m| m.complete),
-                            "Some messages could not be downloaded. Try again when connected.");
-                    }
-                    if ids.len() > crate::bulk::BATCH { glib::timeout_future(std::time::Duration::from_millis(1)).await; }
-                }
-                Ok::<_,anyhow::Error>(())
-            }.await;
-            match result {
-                Ok(()) => done(&g,ids),
-                Err(e) => g.set_status(&format!("{e:#}"),true),
-            }
-        });
+        self.app.with_complete_messages(ids, move |_, ids| if let Some(g) = weak.upgrade() { done(&g, ids); });
     }
 
     pub(crate) fn output_selected(&self, output: Output) {
@@ -491,25 +433,7 @@ impl Gui {
             let external = g.files.borrow().get(&ids[0]).cloned();
             let (weak,paths) = (g.weak.clone(), g.paths.clone());
             glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || -> anyhow::Result<_> {
-                    let store = store::Store::open_reader(&paths)?;
-                    let mut pages = Vec::new();
-                    let mut skipped = false;
-                    for id in ids {
-                        let raw = match &external {
-                            Some(raw) => raw.clone(),
-                            None => Arc::new(store.load_complete_body(id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?),
-                        };
-                        let o = thurn_core::crypto::open_quiet(&raw);
-                        if o.report.locked || o.report.decrypt_error.is_some() {
-                            skipped = true;
-                            continue;
-                        }
-                        let display = o.display.as_deref().unwrap_or(&raw);
-                        pages.push(print_message(display));
-                    }
-                    Ok((pages,skipped))
-                }).await;
+                let result = gio::spawn_blocking(move || export::pages(&paths, &ids, external.as_ref())).await;
                 let Some(g) = weak.upgrade() else { return };
                 let (pages,skipped) = match result {
                     Ok(Ok(output)) => output,
@@ -524,16 +448,12 @@ impl Gui {
     }
 
     fn save_complete_messages(&self, parent: &gtk::Window, ids: Vec<i64>, subject: &str) {
-        let name = |subject: &str| {
-            let n: String = subject.chars().map(|c| if c.is_alphanumeric() || " -_.,()".contains(c) { c } else { '_' }).take(60).collect();
-            if n.trim().is_empty() { "message".to_string() } else { n.trim().to_string() }
-        };
         let status = self.status.clone();
         if ids.len() == 1 {
             let paths = self.paths.clone();
             let id = ids[0];
             let external = self.files.borrow().get(&id).cloned();
-            let d = gtk::FileDialog::builder().title(EML_TITLE).initial_name(format!("{}.eml", name(subject))).build();
+            let d = gtk::FileDialog::builder().title(EML_TITLE).initial_name(format!("{}.eml", export::file_name(subject))).build();
             d.set_initial_folder(Some(&gio::File::for_path(thurn_core::attachments::download_dir())));
             d.save(Some(parent), None::<&gio::Cancellable>, move |f| {
                 if let Ok(f) = f
@@ -554,18 +474,7 @@ impl Gui {
         d.select_folder(Some(parent), None::<&gio::Cancellable>, move |f| {
             let Some(dir) = f.ok().and_then(|f| f.path()) else { return };
             glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
-                    let mut suffixes = std::collections::HashMap::new();
-                    let store = store::Store::open_reader(&paths)?;
-                    for batch in ids.chunks(crate::bulk::BATCH) {
-                        for row in store.selected_rows(batch)? {
-                            let raw = store.load_complete_body(row.id)?.ok_or_else(|| anyhow::anyhow!("Message unavailable"))?;
-                            let base = name(&row.subject);
-                            export_eml(&dir, &base, &raw, &mut suffixes)?;
-                        }
-                    }
-                    Ok(())
-                }).await;
+                let result = gio::spawn_blocking(move || export::save_all(&paths, &ids, &dir)).await;
                 match result {
                     Ok(Ok(())) => status.set_text("Messages saved"),
                     Ok(Err(e)) => status.set_text(&format!("Save interrupted: {e:#}")),
@@ -574,25 +483,6 @@ impl Gui {
             });
         });
     }
-}
-
-fn print_message(raw: &[u8]) -> String {
-    use thurn_render::address_list;
-    let message = mail_parser::MessageParser::default().parse_headers(raw);
-    let m = message.as_ref();
-    let mut text = String::new();
-    for (name, value) in [
-        ("From", address_list(m.and_then(|m| m.from()))),
-        ("To", address_list(m.and_then(|m| m.to()))),
-        ("Cc", address_list(m.and_then(|m| m.cc()))),
-        ("Date", m.and_then(|m| m.date()).map(|d| d.to_rfc822()).unwrap_or_default()),
-        ("Subject", m.and_then(|m| m.subject()).unwrap_or("").to_string()),
-    ] {
-        if !value.is_empty() { text.push_str(&format!("{name}: {value}\n")); }
-    }
-    text.push('\n');
-    text.push_str(&thurn_render::quotable_text(raw));
-    text
 }
 
 // Paginate the actual wrapped lines. Keep the layout so page boundaries never
@@ -670,7 +560,7 @@ fn print_decodes_headers_and_paginates_wrapped_lines() {
     use gtk::pango;
     use gtk::pango::prelude::FontMapExt;
     let raw = b"Subject: =?utf-8?Q?Test_=C3=A9?=\r\nContent-Type: text/plain\r\n\r\n<script>hidden()</script>Body\r\n";
-    let text = print_message(raw);
+    let text = export::print_message(raw);
     assert!(text.contains("Subject: Test é") && text.contains("Body") && !text.contains("hidden()"));
     let layout = pango::Layout::new(&pangocairo::FontMap::default().create_context());
     layout.set_width(100 * pango::SCALE);
@@ -719,7 +609,7 @@ fn print_exports_portrait_pages() -> anyhow::Result<()> {
     let file = std::path::PathBuf::from(std::env::var_os("THURN_HOME").unwrap()).join("portrait-test.pdf");
     assert!(!file.exists());
     let window = gtk::Window::new();
-    let text = print_message(format!(
+    let text = export::print_message(format!(
         "Subject: Example\r\nContent-Type: text/plain\r\n\r\nTax season\r\n{}\r\nFind out when",
         "&#8199;&#847;".repeat(150)
     ).as_bytes());

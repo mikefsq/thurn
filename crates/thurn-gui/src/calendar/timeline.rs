@@ -261,24 +261,7 @@ impl CalendarWin {
         }
         let Some(d) = self.drag.borrow().clone() else { return };
         let (day, at) = self.slot(x + dx, y + dy);
-        let days = self.days.borrow().clone();
-        let g = match d {
-            Drag::Move { occ, grab } => {
-                let len = occ.end.datetime().duration_since(occ.start.datetime()).as_mins().max(SNAP);
-                let start = ((at - grab).clamp(0, 24 * 60 - SNAP)) / SNAP * SNAP;
-                Ghost { day, start, end: start + len }
-            }
-            Drag::Resize { occ } => {
-                let d0 = occ.start.date();
-                let col = days.iter().position(|x| *x == d0).unwrap_or(0);
-                let start = wall_minutes(occ.start, d0);
-                Ghost { day: col, start, end: (at + SNAP).max(start + SNAP) }
-            }
-            Drag::Create { day: d0, at: a0 } => {
-                let (s, e) = if at >= a0 { (a0, at + SNAP) } else { (at, a0 + SNAP) };
-                Ghost { day: d0, start: s, end: e }
-            }
-        };
+        let g = d.ghost(day, at, &self.days.borrow());
         self.ghost.set(Some(g));
         if let Some(a) = self.area.borrow().as_ref() {
             a.queue_draw();
@@ -330,7 +313,7 @@ impl CalendarWin {
         }
         let Some((obj, calendar, acct)) = self.target(occ) else { return };
         let Some(g) = self.gui() else { return };
-        let paths = g.paths.clone();
+        let target = save::Target { cfg: (*g.cfg()).clone(), paths: g.paths.clone(), account: acct, calendar };
         // Preserve the event's zone when translating the drop position into a time.
         let ez = occ.tzid.clone();
         let tzv = ez.as_deref().map(cal::zone).unwrap_or(self.tz.get());
@@ -350,38 +333,14 @@ impl CalendarWin {
             tz: ez.or_else(|| self.tz_name()),
             ..Default::default()
         };
-        let name = occ.summary.clone();
-        if !occ.recurring {
-            let uid = occ.uid.clone();
-            self.run("Saving", move || {
-                thurn_core::send::block_on(cal::update(&acct, &paths, &calendar, &obj, &uid, &edit)).map(|_| format!("Moved {name}")).map_err(|e| format!("{e:#}"))
-            });
-            return;
-        }
         let (w, occ2) = (Rc::downgrade(self), occ.clone());
-        let detail = format!("{}\nNew start · {} {}", meeting_notice(&obj, occ, &calendar), s_n.strftime(&format!("%a %-d %b %Y {}", hm())), tzv.name());
-        choose_scope(&self.window, &occ.summary, &detail, &[Scope::One, Scope::Following, Scope::Series], move |scope| {
+        let detail = format!("{}\nNew start · {} {}", meeting_notice(&obj, occ, &target.calendar), s_n.strftime(&format!("%a %-d %b %Y {}", hm())), tzv.name());
+        let go = move |scope| {
             let Some(me) = w.upgrade() else { return };
-            match scope {
-                Scope::One => me.run("Saving", move || {
-                    thurn_core::send::block_on(cal::update_one(&acct, &paths, &calendar, &obj, &occ2, &edit)).map(|_| format!("Moved {name} (this time)")).map_err(|e| format!("{e:#}"))
-                }),
-                Scope::Following => me.run("Saving", move || {
-                    thurn_core::send::block_on(cal::update_following(&acct, &paths, &calendar, &obj, &occ2, &edit)).map(|_| format!("Moved {name} (from this time on)")).map_err(|e| format!("{e:#}"))
-                }),
-                Scope::Series => {
-                    let wall = |t: CalendarTime| t.in_zone(tzv).datetime();
-                    let delta = wall(start).duration_since(wall(occ2.start));
-                    let duration = wall(end).duration_since(wall(start));
-                    let len = (duration != wall(occ2.end).duration_since(wall(occ2.start))).then_some(duration);
-                    let uid = occ2.uid.clone();
-                    me.run("Saving", move || {
-                        thurn_core::send::block_on(cal::shift_series(&acct, &paths, &calendar, &obj, &uid, delta, len)).map(|_| format!("Moved {name} (every time)")).map_err(|e| format!("{e:#}"))
-                    })
-                }
-
-            }
-        });
+            me.run("Saving", move || target.reschedule(&obj, &occ2, &edit, scope, (start, end), tzv));
+        };
+        if !occ.recurring { return go(None); }
+        choose_scope(&self.window, &occ.summary, &detail, &[Scope::One, Scope::Following, Scope::Series], move |scope| go(Some(scope)));
     }
 
     /// The zone name of the view (for new events), if a named one.
@@ -437,7 +396,7 @@ impl CalendarWin {
             if h > 0 {
                 cr.set_source_rgba(r, g, b, 0.55);
                 let layout = area.create_pango_layout(None);
-                let label = if TWELVE.with(Cell::get) {
+                let label = if text::twelve_hour() {
                     Time::new(h as i8, 0, 0, 0).ok().map(|t| t.strftime("%-I %p").to_string()).unwrap_or_default()
                 } else {
                     format!("{h:02}:00")
@@ -550,50 +509,6 @@ pub(super) fn rounded(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, 
     cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
     cr.arc(x + r, y + r, r, PI, 3.0 * PI / 2.0);
     cr.close_path();
-}
-
-pub(super) fn last_day(exclusive_end: CalendarTime) -> Date {
-    let end = exclusive_end.date();
-    end.yesterday().unwrap_or(end)
-}
-
-pub(super) fn wall_minutes(at: CalendarTime, day: Date) -> i64 {
-    at.datetime().duration_since(day.to_datetime(Time::MIN)).as_mins()
-}
-
-/// Assign overlapping timed events to lanes using minutes since midnight.
-pub(super) fn day_layout(spans: &[(i64, i64)]) -> Vec<(usize, i64, i64, usize, usize)> {
-    let mut out: Vec<(usize, i64, i64, usize, usize)> = spans
-        .iter()
-        .enumerate()
-        .map(|(k, &(s, e))| {
-            let s = s.clamp(0, 24 * 60 - MIN_EVENT_MINUTES);
-            (k, s, e.max(s + MIN_EVENT_MINUTES), 0, 1)
-        })
-        .collect();
-    out.sort_by_key(|p| (p.1, std::cmp::Reverse(p.2)));
-    // Use the same column width for all events in a group of overlapping times.
-    let mut lanes: Vec<i64> = vec![];
-    let (mut group_start, mut group_end) = (0, i64::MIN);
-    for k in 0..out.len() {
-        let (s, e) = (out[k].1, out[k].2);
-        if s >= group_end {
-            let n = lanes.len();
-            out[group_start..k].iter_mut().for_each(|p| p.4 = n);
-            lanes.clear();
-            group_start = k;
-        }
-        let lane = lanes.iter().position(|free| *free <= s).unwrap_or_else(|| {
-            lanes.push(0);
-            lanes.len() - 1
-        });
-        lanes[lane] = e;
-        out[k].3 = lane;
-        group_end = group_end.max(e);
-    }
-    let n = lanes.len().max(1);
-    out[group_start..].iter_mut().for_each(|p| p.4 = n);
-    out
 }
 
 // Ellipsize each line independently so a long title cannot displace the time.

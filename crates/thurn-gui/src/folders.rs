@@ -65,7 +65,7 @@ fn icon_for(n: &Node) -> &'static str {
         return "folder-download-symbolic";
     }
     if crate::vip::node(&n.key).is_some() { return "starred-symbolic"; }
-    if crate::searches::tree::is_search(&n.key) {
+    if crate::is_search(&n.key) {
         return match n.special.as_deref() {
             Some("search-folder") => "folder-symbolic",
             Some("query") => "system-search-symbolic",
@@ -144,7 +144,7 @@ impl FolderPane {
                     if r.depth() != 0 { return false; }
                     let first_account = roots.iter::<glib::BoxedAnyObject>().flatten()
                         .find(|item| item.borrow::<Node>().key.first().is_some_and(|k| !k.is_empty()));
-                    node_of(r.upcast_ref()).is_some_and(|n| crate::searches::tree::is_search(&n.key))
+                    node_of(r.upcast_ref()).is_some_and(|n| crate::is_search(&n.key))
                         || r.item() == first_account.map(|item| item.upcast())
                 });
                 row.set_margin_top(if first { 8 } else { 0 });
@@ -343,7 +343,7 @@ impl FolderPane {
 
     fn rebuild_roots(&self, collapsed: &HashSet<Vec<String>>, select: Option<&Vec<String>>) {
         let top: Vec<_> = self.structure.borrow().iter().filter(|n| n.depth == 0).cloned().collect();
-        let top = account_order::sorted_roots(top, &self.account_order.borrow());
+        let top = thurn_app::mailbox::order::sorted_roots(top, &self.account_order.borrow());
         let objs: Vec<glib::BoxedAnyObject> = top.into_iter().map(glib::BoxedAnyObject::new).collect();
         self.root.splice(0, self.root.n_items(), &objs);
         // Collapse descendants first so remaining row indices stay valid.

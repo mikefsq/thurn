@@ -336,7 +336,7 @@ impl TaskWindow {
                     })
                 });
             drop(visible);
-            self.save_batch(self.completion_actions(ids, true), false, None, move |w| {
+            self.save_batch(self.model().completion_actions(ids, true), false, None, move |w| {
                 if let Some(row) = next.and_then(|n| w.list.row_at_index(n)) {
                     w.list.unselect_all();
                     w.list.select_row(Some(&row));
@@ -346,16 +346,6 @@ impl TaskWindow {
             self.complete(ids, done, false)
         }
     }
-    fn branch(&self, ids: &[usize]) -> Vec<usize> {
-        let m = self.model();
-        let mut out = Vec::new();
-        for &i in ids {
-            if out.last().is_none_or(|n| *n < i) {
-                out.extend(i..m.context[i].end);
-            }
-        }
-        out
-    }
     pub(super) fn complete(self: &Rc<Self>, ids: &[usize], done: bool, tree: bool) {
         if !self.ready() {
             self.draw();
@@ -363,21 +353,12 @@ impl TaskWindow {
         }
         let branch;
         let indices = if tree {
-            branch = self.branch(ids);
+            branch = self.model().branch(ids);
             &branch[..]
         } else {
             ids
         };
-        self.submit(self.completion_actions(indices, done), false);
-    }
-    fn completion_actions(&self, indices: &[usize], done: bool) -> Vec<TaskAction> {
-        let m = self.model();
-        indices
-            .iter()
-            .rev()
-            .filter(|&&i| m.items[i].task.done != done && !m.items[i].task.cancelled)
-            .map(|&i| TaskAction::Change(Box::new(m.items[i].clone()), TaskChange::SetDone(done)))
-            .collect()
+        self.submit(self.model().completion_actions(indices, done), false);
     }
     pub(super) fn delete(self: &Rc<Self>, tree: bool) {
         if !self.ready() {
@@ -388,7 +369,7 @@ impl TaskWindow {
             return self.say("Select a task to delete.");
         }
         let m = self.model();
-        let remove = if tree { self.branch(&ids) } else { ids };
+        let remove = if tree { self.model().branch(&ids) } else { ids };
         let set: HashSet<_> = remove.iter().copied().collect();
         let mut actions = Vec::new();
         if !tree {
@@ -650,7 +631,7 @@ impl TaskWindow {
                 && let Some((_, j)) = model.block_reason(i)
                 && j != i
             {
-                w.command(menu, "Show Blocker", model.source_jump(j));
+                w.command(menu, "Show Blocker", rows::source_jump(&model, j));
             }
             if single && let Some(tree) = item.task.categories.first() {
                 let tag = tree.clone();

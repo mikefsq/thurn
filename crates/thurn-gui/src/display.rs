@@ -140,7 +140,7 @@ impl Gui {
         self.engine.browsed();
         let p = pane.p;
         let report = ready.report;
-        if report.partial && self.connectivity.network.online()
+        if report.partial && self.network.online()
             && let Some(acct) = self.account_of(row.folder_id)
         {
             self.engine.send(&acct, Cmd::Complete(row.id));  // Verify signatures against the complete message bytes.
@@ -172,7 +172,7 @@ impl Gui {
             use thurn_core::compose::DraftSchedule;
             match ready.schedule {
                 Some(DraftSchedule::Scheduled(at)) => {
-                    let message = format!("Scheduled for {}. Double-click to change the time or send now.", compose::fmt_when(at));
+                    let message = format!("Scheduled for {}. Double-click to change the time or send now.", thurn_app::outgoing::fmt_when(at));
                     lines.insert(0, (thurn_core::crypto::Tone::Good, message));
                 }
                 Some(status) => lines.insert(0, (thurn_core::crypto::Tone::Warn, status.notice().unwrap_or_default().into())),

@@ -1,23 +1,9 @@
 //! The message menu, row context menu and detached viewers share the same edits.
-use crate::{Gui, Row, bulk, store};
+use crate::{Gui, bulk};
+pub(super) use thurn_app::mailbox::marks::*;
 use gtk::{gio, glib, prelude::*};
 use std::rc::Rc;
-use thurn_core::{
-    compose::Priority,
-    store::{FlagColor, Mark},
-};
-
-pub(super) fn color_hex(color: FlagColor) -> &'static str {
-    match color {
-        FlagColor::Orange => "#ff9500",
-        FlagColor::Red => "#ff453a",
-        FlagColor::Purple => "#8e63ed",
-        FlagColor::Blue => "#3299ed",
-        FlagColor::Yellow => "#ffcf30",
-        FlagColor::Green => "#34c759",
-        FlagColor::Gray => "#929298",
-    }
-}
+use thurn_core::store::FlagColor;
 
 // Keep the menu model plain for native menus. Some GTK versions display
 // markup in GMenu labels verbatim, so color just our flag glyphs on GTK.
@@ -71,24 +57,12 @@ pub(super) fn menu() -> gio::Menu {
     menu
 }
 
-pub(super) fn parse(action: &str, value: Option<&glib::Variant>) -> Option<Mark> {
-    Some(match (action, value?.str()?) {
-        ("flag-color", "clear") => Mark::Flag(None),
-        ("flag-color", color) => Mark::Flag(Some(FlagColor::named(color)?)),
-        ("set-priority", "low") => Mark::Priority(Some(Priority::Low)),
-        ("set-priority", "normal") => Mark::Priority(Some(Priority::Normal)),
-        ("set-priority", "high") => Mark::Priority(Some(Priority::High)),
-        ("set-priority", "original") => Mark::Priority(None),
-        _ => return None,
-    })
-}
-
 pub(super) fn install(gui: &Rc<Gui>) {
     for key in ["flag-color", "set-priority"] {
         let action = gio::SimpleAction::new(key, Some(glib::VariantTy::STRING));
         let weak = Rc::downgrade(gui);
         action.connect_activate(move |_, value| {
-            let (Some(g), Some(mark)) = (weak.upgrade(), parse(key, value)) else {
+            let (Some(g), Some(mark)) = (weak.upgrade(), value.and_then(|v| parse(key, v.str()?))) else {
                 return;
             };
             if g.large_selection() {
@@ -104,42 +78,3 @@ pub(super) fn install(gui: &Rc<Gui>) {
     }
 }
 
-impl Gui {
-    pub(super) fn apply_mark(&self, mut rows: Vec<Row>, mark: Mark) -> anyhow::Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        self.store.set_mark(&rows, mark)?;
-        match mark {
-            Mark::Flag(color) => {
-                let recolored = rows.iter().any(|r| r.flags & store::FLAGGED != 0 && color.is_some());
-                for row in &mut rows {
-                    row.flag_color = color.unwrap_or_default();
-                    if (row.flags & store::FLAGGED != 0) == color.is_some() {
-                        self.list.update(row.clone());
-                    }
-                }
-                // Color changes on an existing flag need no server command.
-                self.set_flags(rows, store::FLAGGED, color.is_some());
-                if recolored {
-                    self.folder_state.dirty.set(true);
-                    self.rows.dirty.set(true);
-                    crate::dispatch::wake();
-                }
-            }
-            Mark::Priority(_) => {
-                if !self.list.is_paged()
-                    && matches!(
-                        self.list.sort_order(),
-                        Some((store::browse::SortKey::Priority, _))
-                    )
-                {
-                    self.reload_rows();
-                } else {
-                    self.refresh_rows();
-                }
-            }
-        }
-        Ok(())
-    }
-}

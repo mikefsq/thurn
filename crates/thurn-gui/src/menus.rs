@@ -25,7 +25,6 @@ use std::rc::Rc;
 /// Retain recent move destinations and message history for navigation.
 #[derive(Default)]
 pub(crate) struct State {
-    pub last_move: RefCell<Option<(String, String)>>,
     back: RefCell<Vec<i64>>,
     forward: RefCell<Vec<i64>>,
     current: Cell<Option<i64>>,
@@ -58,11 +57,6 @@ fn open_path(p: &std::path::Path) {
     let _ = gio::AppInfo::launch_default_for_uri(&gio::File::for_path(p).uri(), None::<&gio::AppLaunchContext>);
 }
 
-
-/// Records a move (for Move Again).
-pub(crate) fn moved(g: &Gui, account: &str, folder: &str) {
-    *g.menu_state.last_move.borrow_mut() = Some((account.to_string(), folder.to_string()));
-}
 
 fn margins(w: &impl IsA<gtk::Widget>, n: i32) {
     w.set_margin_start(n);

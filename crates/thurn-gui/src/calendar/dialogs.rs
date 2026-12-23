@@ -1,45 +1,6 @@
 use super::*;
 use cal::{DAY_CODES, NTH};
 
-// The picker shows an inclusive calendar day. Timed events with a TZID
-// store the corresponding end of day in UTC, which may be a different date.
-fn repeat_until(date: Date, zone: Option<Tz>) -> String {
-    zone.and_then(|tz| cal::at_local(tz, date.at(23, 59, 59, 0)))
-        .map(|end| end.instant.strftime("%Y%m%dT%H%M%SZ").to_string())
-        .unwrap_or_else(|| date.strftime("%Y%m%d").to_string())
-}
-
-fn repeat_day(value: &str, zone: Tz) -> Option<Date> {
-    if value.ends_with('Z') {
-        let utc = DateTime::strptime("%Y%m%dT%H%M%SZ", value).ok()?;
-        return Some(zone.display(Tz::UTC.strict(utc)?).date());
-    }
-    Date::strptime("%Y%m%d", value.get(..8)?).ok()
-}
-
-pub(super) fn pattern_description(rule: &str, zone: Tz) -> String {
-    let Some(mut fields) = thurn_ical::ical::RRule::parse(rule) else { return rule.to_string() };
-    if let Some(end) = fields.get("UNTIL").and_then(|v| repeat_day(v, zone)) {
-        fields.set("UNTIL", end.strftime("%Y%m%d"));
-    } else if fields.count().is_none() {
-        return format!("{} · No end date", cal::describe_rule(rule));
-    }
-    cal::describe_rule(&fields.to_string())
-}
-
-#[test]
-fn repeat_includes_last_evening_in_event_zone() {
-    let date = jiff::civil::date(2026, 3, 8);
-    let zone = cal::zone("America/Los_Angeles");
-    assert_eq!(repeat_until(date, None), "20260308");
-    let until = repeat_until(date, Some(zone));
-    assert_eq!(until, "20260309T065959Z");
-    let rule = format!("FREQ=DAILY;UNTIL={until}");
-    assert!(pattern_description(&rule, zone).ends_with("until 8 Mar 2026"));
-    let late = date.at(22, 0, 0, 0);
-    assert_eq!(cal::preview_rule(&rule, late, late, zone).unwrap(), [late]);
-}
-
 impl CalendarWin {
     /// Return None to the callback if the recurrence dialog is cancelled.
     pub(super) fn repeat_dialog(&self, start: Date, zone: Option<Tz>, current: Option<&str>, done: impl Fn(Option<String>) + 'static) {

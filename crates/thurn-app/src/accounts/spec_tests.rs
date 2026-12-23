@@ -93,7 +93,7 @@ fn google_calendar_only_uses_calendar_consent_without_a_mail_worker() {
     assert_eq!(doctor_plan(&cfg).len(), 1);
     let (tx, rx) = std::sync::mpsc::channel();
     let _engine = crate::sync::Engine::start(&cfg, &paths, tx, true).unwrap();
-    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected))); // test-only receiver
     assert!(crate::compose::Draft::new(&cfg, "work").is_err());
     let _ = std::fs::remove_dir_all(paths.config_file.parent().unwrap());
 }

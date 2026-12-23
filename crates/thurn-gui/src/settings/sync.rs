@@ -4,51 +4,10 @@ use super::{Kind, Settings, Value};
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
-use thurn_core::config::{Account, Attachments, Window};
+use thurn_app::settings::{Amount, Units};
+use thurn_core::config::{Account, Attachments};
 
 type Edits = Vec<(Vec<String>, Value)>;
-
-#[derive(Clone, Copy, PartialEq)]
-enum Amount {
-    All,
-    None,
-    Limit(u64),
-}
-
-impl From<Window> for Amount {
-    fn from(window: Window) -> Self {
-        match window {
-            Window::All => Self::All,
-            Window::None => Self::None,
-            Window::Days(days) => Self::Limit(days.into()),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Units { Age, Size, Interval }
-
-impl Units {
-    fn choices(self) -> &'static [(&'static str, u64)] {
-        match self {
-            Self::Age => &[("days", 1), ("weeks", 7), ("months", 30), ("years", 365)],
-            Self::Size => &[("bytes", 1), ("KiB", 1024), ("MiB", 1 << 20), ("GiB", 1 << 30)],
-            Self::Interval => &[("seconds", 1), ("minutes", 60), ("hours", 3600)],
-        }
-    }
-
-    fn encode(self, value: Amount) -> String {
-        match value {
-            Amount::All => "all".into(),
-            Amount::None => "none".into(),
-            Amount::Limit(n) => match self {
-                Self::Age => format!("{n}d"),
-                Self::Size => n.to_string(),
-                Self::Interval => format!("{n}s"),
-            },
-        }
-    }
-}
 
 struct Quantity {
     key: &'static str,

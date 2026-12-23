@@ -1,30 +1,32 @@
-use super::*;
+use super::{Item, Mailboxes, Paged, compare, summarize};
+use crate::store::{Row, browse::{Browse, SortKey}};
+use std::collections::HashMap;
 
 #[derive(Default)]
-pub(crate) struct PreparedRows {
-    pub(super) page: Option<Paged>,
-    pub(super) roots: Vec<Item>,
-    pub(super) kids: HashMap<i64, Vec<Item>>,
+pub struct PreparedRows {
+    pub page: Option<Paged>,
+    pub roots: Vec<Item>,
+    pub kids: HashMap<i64, Vec<Item>>,
 }
 
 impl PreparedRows {
-    pub(crate) fn paged(index: Browse, paths: thurn_core::Paths, known: &[Row]) -> anyhow::Result<Self> {
+    pub fn paged(index: Browse, paths: crate::Paths, known: &[Row]) -> anyhow::Result<Self> {
         let mut page = Paged::new(index);
         page.prepare(paths, known)?;
         Ok(Self { page: Some(page), ..Default::default() })
     }
 
-    pub(crate) fn discard(self) {
+    pub fn discard(self) {
         if self.page.is_some() || self.roots.len() > 128 {
             std::thread::spawn(move || drop(self));
         }
     }
-    pub(crate) fn build(rows: Vec<Row>, threaded: bool, sort: Option<(SortKey, bool)>, names: &Mailboxes) -> Self {
+    pub fn build(rows: Vec<Row>, threaded: bool, sort: Option<(SortKey, bool)>, names: &Mailboxes) -> Self {
         let mut kids: HashMap<i64, Vec<Item>> = HashMap::new();
         let mut roots = Vec::with_capacity(rows.len());
         if threaded {
             // Input is newest first, so the first member sets each thread's position.
-            let lines = thurn_core::threads::build(&rows);
+            let lines = crate::threads::build(&rows);
             let mut rows: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
             let mut i = 0;
             while i < lines.len() {

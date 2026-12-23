@@ -1,4 +1,5 @@
 use super::*;
+use thurn_app::outgoing::{Added, sort_files};
 use thurn_core::sharing::{Accounts, Mode, Pending, Settings};
 
 impl Compose {
@@ -215,22 +216,8 @@ impl Compose {
                 return;
             }
         };
-        let mut shared = vec![];
-        let mut normal = vec![];
-        for path in paths {
-            if !path.is_file() {
-                self.say(&format!("Not a file: {}", path.display()), true);
-            } else if matches!(mode, Mode::Ask | Mode::Automatic)
-                && settings.as_ref().is_some_and(|s| {
-                    path.metadata()
-                        .is_ok_and(|m| m.len() >= u64::from(s.threshold_mb) * 1_000_000)
-                })
-            {
-                shared.push(path);
-            } else {
-                normal.push(path)
-            }
-        }
+        let Added { attach: mut normal, share: mut shared, missing } = sort_files(paths, mode, settings.as_ref());
+        for path in missing { self.say(&format!("Not a file: {}", path.display()), true); }
         if mode == Mode::Ask
             && !shared.is_empty()
             && let Some(s) = settings.as_ref()

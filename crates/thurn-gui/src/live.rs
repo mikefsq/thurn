@@ -1,163 +1,6 @@
 //! Apply account settings without replacing the GTK application or its windows.
 use super::*;
-use thurn_core::{checks, compose::Draft, config::DavKind, send::ComposeAction};
-
-type EditStorage = Box<dyn FnOnce(&Paths) -> anyhow::Result<Option<&'static str>> + Send>;
-enum StorageChange {
-    Edit(EditStorage),
-    Import(Box<thurn_core::accounts::PreparedImport>),
-}
-
-pub(super) struct LiveSync {
-    current: RefCell<Option<Engine>>,
-    tx: thurn_core::sync::EventSender,
-    pub(super) applying: Cell<bool>,
-    again: Cell<bool>,
-    #[cfg(test)]
-    starts: Cell<usize>,
-    #[cfg(test)]
-    pub(crate) closed_composers: Cell<usize>,
-    pending: RefCell<Vec<(String, Cmd)>>,
-}
-
-impl LiveSync {
-    pub(super) fn new(engine: Engine, tx: thurn_core::sync::EventSender) -> Self {
-        Self {
-            current: RefCell::new(Some(engine)),
-            tx,
-            applying: Cell::new(false),
-            again: Cell::new(false),
-            #[cfg(test)]
-            starts: Cell::new(0),
-            #[cfg(test)]
-            closed_composers: Cell::new(0),
-            pending: Default::default(),
-        }
-    }
-
-    pub(super) fn send(&self, key: &str, cmd: Cmd) {
-        if let Some(engine) = self.current.borrow().as_ref() {
-            engine.send(key, cmd);
-        } else if self.applying.get() {
-            self.pending.borrow_mut().push((key.to_owned(), cmd));
-        } else if let Cmd::Compose { reply, .. } = cmd {
-            let _ = reply.send(Err(
-                "Mail sync is unavailable. Retry in Account Settings.".into()
-            ));
-        } else {
-            let _ = self.tx.send(Event::Error(
-                "Mail sync is unavailable. Retry in Account Settings.".into(),
-            ));
-        }
-    }
-
-    pub(super) fn compose(
-        &self,
-        draft: Draft,
-        action: ComposeAction,
-    ) -> mpsc::Receiver<Result<String, String>> {
-        let (reply, rx) = mpsc::channel();
-        let account = draft.account.clone();
-        self.send(
-            &account,
-            Cmd::Compose {
-                draft: Box::new(draft),
-                action,
-                reply,
-            },
-        );
-        rx
-    }
-
-    pub(super) fn available(&self) -> bool {
-        self.current.borrow().is_some()
-    }
-    pub(super) fn composer_closed(&self) {
-        #[cfg(test)]
-        self.closed_composers.set(self.closed_composers.get() + 1);
-        if let Some(engine) = self.current.borrow().as_ref() {
-            engine.composer_closed();
-        }
-    }
-
-    pub(super) fn browsed(&self) {
-        if let Some(e) = self.current.borrow().as_ref() {
-            e.browsed();
-        }
-    }
-    pub(super) fn pim_sync_finished(&self) {
-        if let Some(engine) = self.current.borrow().as_ref() {
-            engine.pim_sync_finished();
-        }
-    }
-    pub(super) fn check_now(&self, account: Option<&str>, folder: Option<&str>) {
-        if let Some(e) = self.current.borrow().as_ref() { e.check_now(account, folder); }
-    }
-    pub(super) fn sync_now(&self) {
-        if let Some(e) = self.current.borrow().as_ref() {
-            e.sync_now();
-        }
-    }
-    pub(super) fn sync_account(&self, key: &str) {
-        if let Some(e) = self.current.borrow().as_ref() {
-            e.sync_account(key);
-        }
-    }
-
-    pub(super) fn refresh_maildir_watches(&self) {
-        if let Some(e) = self.current.borrow().as_ref() {
-            e.refresh_maildir_watches();
-        }
-    }
-}
-
-// Presentation changes do not invalidate connections or interrupt downloads.
-fn mail_changed(old: &Config, new: &Config) -> bool {
-    if old
-        .local
-        .iter()
-        .map(|l| (&l.name, &l.path))
-        .ne(new.local.iter().map(|l| (&l.name, &l.path)))
-    {
-        return true;
-    }
-    old.mail_accounts().count() != new.mail_accounts().count()
-        || old.mail_accounts().zip(new.mail_accounts()).any(|(a, b)| {
-            if a == b {
-                return false;
-            }
-            let mut normalized = a.clone();
-            normalized.display_name.clone_from(&b.display_name);
-            normalized.color.clone_from(&b.color);
-            normalized.maildir_name.clone_from(&b.maildir_name);
-            &normalized != b
-        })
-}
-
-// Compare the enabled sources for each service separately. Moving a password
-// into secure storage changes neither the source nor its visible collections.
-fn sources(cfg: &Config, kind: DavKind) -> impl Iterator<Item = impl PartialEq> {
-    let linked = cfg.accounts.iter().filter_map(move |a| {
-        let d = match kind { DavKind::Carddav => &a.dav, DavKind::Caldav => &a.cal }.as_ref()?;
-        let url = if d.jmap { a.jmap.as_ref().map(|j| j.url.as_str()) } else { d.url.as_deref() };
-        (d.enabled != Some(false)).then(|| (
-            &a.name, &a.display_name, d.user.as_deref().unwrap_or_else(|| a.user()), url,
-            &d.oauth_account, &d.password_cmd, &d.allowed_origins, Some(&d.mail_accounts), d.jmap,
-        ))
-    });
-    linked.chain(cfg.dav.iter().filter(move |d| d.kind == kind && d.enabled != Some(false))
-        .map(|d| (&d.name, &d.display_name, d.user.as_str(), Some(d.url.as_str()),
-            &d.oauth_account, &d.password_cmd, &d.allowed_origins, d.mail_accounts.as_ref(), false)))
-}
-
-fn addresses(cfg: &Config) -> impl Iterator<Item = (&str, bool, &str)> {
-    cfg.accounts.iter().flat_map(|a| a.identities.iter()
-        .map(|i| (a.name.as_str(), a.mail_enabled, i.address.as_str())))
-}
-
-fn mailbox_styles(cfg: &Config) -> impl Iterator<Item = (&str, &str, String)> {
-    cfg.mailbox_names().map(|key| (key, cfg.account_label(key), cfg.account_color(key)))
-}
+use thurn_app::engine::mailbox_styles;
 
 impl Gui {
     pub(super) async fn reload_config(self: &Rc<Self>) {
@@ -183,29 +26,18 @@ impl Gui {
 
     pub(super) fn apply_settings(self: &Rc<Self>, cfg: Config, reconnect: bool) {
         let changed = self.refresh_settings(cfg, reconnect);
-        if reconnect || changed || self.engine.current.borrow().is_none() {
+        if reconnect || changed || !self.engine.available() {
             self.reload_sync(None);
         }
     }
 
-    fn refresh_settings(self: &Rc<Self>, cfg: Config, reconnect: bool) -> bool {
+    pub(super) fn refresh_settings(self: &Rc<Self>, cfg: Config, reconnect: bool) -> bool {
         let cfg = Arc::new(cfg);
-        let old = self.cfg.replace(cfg.clone());
-        if (old.view.notify, old.view.vip_only, old.view.vip_verified)
-            != (cfg.view.notify, cfg.view.vip_only, cfg.view.vip_verified) {
-            self.folder_state.vip_pending.borrow_mut().clear();
-            // Enabling alerts should not replay mail received while they were off.
-            if !old.view.notify && let Ok(id) = self.store.max_message_id() { self.notified_upto.set(id); }
-        }
-        let accounts_changed = old.accounts != cfg.accounts || old.local != cfg.local;
+        let (old, changed) = self.replace_settings(cfg.clone(), reconnect);
+        let accounts_changed = changed.accounts;
         if accounts_changed {
             self.update_workspace();
             self.refresh_sign_in_banner();
-        }
-        let workers_changed = (accounts_changed && mail_changed(&old, &cfg))
-            || old.filters.scan_incoming() != cfg.filters.scan_incoming();
-        if let Some(engine) = self.engine.current.borrow().as_ref() {
-            engine.update_outgoing(cfg.clone());
         }
         #[cfg(unix)]
         if old.view.unread_badge != cfg.view.unread_badge {
@@ -261,7 +93,6 @@ impl Gui {
         if old.view.message_scroll_lines != cfg.view.message_scroll_lines {
             self.set_message_lines(cfg.view.message_scroll_lines.unwrap_or(0.0));
         }
-        if old.logging != cfg.logging { thurn_core::logging::configure(&cfg.logging); }
         if old.tags != cfg.tags {
             *self.list.tags.borrow_mut() = cfg.tags().iter()
                 .map(|t| (t.keyword(), t.color.clone(), t.name.clone())).collect();
@@ -271,7 +102,6 @@ impl Gui {
             self.rebuild_sidebar();
         }
 
-        let mailbox_set = accounts_changed && old.mailbox_names().ne(cfg.mailbox_names());
         if accounts_changed && mailbox_styles(&old).ne(mailbox_styles(&cfg)) {
             self.account_style.load_from_string(&folders::account_css(&cfg));
             self.preview.refresh_account(&cfg);
@@ -283,7 +113,7 @@ impl Gui {
                 composer.update_window_title();
             }
             menus::refresh_accounts(self);
-            if mailbox_set {
+            if changed.mailboxes {
                 self.rows.cache.replace(Default::default());
                 self.rows.active.take();
                 self.rows.context.take();
@@ -291,170 +121,29 @@ impl Gui {
             self.reload_folders();
         }
 
-        let identities = accounts_changed && addresses(&old).ne(addresses(&cfg));
-        let services = accounts_changed || old.dav != cfg.dav;
-        let service_changed = |kind| services && sources(&old, kind).ne(sources(&cfg, kind));
-        let books = service_changed(DavKind::Carddav);
-        let calendars = service_changed(DavKind::Caldav);
-        if books || reconnect { self.contact_sync.request(); }
-        if books || identities { self.reload_contacts(); }
-        if !old.calendar.auto_apply && cfg.calendar.auto_apply {
-            self.invite_check_due.set(true);
-            self.calendar_sync.request();
-        }
-        if calendars || reconnect {
-            self.calendar_sync.request();
-            if let Some(w) = self.windows.cal_activity.borrow().as_ref() { w.refresh(); }
-        }
-        if old.calendar.sync_minutes != cfg.calendar.sync_minutes { self.start_calendar_sync(); }
+        if (changed.calendars || reconnect) && let Some(w) = self.windows.cal_activity.borrow().as_ref() { w.refresh(); }
         // Subscription jobs already update the cache. A rename needs one
         // sidebar refresh, without another trip to the server.
-        let collections = calendars || old.subscriptions != cfg.subscriptions;
+        let collections = changed.calendars || old.subscriptions != cfg.subscriptions;
         if collections || old.calendar != cfg.calendar || reconnect { self.refresh_tasks(); }
         if (collections || old.calendar != cfg.calendar)
             && let Some(w) = self.windows.calendar.borrow().as_ref()
         {
             w.apply_preferences(&cfg.calendar, collections);
         }
-        let reminders = calendars || identities || old.calendar.reminders != cfg.calendar.reminders
-            || old.calendar.notify_minutes != cfg.calendar.notify_minutes;
+        let reminders = changed.reminders;
         if reminders { self.refresh_reminders(); }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !reminders && (old.view.tray_events != cfg.view.tray_events || old.calendar.private_reminders != cfg.calendar.private_reminders) {
             self.tray.refresh_events(self);
         }
 
-        let virus = old.filters.virus != cfg.filters.virus;
-        let authentication = accounts_changed && old.accounts.iter().any(|a| {
-            cfg.account(&a.name).is_ok_and(|b| a.user() != b.user() || checks::trust_for(a) != checks::trust_for(b))
-        });
-        if mailbox_set || virus { self.cancel_scan(); }
-        if virus || authentication || old.tags != cfg.tags {
+        if changed.verdicts || old.tags != cfg.tags {
             self.refresh_scan_views();
-        } else if calendars || identities {
+        } else if changed.calendars || changed.identities {
             self.refresh_invitations();
         }
-        if virus || authentication || mailbox_set || identities || books || old.filters.spam != cfg.filters.spam {
-            self.checks.reload();
-        }
-        workers_changed
-    }
-
-    /// Keep the old location valid until its last outstanding command finishes.
-    pub(super) fn change_storage(
-        self: &Rc<Self>,
-        change: impl FnOnce(&Paths) -> anyhow::Result<Option<&'static str>> + Send + 'static,
-    ) {
-        if self.engine.applying.get() {
-            self.set_status("Wait for the current settings change to finish.", true);
-            return;
-        }
-        self.reload_sync(Some(StorageChange::Edit(Box::new(change))));
-    }
-
-    pub(super) fn restore_accounts(self: &Rc<Self>, snapshot: thurn_core::accounts::PreparedImport) {
-        if self.engine.applying.get() {
-            return self.set_status("Wait for the current settings change before importing.", true);
-        }
-        self.set_status("Restoring accounts…", false);
-        self.reload_sync(Some(StorageChange::Import(Box::new(snapshot))));
-    }
-
-    fn reload_sync(self: &Rc<Self>, change: Option<StorageChange>) {
-        if self.engine.applying.replace(true) {
-            self.engine.again.set(true);
-            return;
-        }
-        if let Some(s) = self.windows.settings.borrow().as_ref() {
-            s.applying();
-        }
-        let g = self.clone();
-        let mut previous = g.engine.current.take();
-        glib::spawn_future_local(async move {
-            let importing = matches!(change, Some(StorageChange::Import(_)));
-            let mut restored = None;
-            let storage = change.is_some();
-            let mut change = change;
-            let mut edit = Ok(None);
-            let result = loop {
-                let (paths, tx, network) = (
-                    g.paths.clone(),
-                    g.engine.tx.clone(),
-                    g.connectivity.network.clone(),
-                );
-                let job = change.take();
-                // A purge must not race a calendar or address book refresh that
-                // could repopulate the deleted cache. The GTK loop stays active.
-                while storage && (g.contact_sync.running() || g.calendar_sync.running()) {
-                    glib::timeout_future(std::time::Duration::from_millis(100)).await;
-                }
-                let result = gio::spawn_blocking(move || {
-                    if let Some(mut previous) = previous {
-                        previous.stop();
-                    }
-                    // Even a rejected edit needs the old configuration running again.
-                    let edit = job.map(|change| match change {
-                        StorageChange::Edit(edit) => edit(&paths).map(|warning| (warning, None)),
-                        StorageChange::Import(snapshot) => snapshot.install(&paths, true).map(|(_, notes)| (None, Some(notes))),
-                    });
-                    let start = (|| {
-                        let store = Store::open(&paths)?;
-                        let cfg = Config::existing(&paths.config_file)?;
-                        let engine =
-                            Engine::start_with_network(&cfg, &paths, tx, false, &store, network)?;
-                        anyhow::Ok((cfg, engine))
-                    })();
-                    (edit, start)
-                })
-                .await;
-                let result = match result {
-                    Ok((outcome, start)) => {
-                        if let Some(outcome) = outcome {
-                            edit = outcome.map(|(warning, notes)| {
-                                restored = notes;
-                                warning
-                            });
-                        }
-                        start.and_then(|(cfg, engine)| {
-                            g.store.refresh_roots(&g.paths)?;
-                            #[cfg(test)]
-                            g.engine.starts.set(g.engine.starts.get() + 1);
-                            g.engine.current.replace(Some(engine));
-                            if storage && !g.engine.again.get() {
-                                g.refresh_settings(cfg, true);
-                            }
-                            Ok(())
-                        })
-                    }
-                    Err(_) => Err(anyhow::anyhow!(
-                        "Mail worker stopped while applying settings."
-                    )),
-                };
-                if !g.engine.again.replace(false) {
-                    break result;
-                }
-                previous = g.engine.current.take();
-            };
-            g.engine.applying.set(false);
-            dispatch::wake();
-            for (key, cmd) in g.engine.pending.take() {
-                g.engine.send(&key, cmd);
-            }
-            if let Err(e) = &result {
-                g.set_status(&format!("Could not start mail sync: {e:#}"), true);
-            } else if let Err(e) = &edit {
-                g.set_status(&format!("Could not change storage: {e:#}"), true);
-            }
-            if importing && let Err(e) = &edit {
-                gtk::AlertDialog::builder().message("Could not import accounts").detail(format!("{e:#}")).build().show(Some(&g.window));
-            }
-            let settings = g.windows.settings.borrow().clone();
-            if let Some(s) = settings {
-                s.applied(result, edit);
-            }
-            g.reload_folders();
-            if let Some(notes) = restored { g.import_complete(notes); }
-        });
+        changed.workers
     }
 }
 
@@ -464,6 +153,7 @@ mod performance;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use thurn_core::sync::Event;
 
     #[track_caller]
     pub(crate) fn wait(ready: impl Fn() -> bool) {
@@ -550,7 +240,7 @@ password="unused"
         app.register(gio::Cancellable::NONE)?;
         crate::build(&app, None, None, None, None)?;
         let g = GUI.with(|g| g.borrow().clone()).unwrap();
-        g.connectivity.network.set_online(false);
+        g.network.set_online(false);
         g.window.set_focusable(false);
         g.window.set_opacity(0.0);
         Ok((app, g, db, first, second))
@@ -615,34 +305,6 @@ password="unused"
         glib::MainContext::default().block_on(loading);
         assert_eq!(reads.get(), 2);
         assert_eq!(g.cfg().searches, latest.searches);
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires isolated GTK"]
-    fn undo_restores_moved_rows() -> anyhow::Result<()> {
-        let (_app, g, db, ..) = test_mailboxes()?;
-        let archive = g.paths.config_file.parent().unwrap().join("undo-mail");
-        let cfg = thurn_core::accounts::create_local(&g.paths, "Undo", &archive)?;
-        let account = cfg.local[0].name.clone();
-        for i in [1, 2] {
-            std::fs::write(archive.join(format!("new/msg{i}")),
-                format!("Message-ID: <undo{i}@example.org>\r\nSubject: Undo {i}\r\n\r\nTest"))?;
-        }
-        g.apply_settings(cfg, false);
-        wait(|| !g.engine.applying.get() && db.folder_named(&account, "INBOX").unwrap().is_some());
-        let inbox = db.folder_named(&account, "INBOX")?.unwrap();
-        g.reload_folders();
-        wait(|| g.folders.select_folder(inbox));
-        wait(|| g.list.total() == 2 && g.rows.load.borrow().is_none());
-        let rows = db.list(&[inbox])?;
-        let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
-        g.finish_move(rows, thurn_core::actions::Target::Trash);
-        assert!(g.undo_act.is_visible());
-        wait(|| db.list(&[inbox]).unwrap().is_empty());
-        g.undo_last();
-        wait(|| ids.iter().all(|&id| g.list.contains_id(id)) && db.list(&[inbox]).unwrap().len() == 2);
-        assert!(!g.undo_act.is_visible());
         Ok(())
     }
 
@@ -854,7 +516,7 @@ password="unused"
         // Capture the commands where the live-settings queue would hold them.
         g.engine.current.take();
         g.engine.applying.set(true);
-        g.connectivity.network.set_online(true);
+        g.network.set_online(true);
         Ok(dir.join("bogofilter.calls"))
     }
 

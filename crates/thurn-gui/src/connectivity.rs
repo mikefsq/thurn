@@ -6,10 +6,8 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-use thurn_core::sync::network::Network;
 
 pub(crate) struct Connectivity {
-    pub network: Network,
     pub indicator: gtk::Label,
     pub sign_in: gtk::ListBox,
     // Independent of the status line and the clearable Activity history.
@@ -34,7 +32,6 @@ impl Connectivity {
             .tooltip_text("Sync will resume when the network reconnects")
             .build();
         Self {
-            network: Network::new(online),
             indicator,
             sign_in: gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None)
                 .css_classes(["banner", "warn"]).visible(false).build(),
@@ -45,6 +42,10 @@ impl Connectivity {
             sleep_subscription: Default::default(),
         }
     }
+}
+
+impl Connectivity {
+    pub fn available(&self) -> bool { available(&self.monitor) }
 }
 
 impl Gui {
@@ -139,7 +140,7 @@ impl Gui {
                 timer.remove();
             }
             self.apply_network(false);
-        } else if !c.network.online() && c.restoring.borrow().is_none() {
+        } else if !self.network.online() && c.restoring.borrow().is_none() {
             let weak = Rc::downgrade(self);
             c.restoring.replace(Some(glib::timeout_add_local_once(
                 Duration::from_secs(2),
@@ -156,7 +157,7 @@ impl Gui {
     }
 
     fn apply_network(self: &Rc<Self>, online: bool) {
-        if !self.connectivity.network.set_online(online) {
+        if !self.network.set_online(online) {
             return;
         }
         self.connectivity.indicator.set_visible(!online);
@@ -195,90 +196,4 @@ impl Gui {
             && (self.store.file_path(id).ok().flatten().is_none()
                 || self.store.is_partial(id).unwrap_or(false))
     }
-}
-
-/// Coalesce periodic, manual, and reconnect refreshes, including a reconnect during a sync.
-#[derive(Default)]
-pub(crate) struct Refresh {
-    running: Cell<bool>,
-    due: Cell<Option<std::time::Instant>>,
-    accounts: std::cell::RefCell<std::collections::HashSet<String>>,
-}
-
-impl Refresh {
-    pub fn running(&self) -> bool { self.running.get() }
-    // Empty means a full refresh. Push must never narrow a pending manual
-    // refresh or periodic reconciliation.
-    pub fn request_for(&self, account: String) {
-        if self.due.get().is_none() || !self.accounts.borrow().is_empty() {
-            self.accounts.borrow_mut().insert(account);
-            self.wake();
-        }
-    }
-    pub fn take_accounts(&self) -> std::collections::HashSet<String> { self.accounts.take() }
-    pub fn request(&self) {
-        self.accounts.borrow_mut().clear();
-        self.wake();
-    }
-    fn wake(&self) {
-        self.due.set(Some(std::time::Instant::now()));
-        crate::dispatch::wake();
-    }
-    pub fn start(&self) -> bool {
-        if self.running.get()
-            || !self
-                .due
-                .get()
-                .is_some_and(|t| t <= std::time::Instant::now())
-        {
-            return false;
-        }
-        self.due.set(None);
-        self.running.set(true);
-        true
-    }
-    pub fn retry_in(&self) -> Option<Duration> {
-        self.due.get().map(|due| due.saturating_duration_since(std::time::Instant::now()))
-    }
-    pub fn finish(&self, retry: bool) {
-        self.running.set(false);
-        if retry { self.accounts.borrow_mut().clear(); }
-        if self.due.get().is_some() {
-            crate::dispatch::wake();
-        } else if retry {
-            self.due
-                .set(Some(std::time::Instant::now() + Duration::from_secs(30)));
-            glib::timeout_add_local_once(Duration::from_secs(30), crate::dispatch::wake);
-        }
-    }
-}
-
-pub(crate) fn refresh_status(lines: &[(String, bool)], retry: bool, online: bool) -> &str {
-    if let Some((error, _)) = lines.iter().find(|(_, error)| *error) {
-        return error;
-    }
-    if !online {
-        return "Offline · Sync will resume on reconnect";
-    }
-    if retry {
-        return "Sync will resume shortly";
-    }
-    "Up to date"
-}
-
-#[test]
-fn calendar_push_never_narrows_a_full_refresh() {
-    let refresh = Refresh::default();
-    refresh.request_for("one".into());
-    refresh.request_for("two".into());
-    refresh.request_for("one".into());
-    assert!(refresh.start());
-    assert_eq!(refresh.take_accounts().len(), 2);
-    refresh.request_for("two".into());
-    refresh.request();
-    refresh.request_for("one".into());
-    assert!(!refresh.start());
-    refresh.finish(false);
-    assert!(refresh.start());
-    assert!(refresh.take_accounts().is_empty());
 }

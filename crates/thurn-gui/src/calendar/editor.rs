@@ -67,20 +67,6 @@ impl EditorCalendars {
     }
 }
 
-/// The alert choices: (label, minutes before the start).
-pub(super) const ALERTS: [(&str, Option<i64>); 10] = [
-    ("None", None),
-    ("At time of event", Some(0)),
-    ("5 minutes before", Some(5)),
-    ("10 minutes before", Some(10)),
-    ("15 minutes before", Some(15)),
-    ("30 minutes before", Some(30)),
-    ("1 hour before", Some(60)),
-    ("2 hours before", Some(120)),
-    ("1 day before", Some(1440)),
-    ("2 days before", Some(2880)),
-];
-
 fn event_zone(dd: &gtk::DropDown) -> Tz {
     dd.selected_item().and_downcast::<gtk::StringObject>().map(|o| cal::zone(&o.string())).unwrap_or(Tz::LOCAL)
 }
@@ -211,17 +197,6 @@ impl CalendarWin {
     }
 }
 
-fn selected_repeat(index: u32, custom: &Option<String>) -> Repeat {
-    match index {
-        1 => Repeat::Daily,
-        2 => Repeat::Weekly,
-        3 => Repeat::Monthly,
-        4 => Repeat::Yearly,
-        5 => custom.clone().map(Repeat::Custom).unwrap_or(Repeat::Keep),
-        _ => Repeat::Never,
-    }
-}
-
 struct Participants {
     invitees: gtk::Entry,
     from: gtk::DropDown,
@@ -323,7 +298,7 @@ impl CalendarWin {
                     return;
                 };
                 let zone = if ad.is_active() { Tz::UTC } else { event_zone(&zone) };
-                let description = dialogs::pattern_description(&value, zone);
+                let description = pattern_description(&value, zone);
                 let dates = selected_date(&date.date()).and_then(|date| {
                     let from = date.to_datetime(if ad.is_active() { Time::MIN } else { parse_time(&time.text())? });
                     let first = if original == pattern && start == from { master_start.unwrap_or(from) } else { from };
@@ -834,13 +809,6 @@ impl CalendarWin {
     }
 }
 
-fn response_address(cfg: &Config, calendar: &Calendar, graph: bool, mine: Option<&(String, Addr)>) -> String {
-    if graph && let Ok(acct) = cfg.pim_account(&calendar.account) {
-        return format!("{} (Microsoft 365)", if acct.user().is_empty() { acct.label() } else { acct.user() });
-    }
-    mine.map_or_else(|| "No matching identity".into(), |(_, m)| m.email.clone())
-}
-
 fn link_button(g: &Rc<Gui>, label: &str, uri: &str) -> gtk::Button {
     let button = gtk::Button::with_label(label);
     button.add_css_class("flat");
@@ -880,21 +848,6 @@ fn links_section(b: &gtk::Box, g: &Rc<Gui>, occurrence: &Occurrence) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Scope { One, Following, Series }
-
-pub(super) fn meeting_notice(obj: &Object, occ: &Occurrence, calendar: &Calendar) -> String {
-    let mut note = format!("{} · {}", calendar.name, occ.start.strftime(&format!("%a %-d %b %Y {}", hm())));
-    if occ.meeting {
-        note.push_str(if graph_calendar::is_graph(calendar) && graph_calendar::exchange_meeting(obj) {
-            "\nMicrosoft 365 may notify meeting participants automatically."
-        } else {
-            "\nThurn sends no meeting email unless you explicitly choose to send."
-        });
-    }
-    note
-}
-
 pub(super) fn choose_scope(window: &gtk::Window, summary: &str, detail: &str, scopes: &'static [Scope], done: impl FnOnce(Scope) + 'static) {
     let mut buttons = vec!["Cancel"];
     buttons.extend(scopes.iter().map(|s| match s {
@@ -932,7 +885,7 @@ impl EditorActions<'_> {
                 Err(e) => return gtk::AlertDialog::builder().message("Not saved").detail(&e).build().show(Some(&me.window)),
             };
             edit.attach = pending.borrow().clone();
-            let people: Option<(String, Addr, Vec<Addr>)> = if invited_me {
+            let people: Option<save::Guests> = if invited_me {
                 None
             } else {
                 let list = thurn_core::compose::parse_addrs(inv_e.text().trim());
@@ -951,18 +904,9 @@ impl EditorActions<'_> {
             if let Some((obj, occ)) = series {
                 let Some(calendar) = me.calendar(obj.calendar) else { return me.status.set_text("Calendar unavailable.") };
                 let mut detail = meeting_notice(obj, occ, &calendar);
-                let scopes: &'static [Scope] = if picker.selected() != Some(obj.calendar) || changed_guests {
-                    detail.push_str("\nMoving calendars or changing guests affects the entire series.");
-                    &[Scope::Series]
-                } else if initial_repeat.as_ref() != Some(&edit.repeat) {
-                    detail.push_str("\nA repeat pattern applies to multiple dates.");
-                    &[Scope::Following, Scope::Series]
-                } else {
-                    if people.is_some() {
-                        detail.push_str("\nOnly Entire Series offers to send invitations. Other choices keep the guest list unchanged.");
-                    }
-                    &[Scope::One, Scope::Following, Scope::Series]
-                };
+                let (scopes, note) = save::scopes(picker.selected() != Some(obj.calendar) || changed_guests,
+                    initial_repeat.as_ref() != Some(&edit.repeat), people.is_some());
+                if let Some(note) = note { detail.push('\n'); detail.push_str(note); }
                 prompt = Some((occ.summary.clone(), detail, scopes));
             }
             let window = me.window.clone();
@@ -1081,7 +1025,7 @@ pub(super) fn dismiss_editor(panel: &gtk::ScrolledWindow) {
 pub(super) fn save_event(
     me: &Rc<CalendarWin>,
     edit: Edit,
-    people: Option<(String, Addr, Vec<Addr>)>,
+    people: Option<save::Guests>,
     send: bool,
     scope: Scope,
     picker: &EditorCalendars,
@@ -1099,8 +1043,7 @@ pub(super) fn save_event(
         return me.status.set_text("Calendar unavailable. Choose an available calendar before saving.");
     };
     let Ok(acct) = cfg.pim_account(&calendar.account) else { return me.status.set_text("Calendar account unavailable.") };
-    let (paths, name) = (paths.clone(), edit.summary.clone());
-    let cfg2 = cfg.clone();
+    let target = |account, calendar| save::Target { cfg: cfg.clone(), paths: paths.clone(), account, calendar };
     // Moving a recurring event transfers the entire series.
     if let (Some((mut obj, occ)), Some(to)) = (ex.clone(), chosen)
         && to.id != obj.calendar
@@ -1110,16 +1053,13 @@ pub(super) fn save_event(
         if occ.recurring {
             cal::anchor_series_edit(&obj, &occ, &mut series);
         }
-        let to_name = to.name.clone();
         let exchange = graph_calendar::is_graph(&calendar);
         let warn = exchange || occ.meeting && graph_calendar::is_graph(&to);
         obj.graph.overwrite = exchange;
         let go = {
             let me = me.clone();
-            move || me.run_edit_then("Moving", after, move || {
-                let url = thurn_core::send::block_on(cal::move_to(&acct, &to_acct, &paths, &calendar, &to, &obj, &occ.uid, Some(&series))).map_err(|e| format!("{e:#}"))?;
-                then_people(&cfg2, &paths, &to, &url, &people, send, format!("Moved {name} to {to_name}"))
-            })
+            let (from, to) = (target(acct, calendar), target(to_acct, to));
+            move || me.run_edit_then("Moving", after, move || from.move_to(&to, &obj, &occ.uid, &series, &people, send))
         };
         if warn {
             // Recreate the event in the target calendar because Graph cannot move it directly.
@@ -1144,56 +1084,11 @@ pub(super) fn save_event(
         go();
         return;
     }
-    match ex {
-        None => {
-            me.run_edit_then("Saving", after, move || {
-                let url = thurn_core::send::block_on(cal::create(&acct, &paths, &calendar, &edit)).map_err(|e| format!("{e:#}"))?;
-                then_people(&cfg2, &paths, &calendar, &url, &people, send, format!("Added {name}"))
-            })
-        }
-        Some((obj, occ)) => me.run_edit_then("Saving", after, move || {
-            match scope {
-                Scope::One => {
-                    thurn_core::send::block_on(cal::update_one(&acct, &paths, &calendar, &obj, &occ, &edit)).map_err(|e| format!("{e:#}"))?;
-                    Ok(format!("Saved {name} (this occurrence)"))
-                }
-                Scope::Following => {
-                    thurn_core::send::block_on(cal::update_following(&acct, &paths, &calendar, &obj, &occ, &edit)).map_err(|e| format!("{e:#}"))?;
-                    Ok(format!("Saved {name} (this and following)"))
-                }
-                Scope::Series => {
-                    let mut series = edit;
-                    if occ.recurring { cal::anchor_series_edit(&obj, &occ, &mut series); }
-                    thurn_core::send::block_on(cal::update(&acct, &paths, &calendar, &obj, &occ.uid, &series)).map_err(|e| format!("{e:#}"))?;
-                    then_people(&cfg2, &paths, &calendar, &obj.url, &people, send, format!("Saved {name}"))
-                }
-            }
-        }),
-    }
-}
-
-/// After saving: the invitees set (from your chosen address), and the
-/// invitations sent if asked. `done`: what the save said.
-pub(super) fn then_people(cfg: &Config, paths: &thurn_core::Paths, c: &Calendar, url: &str, people: &Option<(String, Addr, Vec<Addr>)>, send: bool, done: String) -> Result<String, String> {
-    let Some((acct, from, list)) = people else { return Ok(done) };
-    let r = (|| -> anyhow::Result<String> {
-        use anyhow::Context;
-        let store = thurn_core::store::Store::open(paths)?;
-        let o = cal::lookup(&store, std::slice::from_ref(c), cal::Lookup::Url(url))?.into_iter().next().context("Saved event not found")?;
-        let uid = o.ical.children_named("VEVENT").next().map(|e| e.text("UID")).unwrap_or_default();
-        if let Some(sent) = thurn_core::send::block_on(invite::organize(cfg, paths, c, &o, &uid, acct, from, list, send && !list.is_empty()))? {
-            return Ok(format!("{done}; {sent}"));
-        }
-        Ok(done)
-    })();
-    r.map_err(|e| format!("Saved, but: {e:#}"))
-}
-
-/// Your identities to send from: (account, address); patterns left out.
-pub(super) fn identities(cfg: &Config) -> Vec<(String, Addr)> {
-    cfg.mail_accounts()
-        .flat_map(|a| a.identities.iter().filter(|i| !i.address.contains('*')).map(move |i| (a.name.clone(), Addr { name: i.name.clone(), email: i.address.clone() })))
-        .collect()
+    let target = target(acct, calendar);
+    me.run_edit_then("Saving", after, move || match ex {
+        None => target.create(&edit, &people, send),
+        Some((obj, occ)) => target.update(&obj, &occ, edit, scope, &people, send),
+    });
 }
 
 pub(crate) fn selected_date(d: &glib::DateTime) -> Option<Date> {

@@ -1,9 +1,9 @@
 //! Flagged is a view over real mailboxes. Colors are local annotations.
-use super::*;
-use store::FlagColor;
-use thurn_core::folder_tree::Node;
+use super::{View, searches};
+use crate::{config::Config, folder_tree::Node, store::{FlagColor, Folder}};
+use std::collections::HashSet;
 
-pub(super) fn key(color: Option<FlagColor>) -> Vec<String> {
+pub fn key(color: Option<FlagColor>) -> Vec<String> {
     let mut key = vec![String::new(), "flagged".into()];
     if let Some(color) = color {
         key.push(color.name().into());
@@ -11,7 +11,7 @@ pub(super) fn key(color: Option<FlagColor>) -> Vec<String> {
     key
 }
 
-pub(super) fn node(key: &[String]) -> Option<View> {
+pub fn node(key: &[String]) -> Option<View> {
     match key {
         [a, role] if a.is_empty() && role == "flagged" => Some(View::Flagged(None)),
         [a, role, name] if a.is_empty() && role == "flagged" => {
@@ -21,15 +21,15 @@ pub(super) fn node(key: &[String]) -> Option<View> {
     }
 }
 
-pub(super) fn folders(folders: &[Folder], cfg: &Config) -> Vec<i64> {
+pub fn folders(folders: &[Folder], cfg: &Config) -> Vec<i64> {
     let enabled: HashSet<_> = cfg.mailbox_names().collect();
     folders.iter().filter(|f| f.selectable && enabled.contains(f.account.as_str())
         && !matches!(f.special.as_deref(), Some("trash" | "junk" | "templates" | "all" | "flagged")))
         .map(|f| f.id).collect()
 }
 
-pub(super) fn append(nodes: &mut Vec<Node>, counts: [i64; FlagColor::ALL.len()], view: View) {
-    let at = nodes.iter().position(|n| searches::tree::is_search(&n.key)).unwrap_or(nodes.len());
+pub fn append(nodes: &mut Vec<Node>, counts: [i64; FlagColor::ALL.len()], view: View) {
+    let at = nodes.iter().position(|n| searches::is_search(&n.key)).unwrap_or(nodes.len());
     // Keep an empty selected color in place when its last message is unflagged.
     let colors = FlagColor::ALL.into_iter().filter(|&color| {
         counts[color as usize] > 0 || view == View::Flagged(Some(color))

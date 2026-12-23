@@ -1,0 +1,45 @@
+[package]
+name = "thurn-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Accounts, mailbox, compose and calendar state for thurn, without a toolkit"
+
+[features]
+test-support = ["thurn-pim/test-support"]
+
+[dependencies]
+age = "0.13.0"
+anyhow.workspace = true
+async-channel = "2.3"
+jiff.workspace = true
+log = { workspace = true, features = ["kv"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json.workspace = true
+mail-parser.workspace = true
+thurn-auth.workspace = true
+thurn-base.workspace = true
+thurn-ical.workspace = true
+thurn-mail.workspace = true
+thurn-net.workspace = true
+thurn-pim.workspace = true
+thurn-render.workspace = true
+thurn-store.workspace = true
+toml.workspace = true
+toml_edit = "0.25.21"
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
+base64.workspace = true
+futures-executor = "0.3"
+futures-util = "0.3"
+reqwest = { workspace = true, features = ["json", "stream"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "functions"] }
+tempfile.workspace = true
+thurn-pim = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }

@@ -4,30 +4,14 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct SendQueue {
-    /// Messages waiting to be sent, each with its own Undo action.
-    pub(super) pending: RefCell<Vec<Pending>>,
+    /// The Undo bar: send ID, its row and its countdown.
+    rows: RefCell<Vec<(u64, gtk::Box, gtk::Label)>>,
     pub(super) composers: RefCell<Vec<Rc<compose::Compose>>>,
-}
-
-pub(super) struct Pending {
-    pub(super) due: Instant,
-    row: gtk::Box,
-    countdown: gtk::Label,
-    pub(super) draft: thurn_core::compose::Draft,
-    pub(super) window: Rc<compose::Compose>,
 }
 
 impl Gui {
     pub(crate) fn open_mailto(self: &Rc<Self>, uri: &str) {
-        let Some(link) = thurn_core::compose::Mailto::parse(uri) else { return };
-        let Some(account) = self.mail_account_for(self.list.selected().map(|r| r.folder_id)) else { return };
-        let Ok(mut d) = thurn_core::compose::Draft::new(&self.cfg(), &account) else { return };
-        d.to = thurn_core::compose::parse_addrs(&link.to);
-        d.cc = link.cc;
-        d.subject = link.subject;
-        if !link.body.is_empty() {
-            d.body.insert_str(0, &link.body);
-        }
+        let Some(d) = self.mailto_draft(uri, self.list.selected().map(|r| r.folder_id)) else { return };
         self.window.present();
         compose::Compose::open(self, d, None, None);
     }
@@ -79,7 +63,7 @@ impl Gui {
             let Some(thurn_core::compose::DraftSchedule::Scheduled(at)) = row.draft_schedule else { continue };
             let Some(account) = self.account_of(row.folder_id) else { continue };
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let text = format!("{} · {}\n{}", compose::fmt_when(at), self.account_label(&account), row.subject);
+            let text = format!("{} · {}\n{}", thurn_app::outgoing::fmt_when(at), self.account_label(&account), row.subject);
             line.append(&gtk::Label::builder().label(&text).tooltip_text(&text).xalign(0.0).hexpand(true)
                 .ellipsize(gtk::pango::EllipsizeMode::End).build());
             let edit = gtk::Button::with_label("Pause and Edit");
@@ -110,17 +94,6 @@ impl Gui {
             conversation: false,
         };
         self.compose_for_row(mode, self.list.selected(), &pane);
-    }
-
-    pub(super) fn is_mail_account(&self, name: &str) -> bool {
-        self.cfg().mail_accounts().any(|a| a.name == name)
-    }
-
-    pub(super) fn mail_account_for(&self, folder: Option<i64>) -> Option<String> {
-        let account = folder.and_then(|id| self.account_of(id)).filter(|n| self.is_mail_account(n))
-            .or_else(|| self.cfg().mail_accounts().next().map(|a| a.name.clone()));
-        if account.is_none() { self.set_status("Add a sending account in Account Settings to send mail.", false); }
-        account
     }
 
     pub(super) fn compose_for_row(self: &Rc<Self>, mode: &str, row: Option<Row>, pane: &Pane) {
@@ -194,100 +167,60 @@ impl Gui {
         done(sel);
     }
 
-    /// Send after a few seconds, so it can still be undone.
-    pub(super) fn queue_send(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) -> bool {
-        if self.send_queue.pending.borrow().iter().any(|p| Rc::ptr_eq(&p.window, &window)) { return false; }
-        let delay = self.cfg().compose.undo_delay();
-        if delay.is_zero() {
-            self.submit_pending(draft, window);
-            return true;
+    /// Show one row for each waiting message.
+    pub(super) fn show_sends(&self) {
+        let now = Instant::now();
+        let pending = self.outbox.pending.borrow();
+        let mut rows = self.send_queue.rows.borrow_mut();
+        rows.retain(|(id, row, _)| {
+            let keep = pending.iter().any(|p| p.id == *id);
+            if !keep { self.undo.remove(row); }
+            keep
+        });
+        let added = pending.len() > rows.len();
+        for p in pending.iter() {
+            let countdown = match rows.iter().find(|(id, ..)| *id == p.id) {
+                Some((_, _, countdown)) => countdown.clone(),
+                None => {
+                    let (row, countdown) = self.send_row(p);
+                    self.undo.append(&row);
+                    rows.push((p.id, row, countdown.clone()));
+                    countdown
+                }
+            };
+            countdown.set_text(&p.countdown(now));
         }
+        self.undo.set_visible(!pending.is_empty());
+        drop((pending, rows));
+        if added && !self.window.is_visible() { self.window.present(); }
+    }
+
+    fn send_row(&self, p: &thurn_app::outgoing::Pending) -> (gtk::Box, gtk::Label) {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         row.add_css_class("statusbar");
-        let subject = if draft.subject.trim().is_empty() { "(No subject)" } else { &draft.subject };
-        let who = draft.to.first().or(draft.cc.first()).or(draft.bcc.first());
-        let mut description = subject.to_owned();
-        if let Some(who) = who { description = format!("{} — {subject}", who.email); }
+        let description = p.describe();
         let label = gtk::Label::builder().label(&description).xalign(0.).hexpand(true)
             .single_line_mode(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
         label.set_tooltip_text(Some(&description));
         let countdown = gtk::Label::new(None);
-        let cancel = gtk::Button::with_label("Undo Send");
-        cancel.update_property(&[gtk::accessible::Property::Label(&format!("Undo Send for {description}"))]);
-        let (gui, target) = (self.weak.clone(), row.downgrade());
-        cancel.connect_clicked(move |_| {
-            if let (Some(g), Some(row)) = (gui.upgrade(), target.upgrade()) { g.undo_pending(&row); }
-        });
         row.append(&label);
         row.append(&countdown);
-        let send = gtk::Button::with_label("Send Now");
-        send.update_property(&[gtk::accessible::Property::Label(&format!("Send {description} now"))]);
-        let (gui, target) = (self.weak.clone(), row.downgrade());
-        send.connect_clicked(move |_| {
-            if let (Some(g), Some(row)) = (gui.upgrade(), target.upgrade())
-                && let Some(p) = g.take_pending(&row)
-            {
-                g.submit_pending(p.draft, p.window);
-            }
-        });
-        row.append(&send);
-        row.append(&cancel);
-        self.undo.append(&row);
-        self.send_queue.pending.borrow_mut().push(Pending { due: Instant::now() + delay, draft, window, row, countdown });
-        self.undo.set_visible(true);
-        if !self.window.is_visible() { self.window.present(); }
-        self.wake_at(Instant::now() + Duration::from_secs(1));
-        self.show_pending();
-        true
-    }
-
-    fn show_pending(&self) {
-        let now = Instant::now();
-        let pending = self.send_queue.pending.borrow();
-        for p in pending.iter() {
-            let seconds = p.due.saturating_duration_since(now).as_millis().div_ceil(1000);
-            p.countdown.set_text(&format!("Sending in {seconds} s"));
+        for (text, name, action) in [
+            ("Send Now", format!("Send {description} now"), App::send_now as fn(&App, u64)),
+            ("Undo Send", format!("Undo Send for {description}"), App::undo_send),
+        ] {
+            let button = gtk::Button::with_label(text);
+            button.update_property(&[gtk::accessible::Property::Label(&name)]);
+            let (gui, id) = (self.weak.clone(), p.id);
+            button.connect_clicked(move |_| if let Some(g) = gui.upgrade() { action(&g.app, id); });
+            row.append(&button);
         }
-        self.undo.set_visible(!pending.is_empty());
-    }
-
-    fn take_pending(&self, row: &gtk::Box) -> Option<Pending> {
-        let mut queue = self.send_queue.pending.borrow_mut();
-        let index = queue.iter().position(|p| p.row == *row)?;
-        let p = queue.remove(index);
-        drop(queue);
-        self.undo.remove(row);
-        self.show_pending();
-        Some(p)
-    }
-
-    fn undo_pending(&self, row: &gtk::Box) {
-        if let Some(p) = self.take_pending(row) { p.window.reopen(); }
-    }
-
-    fn submit_pending(&self, draft: thurn_core::compose::Draft, window: Rc<compose::Compose>) {
-        self.set_status(&format!("sending from {}…", draft.from.email), false);
-        window.submit(draft, thurn_core::send::ComposeAction::Send);
+        (row, countdown)
     }
 
     #[cfg(any(test, feature = "dev-shots"))]
-    pub(super) fn undo_send(&self) {
-        let row = self.undo.first_child().and_downcast::<gtk::Box>().unwrap();
-        self.undo_pending(&row);
-    }
-
-    /// Submit only messages whose individual grace periods have elapsed.
-    pub(super) fn flush_sends(&self, now: Instant) {
-        let due: Vec<Pending> = {
-            let mut p = self.send_queue.pending.borrow_mut();
-            let (go, wait): (Vec<Pending>, Vec<Pending>) = p.drain(..).partition(|x| x.due <= now);
-            *p = wait;
-            go
-        };
-        for p in due {
-            self.undo.remove(&p.row);
-            self.submit_pending(p.draft, p.window);
-        }
-        self.show_pending();
+    pub(super) fn undo_first_send(&self) {
+        let id = self.outbox.pending.borrow()[0].id;
+        self.undo_send(id);
     }
 }

@@ -157,7 +157,7 @@ password="unused"
     app.register(gio::Cancellable::NONE)?;
     crate::build(&app, None, None, None, None)?;
     let g = crate::GUI.with(|g| g.borrow().clone()).unwrap();
-    g.connectivity.network.set_online(false);
+    g.network.set_online(false);
     Settings::open(&g);
     let s = g.windows.settings.borrow().clone().unwrap();
     let grid = gtk::Grid::new();

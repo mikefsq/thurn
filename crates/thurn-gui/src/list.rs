@@ -2,9 +2,8 @@
 //! multiple selection.
 
 mod item;
-pub use item::*;
-mod prepared;
-pub(crate) use prepared::*;
+use item::item_of;
+pub(crate) use thurn_app::mailbox::list::*;
 mod arrivals;
 mod build;
 mod input;
@@ -19,15 +18,6 @@ use thurn_core::store::{self, Row};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-
-// Resolve account identity once per folder, including account labels containing "/".
-#[derive(Clone, PartialEq)]
-pub(crate) struct Mailbox {
-    pub name: String,
-    pub account: String,
-    pub color: Option<gtk::gdk::RGBA>,
-}
-pub(crate) type Mailboxes = HashMap<i64, Mailbox>;
 
 /// Right click on a line: (its position, the widget clicked, x, y).
 pub type ContextFn = Rc<RefCell<Option<Rc<dyn Fn(u32, &gtk::Widget, f64, f64)>>>>;
@@ -71,8 +61,8 @@ use cells::{Style, dim, label_column, mailbox_column, status_column, subject_col
 mod row_object;
 use row_object::{RowObject, bind_cell};
 mod paged;
-use paged::Paged;
-use thurn_core::store::browse::{Browse, SortKey};
+use paged::PagedSelection as _;
+use thurn_core::store::browse::SortKey;
 
 /// Materialize GTK objects on demand for visible rows. Replies occupy positions only while their
 /// thread is expanded.
@@ -245,7 +235,7 @@ impl MessageList {
         let old = self.lines().set_all(rows.roots, rows.kids, page);
         self.select_ids(keep);
         if let Some(pos) = anchor.and_then(|id| match self.lines().place(id)? {
-            model::Place::Reply(root, _, None) => self.lines().line_of(root).map(|p| p as u32),
+            Place::Reply(root, _, None) => self.lines().line_of(root).map(|p| p as u32),
             _ => self.line_for(id, false),
         }) {
             self.view.scroll_to(pos, None, gtk::ListScrollFlags::empty(), None);

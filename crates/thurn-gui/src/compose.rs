@@ -1,6 +1,7 @@
 //! Compose mail from any configured identity. Supports address completion, message
 //! security, attached or dropped files, drafts, and delayed sending with undo.
 
+use thurn_app::outgoing::{fmt_when, next_send_time, start_rich};
 mod quote;
 mod recovery;
 mod storage;
@@ -62,6 +63,11 @@ pub struct Compose {
     state: Cell<SendState>,
     /// Address suggestions for To, Cc and Bcc.
     completion: Rc<crate::complete::AddressCompletion>,
+}
+
+impl thurn_app::outgoing::Composer for Compose {
+    fn send(self: Rc<Self>, draft: Draft) { self.submit(draft, thurn_core::send::ComposeAction::Send); }
+    fn reopen(&self) { Compose::reopen(self); }
 }
 
 impl Drop for Compose {
@@ -219,7 +225,7 @@ impl Compose {
         let editor = crate::richtext::RichEditor::new();
         let cfg = gui.cfg();
         crate::spell::attach(&editor.view, &gui.paths.data_dir, cfg.compose.spell.as_deref());
-        let rich = quote::start_rich(&cfg.compose, draft);
+        let rich = start_rich(&cfg.compose, draft);
         editor.bar.set_visible(false);
         editor.view.add_css_class("body");
         let quote = if let Some(h) = &draft.html {
@@ -1040,16 +1046,7 @@ impl Compose {
 
     fn review_retry(self: &Rc<Self>, d: Draft, id: &str, proceed: fn(&Rc<Self>, Draft)) {
         let Some(g) = self.gui.upgrade() else { return };
-        let sent = g.store.messages_with_id(&d.account, id);
-        let found = sent.as_ref().ok().and_then(|rows| rows.iter()
-            .find(|(_, role)| role.as_deref() == Some("sent")).map(|(id, _)| *id));
-        let detail = if found.is_some() {
-            "A message with the same Message-ID is already in Sent. Sending again could deliver a duplicate."
-        } else if sent.is_err() {
-            "Thurn couldn’t check Sent. Check the outgoing server before retrying to avoid a duplicate."
-        } else {
-            "No matching Message-ID is in the local Sent folder yet. The server may still have accepted the first copy. Check before retrying."
-        };
+        let (found, detail) = g.unconfirmed_send(&d.account, id);
         self.state.set(SendState::Confirming);
         let mut choices = vec!["Keep Editing", "Send Another Copy"];
         if d.send_at.is_some() { choices[1] = "Schedule Another Copy"; }
@@ -1357,7 +1354,7 @@ impl Compose {
         let Some(g) = self.gui.upgrade() else { return };
         let sending = matches!(action, thurn_core::send::ComposeAction::Send);
         if self.state.get() != (if sending { SendState::Queued } else { SendState::Editing }) { return; }
-        if sending && !g.connectivity.network.online() {
+        if sending && !g.network.online() {
             self.edit_again();
             self.say("Offline · Save this draft or use Send Later", false);
             return;
@@ -1415,21 +1412,6 @@ pub fn find_button(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
     None
 }
 
-fn next_send_time(now: jiff::Timestamp) -> jiff::Timestamp {
-    let at = now.as_second() + 3600;
-    jiff::Timestamp::from_second(at + (-at).rem_euclid(300)).unwrap()
-}
-
-#[test]
-fn custom_send_time_carries_the_date() {
-    let now = "2026-12-31T23:58:00Z".parse().unwrap();
-    assert_eq!(next_send_time(now), "2027-01-01T01:00:00Z".parse::<jiff::Timestamp>().unwrap());
-}
-
-
-pub fn fmt_when(t: i64) -> String {
-    thurn_core::format_local(t, "%a %-d %b %Y %H:%M %Z")
-}
 
 /// Replace the old identity's signature or add it after the reply area.
 fn swap_signature(buf: &gtk::TextBuffer, old: &str, new: &str, below: bool) {
@@ -1480,10 +1462,10 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
     c.to.set_text("other@example.org");
     tx.send(Ok(()))?;
     wait(|| c.state.get() == SendState::Queued);
-    assert_eq!(g.send_queue.pending.borrow()[0].draft.to[0].email, "test@example.org");
+    assert_eq!(g.outbox.pending.borrow()[0].draft.to[0].email, "test@example.org");
     assert!(!g.queue_send(c.collect(), c.clone()));
-    assert_eq!(g.send_queue.pending.borrow().len(), 1);
-    g.undo_send();
+    assert_eq!(g.outbox.pending.borrow().len(), 1);
+    g.undo_first_send();
     assert!(c.window.is_visible() && c.window.is_sensitive());
 
     for cancel in [true, false] {
@@ -1496,7 +1478,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
         drop(tx);
         wait(|| c.state.get() == SendState::Editing);
         assert!(c.message.text().contains(if cancel { "Canceled" } else { "stopped" }));
-        assert!(g.pending_exit.borrow().is_none() && g.send_queue.pending.borrow().is_empty());
+        assert!(g.pending_exit.borrow().is_none() && g.outbox.pending.borrow().is_empty());
     }
 
     c.editor.view.buffer().set_text("See the attached file.");
@@ -1508,13 +1490,13 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
     c.send();
     click_dialog("Send Anyway");
     wait(|| c.state.get() == SendState::Queued);
-    g.connectivity.network.set_online(false);
+    g.network.set_online(false);
     g.flush_sends(std::time::Instant::now() + g.cfg().compose.undo_delay());
     assert_eq!(c.state.get(), SendState::Editing);
     assert!(c.window.is_visible() && c.window.is_sensitive());
 
     c.editor.view.buffer().set_text("Hello");
-    g.connectivity.network.set_online(true);
+    g.network.set_online(true);
     for save in [false, true] {
         let (tx, rx) = channel();
         SUBMIT.set(Some(rx));
@@ -1524,7 +1506,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
         if save { tx.send(Err("Failed".into()))?; }
         drop(tx);
         wait(|| c.state.get() == SendState::Editing);
-        assert!(g.send_queue.pending.borrow().is_empty() && c.window.is_sensitive());
+        assert!(g.outbox.pending.borrow().is_empty() && c.window.is_sensitive());
     }
 
     for seconds in [60, 0] {
@@ -1538,7 +1520,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
             let button = crate::local_pim_test::find(g.undo.upcast_ref(), &|b: &gtk::Button| b.label().as_deref() == Some("Send Now")).unwrap();
             button.emit_clicked();
         }
-        assert!(g.send_queue.pending.borrow().is_empty());
+        assert!(g.outbox.pending.borrow().is_empty());
         assert_eq!(c.state.get(), SendState::Submitting);
         tx.send(Err("Test failure".into()))?;
         wait(|| c.state.get() == SendState::Editing);
@@ -1556,7 +1538,7 @@ fn unlock_queues_one_validated_draft() -> anyhow::Result<()> {
     c.review_retry(retry, "missing@example.org", |_, _| panic!("unexpected retry"));
     click_dialog("Keep Editing");
     wait(|| c.state.get() == SendState::Editing);
-    assert!(g.send_queue.pending.borrow().is_empty());
+    assert!(g.outbox.pending.borrow().is_empty());
     Ok(())
 }
 
@@ -1643,7 +1625,7 @@ fn share_large_attachments_and_undo_without_storage_access() -> anyhow::Result<(
     std::fs::remove_file(big)?;
     c.send();
     wait(|| c.state.get() == SendState::Queued);
-    g.undo_send();
+    g.undo_first_send();
     assert!(c.collect().attachments.is_empty());
     assert_eq!(c.collect().shared.len(), 2);
     assert!(c.window.is_sensitive());
@@ -1681,11 +1663,11 @@ fn undo_staggered_sends() -> anyhow::Result<()> {
         g.window.set_visible(false);
         let a = queue("alice");
         assert!(g.window.is_visible());
-        g.send_queue.pending.borrow_mut()[0].due -= std::time::Duration::from_secs(4);
+        g.outbox.pending.borrow_mut()[0].due -= std::time::Duration::from_secs(4);
         let b = queue("bob");
         g.request_quit();
         assert!(g.pending_exit.borrow().is_some());
-        assert_eq!(g.send_queue.pending.borrow().len(), 2);
+        assert_eq!(g.outbox.pending.borrow().len(), 2);
         g.set_status("Background sync failed", true);
         let row = if first { g.undo.first_child() } else { g.undo.last_child() }.unwrap();
         let undo = row.last_child().and_downcast::<gtk::Button>().unwrap();
@@ -1696,9 +1678,9 @@ fn undo_staggered_sends() -> anyhow::Result<()> {
         assert!(g.pending_exit.borrow().is_none());
         assert_eq!(sending.state.get(), SendState::Queued);
         let (tx, rx) = std::sync::mpsc::channel();
-        g.connectivity.network.set_online(true);
+        g.network.set_online(true);
         SUBMIT.set(Some(rx));
-        g.send_queue.pending.borrow_mut()[0].due = std::time::Instant::now();
+        g.outbox.pending.borrow_mut()[0].due = std::time::Instant::now();
         g.flush_sends(std::time::Instant::now());
         assert_eq!(SUBMITTED.take(), [format!("{who}@example.org")]);
         assert!(!g.undo.get_visible());
