@@ -1,0 +1,79 @@
+import { Theme, Label } from "../common/widgets.slint";
+
+/// One drag moves the selected tasks. Targets are "row:4", "scope:Today" or "day:2026-12-23".
+export global TaskDrag {
+    in property <data-transfer> data;
+    in property <bool> active;
+    in property <string> message;
+    /// Target with a mark and where: 1 before, 2 after, 3 inside.
+    in property <string> mark;
+    in property <int> side;
+    in property <length> indent;
+    in-out property <length> pointer-x;
+    in-out property <length> pointer-y;
+    /// A target under the pointer took the last move.
+    in-out property <bool> handled;
+    callback over(target: string, fraction: float) -> bool;
+    callback drop(target: string, fraction: float) -> bool;
+    callback leave();
+    callback finished();
+}
+
+export component DropTarget inherits DropArea {
+    in property <string> target;
+    out property <bool> active: self.has-drag;
+    enabled: target != "";
+    can-drop(event) => {
+        TaskDrag.pointer-x = self.absolute-position.x + event.position.x;
+        TaskDrag.pointer-y = self.absolute-position.y + event.position.y;
+        TaskDrag.handled = true;
+        TaskDrag.over(self.target, event.position.y / max(1px, self.height)) ? DragAction.move : DragAction.none
+    }
+    dropped(event) => {
+        TaskDrag.drop(self.target, event.position.y / max(1px, self.height)) ? DragAction.move : DragAction.none
+    }
+}
+
+/// Everything in the window that is no target.
+export component DropRest inherits DropArea {
+    can-drop(event) => {
+        TaskDrag.pointer-x = self.absolute-position.x + event.position.x;
+        TaskDrag.pointer-y = self.absolute-position.y + event.position.y;
+        if (!TaskDrag.handled) { TaskDrag.leave(); }
+        TaskDrag.handled = false;
+        DragAction.none
+    }
+}
+
+/// Scrolls a list while a drag stays near its top or bottom.
+export component AutoScroll inherits Rectangle {
+    callback scroll(by: length);
+    property <length> y-in: TaskDrag.pointer-y - self.absolute-position.y;
+    property <length> x-in: TaskDrag.pointer-x - self.absolute-position.x;
+    property <bool> inside: TaskDrag.active && x-in >= 0 && x-in <= self.width && y-in >= 0 && y-in <= self.height;
+    Timer {
+        interval: 30ms;
+        running: root.inside && (root.y-in < 32px || root.y-in > root.height - 32px);
+        triggered => { root.scroll(root.y-in < 32px ? -12px : 12px); }
+    }
+}
+
+/// Text beside the pointer.
+export component DragLabel inherits Rectangle {
+    if TaskDrag.active: Rectangle {
+        x: clamp(TaskDrag.pointer-x + 12px, 0px, max(0px, root.width - self.width));
+        y: clamp(TaskDrag.pointer-y + 16px, 0px, max(0px, root.height - self.height));
+        width: min(box.preferred-width, 420px);
+        height: box.preferred-height;
+        background: Theme.background;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: Theme.radius;
+        drop-shadow-blur: 6px;
+        drop-shadow-color: #00000040;
+        box := HorizontalLayout {
+            padding: 6px;
+            Label { text: TaskDrag.message; }
+        }
+    }
+}

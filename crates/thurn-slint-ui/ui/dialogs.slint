@@ -1,0 +1,211 @@
+import { Button, LineEdit, ListView, SpinBox, Spinner, VerticalBox } from "std-widgets.slint";
+import { AppWindow, ButtonRow, Label, PeekButton, Theme, Cmd, Frame, Title } from "common/widgets.slint";
+export { Theme, Cmd, Frame }
+
+/// Question or message. The first button is the safe one and also answers Escape.
+export component MessageDialog inherits AppWindow {
+    in property <string> heading;
+    in property <string> detail;
+    in property <[string]> buttons: ["Close"];
+    in property <int> primary: -1;
+    callback answered(index: int);
+    title: "Thurn";
+    width: 440px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 12px;
+        Title { text: root.heading; wrap: word-wrap; font-size: Theme.font * 1.1; }
+        if root.detail != "": Label { text: root.detail; wrap: word-wrap; }
+        ButtonRow {
+            for text[i] in root.buttons: Button {
+                text: text;
+                primary: i == root.primary;
+                init => { if (i == 0) { self.focus(); } }
+                clicked => { root.answered(i); }
+            }
+        }
+    }
+}
+
+/// One line of text.
+export component TextDialog inherits AppWindow {
+    in property <string> heading;
+    in property <string> caption;
+    in property <string> ok: "OK";
+    in-out property <string> text;
+    callback accepted(text: string);
+    callback select-all;
+    title: root.heading;
+    width: 420px;
+    function submit() { if (edit.text != "") { root.accepted(edit.text); } }
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 12px;
+        Label { text: root.caption; wrap: word-wrap; }
+        edit := LineEdit {
+            text <=> root.text;
+            accessible-label: root.caption;
+            init => { self.focus(); }
+            accepted => { root.submit(); }
+        }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: root.ok; primary: true; enabled: edit.text != ""; clicked => { root.submit(); } }
+        }
+    }
+    select-all => { edit.select-all(); }
+}
+
+/// Download of a message before it opens in the editor.
+export component PreparingWindow inherits AppWindow {
+    in property <string> subject;
+    title: "Preparing Message";
+    width: 400px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 10px;
+        HorizontalLayout { alignment: center; Spinner { indeterminate: true; } }
+        Label { text: "Downloading message and attachments…"; wrap: word-wrap; horizontal-alignment: center; }
+        Label { text: root.subject; horizontal-alignment: center; }
+        ButtonRow { Button { text: "Cancel"; clicked => { Frame.close(); } } }
+    }
+}
+
+/// Master password at start. `create` asks for a new one twice.
+export component VaultDialog inherits AppWindow {
+    in property <bool> create;
+    in property <bool> busy;
+    in property <string> status;
+    in property <bool> failed;
+    in-out property <string> password;
+    in-out property <string> again;
+    callback submit;
+    callback skip;
+    public function focus-password() { first.focus(); }
+    public function focus-again() { second.focus(); }
+    title: root.create ? "Create a credential vault" : "Unlock Thurn";
+    width: 440px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 10px;
+        Label {
+            text: root.create
+                ? "The system keyring is unavailable. A master password can protect saved passwords and sign-in tokens on this device. You’ll need it each time Thurn starts.\n\nExisting keyring entries stay there. You may need to sign in again. If the keyring is temporarily unavailable, skip setup and unlock it."
+                : "Enter your master password to unlock saved sign-ins on this device.";
+            wrap: word-wrap;
+        }
+        Label { text: root.create ? "Master password (12 or more characters)" : "Master password"; }
+        HorizontalLayout {
+            spacing: 4px;
+            first := LineEdit {
+                text <=> root.password;
+                input-type: peek.shown ? InputType.text : InputType.password;
+                enabled: !root.busy;
+                accessible-label: "Master password";
+                accepted => { if (root.create) { second.focus(); } else { root.submit(); } }
+            }
+            peek := PeekButton { enabled: !root.busy; }
+        }
+        VerticalLayout {
+            visible: root.create;
+            height: root.create ? self.preferred-height : 0px;
+            spacing: 10px;
+            Label { text: "Repeat master password"; }
+            HorizontalLayout {
+                spacing: 4px;
+                second := LineEdit {
+                    text <=> root.again;
+                    input-type: peek-again.shown ? InputType.text : InputType.password;
+                    enabled: !root.busy && root.create;
+                    accessible-label: "Repeat master password";
+                    accepted => { root.submit(); }
+                }
+                peek-again := PeekButton { enabled: second.enabled; }
+            }
+        }
+        if root.status != "": Label {
+            text: root.status;
+            color: root.failed ? Theme.error : Theme.foreground;
+            wrap: word-wrap;
+            accessible-live-region: polite;
+        }
+        ButtonRow {
+            Button { text: root.create ? "Skip for Now" : "Quit"; enabled: !root.busy; clicked => { root.skip(); } }
+            Button { text: root.create ? "Create Vault" : "Unlock"; primary: true; enabled: !root.busy; clicked => { root.submit(); } }
+        }
+    }
+}
+
+/// Work at start that must end before any other window opens.
+export component ProgressDialog inherits AppWindow {
+    in property <string> heading;
+    in property <string> status;
+    title: root.heading;
+    HorizontalLayout {
+        padding: 20px;
+        spacing: 12px;
+        Spinner { indeterminate: true; }
+        Label { text: root.status; }
+    }
+}
+
+export struct TrayEntry { id: int, label: string, active: bool }
+
+/// Linux tray icon. Rust gives the entries, one list per section.
+export component Tray inherits SystemTrayIcon {
+    in property <[TrayEntry]> apps;
+    in property <[TrayEntry]> create;
+    in property <[TrayEntry]> windows;
+    in property <[TrayEntry]> events;
+    in property <[TrayEntry]> program;
+    callback picked(id: int);
+    icon: @image-url("icons/thurn.svg");
+    title: "Thurn";
+    tooltip: "Thurn";
+    clicked => { root.picked(1); }
+    Menu {
+        for e in root.apps: MenuItem { title: e.label; activated => { root.picked(e.id); } }
+        MenuSeparator {}
+        for e in root.create: MenuItem { title: e.label; activated => { root.picked(e.id); } }
+        if root.windows.length + root.events.length > 0: MenuSeparator {}
+        if root.windows.length > 0: Menu {
+            title: "Open Windows";
+            for e in root.windows: MenuItem { title: e.label; activated => { root.picked(e.id); } }
+        }
+        if root.events.length > 0: Menu {
+            title: "Upcoming Events";
+            for e in root.events: MenuItem { title: e.label; enabled: e.active; activated => { root.picked(e.id); } }
+        }
+        MenuSeparator {}
+        for e in root.program: MenuItem { title: e.label; activated => { root.picked(e.id); } }
+    }
+}
+
+/// Never shown. Slint reaches the clipboard only through a text element.
+export component Clipboard inherits Window {
+    in-out property <string> text <=> edit.text;
+    callback copy;
+    callback paste;
+    edit := TextInput { single-line: false; }
+    copy => { edit.select-all(); edit.copy(); }
+    paste => { edit.select-all(); edit.paste(); }
+}
+
+/// How long a new share link lasts.
+export component LinkDialog inherits AppWindow {
+    in property <string> heading;
+    in property <string> detail;
+    callback accepted(days: int);
+    title: root.heading;
+    width: 420px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 12px;
+        Label { text: root.detail; wrap: word-wrap; }
+        days := SpinBox { minimum: 1; maximum: 7; value: 7; accessible-label: "Days"; init => { self.focus(); } }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: "Create & Copy Link"; clicked => { root.accepted(days.value); } }
+        }
+    }
+}

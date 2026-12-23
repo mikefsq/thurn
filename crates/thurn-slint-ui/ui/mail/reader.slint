@@ -1,0 +1,52 @@
+import { Theme, DimLabel, Line } from "../common/widgets.slint";
+import { Button, ScrollView } from "std-widgets.slint";
+import { Reader } from "reader/state.slint";
+import { Header, Banners, InviteBar, RelatedList } from "reader/header.slint";
+import { Tools, FindBar } from "reader/tools.slint";
+import { SharedLinks } from "../common/shared-links.slint";
+import { Files } from "reader/files.slint";
+import { Body } from "reader/body.slint";
+export { Reader }
+
+/// Used by the main window and by every message window.
+export component ReaderPane inherits Rectangle {
+    in property <bool> standalone;
+    property <color> ink: Reader.ink;
+    property <color> paper: Reader.paper;
+    property <length> size: Reader.base-size;
+    property <bool> searching: Reader.find-open;
+    changed ink => { Reader.theme-changed(); }
+    changed paper => { Reader.theme-changed(); }
+    changed size => { Reader.theme-changed(); }
+    changed searching => { if (!self.searching) { Reader.find-edited(""); } }
+    clip: true;
+    background: Theme.background;
+    if !Reader.shown: VerticalLayout {
+        alignment: center;
+        padding: Theme.margin;
+        spacing: 8px;
+        DimLabel { text: Reader.status; wrap: word-wrap; horizontal-alignment: center; accessible-role: AccessibleRole.text; }
+        if Reader.retry: HorizontalLayout { alignment: center; Button { text: "Retry"; clicked => { Reader.retry-clicked(); } } }
+    }
+    if Reader.shown: content := ScrollView {
+        property <bool> held: Reader.held;
+        // Another message starts at its top.
+        changed held => { if (!self.held) { self.content-y = 0px; } }
+        content-width: self.visible-width;
+        // A short pane scrolls the rows. The body keeps a usable height.
+        content-height: max(self.visible-height, rows.min-height);
+        rows := VerticalLayout {
+            Header { standalone: root.standalone; wide: root.width >= Theme.font * 50; vertical-stretch: 0; }
+            Banners { vertical-stretch: 0; }
+            if Reader.invited: InviteBar { }
+            if Reader.related-open && Reader.related-count > 1: RelatedList { }
+            Tools { vertical-stretch: 0; }
+            if Reader.files-label != "": Files { standalone: root.standalone; vertical-stretch: 0; }
+            if Reader.shared.length > 0: SharedLinks { files: Reader.shared; run(i, op) => { Reader.shared-run(i, op); } }
+            if Reader.find-open: FindBar { vertical-stretch: 0; }
+            Line { }
+            Body { }
+        }
+    }
+    if Reader.shown && Reader.held: TouchArea { scroll-event(event) => { accept } }
+}

@@ -25,13 +25,9 @@ IUSE="+blitz kde"
 # Keep native requirements aligned with packaging/debian/build-deps.txt, scripts/check-deps.sh,
 # macos.yml and windows.yml.
 DEPEND="
-	>=gui-libs/gtk-4.12:4
-	>=dev-libs/glib-2.74:2
 	>=app-crypt/gpgme-1.24.2:=
 	dev-libs/libical:=
-	x11-libs/cairo
-	x11-libs/gdk-pixbuf:2
-	x11-libs/pango
+	media-libs/fontconfig
 	kde? (
 		>=dev-qt/qtbase-6.6:6[dbus]
 		>=dev-qt/qtdeclarative-6.6:6
@@ -40,8 +36,14 @@ DEPEND="
 	)
 "
 # The plugin is loaded by plasma-workspace, but Thurn runs without it.
+# Slint loads the display libraries at run time.
 RDEPEND="${DEPEND}
 	app-crypt/gnupg
+	dev-libs/wayland
+	x11-libs/libX11
+	x11-libs/libXcursor
+	x11-libs/libXi
+	x11-libs/libxkbcommon[X]
 	blitz? ( sys-apps/bubblewrap )
 	kde? (
 		kde-frameworks/kcmutils:6
@@ -103,7 +105,8 @@ src_test() {
 }
 
 src_install() {
-	dobin "$(cargo_target_dir)"/thurn "$(cargo_target_dir)"/thurn-cli
+	newbin "$(cargo_target_dir)"/thurn-slint thurn
+	dobin "$(cargo_target_dir)"/thurn-cli
 	domenu packaging/dev.thurn.Mail.desktop
 	doicon -s scalable packaging/dev.thurn.Mail.svg
 	insinto /usr/share/metainfo

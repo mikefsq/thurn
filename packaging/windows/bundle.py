@@ -20,7 +20,7 @@ advapi32 bcrypt bcryptprimitives cabinet cfgmgr32 combase comctl32 comdlg32
 crypt32 cryptbase d2d1 d3d11 d3d12 dcomp dnsapi dwmapi dwrite dxgi gdi32
 gdiplus hid imm32 iphlpapi kernel32 kernelbase msimg32 msvcrt ncrypt normaliz
 ntdll ole32 oleaut32 opengl32 powrprof propsys psapi rpcrt4 secur32 setupapi
-shcore shell32 shlwapi ucrtbase user32 userenv usp10 uxtheme version
+shcore shell32 shlwapi ucrtbase uiautomationcore user32 userenv usp10 uxtheme version
 windowscodecs winhttp winmm wintrust wldap32 ws2_32 wtsapi32
 """.split())
 
@@ -57,31 +57,6 @@ def dependencies(objdump, prefix, binaries):
             yield available[name]
 
 
-def install_loaders(prefix, app):
-    # The loader registry must use paths relative to the installed prefix.
-    base = Path('lib/gdk-pixbuf-2.0/2.10.0')
-    dest = app / base / 'loaders'
-    dest.mkdir(parents=True)
-    modules = {p.name.lower(): p for p in (prefix / base / 'loaders').glob('*.dll')}
-    registered = set()
-    lines = []
-    for line in (prefix / base / 'loaders.cache').read_text(encoding='utf-8').splitlines():
-        if line.startswith('#'):
-            continue
-        if line.lower().endswith('.dll"'):
-            name = re.split(r'[\\/]', line.strip('"'))[-1].lower()
-            if name not in modules:
-                raise ValueError(f'Missing GdkPixbuf loader: {name}')
-            registered.add(name)
-            line = json.dumps((base / 'loaders' / modules[name].name).as_posix())
-            shutil.copy2(modules[name], dest)
-        lines.append(line)
-    if 'pixbufloader_svg.dll' not in registered or 'libpixbufloader-png.dll' not in registered:
-        raise ValueError('GdkPixbuf registry needs SVG and PNG loaders')
-    (dest.parent / 'loaders.cache').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    return list(dest.glob('*.dll'))
-
-
 def notices(metadata, app):
     licenses = app / 'share/licenses'
     crates = []
@@ -104,27 +79,17 @@ def stage(args, app):
     release = args.release
     bindir = app / 'bin'
     bindir.mkdir(parents=True)
-    binaries = [release / name for name in ('thurn.exe', 'thurn-cli.exe')]
-    binaries.extend(prefix / 'bin' / name for name in
-                    ('gspawn-win64-helper.exe', 'gspawn-win64-helper-console.exe', 'gdbus.exe'))
-    modules = install_loaders(prefix, app)
-    for file in binaries:
-        shutil.copy2(file, bindir)
-    for file in dependencies(args.objdump, prefix, binaries + modules):
+    binaries = {release / 'thurn-slint.exe': 'thurn.exe', release / 'thurn-cli.exe': 'thurn-cli.exe'}
+    for file, name in binaries.items():
+        shutil.copy2(file, bindir / name)
+    for file in dependencies(args.objdump, prefix, binaries):
         shutil.copy2(file, bindir)
 
-    for folder in ('etc/fonts', 'share/icons/Adwaita', 'share/libical/zoneinfo',
-                   'share/libthai', 'share/licenses'):
+    for folder in ('share/libical/zoneinfo', 'share/licenses'):
         shutil.copytree(prefix / folder, app / folder)
-    for file in ('share/glib-2.0/schemas/gschemas.compiled', 'share/icons/hicolor/index.theme'):
-        (app / file).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(prefix / file, app / file)
     for license_file in (prefix / 'share/icu').glob('*/LICENSE'):
         (app / 'share/licenses/icu').mkdir(exist_ok=True)
         shutil.copy2(license_file, app / 'share/licenses/icu')
-    icons = app / 'share/icons/hicolor/scalable/apps'
-    icons.mkdir(parents=True)
-    shutil.copy2(ROOT / 'packaging/dev.thurn.Mail.svg', icons)
     (app / 'share/thurn').mkdir()
     shutil.copy2(ROOT / 'packaging/rules.toml', app / 'share/thurn')
     shutil.copy2(ROOT / 'LICENSE', app)
@@ -132,7 +97,7 @@ def stage(args, app):
 
     metadata = json.loads(args.metadata.read_text(encoding='utf-8'))
     notices(metadata, app)
-    version = next(pkg['version'] for pkg in metadata['packages'] if pkg['name'] == 'thurn-gtk')
+    version = next(pkg['version'] for pkg in metadata['packages'] if pkg['name'] == 'thurn-slint')
     manifest = {
         'version': version, 'commit': args.commit, 'target': 'x86_64-pc-windows-gnu',
         'ucrt64_build_packages': args.packages.read_text(encoding='utf-8').splitlines(),

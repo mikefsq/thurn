@@ -1,0 +1,12 @@
+/// Link between one window and windows.rs.
+export global Frame {
+    /// A modal child is open.
+    in property <bool> blocked;
+    /// Ask to close. Rust may first ask about unsaved edits.
+    callback close();
+    /// Bring the modal child to the front.
+    callback raise();
+    /// Window title, for the Window menu.
+    in-out property <string> title;
+    callback titled();
+}

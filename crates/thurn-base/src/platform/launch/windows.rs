@@ -6,10 +6,10 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-use windows_sys::Win32::UI::{
+use windows_sys::{core::w, Win32::UI::{
     Shell::{CommandLineToArgvW, ShellExecuteW},
     WindowsAndMessaging::SW_SHOWNORMAL,
-};
+}};
 
 pub fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -18,13 +18,13 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn launch(target: &OsStr) -> Result<()> {
+fn launch(verb: *const u16, target: &OsStr) -> Result<()> {
     let target = wide(target)?;
     // SAFETY: target is a single, terminated argument. ShellExecuteW owns no caller memory.
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
-            windows_sys::core::w!("open"),
+            verb,
             target.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
@@ -40,16 +40,20 @@ fn launch(target: &OsStr) -> Result<()> {
 
 pub fn open_path(path: &Path) -> Result<()> {
     let path = std::path::absolute(path)?;
-    ensure!(path.is_file(), "File unavailable");
-    launch(path.as_os_str())
+    ensure!(path.exists(), "File unavailable");
+    launch(w!("open"), path.as_os_str())
 }
+/// The default application of the file prints it.
+pub fn print_path(path: &Path) -> Result<()> { launch(w!("print"), path.as_os_str()) }
 pub fn open_browser(url: &str) -> Result<()> {
     ensure!(
         url.starts_with("https://") || url.starts_with("http://"),
         "Expected a browser URL"
     );
-    launch(url.as_ref())
+    launch(w!("open"), url.as_ref())
 }
+/// The shell reports a missing program at once.
+pub fn browse(url: &str) -> Result<()> { open_browser(url) }
 
 pub fn configured_command(line: &str) -> Result<Command> {
     let line = wide(line.trim().as_ref())?;

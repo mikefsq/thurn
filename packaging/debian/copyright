@@ -6,6 +6,17 @@ Files: *
 Copyright: 2026 Thurn contributors
 License: GPL-3+
 
+Files: crates/thurn-slint-ui/ui/icons/*
+Copyright: GNOME Project <https://www.gnome.org>
+License: LGPL-3
+Comment: Symbolic icons from adwaita-icon-theme, some with changes.
+ Upstream also offers them under CC-BY-SA-3.0-US.
+
+Files: crates/thurn-slint-ui/ui/icons/swap.svg
+ crates/thurn-slint-ui/ui/icons/thurn.svg
+Copyright: 2026 Thurn contributors
+License: GPL-3+
+
 License: GPL-3+
  This program is free software: you can redistribute it and/or modify
  it under the terms of the GNU General Public License as published by
@@ -19,3 +30,12 @@ License: GPL-3+
  .
  On Debian systems, the complete text of the GNU General Public License
  version 3 can be found in "/usr/share/common-licenses/GPL-3".
+
+License: LGPL-3
+ These icons are free software: you can redistribute them and/or modify
+ them under the terms of the GNU Lesser General Public License version 3
+ as published by the Free Software Foundation.
+ .
+ On Debian systems, the complete text of the GNU Lesser General Public
+ License version 3 can be found in "/usr/share/common-licenses/LGPL-3".
+ Elsewhere, see <https://www.gnu.org/licenses/lgpl-3.0.html>.

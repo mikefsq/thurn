@@ -1,0 +1,93 @@
+import { Button, CheckBox, ComboBox, LineEdit, TextEdit } from "std-widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Label, Theme } from "../common/widgets.slint";
+
+/// Name of a local address book.
+export component BookDialog inherits AppWindow {
+    in property <bool> rename;
+    in-out property <string> name;
+    pure callback usable(name: string) -> bool;
+    callback accepted();
+    callback select-all;
+    title: rename ? "Rename Local Address Book" : "New Local Address Book";
+    width: 360px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 12px;
+        Label { text: "Address book name"; }
+        edit := LineEdit {
+            text <=> root.name;
+            accessible-label: "Address book name";
+            font-size: Theme.font;
+            init => { self.focus(); }
+            accepted => { if (root.usable(root.name)) { root.accepted(); } }
+        }
+        DimLabel { text: "Contacts stay on this computer."; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button {
+                text: root.rename ? "Rename" : "Create";
+                primary: true;
+                enabled: root.usable(root.name);
+                clicked => { root.accepted(); }
+            }
+        }
+    }
+    select-all => { edit.select-all(); }
+}
+
+/// What a contact file would change in one address book.
+export component ImportWindow inherits AppWindow {
+    in property <string> file;
+    in property <[string]> books;
+    in-out property <int> book;
+    in property <string> summary;
+    in property <string> preview;
+    in property <bool> has-matches;
+    in property <bool> has-similar;
+    in-out property <bool> replace;
+    in-out property <bool> separate;
+    in property <string> action: "Import";
+    in property <bool> ready;
+    callback book-picked();
+    callback options-changed();
+    callback import-now();
+    title: "Import Contacts";
+    preferred-width: 440px;
+    preferred-height: 380px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Label { text: root.file; wrap: word-wrap; }
+        if root.books.length == 0: Label { text: "Create a local address book in the sidebar first."; wrap: word-wrap; }
+        if root.books.length > 0: Label { text: "Import into address book"; }
+        if root.books.length > 0: ComboBox {
+            model: root.books;
+            current-index <=> root.book;
+            accessible-label: "Import into address book";
+            selected => { root.book-picked(); }
+        }
+        Label { text: root.summary; wrap: word-wrap; accessible-role: AccessibleRole.text; }
+        TextEdit {
+            text: root.preview;
+            read-only: true;
+            accessible-label: "Changes";
+            font-size: Theme.font;
+            min-height: 110px;
+            vertical-stretch: 1;
+        }
+        if root.has-matches: CheckBox {
+            text: "Replace cards with matching IDs";
+            checked <=> root.replace;
+            toggled => { root.options-changed(); }
+        }
+        if root.has-similar: CheckBox {
+            text: "Add separate cards for shared email addresses";
+            checked <=> root.separate;
+            toggled => { root.options-changed(); }
+        }
+        ButtonRow {
+            Button { text: "Close"; clicked => { Frame.close(); } }
+            Button { text: root.action; primary: true; enabled: root.ready; clicked => { root.import-now(); } }
+        }
+    }
+}

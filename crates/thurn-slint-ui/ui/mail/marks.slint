@@ -1,0 +1,14 @@
+export struct FlagColor { name: string, color: color, icon: image }
+
+/// Flag colours in menu order. Menus cannot tint an icon, so each colour has its own.
+export global Marks {
+    out property <[FlagColor]> flags: [
+        { name: "Orange", color: #ff9500, icon: @image-url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path fill='%23ff9500' d='M3 1h1.5v14H3zM5.5 2h8l-2 3.5 2 3.5h-8z'/></svg>") },
+        { name: "Red", color: #ff453a, icon: @image-url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path fill='%23ff453a' d='M3 1h1.5v14H3zM5.5 2h8l-2 3.5 2 3.5h-8z'/></svg>") },
+        { name: "Purple", color: #8e63ed, icon: @image-url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path fill='%238e63ed' d='M3 1h1.5v14H3zM5.5 2h8l-2 3.5 2 3.5h-8z'/></svg>") },
+        { name: "Blue", color: #3299ed, icon: @image-url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path fill='%233299ed' d='M3 1h1.5v14H3zM5.5 2h8l-2 3.5 2 3.5h-8z'/></svg>") },
+        { name: "Yellow", color: #ffcf30, icon: @image-url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path fill='%23ffcf30' d='M3 1h1.5v14H3zM5.5 2h8l-2 3.5 2 3.5h-8z'/></svg>") },
+        { name: "Green", color: #34c759, icon: @image-url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path fill='%2334c759' d='M3 1h1.5v14H3zM5.5 2h8l-2 3.5 2 3.5h-8z'/></svg>") },
+        { name: "Gray", color: #929298, icon: @image-url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><path fill='%23929298' d='M3 1h1.5v14H3zM5.5 2h8l-2 3.5 2 3.5h-8z'/></svg>") },
+    ];
+}

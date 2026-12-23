@@ -1,0 +1,105 @@
+import { Button, LineEdit, ListView } from "std-widgets.slint";
+import { DimLabel, Icons, Label, Theme, ToolButton } from "../common/widgets.slint";
+import { RichText, RichTextEditor, RichToolbar } from "../compose/rich-editor.slint";
+import { Page } from "form.slint";
+import { ListKeys, PickRow, WrapCheck } from "widgets.slint";
+
+export global Signatures {
+    in property <[string]> names;
+    /// -1 without a selection. Then the editor is off.
+    in property <int> at: -1;
+    in-out property <string> name;
+    in-out property <bool> rich;
+    in property <string> usage;
+    callback select(index: int);
+    callback create;
+    callback delete;
+    callback edited;
+    callback set-rich(on: bool);
+}
+
+export component SignaturesPage inherits Page {
+    property <bool> on: Signatures.at >= 0;
+    property <int> rev: RichText.state.rev;
+    changed rev => { Signatures.edited(); }
+    VerticalLayout {
+        spacing: 10px;
+        // Fill page. Text box takes spare height.
+        min-height: root.visible-height - 24px;
+        Rectangle {
+            height: min(160px, max(110px, Signatures.names.length * Theme.font * 2.1 + 8px));
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.radius;
+            if Signatures.names.length == 0: Label { text: "No signatures yet"; }
+            if Signatures.names.length > 0: keys := ListKeys {
+                at: Signatures.at;
+                count: Signatures.names.length;
+                select(i) => { Signatures.select(i); }
+                ListView {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    for name[i] in Signatures.names: PickRow {
+                        height: Theme.font * 2.1;
+                        selected: i == Signatures.at;
+                        name: name;
+                        clicked => { keys.focus(); Signatures.select(i); }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Label { text: name; color: i == Signatures.at ? Theme.on-selected : Theme.foreground; }
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            Button { text: "Create Signature"; clicked => { Signatures.create(); } }
+            ToolButton { icon: Icons.list-remove; tip: "Delete the selected signature"; clicked => { Signatures.delete(); } }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            LineEdit {
+                horizontal-stretch: 1;
+                enabled: root.on;
+                text <=> Signatures.name;
+                placeholder-text: "Name";
+                accessible-label: "Name";
+                edited => { Signatures.edited(); }
+            }
+            WrapCheck {
+                horizontal-stretch: 0;
+                width: Theme.font * 14;
+                enabled: root.on;
+                text: "Rich text (formatting)";
+                checked <=> Signatures.rich;
+                toggled => { Signatures.set-rich(self.checked); }
+            }
+        }
+        DimLabel { text: Signatures.usage; wrap: word-wrap; overflow: clip; }
+        if root.on: RichToolbar { }
+        Rectangle {
+            min-height: 200px;
+            vertical-stretch: 1;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.radius;
+            if root.on: RichTextEditor {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                label: "Signature";
+            }
+        }
+        DimLabel {
+            text: "Added below new text after a \"-- \" line. Each identity picks one (Identities tab).";
+            wrap: word-wrap;
+            overflow: clip;
+        }
+    }
+}

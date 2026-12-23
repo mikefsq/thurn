@@ -1,0 +1,393 @@
+import { Button, LineEdit, SpinBox, ScrollView, RadioGroup } from "std-widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Label, Theme, Title } from "../common/widgets.slint";
+import { AddressField, AddressList } from "../common/address-field.slint";
+import { Caption, Choice, ColorField, Date, DateField, DimNote, Note, SelectableNote, TopCaption } from "editor-fields.slint";
+
+/// Fields above, buttons below. Enter in a field accepts through the window's own callback.
+component Form inherits AppWindow {
+    preferred-width: 480px;
+    min-width: 400px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 14px;
+        @children
+    }
+    AddressList { }
+}
+
+component FormButtons inherits VerticalLayout {
+    in property <string> ok;
+    in property <bool> enabled: true;
+    callback accepted;
+    vertical-stretch: 1;
+    alignment: end;
+    ButtonRow {
+        Button { text: "Cancel"; clicked => { Frame.close(); } }
+        Button { text: root.ok; primary: true; enabled: root.enabled; clicked => { root.accepted(); } }
+    }
+}
+
+component Fields2 inherits GridLayout {
+    vertical-stretch: 0;
+    spacing-horizontal: 10px;
+    spacing-vertical: 8px;
+}
+
+component DayButton inherits Button {
+    checkable: true;
+    min-width: 40px;
+}
+
+/// Custom recurrence rule of an event.
+export component RepeatDialog inherits Form {
+    in-out property <int> freq: 1;
+    in-out property <int> every: 1;
+    /// Monday first.
+    in property <[string]> day-names;
+    in-out property <[bool]> days;
+    in property <string> on-day-text;
+    in property <string> on-nth-text;
+    /// 0 is the day number, 1 the weekday of the month.
+    in-out property <int> on;
+    in-out property <int> ends;
+    in-out property <int> times: 10;
+    in-out property <Date> until;
+    callback accepted;
+    title: "Custom Repeat";
+    preferred-height: 470px;
+    min-height: 440px;
+    Fields2 {
+        Row {
+            Caption { text: "Repeat"; }
+            Choice { label: "Repeat"; model: ["Daily", "Weekly", "Monthly", "Yearly"]; current-index <=> root.freq; }
+        }
+        Row {
+            Caption { text: "Every"; }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                SpinBox { minimum: 1; maximum: 99; value <=> root.every; accessible-label: "Every"; }
+                Label { text: root.freq == 0 ? "day(s)" : root.freq == 1 ? "week(s)" : root.freq == 2 ? "month(s)" : "year(s)"; }
+            }
+        }
+        Row {
+            Caption { text: "On"; }
+            HorizontalLayout {
+                spacing: 3px;
+                alignment: start;
+                for name[i] in root.day-names: DayButton {
+                    text: name;
+                    enabled: root.freq == 1;
+                    checked: root.days[i];
+                    clicked => { root.days[i] = self.checked; }
+                }
+            }
+        }
+        Row {
+            TopCaption { }
+            RadioGroup {
+                vertical-stretch: 0;
+                enabled: root.freq >= 2;
+                RadioButton { text: root.on-day-text; checked: root.on == 0; toggled => { if (self.checked) { root.on = 0; } } }
+                RadioButton { text: root.on-nth-text; checked: root.on == 1; toggled => { if (self.checked) { root.on = 1; } } }
+            }
+        }
+        Row {
+            Caption { text: "Ends"; }
+            Choice { label: "Ends"; model: ["Never", "After", "On date"]; current-index <=> root.ends; }
+        }
+        Row {
+            TopCaption { }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                SpinBox { minimum: 1; maximum: 999; enabled: root.ends == 1; value <=> root.times; accessible-label: "times"; }
+                DimLabel { text: "times"; }
+                DateField { label: "Last date"; enabled: root.ends == 2; date <=> root.until; }
+            }
+        }
+    }
+    FormButtons { ok: "OK"; accepted => { root.accepted(); } }
+}
+
+export component ProposeDialog inherits Form {
+    in property <string> heading;
+    in-out property <string> start;
+    in-out property <string> end;
+    in-out property <string> comment;
+    in property <string> note;
+    callback accepted;
+    title: root.heading;
+    Fields2 {
+        Row {
+            Caption { text: "Starts"; }
+            LineEdit { text <=> root.start; font-size: Theme.font; accessible-label: "Starts"; }
+        }
+        Row {
+            Caption { text: "Ends"; }
+            LineEdit { text <=> root.end; font-size: Theme.font; accessible-label: "Ends"; }
+        }
+        Row {
+            Caption { text: "Comment"; }
+            LineEdit { text <=> root.comment; font-size: Theme.font; placeholder-text: "optional"; accessible-label: "Comment"; }
+        }
+        Row { TopCaption { } DimNote { text: root.note; font-size: Theme.small; } }
+    }
+    FormButtons { ok: "Send"; accepted => { root.accepted(); } }
+}
+
+export component DelegateDialog inherits Form {
+    in property <string> heading;
+    in-out property <string> to;
+    in-out property <string> comment;
+    in property <string> note;
+    callback accepted;
+    title: root.heading;
+    // Room for address suggestions.
+    min-height: 330px;
+    Fields2 {
+        Row {
+            Caption { text: "To"; }
+            AddressField { text <=> root.to; label: "To"; placeholder: "address"; init => { self.grab(); } }
+        }
+        Row {
+            Caption { text: "Comment"; }
+            LineEdit { text <=> root.comment; font-size: Theme.font; placeholder-text: "optional"; accessible-label: "Comment"; }
+        }
+        Row { TopCaption { } DimNote { text: root.note; font-size: Theme.small; } }
+    }
+    FormButtons { ok: "Send"; accepted => { root.accepted(); } }
+}
+
+export struct Fact { caption: string, text: string }
+
+export component CalendarInfo inherits Form {
+    in property <string> heading;
+    in-out property <string> name;
+    in-out property <color> tint;
+    in property <bool> editable;
+    in property <[Fact]> facts;
+    callback accepted;
+    title: root.heading;
+    Fields2 {
+        Row {
+            Caption { text: "Name"; }
+            LineEdit { text <=> root.name; font-size: Theme.font; read-only: !root.editable; accessible-label: "Name"; }
+        }
+        Row {
+            Caption { text: "Color"; }
+            ColorField { value <=> root.tint; enabled: root.editable; }
+        }
+        for fact in root.facts: Row {
+            TopCaption { text: fact.caption; }
+            SelectableNote { text: fact.text; }
+        }
+    }
+    FormButtons { ok: "Save"; enabled: root.editable; accepted => { root.accepted(); } }
+}
+
+export component NewCollection inherits Form {
+    in property <bool> task;
+    in property <[string]> places;
+    in-out property <int> place;
+    /// Progress or error while homes are looked up.
+    in property <string> target-note;
+    in property <[string]> targets;
+    in-out property <int> target;
+    /// A write location is known.
+    in property <bool> ready;
+    in-out property <string> name;
+    in-out property <color> tint;
+    callback place-changed;
+    callback accepted;
+    property <bool> valid: root.ready && !root.blank;
+    in property <bool> blank: true;
+    callback name-edited;
+    title: root.task ? "New Task List" : "New Calendar";
+    Fields2 {
+        Row {
+            Caption { text: "Location"; }
+            Choice { label: "Location"; model: root.places; current-index <=> root.place; selected => { root.place-changed(); } }
+        }
+        Row {
+            TopCaption { }
+            VerticalLayout {
+                spacing: 4px;
+                if root.target-note != "": Note { text: root.target-note; }
+                if root.targets.length > 0: Choice {
+                    label: "Calendar home or provider account";
+                    model: root.targets;
+                    enabled: root.targets.length > 1;
+                    current-index <=> root.target;
+                }
+            }
+        }
+        Row {
+            Caption { text: "Name"; }
+            LineEdit {
+                text <=> root.name;
+                font-size: Theme.font;
+                placeholder-text: "Name";
+                accessible-label: "Name";
+                init => { self.focus(); }
+                edited => { root.name-edited(); }
+                accepted => { if (root.valid) { root.accepted(); } }
+            }
+        }
+        Row {
+            Caption { text: "Color"; }
+            ColorField { value <=> root.tint; }
+        }
+    }
+    FormButtons {
+        ok: root.task ? "Create List" : "Create Calendar";
+        enabled: root.valid;
+
+        accepted => { root.accepted(); }
+    }
+}
+
+export component NewSubscription inherits Form {
+    in-out property <string> url;
+    in-out property <string> name;
+    in-out property <color> tint;
+    in-out property <int> refresh;
+    in property <bool> blank: true;
+    callback url-edited;
+    callback accepted;
+    title: "New Calendar Subscription";
+    Fields2 {
+        Row {
+            Caption { text: "Calendar URL"; }
+            LineEdit {
+                text <=> root.url;
+                font-size: Theme.font;
+                placeholder-text: "webcal://… or https://….ics";
+                accessible-label: "Calendar URL";
+                init => { self.focus(); }
+                edited => { root.url-edited(); }
+                accepted => { if (!root.blank) { root.accepted(); } }
+            }
+        }
+        Row {
+            Caption { text: "Name"; }
+            LineEdit { text <=> root.name; font-size: Theme.font; placeholder-text: "Name"; accessible-label: "Name"; accepted => { if (!root.blank) { root.accepted(); } } }
+        }
+        Row {
+            Caption { text: "Color"; }
+            ColorField { value <=> root.tint; }
+        }
+        Row {
+            Caption { text: "Refresh"; }
+            Choice { label: "Refresh"; model: ["Every hour", "Every day", "Every week"]; current-index <=> root.refresh; }
+        }
+        Row { TopCaption { } DimNote { text: "Read-only calendar · Auto-refresh"; } }
+    }
+    FormButtons { ok: "Subscribe"; enabled: !root.blank; accepted => { root.accepted(); } }
+}
+
+/// Long text that scrolls past `limit`.
+component Scrolling inherits Rectangle {
+    in property <string> text;
+    in property <length> limit;
+    vertical-stretch: 0;
+    height: min(root.limit, note.preferred-height + 4px);
+    scroll := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        content-height: note.preferred-height;
+        note := VerticalLayout {
+            width: scroll.visible-width;
+            padding-right: 10px;
+            alignment: start;
+            SelectableNote { text: root.text; }
+        }
+    }
+}
+
+export component ImportDialog inherits Form {
+    in property <string> file;
+    in property <string> items;
+    in property <[string]> calendars;
+    in-out property <int> calendar;
+    /// Shown when no calendar can take the file.
+    in property <string> no-calendar;
+    in property <string> review;
+    in property <bool> replaces;
+    in property <bool> ready;
+    callback calendar-changed;
+    callback accepted;
+    title: "Import Calendar";
+    preferred-width: 540px;
+    Fields2 {
+        Row { Caption { text: "File"; } Note { text: root.file; } }
+        Row { TopCaption { text: "Items"; } Scrolling { text: root.items; limit: 240px; } }
+        Row {
+            Caption { text: "Into"; }
+            VerticalLayout {
+                if root.no-calendar != "": Note { text: root.no-calendar; }
+                if root.no-calendar == "": Choice {
+                    label: "Into";
+                    model: root.calendars;
+                    current-index <=> root.calendar;
+                    selected => { root.calendar-changed(); }
+                }
+            }
+        }
+        Row { TopCaption { text: "Review"; } Scrolling { text: root.review; limit: 160px; } }
+    }
+    FormButtons {
+        ok: root.replaces ? "Import and Replace" : "Import";
+        enabled: root.ready;
+
+        accepted => { root.accepted(); }
+    }
+}
+
+export component ExportDialog inherits Form {
+    in property <[string]> calendars;
+    in-out property <int> calendar;
+    callback accepted;
+    title: "Export a Calendar";
+    Fields2 {
+        Row {
+            Caption { text: "Calendar"; }
+            Choice { label: "Calendar"; model: root.calendars; current-index <=> root.calendar; }
+        }
+        Row {
+            TopCaption { }
+            Note { text: "Save the events and tasks cached on this device as an .ics file. Sync first for the latest changes."; }
+        }
+    }
+    FormButtons { ok: "Export…"; accepted => { root.accepted(); } }
+}
+
+/// Where a link really goes, before it opens.
+export component LinkDialog inherits Form {
+    in property <string> host;
+    in property <[string]> warnings;
+    in property <string> link-text;
+    in property <string> target;
+    in property <string> unwrapped;
+    /// Empty hides the button.
+    in property <string> open-label;
+    callback copy;
+    callback open;
+    property <bool> copied;
+    title: "Link";
+    preferred-width: 520px;
+    VerticalLayout {
+        spacing: 6px;
+        Title { text: root.host; wrap: word-wrap; }
+        for warning in root.warnings: Note { text: "⚠ " + warning; color: Theme.warning; }
+        if root.link-text != "": DimNote { text: "Link text: " + root.link-text; }
+        SelectableNote { text: root.target; }
+        if root.unwrapped != "": Note { text: root.unwrapped; }
+    }
+    HorizontalLayout {
+        spacing: Theme.gap;
+        DimLabel { text: root.copied ? "Address copied" : ""; horizontal-stretch: 1; }
+        Button { text: "Copy Address"; init => { self.focus(); } clicked => { root.copied = true; root.copy(); } }
+        if root.open-label != "": Button { text: root.open-label; clicked => { root.open(); } }
+    }
+}

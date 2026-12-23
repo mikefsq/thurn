@@ -7,10 +7,12 @@ mod engine;
 mod protocol;
 mod sandbox;
 mod sanitize;
+mod tiles;
 
 pub use colors::{Palette, readable};
 pub use engine::run;
 pub use protocol::{Area, Event, Input, Mode, Pipes, Reply, Unit, inspect_links};
+pub use tiles::Tiles;
 
 pub fn line_width_css(columns: Option<i32>) -> String {
     columns.map_or_else(String::new, |n| {

@@ -1,0 +1,29 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Theme, Cmd, Frame, AppWindow, Label } from "../common/widgets.slint";
+
+export component ScheduledWindow inherits AppWindow {
+    /// "When · account" and the subject on a second line.
+    in property <[string]> messages;
+    callback edit(index: int);
+    title: "Scheduled Messages";
+    preferred-width: 560px;
+    preferred-height: 320px;
+    ScrollView {
+        VerticalLayout {
+            alignment: start;
+            padding: 12px;
+            spacing: 8px;
+            Label {
+                text: root.messages.length == 0 ? "No messages are scheduled on this device."
+                    : "Pausing cancels automatic delivery and keeps the draft. Use Send Later to reschedule.";
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            for text[i] in root.messages: HorizontalLayout {
+                spacing: 8px;
+                Label { text: text; horizontal-stretch: 1; min-width: 0px; accessible-role: AccessibleRole.text; Tooltip { text: @markdown("\{text}"); } }
+                VerticalLayout { alignment: center; Button { text: "Pause and Edit"; clicked => { root.edit(i); } } }
+            }
+        }
+    }
+}

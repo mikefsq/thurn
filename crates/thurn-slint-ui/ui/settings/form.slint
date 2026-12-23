@@ -1,0 +1,347 @@
+import { Button, CheckBox, ComboBox, LineEdit, ScrollView, SpinBox } from "std-widgets.slint";
+import { DimLabel, FieldButton, Icons, Label, PeekButton, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { SelectText, WrapCheck } from "widgets.slint";
+
+export struct Pick { label: string, on: bool }
+
+/// Values of the open form by key. Keys are config paths such as "imap.host". Rust owns them.
+export global Form {
+    /// Goes up after every change. Pass it to the questions below.
+    in-out property <int> rev;
+    pure callback text(rev: int, key: string) -> string;
+    pure callback on(rev: int, key: string) -> bool;
+    pure callback index(rev: int, key: string) -> int;
+    pure callback choices(rev: int, key: string) -> [string];
+    /// Placeholder known only to Rust, such as "(unchanged)". "" keeps the one from the screen.
+    pure callback hint(rev: int, key: string) -> string;
+    pure callback enabled(rev: int, key: string) -> bool;
+    /// Entries of a multiple choice.
+    pure callback picks(rev: int, key: string) -> [Pick];
+    callback pick(key: string, index: int, on: bool);
+    callback add-pick(key: string, text: string);
+    callback set-text(key: string, text: string);
+    callback set-on(key: string, on: bool);
+    callback set-index(key: string, index: int);
+    /// Folder dialog for a path field.
+    callback browse(key: string);
+
+    in-out property <[string]> tabs;
+    in-out property <string> tab;
+    callback tab-picked(tab: string);
+
+    /// Field to focus. Rust raises focus-rev after it.
+    in property <string> focus-key;
+    in property <int> focus-rev;
+    /// Message under one field.
+    in property <string> error-key;
+    in property <string> error;
+
+    /// The page is too narrow for labels beside the controls.
+    in-out property <bool> stacked;
+    out property <length> label-width: Theme.font * 11;
+    text(rev, key) => { "" }
+    on(rev, key) => { false }
+    index(rev, key) => { 0 }
+    choices(rev, key) => { [] }
+    hint(rev, key) => { "" }
+    enabled(rev, key) => { true }
+    picks(rev, key) => { [] }
+}
+
+/// Label on the left, controls on the right. On a narrow page the label goes above.
+export component Row inherits VerticalLayout {
+    in property <string> label;
+    in property <string> key;
+    in property <length> inset: Theme.font * 0.4;
+    spacing: 4px;
+    vertical-stretch: 0;
+    if Form.stacked && root.label != "": DimLabel { text: root.label; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 12px;
+        if !Form.stacked: VerticalLayout {
+            width: Form.label-width;
+            padding-top: root.inset;
+            alignment: start;
+            DimLabel { text: root.label; horizontal-alignment: right; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            alignment: start;
+            @children
+            if root.key != "" && Form.error-key == root.key && Form.error != "": Label {
+                text: Form.error;
+                color: Theme.error;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component Tip inherits Rectangle {
+    in property <string> tip;
+    vertical-stretch: 0;
+    @children
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// Text field without a row of its own.
+export component TextField inherits Tip {
+    in property <string> key;
+    in property <string> name;
+    in property <string> hint;
+    in property <bool> secret;
+    in property <bool> peek: root.secret;
+    property <bool> shown;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    callback accepted;
+    property <string> value: Form.text(Form.rev, key);
+    property <string> own-hint: Form.hint(Form.rev, key);
+    property <int> wanted: Form.focus-key == key ? Form.focus-rev : 0;
+    changed value => { if (edit.text != value) { edit.text = value; } }
+    changed wanted => { if (wanted > 0) { edit.focus(); } }
+    HorizontalLayout {
+        edit := LineEdit {
+            init => { self.text = root.value; if (root.wanted > 0) { self.focus(); } }
+            accessible-label: root.name;
+            font-size: Theme.font;
+            placeholder-text: root.own-hint != "" ? root.own-hint : root.hint;
+            input-type: root.secret && !root.shown ? InputType.password : InputType.text;
+            enabled: root.enabled && Form.enabled(Form.rev, root.key);
+            read-only: root.read-only;
+            edited(text) => { Form.set-text(root.key, text); Form.rev += 1; }
+            accepted => { root.accepted(); }
+        }
+        if root.peek: PeekButton { shown <=> root.shown; enabled: edit.enabled; }
+    }
+}
+
+export component TextRow inherits Row {
+    in property <string> hint;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    TextField { key: root.key; name: root.label; hint: root.hint; tip: root.tip; enabled: root.enabled; }
+}
+
+export component SecretRow inherits Row {
+    in property <string> hint;
+    in property <bool> peek: true;
+    TextField { key: root.key; name: root.label; hint: root.hint; secret: true; peek: root.peek; }
+}
+
+/// Path with a folder dialog.
+export component DirRow inherits Row {
+    in property <string> hint;
+    in property <string> button: "Choose…";
+    HorizontalLayout {
+        spacing: Theme.gap;
+        TextField { key: root.key; name: root.label; hint: root.hint; }
+        Button { text: root.button; clicked => { Form.browse(root.key); } }
+    }
+}
+
+/// Check box without a row of its own.
+export component Check inherits Tip {
+    in property <string> key;
+    in property <string> text;
+    in property <bool> enabled: true;
+    property <bool> value: Form.on(Form.rev, key);
+    changed value => { if (box.checked != value) { box.checked = value; } }
+    HorizontalLayout {
+        box := WrapCheck {
+            init => { self.checked = root.value; }
+            text: root.text;
+            enabled: root.enabled && Form.enabled(Form.rev, root.key);
+            toggled => { Form.set-on(root.key, self.checked); Form.rev += 1; }
+        }
+    }
+}
+
+export component CheckRow inherits Row {
+    inset: 1px;
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    Check { key: root.key; text: root.text; tip: root.tip; enabled: root.enabled; }
+}
+
+/// Drop-down without a row of its own. Empty `options` asks Rust.
+export component Choice inherits Tip {
+    in property <string> key;
+    in property <string> name;
+    in property <[string]> options: Form.choices(Form.rev, self.key);
+    in property <bool> enabled: true;
+    property <int> value: Form.index(Form.rev, key);
+    property <int> wanted: Form.focus-key == key ? Form.focus-rev : 0;
+    changed value => { if (box.current-index != value) { box.current-index = value; } }
+    changed wanted => { if (wanted > 0) { box.focus(); } }
+    HorizontalLayout {
+        box := ComboBox {
+            init => { self.current-index = root.value; }
+            accessible-label: root.name;
+            model: root.options;
+            enabled: root.enabled && Form.enabled(Form.rev, root.key);
+            selected => { Form.set-index(root.key, self.current-index); Form.rev += 1; }
+        }
+    }
+}
+
+export component ChoiceRow inherits Row {
+    in property <[string]> options: Form.choices(Form.rev, self.key);
+    in property <string> tip;
+    in property <bool> enabled: true;
+    Choice { key: root.key; name: root.label; options: root.options; tip: root.tip; enabled: root.enabled; }
+}
+
+export component Number inherits Tip {
+    in property <string> key;
+    in property <string> name;
+    in property <int> minimum: 0;
+    in property <int> maximum: 65535;
+    in property <bool> enabled: true;
+    property <int> value: Form.index(Form.rev, key);
+    changed value => { if (box.value != value) { box.value = value; } }
+    HorizontalLayout {
+        alignment: start;
+        box := SpinBox {
+            init => { self.value = root.value; }
+            accessible-label: root.name;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            enabled: root.enabled && Form.enabled(Form.rev, root.key);
+            edited(value) => { Form.set-index(root.key, value); Form.rev += 1; }
+        }
+    }
+}
+
+export component NumberRow inherits Row {
+    in property <int> minimum: 0;
+    in property <int> maximum: 65535;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    Number { key: root.key; name: root.label; minimum: root.minimum; maximum: root.maximum; tip: root.tip; enabled: root.enabled; }
+}
+
+/// Button that opens a list of check boxes. The button text is the hint of the field.
+export component PickRow inherits Row {
+    in property <string> text: Form.hint(Form.rev, self.key);
+    /// Lets the user type an entry that is not in the list.
+    in property <bool> can-add;
+    property <[Pick]> items: Form.picks(Form.rev, self.key);
+    property <length> list-height: min(items.length * Theme.font * 2, 300px);
+    HorizontalLayout {
+        alignment: start;
+        button := FieldButton {
+            text: root.text;
+            label: root.label;
+            enabled: root.can-add || root.items.length > 0;
+            clicked => { popup.show(); }
+        }
+        popup := PopupWindow {
+            x: button.x;
+            y: button.y + button.height + 2px;
+            width: 270px;
+            height: root.list-height + (root.can-add ? 64px : 20px);
+            close-policy: close-on-click-outside;
+            Rectangle {
+                background: Theme.background;
+                border-width: 1px;
+                border-color: Theme.line;
+                border-radius: Theme.radius;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: Theme.gap;
+                    ScrollView {
+                        VerticalLayout {
+                            alignment: start;
+                            for item[i] in root.items: CheckBox {
+                                height: Theme.font * 2;
+                                text: item.label;
+                                checked: item.on;
+                                toggled => { Form.pick(root.key, i, self.checked); Form.rev += 1; }
+                            }
+                        }
+                    }
+                    if root.can-add: HorizontalLayout {
+                        spacing: 4px;
+                        vertical-stretch: 0;
+                        new-entry := LineEdit {
+                            placeholder-text: "Folder name";
+                            accessible-label: "Folder name";
+                            accepted(text) => { if (text != "") { Form.add-pick(root.key, text); Form.rev += 1; self.text = ""; } }
+                        }
+                        Button {
+                            text: "Add";
+                            clicked => { new-entry.accepted(new-entry.text); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Read-only value the user can select.
+export component InfoRow inherits Row {
+    in property <string> text;
+    in property <string> tip;
+    Tip {
+        tip: root.tip;
+        VerticalLayout {
+            padding-top: root.inset;
+            SelectText { text: root.text; }
+        }
+    }
+}
+
+/// Help text under a control.
+export component HelpRow inherits Row {
+    in property <string> text;
+    DimLabel { text: root.text; wrap: word-wrap; overflow: clip; }
+}
+
+export component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 8px;
+    alignment: start;
+    vertical-stretch: 0;
+    if root.title != "": Title { text: root.title; }
+    @children
+}
+
+/// Tab strip over Form.tabs. TabWidget takes no conditional tabs.
+export component Tabs inherits Rectangle {
+    vertical-stretch: 0;
+    accessible-role: tab-list;
+    // The wrapping bar would cap the window at its own width.
+    max-width: 100000px;
+    bar := FlexboxLayout {
+        spacing: 2px;
+        padding-bottom: 4px;
+        for title in Form.tabs: ToolButton {
+            text: title;
+            checked: Form.tab == title;
+            accessible-role: AccessibleRole.tab;
+            accessible-item-selectable: true;
+            accessible-item-selected: self.checked;
+            clicked => { Form.tab = title; Form.tab-picked(title); }
+        }
+    }
+    Rectangle { y: root.height - 1px; height: 1px; background: Theme.line; }
+}
+
+/// One scrolling tab page. Show it with `if Form.tab == "…"`.
+export component Page inherits ScrollView {
+    vertical-stretch: 1;
+    content-width: self.visible-width;
+    property <bool> narrow: self.visible-width < Theme.font * 35;
+    init => { Form.stacked = self.narrow; }
+    changed narrow => { Form.stacked = self.narrow; }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 14px;
+        alignment: start;
+        @children
+    }
+}

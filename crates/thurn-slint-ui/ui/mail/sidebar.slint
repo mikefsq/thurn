@@ -1,0 +1,231 @@
+import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme, Cmd, Label, DimLabel, Title, Icons, Line, ToolButton, SearchField } from "../common/widgets.slint";
+
+export struct Day { label: string, name: string, other: bool, today: bool, chosen: bool }
+/// Event, task, person or message. `card` adds the contact card button.
+export struct SideItem { title: string, lines: [string], tip: string, enabled: bool, card: string }
+
+/// Side bar over the right edge of the panes. "" as `tab` means closed.
+export global Side {
+    /// calendar, contacts, tasks or files.
+    in property <string> tab;
+    /// Goes up each time the search field must take the focus.
+    in property <int> focus-search;
+    in-out property <string> query;
+    in property <[SideItem]> items;
+    in property <bool> more;
+    /// Text shown without items.
+    in property <string> note;
+    in property <[string]> calendars: ["All calendars"];
+    in-out property <int> calendar;
+    in property <string> month;
+    in property <string> year;
+    in property <[string]> weekdays;
+    in property <[Day]> days;
+
+    callback open(kind: string);
+    callback toggle(kind: string);
+    callback dismiss();
+    callback searched(query: string);
+    callback calendar-picked(index: int);
+    callback step-month(by: int);
+    callback pick-day(index: int);
+    callback move-day(by: int);
+    callback today();
+    callback add();
+    callback open-window();
+    callback show-more();
+    callback activate(index: int);
+    callback open-card(index: int);
+}
+
+/// Side bar switch, highlighted while its tab is open.
+export component SideButton inherits ToolButton {
+    in property <string> kind;
+    property <bool> active: Side.tab == kind;
+    tint: kind == "tasks" ? #9366db : Theme.foreground;
+    accessible-expandable: true;
+    accessible-expanded: active;
+    background: active ? Theme.accent.transparentize(0.86) : self.has-hover ? Theme.hover : transparent;
+    border-width: 1px;
+    border-color: active ? Theme.accent : transparent;
+}
+
+component Month inherits VerticalLayout {
+    spacing: 2px;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        ToolButton { icon: Icons.go-previous; tip: "Previous month"; clicked => { Side.step-month(-1); } }
+        Title { text: Side.month; horizontal-alignment: center; horizontal-stretch: 1; accessible-role: AccessibleRole.text; }
+        ToolButton { icon: Icons.go-next; tip: "Next month"; clicked => { Side.step-month(1); } }
+        ToolButton { icon: Icons.go-previous; tip: "Previous year"; clicked => { Side.step-month(-12); } }
+        Title { text: Side.year; horizontal-alignment: center; accessible-role: AccessibleRole.text; }
+        ToolButton { icon: Icons.go-next; tip: "Next year"; clicked => { Side.step-month(12); } }
+    }
+    HorizontalLayout {
+        for name in Side.weekdays: DimLabel { text: name; font-size: Theme.small; horizontal-alignment: center; horizontal-stretch: 1; preferred-width: 0px; }
+    }
+    days := FocusScope {
+        property <length> cell: Theme.font * 2;
+        height: 6 * cell;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow) { Side.move-day(-1); return accept; }
+            if (event.text == Key.RightArrow) { Side.move-day(1); return accept; }
+            if (event.text == Key.UpArrow) { Side.move-day(-7); return accept; }
+            if (event.text == Key.DownArrow) { Side.move-day(7); return accept; }
+            reject
+        }
+        for day[i] in Side.days: Rectangle {
+            x: mod(i, 7) * parent.width / 7;
+            y: floor(i / 7) * days.cell;
+            width: parent.width / 7;
+            height: days.cell;
+            border-radius: Theme.radius;
+            border-width: day.today || (day.chosen && days.has-focus) ? 1px : 0px;
+            border-color: day.chosen ? Theme.foreground : Theme.accent;
+            background: day.chosen ? Theme.accent : touch.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: day.name;
+            accessible-checkable: true;
+            accessible-checked: day.chosen;
+            accessible-action-default => { Side.pick-day(i); }
+            Label {
+                text: day.label;
+                horizontal-alignment: center;
+                width: 100%; height: 100%;
+                opacity: day.other ? 0.5 : 1;
+                color: day.chosen ? Theme.on-accent : Theme.foreground;
+            }
+            touch := TouchArea { clicked => { days.focus(); Side.pick-day(i); } }
+        }
+    }
+}
+
+component Entry inherits Rectangle {
+    in property <SideItem> item;
+    callback clicked;
+    border-radius: Theme.radius;
+    background: touch.has-hover && item.enabled ? Theme.hover : transparent;
+    border-width: scope.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-role: button;
+    accessible-label: item.title;
+    accessible-enabled: item.enabled;
+    accessible-action-default => { root.clicked(); }
+    scope := FocusScope {
+        enabled: root.item.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.item.enabled; clicked => { root.clicked(); } }
+    VerticalLayout {
+        padding: 5px;
+        spacing: 2px;
+        opacity: root.item.enabled ? 1 : 0.6;
+        Title { text: root.item.title; }
+        for line in root.item.lines: DimLabel { text: line; wrap: word-wrap; overflow: clip; accessible-role: AccessibleRole.text; }
+    }
+    if root.item.tip != "": Tooltip { text: @markdown("\{root.item.tip}"); }
+}
+
+export component SideBar inherits Rectangle {
+    background: Theme.background;
+    border-width: 1px;
+    border-color: Theme.line;
+    // Stops clicks and scrolling from reaching the panes behind.
+    TouchArea { scroll-event => { accept } }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) { Side.dismiss(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 1px;
+            spacing: 6px;
+            HorizontalLayout {
+                padding-top: 4px;
+                padding-right: 4px;
+                padding-left: 10px;
+                spacing: 2px;
+                vertical-stretch: 0;
+                Title {
+                    text: Side.tab == "calendar" ? "Calendar" : Side.tab == "contacts" ? "Contacts" : Side.tab == "tasks" ? "Tasks" : "Attachments";
+                    horizontal-stretch: 1;
+                    accessible-role: AccessibleRole.text;
+                }
+                SideButton { icon: Icons.x-office-calendar; tip: "Calendar"; kind: "calendar"; clicked => { Side.open("calendar"); } }
+                SideButton { icon: Icons.x-office-address-book; tip: "Contacts"; kind: "contacts"; clicked => { Side.open("contacts"); } }
+                SideButton { icon: Icons.checkbox-checked; tip: "Tasks"; kind: "tasks"; clicked => { Side.open("tasks"); } }
+                SideButton { icon: Icons.mail-attachment; tip: "Attachments"; kind: "files"; clicked => { Side.open("files"); } }
+                ToolButton {
+                    icon: Icons.window-close;
+                    tip: "Close sidebar (Esc)";
+                    clicked => { Side.dismiss(); }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    alignment: start;
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-bottom: 10px;
+                    spacing: 7px;
+                    if Side.tab == "calendar": Month { }
+                    if Side.tab == "calendar": ComboBox {
+                        model: Side.calendars;
+                        accessible-label: "Calendars";
+                        current-index <=> Side.calendar;
+                        selected => { Side.calendar-picked(self.current-index); }
+                    }
+                    search := SearchField {
+                        property <int> grab-focus: Side.focus-search;
+                        visible: Side.tab != "files";
+                        height: Side.tab == "files" ? 0px : self.preferred-height;
+                        placeholder: Side.tab == "calendar" ? "Search upcoming events" : Side.tab == "tasks" ? "Search open tasks" : "Search all contacts";
+                        text <=> Side.query;
+                        edited(text) => { Side.searched(text); }
+                        init => { self.grab(); }
+                        changed grab-focus => { self.grab(); }
+                    }
+                    VerticalLayout {
+                        spacing: 4px;
+                        for item[i] in Side.items: HorizontalLayout {
+                            spacing: 4px;
+                            padding-right: item.card != "" ? 6px : 0px;
+                            Entry { item: item; horizontal-stretch: 1; clicked => { Side.activate(i); } }
+                            if item.card != "": VerticalLayout {
+                                alignment: center;
+                                ToolButton {
+                                    icon: Icons.window-new; tip: "Open contact card"; accessible-label: item.card;
+                                    clicked => { Side.open-card(i); }
+                                }
+                            }
+                        }
+                        if Side.more: Button { text: "Show More"; clicked => { Side.show-more(); } }
+                        if Side.note != "": DimLabel { text: Side.note; wrap: word-wrap; overflow: clip; accessible-role: AccessibleRole.text; }
+                    }
+                }
+            }
+            if Side.tab != "files": HorizontalLayout {
+                alignment: start;
+                vertical-stretch: 0;
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-bottom: 8px;
+                spacing: 5px;
+                if Side.tab == "calendar": Button { text: "Today"; clicked => { Side.today(); } }
+                Button {
+                    text: Side.tab == "calendar" ? "New Event" : Side.tab == "tasks" ? "New Task" : "New Contact";
+                    clicked => { Side.add(); }
+                }
+                Button { text: "Open in Window"; clicked => { Side.open-window(); } }
+            }
+        }
+    }
+}

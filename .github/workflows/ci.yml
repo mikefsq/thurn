@@ -82,12 +82,12 @@ jobs:
         run: cargo check --locked --workspace --all-targets
 
       # Every target make test runs, with its exact flags, so the test step
-      # compiles nothing. --bin thurn also covers the debian.yml GUI job.
+      # compiles nothing. It also covers the debian.yml desktop job.
       - name: Build the workspace, tests and binaries
         if: matrix.compiler == 'pin'
         run: |
           cargo test --locked --workspace --features thurn-app/test-support --no-run
-          cargo build --locked --features thurn-app/test-support --bin thurn --bin thurn-cli
+          cargo build --locked --features thurn-app/test-support --bin thurn-slint --bin thurn-cli
 
       - name: Save compiled dependencies and this commit's build
         if: github.event_name == 'push' || matrix.compiler == 'minimum'

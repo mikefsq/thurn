@@ -2,8 +2,11 @@
 resolver = "2"
 members = [
     "crates/thurn-base", "crates/thurn-ical", "crates/thurn-render", "crates/thurn-auth", "crates/thurn-net",
-    "crates/thurn-store", "crates/thurn-mail", "crates/thurn-pim", "crates/thurn-blitz", "crates/thurn-app", "crates/thurn-version", "crates/thurn-cli", "crates/thurn-gtk",
+    "crates/thurn-store", "crates/thurn-mail", "crates/thurn-pim", "crates/thurn-blitz", "crates/thurn-app", "crates/thurn-version", "crates/thurn-cli",
+    "crates/thurn-slint-ui", "crates/thurn-slint",
 ]
+# Old GTK app. Not built any more.
+exclude = ["crates/thurn-gtk"]
 
 [workspace.dependencies]
 thurn-app = { version = "0.1.0", path = "crates/thurn-app" }
@@ -15,6 +18,7 @@ thurn-mail = { version = "0.1.0", path = "crates/thurn-mail" }
 thurn-net = { version = "0.1.0", path = "crates/thurn-net" }
 thurn-pim = { version = "0.1.0", path = "crates/thurn-pim" }
 thurn-render = { version = "0.1.0", path = "crates/thurn-render" }
+thurn-slint-ui = { version = "0.1.0", path = "crates/thurn-slint-ui", default-features = false }
 thurn-version = { version = "0.1.0", path = "crates/thurn-version" }
 thurn-store = { version = "0.1.0", path = "crates/thurn-store" }
 
@@ -27,6 +31,7 @@ log = "0.4.35"
 mail-parser = "0.11.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 serde_json = "1.0.157"
+slint = { version = "1.19.1", features = ["raw-window-handle-06", "unstable-winit-030", "unstable-fontique-012"] }
 tempfile = "3.27.0"
 tokio = "1.54.1"
 toml = "1.2.3"
@@ -51,6 +56,11 @@ debug = "line-tables-only"
 # Optimize dependencies so debug builds can handle large mailboxes.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
+
+# Generated screens. Optimizing them costs minutes and changes nothing visible.
+[profile.dev.package.thurn-slint-ui]
+opt-level = 0
 debug = false
 
 [profile.release]

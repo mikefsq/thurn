@@ -1,0 +1,68 @@
+import { Button } from "std-widgets.slint";
+import { DimLabel, Icons, Label, Line, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { CheckRow, ChoiceRow, Page, Section, TextRow } from "form.slint";
+import { Account } from "account-data.slint";
+
+export component IdentitiesPage inherits Page {
+    Section {
+        title: "Addresses you send from";
+        Rectangle {
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.radius;
+            VerticalLayout {
+                padding: 1px;
+                for id[i] in Account.identities: VerticalLayout {
+                    property <bool> open: Account.open-identity == i;
+                    if i > 0: Line { }
+                    head := Rectangle {
+                        height: Theme.font * 2.6;
+                        background: touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: id.address;
+                        accessible-expandable: true;
+                        accessible-expanded: open;
+                        accessible-action-default => { touch.clicked(); }
+                        touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { Account.open-identity = open ? -1 : i; }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 10px;
+                            Label { text: open ? "▾" : "▸"; }
+                            Title { text: id.address; }
+                            Label { text: id.name; horizontal-stretch: 1; }
+                            DimLabel { text: id.signature; }
+                        }
+                    }
+                    if open: VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        TextRow { key: "identity.\{i}.address"; label: "Address"; hint: "me@example.com or *@alias.example"; }
+                        TextRow { key: "identity.\{i}.name"; label: "Name"; hint: "shown as the sender"; }
+                        ChoiceRow { key: "identity.\{i}.use_signature"; label: "Signature"; tip: "General → Signatures"; }
+                        CheckRow { key: "identity.\{i}.sign"; label: "Sign"; text: "sign new messages"; }
+                        ChoiceRow { key: "identity.\{i}.encrypt"; label: "Encrypt"; options: ["never", "always", "when-possible"]; tip: "new messages"; }
+                        ChoiceRow { key: "identity.\{i}.crypto"; label: "Using"; options: ["pgp", "smime"]; tip: "OpenPGP or S/MIME"; }
+                        TextRow { key: "identity.\{i}.pgp_key"; label: "OpenPGP key"; hint: "Fingerprint (defaults to the key for this address)"; }
+                        TextRow { key: "identity.\{i}.smime_key"; label: "S/MIME cert"; hint: "Fingerprint (defaults to lookup by address)"; }
+                        ChoiceRow { key: "identity.\{i}.calendar"; label: "Calendar"; tip: "Default calendar for invitations sent to this address"; }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 4px;
+            ToolButton { icon: Icons.list-add; tip: "Add an identity"; clicked => { Account.add-identity(); } }
+            ToolButton { icon: Icons.list-remove; tip: "Remove the selected identity"; clicked => { Account.remove-identity(); } }
+            ToolButton {
+                text: "Edit";
+                tip: "Show or hide the selected identity's settings";
+                clicked => { Account.open-identity = Account.open-identity >= 0 ? -1 : Account.identities.length > 0 ? 0 : -1; }
+            }
+        }
+    }
+}

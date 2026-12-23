@@ -1,0 +1,84 @@
+import { AppWindow, Blocker, Theme, Cmd, Frame, Splitter } from "common/widgets.slint";
+import { Form } from "settings/form.slint";
+import { Colors } from "settings/widgets.slint";
+import { SettingsFooter, SettingsHeading, Sidebar, AccountRow } from "settings/window.slint";
+import { AccountPage } from "settings/accounts.slint";
+import { GeneralPage } from "settings/general.slint";
+export { Theme, Cmd, Frame, Form, Colors }
+export { General } from "settings/general.slint";
+export { Signatures } from "settings/signatures.slint";
+export { Rules } from "settings/rules.slint";
+export { RichText, RichState } from "compose/rich-editor.slint";
+export { Account } from "settings/account-data.slint";
+export { SetupWindow, SignInWindow, IdentityWindow, AuthWindow, PassphraseWindow } from "settings/setup.slint";
+export { VerifyWindow, ArchiveWindow } from "settings/archive.slint";
+
+export component SettingsWindow inherits AppWindow {
+    in property <[AccountRow]> accounts;
+    /// Key of the page. Empty for General.
+    in property <string> account;
+    in property <int> at;
+    /// Archives have no server to test.
+    in property <bool> local;
+    in property <string> label;
+    in property <bool> dirty;
+    in property <string> status;
+    in property <bool> status-error;
+    in property <bool> retry-visible;
+    /// An account removal must finish first.
+    in property <bool> removal-pending;
+    /// Changes are being applied. No input.
+    in property <bool> busy;
+    callback select(key: string);
+    callback add;
+    callback remove;
+    callback save;
+    callback revert;
+    callback test;
+    callback retry;
+    title: dirty ? "Unsaved changes — Settings — thurn" : "Settings — thurn";
+    preferred-width: 900px;
+    preferred-height: 720px;
+    min-width: 560px;
+    min-height: 380px;
+    VerticalLayout {
+        opacity: root.busy ? 0.6 : 1;
+        Rectangle {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                Sidebar {
+                    width: split.position;
+                    accounts: root.accounts;
+                    account: root.account;
+                    at: root.at;
+                    select(key) => { root.select(key); }
+                    add => { root.add(); }
+                    remove => { root.remove(); }
+                }
+                split := Splitter { position: 235px; low: 210px; high: root.width - 330px; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    SettingsHeading { text: Form.tab == "" ? root.label : root.label + "  ›  " + Form.tab; }
+                    if root.account == "": GeneralPage { }
+                    if root.account != "": AccountPage { }
+                }
+            }
+            Blocker { active: root.removal-pending && !root.busy; }
+        }
+        SettingsFooter {
+            status: root.status;
+            status-error: root.status-error;
+            retry-visible: root.retry-visible;
+            removal-pending: root.removal-pending;
+            test-visible: root.account != "" && !root.local;
+            save-visible: root.account != "" || Form.tab != "Rules";
+            save => { root.save(); }
+            revert => { root.revert(); }
+            test => { root.test(); }
+            retry => { root.retry(); }
+        }
+    }
+    Blocker { active: root.busy; }
+}

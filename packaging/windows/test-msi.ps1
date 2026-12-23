@@ -80,7 +80,6 @@ try {
     $exe = "$folder\bin\thurn.exe"
     $cli = "$folder\bin\thurn-cli.exe"
     $env:THURN_KEYRING = '0'
-    $env:GSK_RENDERER = 'cairo'
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
     & $cli --version
     if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
@@ -98,8 +97,6 @@ try {
 } finally {
     Pop-Location
     if ($installed) {
-        Get-Process gdbus -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$folder\bin\gdbus.exe" } |
-            ForEach-Object { $_.Kill(); $_.WaitForExit() }
         Invoke-Installer /x $installed
     }
     if ((Test-Path $link) -or (Test-Path "$folder\bin\thurn.exe") -or

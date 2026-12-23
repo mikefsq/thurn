@@ -1,0 +1,222 @@
+import { Button } from "std-widgets.slint";
+import { Label, Theme } from "../common/widgets.slint";
+import { Check, CheckRow, ChoiceRow, Form, HelpRow, Number, NumberRow, Page, Row, Section, Tabs, TextRow } from "form.slint";
+import { TipButton } from "widgets.slint";
+import { SignaturesPage } from "signatures.slint";
+import { RulesPage } from "rules.slint";
+
+export global General {
+    /// This build can show the original layout of HTML mail.
+    in property <bool> original: true;
+    in property <int> default-points: 10;
+    /// Credentials in config.toml, one per line. Empty hides the row.
+    in property <string> plain;
+    in property <string> plain-text;
+    in property <string> move-text;
+    in property <bool> moved;
+    callback manage-vips;
+    callback move-passwords;
+}
+
+component AppearancePage inherits Page {
+    property <int> points: Form.index(Form.rev, "appearance.points");
+    Section {
+        title: "Appearance";
+        Row {
+            label: "Interface text size";
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Number { key: "appearance.points"; name: "Interface text size"; minimum: 9; maximum: 24; }
+                Label { text: "pt"; }
+                Button {
+                    text: "Default";
+                    clicked => { Form.set-index("appearance.points", General.default-points); Form.rev += 1; }
+                }
+            }
+        }
+        if Platform.os == OperatingSystemType.macos: CheckRow {
+            key: "appearance.hide_menu_bar";
+            text: "Hide the menu bar inside the window";
+            tip: "The macOS menu bar stays available at the top of the screen.";
+        }
+        if Platform.os == OperatingSystemType.macos: CheckRow {
+            key: "view.unread_badge";
+            text: "Show unread count on the Dock icon and in the menu bar";
+        }
+        CheckRow {
+            key: "view.gpu_rendering";
+            text: "Use GPU rendering";
+            tip: "Uses more memory for each window. Restart Thurn to apply.";
+        }
+        Row {
+            Label { text: "Inbox · Tomorrow at 9 am"; font-size: root.points * 96px / 72; }
+        }
+    }
+    Section {
+        title: "Reading";
+        if General.original: ChoiceRow {
+            key: "view.default";
+            label: "HTML mail opens as";
+            tip: "Clean uses your desktop theme. Original uses the sender’s layout. Text uses the plain text part when available.";
+        }
+        if !General.original: ChoiceRow {
+            key: "view.default";
+            label: "Message format";
+            tip: "Clean shows HTML as text. Text uses the plain text part when available.";
+        }
+        ChoiceRow {
+            key: "view.reading_width";
+            label: "Reading width";
+            options: ["Standard", "Narrow", "Wide", "Full width"];
+            tip: "Limit line length in Text and Clean. Original keeps the sender’s layout.";
+        }
+        NumberRow {
+            key: "view.mark_read_seconds";
+            label: "Mark as read after (seconds)";
+            tip: "The timer starts when the message appears. Use 0 for immediate marking.";
+        }
+        CheckRow { key: "view.smooth_scrolling"; label: "Scrolling"; text: "smooth"; }
+        TextRow { key: "view.list_scroll_lines"; label: "List lines per wheel step"; hint: "Example: 3. Leave blank for the default."; }
+        TextRow { key: "view.message_scroll_lines"; label: "Message lines per wheel step"; hint: "Examples: 3 or 0.5 lines. Leave blank for the default."; }
+        HelpRow { text: "The read timer starts when the message appears. Set it to 0 to mark it read immediately."; }
+    }
+}
+
+component WritingPage inherits Page {
+    Section {
+        title: "Writing";
+        ChoiceRow { key: "compose.format"; label: "New messages in"; tip: "Default format for new messages"; }
+        ChoiceRow {
+            key: "compose.reply_format";
+            label: "Replies and forwards in";
+            options: ["same as original", "plain", "rich"];
+            tip: "You can change the format while composing.";
+        }
+        CheckRow { key: "compose.reply_below_selection"; label: "Reply position"; text: "Reply below selected text"; }
+        TextRow { key: "compose.spell"; label: "Spelling"; hint: "Use a language code such as en_US, or off to disable. Defaults to your language."; }
+        CheckRow { key: "compose.user_agent"; label: "Privacy"; text: "Identify Thurn in the User-Agent header of outgoing mail"; }
+        Row {
+            label: "Example";
+            inset: 0px;
+            StyledText {
+                default-font-size: Theme.font;
+                default-color: Theme.foreground;
+                text: Form.index(Form.rev, "compose.format") == 1
+                    ? @markdown("Meet at **10 am** in *Room 2*.") : @markdown("Meet at 10 am in Room 2.");
+            }
+        }
+        ChoiceRow {
+            key: "compose.undo_send_seconds";
+            label: "Undo Send delay";
+            options: ["Off", "5 seconds", "10 seconds", "20 seconds", "30 seconds", "60 seconds"];
+        }
+    }
+}
+
+component NotificationsPage inherits Page {
+    Section {
+        title: "Notifications";
+        ChoiceRow { key: "view.notify"; label: "New mail"; options: ["All messages", "VIP only", "Off"]; }
+        CheckRow { key: "view.vip_verified"; label: "VIP alerts"; text: "Require a verified sender domain"; }
+        Row {
+            HorizontalLayout {
+                alignment: start;
+                Button { text: "Manage VIP Senders…"; clicked => { General.manage-vips(); } }
+            }
+        }
+        CheckRow { key: "view.private_notifications"; label: "Privacy"; text: "Hide sender names and subjects in mail notifications"; }
+        if Platform.os != OperatingSystemType.macos && Platform.os != OperatingSystemType.windows: CheckRow {
+            key: "view.unread_badge";
+            label: "App icon";
+            text: "Show the unread count from All Inboxes";
+        }
+    }
+    if Platform.os == OperatingSystemType.macos: Section {
+        title: "Background";
+        CheckRow { key: "view.background"; text: "Keep Thurn running when all windows are closed"; }
+        CheckRow { key: "view.macos_menu_bar"; text: "Show Thurn in the menu bar"; }
+        CheckRow { key: "view.tray_events"; text: "Show upcoming events in the Dock and menu bar menus"; }
+        HelpRow { text: "Click the Dock icon to reopen Mail. Choose Quit to stop background sync."; }
+    }
+    if Platform.os == OperatingSystemType.linux: Section {
+        title: "Background";
+        CheckRow { key: "view.background"; text: "Keep Thurn running when all windows are closed"; }
+        CheckRow { key: "view.start_at_login"; text: "Start Thurn at login"; }
+        CheckRow { key: "view.start_hidden"; text: "Start with windows hidden at login"; }
+        CheckRow { key: "view.tray_events"; text: "Show upcoming events in the tray menu"; }
+        HelpRow { text: "Reopen Mail from the tray or launch Thurn again. Choose Quit to stop background sync."; }
+    }
+}
+
+component CalendarPage inherits Page {
+    Section {
+        title: "Calendar";
+        CheckRow { key: "calendar.timezone_support"; label: "Time zones"; text: "Show the time zone selector"; }
+        ChoiceRow { key: "calendar.week_start"; label: "Week starts"; }
+        TextRow { key: "calendar.day_start"; label: "Working day from"; hint: "hour, e.g. 8"; }
+        TextRow { key: "calendar.day_end"; label: "Working day until"; hint: "hour, e.g. 18"; }
+        ChoiceRow { key: "calendar.default_calendar"; label: "New events in"; tip: "Default calendar for new events in Thurn"; }
+        ChoiceRow { key: "calendar.default_task_list"; label: "New tasks in"; tip: "Default list for All Tasks"; }
+        TextRow { key: "calendar.default_minutes"; label: "New events last"; hint: "minutes (default 60)"; }
+        TextRow { key: "calendar.default_alert"; label: "New event reminder"; hint: "minutes before (empty: no alert)"; }
+        CheckRow { key: "calendar.reminders"; label: "Alerts"; text: "as desktop notifications"; }
+        TextRow { key: "calendar.sync_minutes"; label: "Sync every"; hint: "minutes (default 15)"; }
+        CheckRow { key: "calendar.auto_apply"; label: "Invitation mail"; text: "apply changes from confirmed senders automatically"; }
+        TextRow { key: "calendar.notify_minutes"; label: "Default alert"; hint: "Minutes before event (blank to disable)"; }
+        CheckRow { key: "calendar.private_reminders"; label: "Privacy"; text: "Hide event titles and locations in notifications and the tray"; }
+        ChoiceRow { key: "calendar.time_format"; label: "Times"; tip: "24h: 14:30 · 12h: 2:30 PM"; }
+    }
+}
+
+component PrivacyPage inherits Page {
+    Section {
+        title: "Mail filters";
+        ChoiceRow {
+            key: "filters.virus";
+            label: "ClamAV mode";
+            options: ["Automatic", "Daemon", "Console", "Disabled"];
+            tip: "Automatic prefers the daemon and uses clamscan for manual scans if the daemon is unavailable.";
+        }
+        CheckRow { key: "filters.autoscan"; label: "Incoming mail"; text: "Scan attachments when the ClamAV daemon is running"; }
+        TextRow { key: "filters.batch_messages"; label: "Messages per scan"; hint: "200 by default. Use 1 for the selected message only."; }
+        CheckRow { key: "filters.spam"; label: "Bogofilter spam filtering"; text: "Check messages for spam"; }
+    }
+    Section {
+        title: "Log file";
+        ChoiceRow { key: "logging.level"; label: "Detail"; tip: "Log level for thurn.log. Use debug or trace for troubleshooting."; }
+        CheckRow { key: "logging.redact"; label: "Personal details"; text: "Hide account names, addresses, subjects, folders and file paths in logs."; }
+    }
+    Section {
+        title: "Passwords";
+        CheckRow { key: "security.warn_plain_passwords"; label: "At start"; text: "Warn about unencrypted credentials in config.toml"; }
+        if General.plain != "": Row {
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Rectangle {
+                    HorizontalLayout { Label { text: General.plain-text; } }
+                    Tooltip { text: @markdown("\{General.plain}"); }
+                }
+                TipButton {
+                    text: General.move-text;
+                    tip: "Verify each saved credential before removing it from config.toml";
+                    enabled: !General.moved;
+                    clicked => { General.move-passwords(); }
+                }
+            }
+        }
+    }
+}
+
+export component GeneralPage inherits VerticalLayout {
+    vertical-stretch: 1;
+    Tabs { }
+    if Form.tab == "Appearance & Reading": AppearancePage { }
+    if Form.tab == "Writing": WritingPage { }
+    if Form.tab == "Notifications" || Form.tab == "Notifications & Background": NotificationsPage { }
+    if Form.tab == "Calendar": CalendarPage { }
+    if Form.tab == "Privacy & Security": PrivacyPage { }
+    if Form.tab == "Signatures": SignaturesPage { }
+    if Form.tab == "Rules": RulesPage { }
+}

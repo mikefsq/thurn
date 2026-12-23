@@ -27,7 +27,7 @@ def desktop_exec(path):
 def build():
     binaries = {}
     with subprocess.Popen(
-        ['cargo', 'build', '--release', '--locked', '--workspace',
+        ['cargo', 'build', '--release', '--locked', '--bin', 'thurn-slint', '--bin', 'thurn-cli',
          '--message-format=json-render-diagnostics'],
         cwd=ROOT, stdout=subprocess.PIPE, text=True,
     ) as process:
@@ -35,8 +35,9 @@ def build():
             message = json.loads(line)
             if message.get('reason') == 'compiler-artifact' and message.get('executable'):
                 name = message['target']['name']
-                if name in ('thurn', 'thurn-cli'):
-                    binaries[name] = Path(message['executable'])
+                if name in ('thurn-slint', 'thurn-cli'):
+                    # Slint app installs as thurn.
+                    binaries['thurn' if name == 'thurn-slint' else name] = Path(message['executable'])
         if process.wait():
             raise RuntimeError('Build failed; no files installed.')
     if set(binaries) != {'thurn', 'thurn-cli'}:

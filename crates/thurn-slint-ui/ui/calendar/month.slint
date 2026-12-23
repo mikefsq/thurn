@@ -1,0 +1,76 @@
+import { Theme, Label, DimLabel } from "../common/widgets.slint";
+import { Cal, DayInfo, SlotArea, DayDrop, ChipView } from "views.slint";
+
+component MonthCell inherits SlotArea {
+    in property <DayInfo> info;
+    minute: 9 * 60;
+    clip: true;
+    background: root.day == Cal.chosen ? Theme.drop.with-alpha(0.25) : info.weekend ? Theme.ink.with-alpha(0.03) : transparent;
+    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.ink.with-alpha(0.10); }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.ink.with-alpha(0.10); }
+    DayDrop { day: root.day; }
+    TouchArea {
+        pointer-event(event) => { if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { Cal.choose-day(root.day); } }
+        double-clicked => { Cal.new-at(root.day, root.minute); }
+    }
+    VerticalLayout {
+        padding: 2px;
+        spacing: 1px;
+        alignment: start;
+        HorizontalLayout {
+            alignment: end;
+            Rectangle {
+                border-radius: 4px;
+                border-width: root.info.today ? 2px : 0px;
+                border-color: #e5484d;
+                opacity: root.info.other ? 0.4 : 1;
+                accessible-role: button;
+                accessible-label: root.info.label;
+                accessible-action-default => { Cal.open-day(root.day); }
+                TouchArea { clicked => { Cal.open-day(root.day); } }
+                HorizontalLayout {
+                    padding: 1px;
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    Label { text: root.info.label; font-weight: root.info.today ? 700 : 400; overflow: clip; }
+                }
+            }
+        }
+        for chip in root.info.chips: ChipView { chip: chip; }
+        if root.info.more != "": HorizontalLayout {
+            alignment: start;
+            more := TouchArea {
+                accessible-role: button;
+                accessible-label: root.info.more;
+                accessible-action-default => { Cal.open-day(root.day); }
+                clicked => { Cal.open-day(root.day); }
+                HorizontalLayout {
+                    padding-left: 4px;
+                    Label { text: root.info.more; font-size: Theme.small; overflow: clip; color: more.has-hover ? Theme.accent : Theme.foreground; }
+                }
+            }
+        }
+    }
+}
+
+export component Month inherits VerticalLayout {
+    HorizontalLayout {
+        vertical-stretch: 0;
+        for name in Cal.weekdays: HorizontalLayout {
+            padding-right: 8px;
+            width: root.width / 7;
+            DimLabel { text: name; horizontal-alignment: right; }
+        }
+    }
+    grid := Rectangle {
+        vertical-stretch: 1;
+        for info[i] in Cal.days: MonthCell {
+            x: mod(i, 7) * self.width;
+            y: floor(i / 7) * self.height;
+            width: grid.width / 7;
+            height: grid.height / 6;
+            day: i;
+            info: info;
+        }
+    }
+}

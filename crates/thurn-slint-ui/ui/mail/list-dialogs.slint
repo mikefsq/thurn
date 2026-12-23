@@ -1,0 +1,29 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Theme, Frame, AppWindow, ButtonRow, Label } from "../common/widgets.slint";
+
+/// Messages of several accounts: pick whose folders to use.
+export component FolderSourceWindow inherits AppWindow {
+    in property <string> heading;
+    in property <string> detail;
+    in property <[string]> choices;
+    callback chosen(index: int);
+    title: root.heading;
+    width: 440px;
+    preferred-height: min(520px, content.preferred-height);
+    content := VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        Label { text: root.detail; wrap: word-wrap; accessible-role: AccessibleRole.text; }
+        ScrollView {
+            preferred-height: min(360px, buttons.preferred-height);
+            content-height: buttons.preferred-height;
+            buttons := VerticalLayout {
+                width: 100%;
+                spacing: 6px;
+                alignment: start;
+                for choice[i] in root.choices: Button { text: choice; clicked => { root.chosen(i); } }
+            }
+        }
+        ButtonRow { Button { text: "Cancel"; clicked => { Frame.close(); } } }
+    }
+}

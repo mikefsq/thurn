@@ -1,0 +1,89 @@
+import { AppWindow, ButtonRow, Frame, Label, Theme } from "../common/widgets.slint";
+import { Check, Choice, TipButton } from "controls.slint";
+import { Inspector, TaskEditor } from "editor.slint";
+import { PickerPopup } from "picker.slint";
+import { DatePopup } from "window-dates.slint";
+
+/// New task, new project or task from a message.
+export component CaptureWindow inherits AppWindow {
+    in property <string> heading: "New Task";
+    title: root.heading;
+    preferred-width: 500px;
+    preferred-height: 385px;
+    min-width: 380px;
+    min-height: 300px;
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.modifiers.control && event.text == "s") { TaskEditor.save(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            Inspector { vertical-stretch: 1; }
+            HorizontalLayout {
+                padding: 6px;
+                Label { text: TaskEditor.status; font-size: Theme.small; wrap: word-wrap; overflow: clip; accessible-role: text; }
+            }
+        }
+    }
+    PickerPopup { width: 100%; height: 100%; }
+    DatePopup { }
+}
+
+export struct TagList { text: string, writable: bool, on: bool }
+
+/// Rename or delete a tag in chosen lists.
+export component TagChangeWindow inherits AppWindow {
+    in property <string> heading;
+    in property <string> question;
+    in property <string> children-note;
+    in property <string> apply;
+    in property <string> error;
+    in property <[TagList]> lists;
+    callback flipped(index: int, on: bool);
+    callback accepted;
+    title: root.heading;
+    width: 440px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: Theme.gap * 1.5;
+        Label { text: root.question; wrap: word-wrap; overflow: clip; }
+        Label { text: "Includes completed tasks. Tasks and child tags are kept."; wrap: word-wrap; overflow: clip; }
+        for list[i] in root.lists: Check {
+            text: list.text;
+            enabled: list.writable;
+            value: list.on;
+            flipped(on) => { root.flipped(i, on); }
+        }
+        Label { text: root.children-note; wrap: word-wrap; overflow: clip; }
+        // Always takes its line, an open window does not grow.
+        Label { text: root.error; color: Theme.error; wrap: word-wrap; overflow: clip; min-height: Theme.font * 1.5; accessible-role: text; }
+        ButtonRow {
+            TipButton { text: "Cancel"; clicked => { Frame.close(); } }
+            TipButton { text: root.apply; clicked => { root.accepted(); } }
+        }
+    }
+}
+
+/// Destination for a move.
+export component TaskChoiceWindow inherits AppWindow {
+    in property <string> heading;
+    in property <string> caption;
+    in property <[string]> choices;
+    in property <string> tip;
+    in-out property <int> index;
+    callback accepted(index: int);
+    title: root.heading;
+    width: 420px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 12px;
+        if root.caption != "": Label { text: root.caption; wrap: word-wrap; overflow: clip; }
+        Choice { model: root.choices; index: root.index; label: root.heading; picked(i) => { root.index = i; } }
+        ButtonRow {
+            if root.caption != "": TipButton { text: "Cancel"; clicked => { Frame.close(); } }
+            TipButton { text: "Move"; tip: root.tip; clicked => { root.accepted(root.index); } }
+        }
+    }
+}

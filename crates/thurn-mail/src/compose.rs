@@ -1143,7 +1143,7 @@ pub fn redirect(cfg: &Config, msg_account: &str, raw: &[u8], to: Vec<Addr>) -> R
     ))
 }
 
-fn content_type_for(name: &str) -> &'static str {
+pub fn content_type_for(name: &str) -> &'static str {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "pdf" => "application/pdf",

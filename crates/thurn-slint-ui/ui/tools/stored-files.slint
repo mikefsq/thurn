@@ -1,0 +1,210 @@
+import { Button, CheckBox, ComboBox, ListView } from "std-widgets.slint";
+import { AppWindow, Icons, Label, Line, SearchField, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { FileMenu } from "../common/shared-links.slint";
+import { StatusLabel } from "parts.slint";
+
+export struct StoredFile {
+    /// Position in the whole inventory.
+    index: int,
+    checked: bool,
+    name: string,
+    tip: string,
+    size: string,
+    uploaded: string,
+    status: string,
+    expires: string,
+    active: bool,
+    revocable: bool,
+    busy: bool,
+}
+
+component Cell inherits Label { horizontal-stretch: 0; }
+
+component Head inherits Title { horizontal-stretch: 0; }
+
+component BulkMenu inherits Rectangle {
+    in property <bool> enabled;
+    callback run(op: string);
+    HorizontalLayout {
+        Button {
+            text: "Actions";
+            icon: Icons.pan-down;
+            colorize-icon: true;
+            enabled: root.enabled;
+            clicked => { menu.show({ x: 0px, y: self.height }); }
+        }
+    }
+    menu := ContextMenuArea {
+        enabled: false;
+        Menu {
+            MenuItem { title: "Revoke Selected…"; activated => { root.run("revoke-selected"); } }
+            MenuItem { title: "Revoke All Shown…"; activated => { root.run("revoke-shown"); } }
+            MenuItem { title: "Delete Selected…"; activated => { root.run("delete-selected"); } }
+            MenuItem { title: "Delete Expired Shown…"; activated => { root.run("delete-expired"); } }
+            MenuItem { title: "Delete All Shown…"; activated => { root.run("delete-shown"); } }
+        }
+    }
+}
+
+export component StoredFilesWindow inherits AppWindow {
+    in property <string> heading;
+    title: heading;
+    in property <[string]> accounts;
+    in-out property <int> account;
+    in property <string> location;
+    in property <bool> read-only;
+    in property <[StoredFile]> files;
+    in property <string> count;
+    in property <bool> loading;
+    /// The list is usable.
+    in property <bool> ready;
+    /// An upload or a bulk change runs.
+    in property <bool> busy;
+    /// Senders that may use this storage.
+    in property <[string]> senders;
+    in property <string> status;
+    in property <bool> status-error;
+    in-out property <string> query;
+    in-out property <int> filter;
+    out property <int> sender <=> from-index;
+    property <int> from-index;
+    callback switch-account(index: int);
+    callback refresh;
+    callback upload;
+    callback filter-changed;
+    callback run(row: int, op: string);
+    /// Names of the entries in the Actions menu.
+    callback bulk(op: string);
+    callback share;
+    property <length> tools-width: Theme.font * 5;
+    property <length> size-width: Theme.font * 6;
+    property <length> date-width: Theme.font * 10.5;
+    property <length> state-width: Theme.font * 5.5;
+    preferred-width: 960px;
+    preferred-height: 510px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        opacity: root.busy ? 0.5 : 1;
+        HorizontalLayout {
+            spacing: 8px;
+            if root.accounts.length > 1: ComboBox {
+                horizontal-stretch: 0;
+                model: root.accounts;
+                current-index <=> root.account;
+                accessible-label: "Storage account";
+                selected => { root.switch-account(self.current-index); }
+            }
+            Label {
+                text: root.location;
+                horizontal-stretch: 1;
+                Tooltip { text: @markdown("\{root.location}"); }
+            }
+            Button { text: "Refresh"; enabled: !root.loading; clicked => { root.refresh(); } }
+            if !root.read-only: Button {
+                text: "Upload Files…";
+                clicked => { root.upload(); }
+                Tooltip { text: @markdown("Store files privately without creating download links"); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SearchField {
+                horizontal-stretch: 1;
+                enabled: root.ready;
+                placeholder: "Search file names";
+                text <=> root.query;
+                edited => { root.filter-changed(); }
+            }
+            ComboBox {
+                horizontal-stretch: 0;
+                enabled: root.ready;
+                model: ["All files", "Active", "Expired", "Revoked", "Unshared"];
+                current-index <=> root.filter;
+                accessible-label: "Status";
+                selected => { root.filter-changed(); }
+            }
+            Label { text: root.count; }
+        }
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 10px;
+                padding-right: 14px;
+                if !root.read-only: Rectangle { width: 24px; }
+                Title { text: "File name"; horizontal-stretch: 1; }
+                Head { text: "Size"; width: root.size-width; horizontal-alignment: right; }
+                Head { text: "Uploaded"; width: root.date-width; }
+                Head { text: "Status"; width: root.state-width; }
+                Head { text: "Expires"; width: root.date-width; }
+                Rectangle { width: root.tools-width; }
+            }
+            Line { }
+            ListView {
+                vertical-stretch: 1;
+                for file[i] in root.files: HorizontalLayout {
+                    spacing: 10px;
+                    padding-right: 14px;
+                    padding-top: 2px;
+                    padding-bottom: 2px;
+                    if !root.read-only: VerticalLayout {
+                        width: 24px;
+                        alignment: center;
+                        CheckBox { checked <=> file.checked; enabled: root.ready; accessible-label: file.name; }
+                    }
+                    Label {
+                        text: file.name;
+                        horizontal-stretch: 1;
+                        Tooltip { text: @markdown("\{file.tip}"); }
+                    }
+                    Cell { text: file.size; width: root.size-width; horizontal-alignment: right; }
+                    Cell { text: file.uploaded; width: root.date-width; }
+                    Cell { text: file.status; width: root.state-width; }
+                    Cell { text: file.expires; width: root.date-width; }
+                    HorizontalLayout {
+                        width: root.tools-width;
+                        spacing: 4px;
+                        alignment: start;
+                        ToolButton {
+                            icon: Icons.folder-download;
+                            tip: "Download and verify SHA-256…";
+                            enabled: root.ready && !file.busy;
+                            clicked => { root.run(i, "download"); }
+                        }
+                        FileMenu {
+                            enabled: root.ready && !file.busy;
+                            writable: !root.read-only;
+                            active: file.active;
+                            revocable: file.revocable;
+                            run(op) => { root.run(i, op); }
+                        }
+                    }
+                }
+            }
+        }
+        if !root.read-only: HorizontalLayout {
+            spacing: 6px;
+            if root.senders.length == 0: Label {
+                text: "Choose this storage account in a sender’s File Sharing settings to compose mail.";
+            }
+            if root.senders.length > 0: Label { text: "From"; }
+            if root.senders.length > 0: ComboBox {
+                horizontal-stretch: 0;
+                enabled: root.ready;
+                model: root.senders;
+                current-index <=> root.from-index;
+                accessible-label: "From";
+            }
+            if root.senders.length > 0: Button {
+                text: "Share in New Message…";
+                primary: true;
+                enabled: root.ready;
+                clicked => { root.share(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            BulkMenu { enabled: root.ready; run(op) => { root.bulk(op); } }
+        }
+        StatusLabel { text: root.status; error: root.status-error; }
+    }
+}

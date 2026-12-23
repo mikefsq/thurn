@@ -1,0 +1,55 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, DimLabel } from "../common/widgets.slint";
+import { Cal, YearMonth, DayButton } from "views.slint";
+
+component MonthOfYear inherits VerticalLayout {
+    in property <YearMonth> info;
+    in property <int> month;
+    property <length> line: Theme.small * 1.6;
+    property <length> column: root.width / 7;
+    spacing: 2px;
+    alignment: start;
+    HorizontalLayout {
+        alignment: start;
+        DayButton { text: root.info.name; strong: true; ink: #e5484d; clicked => { Cal.open-month(root.month); } }
+    }
+    HorizontalLayout {
+        for name in Cal.weekdays: DimLabel { width: root.column; text: name; font-size: Theme.small; horizontal-alignment: center; }
+    }
+    // Six weeks in every month keep the grid even.
+    Rectangle {
+        height: 6 * root.line;
+        for day in root.info.days: DayButton {
+            x: mod(day.slot, 7) * root.column;
+            y: floor(day.slot / 7) * root.line;
+            width: root.column;
+            height: root.line;
+            size: Theme.small;
+            text: day.day;
+            strong: day.busy;
+            marked: day.busy;
+            today: day.today;
+            chosen: day.chosen;
+            clicked => { Cal.open-date(root.month, day.day); }
+        }
+    }
+}
+
+export component Year inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    content-width: self.visible-width;
+    content-height: grid.preferred-height;
+    grid := VerticalLayout {
+        width: root.visible-width;
+        padding: 8px;
+        spacing: 18px;
+        for row in 3: HorizontalLayout {
+            spacing: 24px;
+            for column in 4: MonthOfYear {
+                width: (root.visible-width - 88px) / 4;
+                month: row * 4 + column;
+                info: Cal.months[row * 4 + column];
+            }
+        }
+    }
+}

@@ -1,0 +1,195 @@
+import { Theme, Label } from "../common/widgets.slint";
+
+export enum View { day, week, month, year }
+
+/// One event as a line of text, in a month cell or the all-day row. `id` is its place in Rust's list.
+export struct Chip {
+    id: int, title: string, time: string, tip: string, colour: color,
+    all-day: bool, can-move: bool, can-add: bool,
+}
+
+/// Head and all-day row of a timeline column, or a cell of the month.
+export struct DayInfo { label: string, today: bool, weekend: bool, other: bool, more: string, chips: [Chip] }
+
+/// Event in the hours grid. Times are minutes since midnight.
+export struct Timed {
+    id: int, day: int, start: int, end: int, lane: int, lanes: int,
+    title: string, time: string, place: string, tip: string, colour: color,
+    can-move: bool, can-add: bool,
+}
+
+/// Where a drag would put an event. `id` is -1 for a new one.
+export struct Shadow { active: bool, id: int, day: int, start: int, end: int, label: string, colour: color }
+
+export struct YearDay { day: int, slot: int, busy: bool, today: bool, chosen: bool }
+export struct YearMonth { name: string, days: [YearDay] }
+export struct Found { date: string, time: string, title: string, place: string, source: string, colour: color }
+
+/// What every view shows and does. Days count from the first one shown.
+export global Cal {
+    in property <View> view: week;
+    in property <bool> searching;
+    in property <[DayInfo]> days;
+    /// Selected day, or -1.
+    in-out property <int> chosen: -1;
+    in property <[string]> weekdays;
+    in property <[Timed]> timed;
+    in property <Shadow> shadow;
+    in property <[string]> hours;
+    in property <int> work-start: 8;
+    in property <int> work-end: 18;
+    in property <int> now-day: -1;
+    in property <int> now-minute;
+    in property <string> now-label;
+    in property <[YearMonth]> months;
+    in property <[Found]> found;
+    in property <bool> can-paste;
+    out property <length> hour: 48px;
+    /// Scroll position of the hours grid. Outlives the view.
+    in-out property <length> scroll;
+
+    callback open(id: int);
+    callback copy(id: int);
+    callback duplicate(id: int);
+    callback choose-day(day: int);
+    callback open-day(day: int);
+    callback open-month(month: int);
+    callback open-date(month: int, day: int);
+    callback open-found(index: int);
+    callback new-at(day: int, minute: int);
+    callback paste-at(day: int, minute: int);
+    /// `id` is -1 on empty time.
+    callback grab(id: int, resize: bool, day: int, minute: int);
+    callback drag-to(day: int, minute: int);
+    callback release();
+    callback cancel();
+    pure callback payload(id: int) -> data-transfer;
+    pure callback takes(data: data-transfer, day: int) -> bool;
+    callback dropped(data: data-transfer, day: int);
+    callback clock();
+}
+
+/// Right-click menu of an event.
+export component EventArea inherits Rectangle {
+    in property <int> event;
+    in property <bool> can-add;
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: "Copy"; activated => { Cal.copy(root.event); } }
+            if root.can-add: MenuItem { title: "Duplicate"; activated => { Cal.duplicate(root.event); } }
+            MenuItem { title: "Open…"; activated => { Cal.open(root.event); } }
+        }
+        @children
+    }
+}
+
+/// Right-click menu of empty time.
+export component SlotArea inherits Rectangle {
+    in property <int> day;
+    in property <int> minute;
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: "New Event"; activated => { Cal.new-at(root.day, root.minute); } }
+            if Cal.can-paste: MenuItem { title: "Paste"; activated => { Cal.paste-at(root.day, root.minute); } }
+        }
+        @children
+    }
+}
+
+/// Takes events dragged from another day.
+export component DayDrop inherits DropArea {
+    in property <int> day;
+    can-drop(event) => { Cal.takes(event.data, root.day) ? DragAction.move : DragAction.none }
+    dropped(event) => { Cal.dropped(event.data, root.day); DragAction.move }
+    Rectangle { background: root.has-drag ? Theme.drop.with-alpha(0.2) : transparent; }
+}
+
+export component ChipView inherits EventArea {
+    in property <Chip> chip;
+    event: chip.id;
+    can-add: chip.can-add;
+    height: Theme.small * 1.5;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: 3px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+    background: touch.has-hover ? Theme.hover : chip.all-day ? Theme.ink.with-alpha(0.08) : transparent;
+    accessible-role: button;
+    accessible-label: chip.title;
+    accessible-description: chip.tip;
+    accessible-action-default => { Cal.open(chip.id); }
+    DragArea {
+        enabled: root.chip.can-move;
+        allow-move: true;
+        data: Cal.payload(root.chip.id);
+        keys := FocusScope {
+            focus-on-click: false;
+            key-pressed(event) => {
+                if (event.text == Key.Return || event.text == " ") { Cal.open(root.chip.id); return accept; }
+                reject
+            }
+            touch := TouchArea { clicked => { Cal.open(root.chip.id); } }
+            HorizontalLayout {
+                padding-left: root.chip.all-day ? 0px : 4px;
+                padding-right: 4px;
+                spacing: 4px;
+                if root.chip.all-day: Rectangle { width: 4px; background: root.chip.colour; }
+                if !root.chip.all-day: VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: Theme.small * 0.6; height: self.width; border-radius: self.width / 2; background: root.chip.colour; }
+                }
+                Label { text: root.chip.title; font-size: Theme.small; horizontal-stretch: 1; min-width: 0px; }
+                if root.chip.time != "": Label { text: root.chip.time; font-size: Theme.small; color: Theme.dim; overflow: clip; horizontal-stretch: 0; }
+            }
+        }
+    }
+    Tooltip { text: @markdown("\{root.chip.tip}"); }
+}
+
+/// Flat text button for a day or month.
+export component DayButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> today;
+    in property <bool> chosen;
+    in property <bool> strong;
+    in property <bool> marked;
+    in property <color> ink: Theme.dark ? #ffffff : #000000;
+    in property <length> size: Theme.font;
+    in property <bool> tab-stop: true;
+    in property <bool> focused: keys.has-focus;
+    callback clicked;
+    border-radius: 4px;
+    border-width: today || focused ? 2px : 0px;
+    border-color: focused ? Theme.accent : #e5484d;
+    background: chosen ? Theme.drop.with-alpha(0.25) : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-description: tip;
+    accessible-action-default => { root.clicked(); }
+    min-height: size * 1.5;
+    vertical-stretch: 0;
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: root.tab-stop;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        name := Label {
+            text: root.text;
+            color: root.ink;
+            font-size: root.size;
+            font-weight: root.today || root.strong ? 700 : 400;
+            horizontal-alignment: center;
+        }
+    }
+    if root.marked: Rectangle { y: root.height - 3px; width: name.preferred-width; height: 1px; background: root.ink; }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}

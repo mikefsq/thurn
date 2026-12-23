@@ -1,0 +1,117 @@
+/// Data of the Address Book window. Rust fills it.
+export struct BookRow { name: string, detail: string }
+
+export enum PersonKind { person, list, collected }
+
+export struct PersonRow { kind: PersonKind, name: string, detail: string, selected: bool }
+
+/// What the right pane shows.
+export enum Page { none, person, list, collected }
+
+/// Names of all books that can take the card. One struct per filled ComboBox.
+export struct Choices { names: [string] }
+
+export struct ListCard { name: string, members: string, input: string }
+
+export global Contacts {
+    in property <[BookRow]> books;
+    in property <int> book;
+    in property <bool> local-book;
+    in property <bool> can-list;
+
+    in-out property <string> query;
+    in property <[PersonRow]> people;
+    /// Row with the keyboard focus.
+    in property <int> cursor;
+    in-out property <length> people-y;
+
+    in property <Page> page;
+    in property <bool> fresh;
+    in property <string> title;
+    in property <bool> title-big;
+    in property <string> about;
+    in property <bool> about-small;
+    in property <string> hint;
+    in property <bool> offer-new;
+    in-out property <length> form-y;
+    in property <[Choices]> destinations;
+    in property <int> destination: -1;
+    in-out property <ListCard> list;
+    in property <string> member-status;
+
+    in property <string> delete-text: "Delete";
+    in property <bool> can-delete;
+    in property <bool> show-write;
+    in property <bool> can-write;
+    in property <string> write-tip;
+    in property <string> status;
+    in property <bool> busy;
+    in property <bool> saving;
+    /// Raised when the focused control may have gone away.
+    in-out property <int> release;
+
+    callback pick-book(index: int);
+    callback search();
+    callback pick(row: int, toggle: bool, extend: bool);
+    /// `select` false only moves the cursor.
+    callback step(row: int, select: bool, extend: bool);
+    callback select-all(on: bool);
+    callback unselect();
+    callback pick-destination(index: int);
+    callback members-changed();
+    callback insert-member();
+
+    callback new-contact();
+    callback new-list();
+    callback import-file();
+    callback export-book();
+    callback delete();
+    callback write();
+    callback sync();
+    callback save();
+    callback revert();
+    callback save-collected();
+    callback new-book();
+    callback rename-book();
+    callback delete-book();
+}
+
+export struct PersonCard {
+    prefix: string, first: string, middle: string, last: string, suffix: string,
+    company: string, department: string, job: string, company-card: bool,
+    nickname: string, maiden: string, phonetic-first: string, phonetic-last: string,
+    birthday: string, note: string,
+}
+
+/// Optional fields on screen.
+export struct Shown {
+    photo: bool, prefix: bool, middle: bool, suffix: bool, department: bool, job: bool,
+    names: bool, birthday: bool, note: bool,
+}
+
+/// One labelled value. Post office box and extension have no field but must survive.
+export struct ValueRow {
+    label: int, labels: [string], custom: bool, own: string, value: string,
+    city: string, region: string, code: string, country: string, pobox: string, ext: string,
+}
+
+export struct Section { kind: string, title: string, hint: string, rows: [ValueRow] }
+
+/// Entry of the Add Field menu.
+export struct Offer { name: string, title: string }
+
+export global Form {
+    in-out property <PersonCard> card;
+    in-out property <Shown> shown;
+    in-out property <bool> names-open;
+    in property <image> photo;
+    in property <[Section]> sections;
+    in property <[Offer]> offers;
+    /// Field that takes the focus: now when it exists, else once it appears.
+    in property <string> focus;
+    in property <int> focus-rev;
+    callback add(name: string);
+    callback remove(section: int, row: int);
+    callback choose-photo();
+    callback remove-photo();
+}

@@ -3,22 +3,13 @@ use crate::compose::Compose;
 mod selection;
 use selection::{Picker, share_controls, upload_button};
 use std::cell::RefCell;
+use thurn_app::stored_files::{Op, change, change_all, count_text, matches_filter, state_name};
 use thurn_mail::send::block_on;
 
 #[derive(Clone)]
 pub(super) enum Source {
     Mail(Link),
     Bucket(String, Object),
-}
-#[derive(Clone, Copy, PartialEq)]
-enum Op {
-    Check,
-    Copy,
-    Hash,
-    Renew,
-    Revoke,
-    Delete,
-    Download,
 }
 #[derive(Clone)]
 struct Panel {
@@ -162,22 +153,7 @@ impl Panel {
         self.say("Contacting storage…", false);
         let paths = g.paths.clone();
         let value = work(move || {
-            block_on(async move {
-                let storage = Storage::connect(&paths, &id)?;
-                match op {
-                    Op::Copy => Ok(Some(storage.copy_link(&obj).await?)),
-                    Op::Renew => Ok(Some(storage.renew(&obj, days.unwrap()).await?)),
-                    Op::Revoke => {
-                        storage.rotate(&obj, None).await?;
-                        Ok(None)
-                    }
-                    Op::Delete => {
-                        storage.delete(&obj).await?;
-                        Ok(None)
-                    }
-                    _ => unreachable!(),
-                }
-            })
+            change(&paths, &id, &obj, op, days.unwrap_or_default())
         })
         .await?;
         if let Some(url) = value {
@@ -308,17 +284,6 @@ async fn confirm(parent: &gtk::Window, op: Op, name: &str) -> bool {
 }
 
 type Rows = Rc<RefCell<Vec<(gtk::CheckButton, Object)>>>;
-fn matches_filter(name: &str, state: State, query: &str, filter: u32) -> bool {
-    (query.is_empty() || name.to_lowercase().contains(query))
-        && match filter {
-            1 => state == State::Active,
-            2 => state == State::Expired,
-            3 => state == State::Revoked,
-            4 => state == State::Private,
-            _ => true,
-        }
-}
-
 fn filter_rows(rows: &Rows, query: &str, filter: u32, count: &gtk::Label) {
     let query = query.trim().to_lowercase();
     let mut shown = 0;
@@ -334,12 +299,7 @@ fn filter_rows(rows: &Rows, query: &str, filter: u32, count: &gtk::Label) {
         }
     }
     let total = rows.borrow().len();
-    count.set_text(&match (shown, total) {
-        (_, 0) => "No stored files".to_string(),
-        (1, 1) => "1 file".to_string(),
-        (n, total) if n == total => format!("{total} files"),
-        _ => format!("{shown} of {total} files"),
-    });
+    count.set_text(&count_text(shown, total));
 }
 
 struct Table {
@@ -422,12 +382,7 @@ impl Table {
             self.label(
                 &row,
                 3,
-                match obj.state() {
-                    State::Private => "Unshared",
-                    State::Revoked => "Revoked",
-                    State::Expired => "Expired",
-                    State::Active => "Active",
-                },
+                state_name(obj.state()),
             );
             self.label(&row, 4, &obj.expiry_date());
             if !self.picking {
@@ -668,20 +623,7 @@ fn open(gui: &Rc<Gui>, parent: &gtk::Window, id: &str, picker: Option<Picker>) {
                     w.set_deletable(false);
                     p.say("Updating storage…", false);
                     let r = work(move || {
-                        block_on(async move {
-                            let storage = Storage::connect(&paths, &id)?;
-                            for (i, obj) in targets.iter().enumerate() {
-                                let result = if op == Op::Delete {
-                                    storage.delete(obj).await
-                                } else {
-                                    storage.rotate(obj, None).await.map(|_| ())
-                                };
-                                result.map_err(|e| {
-                                    anyhow::anyhow!("Stopped after {i} of {total} files. {e:#}")
-                                })?;
-                            }
-                            Ok(())
-                        })
+                        change_all(&paths, &id, &targets, op)
                     })
                     .await;
                     w.set_sensitive(true);
@@ -743,26 +685,4 @@ fn open(gui: &Rc<Gui>, parent: &gtk::Window, id: &str, picker: Option<Picker>) {
     });
     window.present();
     refresh.emit_clicked();
-}
-
-#[test]
-fn inventory_filters_intersect() {
-    for (i, state) in [
-        State::Active,
-        State::Expired,
-        State::Revoked,
-        State::Private,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert!(matches_filter("Résumé.PDF", state, "", 0));
-        for filter in 1..=4 {
-            assert_eq!(
-                matches_filter("Résumé.PDF", state, "résumé", filter),
-                filter as usize == i + 1
-            );
-            assert!(!matches_filter("Résumé.PDF", state, "jpg", filter));
-        }
-    }
 }

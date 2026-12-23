@@ -1,23 +1,25 @@
 #!/bin/sh
-# Called by test-gui.sh --performance on a private desktop and bus.
+# Speed and memory of the Slint app on Linux. No desktop needed, frames go to memory.
+#   scripts/test-performance.sh          large mailbox, reader and windows
+#   scripts/test-performance.sh --soak   open and close windows THURN_SOAK_CYCLES times (100)
 set -eu
-: "${XDG_RUNTIME_DIR:?}" "${DBUS_SESSION_BUS_ADDRESS:?}"
-export GTK_A11Y=none THURN_KEYRING=0 DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+cd "$(dirname "$0")/.."
+export THURN_KEYRING=0
 target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-export THURN_TEST_BLITZ_BIN="$target/release/thurn"
-tests="large_mailbox reader_and_windows"
-if [ "${1:-}" = --soak ]; then tests=reader_and_windows; fi
-set --
-if [ -f .cargo/oauth.local.toml ]; then
-    set -- --config .cargo/oauth.local.toml
-fi
-cargo "$@" build --locked --release -p thurn-gtk
+export THURN_TEST_BLITZ_BIN="$target/release/thurn-slint"
+tests="mail::list::performance::large_mailbox mail::reader::performance::reader_and_windows"
+case "${1:-}" in
+    "") ;;
+    --soak) tests=mail::reader::performance::reader_and_windows
+        export THURN_SOAK_CYCLES="${THURN_SOAK_CYCLES:-100}" ;;
+    *) exit 2 ;;
+esac
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+cargo build --locked --release --bin thurn-slint
 for test in $tests; do
-    THURN_HOME=$(mktemp -d "$XDG_RUNTIME_DIR/perf.XXXXXXXX")
-    export THURN_HOME
-    log="$THURN_HOME.test"
-    cargo "$@" test --locked --release -p thurn-gtk --bin thurn "live::performance::$test" \
-        -- --exact --ignored --nocapture >"$log" || { cat "$log"; exit 1; }
+    cargo test --locked --release --workspace --features thurn-app/test-support --bin thurn-slint "$test" \
+        -- --exact --ignored --nocapture >"$log" 2>&1 || { cat "$log"; exit 1; }
     cat "$log"
     grep -q 'test result: ok. 1 passed' "$log"
 done

@@ -18,8 +18,7 @@ env:
   # Keep native requirements aligned with packaging/debian/build-deps.txt, the Gentoo ebuild,
   # scripts/check-deps.sh and windows.yml.
   BREW_FORMULAE: >-
-    pkgconf gtk4 libical librsvg gpgme libgpg-error gnupg
-    adwaita-icon-theme gsettings-desktop-schemas shared-mime-info llvm
+    pkgconf libical librsvg gpgme libgpg-error gnupg llvm
 
 concurrency:
   group: packages-macos-${{ github.sha }}
@@ -144,9 +143,9 @@ jobs:
           python3 scripts/install-local.py --prefix "$RUNNER_TEMP/thurn"
           packaging/macos/dmg.sh build "$RUNNER_TEMP/thurn" Thurn-macos-arm64.dmg
 
-      - name: Test Blitz, GTK, Dock actions and background lifetime
+      - name: Test the HTML worker
         timeout-minutes: 15
-        run: make test TESTS=blitz,gtk
+        run: make test TESTS=blitz
 
       - name: Test the DMG without Homebrew and verify sandboxed HTML rendering
         timeout-minutes: 5

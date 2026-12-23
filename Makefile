@@ -1,15 +1,16 @@
 .DEFAULT_GOAL := build
 .PHONY: build help release clean docs clippy outdated update security sbom test e2e app dmg notarize
 
-build: ## Build the workspace with the incremental dev profile (default)
-	cargo build --locked --workspace --features thurn-app/test-support
+# --bin without -p keeps the workspace feature set, so tests share the build.
+build: ## Build the Slint app and CLI with the incremental dev profile (default)
+	cargo build --locked --features thurn-app/test-support --bin thurn-slint --bin thurn-cli
 
 help: ## List targets and test groups
 	@awk -F ': ## ' '/^[a-z]+: ## / { printf "  %-12s %s\n", $$1, $$2 }' Makefile
 	@bash scripts/make-tests.sh help
 
-release: ## Build optimized release binaries
-	cargo build --locked --workspace --release
+release: ## Build optimized Slint app and CLI
+	cargo build --locked --release --bin thurn-slint --bin thurn-cli
 
 clean: ## Remove Cargo build artifacts
 	cargo clean
@@ -44,11 +45,11 @@ define require_cargo_tools
 	fi
 endef
 
-security: ## Run RustSec, dependency policy and GTK polling checks
+security: ## Run RustSec, dependency policy and job polling checks
 	$(call require_cargo_tools,cargo-audit cargo-deny)
 	cargo audit --file Cargo.lock
 	cargo deny --locked check advisories bans sources
-	@find crates/thurn-gtk/src crates/thurn-app/src -name '*.rs' -exec awk '/\.try_recv\(/ && !/self\.rx\.try_recv|\/\/ test-only receiver/ && FILENAME !~ /\/jobs\.rs$$/ \
+	@find crates/thurn-app/src -name '*.rs' -exec awk '/\.try_recv\(/ && !/self\.rx\.try_recv|\/\/ test-only receiver/ && FILENAME !~ /\/jobs\.rs$$/ \
 		{ print FILENAME ":" FNR ":" $$0; failed=1 } END { exit failed }' {} +
 
 sbom: ## Generate and verify host dependency inventories in target/sbom
@@ -77,7 +78,7 @@ app dmg notarize: require-macos
 require-macos:
 	@test "$$(uname -s)" = Darwin || { echo "This target requires macOS" >&2; exit 1; }
 
-app: ## Build a locally signed macOS app in target/Thurn.app
+app: ## Build a locally signed Slint app in target/Thurn.app
 	python3 scripts/install-local.py --app-only target
 
 dmg: ## Build target/Thurn-local.dmg with Developer ID signing when configured

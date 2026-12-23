@@ -1,0 +1,209 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
+import { DimLabel, Icons, Label, Theme, ToolButton } from "../common/widgets.slint";
+import { Page, Row } from "form.slint";
+import { ListKeys, PickRow, SelectText, TipButton, WrapCheck } from "widgets.slint";
+
+export struct RuleRow { name: string, on: bool, summary: string, tagged: bool, color: color }
+
+export struct RuleDraft {
+    name: string,
+    on: bool,
+    /// 0 is every account.
+    account: int,
+    when: string,
+    mark-read: bool,
+    flag: bool,
+    tag: string,
+    move-to: string,
+    trash: bool,
+    stop: bool,
+}
+
+export global Rules {
+    in property <[RuleRow]> rows;
+    in property <int> at: -1;
+    in property <[string]> accounts;
+    in property <string> tags;
+    /// A saved rule or a new one is in the editor.
+    in property <bool> editing;
+    in-out property <RuleDraft> draft;
+    /// Result of the last test.
+    in property <string> note;
+    /// Goes up to put the cursor into the name.
+    in property <int> name-rev;
+    callback select(index: int);
+    callback create;
+    callback delete;
+    callback shift(by: int);
+    callback examples;
+    callback duplicate;
+    callback run;
+    callback test;
+    callback save;
+    /// Account and search drop the last test result.
+    callback edited(scope: bool);
+}
+
+export component RulesPage inherits Page {
+    property <bool> on: Rules.editing;
+    property <bool> picked: Rules.at >= 0;
+    property <int> name-rev: Rules.name-rev;
+    changed name-rev => { name.focus(); name.select-all(); }
+    init => { if (name-rev > 0 && Rules.editing && Rules.at < 0) { name.focus(); name.select-all(); } }
+    VerticalLayout {
+        spacing: 10px;
+        alignment: start;
+        Rectangle {
+            height: min(180px, max(110px, Rules.rows.length * Theme.font * 2.3 + 8px));
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.radius;
+            keys := ListKeys {
+                at: Rules.at;
+                count: Rules.rows.length;
+                select(i) => { Rules.select(i); }
+                ListView {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    for row[i] in Rules.rows: PickRow {
+                        property <brush> ink: i == Rules.at ? Theme.on-selected : Theme.foreground;
+                        height: Theme.font * 2.3;
+                        selected: i == Rules.at;
+                        name: (row.on ? "On" : "Off") + ". " + row.name + ". " + row.summary;
+                        tip: row.name + " · " + row.summary;
+                        clicked => { keys.focus(); Rules.select(i); }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 12px;
+                            Label { text: row.on ? "On" : "Off"; color: ink; width: Theme.font * 2; }
+                            if row.tagged: VerticalLayout {
+                                alignment: center;
+                                Rectangle { width: 10px; height: 10px; border-radius: 5px; background: row.color; }
+                            }
+                            Label {
+                                text: row.name;
+                                color: ink;
+                                opacity: row.on ? 1 : 0.7;
+                                max-width: Theme.font * 13;
+                            }
+                            Label { text: row.summary; color: ink; opacity: 0.75; horizontal-stretch: 1; min-width: 0px; }
+                        }
+                    }
+                }
+            }
+        }
+        FlexboxLayout {
+            spacing: 4px;
+            cross-axis-alignment: center;
+            Button { text: "New Rule"; clicked => { Rules.create(); } }
+            ToolButton { icon: Icons.list-remove; tip: "Delete the selected rule"; enabled: root.picked; clicked => { Rules.delete(); } }
+            ToolButton { icon: Icons.go-up; tip: "Earlier (rules run in order)"; enabled: root.picked; clicked => { Rules.shift(-1); } }
+            ToolButton { icon: Icons.go-down; tip: "Later"; enabled: root.picked; clicked => { Rules.shift(1); } }
+            TipButton {
+                text: "Add Examples";
+                tip: "Add missing example rules, all turned off. Existing rules stay unchanged.";
+                clicked => { Rules.examples(); }
+            }
+            Button { text: "Duplicate"; enabled: root.picked; clicked => { Rules.duplicate(); } }
+            TipButton {
+                text: "Run on Existing Mail…";
+                tip: "Review matching inbox messages before applying this rule";
+                enabled: root.picked;
+                clicked => { Rules.run(); }
+            }
+        }
+        DimLabel {
+            text: "Rules run from top to bottom. Moving a message or stopping processing skips later rules. Examples start turned off.";
+            wrap: word-wrap;
+            overflow: clip;
+        }
+        Row {
+            label: "Name";
+            HorizontalLayout {
+                spacing: 10px;
+                name := LineEdit {
+                    enabled: root.on;
+                    text <=> Rules.draft.name;
+                    placeholder-text: "Name";
+                    accessible-label: "Name";
+                    edited => { Rules.edited(false); }
+                }
+                CheckBox { text: "On"; enabled: root.on; checked <=> Rules.draft.on; toggled => { Rules.edited(false); } }
+            }
+        }
+        Row {
+            label: "New mail in";
+            ComboBox {
+                enabled: root.on;
+                model: Rules.accounts;
+                current-index <=> Rules.draft.account;
+                accessible-label: "New mail in";
+                selected => { Rules.edited(true); }
+            }
+        }
+        Row {
+            label: "Matching";
+            HorizontalLayout {
+                spacing: 10px;
+                LineEdit {
+                    enabled: root.on;
+                    text <=> Rules.draft.when;
+                    placeholder-text: "from:github.com subject:\"[thurn]\"   (the search language)";
+                    accessible-label: "Matching";
+                    edited => { Rules.edited(true); }
+                }
+                TipButton { text: "Test"; tip: "Count matching inbox messages"; enabled: root.on; clicked => { Rules.test(); } }
+            }
+            if Rules.note != "": SelectText { text: Rules.note; }
+        }
+        Row {
+            label: "Then";
+            inset: 1px;
+            HorizontalLayout {
+                spacing: 16px;
+                alignment: start;
+                CheckBox { text: "Mark read"; enabled: root.on; checked <=> Rules.draft.mark-read; toggled => { Rules.edited(false); } }
+                CheckBox { text: "Flag"; enabled: root.on; checked <=> Rules.draft.flag; toggled => { Rules.edited(false); } }
+            }
+        }
+        Row {
+            label: "Tag";
+            LineEdit {
+                enabled: root.on;
+                text <=> Rules.draft.tag;
+                placeholder-text: Rules.tags;
+                accessible-label: "Tag";
+                edited => { Rules.edited(false); }
+            }
+        }
+        Row {
+            label: "Move to";
+            HorizontalLayout {
+                spacing: 10px;
+                LineEdit {
+                    enabled: root.on && !Rules.draft.trash;
+                    text <=> Rules.draft.move-to;
+                    placeholder-text: "folder (its name, or last part)";
+                    accessible-label: "Move to";
+                    edited => { Rules.edited(false); }
+                }
+                CheckBox { text: "Move to Trash"; enabled: root.on; checked <=> Rules.draft.trash; toggled => { Rules.edited(false); } }
+            }
+        }
+        Row {
+            WrapCheck {
+                text: "Stop processing further rules for this message";
+                enabled: root.on;
+                checked <=> Rules.draft.stop;
+                toggled => { Rules.edited(false); }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            Button { text: "Save Rule"; primary: true; enabled: root.on; clicked => { Rules.save(); } }
+        }
+    }
+}

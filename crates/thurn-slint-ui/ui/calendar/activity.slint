@@ -1,0 +1,134 @@
+import { Button, ListView, ScrollView } from "std-widgets.slint";
+import { AppWindow, DimLabel, Label, Splitter, Theme, Title } from "../common/widgets.slint";
+import { DimNote, Note, SelectableNote } from "editor-fields.slint";
+
+export struct ActivityRow { header: bool, arrow: string, title: string, note: string, warn: bool }
+
+export enum PartKind { title, line, heading, text, dim, warning }
+
+/// One line of the details pane.
+export struct Part { kind: PartKind, caption: string, text: string }
+
+export component CalendarActivityWindow inherits AppWindow {
+    in property <[ActivityRow]> rows;
+    in-out property <int> current: -1;
+    in property <[Part]> parts;
+    in property <[string]> buttons;
+    in property <int> primary: -1;
+    callback refresh;
+    callback selected(index: int);
+    callback act(index: int);
+    title: "Calendar Activity — thurn";
+    preferred-width: 980px;
+    preferred-height: 620px;
+
+    function pick(index: int) {
+        if (index >= 0 && index < rows.length && !rows[index].header && index != current) {
+            current = index;
+            root.selected(index);
+        }
+    }
+    public function show-current() { entries.ensure-row-visible(root.current, ScrollBehavior.instant); }
+    function step(by: int) {
+        // Headers are never adjacent to each other twice in a row.
+        let next = root.current + by;
+        root.pick(next >= 0 && next < rows.length && rows[next].header ? (next + by >= 0 && next + by < rows.length && rows[next + by].header ? next + 2 * by : next + by) : next);
+        root.show-current();
+    }
+
+    VerticalLayout {
+        padding-top: 6px;
+        spacing: 6px;
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            alignment: end;
+            vertical-stretch: 0;
+            Button { text: "Refresh"; clicked => { root.refresh(); } }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            FocusScope {
+                width: split.position;
+                accessible-role: list;
+                accessible-label: "Calendar activity";
+                key-pressed(event) => {
+                    if (event.text == Key.UpArrow) { root.step(-1); return accept; }
+                    if (event.text == Key.DownArrow) { root.step(1); return accept; }
+                    reject
+                }
+                entries := ListView {
+                    for row[i] in root.rows: Rectangle {
+                        property <bool> chosen: i == root.current;
+                        property <brush> ink: chosen ? Theme.on-selected : Theme.foreground;
+                        background: chosen ? Theme.selected : touch.has-hover && !row.header ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: row.title;
+                        accessible-description: row.note;
+                        accessible-item-index: i;
+                        accessible-item-selectable: !row.header;
+                        accessible-item-selected: chosen;
+                        accessible-action-default => { root.pick(i); }
+                        touch := TouchArea { enabled: !row.header; clicked => { root.pick(i); } }
+                        if row.header: HorizontalLayout {
+                            padding: 8px;
+                            padding-bottom: 4px;
+                            Title { text: row.title; wrap: word-wrap; overflow: clip; }
+                        }
+                        if !row.header: HorizontalLayout {
+                            padding: 5px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 8px;
+                            Label { text: row.arrow; color: row.warn ? Theme.error : ink; vertical-alignment: top; }
+                            VerticalLayout {
+                                spacing: 1px;
+                                horizontal-stretch: 1;
+                                Title { text: row.title; color: ink; }
+                                DimLabel { text: row.note; font-size: Theme.small; color: chosen ? Theme.on-selected : Theme.dim; }
+                            }
+                        }
+                    }
+                }
+            }
+            split := Splitter { position: 400px; low: 380px; high: 700px; }
+            pane := ScrollView {
+                horizontal-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: body.preferred-height;
+                body := VerticalLayout {
+                    width: pane.visible-width;
+                    padding: 14px;
+                    padding-top: 10px;
+                    spacing: 8px;
+                    alignment: start;
+                    for part in root.parts: VerticalLayout {
+                        if part.kind == PartKind.title: Title { text: part.text; wrap: word-wrap; overflow: clip; font-size: Theme.large; }
+                        if part.kind == PartKind.heading: VerticalLayout { padding-top: 10px; Title { text: part.text; } }
+                        if part.kind == PartKind.text: SelectableNote { text: part.text; }
+                        if part.kind == PartKind.dim: VerticalLayout { padding-top: 6px; DimNote { text: part.text; } }
+                        if part.kind == PartKind.warning: Rectangle {
+                            background: Theme.warn-fill;
+                            HorizontalLayout { padding: 5px; padding-left: 10px; padding-right: 10px; Note { text: "! " + part.text; } }
+                        }
+                        if part.kind == PartKind.line: HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: start;
+                                DimLabel { text: part.caption; width: Theme.font * 7; horizontal-alignment: right; }
+                            }
+                            SelectableNote { text: part.text; horizontal-stretch: 1; }
+                        }
+                    }
+                    if root.buttons.length > 0: HorizontalLayout {
+                        padding-top: 8px;
+                        spacing: Theme.gap;
+                        alignment: start;
+                        for text[i] in root.buttons: Button { text: text; primary: i == root.primary; clicked => { root.act(i); } }
+                    }
+                }
+            }
+        }
+    }
+}

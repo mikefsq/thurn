@@ -1,82 +1,14 @@
 //! Worker-side preparation for the main preview and standalone message windows.
 //! Only data and immutable GDK textures cross the GTK boundary. Each pane owns one cancellable job.
-use crate::{Config, Gui, Pane, Paths, Row, Store, msgwin};
+use crate::{Gui, Pane, Row, msgwin};
 use gtk::{gio, glib, prelude::{ObjectExt, WidgetExt}};
-use mail_parser::{MessageParser, MimeHeaders};
-use std::{
-    cell::{Cell, RefCell},
-    rc::Weak,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
-};
+use std::{rc::Weak, sync::atomic::Ordering, time::Duration};
+use thurn_app::reader::{self, Page, Request};
+pub(crate) use thurn_app::reader::{Job, ScanBanner, conversation};
 use thurn_mail::{checks, compose, crypto};
 use thurn_pim::invite;
-use thurn_store::{attachments::{Attachment, PreviewMime}, store};
 use thurn_render::{Choice, Shown};
-
-#[derive(Default)]
-pub(crate) struct Job {
-    current: RefCell<Option<Arc<AtomicBool>>>,
-    last_selection: Cell<Option<Instant>>,
-}
-
-impl Job {
-    pub fn cancel(&self) {
-        if let Some(flag) = self.current.take() {
-            flag.store(true, Ordering::Release);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn current(&self) -> Arc<AtomicBool> {
-        self.current.borrow().as_ref().unwrap().clone()
-    }
-
-    pub(crate) fn start(&self) -> Arc<AtomicBool> {
-        self.cancel();
-        let flag = Arc::new(AtomicBool::new(false));
-        self.current.replace(Some(flag.clone()));
-        flag
-    }
-
-    /// Keep single selections responsive. During a run of selection changes,
-    /// wait for a pause longer than the key repeat interval before reading mail.
-    pub(crate) fn selection_delay(&self, now: Instant) -> Duration {
-        const QUIET: Duration = Duration::from_millis(135);
-        match self.last_selection.replace(Some(now)) {
-            Some(last) if now.duration_since(last) < QUIET => QUIET,
-            _ => Duration::from_millis(35),
-        }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-struct Request {
-    paths: Paths,
-    cfg: Arc<Config>,
-    history: Arc<checks::History>,
-    file: Option<Arc<Vec<u8>>>,
-    row: Row,
-    account: String,
-    choice: Choice,
-    #[cfg(feature = "blitz")]
-    original: bool,
-    cancelled: Arc<AtomicBool>,
-}
-
-pub(super) enum ScanBanner {
-    Pending,
-    Unavailable,
-    Blocked(String),
-}
+use thurn_store::attachments::Attachment;
 
 #[cfg(feature = "blitz")]
 #[derive(Default)]
@@ -89,7 +21,6 @@ pub(super) enum HtmlPage {
 pub(super) struct Ready {
     pub report: crypto::Report,
     pub checks: anyhow::Result<checks::Report>,
-    /// Logo of a sender the account's server checked (BIMI).
     pub logo: Option<gtk::gdk::Texture>,
     pub missing_dmarc: bool,
     pub special: Option<String>,
@@ -111,239 +42,22 @@ pub(super) struct Ready {
     pub scan: Option<ScanBanner>,
 }
 
-impl Request {
-    fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.cancelled.load(Ordering::Acquire), "preview cancelled");
-        Ok(())
-    }
-
-    fn prepare(&self) -> anyhow::Result<Option<Ready>> {
-        let timer = crate::profile::Timer::start();
-        let result = self.prepare_message();
-        let stage = match &result {
-            Ok(Some(_)) => "preview_ready",
-            Ok(None) => "preview_missing",
-            Err(_) if self.cancelled.load(Ordering::Acquire) => "preview_cancelled",
-            Err(_) => "preview_failed",
-        };
-        timer.record(stage, 1);
-        result
-    }
-
-    fn prepare_message(&self) -> anyhow::Result<Option<Ready>> {
-        self.check()?;
-        let mut store = Store::open_browser(&self.paths)?;
-        store.cancel_reads_when(self.cancelled.clone())?;
-        let data;
-        let (raw, digest) = match &self.file {
-            Some(file) => (file.as_slice(), None),
-            None => {
-                let Some((body, hash)) = store.load_preview_body(self.row.id, &self.cancelled)? else {
-                    return Ok(None);
-                };
-                data = body;
-                (data.as_slice(), Some(hash))
-            }
-        };
-        self.check()?;
-        let opened = crypto::open_quiet(raw);
-        let report = opened.report;
-        let sealed = report.decrypt_error.is_some() || report.locked;
-        self.check()?;
-        let shown = opened.display.as_deref().unwrap_or(raw);
-        let hash = digest.filter(|_| opened.display.is_none()).unwrap_or_else(|| store::digest(shown));
-        // An inline image is still an attachment. Don't pass it to either
-        // Blitz or GTK's image decoder until this exact message is cleared.
-        let verdict = if sealed || self.cfg.filters.virus == thurn_app::config::ClamMode::Off {
-            Some(None)
-        } else {
-            store.malware_scan(&hash)?
-        };
-        let allow_images = !sealed && verdict == Some(None);
-        let mime = if allow_images {
-            PreviewMime::new(shown)
-        } else {
-            PreviewMime::for_index(if sealed { &[] } else { shown })
-        };
-        self.check()?;
-        let parser = MessageParser::default();
-        let msg = if sealed {
-            parser.parse_headers(shown)
-        } else {
-            parser.parse(mime.raw())
-        };
-        self.check()?;
-        let checks = if self.file.is_some() {
-            Ok(checks::Report::default())
-        } else {
-            let evaluate = || {
-                // Always check the outer message, even for decrypted previews.
-                if opened.display.is_none() && !sealed {
-                    checks::evaluate_parsed(&store, &self.cfg, &self.history, self.row.id, msg.as_ref())
-                } else {
-                    checks::evaluate(&store, &self.cfg, &self.history, self.row.id, raw)
-                }
-            };
-            checks::cached(&store, &self.cfg, self.row.id, evaluate)
-                .and_then(|cached| cached.map_or_else(evaluate, Ok))
-        };
-        self.check()?;
-        // Use the delivery headers even when the displayed body was decrypted or
-        // the checks came from a cached report created by an older version.
-        let missing_dmarc = checks.as_ref().map_or(true, |r| r.needs_dmarc_notice())
-            && !self.cfg.account(&self.account).is_ok_and(|account| {
-                let internal = |m: &mail_parser::Message| checks::internal_delivery(&store, self.row.id, account, m);
-                if opened.display.is_some() {
-                    parser.parse_headers(raw).as_ref().is_some_and(internal)
-                } else {
-                    msg.as_ref().is_some_and(internal)
-                }
-            });
-        // Fastmail checked the logo against the brand's certificate on arrival.
-        // Use the delivery headers, not those of a decrypted inner message.
-        let logo = self.file.is_none().then(|| self.cfg.account(&self.account).ok()).flatten().and_then(|account| {
-            let outer = opened.display.is_some().then(|| parser.parse_headers(raw)).flatten();
-            outer.as_ref().or(msg.as_ref()).and_then(|m| checks::brand_logo(m, &checks::trust_for(account)))
-        }).and_then(|svg| crate::brand::render(&svg));
-        let special = store.folder_special(self.row.folder_id)?;
-        let schedule = if special.as_deref() == Some("drafts") {
-            store.row(self.row.id)?.and_then(|r| r.draft_schedule)
-        } else {
-            None
-        };
-        let (name, email) = msg
-            .as_ref()
-            .and_then(|m| m.from())
-            .and_then(|a| a.first())
-            .map(|a| {
-                (
-                    thurn_base::visible_text(a.name().or(a.address()).unwrap_or("")).into_owned(),
-                    thurn_base::visible_text(a.address().unwrap_or("")).into_owned(),
-                )
-            })
-            .unwrap_or_else(|| (self.row.sender.clone(), String::new()));
-        use thurn_render::address_list as address;
-        let mut to = address(msg.as_ref().and_then(|m| m.to()));
-        let cc = address(msg.as_ref().and_then(|m| m.cc()));
-        if !cc.is_empty() {
-            to.push_str(&format!("   Cc {cc}"));
-        }
-        let to = thurn_base::visible_text(&to).into_owned();
-        let subject = thurn_base::visible_text(msg
-            .as_ref()
-            .and_then(|m| m.subject())
-            .unwrap_or(&self.row.subject))
-            .into_owned();
-        let visible = msg.as_ref().filter(|_| !sealed);
-        self.check()?;
-        let invite = visible.and_then(|m| {
-            let mut invite = invite::parsed_calendar_part(m, &self.account, true)?;
-            if self.file.is_none() && let invite::InvitationPreview::Complete(inv) = &mut invite {
-                inv.check_message(&self.cfg, &store, self.row.id);
-            }
-            let end = m.parts.first()?.raw_body_offset() as usize;
-            Some((invite, mime.raw().get(..end)?.to_vec()))
-        });
-        let list = visible.and_then(|_| compose::list_info(mime.raw()));
-        let bodies = visible.map(thurn_render::parsed_bodies);
-        let shared = bodies.as_ref().and_then(|b| b.text.as_deref())
-            .map(|t| thurn_mail::sharing::links(t, &self.paths, self.file.is_none() && special.as_deref()==Some("sent"))).unwrap_or_default();
-        let bodies = bodies.map(|b| b.for_display());
-        let has_html = bodies.as_ref().is_some_and(|b| b.html.is_some());
-        let body = if sealed {
-            Shown {
-                rendered: thurn_render::text_to_rendered("(encrypted)"),
-                ..Default::default()
-            }
-        } else {
-            bodies.as_ref().map(|b| {
-                if cfg!(feature = "blitz") {
-                    // Never parse HTML here. Keep the sender's plain part available
-                    // even if the sandbox cannot start or the worker times out.
-                    return Shown {
-                        html: has_html && self.choice == Choice::Html,
-                        both: has_html && b.text.as_ref().is_some_and(|t| !t.is_empty()),
-                        rendered: thurn_render::text_to_rendered(b.text.as_deref().unwrap_or("No plain text part is available.")),
-                        auto_reason: None,
-                    };
-                }
-                if self.choice != Choice::Html || !has_html {
-                    return Shown {
-                        rendered: thurn_render::quotable_body(b),
-                        both: has_html && b.text.is_some(),
-                        ..Default::default()
-                    };
-                }
-                thurn_render::render_bodies(b, 110, self.choice)
-            }).unwrap_or_default()
-        };
-        self.check()?;
-        #[cfg(feature = "blitz")]
-        let page = visible.zip(bodies).and_then(|(message, bodies)| {
-            if !body.html {
-                return Some(HtmlPage::Blitz(crate::blitz::Input::text(bodies)));
-            }
-            let html = bodies.html?;
-            let inline = if self.original && allow_images { thurn_render::parsed_inline_parts(message) } else { Vec::new() };
-            Some(HtmlPage::Blitz(crate::blitz::Input::html(html, self.original, inline)))
-        });
-        self.check()?;
-        let items = visible.map(|m| mime.attachments(m)).unwrap_or_default();
-        // The HTML viewer handles the approved inline parts in its own page.
-        // Never decode a second set for the hidden text pane.
-        #[cfg(feature = "blitz")]
-        let text_pane = page.is_none();
+impl From<reader::Ready> for Ready {
+    fn from(r: reader::Ready) -> Self {
         #[cfg(not(feature = "blitz"))]
-        let text_pane = true;
-        let mut images = Vec::new();
-        if let Some(m) = visible.filter(|_| allow_images && text_pane) {
-            let mut parts = m.attachments();
-            for item in items.iter().filter(|a| !a.on_server) {
-                let Some(part) = parts.find(|p| !p.is_content_type("message", "external-body")) else {
-                    break;
-                };
-                if item.content_type.starts_with("image/")
-                    && item.size < 20 << 20
-                    && (part.content_id().is_some() || !part.content_disposition().is_some_and(|d| d.is_attachment()))
-                {
-                    self.check()?;
-                    if let Ok(texture) = gtk::gdk::Texture::from_bytes(&glib::Bytes::from(part.contents())) {
-                        images.push((item.name.clone(), texture));
-                    }
-                }
-            }
-        }
-        self.check()?;
-        let scan = (!items.is_empty() && !allow_images).then(|| {
-            match verdict.flatten() {
-                Some(signature) => ScanBanner::Blocked(signature),
-                None if thurn_mail::filters::Filters::detect(&self.cfg, &self.paths).has_scanner() => ScanBanner::Pending,
-                None => ScanBanner::Unavailable,
-            }
-        });
-        Ok(Some(Ready {
-            shared,
-            report,
-            checks,
-            logo,
-            missing_dmarc,
-            special,
-            schedule,
-            name,
-            email,
-            to,
-            subject,
-            invite,
-            list,
-            body,
-            has_html,
+        let _: Option<Page> = r.page;
+        Self {
             #[cfg(feature = "blitz")]
-            page,
-            items,
-            images,
-            hash,
-            scan,
-        }))
+            page: r.page.map(|page| HtmlPage::Blitz(match page {
+                Page::Text(bodies) => crate::blitz::Input::text(bodies),
+                Page::Html { html, original, inline } => crate::blitz::Input::html(html, original, inline),
+            })),
+            logo: r.logo.and_then(|svg| crate::brand::render(&svg)),
+            images: r.images.into_iter().filter_map(|(name, data)| Some((name, gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(data)).ok()?))).collect(),
+            report: r.report, checks: r.checks, missing_dmarc: r.missing_dmarc, special: r.special, schedule: r.schedule,
+            name: r.name, email: r.email, to: r.to, subject: r.subject, invite: r.invite, list: r.list, body: r.body,
+            has_html: r.has_html, shared: r.shared, items: r.items, hash: r.hash, scan: r.scan,
+        }
     }
 }
 
@@ -368,7 +82,7 @@ impl Gui {
             choice,
             file: self.files.borrow().get(&row.id).cloned(),
             cancelled: cancelled.clone(),
-            #[cfg(feature = "blitz")]
+            blitz: cfg!(feature = "blitz"),
             original: pane.original,
         };
         let row = row.clone();
@@ -379,7 +93,7 @@ impl Gui {
             if cancelled.load(Ordering::Acquire) {
                 return;
             }
-            let result = gio::spawn_blocking(move || req.prepare()).await;
+            let result = gio::spawn_blocking(move || Ok::<_, anyhow::Error>(req.prepare()?.map(Ready::from))).await;
             // Recheck the job after each asynchronous stage without keeping
             // the GUI or a closed message window alive.
             let target = move || {
@@ -458,61 +172,13 @@ impl Gui {
     }
 }
 
-pub(crate) fn conversation(
-    paths: &Paths,
-    id: i64,
-    cancel: &AtomicBool,
-) -> anyhow::Result<Option<thurn_render::Rendered>> {
-    let store = Store::open_browser(paths)?;
-    let Some((raw, _)) = store.load_preview_body(id, cancel)? else {
-        return Ok(None);
-    };
-    let opened = crypto::open_quiet(&raw);
-    if cancel.load(Ordering::Acquire) {
-        return Ok(None);
-    }
-    if opened.report.locked || opened.report.decrypt_error.is_some() {
-        return Ok(Some(thurn_render::text_to_rendered("(encrypted)")));
-    }
-    let mime = PreviewMime::for_index(opened.display.as_deref().unwrap_or(&raw));
-    Ok(Some(
-        thurn_render::render_message(mime.raw(), 110, Choice::Auto).rendered,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Config, Paths, Store};
+    use std::{cell::Cell, sync::Arc, time::Instant};
+    use thurn_store::store;
     use gtk::prelude::*;
-
-    #[test]
-    fn selection_bursts_wait_for_a_pause_then_reset() {
-        let job = Job::default();
-        let start = Instant::now();
-        let delay = |ms| job.selection_delay(start + Duration::from_millis(ms));
-        assert_eq!(delay(0), Duration::from_millis(35));
-        for ms in [25, 75, 175, 275, 375] {
-            job.cancel();
-            assert_eq!(delay(ms), Duration::from_millis(135));
-        }
-        assert_eq!(delay(555), Duration::from_millis(35));
-    }
-
-    #[test]
-    fn cancellation_is_scoped_to_one_pane() {
-        let main = Job::default();
-        let window = Job::default();
-        let first = main.start();
-        let independent = window.start();
-        let next = main.start();
-        assert!(first.load(Ordering::Acquire));
-        assert!(!next.load(Ordering::Acquire));
-        main.cancel();
-        assert!(next.load(Ordering::Acquire));
-        assert!(!independent.load(Ordering::Acquire));
-        drop(window);
-        assert!(independent.load(Ordering::Acquire));
-    }
 
     const FILES: &[u8] = concat!("From: Test <test@example.org>\r\nSubject: Files\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n",
             "--b\r\nContent-Type: text/plain\r\n\r\nBody of the latest message\r\n",
@@ -843,10 +509,9 @@ virus="auto"
                     paths: g.paths.clone(), cfg: g.cfg(), history: g.contacts.history(), file: None,
                     row: db.row(db.ids_for_uids(folder, &[uid])?[0])?.unwrap(), account: "test".into(),
                     choice: Choice::Text, cancelled: Arc::default(),
-                    #[cfg(feature = "blitz")]
-                    original: true,
+                    blitz: cfg!(feature = "blitz"), original: true,
                 };
-                let ready = std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap();
+                let ready = std::thread::spawn(move || anyhow::Ok(Ready::from(req.prepare_message()?.unwrap()))).join().unwrap()?;
                 g.set_invite(p, Some("test".into()), ready.invite);
                 let note = row.next_sibling().and_downcast::<gtk::Label>().unwrap();
                 if verdict == "pass" {
@@ -884,10 +549,9 @@ virus="auto"
                 paths: paths.clone(), cfg: g.cfg(), history: g.contacts.history(),
                 file: Some(image.clone()), row: db.row(200)?.unwrap(), account: "test".into(),
                 choice, cancelled: Arc::default(),
-                #[cfg(feature = "blitz")]
-                original: true,
+                blitz: cfg!(feature = "blitz"), original: true,
             };
-            Ok(std::thread::spawn(move || req.prepare_message()).join().unwrap()?.unwrap())
+            std::thread::spawn(move || anyhow::Ok(Ready::from(req.prepare_message()?.unwrap()))).join().unwrap()
         };
         assert!(prepare(Choice::Text)?.images.is_empty());
         #[cfg(feature = "blitz")]

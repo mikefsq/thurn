@@ -1,0 +1,125 @@
+import { Button, CheckBox } from "std-widgets.slint";
+import { Line, Theme, Title } from "../common/widgets.slint";
+import { Expander, Note, SelectableNote } from "editor-fields.slint";
+import { Details, Panel } from "sharing.slint";
+
+/// Task edit not yet accepted by the server.
+export struct PendingChange { title: string, detail: string, button: string }
+
+/// Show switch and default button for events or tasks.
+export struct ShowRow { used: bool, shown: bool, default-text: string, can-default: bool }
+
+export struct CollectionRow {
+    /// Set on the first row of a group.
+    heading: string,
+    name: string,
+    note: string,
+    both: bool,
+    actions: [string],
+    events: ShowRow,
+    tasks: ShowRow,
+    more: [string],
+}
+
+component ShowControls inherits HorizontalLayout {
+    in property <ShowRow> kind;
+    in property <string> text;
+    callback show(on: bool);
+    callback use;
+    spacing: 6px;
+    CheckBox { text: root.text; checked: root.kind.shown; toggled => { root.show(self.checked); } }
+    if root.kind.default-text != "": Button {
+        text: root.kind.default-text;
+        enabled: root.kind.can-default;
+        clicked => { root.use(); }
+        Tooltip { text: @markdown("Use as the default in Thurn only"); }
+    }
+}
+
+component PendingRow inherits HorizontalLayout {
+    in property <PendingChange> change;
+    callback discard;
+    property <bool> open;
+    spacing: 8px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        Expander { text: root.change.title; open <=> root.open; }
+        if root.open: SelectableNote { text: root.change.detail; }
+    }
+    if root.change.button != "": VerticalLayout { alignment: start; Button { text: root.change.button; clicked => { root.discard(); } } }
+}
+
+export component ManageWindow inherits Panel {
+    in property <[PendingChange]> pending;
+    in property <[string]> history;
+    in property <[string]> browse;
+    /// Unusable defaults, load errors.
+    in property <[string]> notes;
+    in property <[CollectionRow]> collections;
+    callback new-calendar;
+    callback new-list;
+    callback discard(index: int);
+    callback undo(index: int);
+    callback browse-account(index: int);
+    callback show-events(index: int, on: bool);
+    callback show-tasks(index: int, on: bool);
+    callback default-events(index: int);
+    callback default-tasks(index: int);
+    callback act(index: int, action: string);
+    property <bool> recent;
+    title: "Manage Calendars and Lists";
+    preferred-width: 740px;
+    preferred-height: 560px;
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        Button { text: "New Calendar…"; clicked => { root.new-calendar(); } }
+        Button { text: "New Task List…"; clicked => { root.new-list(); } }
+    }
+    if root.pending.length > 0: Title { text: "Pending task changes"; }
+    for change[i] in root.pending: PendingRow { change: change; discard => { root.discard(i); } }
+    if root.history.length > 0: Expander { text: "Recent synced task changes"; open <=> root.recent; }
+    if root.recent: VerticalLayout {
+        spacing: 4px;
+        padding-left: 22px;
+        for line[i] in root.history: HorizontalLayout {
+            spacing: 8px;
+            Note { text: line; horizontal-stretch: 1; }
+            Button { text: "Undo…"; clicked => { root.undo(i); } }
+        }
+    }
+    for text[i] in root.browse: HorizontalLayout { alignment: start; Button { text: text; clicked => { root.browse-account(i); } } }
+    for text in root.notes: Note { text: text; }
+    for c[i] in root.collections: VerticalLayout {
+        spacing: 10px;
+        if c.heading != "": Title { text: c.heading; font-size: Theme.font * 1.1; }
+        HorizontalLayout {
+            spacing: 8px;
+            Details { name: c.name; note: c.note; }
+            for action in c.actions: VerticalLayout { alignment: center; Button { text: action; clicked => { root.act(i, action); } } }
+        }
+        if c.both: Note { text: "Sharing or deleting this calendar affects both events and tasks."; }
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            if c.events.used: ShowControls {
+                text: "Show events";
+                kind: c.events;
+                show(on) => { root.show-events(i, on); }
+                use => { root.default-events(i); }
+            }
+            if c.tasks.used: ShowControls {
+                text: "Show tasks";
+                kind: c.tasks;
+                show(on) => { root.show-tasks(i, on); }
+                use => { root.default-tasks(i); }
+            }
+        }
+        if c.more.length > 0: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for action in c.more: Button { text: action; clicked => { root.act(i, action); } }
+        }
+        Line { }
+    }
+}

@@ -113,7 +113,7 @@ impl LiveSync {
 }
 
 // Presentation changes do not invalidate connections or interrupt downloads.
-pub(crate) fn mail_changed(old: &Config, new: &Config) -> bool {
+pub fn mail_changed(old: &Config, new: &Config) -> bool {
     if old
         .local
         .iter()

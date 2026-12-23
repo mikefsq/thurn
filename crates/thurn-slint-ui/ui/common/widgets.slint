@@ -1,0 +1,302 @@
+import { Button, Palette, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Cmd } from "cmd.slint";
+import { Frame } from "frame.slint";
+import { Icons } from "icons.slint";
+
+export { Theme, Cmd, Frame, Icons }
+
+/// Body text in the interface size.
+export component Label inherits Text {
+    font-size: Theme.font;
+    color: Theme.foreground;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component DimLabel inherits Label { color: Theme.dim; }
+
+export component Title inherits Label { font-weight: 700; }
+
+export component Icon inherits Image {
+    in property <brush> tint: Theme.foreground;
+    width: Theme.icon;
+    height: Theme.icon;
+    colorize: tint;
+    accessible-role: none;
+}
+
+export component Line inherits Rectangle {
+    /// Place it in a layout, which stretches the long side.
+    in property <bool> vertical;
+    min-width: 1px;
+    max-width: vertical ? 1px : 100000px;
+    min-height: 1px;
+    max-height: vertical ? 100000px : 1px;
+    background: Theme.line;
+}
+
+/// Flat button with icon, text or both. Tooltip is also the accessible name when no text exists.
+export component ToolButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in property <bool> checkable;
+    in property <bool> checked;
+    in property <bool> primary;
+    /// Arrow after the text, for a button that opens a menu.
+    in property <bool> menu;
+    in property <LayoutAlignment> align: LayoutAlignment.center;
+    in property <brush> tint: primary ? Theme.on-accent : Theme.foreground;
+    callback clicked;
+    out property <bool> has-hover: touch.has-hover;
+    property <bool> has-icon: icon.width > 0;
+
+    accessible-role: button;
+    accessible-label: text != "" ? text : tip;
+    accessible-description: tip;
+    accessible-enabled: enabled;
+    accessible-checkable: checkable;
+    accessible-checked: checked;
+    accessible-action-default => { touch.clicked(); }
+
+    min-height: Theme.font * 2;
+    min-width: Theme.font * 2;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    opacity: enabled ? 1 : 0.45;
+    background: primary ? (touch.pressed ? Theme.accent.darker(0.2) : Theme.accent)
+        : touch.pressed || checked ? Theme.ink.with-alpha(0.18) : touch.has-hover && enabled ? Theme.hover : transparent;
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 4px;
+        alignment: root.align;
+        if root.has-icon: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; tint: root.tint; }
+        }
+        if root.text != "": Label {
+            text: root.text;
+            color: root.tint;
+            font-weight: root.primary ? 700 : 400;
+        }
+        if root.menu: VerticalLayout {
+            alignment: center;
+            Icon { source: Icons.pan-down; tint: root.tint; }
+        }
+    }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// Eye button beside a password field.
+export component PeekButton inherits ToolButton {
+    in-out property <bool> shown;
+    icon: root.shown ? Icons.view-conceal : Icons.view-reveal;
+    tip: root.shown ? "Hide Text" : "Show Text";
+    clicked => { root.shown = !root.shown; }
+}
+
+/// Closed drop-down that opens a popup of its owner.
+export component FieldButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked;
+    forward-focus: scope;
+    min-height: Theme.font * 1.9;
+    vertical-stretch: 0;
+    border-radius: Theme.radius + 1px;
+    border-width: scope.has-focus ? 2px : 1px;
+    border-color: scope.has-focus ? Theme.accent : Theme.line;
+    background: touch.has-hover && root.enabled ? Theme.hover : Palette.control-background;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-value: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { touch.clicked(); }
+    scope := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return || event.text == Key.DownArrow) { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 6px;
+        spacing: 6px;
+        Label { text: root.text; horizontal-stretch: 1; }
+        VerticalLayout { alignment: center; Icon { source: Icons.pan-down; tint: Theme.dim; } }
+    }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// ToolButton bound to a command.
+export component CmdButton inherits ToolButton {
+    in property <string> cmd;
+    in property <string> target;
+    enabled: Cmd.enabled(Cmd.rev, cmd);
+    checked: Cmd.checked(Cmd.rev, cmd, target);
+    clicked => { Cmd.run(cmd, target); }
+}
+
+export enum Tone { notice, good, warn, bad }
+
+/// Coloured strip with text and optional buttons as children.
+export component Banner inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <Tone> tone;
+    /// Children follow the text instead of the right edge.
+    in property <bool> beside;
+    background: tone == Tone.good ? Theme.good-fill : tone == Tone.warn ? Theme.warn-fill : tone == Tone.bad ? Theme.bad-fill : Theme.notice-fill;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding: 3px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: Theme.gap;
+        if root.icon.width > 0: VerticalLayout { alignment: center; Icon { source: root.icon; } }
+        Label { text: root.text; wrap: word-wrap; overflow: clip; horizontal-stretch: root.beside ? 0 : 1; accessible-role: AccessibleRole.text; }
+        @children
+        if root.beside: Rectangle { }
+    }
+}
+
+/// Divider between two panes. Drag, or focus and use arrow keys.
+export component Splitter inherits Rectangle {
+    in property <bool> vertical: true;
+    in property <length> low: 80px;
+    in property <length> high: 100000px;
+    in-out property <length> position;
+    callback moved;
+    min-width: 5px;
+    max-width: vertical ? 5px : 100000px;
+    min-height: 5px;
+    max-height: vertical ? 100000px : 5px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: touch.has-hover || touch.pressed || scope.has-focus ? Theme.accent : transparent;
+    function step(by: length) {
+        position = clamp(position + by, low, max(low, high));
+        moved();
+    }
+    Rectangle {
+        width: root.vertical ? 1px : parent.width;
+        height: root.vertical ? parent.height : 1px;
+        background: Theme.line;
+    }
+    scope := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.UpArrow) { root.step(-10px); return accept; }
+            if (event.text == Key.RightArrow || event.text == Key.DownArrow) { root.step(10px); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: root.vertical ? ew-resize : ns-resize;
+        moved => {
+            if (self.pressed) { root.step(root.vertical ? self.mouse-x - self.pressed-x : self.mouse-y - self.pressed-y); }
+        }
+    }
+    public function grab() { scope.focus(); }
+}
+
+/// Search box: Escape clears. LineEdit has its own clear button, but only while focused.
+export component SearchField inherits HorizontalLayout {
+    in-out property <string> text <=> edit.text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: edit.has-focus;
+    callback edited(text: string);
+    callback accepted(text: string);
+    spacing: 4px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        Icon { source: Icons.system-search; tint: Theme.dim; }
+    }
+    edit := LineEdit {
+        placeholder-text: root.placeholder;
+        enabled: root.enabled;
+        accessible-label: root.placeholder;
+        font-size: Theme.font;
+        edited(text) => { root.edited(text); }
+        accepted(text) => { root.accepted(text); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape && self.text != "") { root.clear(); return accept; }
+            reject
+        }
+    }
+    if edit.text != "" && !edit.has-focus: ToolButton { icon: Icons.edit-clear; tip: "Clear"; clicked => { root.clear(); } }
+    public function clear() { edit.text = ""; root.edited(""); }
+    public function grab() { edit.focus(); edit.select-all(); }
+}
+
+/// Covers a window while a modal child is open. Put it last in the window.
+export component Blocker inherits Rectangle {
+    in property <bool> active;
+    callback raise;
+    if active: FocusScope {
+        init => { self.focus(); }
+        capture-key-pressed(event) => { accept }
+        TouchArea { clicked => { root.raise(); } scroll-event(event) => { accept } }
+    }
+}
+
+/// Base of every window except the main one. Escape asks to close, a modal child stops input.
+export component AppWindow inherits Window {
+    in property <bool> escape-closes: true;
+    icon: Icons.thurn;
+    default-font-size: Theme.font;
+    background: Theme.background;
+    init => { Frame.title = self.title; }
+    changed title => { Frame.title = self.title; Frame.titled(); }
+    // Without a focused element no key reaches the window.
+    forward-focus: keys;
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => { Frame.blocked ? accept : reject }
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.escape-closes) { Frame.close(); return accept; }
+            if (event.modifiers.control && event.text == "w") { Frame.close(); return accept; }
+            if (event.modifiers.control && event.text == "q") { Cmd.run("quit", ""); return accept; }
+            reject
+        }
+        @children
+    }
+    // No Blocker here: it would take the focus away from the field in use.
+    if Frame.blocked: TouchArea { clicked => { Frame.raise(); } scroll-event(event) => { accept } }
+}
+
+/// Right-aligned row of dialog buttons.
+export component ButtonRow inherits HorizontalLayout {
+    alignment: end;
+    spacing: Theme.gap;
+    vertical-stretch: 0;
+    @children
+}

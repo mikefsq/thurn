@@ -9,6 +9,7 @@ pub mod loading;
 pub mod marks;
 pub mod order;
 mod query;
+mod rules;
 pub mod scans;
 pub mod searches;
 #[cfg(test)]

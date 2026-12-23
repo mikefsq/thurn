@@ -1,0 +1,162 @@
+import { Button } from "std-widgets.slint";
+import { Theme, Icons, Icon, Label, DimLabel } from "../../common/widgets.slint";
+import { Link, Reader } from "state.slint";
+
+/// One line that elides, and becomes selectable text once clicked.
+export component SelectLine inherits Rectangle {
+    in property <string> text;
+    in property <string> tip: text;
+    in property <brush> ink: Theme.foreground;
+    in property <int> font-weight: 400;
+    in property <length> font-size: Theme.font;
+    in property <bool> wrap;
+    in property <string> name;
+    /// Extra menu item after Copy and Select All. "" hides it.
+    in property <string> extra;
+    callback extra-clicked;
+    min-width: 0px;
+    preferred-width: shown.preferred-width;
+    min-height: wrap ? edit.preferred-height : shown.preferred-height;
+    max-height: self.min-height;
+    clip: true;
+    shown := Text {
+        visible: !root.wrap && !edit.has-focus;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.ink;
+        font-weight: root.font-weight;
+        font-size: root.font-size;
+        overflow: elide;
+        accessible-role: none;
+    }
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: "Copy"; activated => { if (edit.anchor-position-byte-offset == edit.cursor-position-byte-offset) { edit.select-all(); } edit.copy(); } }
+            MenuItem { title: "Select All"; activated => { edit.focus(); edit.select-all(); } }
+            if root.extra != "": MenuItem { title: root.extra; activated => { root.extra-clicked(); } }
+        }
+        edit := TextInput {
+            opacity: root.wrap || self.has-focus ? 1 : 0;
+            text: root.text;
+            read-only: true;
+            single-line: !root.wrap;
+            wrap: root.wrap ? word-wrap : no-wrap;
+            text-cursor-width: 0px;
+            color: root.ink;
+            font-weight: root.font-weight;
+            font-size: root.font-size;
+            selection-background-color: Theme.selected;
+            selection-foreground-color: Theme.on-selected;
+            accessible-label: root.name + ": " + root.text;
+        }
+    }
+    if root.tip != "" && !root.wrap: Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// Heading that opens and closes the rows below it.
+export component Fold inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> bold;
+    in property <bool> open;
+    callback clicked;
+    min-height: Theme.font * 2;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    border-width: scope.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-expandable: true;
+    accessible-expanded: root.open;
+    accessible-action-default => { root.clicked(); }
+    accessible-action-expand => { root.clicked(); }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 8px;
+        spacing: 4px;
+        VerticalLayout { alignment: center; Icon { source: root.open ? Icons.pan-down : Icons.pan-end; } }
+        Label { text: root.text; font-weight: root.bold ? 700 : 400; horizontal-stretch: 1; min-width: 0px; }
+    }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// Item of a menu that needs tooltips or rows the native menu lacks.
+export component Row inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in property <bool> submenu;
+    callback clicked;
+    min-height: Theme.font * 2;
+    border-radius: Theme.radius;
+    background: enabled && (touch.has-hover || scope.has-focus) ? Theme.hover : transparent;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    scope := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        Label { text: root.text; horizontal-stretch: 1; }
+        if root.submenu: VerticalLayout { alignment: center; Icon { source: Icons.pan-end; } }
+    }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+export component Card inherits Rectangle {
+    in property <length> inset: 6px;
+    background: Theme.background;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 6px;
+    drop-shadow-blur: 8px;
+    drop-shadow-color: #00000050;
+    VerticalLayout { padding: root.inset; @children }
+}
+
+/// Where a link goes, what is odd about it, and its two actions.
+export component LinkCard inherits VerticalLayout {
+    in property <Link> link;
+    property <bool> copied;
+    spacing: 4px;
+    Label { text: root.link.title; font-weight: 700; font-size: Theme.font * 1.1; wrap: word-wrap; }
+    for warning in root.link.warnings: HorizontalLayout {
+        spacing: 4px;
+        VerticalLayout { alignment: start; Icon { source: Icons.dialog-warning; tint: Theme.warning; } }
+        Label { text: warning; color: Theme.warning; wrap: word-wrap; horizontal-stretch: 1; }
+    }
+    if root.link.label != "": DimLabel { text: root.link.label; wrap: word-wrap; max-height: Theme.font * 2.8; }
+    SelectLine { text: root.link.target; wrap: true; name: "Address"; }
+    if root.link.unwrapped != "": Label { text: root.link.unwrapped; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: Theme.gap;
+        DimLabel { text: root.copied ? "Address copied" : ""; horizontal-stretch: 1; }
+        Button { text: "Copy Address"; clicked => { Reader.copy-text(root.link.target); root.copied = true; } }
+        if root.link.can-open: Button {
+            text: root.link.warnings.length == 0 ? "Open Link" : "Open Link…";
+            clicked => { Reader.open-link(root.link); }
+        }
+    }
+}

@@ -1,0 +1,220 @@
+import { ComboBox } from "std-widgets.slint";
+import { AppWindow, Theme, Icons, Label, DimLabel, Title, Line, ToolButton, Splitter, SearchField } from "../common/widgets.slint";
+import { NavigationList } from "navigation.slint";
+import { Outline } from "rows.slint";
+import { OutlineList } from "outline.slint";
+import { DropRest, DragLabel } from "outline-drag.slint";
+import { DatePopup, DatePick } from "window-dates.slint";
+import { TaskSearch, FilterButton } from "search.slint";
+import { Inspector } from "editor.slint";
+import { PlannerBar, MonthGrid } from "planner.slint";
+import { PickerPopup } from "picker.slint";
+
+/// State of the window around the outline.
+export global TaskShell {
+    in property <string> heading;
+    in property <string> status;
+    in property <string> sync;
+    in-out property <bool> nav-on: true;
+    in-out property <bool> details-on: true;
+    in-out property <bool> compact;
+    in-out property <bool> month-on;
+    in property <bool> show-side: true;
+    in property <bool> show-center: true;
+    in property <bool> show-details: true;
+    in property <bool> show-back;
+    in property <bool> show-hide-done;
+    in-out property <length> side-width: 214px;
+    in-out property <length> details-width: 351px;
+    callback run(action: string);
+    callback narrowed(narrow: bool);
+    callback key(text: string, control: bool, shift: bool, alt: bool) -> bool;
+}
+
+export component TasksWindow inherits AppWindow {
+    title: "Tasks — Thurn";
+    escape-closes: false;
+    forward-focus: outline;
+    preferred-width: 1130px;
+    preferred-height: 730px;
+    min-width: 380px;
+    min-height: 320px;
+    public function focus-outline() { outline.grab(); }
+    public function focus-search() { search.grab(); }
+    public function show-row(row: int) { outline.show-row(row); }
+    public function scroll-top() { outline.scroll-top(); }
+    out property <bool> outline-focus: outline.has-focus;
+    out property <bool> search-focus: search-scope.has-focus || search.has-focus;
+    property <bool> narrow: self.width > 0 && self.width < 870px;
+    changed narrow => { TaskShell.narrowed(narrow); }
+
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        // An open picker owns the keyboard.
+        key-pressed(event) => {
+            TaskShell.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) ? accept : reject
+        }
+        DropRest {
+            VerticalLayout {
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+                HorizontalLayout {
+                    padding: 6px;
+                    spacing: Theme.gap;
+                    vertical-stretch: 0;
+                    ToolButton { icon: Icons.sidebar-show; tip: "Show task lists and views"; checkable: true; checked: TaskShell.nav-on; clicked => { TaskShell.run("toggle-nav"); } }
+                    if TaskShell.show-back: ToolButton { text: "Back"; tip: "Return to the outline"; clicked => { TaskShell.run("back"); } }
+                    ToolButton { text: "New Task"; tip: "Create a task (Ctrl+N)"; primary: true; clicked => { TaskShell.run("new"); } }
+                    ToolButton { text: "New Project"; tip: "Create a project"; clicked => { TaskShell.run("new-project"); } }
+                    search-scope := FocusScope {
+                        horizontal-stretch: 1;
+                        focus-on-click: false;
+                        focus-on-tab-navigation: false;
+                        search := SearchField {
+                            placeholder: "Search tasks";
+                            text <=> TaskSearch.text;
+                            edited => { TaskSearch.edited(); }
+                        }
+                    }
+                    FilterButton { }
+                    ToolButton { icon: Icons.starred; tip: "Save this search and view on this device"; enabled: TaskSearch.enabled; clicked => { TaskSearch.save-view(); } }
+                    if TaskSearch.show-sort: ComboBox {
+                        accessible-label: "Sort";
+                        width: 150px;
+                        model: ["Manual order", "Deadline", "Priority"];
+                        enabled: TaskSearch.can-sort;
+                        current-index <=> TaskSearch.sort;
+                        selected => { TaskSearch.sorted(); }
+                        Tooltip { text: @markdown("Sort without changing manual order"); }
+                    }
+                    ToolButton { icon: Icons.document-properties; tip: "Show task details"; checkable: true; checked: TaskShell.details-on; clicked => { TaskShell.run("toggle-details"); } }
+                }
+                Line { }
+                panes := HorizontalLayout {
+                    vertical-stretch: 1;
+                    if TaskShell.show-side: VerticalLayout {
+                        width: clamp(TaskShell.side-width, 120px, max(120px, root.width - 260px));
+                        padding: 4px;
+                        spacing: 4px;
+                        NavigationList { vertical-stretch: 1; }
+                        if TaskShell.month-on: MonthGrid { }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            vertical-stretch: 0;
+                            ToolButton { icon: Icons.list-add; tip: "New Task List"; clicked => { TaskShell.run("new-list"); } }
+                            ToolButton { text: "Manage Lists…"; tip: "Manage Calendars and Lists"; horizontal-stretch: 1; clicked => { TaskShell.run("manage-lists"); } }
+                            ToolButton { icon: Icons.x-office-calendar; tip: "Show or hide date filter"; checkable: true; checked: TaskShell.month-on; clicked => { TaskShell.run("toggle-month"); } }
+                        }
+                    }
+                    if TaskShell.show-side: Splitter {
+                        low: 120px;
+                        high: root.width - 260px;
+                        position <=> TaskShell.side-width;
+                    }
+                    Rectangle {
+                        visible: TaskShell.show-center;
+                        horizontal-stretch: TaskShell.show-center ? 1 : 0;
+                        min-width: TaskShell.show-center ? 200px : 0px;
+                        max-width: TaskShell.show-center ? 100000px : 0px;
+                        clip: true;
+                        VerticalLayout {
+                        HorizontalLayout {
+                            padding: 5px;
+                            padding-left: 10px;
+                            vertical-stretch: 0;
+                            Title { text: TaskShell.heading; horizontal-stretch: 1; accessible-role: AccessibleRole.text; }
+                            ToolButton { icon: Icons.view-list; tip: "Compact rows"; checkable: true; checked: TaskShell.compact; clicked => { TaskShell.run("toggle-compact"); } }
+                        }
+                        PlannerBar { }
+                        outline := OutlineList { vertical-stretch: 1; }
+                        controls := HorizontalLayout {
+                            padding: 4px;
+                            spacing: Theme.gap;
+                            vertical-stretch: 0;
+                            alignment: start;
+                            ToolButton { text: "Add Below"; tip: "Add a sibling after this branch (Enter)"; clicked => { TaskShell.run("below"); } }
+                            ToolButton { text: "+ Subtask"; tip: "Add a child to the selection (Shift+Enter)"; clicked => { TaskShell.run("child"); } }
+                            ToolButton { text: "Undo"; tip: "Undo the last task change"; clicked => { TaskShell.run("undo"); } }
+                            more := ToolButton {
+                                text: "Actions";
+                                menu: true;
+                                clicked => { actions.show({ x: more.absolute-position.x - keys.absolute-position.x, y: more.absolute-position.y - keys.absolute-position.y + more.height }); }
+                            }
+                            if TaskShell.show-hide-done: ToolButton { text: "Hide completed"; tip: "Hide recently completed tasks now or when leaving Today"; clicked => { TaskShell.run("hide-done"); } }
+                        }
+                        }
+                    }
+                    if TaskShell.show-center && TaskShell.show-details: Splitter {
+                        property <length> space: root.width - (TaskShell.show-side ? TaskShell.side-width + 5px : 0px) - 5px;
+                        low: 200px;
+                        high: space - 220px;
+                        position: space - TaskShell.details-width;
+                        moved => { TaskShell.details-width = space - self.position; }
+                        changed space => { self.position = space - TaskShell.details-width; }
+                    }
+                    if TaskShell.show-details: Inspector {
+                        horizontal-stretch: TaskShell.show-center ? 0 : 1;
+                        width: TaskShell.show-center ? clamp(TaskShell.details-width, 220px, max(220px, root.width - 200px)) : root.width - (TaskShell.show-side ? TaskShell.side-width + 5px : 0px);
+                    }
+                }
+                Line { }
+                HorizontalLayout {
+                    padding: 5px;
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 12px;
+                    vertical-stretch: 0;
+                    status := Label {
+                        text: TaskShell.status;
+                        horizontal-stretch: 1;
+                        min-width: 60px;
+                        accessible-role: AccessibleRole.text;
+                        accessible-live-region: AccessibleLiveness.polite;
+                        Tooltip { text: @markdown("\{TaskShell.status}"); }
+                    }
+                    DimLabel {
+                        text: TaskShell.sync;
+                        accessible-role: AccessibleRole.text;
+                        Tooltip { text: @markdown("\{TaskShell.sync}"); }
+                    }
+                }
+            }
+        }
+        actions := ContextMenuArea {
+            enabled: false;
+            Menu {
+                MenuItem { title: "Add Below   Enter"; activated => { TaskShell.run("below"); } }
+                MenuItem { title: "Add Subtask   Shift+Enter"; activated => { TaskShell.run("child"); } }
+                MenuItem { title: "Paste as Tasks…   Ctrl+V"; activated => { TaskShell.run("paste"); } }
+                MenuItem { title: "Edit Title   F2"; activated => { TaskShell.run("title"); } }
+                MenuItem { title: "Toggle Flag   F"; activated => { TaskShell.run("toggle-flag"); } }
+                MenuItem { title: "Assign Project…   P"; activated => { TaskShell.run("project"); } }
+                MenuItem { title: "Assign Tags…   T"; activated => { TaskShell.run("tags"); } }
+                MenuItem { title: "Plan for Today"; activated => { TaskShell.run("today"); } }
+                MenuItem { title: "Set Plan…   Shift+P"; activated => { TaskShell.run("set-plan"); } }
+                MenuItem { title: "Set Deadline…   D"; activated => { TaskShell.run("set-due"); } }
+                MenuItem { title: "Mark Organized"; activated => { TaskShell.run("organize"); } }
+                MenuItem { title: "Mark Reviewed"; activated => { TaskShell.run("review"); } }
+                MenuSeparator { }
+                MenuItem { title: "Show in Projects"; activated => { TaskShell.run("project-view"); } }
+                MenuItem { title: "Reveal in List"; activated => { TaskShell.run("show"); } }
+                MenuItem { title: "Indent   Alt+→"; activated => { TaskShell.run("in"); } }
+                MenuItem { title: "Outdent   Alt+←"; activated => { TaskShell.run("out"); } }
+                MenuItem { title: "Move Up   Alt+↑"; activated => { TaskShell.run("up"); } }
+                MenuItem { title: "Move Down   Alt+↓"; activated => { TaskShell.run("down"); } }
+                MenuItem { title: "Move to List…"; activated => { TaskShell.run("move"); } }
+                MenuItem { title: "Complete Selected"; activated => { TaskShell.run("done"); } }
+                MenuItem { title: "Reopen Selected"; activated => { TaskShell.run("reopen"); } }
+                MenuItem { title: "Complete Subtree"; activated => { TaskShell.run("complete"); } }
+                MenuItem { title: "Delete and Promote Children…"; activated => { TaskShell.run("delete"); } }
+                MenuItem { title: "Delete Subtree…"; activated => { TaskShell.run("remove"); } }
+            }
+        }
+        DragLabel { }
+        PickerPopup { }
+        DatePopup { }
+    }
+}

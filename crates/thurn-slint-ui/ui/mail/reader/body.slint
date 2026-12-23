@@ -1,0 +1,199 @@
+import { Theme, Label, DimLabel } from "../../common/widgets.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Reader } from "state.slint";
+import { Card, LinkCard } from "parts.slint";
+
+/// Keys that scroll, for the painted page and the plain text.
+component Keys inherits FocusScope {
+    in property <length> page;
+    in property <length> least;
+    in-out property <length> at;
+    focus-on-click: false;
+    public function to(y: length) { root.at = clamp(y, root.least, 0px); }
+    key-pressed(event) => {
+        if (event.modifiers.control && event.text == "c") { Reader.copy(); return accept; }
+        if (event.modifiers.control && event.text == "a") { Reader.select-all(); return accept; }
+        if (event.modifiers.control || event.modifiers.alt) { return reject; }
+        if (event.text == Key.DownArrow) { root.to(root.at - 40px); return accept; }
+        if (event.text == Key.UpArrow) { root.to(root.at + 40px); return accept; }
+        if (event.text == Key.PageDown) { root.to(root.at - root.page * 0.9); return accept; }
+        if (event.text == Key.PageUp) { root.to(root.at + root.page * 0.9); return accept; }
+        if (event.text == Key.Home) { root.to(0px); return accept; }
+        if (event.text == Key.End) { root.to(root.least); return accept; }
+        reject
+    }
+}
+
+/// Wheel steps use the Settings value. Touchpads and kinetic scrolling stay with the view.
+component Wheel inherits TouchArea {
+    in property <length> least;
+    in-out property <length> at;
+    in property <length> line: 20px;
+    // One wheel notch arrives as 60px. A touchpad sends finer steps.
+    pure function notched(delta: length) -> bool { delta != 0px && mod(abs(delta), 60px) == 0px }
+    scroll-event(event) => {
+        if (event.modifiers.control || event.delta-y == 0px || root.least >= 0px) { return reject; }
+        if (Reader.wheel-lines > 0 && root.notched(event.delta-y)) {
+            root.at = clamp(root.at + event.delta-y / 60px * Reader.wheel-lines * root.line, root.least, 0px);
+            return accept;
+        }
+        if (!Reader.smooth) {
+            root.at = clamp(root.at + event.delta-y, root.least, 0px);
+            return accept;
+        }
+        reject
+    }
+}
+
+component PageView inherits Rectangle {
+    property <length> x-pos <=> Reader.scroll-x;
+    property <length> y-pos <=> Reader.scroll-y;
+    property <int> link-rev: Reader.link-rev;
+    property <bool> shown: Reader.shown && !Reader.held;
+    changed x-pos => { Reader.scrolled(); }
+    changed y-pos => { Reader.scrolled(); }
+    changed link-rev => { popup.show(); }
+    changed shown => { if (!self.shown) { popup.close(); } }
+    clip: true;
+    menu := ContextMenuArea {
+        Menu {
+            MenuItem { title: "Cut"; enabled: false; }
+            MenuItem { title: "Copy"; enabled: Reader.has-selection; activated => { Reader.copy(); } }
+            MenuItem { title: "Paste"; enabled: false; }
+            MenuItem { title: "Select All"; activated => { Reader.select-all(); } }
+        }
+        keys := Keys {
+            page: scroll.visible-height;
+            least: min(0px, scroll.visible-height - Reader.page-height);
+            at <=> Reader.scroll-y;
+            changed has-focus => { Reader.focused = self.has-focus; }
+            accessible-role: AccessibleRole.text;
+            accessible-label: "Message text";
+            accessible-value: Reader.text;
+            scroll := ScrollView {
+                content-width: max(self.visible-width, Reader.page-width);
+                content-height: max(self.visible-height, Reader.page-height);
+                content-x <=> Reader.scroll-x;
+                content-y <=> Reader.scroll-y;
+                for tile in Reader.tiles: Image {
+                    x: tile.x;
+                    y: tile.y;
+                    width: tile.width;
+                    height: tile.height;
+                    source: tile.image;
+                    image-fit: fill;
+                }
+                Wheel {
+                    least: keys.least;
+                    at <=> Reader.scroll-y;
+                    mouse-cursor: Reader.over-link ? pointer : text;
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.left) {
+                            if (event.kind == PointerEventKind.down) {
+                                keys.focus();
+                                Reader.pressed(self.mouse-x + Reader.scroll-x, self.mouse-y + Reader.scroll-y);
+                            } else if (event.kind == PointerEventKind.up) {
+                                Reader.released(self.mouse-x + Reader.scroll-x, self.mouse-y + Reader.scroll-y, event.touch-finger-id != 0);
+                            }
+                        }
+                        if (event.kind == PointerEventKind.cancel) { Reader.canceled(); }
+                        if (event.kind == PointerEventKind.move) {
+                            if (self.pressed) { Reader.dragged(self.mouse-x + Reader.scroll-x, self.mouse-y + Reader.scroll-y); }
+                            else { Reader.hovered(self.mouse-x + Reader.scroll-x, self.mouse-y + Reader.scroll-y); }
+                        }
+                    }
+                    changed has-hover => { if (!self.has-hover) { Reader.left(); } }
+                }
+            }
+        }
+    }
+    popup := PopupWindow {
+        x: clamp(Reader.link-x, 0px, max(0px, root.width - self.width));
+        y: Reader.link-y + 4px;
+        width: Theme.font * 34;
+        close-policy: close-on-click-outside;
+        Card { inset: 12px; LinkCard { link: Reader.link; } }
+    }
+}
+
+component TextView inherits Rectangle {
+    property <length> room: Reader.columns == 0 ? 100000px : digit.preferred-width / 10 * Reader.columns;
+    property <int> rev: Reader.mark-rev;
+    changed rev => { edit.set-selection-offsets(Reader.mark-start, Reader.mark-end); }
+    digit := Text { visible: false; text: "0000000000"; font-family: Reader.mono; font-size: Reader.text-size; accessible-role: none; }
+    keys := Keys {
+        page: scroll.visible-height;
+        least: min(0px, scroll.visible-height - scroll.content-height);
+        at <=> scroll.content-y;
+        scroll := ScrollView {
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, rows.preferred-height);
+            Wheel {
+                least: keys.least;
+                at <=> scroll.content-y;
+                line: digit.preferred-height;
+            }
+            // Around the layout: inside one, the area has no height of its own.
+            ContextMenuArea {
+                Menu {
+                    MenuItem { title: "Cut"; enabled: false; }
+                    MenuItem { title: "Copy"; enabled: edit.anchor-position-byte-offset != edit.cursor-position-byte-offset; activated => { edit.copy(); } }
+                    MenuItem { title: "Paste"; enabled: false; }
+                    MenuItem { title: "Select All"; activated => { edit.focus(); edit.select-all(); } }
+                }
+                rows := VerticalLayout {
+                    alignment: start;
+                    padding: 8px;
+                    padding-left: 12px;
+                    padding-right: max(12px, scroll.visible-width - 12px - root.room);
+                    if Reader.text-note != "": DimLabel { text: Reader.text-note; font-family: Reader.mono; font-size: Reader.text-size; wrap: word-wrap; }
+                    if Reader.text-note != "": Rectangle { height: Reader.text-size; }
+                    edit := TextInput {
+                        property <int> from: self.anchor-position-byte-offset;
+                        property <int> until: self.cursor-position-byte-offset;
+                        changed from => { Reader.text-selected(self.from, self.until); }
+                        changed until => { Reader.text-selected(self.from, self.until); }
+                        text: Reader.text;
+                        read-only: true;
+                        single-line: false;
+                        wrap: word-wrap;
+                        text-cursor-width: 0px;
+                        color: Theme.foreground;
+                        font-family: Reader.mono;
+                        font-size: Reader.text-size;
+                        selection-background-color: Theme.selected;
+                        selection-foreground-color: Theme.on-selected;
+                        accessible-label: "Message text";
+                        cursor-position-changed(point) => {
+                            if (point.y < -scroll.content-y - self.y || point.y + 20px > scroll.visible-height - scroll.content-y - self.y) {
+                                keys.to(scroll.visible-height / 5 - point.y);
+                            }
+                        }
+                    }
+                    for image in Reader.images: HorizontalLayout {
+                        alignment: start;
+                        padding-top: 8px;
+                        Image {
+                            source: image;
+                            width: min(image.width * 1px, scroll.visible-width - 24px);
+                            height: self.width * image.height / image.width;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Body inherits Rectangle {
+    property <float> scale: 1px / 1phx;
+    min-height: 96px;
+    vertical-stretch: 1;
+    function tell() { Reader.resized(self.width, self.height, self.scale); }
+    changed width => { self.tell(); }
+    changed height => { self.tell(); }
+    changed scale => { self.tell(); }
+    init => { self.tell(); }
+    if Reader.page: PageView { }
+    if !Reader.page: TextView { }
+}

@@ -1,0 +1,333 @@
+import { Theme, Cmd, Frame } from "../common/widgets.slint";
+import { Shell } from "shell.slint";
+import { Marks } from "marks.slint";
+
+/// Window with the mail menu bar.
+export component MenuWindow inherits Window {
+    /// A hidden bar keeps its shortcuts.
+    in property <bool> show-menu: true;
+    property <bool> mac: Platform.os == OperatingSystemType.macos;
+    property <int> picks;
+    // Shortcuts here run before any other key handling, so a modal child must switch them off.
+    pure function on(name: string) -> bool { !Frame.blocked && !Shell.editing && Cmd.enabled(Cmd.rev, name) }
+    pure function checked(name: string, target: string) -> bool { Cmd.checked(Cmd.rev + root.picks, name, target) }
+    // A click flips the item's own `checked`. A new list makes new items with the true state.
+    function pick(name: string, target: string) { Cmd.run(name, target); root.picks += 1; }
+    MenuBar {
+        visible: root.show-menu;
+        Menu {
+            title: "File";
+            Menu {
+                title: "New";
+                MenuItem { title: "Message"; shortcut: @keys(Control + N); enabled: root.on("compose"); activated => { Cmd.run("compose", ""); } }
+                MenuItem { title: "Message from Template…"; enabled: root.on("from-template"); activated => { Cmd.run("from-template", ""); } }
+                MenuItem { title: "Event"; shortcut: @keys(Control + I); enabled: root.on("new-event"); activated => { Cmd.run("new-event", ""); } }
+                MenuItem { title: "Task"; shortcut: @keys(Control + D); enabled: root.on("new-task"); activated => { Cmd.run("new-task", ""); } }
+                MenuItem { title: "Folder…"; enabled: root.on("folder-new"); activated => { Cmd.run("folder-new", ""); } }
+            }
+            MenuItem { title: "Open Message File…"; shortcut: @keys(Control + O); enabled: root.on("open-file"); activated => { Cmd.run("open-file", ""); } }
+            MenuItem { title: "Close Window"; shortcut: @keys(Control + W); enabled: Cmd.enabled(Cmd.rev, "close-window"); activated => { Cmd.run("close-window", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Save As…"; shortcut: @keys(Control + S); enabled: root.on("save-messages"); activated => { Cmd.run("save-messages", ""); } }
+            MenuItem { title: "Save Attachments…"; enabled: root.on("save-attachments"); activated => { Cmd.run("save-attachments", ""); } }
+            MenuItem { title: "Export as PDF…"; enabled: root.on("export-pdf"); activated => { Cmd.run("export-pdf", ""); } }
+            MenuItem { title: "Print…"; shortcut: @keys(Control + P); enabled: root.on("print"); activated => { Cmd.run("print", ""); } }
+            MenuSeparator { }
+            Menu {
+                title: "Get New Messages for";
+                for account in Shell.accounts: MenuItem {
+                    title: account.label; enabled: root.on("sync-account"); activated => { Cmd.run("sync-account", account.key); }
+                }
+            }
+            MenuItem { title: "Get All New Messages"; shortcut: @keys(F5); enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Quit"; role: MenuItemRole.quit; shortcut: @keys(Control + Q); enabled: root.on("quit"); activated => { Cmd.run("quit", ""); } }
+        }
+        Menu {
+            title: "Edit";
+            MenuItem { title: "Undo"; shortcut: @keys(Control + Z); enabled: root.on("edit-undo"); activated => { Cmd.run("edit-undo", ""); } }
+            MenuItem { title: "Redo"; shortcut: @keys(Control + Shift + Z); enabled: root.on("edit-redo"); activated => { Cmd.run("edit-redo", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Cut"; shortcut: @keys(Control + X); enabled: root.on("edit-cut"); activated => { Cmd.run("edit-cut", ""); } }
+            MenuItem { title: "Copy"; shortcut: @keys(Control + C); enabled: root.on("edit-copy"); activated => { Cmd.run("edit-copy", ""); } }
+            MenuItem { title: "Paste"; shortcut: @keys(Control + V); enabled: root.on("edit-paste"); activated => { Cmd.run("edit-paste", ""); } }
+            MenuItem { title: "Paste as Quotation"; shortcut: @keys(Control + Shift + V); enabled: root.on("paste-quote"); activated => { Cmd.run("paste-quote", ""); } }
+            MenuItem { title: "Delete"; enabled: root.on("delete"); activated => { Cmd.run("delete", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Select All"; shortcut: @keys(Control + A); enabled: root.on("edit-select-all"); activated => { Cmd.run("edit-select-all", ""); } }
+            MenuItem { title: "Select Thread"; enabled: root.on("select-thread"); activated => { Cmd.run("select-thread", ""); } }
+            MenuSeparator { }
+            Menu {
+                title: "Find";
+                MenuItem { title: "Find in This Message…"; shortcut: @keys(Control + F); enabled: root.on("find-message"); activated => { Cmd.run("find-message", ""); } }
+                MenuItem { title: "Find Again"; shortcut: @keys(Control + G); enabled: root.on("find-next"); activated => { Cmd.run("find-next", ""); } }
+                MenuItem { title: "Find Previous"; shortcut: @keys(Control + Shift + G); enabled: root.on("find-prev"); activated => { Cmd.run("find-prev", ""); } }
+                MenuItem { title: "Search Messages…"; shortcut: @keys(Control + K); enabled: root.on("find"); activated => { Cmd.run("find", ""); } }
+            }
+            MenuSeparator { }
+            MenuItem { title: "Settings…"; role: MenuItemRole.preferences; shortcut: @keys(Control + ","); enabled: root.on("settings"); activated => { Cmd.run("settings", ""); } }
+        }
+        Menu {
+            title: "View";
+            Menu {
+                title: "Message List";
+                for c in [
+                    { title: "Columns", cmd: "message-list", target: "columns", on: root.checked("message-list", "columns") },
+                    { title: "Multiline", cmd: "message-list", target: "multiline", on: root.checked("message-list", "multiline") },
+                ]: MenuItem {
+                    title: c.title; checkable: true; checked: c.on; enabled: root.on(c.cmd);
+                    activated => { root.pick(c.cmd, c.target); }
+                }
+            }
+            Menu {
+                title: "Reading Pane";
+                for c in [
+                    { title: "Right", cmd: "reading-pane", target: "right", on: root.checked("reading-pane", "right") },
+                    { title: "Bottom", cmd: "reading-pane", target: "bottom", on: root.checked("reading-pane", "bottom") },
+                    { title: "Hidden", cmd: "reading-pane", target: "hidden", on: root.checked("reading-pane", "hidden") },
+                ]: MenuItem {
+                    title: c.title; checkable: true; checked: c.on; enabled: root.on(c.cmd);
+                    activated => { root.pick(c.cmd, c.target); }
+                }
+            }
+            Menu {
+                title: "Preview Lines";
+                for c in [
+                    { title: "0", cmd: "preview-lines", target: "0", on: root.checked("preview-lines", "0") },
+                    { title: "1", cmd: "preview-lines", target: "1", on: root.checked("preview-lines", "1") },
+                    { title: "2", cmd: "preview-lines", target: "2", on: root.checked("preview-lines", "2") },
+                    { title: "3", cmd: "preview-lines", target: "3", on: root.checked("preview-lines", "3") },
+                    { title: "4", cmd: "preview-lines", target: "4", on: root.checked("preview-lines", "4") },
+                    { title: "5", cmd: "preview-lines", target: "5", on: root.checked("preview-lines", "5") },
+                ]: MenuItem {
+                    title: c.title; checkable: true; checked: c.on; enabled: root.on(c.cmd);
+                    activated => { root.pick(c.cmd, c.target); }
+                }
+            }
+            Menu {
+                title: "Columns";
+                for c in [
+                    { title: "Account", cmd: "col-account", target: "", on: root.checked("col-account", "") },
+                    { title: "Account Color", cmd: "col-account-color", target: "", on: root.checked("col-account-color", "") },
+                    { title: "Attachments", cmd: "col-attach", target: "", on: root.checked("col-attach", "") },
+                    { title: "Correspondents", cmd: "col-from", target: "", on: root.checked("col-from", "") },
+                    { title: "Date", cmd: "col-date", target: "", on: root.checked("col-date", "") },
+                    { title: "Flags", cmd: "col-flag", target: "", on: root.checked("col-flag", "") },
+                    { title: "Mailbox", cmd: "col-mailbox", target: "", on: root.checked("col-mailbox", "") },
+                    { title: "Priority", cmd: "col-priority", target: "", on: root.checked("col-priority", "") },
+                    { title: "Recipients", cmd: "col-to", target: "", on: root.checked("col-to", "") },
+                    { title: "Size", cmd: "col-size", target: "", on: root.checked("col-size", "") },
+                    { title: "Status", cmd: "col-status", target: "", on: root.checked("col-status", "") },
+                    { title: "Tags", cmd: "col-tags", target: "", on: root.checked("col-tags", "") },
+                ]: MenuItem {
+                    title: c.title; checkable: true; checked: c.on; enabled: root.on(c.cmd);
+                    activated => { root.pick(c.cmd, c.target); }
+                }
+                MenuSeparator { }
+                MenuItem { title: "Reset Columns"; enabled: root.on("reset-columns"); activated => { Cmd.run("reset-columns", ""); } }
+            }
+            Menu {
+                title: "Sort By";
+                for c in [{ title: "Account", key: "account" }, { title: "Attachments", key: "attach" }, { title: "Correspondents", key: "from" }, { title: "Date", key: "date" }, { title: "Flags", key: "flag" }, { title: "Mailbox", key: "mailbox" }, { title: "Priority", key: "priority" }, { title: "Recipients", key: "to" }, { title: "Size", key: "size" }, { title: "Status", key: "status" }, { title: "Tags", key: "tags" }, { title: "Subject", key: "subject" }]: MenuItem {
+                    title: c.title; enabled: root.on("sort"); activated => { Cmd.run("sort", c.key); }
+                }
+            }
+            Menu {
+                title: "Threads";
+                for c in [
+                    { title: "Threaded", cmd: "threads", target: "", on: root.checked("threads", "") },
+                ]: MenuItem {
+                    title: c.title; checkable: true; checked: c.on; enabled: root.on(c.cmd);
+                    activated => { root.pick(c.cmd, c.target); }
+                }
+                MenuSeparator { }
+                MenuItem { title: "Expand All Threads"; enabled: root.on("threads-expand"); activated => { Cmd.run("threads-expand", ""); } }
+                MenuItem { title: "Collapse All Threads"; enabled: root.on("threads-collapse"); activated => { Cmd.run("threads-collapse", ""); } }
+            }
+            MenuSeparator { }
+            Menu {
+                title: "Default Message Format";
+                for c in Shell.html ? [
+                    { title: "Clean HTML", target: "clean", on: root.checked("default-body-view", "clean") },
+                    { title: "Original HTML", target: "original", on: root.checked("default-body-view", "original") },
+                    { title: "Plain Text", target: "text", on: root.checked("default-body-view", "text") },
+                ] : [
+                    { title: "HTML as Text", target: "clean", on: root.checked("default-body-view", "clean") },
+                    { title: "Plain Text", target: "text", on: root.checked("default-body-view", "text") },
+                ]: MenuItem {
+                    title: c.title; checkable: true; checked: c.on; enabled: root.on("default-body-view");
+                    activated => { root.pick("default-body-view", c.target); }
+                }
+            }
+            Menu {
+                title: "Headers";
+                MenuItem { title: "All Headers"; enabled: root.on("headers"); activated => { Cmd.run("headers", ""); } }
+                MenuItem { title: "Message Source"; shortcut: @keys(Control + U); enabled: root.on("source"); activated => { Cmd.run("source", ""); } }
+            }
+            MenuItem { title: "Links…"; enabled: root.on("links"); activated => { Cmd.run("links", ""); } }
+            MenuItem { title: "Open in Browser"; enabled: root.on("browser"); activated => { Cmd.run("browser", ""); } }
+            MenuSeparator { }
+            Menu {
+                title: "Zoom";
+                MenuItem { title: "Bigger Text"; shortcut: @keys(Control + Plus); enabled: root.on("zoom-in"); activated => { Cmd.run("zoom-in", ""); } }
+                MenuItem { title: "Smaller Text"; shortcut: @keys(Control + "-"); enabled: root.on("zoom-out"); activated => { Cmd.run("zoom-out", ""); } }
+                MenuItem { title: "Actual Size"; shortcut: @keys(Control + "0"); enabled: root.on("zoom-reset"); activated => { Cmd.run("zoom-reset", ""); } }
+            }
+            for c in [
+                { title: "Folder Pane", cmd: "folder-pane", target: "", on: root.checked("folder-pane", "") },
+            ]: MenuItem {
+                title: c.title; checkable: true; checked: c.on; enabled: root.on(c.cmd);
+                activated => { root.pick(c.cmd, c.target); }
+            }
+        }
+        Menu {
+            title: "Go";
+            Menu {
+                title: "Next";
+                MenuItem { title: "Message   (F)"; enabled: root.on("go-next"); activated => { Cmd.run("go-next", ""); } }
+                MenuItem { title: "Unread Message   (N)"; enabled: root.on("go-next-unread"); activated => { Cmd.run("go-next-unread", ""); } }
+                MenuItem { title: "Thread"; enabled: root.on("go-next-thread"); activated => { Cmd.run("go-next-thread", ""); } }
+            }
+            Menu {
+                title: "Previous";
+                MenuItem { title: "Message   (B)"; enabled: root.on("go-prev"); activated => { Cmd.run("go-prev", ""); } }
+                MenuItem { title: "Unread Message   (P)"; enabled: root.on("go-prev-unread"); activated => { Cmd.run("go-prev-unread", ""); } }
+                MenuItem { title: "Thread"; enabled: root.on("go-prev-thread"); activated => { Cmd.run("go-prev-thread", ""); } }
+            }
+            MenuSeparator { }
+            MenuItem { title: "Back"; shortcut: @keys(Alt + LeftArrow); enabled: root.on("go-back"); activated => { Cmd.run("go-back", ""); } }
+            MenuItem { title: "Forward"; shortcut: @keys(Alt + RightArrow); enabled: root.on("go-forward"); activated => { Cmd.run("go-forward", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Folder…"; enabled: root.on("go-folder"); activated => { Cmd.run("go-folder", ""); } }
+            MenuItem { title: "Previous Folder"; shortcut: @keys(Control + "["); enabled: root.on("folder-prev"); activated => { Cmd.run("folder-prev", ""); } }
+            MenuItem { title: "Next Folder"; shortcut: @keys(Control + "]"); enabled: root.on("folder-next"); activated => { Cmd.run("folder-next", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Today (Calendar)"; enabled: root.on("today"); activated => { Cmd.run("today", ""); } }
+        }
+        Menu {
+            title: "Folder";
+            MenuItem { title: "Get Mail for This Folder"; enabled: root.on("sync-folder"); activated => { Cmd.run("sync-folder", ""); } }
+            MenuItem { title: "Get All New Messages"; shortcut: @keys(F5); enabled: root.on("sync"); activated => { Cmd.run("sync", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "New Folder…"; enabled: root.on("folder-new"); activated => { Cmd.run("folder-new", ""); } }
+            MenuItem { title: "Rename Folder…"; enabled: root.on("folder-rename"); activated => { Cmd.run("folder-rename", ""); } }
+            MenuItem { title: "Delete Folder…"; enabled: root.on("folder-delete"); activated => { Cmd.run("folder-delete", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Mark All Read"; enabled: root.on("folder-read"); activated => { Cmd.run("folder-read", ""); } }
+            MenuItem { title: "Empty Trash…"; enabled: root.on("empty-trash"); activated => { Cmd.run("empty-trash", ""); } }
+            MenuItem { title: "Empty Spam…"; enabled: root.on("empty-junk"); activated => { Cmd.run("empty-junk", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Subscriptions…"; enabled: root.on("subscriptions"); activated => { Cmd.run("subscriptions", ""); } }
+            MenuItem { title: "New Saved Search…"; enabled: root.on("saved-search-new"); activated => { Cmd.run("saved-search-new", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Rebuild Search Index"; enabled: root.on("reindex-folder"); activated => { Cmd.run("reindex-folder", ""); } }
+        }
+        Menu {
+            title: "Message";
+            MenuItem { title: "Reply"; shortcut: @keys(Control + R); enabled: root.on("reply"); activated => { Cmd.run("reply", ""); } }
+            MenuItem { title: "Reply All"; shortcut: @keys(Control + Shift + R); enabled: root.on("reply-all"); activated => { Cmd.run("reply-all", ""); } }
+            MenuItem { title: "Reply to List"; shortcut: @keys(Control + Shift + L); enabled: root.on("reply-list"); activated => { Cmd.run("reply-list", ""); } }
+            MenuItem { title: "Forward"; shortcut: @keys(Control + L); enabled: root.on("forward"); activated => { Cmd.run("forward", ""); } }
+            MenuItem { title: "Forward as Attachment"; enabled: root.on("forward-attached"); activated => { Cmd.run("forward-attached", ""); } }
+            MenuItem { title: "Redirect…"; enabled: root.on("redirect"); activated => { Cmd.run("redirect", ""); } }
+            MenuItem { title: "Edit as New / Edit Draft"; shortcut: @keys(Control + E); enabled: root.on("edit-new"); activated => { Cmd.run("edit-new", ""); } }
+            MenuItem { title: "Send Again"; enabled: root.on("send-again"); activated => { Cmd.run("send-again", ""); } }
+            MenuItem { title: "Scheduled Messages…"; enabled: root.on("scheduled"); activated => { Cmd.run("scheduled", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Open in New Window"; enabled: root.on("open-window"); activated => { Cmd.run("open-window", ""); } }
+            MenuItem { title: "Open in Conversation"; enabled: root.on("open-conversation"); activated => { Cmd.run("open-conversation", ""); } }
+            MenuSeparator { }
+            Menu {
+                title: "Mark";
+                MenuItem { title: "Read / Unread   (M)"; shortcut: root.mac ? @keys(Meta + M) : @keys(Control + M); enabled: root.on("toggle-read"); activated => { Cmd.run("toggle-read", ""); } }
+                MenuSeparator { }
+                MenuItem { title: "As Spam   (J)"; enabled: root.on("junk"); activated => { Cmd.run("junk", ""); } }
+                MenuItem { title: "Folder Read"; enabled: root.on("folder-read"); activated => { Cmd.run("folder-read", ""); } }
+            }
+            Menu {
+                title: "Tag";
+                for tag[i] in Shell.tags: MenuItem {
+                    title: tag; enabled: root.on("tag-" + (i + 1)); activated => { Cmd.run("tag-" + (i + 1), ""); }
+                }
+                MenuSeparator { }
+                MenuItem { title: "Remove All Tags   (0)"; enabled: root.on("tag-0"); activated => { Cmd.run("tag-0", ""); } }
+            }
+            MenuSeparator { }
+            Menu {
+                title: "Flag";
+                for flag in Marks.flags: MenuItem {
+                    title: flag.name; icon: flag.icon; enabled: root.on("flag-color"); activated => { Cmd.run("flag-color", flag.name); }
+                }
+                MenuSeparator { }
+                MenuItem { title: "Clear Flag"; enabled: root.on("flag-color"); activated => { Cmd.run("flag-color", "clear"); } }
+                MenuItem { title: "Toggle Flag"; shortcut: @keys(Control + J); enabled: root.on("toggle-flag"); activated => { Cmd.run("toggle-flag", ""); } }
+            }
+            Menu {
+                title: "Set Priority";
+                for c in [{ title: "↓   Low", key: "low" }, { title: "!    Normal", key: "normal" }, { title: "!!   High", key: "high" }]: MenuItem {
+                    title: c.title; enabled: root.on("set-priority"); activated => { Cmd.run("set-priority", c.key); }
+                }
+                MenuSeparator { }
+                MenuItem { title: "Use Original Priority"; enabled: root.on("set-priority"); activated => { Cmd.run("set-priority", "original"); } }
+            }
+            MenuSeparator { }
+            MenuItem { title: "Archive   (A)"; enabled: root.on("archive"); activated => { Cmd.run("archive", ""); } }
+            MenuItem { title: "Move To…"; shortcut: @keys(Control + Shift + M); enabled: root.on("move"); activated => { Cmd.run("move", ""); } }
+            MenuItem { title: "Copy To…"; enabled: root.on("copy"); activated => { Cmd.run("copy", ""); } }
+            MenuItem { title: "Move Again"; shortcut: @keys(Control + Alt + M); enabled: root.on("move-again"); activated => { Cmd.run("move-again", ""); } }
+            MenuItem { title: "Delete"; enabled: root.on("delete"); activated => { Cmd.run("delete", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Mute Thread   (K)"; enabled: root.on("mute"); activated => { Cmd.run("mute", ""); } }
+            MenuItem { title: "Block Sender…"; enabled: root.on("block"); activated => { Cmd.run("block", ""); } }
+            MenuItem { title: "Add Sender to Address Book"; enabled: root.on("add-sender"); activated => { Cmd.run("add-sender", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Create Task from Message…"; enabled: root.on("task-from-message"); activated => { Cmd.run("task-from-message", ""); } }
+            MenuItem { title: "Create Rule from Message…"; enabled: root.on("rule-from-message"); activated => { Cmd.run("rule-from-message", ""); } }
+            MenuItem { title: "Apply Rules"; enabled: root.on("apply-rules"); activated => { Cmd.run("apply-rules", ""); } }
+        }
+        Menu {
+            title: "Tools";
+            MenuItem { title: "Address Book"; shortcut: @keys(Control + Shift + B); enabled: root.on("address-book"); activated => { Cmd.run("address-book", ""); } }
+            MenuItem { title: "Calendar"; shortcut: @keys(Control + Shift + C); enabled: root.on("calendar"); activated => { Cmd.run("calendar", ""); } }
+            MenuItem { title: "Tasks"; enabled: root.on("tasks"); activated => { Cmd.run("tasks", ""); } }
+            MenuItem { title: "Stored Files…"; enabled: root.on("stored-files"); activated => { Cmd.run("stored-files", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Rules…"; enabled: root.on("rules"); activated => { Cmd.run("rules", ""); } }
+            MenuItem { title: "Run Rules on Folder"; enabled: root.on("run-rules-folder"); activated => { Cmd.run("run-rules-folder", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "OpenPGP and S/MIME Keys…"; enabled: root.on("keys"); activated => { Cmd.run("keys", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Activity"; enabled: root.on("activity"); activated => { Cmd.run("activity", ""); } }
+            MenuItem { title: "Connection Doctor"; enabled: root.on("doctor"); activated => { Cmd.run("doctor", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Export Accounts…"; enabled: root.on("accounts-export"); activated => { Cmd.run("accounts-export", ""); } }
+            MenuItem { title: "Import Accounts…"; enabled: root.on("accounts-import"); activated => { Cmd.run("accounts-import", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Open Log File"; enabled: root.on("open-log"); activated => { Cmd.run("open-log", ""); } }
+        }
+        Menu {
+            title: "Window";
+            if root.mac: MenuItem { title: "Minimize"; shortcut: @keys(Control + M); enabled: Cmd.enabled(Cmd.rev, "minimize"); activated => { Cmd.run("minimize", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Message Viewer"; enabled: root.on("main-window"); activated => { Cmd.run("main-window", ""); } }
+            MenuItem { title: "Bring All to Front"; enabled: root.on("front"); activated => { Cmd.run("front", ""); } }
+            MenuSeparator { }
+            for name[i] in Shell.windows: MenuItem {
+                title: name; enabled: root.on("window"); activated => { Cmd.run("window", i); }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem { title: "Keyboard Shortcuts"; shortcut: @keys(Control + "?"); enabled: root.on("shortcuts"); activated => { Cmd.run("shortcuts", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Copy Redacted Diagnostics"; enabled: root.on("copy-diagnostics"); activated => { Cmd.run("copy-diagnostics", ""); } }
+            MenuItem { title: "Open Log File"; enabled: root.on("open-log"); activated => { Cmd.run("open-log", ""); } }
+            MenuItem { title: "Open Data Folder"; enabled: root.on("open-data"); activated => { Cmd.run("open-data", ""); } }
+            MenuItem { title: "Connection Doctor"; enabled: root.on("doctor"); activated => { Cmd.run("doctor", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "About Thurn"; role: MenuItemRole.about; enabled: root.on("about"); activated => { Cmd.run("about", ""); } }
+        }
+    }
+    // An own box, so a menu bar drawn in the window moves the content down.
+    Rectangle { @children }
+}

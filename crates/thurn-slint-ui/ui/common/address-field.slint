@@ -1,0 +1,119 @@
+// Use: AddressField per line, one AddressList last in the window, export Addresses,
+// then `addresses!(crate::ui::<area>, gui, &window);` in Rust.
+import { LineEdit } from "std-widgets.slint";
+import { Label, DimLabel, Theme } from "widgets.slint";
+
+export global Addresses {
+    in property <[string]> labels;
+    in property <[string]> notes;
+    in-out property <int> selected;
+    in-out property <int> picked: -1;
+    out property <bool> open: labels.length > 0;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <length> width;
+    callback find(text: string);
+    callback hide();
+    /// Text of the field after this suggestion was taken.
+    callback complete(text: string, index: int) -> string;
+    complete(text, index) => { text }
+}
+
+export component AddressField inherits VerticalLayout {
+    in-out property <string> text <=> edit.text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> enabled: true;
+    /// Field holds one entry. Taking a suggestion also accepts it.
+    in property <bool> single;
+    out property <bool> has-focus: edit.has-focus;
+    /// Also runs after a suggestion was taken.
+    callback edited(text: string);
+    callback accepted(text: string);
+    property <int> picked: Addresses.picked;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    forward-focus: edit;
+
+    function take(index: int) {
+        edit.text = Addresses.complete(edit.text, index);
+        Addresses.hide();
+        edit.set-selection-offsets(1000000, 1000000);
+        root.edited(edit.text);
+        if (root.single) { root.accepted(edit.text); }
+    }
+    changed picked => {
+        if (root.picked >= 0 && edit.has-focus) {
+            root.take(root.picked);
+            Addresses.picked = -1;
+        }
+    }
+    edit := LineEdit {
+        font-size: Theme.font;
+        enabled: root.enabled;
+        placeholder-text: root.placeholder;
+        accessible-label: root.label;
+        property <bool> focused: self.has-focus;
+        changed focused => { if (!self.focused) { Addresses.hide(); } }
+        edited(text) => {
+            Addresses.x = self.absolute-position.x;
+            Addresses.y = self.absolute-position.y + self.height;
+            Addresses.width = self.width;
+            Addresses.selected = 0;
+            root.edited(text);
+            Addresses.find(text);
+        }
+        accepted(text) => { root.accepted(text); }
+        key-pressed(event) => {
+            if (!Addresses.open) { return reject; }
+            if (event.text == Key.DownArrow) { Addresses.selected = min(Addresses.selected + 1, Addresses.labels.length - 1); return accept; }
+            if (event.text == Key.UpArrow) { Addresses.selected = max(Addresses.selected - 1, 0); return accept; }
+            if (event.text == Key.Tab || event.text == Key.Return) { root.take(Addresses.selected); return accept; }
+            if (event.text == Key.Escape) { Addresses.hide(); return accept; }
+            reject
+        }
+    }
+    public function grab() { edit.focus(); }
+    public function select-all() { edit.select-all(); }
+}
+
+/// Suggestions below the focused field. Keep focus in the field, so no PopupWindow.
+export component AddressList inherits Rectangle {
+    if Addresses.open: Rectangle {
+        x: Addresses.x;
+        y: Addresses.y;
+        width: Addresses.width;
+        height: rows.preferred-height;
+        background: Theme.background;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: Theme.radius;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: #00000050;
+        accessible-role: list;
+        accessible-label: "Address suggestions";
+        accessible-item-count: Addresses.labels.length;
+        rows := VerticalLayout {
+            padding: 4px;
+            for label[i] in Addresses.labels: Rectangle {
+                property <bool> chosen: i == Addresses.selected;
+                border-radius: Theme.radius;
+                background: chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: label;
+                accessible-item-selectable: true;
+                accessible-item-selected: chosen;
+                accessible-item-index: i;
+                accessible-action-default => { Addresses.picked = i; }
+                touch := TouchArea { clicked => { Addresses.picked = i; } }
+                HorizontalLayout {
+                    padding: 5px;
+                    spacing: 12px;
+                    Label { text: label; horizontal-stretch: 1; color: chosen ? Theme.on-selected : Theme.foreground; }
+                    DimLabel { text: Addresses.notes[i]; overflow: clip; color: chosen ? Theme.on-selected : Theme.dim; }
+                }
+            }
+        }
+    }
+}

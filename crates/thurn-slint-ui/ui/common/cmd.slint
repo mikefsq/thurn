@@ -1,0 +1,11 @@
+/// Every menu item, button and shortcut runs a named command. Names equal the GTK action names,
+/// such as "reply" or "flag-color" with target "Red".
+export global Cmd {
+    /// Rust raises it after any enabled or checked change. Pass it to the two questions below.
+    in property <int> rev;
+    pure callback enabled(rev: int, name: string) -> bool;
+    pure callback checked(rev: int, name: string, target: string) -> bool;
+    callback run(name: string, target: string);
+    enabled(rev, name) => { true }
+    checked(rev, name, target) => { false }
+}

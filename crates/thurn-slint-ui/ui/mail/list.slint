@@ -1,0 +1,110 @@
+import { Button, ListView } from "std-widgets.slint";
+import { Theme, Label, DimLabel } from "../common/widgets.slint";
+import { Messages, Feedback } from "list/state.slint";
+import { MessageLine } from "list/row.slint";
+import { ListHeader } from "list/header.slint";
+import { RowMenuArea } from "list/menu.slint";
+export { Messages }
+
+component FeedbackPanel inherits VerticalLayout {
+    in property <Feedback> feedback;
+    alignment: center;
+    spacing: 6px;
+    padding: Theme.margin;
+    Label { text: root.feedback.title; wrap: word-wrap; horizontal-alignment: center; accessible-role: AccessibleRole.text; }
+    if root.feedback.detail != "": DimLabel { text: root.feedback.detail; wrap: word-wrap; horizontal-alignment: center; accessible-role: AccessibleRole.text; }
+    HorizontalLayout {
+        alignment: center;
+        spacing: Theme.gap;
+        if root.feedback.clear: Button { text: "Clear Filters"; clicked => { Messages.clear-filters(); } }
+        if root.feedback.retry: Button { text: "Retry"; clicked => { Messages.retry(); } }
+    }
+}
+
+export component MessagePane inherits Rectangle {
+    property <int> grab: Messages.grab;
+    property <length> copies-x;
+    property <length> copies-y;
+    property <length> sample-width: sample.preferred-width;
+    property <length> header-height: Messages.multiline ? 0px : header.height;
+    function measure() {
+        Messages.width = list.visible-width;
+        Messages.height = list.visible-height;
+        Messages.date-width = ceil(sample-width / 1px) * 1px + 16px;
+        Messages.resized();
+    }
+    function open-menu(row: int, at: Point) {
+        if (Messages.open-menu(row)) { menu.open(at); }
+    }
+    changed grab => { keys.focus(); }
+    changed sample-width => { measure(); }
+    init => { measure(); }
+    clip: true;
+    background: Theme.raised;
+
+    sample := Text { visible: false; font-size: Theme.font; font-weight: 700; text: "Wed  23:58\nSep 28  23:58\n2026-08-28"; accessible-role: none; }
+    header := ListHeader { y: 0; visible: !Messages.multiline; view-width: list.visible-width; }
+    keys := FocusScope {
+        y: root.header-height;
+        height: root.height - self.y;
+        changed has-focus => { Messages.focused = self.has-focus; }
+        key-pressed(event) => {
+            if (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                root.open-menu(-1, { x: 40px, y: root.header-height + 20px });
+                return accept;
+            }
+            Messages.key(event) ? accept : reject
+        }
+        list := ListView {
+            accessible-label: "Messages";
+            mouse-drag-pan-enabled: false;
+            content-y <=> Messages.scroll-y;
+            content-x <=> Messages.scroll-x;
+            content-width: max(self.visible-width, Messages.multiline ? 0px : Messages.columns-width);
+            horizontal-scrollbar-policy: !Messages.multiline && Messages.columns-width > self.visible-width ? ScrollBarPolicy.as-needed : ScrollBarPolicy.always-off;
+            changed visible-width => { root.measure(); }
+            changed visible-height => { root.measure(); }
+            changed content-y => { Messages.scrolled(); }
+            for row[i] in Messages.rows: line := MessageLine {
+                mail: row;
+                index: i;
+                grab => { keys.focus(); }
+                menu(x, y) => { root.open-menu(i, { x: line.absolute-position.x - root.absolute-position.x + x, y: line.absolute-position.y - root.absolute-position.y + y }); }
+                copies(x, y) => {
+                    root.copies-x = line.absolute-position.x - root.absolute-position.x + x;
+                    root.copies-y = line.absolute-position.y - root.absolute-position.y + Messages.row-height;
+                    sent.show();
+                }
+            }
+        }
+    }
+    if Messages.feedback.title != "": FeedbackPanel { y: root.header-height; height: root.height - self.y; feedback: Messages.feedback; }
+    menu := RowMenuArea { width: 100%; height: 100%; visible: false; }
+    sent := PopupWindow {
+        x: min(root.copies-x, max(0px, root.width - self.width));
+        y: root.copies-y;
+        close-policy: close-on-click-outside;
+        width: min(520px, max(200px, root.width - 40px));
+        Rectangle {
+            background: Theme.background;
+            border-width: 1px;
+            border-color: Theme.ink.with-alpha(0.25);
+            border-radius: Theme.radius;
+            VerticalLayout {
+                padding: 6px;
+                if Messages.copies-note != "": Label { text: Messages.copies-note; accessible-role: AccessibleRole.text; }
+                for copy[i] in Messages.copies: Rectangle {
+                    height: Theme.font * 2;
+                    border-radius: Theme.radius;
+                    background: touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: copy.text;
+                    accessible-action-default => { touch.clicked(); }
+                    Label { x: 6px; width: parent.width - 12px; height: 100%; text: copy.text; accessible-role: none; }
+                    touch := TouchArea { clicked => { Messages.open-copy(i); sent.close(); } }
+                    Tooltip { text: @markdown("\{copy.tip}"); }
+                }
+            }
+        }
+    }
+}

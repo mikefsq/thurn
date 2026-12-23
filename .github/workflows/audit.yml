@@ -43,11 +43,11 @@ jobs:
           tar xf "$RUNNER_TEMP/deny.tgz" -C "$RUNNER_TEMP" --strip-components=1 --wildcards '*/cargo-deny'
           PATH="$RUNNER_TEMP:$PATH" cargo deny --locked check advisories bans sources
 
-      - name: Check GTK jobs for polling
+      - name: Check jobs for polling
         if: github.event_name != 'schedule'
         shell: bash
         run: |
-          # One-result GTK jobs must wake the main loop, never poll for completion.
-          if grep -rnE '\.try_recv\(' crates/thurn-gtk/src crates/thurn-app/src --include='*.rs' | grep -vE 'self\.rx\.try_recv|/jobs.rs:|// test-only receiver'; then
+          # One-result jobs must wake the main loop, never poll for completion.
+          if grep -rnE '\.try_recv\(' crates/thurn-app/src --include='*.rs' | grep -vE 'self\.rx\.try_recv|/jobs.rs:|// test-only receiver'; then
             exit 1
           fi

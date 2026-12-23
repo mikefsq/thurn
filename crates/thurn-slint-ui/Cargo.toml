@@ -1,0 +1,31 @@
+[package]
+name = "thurn-slint-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Slint screens for thurn. No mail code"
+
+# No tests inside. An empty test program would compile all screens again.
+[lib]
+test = false
+doctest = false
+
+[features]
+default = ["mail", "compose", "calendar", "tasks", "contacts", "settings", "tools"]
+mail = []
+compose = []
+calendar = []
+tasks = []
+contacts = []
+settings = []
+tools = []
+
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build = "1.19.1"

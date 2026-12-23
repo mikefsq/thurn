@@ -13,17 +13,15 @@ if [[ $1 == id ]]; then
         cargo -V
         case "$2" in
             (debian) cargo deb --version; dpkg-query -W ;;
-            (ci) dpkg-query -W libgtk-4-dev libglib2.0-dev libgpgme-dev libical-dev clang mold ;;
+            (ci) dpkg-query -W libfontconfig-dev libgpgme-dev libical-dev clang mold ;;
             (macos|windows)
-                pkg-config --atleast-version=4.12 gtk4
                 pkg-config --atleast-version=1.24.2 gpgme
                 if [[ $2 == macos ]]; then
                     xcodebuild -version
-                    brew list --versions gtk4 glib libical gpgme libgpg-error librsvg
+                    brew list --versions libical gpgme libgpg-error librsvg
                 else
                     read -r -a packages <<< "$UCRT64_BUILD_PACKAGES"
-                    pacman -Q "${packages[@]}" mingw-w64-ucrt-x86_64-glib2
-                    pkg-config --modversion gio-2.0 cairo pango gdk-pixbuf-2.0 graphene-1.0
+                    pacman -Q "${packages[@]}"
                 fi ;;
             (*) exit 2 ;;
         esac

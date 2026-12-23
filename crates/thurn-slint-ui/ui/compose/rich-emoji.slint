@@ -1,0 +1,103 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+import { Theme, Label, ToolButton } from "../common/widgets.slint";
+
+component GroupButton inherits ToolButton {
+    in property <string> sign;
+    checkable: true;
+    horizontal-stretch: 1;
+    Text { text: root.sign; font-size: Theme.font * 1.2; accessible-role: none; }
+}
+
+/// Search field, groups and grid. Arrows move in the grid while typing goes to the search.
+export component EmojiChooser inherits Rectangle {
+    pure callback find(group: int, search: string) -> [string];
+    pure callback name(emoji: string) -> string;
+    callback chosen(emoji: string);
+    callback cancelled;
+
+    // Order of emojis::Group.
+    property <[string]> groups: ["Smileys & Emotion", "People & Body", "Animals & Nature", "Food & Drink", "Travel & Places", "Activities", "Objects", "Symbols", "Flags"];
+    property <int> group;
+    property <int> at;
+    property <int> columns: 9;
+    property <length> cell: (self.width - 26px) / columns;
+    property <[string]> found: root.find(group, search.text);
+
+    function go(to: int) {
+        at = max(0, min(found.length - 1, to));
+        // Integer part, since a division gives a fraction.
+        grid.content-y = min(-floor(at / columns) * cell + grid.height - cell, max(-floor(at / columns) * cell, grid.content-y));
+    }
+    function turn(to: int) {
+        search.text = "";
+        group = mod(to, groups.length);
+        go(0);
+    }
+
+    background: Theme.background;
+    border-color: Theme.line;
+    border-width: 1px;
+    border-radius: Theme.radius;
+    accessible-role: groupbox;
+    accessible-label: "Insert Emoji";
+    init => { search.focus(); }
+
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) { root.cancelled(); return accept; }
+            if (event.modifiers.control && event.text == Key.LeftArrow) { root.turn(root.group - 1); return accept; }
+            if (event.modifiers.control && event.text == Key.RightArrow) { root.turn(root.group + 1); return accept; }
+            if (event.modifiers.control || event.modifiers.alt || event.modifiers.shift || event.modifiers.meta) { return reject; }
+            if (event.text == Key.LeftArrow) { root.go(root.at - 1); return accept; }
+            if (event.text == Key.RightArrow) { root.go(root.at + 1); return accept; }
+            if (event.text == Key.UpArrow) { root.go(root.at < root.columns ? root.at : root.at - root.columns); return accept; }
+            if (event.text == Key.DownArrow) { root.go(root.at + root.columns); return accept; }
+            if (event.text == Key.PageUp) { root.go(root.at - 6 * root.columns); return accept; }
+            if (event.text == Key.PageDown) { root.go(root.at + 6 * root.columns); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 6px;
+            spacing: 6px;
+            search := LineEdit {
+                placeholder-text: "Search";
+                accessible-label: "Search emoji";
+                edited => { root.go(0); }
+                accepted => { if (root.found.length > 0) { root.chosen(root.found[root.at]); } }
+            }
+            HorizontalLayout {
+                for title[i] in root.groups: GroupButton {
+                    sign: root.find(i, "")[0];
+                    tip: title;
+                    checked: search.text == "" && i == root.group;
+                    clicked => { root.turn(i); search.focus(); }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                if root.found.length == 0: Label { text: "No results"; }
+                grid := ListView {
+                    for row in ceil(root.found.length / root.columns): Rectangle {
+                        height: root.cell;
+                        for column in root.columns: Rectangle {
+                            property <int> index: row * root.columns + column;
+                            property <string> emoji: root.found[self.index];
+                            x: column * root.cell;
+                            width: root.cell;
+                            height: root.cell;
+                            visible: self.index < root.found.length;
+                            border-radius: Theme.radius;
+                            background: self.index == root.at ? Theme.ink.with-alpha(0.18) : touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: root.name(self.emoji);
+                            accessible-action-default => { touch.clicked(); }
+                            Text { text: parent.emoji; font-size: Theme.font * 1.5; accessible-role: none; }
+                            touch := TouchArea { clicked => { root.chosen(parent.emoji); } }
+                        }
+                    }
+                }
+            }
+            Label { text: root.found.length > 0 ? root.name(root.found[root.at]) : ""; }
+        }
+    }
+}

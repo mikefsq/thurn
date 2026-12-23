@@ -1,0 +1,381 @@
+import { Button, CheckBox, ComboBox, LineEdit } from "std-widgets.slint";
+import { AppWindow, Blocker, DimLabel, Icon, Icons, Label, Line, Theme, ToolButton, Cmd, Frame } from "../common/widgets.slint";
+import { RichText, RichToolbar, RichTextEditor } from "rich-editor.slint";
+import { AddressField, AddressList, Addresses } from "../common/address-field.slint";
+
+export struct Attachment {
+    name: string,
+    size: string,
+    missing: bool,
+    can-share: bool,
+    /// Text of a shared file's link. "" for a normal attachment.
+    link: string,
+    /// Has its original file, so clearing the link attaches that.
+    can-unshare: bool,
+    can-renew: bool,
+    renew: bool,
+    renew-tip: string,
+}
+
+export struct StorageChoice { name: string, current: bool }
+
+component HeaderRow inherits HorizontalLayout {
+    in property <string> caption;
+    spacing: 12px;
+    vertical-stretch: 0;
+    DimLabel { text: root.caption; width: Theme.font * 5; horizontal-alignment: right; horizontal-stretch: 0; }
+    @children
+}
+
+component HeaderCheck inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> populated;
+    in-out property <bool> shown;
+    callback toggled(on: bool);
+    alignment: start;
+    area := Rectangle {
+        HorizontalLayout {
+            CheckBox {
+                text: root.text;
+                checked <=> root.shown;
+                enabled: !root.populated;
+                toggled => { root.toggled(self.checked); }
+            }
+        }
+        if root.populated: Tooltip { text: @markdown("Clear this field or reset it to its default to hide it"); }
+    }
+}
+
+component Tile inherits Rectangle {
+    in property <Attachment> file;
+    callback share;
+    callback unshare;
+    callback renew(on: bool);
+    callback remove;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.raised;
+    accessible-role: list-item;
+    accessible-label: file.name;
+    accessible-description: file.size;
+    HorizontalLayout {
+        padding: 5px;
+        spacing: 6px;
+        VerticalLayout { alignment: center; Icon { source: Icons.mail-attachment; tint: file.missing ? Theme.error : Theme.foreground; } }
+        Rectangle {
+            VerticalLayout {
+                alignment: center;
+                Label { text: file.name; max-width: Theme.font * 16; color: file.missing ? Theme.error : Theme.foreground; }
+                Label { text: file.size; color: file.missing ? Theme.error : Theme.dim; }
+            }
+            Tooltip { text: @markdown("\{file.missing ? "Not attached: the file is missing or was listed by a saved draft. Attach it again or remove it before sending." : file.name}"); }
+        }
+        if file.can-share: VerticalLayout {
+            alignment: center;
+            Button { text: "Share as Link"; clicked => { root.share(); } }
+        }
+        if file.link != "": VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            if file.can-unshare: Rectangle {
+                HorizontalLayout {
+                    CheckBox { text: file.link; checked: true; toggled => { root.unshare(); } }
+                }
+                Tooltip { text: @markdown("Anyone with the link can download the file. Clear to attach the original file directly."); }
+            }
+            if !file.can-unshare: Label {
+                text: file.link;
+                max-width: Theme.font * 21;
+                Tooltip { text: @markdown("\{file.link}\nAnyone with the link can download the file."); }
+            }
+            if file.can-renew: Rectangle {
+                HorizontalLayout {
+                    CheckBox { text: "Renew on Send"; checked: file.renew; toggled => { root.renew(self.checked); } }
+                }
+                Tooltip { text: @markdown("\{file.renew-tip}"); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ToolButton { icon: Icons.window-close; tip: "Remove"; clicked => { root.remove(); } }
+        }
+    }
+}
+
+export component ComposeWindow inherits AppWindow {
+    escape-closes: false;
+    preferred-width: 900px;
+    preferred-height: 720px;
+    min-width: Theme.font * 40;
+    min-height: Theme.font * 26;
+
+    in property <string> heading;
+    in property <bool> busy;
+    in property <bool> scheduled;
+    /// "" hides the Reply All switch.
+    in property <string> toggle-text;
+    in-out property <int> format;
+    in-out property <string> status;
+    in property <bool> status-error;
+    in property <string> audience;
+    in property <string> audience-tip;
+
+    in property <[string]> senders;
+    in-out property <int> sender;
+    /// Last entry of the From list takes a typed address.
+    out property <bool> other-sender: sender == senders.length - 1;
+    in-out property <string> from-other;
+    in-out property <string> to;
+    in-out property <string> cc;
+    in-out property <string> bcc;
+    in-out property <string> reply-to;
+    in-out property <string> subject;
+    in-out property <int> priority;
+    in-out property <bool> show-cc;
+    in-out property <bool> show-bcc;
+    in-out property <bool> show-reply-to;
+    in-out property <bool> show-priority;
+    in-out property <int> security;
+    in-out property <int> protocol;
+    in property <bool> show-security;
+
+    in property <[Attachment]> attachments;
+    /// Empty: file sharing is not set up for this sender.
+    in property <string> storage;
+    in property <[StorageChoice]> storages;
+
+    callback send;
+    callback send-later;
+    callback save;
+    callback save-template;
+    callback attach;
+    callback switch-audience;
+    callback format-picked;
+    callback sender-picked;
+    callback from-edited;
+    callback security-picked;
+    callback recipients-edited;
+    /// Any field or the text changed.
+    callback touched;
+    callback header-toggled(name: string, on: bool);
+    callback share-local;
+    callback share-stored;
+    callback set-up-sharing;
+    callback use-storage(index: int);
+    callback share-file(index: int);
+    callback unshare-file(index: int);
+    callback renew-file(index: int, on: bool);
+    callback remove-file(index: int);
+
+    public function focus-to() { to-field.grab(); }
+
+    title: heading;
+    property <bool> compact: self.width < Theme.font * (toggle-text != "" ? 66 : 53);
+    property <string> all-fields: "\{sender}|\{from-other}|\{to}|\{cc}|\{bcc}|\{reply-to}|\{subject}|\{priority}|\{security}|\{protocol}|\{format}";
+    changed all-fields => { root.touched(); }
+    property <int> text-rev: RichText.state.rev;
+    changed text-rev => { root.touched(); }
+    property <string> recipients: "\{to}|\{cc}|\{bcc}";
+    changed recipients => { root.recipients-edited(); }
+    changed cc => { if (root.cc != "") { root.show-cc = true; } }
+    changed bcc => { if (root.bcc != "") { root.show-bcc = true; } }
+    changed reply-to => { if (root.reply-to != "") { root.show-reply-to = true; } }
+    changed priority => { if (root.priority != 0) { root.show-priority = true; } }
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.modifiers.control && event.text == Key.Return) { root.send(); return accept; }
+            if (event.modifiers.control && event.modifiers.shift && event.text.to-lowercase() == "v") { Cmd.run("paste-quote", ""); return accept; }
+            reject
+        }
+        VerticalLayout {
+            // Fixed place, so `compact` may depend on the width.
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.height;
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 4px;
+                alignment: start;
+                vertical-stretch: 0;
+                ToolButton { text: root.scheduled ? "Send Now" : "Send"; primary: true; tip: "Send (Ctrl+Enter). Undo is available briefly."; clicked => { root.send(); } }
+                if !root.compact: ToolButton { text: root.scheduled ? "Change Schedule…" : "Send Later…"; tip: "Save in Drafts until the scheduled send time"; clicked => { root.send-later(); } }
+                ToolButton { text: "Save Draft"; clicked => { root.save(); } }
+                if !root.compact: ToolButton { text: "Cancel"; clicked => { Frame.close(); } }
+                Line { vertical: true; }
+                ToolButton { text: "Attach…"; clicked => { root.attach(); } }
+                share-menu := ContextMenuArea {
+                    enabled: false;
+                    Menu {
+                        if root.storage != "": MenuItem { title: "Choose Local Files…"; activated => { root.share-local(); } }
+                        if root.storage != "": MenuItem { title: "Share Stored File…"; activated => { root.share-stored(); } }
+                        if root.storage == "": MenuItem { title: "Set Up File Sharing…"; activated => { root.set-up-sharing(); } }
+                        MenuSeparator { }
+                        for s[i] in root.storages: MenuItem { title: s.name; enabled: !s.current; activated => { root.use-storage(i); } }
+                    }
+                    HorizontalLayout {
+                        share-button := ToolButton {
+                            text: "Share File…";
+                            menu: true;
+                            tip: root.storage != "" ? "Share files using " + root.storage : "Set up file sharing for this sender";
+                            clicked => { share-menu.show({ x: 0px, y: share-button.height }); }
+                        }
+                    }
+                }
+                if root.toggle-text != "" && !root.compact: ToolButton { icon: @image-url("../icons/swap.svg"); text: root.toggle-text; clicked => { root.switch-audience(); } }
+                more-button := ToolButton {
+                    text: "More";
+                    menu: true;
+                    tip: "More toolbar actions";
+                    clicked => { more.show(); }
+                    more := PopupWindow {
+                        x: min(0px, root.width - parent.absolute-position.x - self.width - 8px);
+                        y: parent.height + 2px;
+                        width: Theme.font * 17;
+                        close-policy: PopupClosePolicy.close-on-click-outside;
+                        Rectangle {
+                            background: Theme.background;
+                            border-width: 1px;
+                            border-color: Theme.line;
+                            border-radius: Theme.radius;
+                            VerticalLayout {
+                                padding: 6px;
+                                spacing: 2px;
+                                if root.compact: ToolButton { text: root.scheduled ? "Change Schedule…" : "Send Later…"; tip: "Save in Drafts until the scheduled send time"; clicked => { root.send-later(); more.close(); } }
+                                if root.compact: ToolButton { text: "Cancel"; clicked => { Frame.close(); more.close(); } }
+                                if root.compact && root.toggle-text != "": ToolButton { icon: @image-url("../icons/swap.svg"); text: root.toggle-text; clicked => { root.switch-audience(); more.close(); } }
+                                ToolButton { text: "Save as Template"; tip: "Save in Templates for reuse"; clicked => { root.save-template(); more.close(); } }
+                                HeaderCheck { text: "Reply-To"; populated: root.reply-to != ""; shown <=> root.show-reply-to; toggled(on) => { root.header-toggled(self.text, on); } }
+                                HeaderCheck { text: "Priority"; populated: root.priority != 0; shown <=> root.show-priority; toggled(on) => { root.header-toggled(self.text, on); } }
+                            }
+                        }
+                    }
+                }
+                Line { vertical: true; }
+                Rectangle {
+                    HorizontalLayout {
+                        ComboBox {
+                            accessible-label: "Format";
+                            model: ["Plain Text", "Rich Text"];
+                            current-index <=> root.format;
+                            selected => { root.format-picked(); }
+                        }
+                    }
+                    Tooltip { text: @markdown("Rich text is sent as HTML with a plain-text version"); }
+                }
+            }
+            VerticalLayout {
+                padding: 8px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                vertical-stretch: 0;
+                HeaderRow {
+                    caption: "From";
+                    ComboBox {
+                        accessible-label: "From";
+                        horizontal-stretch: 1;
+                        model: root.senders;
+                        current-index <=> root.sender;
+                        selected => { root.sender-picked(); }
+                    }
+                    if root.other-sender: Rectangle {
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            LineEdit {
+                                init => { self.focus(); }
+                                text <=> root.from-other;
+                                accessible-label: "Other address";
+                                placeholder-text: "Name <address@example.com>";
+                                edited => { root.from-edited(); }
+                            }
+                        }
+                        Tooltip { text: @markdown("Send through the selected account. Its server may reject an unrecognized address."); }
+                    }
+                }
+                HeaderRow {
+                    caption: "To";
+                    to-field := AddressField { label: "To"; text <=> root.to; }
+                    HeaderCheck { text: "Cc"; populated: root.cc != ""; shown <=> root.show-cc; toggled(on) => { root.header-toggled(self.text, on); } }
+                    HeaderCheck { text: "Bcc"; populated: root.bcc != ""; shown <=> root.show-bcc; toggled(on) => { root.header-toggled(self.text, on); } }
+                }
+                if root.show-cc: HeaderRow { caption: "Cc"; AddressField { label: "Cc"; text <=> root.cc; } }
+                if root.show-bcc: HeaderRow { caption: "Bcc"; AddressField { label: "Bcc"; text <=> root.bcc; } }
+                if root.show-reply-to: HeaderRow {
+                    caption: "Reply-To";
+                    LineEdit { accessible-label: "Reply-To"; placeholder-text: "(replies go to From)"; text <=> root.reply-to; }
+                }
+                HeaderRow { caption: "Subject"; LineEdit { accessible-label: "Subject"; text <=> root.subject; } }
+                if root.show-security: HeaderRow {
+                    caption: "Security";
+                    ComboBox {
+                        accessible-label: "Security";
+                        horizontal-stretch: 0;
+                        min-width: Theme.font * 26;
+                        model: ["Not signed or encrypted", "Signed", "Signed and encrypted", "Encrypted when every recipient has a key", "Encrypted"];
+                        current-index <=> root.security;
+                        selected => { root.security-picked(); }
+                    }
+                    ComboBox {
+                        accessible-label: "Protocol";
+                        horizontal-stretch: 0;
+                        model: ["OpenPGP", "S/MIME"];
+                        current-index <=> root.protocol;
+                        selected => { root.security-picked(); }
+                    }
+                    Rectangle { }
+                }
+                if root.show-priority: HeaderRow {
+                    caption: "Priority";
+                    ComboBox { accessible-label: "Priority"; horizontal-stretch: 1; model: ["Normal priority", "High priority", "Low priority"]; current-index <=> root.priority; }
+                }
+                if root.audience != "": HeaderRow {
+                    Label {
+                        text: root.audience;
+                        font-size: Theme.small;
+                        horizontal-stretch: 1;
+                        accessible-role: AccessibleRole.text;
+                        Tooltip { text: @markdown("\{root.audience-tip}"); }
+                    }
+                }
+            }
+            if root.attachments.length > 0: FlexboxLayout {
+                padding: 4px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                vertical-stretch: 0;
+                for file[i] in root.attachments: Tile {
+                    file: file;
+                    share => { root.share-file(i); }
+                    unshare => { root.unshare-file(i); }
+                    renew(on) => { root.renew-file(i, on); }
+                    remove => { root.remove-file(i); }
+                }
+            }
+            RichToolbar { }
+            Line { }
+            RichTextEditor { label: "Message text"; }
+            if root.status != "": HorizontalLayout {
+                padding: 3px;
+                padding-left: 12px;
+                padding-right: 12px;
+                vertical-stretch: 0;
+                Label {
+                    text: root.status;
+                    wrap: word-wrap;
+                    color: root.status-error ? Theme.error : Theme.foreground;
+                    accessible-role: AccessibleRole.text;
+                    accessible-live-region: polite;
+                }
+            }
+        }
+    }
+    AddressList { }
+    if root.busy: Rectangle { background: Theme.background.with-alpha(0.45); }
+    Blocker { active: root.busy; }
+}

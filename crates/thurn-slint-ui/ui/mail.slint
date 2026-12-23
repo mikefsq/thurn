@@ -1,0 +1,132 @@
+import { Theme, Cmd, Frame, Icons, Splitter } from "common/widgets.slint";
+import { FolderPane, SearchRow, Folders } from "mail/folders.slint";
+import { MessagePane, Messages } from "mail/list.slint";
+import { ReaderPane, Reader } from "mail/reader.slint";
+import { MessageWindow } from "mail/message-window.slint";
+import { Shell, StatusBar, Toolbar, SignInBanners, PendingSends, Welcome } from "mail/shell.slint";
+import { Side, SideBar } from "mail/sidebar.slint";
+import { MenuWindow } from "mail/menu.slint";
+import { MenuStrip } from "mail/menu-strip.slint";
+// One line per pane, so each pane's dialogs are listed apart.
+export { ScheduledWindow } from "mail/dialogs.slint";
+export { VipWindow, SearchEditor, SubscriptionsWindow, ServerFolderRow, PickFolderWindow } from "mail/folder-dialogs.slint";
+export { FolderRow, FolderIcon, FolderMenu, FolderMenuKind, IncludedAccount, SavedEntry, SearchHint, DropMark } from "mail/folders.slint";
+export { FolderSourceWindow } from "mail/list-dialogs.slint";
+export { SourceWindow, Hit } from "mail/message-window.slint";
+export { Theme, Cmd, Frame, Shell, Side, Folders, Messages, Reader, MessageWindow }
+
+/// List and reader. The panes stay alive when they move, so selection and scroll position survive.
+component MailPanes inherits Rectangle {
+    property <bool> right: Shell.pane == "right";
+    property <bool> hidden: Shell.pane == "hidden";
+    // A small window squeezes the list without losing the saved size.
+    property <length> room: (right ? self.width : self.height) - 5px;
+    property <length> split: clamp(right ? Shell.list-width : Shell.list-height, 0px, max(room - 80px, 80px));
+    clip: true;
+    MessagePane {
+        x: 0; y: 0;
+        width: root.right ? root.split : root.width;
+        height: root.right || root.hidden ? root.height : root.split;
+    }
+    public function grab-divider() { if (root.right) { across.grab(); } else { down.grab(); } }
+    across := Splitter {
+        visible: root.right;
+        x: root.split; y: 0;
+        width: 5px; height: root.height;
+        high: root.room - 80px;
+        position <=> Shell.list-width;
+    }
+    down := Splitter {
+        visible: !root.right && !root.hidden;
+        vertical: false;
+        x: 0; y: root.split;
+        width: root.width; height: 5px;
+        high: root.room - 80px;
+        position <=> Shell.list-height;
+    }
+    ReaderPane {
+        visible: !root.hidden;
+        x: root.right ? root.split + 5px : 0;
+        y: root.right ? 0 : root.split + 5px;
+        width: root.width - self.x;
+        height: root.height - self.y;
+    }
+}
+
+/// Folder pane, search row, list and reader.
+component Workspace inherits Rectangle {
+    property <bool> at-list;
+    /// F8 goes from divider to divider.
+    public function next-divider() {
+        root.at-list = Shell.pane != "hidden" && (Shell.folders-hidden || !root.at-list);
+        if (root.at-list) { panes.grab-divider(); } else if (!Shell.folders-hidden) { folders.grab(); }
+    }
+    HorizontalLayout {
+        FolderPane { width: Shell.folders-hidden ? 0px : Shell.folder-width; visible: !Shell.folders-hidden; }
+        folders := Splitter {
+            width: Shell.folders-hidden ? 0px : 5px;
+            visible: !Shell.folders-hidden;
+            high: root.width - 300px;
+            position <=> Shell.folder-width;
+        }
+        VerticalLayout {
+            // Search hints hang over the list.
+            SearchRow { z: 1; vertical-stretch: 0; }
+            panes := MailPanes { vertical-stretch: 1; }
+        }
+    }
+}
+
+export component MainWindow inherits MenuWindow {
+    title: Folders.inbox-unread > 0 ? "thurn — \{Folders.inbox-unread} unread" : "thurn";
+    icon: Icons.thurn;
+    default-font-size: Theme.font;
+    background: Theme.background;
+    preferred-width: 1280px;
+    preferred-height: 860px;
+    init => { Frame.title = self.title; }
+    changed title => { Frame.title = self.title; Frame.titled(); }
+    forward-focus: keys;
+    // The side bar takes its focus along when it goes.
+    property <string> side: Side.tab;
+    changed side => { if (self.side == "") { keys.focus(); } }
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Control) { Shell.control-held = true; }
+            if (event.text == Key.Shift) { Shell.shift-held = true; }
+            Frame.blocked ? accept : reject
+        }
+        capture-key-released(event) => {
+            if (event.text == Key.Control) { Shell.control-held = false; }
+            if (event.text == Key.Shift) { Shell.shift-held = false; }
+            reject
+        }
+        key-pressed(event) => {
+            if (event.text == Key.F8) { panes.next-divider(); return accept; }
+            if (event.text == Key.Escape && Side.tab != "") { Side.dismiss(); return accept; }
+            Shell.key(event.text, event.modifiers) ? accept : reject
+        }
+        VerticalLayout {
+            if Shell.menu-strip: MenuStrip { }
+            Toolbar { }
+            SignInBanners { }
+            area := Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                panes := Workspace { visible: !Shell.welcome; }
+                if Shell.welcome: Welcome { width: 100%; height: 100%; }
+                if Side.tab != "": SideBar {
+                    x: parent.width - self.width;
+                    width: min(clamp(Theme.font * 22, 320px, 480px), parent.width);
+                    height: parent.height;
+                }
+            }
+            PendingSends { }
+            StatusBar { }
+        }
+    }
+    // No Blocker here: it would take the focus away from the field in use.
+    if Frame.blocked: TouchArea { clicked => { Frame.raise(); } scroll-event(event) => { accept } }
+}

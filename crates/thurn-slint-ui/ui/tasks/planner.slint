@@ -1,0 +1,181 @@
+import { ScrollView } from "std-widgets.slint";
+import { DimLabel, Icons, Label, Theme, ToolButton } from "../common/widgets.slint";
+import { Check, Choice, TipButton } from "controls.slint";
+import { DropTarget } from "outline-drag.slint";
+
+export struct PlanDay { date: string, text: string, tip: string, chosen: bool, today: bool, marked: bool, other: bool }
+
+export struct PlanReview { count: string, previous: bool, next: bool, last: string, due: string, every: string }
+
+/// Bar above the outline and the month grid.
+export global TaskPlanner {
+    // Date tools
+    in property <bool> tools;
+    in property <string> info;
+    in property <bool> today-button;
+    in property <bool> events;
+    in property <bool> events-enabled;
+    in property <[PlanDay]> strip;
+    // tags, tag, projects, project or empty
+    in property <string> organize;
+    in property <bool> match-all;
+    in property <bool> show-dropped;
+    in property <bool> reviewing;
+    in property <PlanReview> review;
+    // Month grid
+    in property <string> month;
+    in property <[string]> weekdays;
+    in property <[PlanDay]> days;
+    in property <int> drop-mode;
+
+    callback run(action: string);
+    callback flip(name: string, on: bool);
+    callback day(date: string, extend: bool);
+    callback shift-month(by: int);
+    callback set-drop-mode(mode: int);
+    callback review-date(x: length, y: length);
+}
+
+component DayButton inherits DropTarget {
+    in property <PlanDay> day;
+    in property <length> text-size: Theme.font;
+    property <bool> shift;
+    target: "day:" + day.date;
+    min-height: Theme.font * 1.9;
+    min-width: Theme.font * 1.9;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: day.tip;
+    accessible-checkable: true;
+    accessible-checked: day.chosen;
+    accessible-action-default => { TaskPlanner.day(root.day.date, false); }
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: root.active || root.day.today || keys.has-focus ? 1px : 0px;
+        border-color: root.active ? Theme.drop : root.day.chosen ? Theme.on-accent : Theme.accent;
+        background: root.active ? Theme.drop.with-alpha(0.25) : root.day.chosen ? Theme.accent : touch.has-hover ? Theme.hover : transparent;
+        opacity: root.day.other ? 0.55 : 1;
+        Label {
+            text: root.day.text;
+            font-size: root.text-size;
+            font-weight: root.day.today ? 700 : 400;
+            color: root.day.chosen ? Theme.on-accent : Theme.foreground;
+            width: 100%;
+            height: 100%;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+        if root.day.marked: Rectangle {
+            y: parent.height - 4px;
+            width: 10px;
+            height: 2px;
+            background: root.day.chosen ? Theme.on-accent : Theme.accent;
+        }
+    }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) { TaskPlanner.day(root.day.date, event.modifiers.shift); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        pointer-event(event) => { if (event.kind == PointerEventKind.down) { root.shift = event.modifiers.shift; } }
+        clicked => { TaskPlanner.day(root.day.date, root.shift); }
+        Tooltip { text: @markdown("\{root.day.tip}"); }
+    }
+}
+
+component OrganizeBar inherits HorizontalLayout {
+    property <string> kind: TaskPlanner.organize;
+    padding-left: 6px;
+    spacing: Theme.gap;
+    alignment: start;
+    if kind == "tags" || kind == "tag": TipButton { text: "New Tag…"; tip: "Create an empty tag"; clicked => { TaskPlanner.run("new-tag"); } }
+    if kind == "tags": TipButton { text: "All Tags"; tip: "Clear tag selection"; clicked => { TaskPlanner.run("all-tags"); } }
+    if kind == "tags": Check { text: "Match all"; value: TaskPlanner.match-all; flipped(on) => { TaskPlanner.flip("match-all", on); } }
+    if kind == "tags": Check { text: "Show dropped"; value: TaskPlanner.show-dropped; flipped(on) => { TaskPlanner.flip("show-dropped", on); } }
+    if kind == "projects": TipButton { text: "New Folder…"; tip: "Group projects on this device"; clicked => { TaskPlanner.run("new-folder"); } }
+    if kind == "projects": TipButton { text: "All Projects"; tip: "Clear project selection"; clicked => { TaskPlanner.run("all-projects"); } }
+    if kind == "project": TipButton { text: "Add Task"; tip: "Add a task inside this project"; clicked => { TaskPlanner.run("add-task"); } }
+}
+
+component ReviewPanel inherits VerticalLayout {
+    property <PlanReview> review: TaskPlanner.review;
+    padding: 6px;
+    spacing: Theme.gap;
+    HorizontalLayout {
+        spacing: Theme.gap;
+        Label { text: root.review.count; horizontal-stretch: 1; }
+        ToolButton { icon: Icons.go-previous; tip: "Previous project"; enabled: root.review.previous; clicked => { TaskPlanner.run("previous-review"); } }
+        ToolButton { icon: Icons.go-next; tip: "Next project"; enabled: root.review.next; clicked => { TaskPlanner.run("next-review"); } }
+        TipButton { text: "Mark Reviewed"; tip: "Schedule the next review and continue"; primary: true; clicked => { TaskPlanner.run("mark-reviewed"); } }
+    }
+    HorizontalLayout {
+        spacing: Theme.gap;
+        DimLabel { text: root.review.last; horizontal-stretch: 1; }
+        ToolButton {
+            text: root.review.due;
+            tip: "Reschedule this review";
+            clicked => { TaskPlanner.review-date(self.absolute-position.x, self.absolute-position.y + self.height); }
+        }
+        ToolButton { text: root.review.every; tip: "Change review interval"; clicked => { TaskPlanner.run("review-interval"); } }
+    }
+}
+
+export component PlannerBar inherits VerticalLayout {
+    spacing: Theme.gap;
+    vertical-stretch: 0;
+    if TaskPlanner.reviewing: ReviewPanel { }
+    if TaskPlanner.tools: HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: Theme.gap;
+        DimLabel { text: TaskPlanner.info; horizontal-stretch: 1; }
+        if TaskPlanner.today-button: TipButton { text: "Today"; tip: "Return to today"; clicked => { TaskPlanner.run("today"); } }
+        Check {
+            text: "Calendar events";
+            value: TaskPlanner.events;
+            enabled: TaskPlanner.events-enabled;
+            flipped(on) => { TaskPlanner.flip("events", on); }
+        }
+    }
+    if TaskPlanner.strip.length > 0: HorizontalLayout {
+        spacing: 2px;
+        for day in TaskPlanner.strip: DayButton { day: day; text-size: Theme.small; preferred-width: 0px; }
+    }
+    if TaskPlanner.organize != "": OrganizeBar { }
+}
+
+export component MonthGrid inherits VerticalLayout {
+    spacing: Theme.gap;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        spacing: Theme.gap;
+        ToolButton { icon: Icons.go-previous; tip: "Previous month"; clicked => { TaskPlanner.shift-month(-1); } }
+        ToolButton { text: TaskPlanner.month; tip: "Jump to today"; horizontal-stretch: 1; clicked => { TaskPlanner.run("today"); } }
+        ToolButton { icon: Icons.go-next; tip: "Next month"; clicked => { TaskPlanner.shift-month(1); } }
+    }
+    GridLayout {
+        for name[i] in TaskPlanner.weekdays: DimLabel {
+            row: 0;
+            col: i;
+            text: name;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            horizontal-stretch: 1;
+            Tooltip { text: @markdown("Show tasks due or planned on a day"); }
+        }
+        for day[i] in TaskPlanner.days: DayButton {
+            row: 1 + floor(i / 7);
+            col: i.mod(7);
+            day: day;
+        }
+    }
+    Choice {
+        model: ["Drop to plan", "Drop to set deadline"];
+        index: TaskPlanner.drop-mode;
+        label: "Drop on a day";
+        picked(i) => { TaskPlanner.set-drop-mode(i); }
+    }
+}

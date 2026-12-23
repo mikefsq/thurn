@@ -1,0 +1,56 @@
+import { Button, LineEdit, TextEdit } from "std-widgets.slint";
+import { DimLabel, Theme } from "../common/widgets.slint";
+import { AddressField } from "../common/address-field.slint";
+import { Contacts, Form } from "state.slint";
+
+export component ListForm inherits VerticalLayout {
+    property <bool> narrow: root.width < Theme.font * 30;
+    property <int> rev: Form.focus-rev;
+    spacing: 8px;
+    changed rev => { if (Form.focus == "list") { name.focus(); } }
+    if root.narrow: DimLabel { text: "Name"; }
+    HorizontalLayout {
+        spacing: 10px;
+        if !root.narrow: DimLabel { text: "Name"; }
+        name := LineEdit {
+            text <=> Contacts.list.name;
+            accessible-label: "Name";
+            font-size: Theme.font;
+            init => { if (Form.focus == "list") { self.focus(); } }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        member := AddressField {
+            text <=> Contacts.list.input;
+            single: true;
+            placeholder: "Find a contact in this address book";
+            label: "Find a contact in this address book";
+            edited => { Contacts.members-changed(); }
+            accepted => { root.insert(); }
+        }
+        Button { text: "Add"; clicked => { root.insert(); } }
+    }
+    DimLabel { text: "Or paste one name or email address per line."; wrap: word-wrap; }
+    members := TextEdit {
+        text <=> Contacts.list.members;
+        accessible-label: "Members";
+        font-size: Theme.font;
+        min-height: Theme.font * 14;
+        vertical-stretch: 1;
+        edited => { Contacts.members-changed(); }
+    }
+    status := TextInput {
+        text: Contacts.member-status;
+        read-only: true;
+        wrap: word-wrap;
+        color: Theme.foreground;
+        font-size: Theme.font;
+        accessible-role: AccessibleRole.text;
+        accessible-label: self.text;
+    }
+    function insert() {
+        Contacts.insert-member();
+        members.set-selection-offsets(1000000, 1000000);
+    }
+}

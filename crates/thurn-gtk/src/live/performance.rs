@@ -1,4 +1,4 @@
-//! Repeatable offline workloads. Run with scripts/test-gui.sh --performance.
+//! Repeatable offline workloads for GTK, run by hand. scripts/test-performance.sh measures the Slint app.
 //! Timings are observations, never gates on the host's CPU or compositor.
 use super::*;
 use crate::live::tests::{seeded_mailboxes, test_mailboxes, wait};

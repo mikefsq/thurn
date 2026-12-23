@@ -1,0 +1,334 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Icons, Icon, Label, DimLabel, ToolButton, Title } from "../common/widgets.slint";
+import { DayButton } from "views.slint";
+
+export struct SideCalendar {
+    id: int, name: string, hint: string, note: string, note-tip: string, colour: color,
+    shown: bool, sharing: bool, subscription: bool, can-delete: bool,
+}
+export struct SideAccount { key: string, title: string, open: bool, can-browse: bool, calendars: [SideCalendar] }
+export struct MiniDay { day: int, other: bool, today: bool, chosen: bool }
+/// `menu` is empty when the task cannot be deleted.
+export struct SideTask {
+    title: string, done: bool, cancelled: bool, can-change: bool, reason: string, depth: int, colour: color,
+    pending: string, due: string, late: bool, menu: string,
+}
+
+export global Side {
+    in property <[SideAccount]> accounts;
+    callback toggle-account(key: string, open: bool);
+    callback browse(key: string);
+    callback show(id: int, on: bool);
+    callback info(id: int);
+    callback sharing(id: int);
+    callback delete(id: int);
+    callback new-calendar;
+    callback new-subscription;
+    callback manage;
+
+    in property <string> mini-month;
+    in property <string> mini-year;
+    in property <[string]> mini-heads;
+    in property <[MiniDay]> mini;
+    /// Slot of the selected day, or 0 in another month.
+    in property <int> mini-chosen;
+    callback mini-step(months: int);
+    callback mini-pick(slot: int);
+
+    in property <[SideTask]> tasks;
+    in property <[string]> lists;
+    in-out property <int> list;
+    in property <bool> lists-visible;
+    in property <string> destination;
+    in property <bool> can-add-task;
+    in property <bool> no-lists;
+    in-out property <bool> show-done;
+    callback pick-list(index: int);
+    callback add-task(title: string);
+    callback set-done(index: int, done: bool);
+    callback open-task(index: int);
+    callback task-menu(index: int);
+    callback fill-tasks;
+    callback create-list;
+    callback capture;
+    callback open-tasks;
+}
+
+component CalendarRow inherits Rectangle {
+    in property <SideCalendar> calendar;
+    height: Theme.font * 1.9;
+    ContextMenuArea {
+        Menu {
+            MenuItem { title: "Get Info…"; activated => { Side.info(root.calendar.id); } }
+            if root.calendar.sharing: MenuItem { title: "Sharing…"; activated => { Side.sharing(root.calendar.id); } }
+            MenuItem {
+                title: root.calendar.subscription ? "Unsubscribe…" : "Delete Calendar…";
+                enabled: root.calendar.subscription || root.calendar.can-delete;
+                activated => { Side.delete(root.calendar.id); }
+            }
+            MenuSeparator { }
+            MenuItem { title: "New Calendar…"; activated => { Side.new-calendar(); } }
+            MenuItem { title: "New Subscription…"; activated => { Side.new-subscription(); } }
+        }
+        HorizontalLayout {
+            padding-left: 8px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                check := CheckBox {
+                    checked: root.calendar.shown;
+                    accessible-label: "Show \{root.calendar.name}";
+                    toggled => { Side.show(root.calendar.id, self.checked); }
+                    Tooltip { text: @markdown("Show or hide events. Hiding does not change sync or reminder settings."); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: Theme.font * 0.8; height: self.width; border-radius: self.width / 2; background: root.calendar.colour; }
+            }
+            Label {
+                text: root.calendar.name;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                Tooltip { text: @markdown("\{root.calendar.hint}"); }
+            }
+            if root.calendar.note != "": DimLabel {
+                text: root.calendar.note;
+                font-size: Theme.small;
+                overflow: clip;
+                Tooltip { text: @markdown("\{root.calendar.note-tip}"); }
+            }
+            if root.calendar.sharing: ToolButton {
+                icon: Icons.system-users;
+                tip: "Calendar sharing and access";
+                clicked => { Side.sharing(root.calendar.id); }
+            }
+        }
+    }
+}
+
+component Account inherits VerticalLayout {
+    in property <SideAccount> account;
+    padding-top: 7px;
+    spacing: 3px;
+    HorizontalLayout {
+        spacing: 2px;
+        fold := Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            border-radius: Theme.radius;
+            border-width: keys.has-focus ? 2px : 0px;
+            border-color: Theme.accent;
+            background: touch.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: root.account.title;
+            accessible-description: "Expand or collapse \{root.account.title}";
+            accessible-expandable: true;
+            accessible-expanded: root.account.open;
+            accessible-action-default => { touch.clicked(); }
+            keys := FocusScope {
+                focus-on-click: false;
+                key-pressed(event) => {
+                    if (event.text == Key.Return || event.text == " ") { touch.clicked(); return accept; }
+                    reject
+                }
+            }
+            touch := TouchArea { clicked => { Side.toggle-account(root.account.key, !root.account.open); } }
+            HorizontalLayout {
+                padding: 2px;
+                spacing: 6px;
+                VerticalLayout { alignment: center; Icon { source: root.account.open ? Icons.pan-down : Icons.pan-end; } }
+                DimLabel { text: root.account.title; font-weight: 700; font-size: Theme.small; horizontal-stretch: 1; min-width: 0px; }
+            }
+            Tooltip { text: @markdown("\{"Expand or collapse " + root.account.title}"); }
+        }
+        if root.account.can-browse: ToolButton {
+            text: "Browse…";
+            tip: "Browse calendars for \{root.account.title}";
+            clicked => { Side.browse(root.account.key); }
+        }
+    }
+    if root.account.open: VerticalLayout {
+        for calendar in root.account.calendars: CalendarRow { calendar: calendar; }
+    }
+}
+
+component MiniMonth inherits VerticalLayout {
+    in property <bool> enabled: true;
+    property <length> line: Theme.small * 1.7;
+    property <length> column: self.width / 7;
+    opacity: enabled ? 1 : 0.45;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        ToolButton { icon: Icons.go-previous; tip: "Previous month"; enabled: root.enabled; clicked => { Side.mini-step(-1); } }
+        Label { text: Side.mini-month; horizontal-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+        ToolButton { icon: Icons.go-next; tip: "Next month"; enabled: root.enabled; clicked => { Side.mini-step(1); } }
+        ToolButton { icon: Icons.go-previous; tip: "Previous year"; enabled: root.enabled; clicked => { Side.mini-step(-12); } }
+        Label { text: Side.mini-year; horizontal-alignment: center; overflow: clip; }
+        ToolButton { icon: Icons.go-next; tip: "Next year"; enabled: root.enabled; clicked => { Side.mini-step(12); } }
+    }
+    HorizontalLayout {
+        for name in Side.mini-heads: DimLabel { width: root.column; text: name; font-size: Theme.small; horizontal-alignment: center; }
+    }
+    keys := FocusScope {
+        property <int> cursor: 0;
+        height: 6 * root.line;
+        enabled: root.enabled;
+        focus-on-click: false;
+        changed has-focus => { if (self.has-focus) { self.cursor = Side.mini-chosen; } }
+        accessible-role: groupbox;
+        accessible-label: "Choose a day. Use the arrow keys, and Enter to select.";
+        key-pressed(event) => {
+            let by = event.text == Key.LeftArrow ? -1 : event.text == Key.RightArrow ? 1 : event.text == Key.UpArrow ? -7 : event.text == Key.DownArrow ? 7 : 0;
+            if (by != 0) { self.cursor = clamp(self.cursor + by, 0, 41); return accept; }
+            if (event.text == Key.Return || event.text == " ") { Side.mini-pick(self.cursor); return accept; }
+            reject
+        }
+        for day[i] in Side.mini: DayButton {
+            tab-stop: false;
+            focused: keys.has-focus && i == keys.cursor;
+            x: mod(i, 7) * root.column;
+            y: floor(i / 7) * root.line;
+            width: root.column;
+            height: root.line;
+            size: Theme.small;
+            text: day.day;
+            today: day.today;
+            chosen: day.chosen;
+            opacity: day.other ? 0.4 : 1;
+            clicked => { if (root.enabled) { Side.mini-pick(i); } }
+        }
+    }
+}
+
+export component SideBar inherits VerticalLayout {
+    in property <bool> mini-enabled <=> month.enabled;
+    spacing: 4px;
+    padding-right: 6px;
+    list := ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        content-height: groups.preferred-height;
+        groups := VerticalLayout {
+            width: list.visible-width;
+            padding-right: 12px;
+            alignment: start;
+            for account in Side.accounts: Account { account: account; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        ToolButton { text: "+ Calendar"; clicked => { Side.new-calendar(); } }
+        ToolButton { text: "+ Subscription"; clicked => { Side.new-subscription(); } }
+    }
+    ToolButton { text: "Manage Calendars and Lists…"; clicked => { Side.manage(); } }
+    month := MiniMonth { }
+}
+
+component TaskRow inherits Rectangle {
+    in property <SideTask> task;
+    in property <int> index;
+    ContextMenuArea {
+        enabled: root.task.menu != "";
+        Menu { MenuItem { title: root.task.menu; activated => { Side.task-menu(root.index); } } }
+        HorizontalLayout {
+            padding-top: 2px;
+            padding-bottom: 2px;
+            padding-left: min(root.task.depth, 8) * 14px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                CheckBox {
+                    checked: root.task.done;
+                    enabled: root.task.can-change;
+                    accessible-label: root.task.title;
+                    toggled => { Side.set-done(root.index, self.checked); }
+                }
+            }
+            open := Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                border-radius: Theme.radius;
+                border-width: keys.has-focus ? 2px : 0px;
+                border-color: Theme.accent;
+                background: touch.has-hover ? Theme.hover : transparent;
+                accessible-role: button;
+                accessible-label: "Open \{root.task.title}";
+                accessible-action-default => { touch.clicked(); }
+                keys := FocusScope {
+                    focus-on-click: false;
+                    key-pressed(event) => {
+                        if (event.text == Key.Return || event.text == " ") { touch.clicked(); return accept; }
+                        reject
+                    }
+                }
+                touch := TouchArea { clicked => { Side.open-task(root.index); } }
+                VerticalLayout {
+                    padding: 3px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: start;
+                            padding-top: Theme.font * 0.35;
+                            Rectangle { width: Theme.font * 0.6; height: self.width; border-radius: self.width / 2; background: root.task.colour; }
+                        }
+                        StyledText {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            default-font-size: Theme.font;
+                            default-color: Theme.foreground;
+                            text: root.task.cancelled ? @markdown("Cancelled · \{root.task.title}")
+                                : root.task.done ? @markdown("~~\{root.task.title}~~") : @markdown("\{root.task.title}");
+                        }
+                    }
+                    if root.task.pending != "": Label { text: "Pending \{root.task.pending}"; }
+                    if root.task.due != "": Label { text: "due \{root.task.due}"; font-size: Theme.small; color: root.task.late ? #e5484d : Theme.dim; }
+                }
+                Tooltip { text: @markdown("Open in Tasks"); }
+            }
+        }
+    }
+    if root.task.reason != "": Tooltip { text: @markdown("\{root.task.reason}"); }
+}
+
+export component TasksPanel inherits VerticalLayout {
+    out property <bool> typing: entry.has-focus;
+    width: 258px;
+    padding-left: 8px;
+    spacing: 6px;
+    Title { text: "Tasks"; vertical-stretch: 0; }
+    if Side.lists-visible: ComboBox {
+        model: Side.lists;
+        current-index <=> Side.list;
+        accessible-label: "Show all tasks or choose a list";
+        selected => { Side.pick-list(self.current-index); }
+        Tooltip { text: @markdown("Show all tasks or choose a list"); }
+    }
+    DimLabel { text: Side.destination; font-size: Theme.small; wrap: word-wrap; vertical-stretch: 0; }
+    entry := LineEdit {
+        visible: Side.can-add-task;
+        height: Side.can-add-task ? Theme.font * 2.4 : 0px;
+        placeholder-text: "New task (Enter)";
+        accessible-label: "New task (Enter)";
+        accepted(text) => { self.text = ""; Side.add-task(text); }
+    }
+    if Side.no-lists: Button { text: "Create Local Task List…"; clicked => { Side.create-list(); } }
+    if Side.tasks.length == 0: VerticalLayout {
+        padding-top: 10px;
+        alignment: start;
+        vertical-stretch: 1;
+        if !Side.no-lists: DimLabel { text: "No tasks."; horizontal-alignment: center; }
+    }
+    if Side.tasks.length > 0: ListView {
+        for task[i] in Side.tasks: TaskRow { width: parent.visible-width; task: task; index: i; }
+    }
+    CheckBox { text: "Show done and cancelled"; checked <=> Side.show-done; toggled => { Side.fill-tasks(); } }
+    HorizontalLayout {
+        spacing: 4px;
+        Button { text: "New Task…"; horizontal-stretch: 1; clicked => { Side.capture(); } }
+        Button { text: "Open Tasks…"; horizontal-stretch: 1; clicked => { Side.open-tasks(); } }
+    }
+    ToolButton { text: "Manage Calendars and Lists…"; clicked => { Side.manage(); } }
+}

@@ -1,0 +1,69 @@
+import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
+import { AppWindow, Cmd, DimLabel, Icon, Icons, Theme, ToolButton } from "../common/widgets.slint";
+import { SelectText } from "../settings/widgets.slint";
+import { CopyButton } from "parts.slint";
+
+export struct ActivityRow {
+    time: string,
+    summary: string,
+    error: bool,
+    times: string,
+    /// Full error behind Details.
+    detail: string,
+    /// Below 0 hides the bar.
+    progress: float,
+    expanded: bool,
+}
+
+export component ActivityWindow inherits AppWindow {
+    /// Newest first.
+    in property <[ActivityRow]> rows;
+    in property <bool> can-cancel-scan;
+    callback clear;
+    callback cancel-scan;
+    title: "Activity — thurn";
+    preferred-width: 760px;
+    preferred-height: 520px;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        ListView {
+            vertical-stretch: 1;
+            for row in root.rows: HorizontalLayout {
+                padding: 4px;
+                spacing: 10px;
+                VerticalLayout { alignment: start; DimLabel { text: row.time; } }
+                if row.error: VerticalLayout {
+                    alignment: start;
+                    Icon { source: Icons.dialog-warning; tint: Theme.warning; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    SelectText { text: row.summary; accessible-label: row.summary; }
+                    if row.times != "": SelectText { text: row.times; accessible-label: row.times; }
+                    if row.detail != "": HorizontalLayout {
+                        alignment: start;
+                        ToolButton {
+                            icon: row.expanded ? Icons.pan-down : Icons.pan-end;
+                            text: "Details";
+                            accessible-expandable: true;
+                            accessible-expanded: row.expanded;
+                            clicked => { row.expanded = !row.expanded; }
+                        }
+                    }
+                    if row.detail != "" && row.expanded: SelectText { text: row.detail; accessible-label: row.detail; }
+                    if row.progress >= 0: ProgressIndicator { progress: row.progress; }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 6px;
+            Button { text: "Clear"; clicked => { root.clear(); } }
+            Button { text: "Open Log File"; clicked => { Cmd.run("open-log", ""); } }
+            CopyButton { copy => { Cmd.run("copy-diagnostics", ""); } }
+            if root.can-cancel-scan: Button { text: "Cancel ClamAV Scan"; clicked => { root.cancel-scan(); } }
+        }
+    }
+}

@@ -1,0 +1,200 @@
+import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
+import { Theme, Cmd, Frame, AppWindow, ButtonRow, Label, DimLabel, SearchField } from "../common/widgets.slint";
+
+component ErrorLabel inherits Label {
+    color: Theme.error;
+    wrap: word-wrap;
+    accessible-role: AccessibleRole.text;
+}
+
+export component VipWindow inherits AppWindow {
+    in property <[string]> addresses;
+    in property <string> error;
+    in-out property <string> address;
+    callback add(address: string);
+    callback remove(index: int);
+    title: "VIP Senders";
+    preferred-width: 440px;
+    preferred-height: 360px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 10px;
+        Label { text: "VIP senders apply to all accounts on this device. Changes take effect immediately."; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                placeholder-text: "Email address";
+                accessible-label: "Email address";
+                text <=> root.address;
+                init => { self.focus(); }
+                accepted => { root.add(self.text); }
+            }
+            Button { text: "Add"; clicked => { root.add(root.address); } }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.addresses.length == 0: Label { text: "No VIP senders yet"; y: 0; }
+            if root.addresses.length > 0: ListView {
+                for address[i] in root.addresses: HorizontalLayout {
+                    padding-top: 2px;
+                    padding-bottom: 2px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    Label { text: address; horizontal-stretch: 1; }
+                    Button { text: "Remove"; accessible-label: "Remove \{address}"; clicked => { root.remove(i); } }
+                }
+            }
+        }
+        if root.error != "": ErrorLabel { text: root.error; }
+        ButtonRow { Button { text: "Done"; clicked => { Frame.close(); } } }
+    }
+}
+
+export component SearchEditor inherits AppWindow {
+    in property <string> heading;
+    in-out property <string> name;
+    in-out property <string> query;
+    in property <[string]> folders;
+    in-out property <int> folder;
+    in property <string> error;
+    callback save;
+    title: heading;
+    width: 460px;
+    GridLayout {
+        padding: Theme.margin;
+        spacing-horizontal: 12px;
+        spacing-vertical: 10px;
+        Row {
+            Label { text: "Name"; horizontal-alignment: right; horizontal-stretch: 0; }
+            LineEdit { text <=> root.name; accessible-label: "Name"; init => { self.focus(); } accepted => { root.save(); } }
+        }
+        Row {
+            Label { text: "Search"; horizontal-alignment: right; }
+            LineEdit { text <=> root.query; accessible-label: "Search"; placeholder-text: "from:alice subject:invoice is:unread"; accepted => { root.save(); } }
+        }
+        Row {
+            Label { text: "Folder"; horizontal-alignment: right; }
+            ComboBox { model: root.folders; current-index <=> root.folder; accessible-label: "Folder"; }
+        }
+        if root.error != "": ErrorLabel { row: 3; col: 1; text: root.error; }
+        ButtonRow {
+            row: 4;
+            colspan: 2;
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: "Save"; primary: true; clicked => { root.save(); } }
+        }
+    }
+}
+
+export struct ServerFolderRow { index: int, leaf: string, name: string, depth: int, on: bool, locked: bool }
+
+export component SubscriptionsWindow inherits AppWindow {
+    in property <string> heading;
+    in property <[ServerFolderRow]> folders;
+    /// Shown instead of the list. Empty after the server answered.
+    in property <string> loading: "Asking the server for its folders…";
+    in property <bool> busy;
+    in-out property <bool> only: true;
+    callback filter(text: string);
+    callback set(index: int, on: bool);
+    callback apply;
+    title: heading;
+    preferred-width: 460px;
+    preferred-height: 560px;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        SearchField { placeholder: "Filter folders"; edited(text) => { root.filter(text); } }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.loading != "": DimLabel { width: 100%; text: root.loading; wrap: word-wrap; horizontal-alignment: center; accessible-role: AccessibleRole.text; }
+            if root.loading == "": ListView {
+                for folder in root.folders: HorizontalLayout {
+                    padding-left: 6px + folder.depth * 16px;
+                    padding-top: 3px;
+                    padding-bottom: 3px;
+                    CheckBox {
+                        text: folder.leaf;
+                        accessible-label: folder.name;
+                        checked <=> folder.on;
+                        enabled: !folder.locked;
+                        toggled => { root.set(folder.index, self.checked); }
+                        Tooltip { text: @markdown("\{folder.name}"); }
+                    }
+                }
+            }
+        }
+        CheckBox { text: "Show and sync only subscribed folders"; checked <=> root.only; }
+        DimLabel { text: "Subscriptions are kept on the server, for every mail program. Folders left out are dropped from thurn's index; the mail stays on the server."; wrap: word-wrap; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: "Apply"; primary: true; enabled: root.loading == "" && !root.busy; clicked => { root.apply(); } }
+        }
+    }
+}
+
+/// Type to filter, Enter or one click to choose.
+export component PickFolderWindow inherits AppWindow {
+    in property <string> heading;
+    in property <string> ok;
+    in property <[string]> folders;
+    /// Why the list is empty.
+    in property <string> hint;
+    in property <bool> filterable: true;
+    in-out property <int> current;
+    callback filter(text: string);
+    callback choose(index: int);
+    title: heading;
+    preferred-width: 420px;
+    preferred-height: 480px;
+    function step(by: int) {
+        if (root.folders.length > 0) {
+            root.current = clamp(root.current + by, 0, root.folders.length - 1);
+            list.ensure-row-visible(root.current, ScrollBehavior.instant);
+        }
+    }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        FocusScope {
+            vertical-stretch: 0;
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            capture-key-pressed(event) => {
+                if (event.text == Key.DownArrow) { root.step(1); return accept; }
+                if (event.text == Key.UpArrow) { root.step(-1); return accept; }
+                reject
+            }
+            if root.filterable: SearchField {
+                placeholder: "Type to filter folders";
+                init => { self.grab(); }
+                edited(text) => { root.filter(text); }
+                accepted => { if (root.current >= 0) { root.choose(root.current); } }
+            }
+        }
+        if root.hint != "": Label { text: root.hint; wrap: word-wrap; accessible-role: AccessibleRole.text; }
+        list := ListView {
+            vertical-stretch: 1;
+            accessible-label: "Destination folders";
+            for name[i] in root.folders: Rectangle {
+                height: Theme.font + 10px;
+                background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                accessible-role: list-item;
+                accessible-label: name;
+                accessible-item-selected: i == root.current;
+                accessible-action-default => { touch.clicked(); }
+                touch := TouchArea { clicked => { root.choose(i); } }
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 14px;
+                    Label { text: name; horizontal-stretch: 1; color: i == root.current ? Theme.on-selected : Theme.foreground; }
+                }
+                Tooltip { text: @markdown("\{name}"); }
+            }
+        }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: root.ok; primary: true; enabled: root.current >= 0 && root.folders.length > 0; clicked => { root.choose(root.current); } }
+        }
+    }
+}

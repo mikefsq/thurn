@@ -58,7 +58,7 @@ for kind in plain html; do
     run "$cli" sync --once
     run "$cli" search --ids Portabilitycheck | grep -F Portabilitycheck
     run "$cli" db check
-    # macOS refuses sandbox_init in a child of sandbox-exec. Exercise GTK
+    # macOS refuses sandbox_init in a child of sandbox-exec. Exercise the app
     # with Homebrew blocked, then let the HTML worker install its own sandbox.
     if [[ $kind == plain ]]; then
         run "${render[@]}"

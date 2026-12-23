@@ -52,6 +52,26 @@ pub fn open_browser(url: &str) -> Result<()> {
     launch(OPENER.as_ref(), url.as_ref())
 }
 
+/// Blocks until the opener is done, to learn whether a program took the address.
+pub fn browse(url: &str) -> Result<()> {
+    anyhow::ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "Expected a browser URL"
+    );
+    handed_over(OPENER.as_ref(), url.as_ref())
+}
+
+fn handed_over(program: &OsStr, target: &OsStr) -> Result<()> {
+    let started = std::time::Instant::now();
+    let status = spawn(program, target)?.wait()?;
+    // xdg-open can live as long as the browser. A late failure is not about this address.
+    anyhow::ensure!(
+        status.success() || started.elapsed().as_secs() >= 10,
+        "No program could open this address."
+    );
+    Ok(())
+}
+
 pub fn configured_command(line: &str) -> Result<std::process::Command> {
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(line);
@@ -61,6 +81,14 @@ pub fn configured_command(line: &str) -> Result<std::process::Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_address_is_an_error() {
+        assert!(handed_over("true".as_ref(), "x".as_ref()).is_ok());
+        assert!(handed_over("false".as_ref(), "x".as_ref()).is_err());
+        assert!(handed_over("/missing/opener".as_ref(), "x".as_ref()).is_err());
+        assert!(browse("file:///etc").is_err());
+    }
 
     #[test]
     fn desktop_handler_gets_one_literal_argument() -> Result<()> {

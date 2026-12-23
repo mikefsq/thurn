@@ -5,7 +5,7 @@ python3
 clang
 libclang-dev
 mold
-libgtk-4-dev
+libfontconfig-dev
 bubblewrap
 libgpgme-dev
 libical-dev

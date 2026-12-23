@@ -1,0 +1,390 @@
+import { ScrollView, LineEdit, Button, ComboBox, Palette } from "std-widgets.slint";
+import { Theme, Label, ToolButton, Line } from "../common/widgets.slint";
+import { EmojiChooser } from "rich-emoji.slint";
+
+export struct RichState {
+    /// Visible part of the text at device resolution.
+    picture: image,
+    picture-width: length,
+    picture-height: length,
+    content-height: length,
+    /// Relative to the visible part.
+    caret-x: length,
+    caret-y: length,
+    caret-height: length,
+    caret-width: length,
+    moving: bool,
+    selected: bool,
+    rich: bool,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    /// Row of the size box.
+    size: int,
+    can-undo: bool,
+    can-redo: bool,
+    /// Paragraph with the caret, which the input method sees.
+    line: string,
+    line-caret: int,
+    /// Misspelled word under the last right click, or "".
+    word: string,
+    suggestions: [string],
+    /// Raised by every change of text or caret.
+    rev: int,
+}
+
+/// Link between one editor and rich_editor.rs. A window holds one editor at most.
+export global RichText {
+    in-out property <RichState> state;
+    /// Same as content-y of the scroll view.
+    in-out property <length> scroll;
+    /// Rust raises it to give the editor the keyboard.
+    in property <int> focus-ask;
+    in-out property <length> width;
+    in-out property <length> height;
+    in-out property <length> font;
+    out property <color> ink: Palette.foreground;
+    out property <color> selection: Palette.selection-background.with-alpha(0.35);
+    callback resized();
+    callback scrolled();
+    callback key(text: string, control: bool, alt: bool, shift: bool, meta: bool) -> bool;
+    /// Whole input method line after typing.
+    callback edited(line: string);
+    callback preedit(text: string);
+    callback pressed(x: length, y: length, shift: bool);
+    callback dragged(x: length, y: length);
+    /// Drops a dragged selection.
+    callback released(copy: bool);
+    callback middle-pressed(x: length, y: length);
+    callback right-pressed(x: length, y: length);
+    /// Toolbar and menu actions.
+    callback act(name: string, value: string);
+    callback selected-text() -> string;
+    pure callback value(rev: int) -> string;
+    /// Emoji of a group, or of all groups that match the search.
+    pure callback emojis(group: int, search: string) -> [string];
+    pure callback emoji-name(emoji: string) -> string;
+    callback can-drop(data: data-transfer) -> bool;
+    callback dropped(data: data-transfer, x: length, y: length);
+}
+
+component StyleButton inherits ToolButton {
+    in property <string> letter;
+    in property <string> name;
+    in property <int> weight: 400;
+    in property <bool> slanted;
+    in property <bool> line-below;
+    in property <bool> line-through;
+    checkable: true;
+    clicked => { RichText.act(name, self.checked ? "" : "on"); }
+    sign := Text {
+        text: root.letter;
+        font-size: Theme.font;
+        font-weight: root.weight;
+        font-italic: root.slanted;
+        color: Theme.foreground;
+        accessible-role: none;
+    }
+    if line-below || line-through: Rectangle {
+        width: sign.preferred-width;
+        height: 1px;
+        y: root.line-below ? sign.y + sign.height - 2px : root.height / 2 + 1px;
+        background: Theme.foreground;
+    }
+}
+
+/// Formatting row. Shown for rich text only.
+export component RichToolbar inherits Rectangle {
+    visible: RichText.state.rich;
+    height: RichText.state.rich ? row.preferred-height : 0px;
+    vertical-stretch: 0;
+    property <bool> tight: self.width < Theme.font * 48;
+    property <int> size: RichText.state.size;
+    changed size => { sizes.current-index = size; }
+
+    row := HorizontalLayout {
+        x: 0px;
+        padding: 3px;
+        padding-left: 6px;
+        spacing: 2px;
+        alignment: start;
+        StyleButton { letter: "B"; name: "bold"; weight: 700; tip: "Bold (Ctrl+B)"; checked: RichText.state.bold; }
+        StyleButton { letter: "I"; name: "italic"; slanted: true; tip: "Italic (Ctrl+I)"; checked: RichText.state.italic; }
+        StyleButton { letter: "U"; name: "underline"; line-below: true; tip: "Underline (Ctrl+U)"; checked: RichText.state.underline; }
+        StyleButton { letter: "S"; name: "strike"; line-through: true; tip: "Strikethrough"; checked: RichText.state.strike; }
+        Line { vertical: true; }
+        Rectangle {
+            horizontal-stretch: 0;
+            VerticalLayout {
+                alignment: center;
+                sizes := ComboBox {
+                    accessible-label: "Text size";
+                    model: ["Normal", "Big", "Small"];
+                    selected => { RichText.act("size", self.current-index); }
+                }
+            }
+            Tooltip { text: @markdown("Text size"); }
+        }
+        Line { vertical: true; }
+        if !root.tight: ToolButton { text: "• List"; clicked => { RichText.act("bullets", ""); } }
+        if !root.tight: ToolButton { text: "1. List"; clicked => { RichText.act("numbers", ""); } }
+        if !root.tight: ToolButton { text: "❝ Quote"; tip: "Quote level: Ctrl+' more, Ctrl+Alt+' less"; clicked => { RichText.act("quote", ""); } }
+        link := ToolButton {
+            text: "Link…";
+            clicked => { popup.show(); }
+            popup := PopupWindow {
+                x: 0px;
+                y: link.height;
+                close-policy: close-on-click-outside;
+                Rectangle {
+                    background: Theme.background;
+                    border-color: Theme.line;
+                    border-width: 1px;
+                    border-radius: Theme.radius;
+                    HorizontalLayout {
+                        padding: 6px;
+                        spacing: 6px;
+                        url := LineEdit {
+                            width: Theme.font * 24;
+                            placeholder-text: "https://…";
+                            accessible-label: "Link address";
+                            init => {
+                                if (RichText.selected-text().starts-with("http")) { self.text = RichText.selected-text(); }
+                                self.focus();
+                            }
+                            accepted(text) => { RichText.act("link", text); popup.close(); }
+                        }
+                        Button { text: "Link"; clicked => { RichText.act("link", url.text); popup.close(); } }
+                    }
+                }
+            }
+        }
+        if !root.tight: ToolButton { text: "Clear Formatting"; clicked => { RichText.act("clear", ""); } }
+        if root.tight: more := ToolButton {
+            text: "More";
+            tip: "More toolbar actions";
+            clicked => { menu.show({ x: 0px, y: self.height }); }
+            menu := ContextMenuArea {
+                width: 0px;
+                height: 0px;
+                Menu {
+                    MenuItem { title: "• List"; activated => { RichText.act("bullets", ""); } }
+                    MenuItem { title: "1. List"; activated => { RichText.act("numbers", ""); } }
+                    MenuItem { title: "❝ Quote"; activated => { RichText.act("quote", ""); } }
+                    MenuItem { title: "Clear Formatting"; activated => { RichText.act("clear", ""); } }
+                }
+            }
+        }
+    }
+}
+
+/// Message text with styles, quotes, lists and pictures. RichEditor in Rust drives it.
+export component RichTextEditor inherits Rectangle {
+    in property <length> text-size: Theme.font;
+    in property <string> label: "Message";
+    out property <bool> has-focus: input.has-focus;
+    forward-focus: input;
+    background: Theme.background;
+    clip: true;
+    min-height: 60px;
+    min-width: 120px;
+    vertical-stretch: 1;
+    horizontal-stretch: 1;
+
+    accessible-role: text-input;
+    accessible-label: label;
+    accessible-value: RichText.value(RichText.state.rev);
+    accessible-action-set-value(text) => { RichText.act("set", text); }
+
+    property <bool> blink: true;
+    property <int> rev: RichText.state.rev;
+    property <int> focus-ask: RichText.focus-ask;
+    // Changes with the scale of the screen.
+    property <length> pixel: 1phx;
+    property <color> ink: RichText.ink;
+    property <color> selection: RichText.selection;
+
+    function measure() {
+        RichText.width = view.width;
+        RichText.height = view.height;
+        RichText.font = root.text-size;
+        RichText.resized();
+    }
+    function open-menu(x: length, y: length) {
+        RichText.right-pressed(x, y);
+        menu.show({ x: x, y: y });
+    }
+    function sync() {
+        // Same text keeps the input method undisturbed.
+        if (input.text != RichText.state.line) { input.text = RichText.state.line; }
+        if (input.cursor-position-byte-offset != RichText.state.line-caret || input.anchor-position-byte-offset != RichText.state.line-caret) {
+            input.set-selection-offsets(RichText.state.line-caret, RichText.state.line-caret);
+        }
+    }
+    init => { measure(); }
+    changed width => { measure(); }
+    changed height => { measure(); }
+    changed text-size => { measure(); }
+    changed pixel => { measure(); }
+    changed ink => { measure(); }
+    changed selection => { measure(); }
+    changed rev => { blink = true; sync(); }
+    changed focus-ask => { input.focus(); }
+    // Opens after the menu closed, which gives the focus back to the text.
+    property <int> emoji-ask;
+    changed emoji-ask => { chooser.show(); }
+
+    menu := ContextMenuArea {
+        // No size, so a right click reaches Rust first and the menu knows the misspelled word.
+        width: 0px;
+        height: 0px;
+        Menu {
+            MenuItem { title: "Cut"; enabled: RichText.state.selected; activated => { RichText.act("cut", ""); } }
+            MenuItem { title: "Copy"; enabled: RichText.state.selected; activated => { RichText.act("copy", ""); } }
+            MenuItem { title: "Paste"; activated => { RichText.act("paste", ""); } }
+            MenuItem { title: "Delete"; enabled: RichText.state.selected; activated => { RichText.act("delete", ""); } }
+            MenuSeparator {}
+            MenuItem { title: "Undo"; enabled: RichText.state.can-undo; activated => { RichText.act("undo", ""); } }
+            MenuItem { title: "Redo"; enabled: RichText.state.can-redo; activated => { RichText.act("redo", ""); } }
+            MenuSeparator {}
+            MenuItem { title: "Select All"; activated => { RichText.act("select-all", ""); } }
+            MenuItem { title: "Insert Emoji"; activated => { root.emoji-ask += 1; } }
+            if RichText.state.word != "": MenuSeparator {}
+            for word in RichText.state.suggestions: MenuItem { title: word; activated => { RichText.act("replace", word); } }
+            if RichText.state.word != "" && RichText.state.suggestions.length == 0: MenuItem { title: "(no suggestions)"; enabled: false; }
+            if RichText.state.word != "": MenuSeparator {}
+            if RichText.state.word != "": MenuItem {
+                title: "Add “" + RichText.state.word + "” to Dictionary";
+                activated => { RichText.act("learn", ""); }
+            }
+        }
+    }
+
+    chooser := PopupWindow {
+        width: Theme.font * 23.5;
+        height: Theme.font * 26;
+        x: max(0px, min(RichText.state.caret-x, root.width - self.width));
+        // Above the caret when there is no room below.
+        y: RichText.state.caret-y + RichText.state.caret-height + self.height <= root.height ? RichText.state.caret-y + RichText.state.caret-height
+            : RichText.state.caret-y - self.height + root.absolute-position.y >= 0 ? RichText.state.caret-y - self.height
+            : root.height - self.height;
+        close-policy: close-on-click-outside;
+        EmojiChooser {
+            find(group, search) => { RichText.emojis(group, search) }
+            name(emoji) => { RichText.emoji-name(emoji) }
+            chosen(emoji) => { RichText.act("emoji", emoji); chooser.close(); }
+            cancelled => { input.focus(); chooser.close(); }
+        }
+    }
+
+    view := ScrollView {
+        content-width: self.width;
+        content-height: max(self.height, RichText.state.content-height);
+        content-y <=> RichText.scroll;
+        property <length> at: self.content-y;
+        changed at => { RichText.scrolled(); }
+
+        page := Rectangle {
+            y: -view.content-y;
+            height: view.height;
+            clip: true;
+
+            // Invisible. It takes the keys and shows the input method where the caret is.
+            input := TextInput {
+                property <Point> caret;
+                x: RichText.state.caret-x - self.caret.x;
+                y: RichText.state.caret-y - self.caret.y;
+                width: max(1px, self.preferred-width);
+                height: RichText.state.caret-height;
+                single-line: false;
+                font-size: root.text-size;
+                color: transparent;
+                selection-background-color: transparent;
+                selection-foreground-color: transparent;
+                text-cursor-width: 0px;
+                accessible-role: none;
+                cursor-position-changed(position) => { self.caret = position; }
+                key-pressed(event) => {
+                    if (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                        root.open-menu(RichText.state.caret-x, RichText.state.caret-y + RichText.state.caret-height / 2);
+                        return accept;
+                    }
+                    if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift && (event.text == "." || event.text == ";")) {
+                        chooser.show();
+                        return accept;
+                    }
+                    if (RichText.key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta)) {
+                        root.sync();
+                        return accept;
+                    }
+                    reject
+                }
+                edited => { RichText.edited(self.text); root.sync(); }
+                property <string> composing: self.preedit-text;
+                changed composing => { RichText.preedit(self.composing); }
+                changed has-focus => { root.blink = true; }
+            }
+
+            Image {
+                x: 0;
+                y: 0;
+                width: RichText.state.picture-width;
+                height: RichText.state.picture-height;
+                source: RichText.state.picture;
+                image-fit: fill;
+                accessible-role: none;
+            }
+            if input.has-focus && (!RichText.state.selected || RichText.state.moving): Rectangle {
+                x: RichText.state.caret-x;
+                y: RichText.state.caret-y;
+                width: RichText.state.caret-width;
+                height: RichText.state.caret-height;
+                background: self.width > 1px ? RichText.ink.with-alpha(0.4) : RichText.ink;
+                visible: root.blink;
+            }
+            Timer {
+                interval: 600ms;
+                running: input.has-focus;
+                triggered => { root.blink = !root.blink; }
+            }
+
+            drops := DropArea {
+                can-drop(event) => { RichText.can-drop(event.data) ? DragAction.copy : DragAction.none }
+                dropped(event) => {
+                    RichText.dropped(event.data, event.position.x, event.position.y);
+                    input.focus();
+                    DragAction.copy
+                }
+            }
+            touch := TouchArea {
+                mouse-cursor: text;
+                property <bool> outside: self.pressed && (self.mouse-y < 0 || self.mouse-y > self.height);
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                        RichText.released(event.modifiers.control || event.modifiers.alt);
+                        root.sync();
+                    }
+                    if (event.kind != PointerEventKind.down) { return; }
+                    input.focus();
+                    if (event.button == PointerEventButton.left) {
+                        RichText.pressed(self.mouse-x, self.mouse-y, event.modifiers.shift);
+                        root.sync();
+                    } else if (event.button == PointerEventButton.middle) {
+                        RichText.middle-pressed(self.mouse-x, self.mouse-y);
+                        root.sync();
+                    } else if (event.button == PointerEventButton.right) {
+                        root.open-menu(self.mouse-x, self.mouse-y);
+                    }
+                }
+                moved => { if (self.pressed) { RichText.dragged(self.mouse-x, self.mouse-y); root.sync(); } }
+                // Keep scrolling while the pointer rests outside.
+                Timer {
+                    interval: 40ms;
+                    running: touch.outside;
+                    triggered => { RichText.dragged(touch.mouse-x, touch.mouse-y); }
+                }
+            }
+        }
+    }
+}

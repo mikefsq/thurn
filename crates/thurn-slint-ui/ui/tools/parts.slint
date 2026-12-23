@@ -1,0 +1,24 @@
+import { Button } from "std-widgets.slint";
+import { Label, Theme } from "../common/widgets.slint";
+
+/// Shows "Copied" for two seconds.
+export component CopyButton inherits Button {
+    callback copy;
+    property <bool> copied;
+    text: copied ? "Copied" : "Copy Redacted Diagnostics";
+    clicked => { root.copy(); root.copied = true; reset.restart(); }
+    reset := Timer {
+        interval: 2s;
+        running: root.copied;
+        triggered => { root.copied = false; }
+    }
+    Tooltip { text: @markdown("Copy build, platform and check results without addresses, message content or server replies"); }
+}
+
+export component StatusLabel inherits Label {
+    in property <bool> error;
+    color: error ? Theme.error : Theme.foreground;
+    wrap: word-wrap;
+    overflow: clip;
+    accessible-role: AccessibleRole.text;
+}

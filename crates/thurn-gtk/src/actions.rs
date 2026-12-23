@@ -8,22 +8,7 @@ impl Gui {
             self.bulk_selected(bulk::Change::Tag(n), false);
             return;
         }
-        let rows = self.list.selected_all();
-        if rows.is_empty() {
-            return;
-        }
-        let tags = self.cfg().tags();
-        let has = |r: &Row, k: &str| r.keywords.split_whitespace().any(|x| x == k);
-        let changes: Vec<(String, bool)> = match n {
-            Some(i) => {
-                let Some(t) = tags.get(i) else { return };
-                let k = t.keyword();
-                let on = !rows.iter().all(|r| has(r, &k));
-                vec![(k, on)]
-            }
-            None => tags.iter().map(|t| (t.keyword(), false)).collect(),
-        };
-        self.apply_tags(rows, &changes);
+        self.app.toggle_tag(self.list.selected_all(), n);
     }
 }
 

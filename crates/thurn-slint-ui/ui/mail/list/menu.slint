@@ -1,0 +1,76 @@
+import { Cmd } from "../../common/widgets.slint";
+import { Marks } from "../marks.slint";
+import { Messages, ScanMenu } from "state.slint";
+
+/// Right-click menu of the list. Fill `Messages.menu` before `open`.
+export component RowMenuArea inherits Rectangle {
+    public function open(at: Point) { area.show(at); }
+    area := ContextMenuArea {
+        enabled: false;
+        Menu {
+            MenuItem { title: "Reply"; activated => { Cmd.run("reply", ""); } }
+            MenuItem { title: "Reply All"; activated => { Cmd.run("reply-all", ""); } }
+            MenuItem { title: "Forward"; activated => { Cmd.run("forward", ""); } }
+            MenuSeparator { }
+            MenuItem { title: "Move To…"; activated => { Cmd.run("move", ""); } }
+            MenuItem { title: "Copy To…"; activated => { Cmd.run("copy", ""); } }
+            MenuItem { title: "Archive"; activated => { Cmd.run("archive", ""); } }
+            MenuItem { title: "Move to Spam"; activated => { Cmd.run("junk", ""); } }
+            MenuItem { title: "Delete"; activated => { Cmd.run("delete", ""); } }
+            MenuSeparator { }
+            if Messages.menu.read != "": MenuItem { title: Messages.menu.read; activated => { Cmd.run("mark-selection-read", ""); } }
+            if Messages.menu.unread != "": MenuItem { title: Messages.menu.unread; activated => { Cmd.run("mark-selection-unread", ""); } }
+            if Messages.menu.vip != "": MenuItem { title: Messages.menu.vip; activated => { Messages.menu-action("vip"); } }
+            MenuSeparator { }
+            Menu {
+                title: "Organize";
+                Menu {
+                    title: "Tag";
+                    for tag[i] in Messages.menu.tags: MenuItem { title: tag; activated => { Cmd.run("tag-\{i + 1}", ""); } }
+                    MenuSeparator { }
+                    MenuItem { title: "Remove All Tags   (0)"; activated => { Cmd.run("tag-0", ""); } }
+                }
+                MenuSeparator { }
+                Menu {
+                    title: "Flag";
+                    for flag in Marks.flags: MenuItem { title: flag.name; icon: flag.icon; activated => { Cmd.run("flag-color", flag.name); } }
+                    MenuSeparator { }
+                    MenuItem { title: "Clear Flag"; activated => { Cmd.run("flag-color", "clear"); } }
+                    MenuItem { title: "Toggle Flag"; activated => { Cmd.run("toggle-flag", ""); } }
+                }
+                Menu {
+                    title: "Set Priority";
+                    MenuItem { title: "↓   Low"; activated => { Cmd.run("set-priority", "low"); } }
+                    MenuItem { title: "!    Normal"; activated => { Cmd.run("set-priority", "normal"); } }
+                    MenuItem { title: "!!   High"; activated => { Cmd.run("set-priority", "high"); } }
+                    MenuSeparator { }
+                    MenuItem { title: "Use Original Priority"; activated => { Cmd.run("set-priority", "original"); } }
+                }
+                MenuSeparator { }
+                MenuItem { title: "Create Task from Message…"; enabled: Messages.menu.known; activated => { Messages.menu-action("task"); } }
+                MenuItem { title: "Create Rule from Message…"; enabled: Messages.menu.known; activated => { Messages.menu-action("rule"); } }
+                MenuItem { title: "Mute Thread"; activated => { Cmd.run("mute", ""); } }
+                MenuItem { title: "Block Sender…"; activated => { Cmd.run("block", ""); } }
+            }
+            if Messages.menu.scan != ScanMenu.none: Menu {
+                title: "ClamAV";
+                if Messages.menu.scan == ScanMenu.cancel: MenuItem { title: "Cancel Scan"; activated => { Cmd.run("scan-cancel", ""); } }
+                if Messages.menu.scan == ScanMenu.scan: MenuItem { title: "Scan Message"; activated => { Cmd.run("scan-message", ""); } }
+                if Messages.menu.scan == ScanMenu.scan: MenuItem { title: "Rescan Message"; activated => { Cmd.run("rescan-message", ""); } }
+            }
+            Menu {
+                title: "More";
+                MenuItem { title: "Reply to List"; activated => { Cmd.run("reply-list", ""); } }
+                MenuItem { title: "Forward as Attachment"; activated => { Cmd.run("forward-attached", ""); } }
+                MenuItem { title: "Redirect…"; activated => { Cmd.run("redirect", ""); } }
+                MenuItem { title: "Edit as New / Edit Draft"; activated => { Cmd.run("edit-new", ""); } }
+                MenuSeparator { }
+                MenuItem { title: "Open in Browser"; activated => { Cmd.run("browser", ""); } }
+                MenuItem { title: "Message Source"; activated => { Cmd.run("source", ""); } }
+                MenuSeparator { }
+                MenuItem { title: "Save As…"; activated => { Cmd.run("save-messages", ""); } }
+                MenuItem { title: "Print…"; activated => { Cmd.run("print", ""); } }
+            }
+        }
+    }
+}

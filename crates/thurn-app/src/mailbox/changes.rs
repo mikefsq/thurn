@@ -6,6 +6,22 @@ use std::{collections::HashSet, time::{Duration, Instant}};
 pub(crate) const UNDO_TIME: Duration = Duration::from_secs(20);
 
 impl App {
+    /// Toggle tag `n` on all rows as one group, so a mixed group gets it everywhere. None removes every tag.
+    pub fn toggle_tag(&self, rows: Vec<Row>, n: Option<usize>) {
+        if rows.is_empty() { return; }
+        let tags = self.cfg().tags();
+        let changes: Vec<(String, bool)> = match n {
+            Some(i) => {
+                let Some(t) = tags.get(i) else { return };
+                let k = t.keyword();
+                let on = !rows.iter().all(|r| r.keywords.split_whitespace().any(|x| x == k));
+                vec![(k, on)]
+            }
+            None => tags.iter().map(|t| (t.keyword(), false)).collect(),
+        };
+        self.apply_tags(rows, &changes);
+    }
+
     pub fn apply_tags(&self, rows: Vec<Row>, changes: &[(String, bool)]) {
         let has = |r: &Row, k: &str| r.keywords.split_whitespace().any(|x| x == k);
         for r in &rows {

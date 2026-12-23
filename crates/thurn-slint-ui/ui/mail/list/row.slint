@@ -1,0 +1,264 @@
+import { Theme, Label, DimLabel, Icon, Icons } from "../../common/widgets.slint";
+import { Messages, MessageRow, Place, SentMark, SenderTone } from "state.slint";
+
+component Cell inherits Label {
+    in property <Place> at;
+    in property <bool> selected;
+    in property <color> tint: transparent;
+    in property <bool> dim;
+    accessible-role: none;
+    x: at.x + 6px;
+    width: max(0px, at.width - 12px);
+    height: 100%;
+    color: selected ? Theme.on-selected : tint.alpha > 0 ? tint : dim ? Theme.dim : Theme.foreground;
+}
+
+/// Small target inside a row. The row handles the mouse, this gives it a name and a keyless action.
+component Glyph inherits Rectangle {
+    in property <string> label;
+    callback act;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.act(); }
+}
+
+component Dot inherits Rectangle {
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+}
+
+component FlagGlyph inherits Glyph {
+    in property <MessageRow> mail;
+    in property <bool> hovered;
+    label: mail.flag-tip;
+    Icon {
+        source: @image-url("flag.svg");
+        tint: root.mail.flagged ? root.mail.flag-color : root.mail.selected ? Theme.on-selected : Theme.foreground;
+        opacity: root.mail.flagged ? 1 : root.hovered ? 0.65 : 0;
+    }
+}
+
+component StatusGlyph inherits Glyph {
+    in property <MessageRow> mail;
+    label: mail.unread ? "Unread" : "Read";
+    accessible-description: mail.sent-tip;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 2px;
+        if root.mail.unread: VerticalLayout { alignment: center; Dot { background: rgb(61, 143, 250); } }
+        if root.mail.sent != SentMark.none: VerticalLayout {
+            alignment: center;
+            Icon {
+                width: Theme.font;
+                height: Theme.font;
+                source: root.mail.sent == SentMark.reply ? Icons.mail-reply-sender : Icons.mail-forward;
+                tint: root.mail.selected ? Theme.on-selected : Theme.dim;
+            }
+        }
+    }
+}
+
+component Arrow inherits Glyph {
+    in property <MessageRow> mail;
+    label: (mail.open ? "Collapse" : "Expand") + " conversation (\{mail.count} messages)";
+    accessible-expandable: true;
+    accessible-expanded: mail.open;
+    Icon { source: root.mail.open ? Icons.pan-down : Icons.pan-end; tint: root.mail.selected ? Theme.on-selected : Theme.foreground; }
+}
+
+component Subject inherits HorizontalLayout {
+    in property <MessageRow> mail;
+    in property <color> plain;
+    spacing: 2px;
+    Label {
+        text: root.mail.subject;
+        accessible-role: none;
+        font-weight: root.mail.unread ? 700 : 400;
+        horizontal-stretch: root.mail.tag-colors.length > 0 ? 0 : 1;
+        min-width: 0px;
+        color: root.mail.tag-colors.length > 0 ? root.mail.tag-colors[0] : root.mail.selected ? Theme.on-selected : root.plain;
+    }
+    if root.mail.tag-colors.length > 0: Rectangle { width: 6px; }
+    for tag in root.mail.tag-colors: VerticalLayout { alignment: center; horizontal-stretch: 0; Dot { background: tag; } }
+    if root.mail.tag-colors.length > 0: Rectangle { horizontal-stretch: 1; }
+}
+
+component Sender inherits HorizontalLayout {
+    in property <MessageRow> mail;
+    in property <color> plain;
+    if root.mail.vip: Label { text: "☆ "; color: #d89a16; accessible-role: none; horizontal-stretch: 0; }
+    Label {
+        text: root.mail.sender;
+        accessible-role: none;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        font-weight: root.mail.unread ? 700 : 400;
+        color: root.mail.selected ? Theme.on-selected : root.mail.tone == SenderTone.bad ? Theme.error : root.mail.tone == SenderTone.warn ? Theme.warning
+            : root.mail.tone == SenderTone.new ? Theme.drop.mix(Theme.ink, 0.6) : root.plain;
+    }
+}
+
+component Columns inherits Rectangle {
+    in property <MessageRow> mail;
+    in property <string> zone;
+    in property <int> index;
+    in property <length> arrow-x;
+    in property <length> arrow-width;
+    // The flag column shows it when visible.
+    property <color> plain: mail.flagged && Messages.at.flag.width == 0px ? Theme.error : Theme.foreground;
+    if Messages.at.account-color.width > 0px: Rectangle {
+        x: Messages.at.account-color.x + (Messages.at.account-color.width - 4px) / 2;
+        width: 4px;
+        background: root.mail.account-color;
+        accessible-role: AccessibleRole.image;
+        accessible-label: root.mail.account;
+    }
+    if Messages.at.flag.width > 0px: FlagGlyph { x: Messages.at.flag.x; width: Messages.at.flag.width; mail: root.mail; hovered: root.zone == "flag"; act => { Messages.flag(root.index); } }
+    if Messages.at.status.width > 0px: StatusGlyph { x: Messages.at.status.x; width: Messages.at.status.width; mail: root.mail; act => { Messages.find-copies(root.index); } }
+    if root.mail.depth == 0 && root.mail.count > 1: Arrow { x: root.arrow-x; width: root.arrow-width; mail: root.mail; act => { Messages.toggle-thread(root.index); } }
+    Subject {
+        x: root.arrow-x + root.arrow-width + 2px;
+        width: max(0px, Messages.at.subject.x + Messages.at.subject.width - self.x - 6px);
+        height: 100%;
+        mail: root.mail;
+        plain: root.plain;
+    }
+    if Messages.at.from.width > 0px: Sender { x: Messages.at.from.x + 6px; width: Messages.at.from.width - 12px; height: 100%; mail: root.mail; plain: root.plain; }
+    if Messages.at.to.width > 0px: Cell { at: Messages.at.to; text: root.mail.recipients; selected: root.mail.selected; font-weight: root.mail.unread ? 700 : 400; tint: root.plain; }
+    if Messages.at.date.width > 0px: Cell { at: Messages.at.date; text: root.mail.date; selected: root.mail.selected; font-weight: root.mail.unread ? 700 : 400; tint: root.plain; }
+    if Messages.at.size.width > 0px: Cell { at: Messages.at.size; text: root.mail.size; selected: root.mail.selected; dim: true; horizontal-alignment: right; }
+    if Messages.at.tags.width > 0px: Cell { at: Messages.at.tags; text: root.mail.tags; selected: root.mail.selected; font-weight: root.mail.unread ? 700 : 400; tint: root.plain; }
+    if Messages.at.account.width > 0px: Cell { at: Messages.at.account; text: root.mail.account; selected: root.mail.selected; dim: true; }
+    if Messages.at.mailbox.width > 0px && root.mail.loaded: Dot { x: Messages.at.mailbox.x + 6px; background: root.mail.account-color; }
+    if Messages.at.mailbox.width > 0px: Cell { at: { x: Messages.at.mailbox.x + 13px, width: Messages.at.mailbox.width - 13px }; text: root.mail.mailbox; selected: root.mail.selected; }
+    if Messages.at.attach.width > 0px && root.mail.attachment: Icon {
+        x: Messages.at.attach.x + (Messages.at.attach.width - self.width) / 2;
+        source: Icons.mail-attachment;
+        tint: root.mail.selected ? Theme.on-selected : Theme.dim;
+    }
+    if Messages.at.priority.width > 0px && root.mail.priority != 0: Cell {
+        at: Messages.at.priority;
+        text: root.mail.priority > 0 ? "!!" : "↓";
+        horizontal-alignment: center;
+        selected: root.mail.selected;
+        dim: true;
+        font-weight: root.mail.priority > 0 ? 700 : 400;
+        tint: root.mail.priority > 0 ? Theme.priority : transparent;
+    }
+}
+
+component Lines inherits Rectangle {
+    in property <MessageRow> mail;
+    in property <int> index;
+    in property <length> arrow-x;
+    in property <length> arrow-width;
+    property <length> text-x: arrow-x + (mail.depth > 0 || mail.count > 1 ? arrow-width + 2px : 0px);
+    Rectangle { x: 4px; width: 4px; background: root.mail.account-color; accessible-role: AccessibleRole.image; accessible-label: root.mail.account; }
+    StatusGlyph { x: 12px; width: 32px; mail: root.mail; act => { Messages.find-copies(root.index); } }
+    if root.mail.depth == 0 && root.mail.count > 1: Arrow { x: root.arrow-x; width: root.arrow-width; y: 6px; height: Messages.line; mail: root.mail; act => { Messages.toggle-thread(root.index); } }
+    VerticalLayout {
+        x: root.text-x;
+        width: max(0px, root.width - self.x - 8px);
+        padding-top: 6px;
+        padding-bottom: 6px;
+        HorizontalLayout {
+            height: Messages.line;
+            spacing: 5px;
+            Sender { mail: root.mail; plain: Theme.foreground; horizontal-stretch: 1; }
+            Label {
+                text: (root.mail.flagged ? "⚑ " : "") + (root.mail.attachment ? "📎 " : "") + root.mail.date;
+                accessible-role: none;
+                horizontal-stretch: 0;
+                color: root.mail.selected ? Theme.on-selected : Theme.dim;
+            }
+        }
+        Subject { height: Messages.line; mail: root.mail; plain: Theme.foreground; }
+        if Messages.preview-lines > 0: Label {
+            height: Messages.line * Messages.preview-lines;
+            text: root.mail.excerpt;
+            accessible-role: none;
+            wrap: word-wrap;
+            vertical-alignment: top;
+            color: root.mail.selected ? Theme.on-selected : Theme.dim;
+        }
+    }
+    Rectangle { y: root.height - 1px; height: 1px; background: Theme.line; }
+}
+
+export component MessageLine inherits Rectangle {
+    in property <MessageRow> mail;
+    in property <int> index;
+    in property <length> view-width;
+    callback grab;
+    callback menu(x: length, y: length);
+    callback copies(x: length, y: length);
+    property <length> arrow-x: (Messages.multiline ? 46px : Messages.at.subject.x + 4px) + (mail.depth > 0 ? 4px + 10px * min(mail.depth, 6) : 0px);
+    property <length> arrow-width: Theme.font * 1.4;
+    pure function inside(x: length, from: length, width: length) -> bool { x >= from && x < from + width }
+    pure function zone-at(x: length) -> string {
+        if (!touch.has-hover || !mail.loaded) { return ""; }
+        if (mail.depth == 0 && mail.count > 1 && inside(x, arrow-x, arrow-width) && (!Messages.multiline || touch.mouse-y < Messages.line + 8px)) { return "arrow"; }
+        if (Messages.multiline) {
+            return x < 12px ? "account" : x < 44px ? "status" : x > root.width - 130px && touch.mouse-y < Messages.line + 8px ? "date" : "";
+        }
+        if (inside(x, Messages.at.flag.x, Messages.at.flag.width)) { return "flag"; }
+        if (inside(x, Messages.at.status.x, Messages.at.status.width)) { return "status"; }
+        if (inside(x, Messages.at.date.x, Messages.at.date.width)) { return "date"; }
+        if (inside(x, Messages.at.account-color.x, Messages.at.account-color.width)) { return "account"; }
+        ""
+    }
+    property <string> zone: zone-at(touch.mouse-x);
+    property <bool> button: zone == "arrow" || zone == "flag" || (zone == "status" && mail.sent != SentMark.none);
+
+    height: Messages.row-height;
+    background: mail.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: mail.loaded ? "\{mail.sender}, \{mail.subject}, \{mail.date}" : "Loading…";
+    accessible-item-selected: mail.selected;
+    accessible-item-index: index;
+    accessible-action-default => { Messages.press(root.index, false, false); }
+
+    if !Messages.multiline: Columns { mail: root.mail; index: root.index; zone: root.zone; arrow-x: root.arrow-x; arrow-width: root.arrow-width; }
+    if Messages.multiline: Lines { mail: root.mail; index: root.index; arrow-x: root.arrow-x; arrow-width: root.arrow-width; }
+    if mail.current && Messages.focused: Rectangle { border-width: 1px; border-color: root.mail.selected ? Theme.on-selected : Theme.accent; }
+
+    DragArea {
+        enabled: root.mail.loaded && !root.button;
+        allow-copy: true;
+        allow-move: true;
+        data: Messages.drag-data(root.index, touch.held);
+        drag-finished => { touch.held = false; }
+        touch := TouchArea {
+            property <string> pressed-zone;
+            /// Left button went down for a drag. `pressed` ends before the drag reads its data.
+            property <bool> held;
+            mouse-cursor: root.button ? pointer : default;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.up) { self.held = false; }
+                if (event.kind == PointerEventKind.down) {
+                    self.held = false;
+                    self.pressed-zone = root.button ? root.zone : "";
+                    root.grab();
+                    if (event.button == PointerEventButton.right) { root.menu(self.mouse-x, self.mouse-y); }
+                    else if (event.button == PointerEventButton.left && self.pressed-zone == "") {
+                        Messages.press(root.index, event.modifiers.shift, event.modifiers.control);
+                        self.held = true;
+                    }
+                }
+            }
+            clicked => {
+                if (self.pressed-zone == "") { Messages.release(root.index); return; }
+                if (self.pressed-zone != root.zone) { return; }
+                if (root.zone == "arrow") { Messages.toggle-thread(root.index); }
+                else if (root.zone == "flag") { Messages.flag(root.index); }
+                else if (Messages.find-copies(root.index)) { root.copies(self.mouse-x, self.mouse-y); }
+            }
+            double-clicked => { if (self.pressed-zone == "") { Messages.activate(root.index); } }
+            scroll-event(event) => { Messages.wheel(event.delta-y) ? accept : reject }
+        }
+    }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    property <string> tip: zone == "flag" ? mail.flag-tip : zone == "status" ? mail.sent-tip : zone == "date" ? mail.full-date : zone == "account" ? mail.account
+        : zone == "arrow" ? (mail.open ? "Collapse" : "Expand") + " conversation (\{mail.count} messages)" : "";
+}

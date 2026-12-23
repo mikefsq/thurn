@@ -36,7 +36,7 @@ jobs:
       # packaging/debian/build-deps.txt and the Gentoo ebuild.
       UCRT64_BUILD_PACKAGES: >-
         mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
-        mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-gpgme
+        mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-gpgme
         mingw-w64-ucrt-x86_64-libgpg-error mingw-w64-ucrt-x86_64-libical mingw-w64-ucrt-x86_64-python
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,9 +118,9 @@ jobs:
         shell: msys2 {0}
         run: make test TESTS=keyring
 
-      - name: Test Blitz and GTK smoke cases
+      - name: Test the HTML worker
         shell: msys2 {0}
-        run: make test TESTS=blitz,gtk
+        run: make test TESTS=blitz
 
       - name: Build and smoke-test release binaries in a disposable Windows profile
         env:

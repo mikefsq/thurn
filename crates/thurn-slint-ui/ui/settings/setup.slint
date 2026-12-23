@@ -1,0 +1,489 @@
+import { Button, CheckBox, LineEdit, RadioGroup } from "std-widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Label, PeekButton, Theme, Title } from "../common/widgets.slint";
+import { SelectText } from "widgets.slint";
+import { Check, Choice, ChoiceRow, DirRow, Form, HelpRow, Page, PickRow, Row, SecretRow, TextField, TextRow } from "form.slint";
+import { OAuthProvider } from "account-data.slint";
+import { GooglePrivacy, Link, Registration } from "registration.slint";
+import { StorageForm } from "storage.slint";
+
+export enum SetupPage { choose, mail, storage, local, contacts, calendars }
+export enum SetupPreset { none, google, microsoft, fastmail, icloud }
+
+/// Which rows the chosen account type needs. Rust works it out after every change.
+export struct SetupRows {
+    preset: SetupPreset,
+    email: bool,
+    apple: bool,
+    google-mode: bool,
+    password: bool,
+    password-label: string,
+    password-hint: string,
+    imap: bool,
+    outgoing: bool,
+    smtp: bool,
+    generic-jmap: bool,
+    services: bool,
+    protocols: bool,
+    enable-contacts: bool,
+    enable-calendars: bool,
+    carddav: bool,
+    caldav: bool,
+    app-password: bool,
+    routes: bool,
+    google-sign-in: bool,
+    fast-oauth: bool,
+    tasks: bool,
+    tasks-tip: string,
+    sources: bool,
+    action: string,
+}
+
+/// Two protocols for one service. The field is on for the JMAP one.
+component Protocols inherits Rectangle {
+    in property <string> key;
+    in property <bool> jmap-first;
+    in property <string> first;
+    in property <string> second;
+    in property <string> tip;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    property <bool> value: Form.on(Form.rev, key);
+    property <bool> jmap: Form.enabled(Form.rev, key);
+    function pick(on: bool) { if (on != value) { Form.set-on(key, on); Form.rev += 1; } }
+    changed value => { a.checked = value == jmap-first; b.checked = value != jmap-first; }
+    HorizontalLayout {
+        RadioGroup {
+            orientation: horizontal;
+            a := RadioButton {
+                text: root.first;
+                checked: root.value == root.jmap-first;
+                enabled: root.jmap || !root.jmap-first;
+                toggled => { if (self.checked) { root.pick(root.jmap-first); } }
+            }
+            b := RadioButton {
+                text: root.second;
+                checked: root.value != root.jmap-first;
+                enabled: root.jmap || root.jmap-first;
+                toggled => { if (self.checked) { root.pick(!root.jmap-first); } }
+            }
+        }
+    }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component ChooserPage inherits Page {
+    in property <string> last;
+    callback choose(name: string);
+    for name in ["Google", "Microsoft 365", "Fastmail", "iCloud", "File Storage", "Local Maildir"]: Button {
+        text: name;
+        property <bool> ready;
+        init => { self.ready = true; }
+        changed ready => { if (name == root.last) { self.focus(); } }
+        clicked => { root.choose(name); }
+    }
+    Title { text: "Manual setup"; }
+    for pair in [["IMAP", "JMAP"], ["CalDAV", "CardDAV"]]: HorizontalLayout {
+        spacing: 8px;
+        for name in pair: Button {
+            width: (root.visible-width - 32px) / 2;
+            text: name;
+            property <bool> ready;
+            init => { self.ready = true; }
+            // In init the rows below do not exist yet, and focus would scroll.
+            changed ready => { if (name == root.last) { self.focus(); } }
+            clicked => { root.choose(name); }
+        }
+    }
+}
+
+component Status inherits Label {
+    in property <bool> error;
+    color: error ? Theme.error : Theme.foreground;
+    wrap: word-wrap;
+    overflow: clip;
+    accessible-role: AccessibleRole.text;
+}
+
+component MailPage inherits Page {
+    in property <SetupRows> rows;
+    in property <styled-text> hint;
+    in property <bool> has-hint;
+    in property <bool> first;
+    in property <string> clamd-note;
+    in property <string> status;
+    in property <bool> status-error;
+    in property <int> action-focus;
+    callback add;
+    callback open-link(url: string);
+    changed action-focus => { action.focus(); }
+    VerticalLayout {
+        spacing: 6px;
+        if root.rows.email: TextRow { key: "email"; label: "Email"; hint: "me@example.com"; }
+        if root.rows.apple: TextRow { key: "apple"; label: "Apple Account"; }
+        TextRow { key: "display"; label: "Display name"; hint: "Defaults to your email address"; tip: "Shown in Thurn. Recipients see Your name instead."; }
+        if root.rows.email: TextRow { key: "name"; label: "Your name"; hint: "Your Name"; }
+        if root.rows.google-mode: ChoiceRow { key: "google_mode"; label: "Sign in with"; options: ["Google sign-in", "App password (mail only)"]; }
+        if root.rows.password: SecretRow { key: "password"; label: root.rows.password-label; hint: root.rows.password-hint; }
+        if root.rows.imap: TextRow { key: "imap"; label: "IMAP server"; hint: "imap.example.com"; }
+        if root.rows.outgoing: ChoiceRow { key: "outgoing"; label: "Send using"; options: ["JMAP submission", "SMTP"]; }
+        if root.rows.smtp: TextRow { key: "smtp"; label: "SMTP server"; hint: "smtp.example.com"; }
+        if root.rows.preset == SetupPreset.fastmail: ChoiceRow { key: "transport"; label: "Incoming mail"; options: ["JMAP", "IMAP"]; }
+        if root.rows.preset == SetupPreset.fastmail: ChoiceRow { key: "fast_auth"; label: "Authentication"; }
+        if root.rows.fast-oauth: Registration { key: "fastmail"; provider: OAuthProvider.fastmail; }
+        if root.rows.generic-jmap: ChoiceRow { key: "generic_auth"; label: "Authentication"; options: ["Password", "API token"]; }
+        if root.rows.generic-jmap: TextRow { key: "jmap_url"; label: "JMAP base URL"; hint: "https://mail.example.com"; }
+        if root.rows.services: Row {
+            label: "Contacts";
+            if root.rows.protocols: HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Protocols {
+                    key: "contacts.native";
+                    jmap-first: true;
+                    first: "JMAP";
+                    second: "CardDAV";
+                    tip: root.rows.app-password ? "JMAP contacts require Fastmail sign-in or a JMAP API token." : "";
+                }
+                if root.rows.enable-contacts: Check { key: "contacts.on"; text: "Enable contacts"; }
+            }
+            if root.rows.carddav: TextField {
+                key: "carddav";
+                name: "CardDAV base URL";
+                hint: root.rows.generic-jmap ? "CardDAV base URL" : "Optional CardDAV base URL";
+            }
+        }
+        if root.rows.services: Row {
+            label: "Calendars";
+            if root.rows.protocols: HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Protocols {
+                    key: "calendars.native";
+                    first: "CalDAV";
+                    second: "JMAP (experimental)";
+                    tip: "Sync and edit events on servers that support JMAP Calendars.";
+                }
+                if root.rows.enable-calendars: Check { key: "calendars.on"; text: "Enable calendars"; }
+            }
+            if root.rows.caldav: TextField {
+                key: "caldav";
+                name: "CalDAV base URL";
+                hint: root.rows.generic-jmap ? "CalDAV base URL" : "Optional CalDAV base URL";
+            }
+        }
+        if root.rows.routes: ChoiceRow { key: "ms_receive"; label: "Receive via"; options: ["Graph", "IMAP"]; }
+        if root.rows.routes: ChoiceRow { key: "ms_send"; label: "Send via"; options: ["Graph", "SMTP"]; }
+        if root.rows.preset == SetupPreset.microsoft: Registration { key: "microsoft"; provider: OAuthProvider.microsoft; }
+        if root.rows.google-sign-in: Registration { key: "google"; provider: OAuthProvider.google; }
+        Row {
+            label: "Use for";
+            inset: 1px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Check { key: "use.mail"; text: "Mail"; }
+                if root.rows.google-sign-in: Check { key: "google.contacts"; text: "Contacts"; }
+                if root.rows.google-sign-in: Check { key: "google.calendars"; text: "Calendars"; }
+                if root.rows.preset == SetupPreset.microsoft: Check { key: "microsoft.contacts"; text: "Contacts"; }
+                if root.rows.preset == SetupPreset.microsoft: Check { key: "microsoft.calendars"; text: "Calendars"; }
+                if root.rows.preset == SetupPreset.icloud: Check { key: "icloud.contacts"; text: "Contacts"; }
+                if root.rows.preset == SetupPreset.icloud: Check { key: "icloud.calendars"; text: "Calendars"; }
+                if root.rows.tasks: Check { key: "use.tasks"; text: "Tasks"; tip: root.rows.tasks-tip; }
+            }
+        }
+        if root.rows.sources: PickRow { key: "sources"; label: "Invitations from"; }
+        if root.has-hint: Row {
+            StyledText {
+                text: root.hint;
+                default-color: Theme.dim;
+                default-font-size: Theme.font;
+                link-color: Theme.accent;
+                link-clicked(url) => { root.open-link(url); }
+            }
+        }
+        if root.rows.google-sign-in: GooglePrivacy { open-link(url) => { root.open-link(url); } }
+        if root.first && Form.on(Form.rev, "use.mail"): Row {
+            inset: 1px;
+            Check { key: "clamd"; text: "Scan incoming attachments with the ClamAV daemon"; }
+            if root.clamd-note != "": DimLabel { text: root.clamd-note; }
+        }
+        if root.status != "": Status { text: root.status; error: root.status-error; }
+        Row {
+            HorizontalLayout {
+                alignment: start;
+                action := Button { text: root.rows.action; primary: true; clicked => { root.add(); } }
+            }
+        }
+    }
+}
+
+component LocalPage inherits Page {
+    in property <string> status;
+    callback add;
+    VerticalLayout {
+        spacing: 6px;
+        TextRow { key: "local.name"; label: "Display name"; hint: "Local mail"; }
+        DirRow { key: "local.path"; label: "Maildir"; hint: "Maildir folder"; button: "Browse…"; }
+        Row { inset: 1px; Check { key: "local.create"; text: "Create a new Maildir"; } }
+        if Form.on(Form.rev, "local.create"): HelpRow { text: "Choose an empty folder or enter the path for a new folder."; }
+        if root.status != "": Row { Status { text: root.status; error: true; } }
+        Row {
+            HorizontalLayout {
+                alignment: start;
+                Button { text: Form.on(Form.rev, "local.create") ? "Create Archive" : "Add Maildir"; primary: true; clicked => { root.add(); } }
+            }
+        }
+    }
+}
+
+component DavPage inherits Page {
+    in property <bool> calendars;
+    in property <string> status;
+    in property <bool> has-sources;
+    callback add;
+    callback open-link(url: string);
+    property <string> prefix: calendars ? "caldav-only" : "carddav-only";
+    VerticalLayout {
+        spacing: 6px;
+        TextRow { key: root.prefix + ".name"; label: "Display name"; hint: root.calendars ? "e.g. Home calendars" : "e.g. Home contacts"; }
+        ChoiceRow { key: root.prefix + ".provider"; label: "Server preset"; options: ["Other (enter the server)", "Fastmail", "iCloud"]; }
+        TextRow { key: root.prefix + ".url"; label: "Server"; hint: "base URL, e.g. https://cloud.example.org/"; }
+        TextRow { key: root.prefix + ".user"; label: "User"; hint: "you@example.org"; }
+        SecretRow { key: root.prefix + ".password"; label: "Password"; hint: "app password"; }
+        if root.calendars && root.has-sources: PickRow { key: root.prefix + ".sources"; label: "Invitations from"; }
+        StyledText {
+            text: Form.index(Form.rev, root.prefix + ".provider") == 2
+                ? @markdown("Use your Apple Account email and an [app-specific password](apple).")
+                : @markdown("For Fastmail, use an app password with CalDAV or CardDAV access. For Google, go back and choose Google.");
+            default-color: Theme.dim;
+            default-font-size: Theme.font;
+            link-color: Theme.accent;
+            link-clicked(url) => { root.open-link(url); }
+        }
+        if root.status != "": Status { text: root.status; error: true; }
+        Row {
+            HorizontalLayout {
+                alignment: start;
+                Button { text: root.calendars ? "Add Calendar Account" : "Add Contacts Account"; primary: true; clicked => { root.add(); } }
+            }
+        }
+    }
+}
+
+component NewStoragePage inherits Page {
+    in property <string> status;
+    in property <bool> status-error;
+    callback add;
+    callback test;
+    StorageForm { }
+    if root.status != "": Status { text: root.status; error: root.status-error; }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 6px;
+        Button { text: "Test Connection"; clicked => { root.test(); } }
+        Button { text: "Add Storage Account"; primary: true; clicked => { root.add(); } }
+    }
+}
+
+export component SetupWindow inherits AppWindow {
+    in property <SetupPage> page;
+    in property <string> heading: "Choose an account";
+    /// Type shown before, so Back returns to its button.
+    in property <string> last;
+    in property <bool> can-go-back;
+    in property <SetupRows> rows;
+    in property <styled-text> hint;
+    in property <bool> has-hint;
+    /// No account exists yet.
+    in property <bool> first;
+    in property <string> clamd-note: "Checking for the ClamAV daemon…";
+    in property <bool> has-sources;
+    in property <string> status;
+    in property <bool> status-error;
+    /// Text of the button that ends a running check. "" hides it.
+    in property <string> stop;
+    in property <bool> busy;
+    in property <int> action-focus;
+    callback choose(name: string);
+    callback add;
+    callback test;
+    callback cancel-check;
+    callback open-link(url: string);
+    title: "Add Account — thurn";
+    preferred-width: 610px;
+    preferred-height: 600px;
+    min-width: 480px;
+    min-height: 260px;
+    VerticalLayout {
+        HorizontalLayout {
+            padding: 12px;
+            padding-bottom: 4px;
+            spacing: 10px;
+            vertical-stretch: 0;
+            if root.can-go-back: Button { text: "Back"; clicked => { root.choose(""); } }
+            Title { text: root.heading; font-size: Theme.large; horizontal-stretch: 1; accessible-role: AccessibleRole.text; }
+            if root.stop != "": Button { text: root.stop; init => { self.focus(); } clicked => { root.cancel-check(); } }
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            VerticalLayout {
+                opacity: root.busy ? 0.6 : 1;
+                if root.page == SetupPage.choose: ChooserPage { last: root.last; choose(name) => { root.choose(name); } }
+                if root.page == SetupPage.mail: MailPage {
+                    rows: root.rows;
+                    hint: root.hint;
+                    has-hint: root.has-hint;
+                    first: root.first;
+                    clamd-note: root.clamd-note;
+                    status: root.status;
+                    status-error: root.status-error;
+                    action-focus: root.action-focus;
+                    add => { root.add(); }
+                    open-link(url) => { root.open-link(url); }
+                }
+                if root.page == SetupPage.storage: NewStoragePage {
+                    status: root.status;
+                    status-error: root.status-error;
+                    add => { root.add(); }
+                    test => { root.test(); }
+                }
+                if root.page == SetupPage.local: LocalPage { status: root.status; add => { root.add(); } }
+                if root.page == SetupPage.contacts || root.page == SetupPage.calendars: DavPage {
+                    calendars: root.page == SetupPage.calendars;
+                    status: root.status;
+                    has-sources: root.has-sources;
+                    add => { root.add(); }
+                    open-link(url) => { root.open-link(url); }
+                }
+            }
+            if root.busy: TouchArea { scroll-event(event) => { accept } }
+        }
+    }
+}
+
+export component SignInWindow inherits AppWindow {
+    in property <string> user;
+    in property <string> url;
+    in property <string> failure;
+    property <bool> open;
+    callback reopen;
+    callback retry;
+    title: "Sign In — thurn";
+    width: 640px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Title { text: root.failure != "" ? "Sign-in failed" : "Waiting for browser sign-in as \{root.user}…"; wrap: word-wrap; accessible-role: AccessibleRole.text; }
+        Label { text: "If the browser shows a different account, choose another account before approving access."; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: start;
+            Link { text: (root.open ? "▾ " : "▸ ") + "Sign-in URL"; clicked => { root.open = !root.open; } }
+        }
+        if root.open: SelectText { text: root.url; wrap: char-wrap; color: Theme.dim; accessible-label: "Sign-in URL"; }
+        if root.failure != "": SelectText { text: root.failure; accessible-label: self.text; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            if root.failure == "": Button { text: "Reopen Browser"; clicked => { root.reopen(); } }
+            if root.failure != "": Button { text: "Retry Sign-In"; clicked => { root.retry(); } }
+        }
+    }
+}
+
+export component IdentityWindow inherits AppWindow {
+    callback add(address: string, name: string);
+    title: "Add Identity — thurn";
+    width: 420px;
+    function submit() { root.add(address.text, name.text); }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Row {
+            label: "Address";
+            address := LineEdit {
+                accessible-label: "Address";
+                placeholder-text: "me@example.com or *@alias.example";
+                init => { self.focus(); }
+            }
+        }
+        Row {
+            label: "Name";
+            name := LineEdit { accessible-label: "Name"; placeholder-text: "Your Name"; }
+        }
+        Row {
+            Button { text: "Add"; primary: true; clicked => { root.submit(); } }
+        }
+    }
+}
+
+export component AuthWindow inherits AppWindow {
+    in property <[string]> methods;
+    in property <string> caption;
+    in property <bool> oauth;
+    in property <string> message;
+    callback save;
+    title: "Change authentication";
+    width: 460px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Choice { key: "method"; name: "Authentication"; options: root.methods; }
+        Label { text: root.caption; wrap: word-wrap; }
+        if !root.oauth: TextField { key: "credential"; name: root.caption; secret: true; }
+        if root.oauth: Registration { provider: OAuthProvider.fastmail; }
+        if root.message != "": Label { text: root.message; wrap: word-wrap; }
+        Button { text: "Save"; clicked => { root.save(); } }
+    }
+}
+
+/// Passphrase of an account backup, twice when making one.
+export component PassphraseWindow inherits AppWindow {
+    in property <string> heading;
+    in property <string> caption;
+    in property <bool> exporting;
+    in property <string> error;
+    callback accepted(first: string, again: string, keys: bool);
+    title: root.heading;
+    width: 420px;
+    function submit() { root.accepted(one.text, two-text, keys); }
+    property <string> two-text;
+    property <bool> keys;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Label { text: root.caption; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 4px;
+            one := LineEdit {
+                accessible-label: "Passphrase";
+                input-type: peek-one.shown ? InputType.text : InputType.password;
+                init => { self.focus(); }
+                accepted => { root.submit(); }
+            }
+            peek-one := PeekButton { }
+        }
+        if root.exporting: HorizontalLayout {
+            spacing: 4px;
+            LineEdit {
+                accessible-label: "Passphrase again";
+                placeholder-text: "again";
+                input-type: peek-two.shown ? InputType.text : InputType.password;
+                text <=> root.two-text;
+                accepted => { root.submit(); }
+            }
+            peek-two := PeekButton { }
+        }
+        if root.exporting: CheckBox { text: "Include file storage secret keys"; checked <=> root.keys; }
+        if root.exporting: DimLabel {
+            text: "Storage accounts and sharing rules are always included. Leave this off to enter the keys on the new device.";
+            wrap: word-wrap;
+        }
+        if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: root.exporting ? "Export" : "Review Backup"; primary: true; clicked => { root.submit(); } }
+        }
+    }
+}

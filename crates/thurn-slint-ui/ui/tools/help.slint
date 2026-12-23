@@ -1,0 +1,110 @@
+import { ListView, TabWidget } from "std-widgets.slint";
+import { AppWindow, Cmd, DimLabel, Icons, Label, Line, SearchField, Theme, Title } from "../common/widgets.slint";
+import { SelectText } from "../settings/widgets.slint";
+import { CopyButton } from "parts.slint";
+
+export struct ShortcutRow {
+    /// Set on a group heading, which has no key.
+    group: string,
+    keys: string,
+    label: string,
+}
+
+export component ShortcutsWindow inherits AppWindow {
+    in property <[ShortcutRow]> rows;
+    callback search(text: string);
+    title: "Keyboard Shortcuts — thurn";
+    preferred-width: 560px;
+    preferred-height: 640px;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 6px;
+        SearchField {
+            placeholder: "Search shortcuts by action or key";
+            edited(text) => { root.search(text); }
+            init => { self.grab(); }
+        }
+        if root.rows.length == 0: Label { text: "No matching shortcuts"; horizontal-alignment: center; }
+        ListView {
+            vertical-stretch: 1;
+            for row[i] in root.rows: HorizontalLayout {
+                padding-top: row.group != "" && i > 0 ? 12px : 2px;
+                padding-bottom: 2px;
+                spacing: 18px;
+                if row.group != "": Title { text: row.group; }
+                if row.group == "": Label { text: row.keys; width: Theme.font * 12; font-family: Theme.mono; }
+                if row.group == "": Label { text: row.label; wrap: word-wrap; overflow: clip; horizontal-stretch: 1; }
+            }
+        }
+    }
+}
+
+export struct Fact { name: string, value: string }
+
+component Link inherits StyledText {
+    default-font-size: Theme.font;
+    default-color: Theme.foreground;
+    link-color: Theme.dark ? #78aeed : #1c71d8;
+    horizontal-alignment: center;
+    horizontal-stretch: 1;
+}
+
+export component AboutWindow inherits AppWindow {
+    in property <string> version;
+    in property <string> repository;
+    in property <[Fact]> build;
+    callback open-link(uri: string);
+    title: "About Thurn";
+    width: 440px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 12px;
+        TabWidget {
+            vertical-stretch: 1;
+            Tab {
+                title: "About";
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    alignment: start;
+                    HorizontalLayout {
+                        alignment: center;
+                        Image { source: Icons.thurn; width: 128px; height: 128px; accessible-role: none; }
+                    }
+                    Title { text: "Thurn"; font-size: Theme.font * 1.6; horizontal-alignment: center; }
+                    SelectText { text: root.version; accessible-label: root.version; horizontal-alignment: center; }
+                    Link {
+                        text: @markdown("This program comes with absolutely no warranty. See the [GNU General Public License, version 3 or later](https://www.gnu.org/licenses/gpl-3.0.html) for details.");
+                        link-clicked(uri) => { root.open-link(uri); }
+                    }
+                }
+            }
+            Tab {
+                title: "System";
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    alignment: start;
+                    for fact in root.build: HorizontalLayout {
+                        spacing: 12px;
+                        DimLabel { text: fact.name; width: Theme.font * 5; }
+                        SelectText { text: fact.value; accessible-label: fact.value; horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+        Line { }
+        Link {
+            text: @markdown("[Thurn Homepage](https://www.6l6.us/thurn/)  ·  [Source Code](\{root.repository})");
+            link-clicked(uri) => { root.open-link(uri); }
+        }
+        Link {
+            text: @markdown("[Privacy Statement](https://www.6l6.us/thurn/privacy/)  ·  [Terms of Service](https://www.6l6.us/thurn/terms/)");
+            link-clicked(uri) => { root.open-link(uri); }
+        }
+        HorizontalLayout {
+            alignment: center;
+            CopyButton { copy => { Cmd.run("copy-diagnostics", ""); } }
+        }
+    }
+}

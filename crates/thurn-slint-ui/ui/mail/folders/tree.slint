@@ -1,0 +1,321 @@
+import { CheckBox, ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Cmd, Icons, Icon, Label, Title } from "../../common/widgets.slint";
+import { Folders, FolderRow, FolderIcon, FolderMenuKind, DropMark } from "state.slint";
+
+component RowIcon inherits Icon {
+    in property <FolderIcon> kind;
+    in property <bool> plain;
+    in property <color> flag;
+    source: kind == FolderIcon.inbox ? Icons.folder-download
+        : kind == FolderIcon.account ? Icons.folder-remote
+        : kind == FolderIcon.drafts ? Icons.document-edit
+        : kind == FolderIcon.templates ? Icons.document-new
+        : kind == FolderIcon.sent ? Icons.mail-send
+        : kind == FolderIcon.archive ? Icons.folder-documents
+        : kind == FolderIcon.junk ? Icons.mail-mark-junk
+        : kind == FolderIcon.trash ? Icons.user-trash
+        : kind == FolderIcon.vip ? Icons.starred
+        : kind == FolderIcon.flag ? @image-url("../list/flag.svg")
+        : kind == FolderIcon.searches ? Icons.folder-saved-search
+        : kind == FolderIcon.query ? Icons.system-search
+        : Icons.folder;
+    // A flag keeps its colour, which is its meaning.
+    tint: kind == FolderIcon.flag ? flag
+        : plain ? Theme.on-selected
+        : kind == FolderIcon.inbox ? #0a84ff
+        : kind == FolderIcon.drafts ? #9059ff
+        : kind == FolderIcon.sent ? #2ac3a2
+        : kind == FolderIcon.archive ? #c45a27
+        : kind == FolderIcon.junk ? #ff6000
+        : kind == FolderIcon.trash ? #8f8f9d
+        : Theme.foreground;
+}
+
+component TreeRow inherits Rectangle {
+    in property <FolderRow> node;
+    in property <int> index;
+    in property <length> line;
+    in property <length> gap;
+    in property <bool> focused;
+    callback menu(x: length, y: length);
+    callback pressed;
+    callback wheel(delta: length) -> EventResult;
+    property <bool> current: index == Folders.selected;
+    property <bool> strong: current && focused;
+    property <DropMark> mark: index == Folders.drop-row ? Folders.drop-mark : DropMark.none;
+
+    height: line + (node.gap ? gap : 0px);
+    accessible-role: list-item;
+    accessible-label: node.label;
+    accessible-description: node.unread > 0 ? "\{node.unread}" : "";
+    accessible-item-index: index;
+    accessible-item-selectable: true;
+    accessible-item-selected: current;
+    accessible-expandable: node.expandable;
+    accessible-expanded: node.expanded;
+    accessible-action-default => { Folders.select(root.index); }
+    accessible-action-expand => { Folders.toggle(root.index); }
+
+    Rectangle {
+        y: root.node.gap ? root.gap : 0px;
+        height: root.line;
+        background: root.strong ? Theme.selected : root.current ? Theme.ink.with-alpha(0.14)
+            : touch.has-hover || arrow.has-hover ? Theme.hover : transparent;
+        border-color: Theme.drop;
+        border-width: root.mark == DropMark.into ? 2px : 0px;
+
+        DragArea {
+            enabled: root.node.draggable;
+            data: Folders.drag-data(root.index, Folders.rev);
+            allow-move: true;
+            drag-finished => { Folders.drag-end(); }
+            touch := TouchArea {
+                clicked => { Folders.select(root.index); }
+                scroll-event(event) => { root.wheel(event.delta-y) }
+                pointer-event(event) => {
+                    if (event.kind != PointerEventKind.down) { return; }
+                    root.pressed();
+                    if (event.button == PointerEventButton.right) { root.menu(self.mouse-x, self.mouse-y); }
+                }
+                changed has-hover => {
+                    if (self.has-hover) { Hovered.row = root.index; }
+                    else if (Hovered.row == root.index) { Hovered.row = -1; }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: 6px + root.node.depth * 16px;
+            padding-right: 16px;
+            spacing: 6px;
+            fold := Rectangle {
+                width: 14px;
+                if root.node.expandable: Icon {
+                    width: 12px;
+                    height: 12px;
+                    source: root.node.expanded ? Icons.pan-down : Icons.pan-end;
+                    tint: root.strong ? Theme.on-selected : Theme.foreground;
+                }
+            }
+            if root.node.account: Rectangle { width: 3px; background: root.node.tint; }
+            VerticalLayout {
+                alignment: center;
+                RowIcon { kind: root.node.icon; plain: root.strong; flag: root.node.tint; }
+            }
+            Label {
+                text: root.node.label;
+                horizontal-stretch: 1;
+                min-width: 20px;
+                font-weight: root.node.account || root.node.unread > 0 ? 700 : 400;
+                color: root.strong ? Theme.on-selected : Theme.foreground;
+            }
+            if root.node.unread > 0: Label {
+                text: root.node.unread;
+                horizontal-stretch: 0;
+                font-size: Theme.small;
+                font-weight: 700;
+                color: root.strong ? Theme.on-selected : Theme.dim;
+            }
+        }
+        // Above the drag area, so a press on the arrow never drags or selects.
+        arrow := TouchArea {
+            enabled: root.node.expandable;
+            visible: root.node.expandable;
+            x: fold.x - 3px;
+            width: fold.width + 6px;
+            clicked => { Folders.toggle(root.index); }
+        }
+        if root.mark == DropMark.before || root.mark == DropMark.after: Rectangle {
+            y: root.mark == DropMark.before ? 0px : parent.height - self.height;
+            height: 2px;
+            background: Theme.drop;
+        }
+    }
+}
+
+global Hovered { in-out property <int> row: -1; }
+
+/// Mail accounts, combined views, VIPs, flags and saved searches.
+export component FolderPane inherits Rectangle {
+    property <length> line: Theme.font + 10px;
+    property <length> gap: 8px;
+    property <int> warmed: -1;
+    property <length> menu-x;
+    property <length> menu-y;
+    clip: true;
+    min-width: 60px;
+    accessible-role: region;
+    accessible-label: "Folders";
+    forward-focus: scope;
+
+    function go(index: int) {
+        if (Folders.rows.length == 0) { return; }
+        Folders.select(clamp(index, 0, Folders.rows.length - 1));
+        list.ensure-row-visible(Folders.selected, ScrollBehavior.instant);
+    }
+    function key(event: KeyEvent) -> bool {
+        if (event.modifiers.alt) {
+            return (event.text == Key.UpArrow || event.text == Key.DownArrow) && Folders.move-account(event.text == Key.DownArrow);
+        }
+        if (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) { return root.menu-at-selection(); }
+        if (event.text == " " && event.modifiers.control) { Folders.toggle(Folders.selected); return true; }
+        if (event.modifiers.control || event.modifiers.meta) { return false; }
+        if (event.text == Key.UpArrow) { go(max(Folders.selected, 1) - 1); return true; }
+        if (event.text == Key.DownArrow) { go(Folders.selected + 1); return true; }
+        if (event.text == Key.Home) { go(0); return true; }
+        if (event.text == Key.End) { go(Folders.rows.length - 1); return true; }
+        if (event.text == Key.PageUp) { go(Folders.selected - floor(list.visible-height / root.line)); return true; }
+        if (event.text == Key.PageDown) { go(Folders.selected + floor(list.visible-height / root.line)); return true; }
+        if (Folders.selected < 0) { return false; }
+        if (event.text == Key.LeftArrow || event.text == "-") {
+            if (Folders.rows[Folders.selected].expandable && Folders.rows[Folders.selected].expanded) { Folders.toggle(Folders.selected); }
+            else if (event.text == Key.LeftArrow) { go(Folders.parent-of(Folders.selected)); }
+            return true;
+        }
+        if (event.text == Key.RightArrow || event.text == "+") {
+            if (!Folders.rows[Folders.selected].expandable) { return true; }
+            if (!Folders.rows[Folders.selected].expanded) { Folders.toggle(Folders.selected); }
+            else if (event.text == Key.RightArrow) { go(Folders.selected + 1); }
+            return true;
+        }
+        false
+    }
+    function menu-at-selection() -> bool {
+        if (Folders.selected < 0) { return false; }
+        list.ensure-row-visible(Folders.selected, ScrollBehavior.instant);
+        // Gaps above the row do not matter here, the menu only has to be near it.
+        open-menu(Folders.selected, 16px, clamp((Folders.selected + 0.5) * root.line + list.content-y, 0px, root.height));
+        true
+    }
+    function open-menu(index: int, x: length, y: length) {
+        root.menu-x = x;
+        root.menu-y = y;
+        if (Folders.open-menu(index) == FolderMenuKind.unified) { included.show(); }
+        else if (Folders.menu.kind != FolderMenuKind.none) { context.show({ x: x, y: y }); }
+    }
+
+    property <int> reveal: Folders.reveal;
+    changed reveal => { if (Folders.selected >= 0) { list.ensure-row-visible(Folders.selected, ScrollBehavior.instant); } }
+    property <int> grab: Folders.grab-tree;
+    changed grab => { scope.focus(); }
+
+    Timer {
+        interval: 150ms;
+        running: Hovered.row >= 0 && Hovered.row != root.warmed;
+        triggered => { root.warmed = Hovered.row; Folders.hover(root.warmed); }
+    }
+
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => { root.key(event) ? accept : reject }
+
+        // Disabled, because each row opens its own menu.
+        context := ContextMenuArea {
+            enabled: false;
+            Menu {
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.create: MenuItem { title: "New Folder…"; activated => { Folders.act("new"); } }
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.edit: MenuItem { title: "Rename Folder…"; activated => { Folders.act("rename"); } }
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.edit: MenuItem { title: "Delete Folder…"; activated => { Folders.act("delete"); } }
+                if Folders.menu.kind == FolderMenuKind.folder: MenuSeparator { }
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.real: MenuItem { title: "Mark Folder Read"; activated => { Folders.act("read"); } }
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.empty != "": MenuItem { title: Folders.menu.empty; activated => { Folders.act("empty"); } }
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.subscriptions: MenuItem { title: "Subscriptions…"; activated => { Folders.act("subscriptions"); } }
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.settings: MenuItem { title: "Account Settings…"; activated => { Folders.act("settings"); } }
+                if Folders.menu.kind == FolderMenuKind.folder: MenuSeparator { }
+                if Folders.menu.kind == FolderMenuKind.folder && Folders.menu.scan: Menu {
+                    title: "ClamAV";
+                    if Folders.menu.scanning: MenuItem { title: "Cancel Scan"; activated => { Cmd.run("scan-cancel", ""); } }
+                    if !Folders.menu.scanning && Folders.menu.real: MenuItem { title: "Scan Folder"; activated => { Folders.act("scan-folder"); } }
+                    if !Folders.menu.scanning && Folders.menu.real: MenuItem { title: "Rescan Folder"; activated => { Folders.act("rescan-folder"); } }
+                    if !Folders.menu.scanning: MenuItem { title: "Scan Account"; activated => { Folders.act("scan-account"); } }
+                    if !Folders.menu.scanning: MenuItem { title: "Rescan Account"; activated => { Folders.act("rescan-account"); } }
+                }
+                if Folders.menu.kind == FolderMenuKind.folder: MenuSeparator { }
+                if Folders.menu.kind == FolderMenuKind.folder: MenuItem { title: "Expand All Folders"; activated => { Cmd.run("folders-expand", ""); } }
+                if Folders.menu.kind == FolderMenuKind.folder: MenuItem { title: "Collapse All Folders"; activated => { Cmd.run("folders-collapse", ""); } }
+
+                if Folders.menu.kind == FolderMenuKind.vip && Folders.menu.vip: MenuItem { title: "Remove Sender from VIP"; activated => { Folders.act("vip-remove"); } }
+                if Folders.menu.kind == FolderMenuKind.vip: MenuItem { title: "Manage VIP Senders…"; activated => { Folders.act("vip-manage"); } }
+
+                if Folders.menu.kind == FolderMenuKind.query: MenuItem { title: "Edit Search…"; activated => { Folders.act("search-edit"); } }
+                if Folders.menu.kind == FolderMenuKind.query: MenuItem { title: "Duplicate Search…"; activated => { Folders.act("search-copy"); } }
+                if Folders.menu.kind == FolderMenuKind.query: MenuItem { title: "Delete Search…"; activated => { Folders.act("search-delete"); } }
+
+                if Folders.menu.kind == FolderMenuKind.search-folder || Folders.menu.kind == FolderMenuKind.searches: MenuItem { title: "New Search…"; activated => { Folders.act("search-new"); } }
+                if Folders.menu.kind == FolderMenuKind.searches: MenuItem { title: "New Folder…"; activated => { Folders.act("new"); } }
+                if Folders.menu.kind == FolderMenuKind.search-folder: MenuItem { title: "Rename Folder…"; activated => { Folders.act("rename"); } }
+                if Folders.menu.kind == FolderMenuKind.search-folder: MenuItem { title: "Delete Folder…"; activated => { Folders.act("delete"); } }
+            }
+
+            drop := DropArea {
+                property <length> pointer;
+                property <data-transfer> data;
+                function track() -> bool { Folders.drag-over(self.data, self.pointer - list.content-y, root.line, root.gap) }
+                can-drop(event) => {
+                    self.pointer = event.position.y;
+                    self.data = event.data;
+                    self.track() ? event.proposed-action : DragAction.none
+                }
+                dropped(event) => {
+                    Folders.dropped(event.data, event.proposed-action == DragAction.copy, event.position.y - list.content-y, root.line, root.gap)
+                        ? event.proposed-action : DragAction.none
+                }
+                changed has-drag => { if (!self.has-drag) { Folders.drag-end(); } }
+
+                list := ListView {
+                    has-focus: scope.has-focus;
+                    accessible-label: "Folders";
+                    for row[index] in Folders.rows: TreeRow {
+                        node: row;
+                        index: index;
+                        line: root.line;
+                        gap: root.gap;
+                        focused: scope.has-focus;
+                        pressed => { scope.focus(); }
+                        wheel(delta) => {
+                            if (delta == 0px || Folders.smooth-scrolling()) { return reject; }
+                            list.content-y = clamp(list.content-y + delta, min(0px, list.visible-height - list.content-height), 0px);
+                            accept
+                        }
+                        menu(x, y) => {
+                            root.open-menu(index, x, self.absolute-position.y - root.absolute-position.y + (row.gap ? root.gap : 0px) + y);
+                        }
+                    }
+                }
+                // Scroll while a drag waits near an edge.
+                Timer {
+                    property <length> speed: max(drop.pointer - list.visible-height + 24px, 0px) + min(drop.pointer - 24px, 0px);
+                    interval: 16ms;
+                    running: drop.has-drag && self.speed != 0px;
+                    triggered => {
+                        list.content-y = clamp(list.content-y - clamp(self.speed, -12px, 12px) * 0.5, min(0px, list.visible-height - list.content-height), 0px);
+                        drop.track();
+                    }
+                }
+            }
+        }
+    }
+
+    // Stays open for several changes, which a menu would not.
+    included := PopupWindow {
+        x: root.menu-x;
+        y: root.menu-y;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.background;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.radius;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                Title { text: "Included accounts"; }
+                for account[i] in Folders.included: CheckBox {
+                    text: account.name;
+                    checked: account.on;
+                    enabled: !account.locked;
+                    toggled => { Folders.include(i, self.checked); }
+                }
+            }
+        }
+    }
+}

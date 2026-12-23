@@ -1,0 +1,183 @@
+import { Button, CheckBox, LineEdit } from "std-widgets.slint";
+import { Theme, Label } from "../common/widgets.slint";
+
+export global Colors {
+    pure callback hex(color: color) -> string;
+    /// `fallback` when the text is no colour.
+    pure callback parse(text: string, fallback: color) -> color;
+    hex(color) => { "" }
+    parse(text, fallback) => { fallback }
+}
+
+/// Up and Down in a list. The list goes inside.
+export component ListKeys inherits FocusScope {
+    in property <int> at;
+    in property <int> count;
+    callback select(index: int);
+    focus-on-click: false;
+    key-pressed(event) => {
+        if (event.text == Key.UpArrow && at > 0) { root.select(at - 1); return accept; }
+        if (event.text == Key.DownArrow && at < count - 1) { root.select(at + 1); return accept; }
+        reject
+    }
+    @children
+}
+
+/// One selectable line of a ListKeys list.
+export component PickRow inherits Rectangle {
+    in property <bool> selected;
+    in property <string> name;
+    in property <string> tip;
+    callback clicked;
+    border-radius: Theme.radius;
+    background: selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: name;
+    accessible-item-selectable: true;
+    accessible-item-selected: selected;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea { clicked => { root.clicked(); } }
+    @children
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// Push button with a tooltip.
+export component TipButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    callback clicked;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        Button {
+            text: root.text;
+            enabled: root.enabled;
+            primary: root.primary;
+            accessible-description: root.tip;
+            clicked => { root.clicked(); }
+        }
+    }
+    Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+export component WrapCheck inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> name: text;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    callback toggled;
+    spacing: 6px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        box := CheckBox {
+            enabled: root.enabled;
+            checked <=> root.checked;
+            accessible-label: root.name;
+            toggled => { root.toggled(); }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        horizontal-stretch: 1;
+        clicked => { root.checked = !root.checked; root.toggled(); }
+        VerticalLayout {
+            Label {
+                text: root.text;
+                wrap: word-wrap;
+                overflow: clip;
+                opacity: root.enabled ? 1 : 0.45;
+                accessible-role: none;
+            }
+        }
+        if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    }
+}
+
+/// Text the user can select and copy.
+export component SelectText inherits TextInput {
+    read-only: true;
+    single-line: false;
+    wrap: word-wrap;
+    font-size: Theme.font;
+    color: Theme.foreground;
+    selection-background-color: Theme.accent;
+    selection-foreground-color: Theme.on-accent;
+}
+
+/// Coloured button that opens a palette and a box for the hex code.
+export component ColorButton inherits Rectangle {
+    in property <string> name: "Color";
+    in-out property <color> value;
+    in property <bool> enabled: true;
+    callback edited;
+    property <[color]> palette: [
+        #99c1f1, #8ff0a4, #f9f06b, #ffbe6f, #f66151, #dc8add, #cdab8f, #ffffff,
+        #3584e4, #33d17a, #f6d32d, #ff7800, #e01b24, #9141ac, #986a44, #9a9996,
+        #1a5fb4, #26a269, #e5a50a, #c64600, #a51d2d, #613583, #63452c, #241f31,
+    ];
+    function pick(color: color) { value = color; edited(); }
+    accessible-role: button;
+    accessible-label: name;
+    accessible-value: Colors.hex(value);
+    accessible-enabled: enabled;
+    accessible-action-default => { popup.show(); }
+    width: 48px;
+    height: Theme.font * 2;
+    border-radius: Theme.radius;
+    border-width: focus.has-focus || touch.has-hover ? 2px : 1px;
+    border-color: focus.has-focus ? Theme.accent : Theme.ink.with-alpha(0.35);
+    background: value;
+    opacity: enabled ? 1 : 0.45;
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) { popup.show(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { popup.show(); } }
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 2px;
+        width: 248px;
+        height: 138px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.background;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.radius;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 10px;
+                Rectangle {
+                    height: 80px;
+                    for color[i] in root.palette: Rectangle {
+                        x: mod(i, 8) * 29px;
+                        y: floor(i / 8) * 28px;
+                        width: 24px;
+                        height: 24px;
+                        border-radius: Theme.radius;
+                        border-width: swatch.has-hover || color == root.value ? 2px : 1px;
+                        border-color: Theme.ink.with-alpha(0.4);
+                        background: color;
+                        accessible-role: button;
+                        accessible-label: Colors.hex(color);
+                        accessible-action-default => { swatch.clicked(); }
+                        swatch := TouchArea { clicked => { root.pick(color); popup.close(); } }
+                    }
+                }
+                LineEdit {
+                    text: Colors.hex(root.value);
+                    accessible-label: "Color code";
+                    accepted(text) => { root.pick(Colors.parse(text, root.value)); popup.close(); }
+                }
+            }
+        }
+    }
+}

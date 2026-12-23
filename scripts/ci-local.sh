@@ -25,7 +25,8 @@ COPY build-deps.txt /tmp/
 # Same packages as the ci.yml and debian.yml Linux jobs, plus nested Podman
 # networking (netavark, aardvark-dns, iptables) and storage (fuse-overlayfs).
 RUN apt-get update && grep -v '^#' /tmp/build-deps.txt | xargs apt-get install -y --no-install-recommends \\
-      gnupg gpgsm weston xvfb xauth dbus-daemon dbus fonts-dejavu-core adwaita-icon-theme poppler-utils \\
+      gnupg gpgsm xvfb xauth libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0 \\
+      dbus-daemon dbus fonts-dejavu-core \\
       python3-dbus python3-gi gir1.2-glib-2.0 sqlite3 tzdata curl ca-certificates git \\
       podman uidmap slirp4netns passt netavark aardvark-dns iptables fuse-overlayfs \\
     && rm -rf /var/lib/apt/lists/*

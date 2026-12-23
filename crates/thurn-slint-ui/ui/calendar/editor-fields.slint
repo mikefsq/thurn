@@ -1,0 +1,344 @@
+import { LineEdit, ListView, DatePickerPopup, Date, Slider, ComboBox, Palette } from "std-widgets.slint";
+import { Theme, Label, DimLabel, ToolButton, FieldButton, SearchField, Icon, Icons } from "../common/widgets.slint";
+
+export { Date }
+
+/// Wire with `fields!` in calendar/editor.rs.
+export global Fields {
+    /// Every quarter hour, in the time format from Settings.
+    in property <[string]> times;
+    in property <[string]> zones;
+    pure callback day(date: Date) -> string;
+    /// Unreadable text comes back unchanged.
+    pure callback clock(text: string) -> string;
+    pure callback quarter(text: string) -> int;
+    pure callback zone-row(zone: string) -> int;
+    pure callback hex(value: color) -> string;
+    pure callback parse-color(text: string, old: color) -> color;
+    callback find-zones(text: string);
+}
+
+/// Right-aligned label left of a field.
+export component Caption inherits DimLabel {
+    min-width: Theme.font * 5.5;
+    horizontal-alignment: right;
+    horizontal-stretch: 0;
+    overflow: clip;
+}
+
+/// Caption at the top of a tall field. No text keeps the column empty.
+export component TopCaption inherits VerticalLayout {
+    in property <string> text;
+    alignment: start;
+    horizontal-stretch: 0;
+    Caption { text: root.text; }
+}
+
+/// Wrapped text line.
+export component Note inherits Label {
+    horizontal-stretch: 1;
+    wrap: word-wrap;
+    overflow: clip;
+    vertical-stretch: 0;
+    accessible-role: AccessibleRole.text;
+}
+
+export component DimNote inherits Note { color: Theme.dim; }
+
+/// Text the user can select and copy.
+export component SelectableNote inherits Rectangle {
+    in property <string> text;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        TextInput {
+            text: root.text;
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            font-size: Theme.font;
+            color: Theme.foreground;
+            selection-background-color: Palette.selection-background;
+            selection-foreground-color: Palette.selection-foreground;
+        }
+    }
+}
+
+export component Choice inherits ComboBox {
+    in property <string> label;
+    in property <string> tip;
+    accessible-label: root.label;
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// Row that shows or hides what follows it.
+export component Expander inherits HorizontalLayout {
+    in property <string> text;
+    in-out property <bool> open;
+    alignment: start;
+    vertical-stretch: 0;
+    ToolButton {
+        icon: root.open ? Icons.pan-down : Icons.pan-end;
+        text: root.text;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        clicked => { root.open = !root.open; }
+    }
+}
+
+export component LinkButton inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> tip;
+    callback clicked;
+    alignment: start;
+    vertical-stretch: 0;
+    ToolButton { text: root.text; tint: Theme.accent; tip: root.tip; clicked => { root.clicked(); } }
+}
+
+export component DateField inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in-out property <Date> date;
+    callback edited;
+    vertical-stretch: 0;
+    min-width: Theme.font * 11;
+    VerticalLayout {
+        FieldButton {
+            label: root.label;
+            enabled: root.enabled;
+            text: Fields.day(root.date);
+            clicked => { picker.show(); }
+        }
+    }
+    picker := DatePickerPopup {
+        title: root.label;
+        date: root.date;
+        accepted(date) => { root.date = date; root.edited(); }
+    }
+}
+
+/// Dropdown rows shared by times and zones. Keep focus outside and move `current` with keys.
+component Rows inherits ListView {
+    in property <[string]> model;
+    in-out property <int> current;
+    callback picked(index: int);
+    for text[i] in root.model: Rectangle {
+        height: Theme.font * 1.9;
+        background: i == root.current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+        accessible-role: list-item;
+        accessible-label: text;
+        accessible-item-selectable: true;
+        accessible-item-selected: i == root.current;
+        accessible-item-index: i;
+        accessible-action-default => { root.picked(i); }
+        touch := TouchArea { clicked => { root.picked(i); } }
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Label { text: text; color: i == root.current ? Theme.on-selected : Theme.foreground; }
+        }
+    }
+    public function step(by: int) {
+        root.current = clamp(root.current + by, 0, max(0, root.model.length - 1));
+        root.ensure-row-visible(root.current, ScrollBehavior.instant);
+    }
+}
+
+component Popdown inherits Rectangle {
+    background: Theme.background;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: Theme.radius;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: #00000050;
+    VerticalLayout { padding: 4px; spacing: 4px; @children }
+}
+
+/// Type a time, or pick a quarter hour.
+export component TimeField inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in-out property <string> text <=> edit.text;
+    callback edited;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        spacing: 2px;
+        edit := LineEdit {
+            width: Theme.font * 7.5;
+            font-size: Theme.font;
+            enabled: root.enabled;
+            accessible-label: root.label;
+            property <bool> focused: self.has-focus;
+            changed focused => { if (!self.focused) { self.text = Fields.clock(self.text); } }
+            edited => { root.edited(); }
+        }
+        ToolButton {
+            icon: Icons.pan-down;
+            tip: "Select a time";
+            enabled: root.enabled;
+            clicked => { popup.show(); }
+        }
+    }
+    popup := PopupWindow {
+        y: root.height + 2px;
+        width: Theme.font * 10;
+        height: 248px;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+        keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.UpArrow) { rows.step(-1); return accept; }
+                if (event.text == Key.DownArrow) { rows.step(1); return accept; }
+                if (event.text == Key.Return) { rows.picked(rows.current); return accept; }
+                if (event.text == Key.Escape) { popup.close(); return accept; }
+                reject
+            }
+            Popdown {
+                rows := Rows {
+                    model: Fields.times;
+                    current: Fields.quarter(root.text);
+                    init => { self.step(0); }
+                    picked(i) => { root.text = Fields.times[i]; root.edited(); popup.close(); }
+                }
+            }
+        }
+    }
+}
+
+/// Every time zone, found by typing.
+export component ZoneField inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in-out property <string> zone;
+    callback edited(zone: string);
+    vertical-stretch: 0;
+    VerticalLayout {
+        FieldButton {
+            label: root.label;
+            tip: root.tip;
+            enabled: root.enabled;
+            text: root.zone;
+            clicked => { Fields.find-zones(""); popup.show(); }
+        }
+    }
+    popup := PopupWindow {
+        y: root.height + 2px;
+        width: max(root.width, Theme.font * 18);
+        height: 280px;
+        close-policy: close-on-click-outside;
+        forward-focus: search;
+        Popdown {
+            search := LineEdit {
+                font-size: Theme.font;
+                placeholder-text: "Search";
+                accessible-label: "Search time zones";
+                edited(text) => { Fields.find-zones(text); rows.current = 0; rows.step(0); }
+                accepted => { rows.picked(rows.current); }
+                key-pressed(event) => {
+                    if (event.text == Key.UpArrow) { rows.step(-1); return accept; }
+                    if (event.text == Key.DownArrow) { rows.step(1); return accept; }
+                    if (event.text == Key.Escape) { popup.close(); return accept; }
+                    reject
+                }
+            }
+            rows := Rows {
+                model: Fields.zones;
+                current: Fields.zone-row(root.zone);
+                init => { self.step(0); }
+                picked(i) => {
+                    if (i < Fields.zones.length) { root.zone = Fields.zones[i]; root.edited(root.zone); }
+                    popup.close();
+                }
+            }
+        }
+    }
+}
+
+/// Colour swatch. Opens in place: palette, sliders and hex code.
+export component ColorField inherits VerticalLayout {
+    in-out property <color> value;
+    in property <bool> enabled: true;
+    in property <string> label: "Color";
+    property <bool> open;
+    spacing: 6px;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            width: 44px;
+            height: Theme.font * 1.9;
+            border-radius: Theme.radius;
+            border-width: scope.has-focus ? 2px : 1px;
+            border-color: scope.has-focus ? Theme.accent : Theme.line;
+            opacity: root.enabled ? 1 : 0.5;
+            accessible-role: button;
+            accessible-label: root.label;
+            accessible-value: Fields.hex(root.value);
+            accessible-enabled: root.enabled;
+            accessible-expandable: true;
+            accessible-expanded: root.open;
+            accessible-action-default => { touch.clicked(); }
+            scope := FocusScope {
+                enabled: root.enabled;
+                focus-on-click: false;
+                key-pressed(event) => {
+                    if (event.text == " " || event.text == Key.Return) { root.open = !root.open; return accept; }
+                    reject
+                }
+            }
+            touch := TouchArea { enabled: root.enabled; clicked => { root.open = !root.open; } }
+            Rectangle { width: parent.width - 8px; height: parent.height - 8px; border-radius: 2px; background: root.value; }
+        }
+    }
+    if root.open: VerticalLayout {
+        spacing: 6px;
+        for row in [
+            [#3b82f6, #16a34a, #d97706, #db2777, #7c3aed, #0891b2, #dc2626, #65a30d],
+            [#99c1f1, #8ff0a4, #f9f06b, #ffbe6f, #f66151, #dc8add, #cdab8f, #ffffff],
+            [#1a5fb4, #26a269, #e5a50a, #c64600, #a51d2d, #613583, #63452c, #000000],
+        ]: HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for shade in row: Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: Theme.radius;
+                border-width: shade == root.value ? 3px : 1px;
+                border-color: shade == root.value ? Theme.accent : Theme.line;
+                background: shade;
+                accessible-role: button;
+                accessible-label: Fields.hex(shade);
+                accessible-action-default => { root.value = shade; }
+                TouchArea { clicked => { root.value = shade; } }
+            }
+        }
+        for name[i] in ["Red", "Green", "Blue"]: HorizontalLayout {
+            spacing: 8px;
+            Caption { text: name; width: Theme.font * 3.5; }
+            Slider {
+                minimum: 0;
+                maximum: 255;
+                accessible-label: name;
+                value: i == 0 ? root.value.red : i == 1 ? root.value.green : root.value.blue;
+                changed(v) => {
+                    let old = root.value;
+                    root.value = rgb(i == 0 ? v : old.red, i == 1 ? v : old.green, i == 2 ? v : old.blue);
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Caption { text: "Hex"; width: Theme.font * 3.5; }
+            code := LineEdit {
+                property <color> value: root.value;
+                font-size: Theme.font;
+                accessible-label: "Hex";
+                text: Fields.hex(root.value);
+                changed value => { if (!self.has-focus) { self.text = Fields.hex(self.value); } }
+                edited(text) => { root.value = Fields.parse-color(text, root.value); }
+            }
+        }
+    }
+}

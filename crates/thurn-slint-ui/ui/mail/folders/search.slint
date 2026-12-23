@@ -1,0 +1,304 @@
+import { Button, CheckBox, ComboBox, Date, DatePickerPopup, ListView, Palette } from "std-widgets.slint";
+import { Theme, Icons, Label, DimLabel, FieldButton, Line, ToolButton } from "../../common/widgets.slint";
+import { Folders, SearchHint } from "state.slint";
+
+component Panel inherits Rectangle {
+    background: Theme.background;
+    border-width: 1px;
+    border-color: Theme.ink.with-alpha(0.25);
+    border-radius: Theme.radius;
+}
+
+/// Line of text that reports its caret, which LineEdit does not.
+component QueryEdit inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    out property <int> caret: input.cursor-position-byte-offset;
+    out property <bool> has-focus: input.has-focus;
+    in property <string> placeholder;
+    callback edited;
+    callback cleared;
+    callback key-pressed(event: KeyEvent) -> EventResult;
+    public function place(caret: int) { input.focus(); input.set-selection-offsets(caret, caret); }
+    public function grab() { input.focus(); }
+
+    accessible-role: text-input;
+    accessible-label: placeholder;
+    accessible-value <=> input.text;
+    accessible-placeholder-text: placeholder;
+    accessible-action-set-value(value) => { input.text = value; root.edited(); }
+    accessible-action-set-selection-offsets(anchor, focus) => { input.set-selection-offsets(anchor, focus); }
+    background: Palette.control-background;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Palette.border;
+    border-radius: Theme.radius;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 2px;
+        area := Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+            min-width: 1px;
+            preferred-width: 100px;
+            if input.text == "" && input.preedit-text == "": DimLabel { x: 0; width: 100%; height: 100%; text: root.placeholder; accessible-role: none; }
+            ContextMenuArea {
+                Menu {
+                    MenuItem { title: "Undo"; activated => { input.undo(); } }
+                    MenuItem { title: "Redo"; activated => { input.redo(); } }
+                    MenuSeparator { }
+                    MenuItem { title: "Cut"; enabled: input.has-selection; activated => { input.cut(); } }
+                    MenuItem { title: "Copy"; enabled: input.has-selection; activated => { input.copy(); } }
+                    MenuItem { title: "Paste"; activated => { input.paste(); } }
+                    MenuItem { title: "Select All"; enabled: input.text != ""; activated => { input.select-all(); } }
+                }
+                input := TextInput {
+                    property <length> offset;
+                    x: min(0px, max(area.width - self.width - self.text-cursor-width, self.offset));
+                    width: max(area.width - self.text-cursor-width, self.preferred-width);
+                    height: 100%;
+                    vertical-alignment: center;
+                    font-size: Theme.font;
+                    color: Theme.foreground;
+                    selection-background-color: Palette.selection-background;
+                    selection-foreground-color: Palette.selection-foreground;
+                    accessible-role: none;
+                    cursor-position-changed(position) => {
+                        if (position.x + self.offset < 8px) { self.offset = 8px - position.x; }
+                        else if (position.x + self.offset > area.width - 8px) { self.offset = area.width - 8px - position.x; }
+                    }
+                    edited => { root.edited(); }
+                    key-pressed(event) => { root.key-pressed(event) }
+                }
+            }
+        }
+        if input.text != "": ToolButton { icon: Icons.edit-clear; tip: "Clear"; clicked => { root.cleared(); } }
+    }
+}
+
+component HintRow inherits Rectangle {
+    in property <SearchHint> hint;
+    in property <bool> current;
+    callback clicked <=> touch.clicked;
+    height: Theme.font + 12px;
+    background: current ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: hint.term;
+    accessible-item-selected: current;
+    accessible-action-default => { touch.clicked(); }
+    touch := TouchArea { }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 16px;
+        spacing: 12px;
+        Label { text: root.hint.label; horizontal-stretch: 1; min-width: 60px; color: root.current ? Theme.on-selected : Theme.foreground; }
+        Label { text: root.hint.term; horizontal-alignment: right; max-width: 190px; color: root.current ? Theme.on-selected : Theme.dim; }
+    }
+    Tooltip { text: @markdown("\{root.hint.term}"); }
+}
+
+/// Saved searches, search box with completion, and quick filters.
+export component SearchRow inherits Rectangle {
+    // The compact menu replaces the buttons before the box gets too small to use.
+    property <bool> wide: root.width >= star.width + quick.preferred-width + 180px + 24px;
+    property <length> tail: wide ? quick.preferred-width : menu.preferred-width;
+    property <int> hint: -1;
+    property <bool> open: Folders.hints.length > 0;
+    property <length> hint-line: Theme.font + 12px;
+
+    min-width: 265px;
+    preferred-width: 600px;
+    height: Theme.font * 2 + 9px;
+    accessible-role: search;
+
+    function close() { Folders.close-hints(); }
+    function suggest() { Folders.suggest(edit.caret); }
+    function clear() { Folders.text = ""; close(); Folders.edited(); }
+    function accept-hint(index: int) {
+        root.put-caret(Folders.accept-hint(index));
+    }
+    function put-caret(caret: int) {
+        if (caret >= 0) { edit.place(caret); }
+        else if (caret == -1) { dates.show(); }
+    }
+    function key(event: KeyEvent) -> EventResult {
+        if (event.modifiers.control || event.modifiers.alt || event.modifiers.shift || event.modifiers.meta) { return reject; }
+        if (event.text == Key.Escape) {
+            if (root.open) { root.close(); return accept; }
+            if (Folders.text != "") { root.clear(); return accept; }
+            return reject;
+        }
+        if (event.text == Key.DownArrow && !root.open) { root.suggest(); }
+        if (Folders.hints.length == 0) { return reject; }
+        if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+            root.hint = root.hint < 0 ? 0 : clamp(root.hint + (event.text == Key.DownArrow ? 1 : -1), 0, Folders.hints.length - 1);
+            return accept;
+        }
+        if (event.text == Key.Tab || event.text == Key.Return) {
+            if (root.hint < 0) { root.close(); return reject; }
+            root.accept-hint(root.hint);
+            return accept;
+        }
+        reject
+    }
+    property <int> grab: Folders.grab-search;
+    changed grab => { edit.grab(); }
+    property <[SearchHint]> hints: Folders.hints;
+    changed hints => { root.hint = -1; }
+
+    star := ToolButton {
+        x: 6px;
+        y: 4px;
+        width: self.preferred-width;
+        height: root.height - 9px;
+        text: "★";
+        menu: true;
+        tip: "Saved searches";
+        accessible-label: "Saved searches";
+        clicked => { saved.show(); }
+    }
+    edit := QueryEdit {
+        x: star.x + star.width + 4px;
+        y: 4px;
+        width: root.width - self.x - root.tail - 10px;
+        height: root.height - 9px;
+        placeholder: "Search messages";
+        text <=> Folders.text;
+        edited => {
+            if (Folders.text == "") { root.close(); } else { root.suggest(); }
+            Folders.edited();
+        }
+        cleared => { root.clear(); self.grab(); }
+        key-pressed(event) => { root.key(event) }
+        changed has-focus => { if (self.has-focus) { root.suggest(); } else { root.close(); } }
+        changed caret => { if (root.open) { root.suggest(); } }
+        Tooltip { text: @markdown("Example: from:alex has:attachment. To search other folders, use in:Archive or account:work."); }
+    }
+    quick := HorizontalLayout {
+        visible: root.wide;
+        x: root.width - self.width - 6px;
+        y: 4px;
+        width: self.preferred-width;
+        height: root.height - 9px;
+        spacing: 4px;
+        ToolButton { text: "Unread"; tip: "Only unread messages"; accessible-label: self.tip; checkable: true; checked: Folders.filters[0]; clicked => { Folders.toggle-filter(0); } }
+        ToolButton { text: "Flagged"; tip: "Only flagged messages"; accessible-label: self.tip; checkable: true; checked: Folders.filters[1]; clicked => { Folders.toggle-filter(1); } }
+        ToolButton { icon: Icons.mail-attachment; tip: "Only messages with attachments"; checkable: true; checked: Folders.filters[2]; clicked => { Folders.toggle-filter(2); } }
+        ToolButton { icon: Icons.dialog-warning; tip: "Only messages the checks found suspicious"; checkable: true; checked: Folders.filters[3]; clicked => { Folders.toggle-filter(3); } }
+    }
+    menu := FieldButton {
+        visible: !root.wide;
+        x: root.width - self.width - 6px;
+        y: 4px;
+        width: self.preferred-width;
+        height: root.height - 9px;
+        text: Folders.filter-count == 0 ? "Filters" : "Filters (\{Folders.filter-count})";
+        clicked => { filters.show(); }
+    }
+    Line { x: 0; y: parent.height - 1px; width: 100%; height: 1px; }
+
+    // Not a popup window, because that would take the keyboard from the search box.
+    if root.open && edit.has-focus: Panel {
+        x: edit.x;
+        y: edit.y + edit.height + 2px;
+        width: 360px;
+        height: min(310px, Folders.hints.length * root.hint-line + 6px);
+        TouchArea { }
+        list := ListView {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            accessible-label: "Search suggestions";
+            for hint[index] in Folders.hints: HintRow {
+                hint: hint;
+                current: index == root.hint;
+                clicked => { root.accept-hint(index); }
+            }
+        }
+        property <int> current: root.hint;
+        changed current => { if (self.current >= 0) { list.ensure-row-visible(self.current, ScrollBehavior.instant); } }
+    }
+
+    saved := PopupWindow {
+        x: star.x;
+        y: star.y + star.height + 2px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Panel {
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                if Folders.saved.length == 0: DimLabel { text: "No saved searches yet."; height: Theme.font * 2; }
+                for entry[i] in Folders.saved: HorizontalLayout {
+                    spacing: 4px;
+                    ToolButton { text: entry.label; tip: entry.query; align: LayoutAlignment.start; horizontal-stretch: 1; clicked => { Folders.open-saved(i); saved.close(); } }
+                    ToolButton { icon: Icons.window-close; tip: "Forget this search"; accessible-label: "Forget \{entry.label}"; clicked => { Folders.forget-saved(i); saved.close(); } }
+                }
+                Line { }
+                ToolButton { text: "Save This Search…"; align: LayoutAlignment.start; clicked => { Folders.act("search-save"); saved.close(); } }
+            }
+        }
+    }
+    filters := PopupWindow {
+        x: menu.x + menu.width - self.width;
+        y: menu.y + menu.height + 2px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Panel {
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                for entry[i] in [
+                    { label: "Unread", tip: "Only unread messages" },
+                    { label: "Flagged", tip: "Only flagged messages" },
+                    { label: "Has attachments", tip: "Only messages with attachments" },
+                    { label: "Suspicious", tip: "Only messages the checks found suspicious" },
+                ]: CheckBox {
+                    text: entry.label;
+                    checked: Folders.filters[i];
+                    toggled => { Folders.toggle-filter(i); }
+                    Tooltip { text: @markdown("\{entry.tip}"); }
+                }
+            }
+        }
+    }
+    dates := PopupWindow {
+        x: edit.x;
+        y: edit.y + edit.height + 2px;
+        width: 360px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        property <Date> date: { year: Folders.year, month: Folders.month, day: Folders.day };
+        pure function two(n: int) -> string { n < 10 ? "0\{n}" : "\{n}" }
+        pure function iso() -> string { "\{date.year}-\{two(date.month)}-\{two(date.day)}" }
+        function use(term: string) { dates.close(); root.put-caret(Folders.apply-term(term)); }
+        Panel {
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    op := ComboBox {
+                        accessible-label: "Date match";
+                        model: ["On", "On or after", "Before"];
+                        current-index: Folders.date-mode;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Use Date";
+                        primary: true;
+                        init => { self.focus(); }
+                        clicked => { dates.use((op.current-index == 1 ? "after:" : op.current-index == 2 ? "before:" : "on:") + dates.iso()); }
+                    }
+                }
+                Button { text: dates.iso(); accessible-label: "Date \{dates.iso()}"; clicked => { picker.show(); } }
+                HorizontalLayout {
+                    spacing: 3px;
+                    ToolButton { text: "Last 24 hours"; clicked => { dates.use("newer:1d"); } }
+                    ToolButton { text: "Last 7 days"; clicked => { dates.use("newer:7d"); } }
+                    ToolButton { text: "Last 30 days"; clicked => { dates.use("newer:30d"); } }
+                }
+            }
+        }
+        picker := DatePickerPopup {
+            date: dates.date;
+            accepted(date) => { dates.date = date; }
+        }
+    }
+}

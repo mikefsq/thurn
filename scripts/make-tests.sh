@@ -2,7 +2,7 @@
 # Local Make entry points. Keep the test implementations shared with CI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-native="workspace calendar crypto keyring maildir blitz gtk"
+native="workspace calendar crypto keyring maildir blitz desktop"
 integration="storage mail security calendar graph"
 case "$1" in
     help)
@@ -61,7 +61,7 @@ native_path() {
         *) echo "$1" ;;
     esac
 }
-export THURN_KEYRING=0 GSK_RENDERER=cairo
+export THURN_KEYRING=0
 # Space and non-ASCII name catch path quoting bugs.
 export THURN_HOME="$(native_path "$work/Thurn Résumé")"
 # Dev builds always use test-support, so build and test share one tokio build.
@@ -75,25 +75,6 @@ paths = [m["executable"] for m in map(json.loads, sys.stdin)
          if m.get("executable") and m["target"]["name"] == sys.argv[1]]
 path, = paths
 print(path)' "$1"
-}
-gui_case() {
-    local name=$1
-    local THURN_HOME
-    # macOS fixtures inspect the empty directory before profile discovery.
-    # Windows needs to create the directory itself with a private ACL.
-    if [[ $os == Darwin ]]; then
-        THURN_HOME=$(mktemp -d "$work/gtk.XXXXXXXX")
-    else
-        THURN_HOME=$(native_path "$work/${name##*::}")
-    fi
-    export THURN_HOME
-    if [[ $os == Darwin && $name != blitz::tests::offline_worker ]]; then
-        workspace_test --features thurn-gtk/macos-gui --test macos-gui -- --ignored "$name"
-    else
-        # A renamed case would otherwise pass with zero matches.
-        workspace_test --bin thurn "$name" -- --ignored --exact | tee "$work/case.log"
-        grep -q 'test result: ok. 1 passed' "$work/case.log"
-    fi
 }
 
 if selected workspace; then
@@ -118,21 +99,19 @@ if selected keyring; then
     esac
 fi
 if selected maildir; then sh scripts/test-installed-maildir.sh --cli-only; fi
+# Built program as worker, since the test binary has none.
 if selected blitz; then
-    if [[ $os == Linux ]]; then
-        sh scripts/test-gui.sh --blitz-tests
-    else
-        THURN_TEST_BLITZ_BIN=$(build_binary thurn)
-        export THURN_TEST_BLITZ_BIN
-        gui_case blitz::tests::offline_worker
-        gui_case blitz::tests::live_reader_switch
-    fi
+    THURN_TEST_BLITZ_BIN=$(build_binary thurn-slint)
+    export THURN_TEST_BLITZ_BIN
+    workspace_test --bin thurn-slint -- --ignored --exact mail::reader::tests::html::worker_paints_and_fails_over_to_text \
+        compose::tests::a_reply_quotes_cleaned_html | tee "$work/case.log"
+    grep -q 'test result: ok. 2 passed' "$work/case.log"
 fi
-if selected gtk; then
+if selected desktop; then
     if [[ $os == Linux ]]; then
-        sh scripts/test-gui.sh --gtk-tests
-    else
-        while read -r name; do gui_case "$name" </dev/null; done < scripts/gtk-smoke.txt
-        if [[ $os == Darwin ]]; then gui_case tray::macos::dock_actions_and_background_lifetime; fi
+        xvfb-run -a -s "-screen 0 1920x1200x24 -nolisten tcp" python3 -I -u scripts/e2e_background.py
+    elif [[ $selection != all ]]; then
+        echo "Group desktop needs Linux" >&2
+        exit 1
     fi
 fi

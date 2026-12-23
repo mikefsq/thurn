@@ -1,0 +1,174 @@
+import { LineEdit, CheckBox, Button, ComboBox, ListView } from "std-widgets.slint";
+import { Theme, Icons, Label, Title, ToolButton } from "../common/widgets.slint";
+
+export struct PickCell { text: string, date: string, tip: string, other-month: bool, today: bool, selected: bool }
+
+export global DatePick {
+    in property <bool> open;
+    in property <length> at-x;
+    in property <length> at-y;
+    in property <string> title;
+    in property <string> month;
+    in property <string> year;
+    in property <[string]> weekdays;
+    in property <[PickCell]> cells;
+    in property <bool> timed;
+    /// A reminder always has a time.
+    in property <bool> must-time;
+    in-out property <bool> has-time;
+    in-out property <string> time;
+    in property <[string]> times;
+    in property <string> zone;
+    in property <string> error;
+    callback pick(date: string);
+    /// Days and months away from the chosen day.
+    callback move(days: int, months: int);
+    /// Days from today.
+    callback jump(days: int);
+    callback tidy-time();
+    callback apply();
+    callback clear();
+    callback cancel();
+}
+
+component Popup inherits Rectangle {
+    background: Theme.background;
+    border-width: 1px;
+    border-color: Theme.line;
+    border-radius: 8px;
+    drop-shadow-blur: 14px;
+    drop-shadow-color: #00000050;
+    init => { days.focus(); }
+    TouchArea { }
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { DatePick.cancel(); return accept; }
+            if (event.text == Key.Tab || event.text == Key.Backtab) { return reject; }
+            // Nothing below an open picker acts on keys.
+            accept
+        }
+        VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+            Title { text: DatePick.title; }
+            HorizontalLayout {
+                spacing: 4px;
+                Button { text: "Today"; clicked => { DatePick.jump(0); } }
+                Button { text: "Tomorrow"; clicked => { DatePick.jump(1); } }
+                Button { text: "Next Week"; clicked => { DatePick.jump(7); } }
+            }
+            HorizontalLayout {
+                ToolButton { icon: Icons.go-previous; tip: "Previous month"; clicked => { DatePick.move(0, -1); } }
+                Label { text: DatePick.month; horizontal-alignment: center; horizontal-stretch: 1; }
+                ToolButton { icon: Icons.go-next; tip: "Next month"; clicked => { DatePick.move(0, 1); } }
+                ToolButton { icon: Icons.go-previous; tip: "Previous year"; clicked => { DatePick.move(0, -12); } }
+                Label { text: DatePick.year; horizontal-alignment: center; min-width: Theme.font * 3; }
+                ToolButton { icon: Icons.go-next; tip: "Next year"; clicked => { DatePick.move(0, 12); } }
+            }
+            days := FocusScope {
+                height: Theme.font * 1.4 + 6 * Theme.font * 1.8;
+                key-pressed(event) => {
+                    if (event.text == Key.LeftArrow) { DatePick.move(-1, 0); return accept; }
+                    if (event.text == Key.RightArrow) { DatePick.move(1, 0); return accept; }
+                    if (event.text == Key.UpArrow) { DatePick.move(-7, 0); return accept; }
+                    if (event.text == Key.DownArrow) { DatePick.move(7, 0); return accept; }
+                    if (event.text == Key.PageUp) { DatePick.move(0, -1); return accept; }
+                    if (event.text == Key.PageDown) { DatePick.move(0, 1); return accept; }
+                    if (event.text == Key.Return) { DatePick.apply(); return accept; }
+                    reject
+                }
+                for name[i] in DatePick.weekdays: Label {
+                    x: i * parent.width / 7;
+                    y: 0;
+                    width: parent.width / 7;
+                    height: Theme.font * 1.4;
+                    text: name;
+                    font-size: Theme.small;
+                    color: Theme.dim;
+                    horizontal-alignment: center;
+                }
+                for cell[i] in DatePick.cells: Rectangle {
+                    x: mod(i, 7) * parent.width / 7;
+                    y: Theme.font * 1.4 + floor(i / 7) * Theme.font * 1.8;
+                    width: parent.width / 7;
+                    height: Theme.font * 1.8;
+                    border-radius: 5px;
+                    background: cell.selected ? Theme.accent : touch.has-hover ? Theme.hover : transparent;
+                    border-width: cell.today || (cell.selected && days.has-focus) ? 1px : 0px;
+                    border-color: Theme.foreground;
+                    accessible-role: button;
+                    accessible-label: cell.tip;
+                    accessible-checkable: true;
+                    accessible-checked: cell.selected;
+                    accessible-action-default => { touch.clicked(); }
+                    Label {
+                        text: cell.text;
+                        horizontal-alignment: center;
+                        width: 100%;
+                        opacity: cell.other-month ? 0.5 : 1;
+                        color: cell.selected ? Theme.on-accent : Theme.foreground;
+                    }
+                    touch := TouchArea {
+                        clicked => { DatePick.pick(cell.date); days.focus(); }
+                        double-clicked => { DatePick.apply(); }
+                    }
+                }
+            }
+            if DatePick.timed: HorizontalLayout {
+                spacing: 6px;
+                CheckBox { text: "Time"; checked <=> DatePick.has-time; enabled: !DatePick.must-time; }
+                clock := LineEdit {
+                    enabled: DatePick.has-time;
+                    text <=> DatePick.time;
+                    accessible-label: "Time of day";
+                    width: Theme.font * 7;
+                    accepted => { DatePick.apply(); }
+                    changed has-focus => { if (!self.has-focus) { DatePick.tidy-time(); } }
+                }
+                ToolButton { icon: Icons.pan-down; tip: "Select a time"; enabled: DatePick.has-time; clicked => { choose.show(); } }
+                Label { text: DatePick.zone; horizontal-stretch: 1; }
+                choose := PopupWindow {
+                    x: clock.x;
+                    y: clock.y - self.height;
+                    width: Theme.font * 9;
+                    height: 180px;
+                    Rectangle {
+                        background: Theme.background;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        ListView {
+                            for time in DatePick.times: Rectangle {
+                                height: Theme.font * 1.8;
+                                background: pick.has-hover ? Theme.hover : transparent;
+                                Label { x: 8px; text: time; }
+                                pick := TouchArea { clicked => { DatePick.time = time; choose.close(); } }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Button { text: "Clear"; clicked => { DatePick.clear(); } }
+                Label { text: DatePick.error; color: Theme.error; horizontal-stretch: 1; }
+                Button { text: "Apply"; primary: true; clicked => { DatePick.apply(); } }
+            }
+        }
+    }
+}
+
+/// Date and time picker. Put it last in a window.
+export component DatePopup inherits Rectangle {
+    if DatePick.open: TouchArea {
+        clicked => { DatePick.cancel(); }
+        scroll-event(event) => { accept }
+        popup := Popup {
+            x: clamp(DatePick.at-x, 4px, max(4px, root.width - self.width - 4px));
+            y: clamp(DatePick.at-y, 4px, max(4px, root.height - self.height - 4px));
+            width: self.preferred-width;
+            height: self.preferred-height;
+        }
+    }
+}

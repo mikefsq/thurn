@@ -1,4 +1,5 @@
 use super::*;
+use thurn_app::stored_files::{first_region, preset, provider_of, rule_summary, submit};
 
 #[derive(Clone)]
 pub(crate) struct Form {
@@ -43,16 +44,8 @@ impl Form {
         add(1, "Storage", provider.upcast_ref());
         let region = entry(2, "Region", &initial.region);
         let endpoint = entry(3, "HTTPS endpoint", &initial.endpoint);
-        let preset = |index, region: &str| match index {
-            0 => format!("https://s3.{region}.amazonaws.com"),
-            1 => format!("https://s3.{region}.backblazeb2.com"),
-            2 => "https://storage.googleapis.com".to_owned(),
-            _ => String::new(),
-        };
         provider.set_selected(
-            (0..3)
-                .find(|&i| preset(i, &initial.region) == initial.endpoint.trim_end_matches('/'))
-                .unwrap_or(3),
+            provider_of(initial),
         );
         endpoint.set_editable(provider.selected() == 3);
         let ep = endpoint.clone();
@@ -70,12 +63,7 @@ impl Form {
         provider.connect_selected_notify(move |p| {
             let i = p.selected();
             ep.set_editable(i == 3);
-            reg.set_text(match i {
-                0 => "us-east-1",
-                1 => "us-west-004",
-                2 => "auto",
-                _ => "us-east-1",
-            });
+            reg.set_text(first_region(i));
             ep.set_text(&preset(i, &reg.text()));
         });
         let bucket = entry(4, "Bucket name", &initial.bucket);
@@ -163,14 +151,7 @@ impl Form {
         window.set_deletable(false);
         glib::spawn_future_local(async move {
             let result = work(move || {
-                if test {
-                    thurn_mail::send::block_on(async {
-                        storage.check(&paths, key.trim())?.test().await
-                    })?;
-                } else {
-                    Accounts::save(&paths, storage.clone(), key.trim())?;
-                }
-                Ok(storage.id)
+                submit(&paths, storage, &key, test)
             })
             .await;
             window.set_sensitive(true);
@@ -296,28 +277,7 @@ impl RuleForm {
                 .and_downcast::<gtk::StringObject>()
                 .map(|s| s.string())
                 .unwrap_or_default();
-            let mut text = match m.selected() {
-                1 => format!(
-                    "Ask before sharing files of {} MB or more via {name}.",
-                    t.value_as_int()
-                ),
-                2 => format!(
-                    "Automatically share files of {} MB or more via {name} when sending.",
-                    t.value_as_int()
-                ),
-                3 => format!(
-                    "Use Share File in the composer to share via {name}. Attach keeps files in the email."
-                ),
-                _ => "Files are attached directly. Sharing is off for this account.".to_string(),
-            };
-            if m.selected() != 0 {
-                let n = d.value_as_int();
-                text.push_str(&format!(
-                    " New links last {n} {}. Reused links keep their original expiry.",
-                    if n == 1 { "day" } else { "days" }
-                ));
-            }
-            summary.set_text(&text);
+            summary.set_text(&rule_summary(m.selected(), &name, t.value_as_int(), d.value_as_int()));
         };
         update_summary();
         for choice in [&account, &mode] {

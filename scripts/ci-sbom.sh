@@ -19,7 +19,7 @@ mkdir -p target/sbom
 for target in "$@"; do
     cargo metadata --locked --format-version 1 --filter-platform "$target" >/dev/null
     cargo cyclonedx --format json --spec-version 1.6 --describe binaries --target "$target"
-    mv crates/thurn-gtk/thurn_bin.cdx.json "target/sbom/thurn-$target.cdx.json"
+    mv crates/thurn-slint/thurn-slint_bin.cdx.json "target/sbom/thurn-$target.cdx.json"
     mv crates/thurn-cli/thurn-cli_bin.cdx.json "target/sbom/thurn-cli-$target.cdx.json"
     "$python_bin" - "$target" <<'PY'
 import json, sys, tomllib
@@ -32,7 +32,7 @@ for binary in ("thurn", "thurn-cli"):
     components = {(c["name"], c["version"]) for c in bom["components"]}
     required = {"async-imap", "reqwest", "rustls"}
     if binary == "thurn":
-        required.update({"blitz-dom", "blitz-html", "blitz-paint"})
+        required.update({"blitz-dom", "blitz-html", "blitz-paint", "slint"})
     missing = required - {name for name, version in components & locked}
     if missing or components - locked:
         sys.exit(f"{binary} {target}: missing {missing}, unlocked {components - locked}")

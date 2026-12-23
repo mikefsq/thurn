@@ -1,0 +1,66 @@
+import { ListView, CheckBox } from "std-widgets.slint";
+import { Theme, Label } from "../common/widgets.slint";
+import { Outline, OutlineRow, RowKind } from "rows.slint";
+import { TaskDrag, AutoScroll } from "outline-drag.slint";
+
+export component OutlineList inherits Rectangle {
+    forward-focus: scope;
+    out property <bool> has-focus: scope.has-focus;
+    public function grab() { scope.focus(); }
+    public function show-row(row: int) { list.ensure-row-visible(row, ScrollBehavior.instant); }
+    public function scroll-top() { list.content-y = 0; }
+
+    accessible-role: AccessibleRole.list;
+    accessible-label: "Task outline";
+    accessible-item-count: Outline.rows.length;
+
+    property <int> menu-turn: Outline.menu-turn;
+    changed menu-turn => { menu.show({ x: Outline.menu-x - root.absolute-position.x, y: Outline.menu-y - root.absolute-position.y }); }
+    menu := ContextMenuArea {
+        enabled: false;
+        Menu {
+            for title[i] in Outline.menu: MenuItem { title: title; activated => { Outline.menu-run(i); } }
+        }
+    }
+    scope := FocusScope {
+        key-pressed(event) => {
+            Outline.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) ? accept : reject
+        }
+        probe := TouchArea {
+            DragArea {
+                // Leave the scroll bar alone.
+                enabled: !Outline.busy && probe.mouse-x < root.width - 14px;
+                data: TaskDrag.data;
+                allow-move: true;
+                drag-finished => { TaskDrag.finished(); }
+                list := ListView {
+                    for row[i] in Outline.rows: OutlineRow {
+                        width: list.visible-width;
+                        task: row;
+                        index: i;
+                        list-focus: scope.has-focus;
+                        view-y: -list.content-y;
+                        menu(x, y) => { menu.show({ x: x - root.absolute-position.x, y: y - root.absolute-position.y }); }
+                        // Rows change height and place while the list settles.
+                        property <length> goal: clamp(-(self.y + Outline.pin-offset), min(0px, list.visible-height - list.content-height), 0px);
+                        property <length> gap: Outline.pin == i ? goal - list.content-y : 0px;
+                        function go() { if (abs(gap / 1px) > 0.01) { list.content-y = goal; } }
+                        init => { go(); }
+                        changed gap => { go(); }
+                    }
+                }
+            }
+        }
+    }
+    AutoScroll {
+        scroll(by) => { list.content-y = clamp(list.content-y - by, min(0px, list.visible-height - list.content-height), 0px); }
+    }
+    if Outline.rows.length == 0 && Outline.empty != "": Label {
+        x: 12px;
+        y: 12px;
+        width: parent.width - 24px;
+        height: parent.height - 24px;
+        text: Outline.empty;
+        wrap: word-wrap;
+    }
+}

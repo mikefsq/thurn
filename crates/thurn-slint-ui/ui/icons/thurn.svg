@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Thurn — muted post horn, lot 49</title>
+  <defs>
+    <mask id="stamp">
+      <rect x="6" y="6" width="116" height="116" rx="5" fill="white"/>
+      <path d="M16 6h96 M16 122h96 M6 16v96 M122 16v96" fill="none" stroke="black"
+            stroke-width="8" stroke-linecap="round" stroke-dasharray="0 16"/>
+    </mask>
+  </defs>
+  <rect width="128" height="128" fill="#eddaaa" mask="url(#stamp)"/>
+  <rect x="18" y="18" width="92" height="92" rx="1" fill="#f7eac9" stroke="#26483e" stroke-width="2"/>
+  <g transform="translate(65.62 66.69) rotate(-12) scale(0.96 -0.96) translate(-62 -67)">
+    <g fill="none" stroke="#173e36" stroke-width="6.5">
+      <circle cx="48" cy="61.5" r="14.5"/>
+      <path d="M24 76h44" stroke-linecap="round"/>
+      <path d="M24 72v8" stroke-width="5" stroke-linecap="round"/>
+    </g>
+    <path d="M59 76 87 58v36z" fill="#173e36"/>
+    <path d="M90 68 101 63v26l-11-5z" fill="#a6442b"/>
+  </g>
+</svg>

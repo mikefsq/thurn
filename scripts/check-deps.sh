@@ -66,13 +66,6 @@ else
 fi
 
 if command -v pkg-config >/dev/null 2>&1; then
-    library gtk4 4.12
-    library glib-2.0 2.74
-    library gio-2.0 2.74
-    library cairo 1.14
-    library cairo-gobject 1.14
-    library gdk-pixbuf-2.0 2.36.8
-    library pango 1.46
     library gpgme 1.13
     library gpg-error 1.12
     if [ "$os" = Darwin ]; then
@@ -86,6 +79,7 @@ if command -v pkg-config >/dev/null 2>&1; then
         fi
     else
         library libical 3.0
+        library fontconfig 2.12
         tool bwrap "Bubblewrap for the isolated Blitz reader"
     fi
 else

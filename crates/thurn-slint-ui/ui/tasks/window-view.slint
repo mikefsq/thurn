@@ -1,0 +1,126 @@
+import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { AppWindow, ButtonRow, Frame, Theme, Icons, Label } from "../common/widgets.slint";
+import { MiniButton } from "rows.slint";
+
+/// One line of the rule tree, outermost group first.
+export struct RuleRow { group: bool, depth: int, mode: int, text: string, nested: bool, fresh: bool }
+
+export component TaskViewWindow inherits AppWindow {
+    title: "Task View";
+    preferred-width: 560px;
+    preferred-height: 530px;
+    min-width: 420px;
+    min-height: 360px;
+    in-out property <string> name;
+    in-out property <string> query;
+    in property <[string]> scopes;
+    in-out property <int> scope;
+    in-out property <int> group;
+    in-out property <int> sort;
+    in property <[string]> groups;
+    in property <[string]> modes;
+    in property <[RuleRow]> rules;
+    in property <string> preview;
+    in property <bool> existing;
+    in property <bool> can-save;
+    callback changed-any();
+    callback mode-set(row: int, mode: int);
+    callback term(row: int, text: string);
+    callback add(row: int, group: bool);
+    callback remove(row: int);
+    callback save(copy: bool);
+    callback grab-name();
+    grab-name => { name-edit.focus(); name-edit.select-all(); }
+    VerticalLayout {
+        padding: 14px;
+        spacing: Theme.gap;
+        HorizontalLayout {
+            spacing: Theme.gap;
+            Label { text: "Name"; width: Theme.font * 5; }
+            name-edit := LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "View name";
+                accessible-label: "View name";
+                text <=> root.name;
+                init => { self.focus(); }
+                edited => { root.changed-any(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            Label { text: "Search"; width: Theme.font * 5; }
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Search within this view";
+                accessible-label: "Search within this view";
+                text <=> root.query;
+                edited => { root.changed-any(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                Label { text: "Source"; }
+                ComboBox { accessible-label: "Source"; model: root.scopes; current-index <=> root.scope; selected => { root.changed-any(); } }
+            }
+            VerticalLayout {
+                spacing: 3px;
+                Label { text: "Group by"; }
+                ComboBox {
+                    accessible-label: "Group by";
+                    model: root.groups;
+                    current-index <=> root.group;
+                    selected => { root.changed-any(); }
+                    Tooltip { text: @markdown("Task outline keeps the project hierarchy. Choose any other layout to drag tasks into a personal order."); }
+                }
+            }
+            VerticalLayout {
+                spacing: 3px;
+                Label { text: "Sort by"; }
+                ComboBox { accessible-label: "Sort by"; model: ["Manual order", "Deadline", "Priority"]; current-index <=> root.sort; selected => { root.changed-any(); } }
+            }
+        }
+        Label { text: "Rules use search terms such as is:flagged, tag:Work or due:week."; }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px;
+                padding-right: 12px;
+                for rule[i] in root.rules: HorizontalLayout {
+                    padding-left: rule.depth * 14px;
+                    spacing: Theme.gap;
+                    if rule.group: ComboBox {
+                        accessible-label: "Match";
+                        model: root.modes;
+                        current-index: rule.mode;
+                        selected => { root.mode-set(i, self.current-index); }
+                    }
+                    if rule.group: Button { text: "+ Rule"; clicked => { root.add(i, false); } }
+                    if rule.group: Button { text: "+ Group"; enabled: rule.depth < 6; clicked => { root.add(i, true); } }
+                    if rule.group: Rectangle { horizontal-stretch: 1; }
+                    if !rule.group: LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Search condition";
+                        accessible-label: "Search condition";
+                        text: rule.text;
+                        init => { if (rule.fresh) { self.focus(); } }
+                        edited(text) => { root.term(i, text); }
+                    }
+                    if rule.nested || !rule.group: VerticalLayout {
+                        alignment: center;
+                        MiniButton { icon: Icons.list-remove; tip: "Remove condition"; clicked => { root.remove(i); } }
+                    }
+                }
+            }
+        }
+        Label { text: root.preview; wrap: word-wrap; height: Theme.font * 6; vertical-alignment: top; accessible-role: AccessibleRole.text; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } Tooltip { text: @markdown("Discard changes"); } }
+            Button { text: root.existing ? "Save As…" : "Save"; primary: !root.existing; enabled: root.can-save; clicked => { root.save(true); } Tooltip { text: @markdown("Create a new saved view"); } }
+            if root.existing: Button { text: "Save Changes"; primary: true; enabled: root.can-save; clicked => { root.save(false); } Tooltip { text: @markdown("Update this view"); } }
+        }
+    }
+}

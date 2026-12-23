@@ -1,0 +1,322 @@
+import { Button, ComboBox, ListView, ScrollView } from "std-widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Icon, Icons, Label, SearchField, Splitter, Theme, ToolButton } from "../common/widgets.slint";
+import { AddressList } from "../common/address-field.slint";
+import { Contacts, Page, PersonKind } from "state.slint";
+import { PersonForm } from "form.slint";
+import { ListForm } from "list-form.slint";
+
+component Row inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <image> icon;
+    in property <bool> selected;
+    in property <bool> cursor;
+    in property <int> index;
+    callback pressed(event: PointerEvent);
+    callback activated;
+    out property <bool> has-icon: icon.width > 0;
+    height: Theme.font * 3.2;
+    background: selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+    border-width: cursor ? 1px : 0px;
+    border-color: Theme.accent;
+    border-radius: Theme.radius;
+    accessible-role: list-item;
+    accessible-label: name;
+    accessible-description: detail;
+    accessible-item-selectable: true;
+    accessible-item-selected: selected;
+    accessible-item-index: index;
+    accessible-action-default => { root.activated(); }
+    touch := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.pressed(event); }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 8px;
+        if root.has-icon: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; tint: root.selected ? Theme.on-selected : Theme.foreground; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Label { text: root.name; color: root.selected ? Theme.on-selected : Theme.foreground; }
+            if root.detail != "": Label {
+                text: root.detail;
+                font-size: Theme.small;
+                color: root.selected ? Theme.on-selected : Theme.dim;
+            }
+        }
+    }
+}
+
+component Books inherits VerticalLayout {
+    spacing: 4px;
+    scope := FocusScope {
+        vertical-stretch: 1;
+        accessible-role: AccessibleRole.list;
+        accessible-label: "Address books";
+        function go(index: int) {
+            if (index >= 0 && index < Contacts.books.length) {
+                Contacts.pick-book(index);
+                list.ensure-row-visible(index, ScrollBehavior.instant);
+            }
+        }
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) { self.go(Contacts.book - 1); return accept; }
+            if (event.text == Key.DownArrow) { self.go(Contacts.book + 1); return accept; }
+            if (event.text == Key.Home) { self.go(0); return accept; }
+            if (event.text == Key.End) { self.go(Contacts.books.length - 1); return accept; }
+            reject
+        }
+        list := ListView {
+            for book[i] in Contacts.books: Row {
+                name: book.name;
+                detail: book.detail;
+                index: i;
+                selected: i == Contacts.book;
+                cursor: scope.has-focus && i == Contacts.book;
+                pressed => { scope.focus(); Contacts.pick-book(i); }
+                activated => { Contacts.pick-book(i); }
+                Tooltip { text: @markdown("\{book.name} \{book.detail}"); }
+            }
+        }
+    }
+    if Contacts.local-book: HorizontalLayout {
+        alignment: start;
+        spacing: 4px;
+        ToolButton { icon: Icons.document-edit; tip: "Rename local address book"; clicked => { Contacts.rename-book(); } }
+        ToolButton { icon: Icons.user-trash; tip: "Delete local address book"; clicked => { Contacts.delete-book(); } }
+    }
+    ToolButton { text: "+ Local Address Book"; clicked => { Contacts.new-book(); } }
+}
+
+component People inherits FocusScope {
+    accessible-role: AccessibleRole.list;
+    accessible-label: "Contacts";
+    accessible-item-count: Contacts.people.length;
+    property <int> page-rows: max(1, floor(list.visible-height / (Theme.font * 3.2)) - 1);
+    function go(row: int, event: KeyEvent) {
+        if (Contacts.people.length == 0) { return; }
+        Contacts.step(clamp(row, 0, Contacts.people.length - 1), !event.modifiers.control, event.modifiers.shift);
+        list.ensure-row-visible(Contacts.cursor, ScrollBehavior.instant);
+    }
+    key-pressed(event) => {
+        if (event.text == Key.UpArrow) { root.go(Contacts.cursor - 1, event); return accept; }
+        if (event.text == Key.DownArrow) { root.go(Contacts.cursor + 1, event); return accept; }
+        if (event.text == Key.PageUp) { root.go(Contacts.cursor - root.page-rows, event); return accept; }
+        if (event.text == Key.PageDown) { root.go(Contacts.cursor + root.page-rows, event); return accept; }
+        if (event.text == Key.Home) { root.go(0, event); return accept; }
+        if (event.text == Key.End) { root.go(Contacts.people.length - 1, event); return accept; }
+        if (event.text == Key.Delete) { Contacts.delete(); return accept; }
+        if (event.text == Key.Space) {
+            if (event.modifiers.control) { Contacts.pick(Contacts.cursor, true, event.modifiers.shift); }
+            else { root.go(Contacts.cursor, event); }
+            return accept;
+        }
+        if (event.modifiers.control && event.text.to-lowercase() == "a") { Contacts.select-all(!event.modifiers.shift); return accept; }
+        reject
+    }
+    list := ListView {
+        content-y <=> Contacts.people-y;
+        for person[i] in Contacts.people: Row {
+            icon: person.kind == PersonKind.list ? Icons.system-users : person.kind == PersonKind.collected ? Icons.mail-unread : Icons.avatar-default;
+            name: person.name;
+            detail: person.detail;
+            index: i;
+            selected: person.selected;
+            cursor: root.has-focus && i == Contacts.cursor;
+            pressed(event) => { root.focus(); Contacts.pick(i, event.modifiers.control, event.modifiers.shift); }
+            activated => { Contacts.pick(i, false, false); }
+        }
+    }
+    // Space below the last row clears the selection.
+    TouchArea {
+        y: list.content-height;
+        height: max(0px, root.height - list.content-height);
+        clicked => { root.focus(); Contacts.unselect(); }
+    }
+}
+
+component Details inherits VerticalLayout {
+    property <bool> editable: Contacts.page == Page.person || Contacts.page == Page.list;
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-top: 8px;
+    spacing: 8px;
+    if Contacts.title != "" || Contacts.about != "" || Contacts.show-write: HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            if Contacts.title != "": TextInput {
+                text: Contacts.title;
+                read-only: true;
+                wrap: word-wrap;
+                color: Theme.foreground;
+                font-size: Contacts.title-big ? Theme.font * 1.2 : Theme.font;
+                font-weight: 700;
+                accessible-role: AccessibleRole.text;
+                accessible-label: self.text;
+            }
+            if Contacts.about != "": TextInput {
+                text: Contacts.about;
+                read-only: true;
+                wrap: word-wrap;
+                color: Theme.foreground;
+                font-size: Contacts.about-small ? Theme.small : Theme.font;
+                accessible-role: AccessibleRole.text;
+                accessible-label: self.text;
+            }
+        }
+        if Contacts.show-write: VerticalLayout {
+            alignment: start;
+            Button {
+                text: "Write";
+                enabled: Contacts.can-write;
+                clicked => { Contacts.write(); }
+                Tooltip { text: @markdown("\{Contacts.write-tip}"); }
+            }
+        }
+    }
+    if Contacts.page == Page.none: VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        vertical-stretch: 1;
+        DimLabel { text: Contacts.hint; horizontal-alignment: center; wrap: word-wrap; }
+        if Contacts.offer-new: HorizontalLayout {
+            alignment: center;
+            Button { text: "New Contact"; clicked => { Contacts.new-contact(); } }
+        }
+    }
+    if root.editable: scroll := ScrollView {
+        vertical-stretch: 1;
+        content-y <=> Contacts.form-y;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, form.preferred-height);
+        form := VerticalLayout {
+            x: 0;
+            width: scroll.visible-width - 12px;
+            padding: 4px;
+            spacing: 8px;
+            if Contacts.fresh: HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 8px;
+                DimLabel { text: "Save in"; }
+                for choices in Contacts.destinations: ComboBox {
+                    model: choices.names;
+                    max-height: self.min-height;
+                    current-index: Contacts.destination;
+                    accessible-label: "Save in";
+                    selected => { Contacts.pick-destination(self.current-index); }
+                }
+            }
+            if Contacts.page == Page.person: PersonForm { vertical-stretch: 1; }
+            if Contacts.page == Page.list: ListForm { vertical-stretch: 1; }
+        }
+    }
+    if Contacts.page == Page.collected: Rectangle { vertical-stretch: 1; }
+    if Contacts.page != Page.none: ButtonRow {
+        spacing: 6px;
+        if Contacts.page == Page.collected: Button { text: "Save as Contact…"; clicked => { Contacts.save-collected(); } }
+        if root.editable: Button { text: "Revert"; clicked => { Contacts.release += 1; Contacts.revert(); } }
+        if root.editable: Button { text: "Save"; primary: true; clicked => { Contacts.save(); } }
+    }
+}
+
+component Toolbar inherits HorizontalLayout {
+    in property <bool> compact;
+    spacing: 6px;
+    vertical-stretch: 0;
+    Button { text: "New Contact"; clicked => { Contacts.new-contact(); } }
+    if !root.compact && Contacts.can-list: Button { text: "New List"; clicked => { Contacts.new-list(); } }
+    if !root.compact: Button { text: "Import…"; clicked => { Contacts.import-file(); } }
+    if !root.compact: Button {
+        text: "Export…";
+        clicked => { Contacts.export-book(); }
+        Tooltip { text: @markdown("Save all cached contacts in the selected address book as a vCard file"); }
+    }
+    if root.compact: Rectangle {
+        horizontal-stretch: 0;
+        min-width: more.preferred-width;
+        more := Button {
+            text: "More";
+            accessible-label: "More toolbar actions";
+            clicked => { menu.show({ x: 0px, y: more.height }); }
+        }
+        menu := ContextMenuArea {
+            x: 0;
+            y: 0;
+            width: 0px;
+            height: 0px;
+            Menu {
+                if Contacts.can-list: MenuItem { title: "New List"; activated => { Contacts.new-list(); } }
+                MenuItem { title: "Import…"; activated => { Contacts.import-file(); } }
+                MenuItem { title: "Export…"; activated => { Contacts.export-book(); } }
+            }
+        }
+    }
+    Button {
+        text: Contacts.delete-text;
+        enabled: Contacts.can-delete;
+        clicked => { Contacts.delete(); }
+        Tooltip { text: @markdown("Delete the contact, or remove collected addresses from the list (Delete key)"); }
+    }
+    search := SearchField {
+        placeholder: "Search names, addresses, organizations";
+        text <=> Contacts.query;
+        edited => { Contacts.search(); }
+    }
+    Button { text: "Sync"; clicked => { Contacts.sync(); } }
+    out property <bool> searching: search.has-focus;
+    public function find() { search.grab(); }
+}
+
+export component AddressBookWindow inherits AppWindow {
+    property <int> release: Contacts.release;
+    property <Page> page: Contacts.page;
+    title: "Address Book — thurn";
+    preferred-width: 1100px;
+    preferred-height: 720px;
+    min-width: Theme.font * 62;
+    min-height: Theme.font * 32;
+    // A form that goes away must not take the shortcuts with it.
+    changed release => { keys.focus(); }
+    changed page => {
+        if ((page == Page.none || page == Page.collected) && !bar.searching && !people.has-focus) { keys.focus(); }
+    }
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        init => { self.focus(); }
+        capture-key-pressed(event) => { Contacts.saving ? accept : reject }
+        key-pressed(event) => {
+            if (event.modifiers.control && event.text == "s") { Contacts.save(); return accept; }
+            if (event.modifiers.control && event.text == "n") { Contacts.new-contact(); return accept; }
+            if (event.modifiers.control && event.text == "f") { bar.find(); return accept; }
+            reject
+        }
+        TouchArea { mouse-cursor: Contacts.busy ? MouseCursor.progress : MouseCursor.default; }
+        // Own position: the toolbar reads the window width, so the window cannot size itself from here.
+        VerticalLayout {
+            x: 0;
+            padding: 8px;
+            padding-bottom: 6px;
+            spacing: 6px;
+            bar := Toolbar { compact: root.width < Theme.font * 66; }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                Books { width: left.position; }
+                left := Splitter { low: 170px; high: 400px; position: 190px; }
+                people := People { width: right.position; }
+                right := Splitter { low: 260px; high: max(260px, root.width - left.position - 380px); position: 300px; }
+                Details { horizontal-stretch: 1; }
+            }
+            DimLabel { text: Contacts.status; accessible-role: AccessibleRole.text; }
+        }
+        AddressList { }
+        if Contacts.saving: TouchArea { mouse-cursor: MouseCursor.progress; }
+    }
+}

@@ -1,0 +1,423 @@
+import { LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
+import { ButtonRow, DimLabel, Icon, Icons, Label, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { Beside, Check, Choice, Interval, Labelled, Note, TipButton } from "controls.slint";
+import { TaskPicker } from "picker.slint";
+
+/// Note, or a button when `action` is not negative.
+export struct TaskLine { text: string, tip: string, action: int }
+
+export struct TaskDateField { text: string, enabled: bool }
+
+export struct TaskForm {
+    heading: string,
+    open: bool,
+    new: bool,
+    multi: bool,
+    writable: bool,
+    can-save: bool,
+    lines: [TaskLine],
+    activity: [string],
+    series: bool,
+    series-rule: int,
+
+    lists: [string],
+    list: int,
+    context: string,
+    quote: bool,
+    quote-on: bool,
+    quote-tip: string,
+
+    project: string,
+    project-tip: string,
+    project-enabled: bool,
+    repair: string,
+    parents: [string],
+    parent: int,
+    parent-enabled: bool,
+
+    start: TaskDateField,
+    planned: TaskDateField,
+    deadline: TaskDateField,
+    reminder: TaskDateField,
+    next-review: TaskDateField,
+    alarm-note: string,
+
+    chips: [string],
+    suggestions: [string],
+    tag-hint: string,
+    tag-button: string,
+    tags-field: bool,
+    tags-enabled: bool,
+
+    priorities: [string],
+    priority: int,
+    priority-enabled: bool,
+
+    repeats: [string],
+    repeat-series: int,
+    graph: bool,
+    local: bool,
+    repeat-days: int,
+    repeat-position: int,
+    from-done: int,
+    preview: string,
+    repeat-note: string,
+
+    mode: int,
+    paused: bool,
+    inbox: bool,
+    review-days: int,
+    review-position: int,
+    limits: string,
+}
+
+/// Task form. Rust owns every value and answers each edit with a new `form`.
+export global TaskEditor {
+    in property <TaskForm> form;
+    in property <bool> busy;
+    in property <string> status;
+    in-out property <string> title;
+    in-out property <string> notes;
+    in-out property <string> tag-text;
+    in-out property <bool> more;
+    in-out property <bool> note-open;
+    in-out property <bool> history-open;
+    /// Text field with the focus.
+    in-out property <string> typing;
+
+    callback typed(field: string, text: string);
+    callback title-accepted;
+    callback pick-date(field: string, x: length, y: length);
+    callback pick-tags(x: length, y: length);
+    callback pick-project(x: length, y: length);
+    callback choose(field: string, index: int);
+    callback check(field: string, on: bool);
+    callback days(field: string, position: int, days: int);
+    callback tags-typed(text: string);
+    callback tags-accepted;
+    callback tag-removed(index: int);
+    callback tag-added(index: int);
+    callback line(action: int);
+    callback change-series;
+    callback skip;
+    callback stop;
+    callback save;
+    callback cancel;
+}
+
+component PickButton inherits TipButton {
+    property <bool> mine;
+    property <bool> open: TaskPicker.open;
+    callback pick(x: length, y: length);
+    clicked => { self.mine = true; root.pick(self.absolute-position.x, self.absolute-position.y + self.height); }
+    // Focus returns to the button that opened the popup.
+    changed open => { if (!self.open && self.mine) { self.mine = false; self.focus(); } }
+}
+
+component DateButton inherits TipButton {
+    in property <string> field;
+    in property <TaskDateField> value;
+    text: value.text;
+    enabled: value.enabled;
+    tip: value.enabled || !TaskEditor.form.writable ? "" : "Unavailable for this list";
+    horizontal-stretch: 1;
+    accessible-label: field;
+    accessible-description: value.text;
+    clicked => { TaskEditor.pick-date(root.field, self.absolute-position.x, self.absolute-position.y + self.height); }
+}
+
+component DateRow inherits Beside {
+    in property <string> field;
+    in property <TaskDateField> value;
+    caption: field;
+    DateButton { field: root.field; value: root.value; }
+}
+
+/// Header of a part that opens below it.
+component Fold inherits HorizontalLayout {
+    in property <string> caption;
+    in-out property <bool> open;
+    alignment: start;
+    ToolButton {
+        icon: root.open ? Icons.pan-down : Icons.pan-end;
+        text: root.caption;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        clicked => { root.open = !root.open; }
+    }
+}
+
+component Inset inherits VerticalLayout {
+    padding-left: 12px;
+    spacing: 8px;
+}
+
+component PriorityBox inherits Choice {
+    model: TaskEditor.form.priorities;
+    index: TaskEditor.form.priority;
+    enabled: TaskEditor.form.priority-enabled;
+    tip: TaskEditor.form.priority-enabled || !TaskEditor.form.writable ? "" : "Unavailable for this list";
+    label: "Priority";
+    picked(i) => { TaskEditor.choose("Priority", i); }
+}
+
+component TagField inherits VerticalLayout {
+    property <TaskForm> form: TaskEditor.form;
+    spacing: 4px;
+    if form.chips.length + form.suggestions.length > 0: FlexboxLayout {
+        spacing: 4px;
+        for tag[i] in root.form.chips: Rectangle {
+            border-radius: Theme.font;
+            background: Theme.hover;
+            max-width: 160px;
+            ToolButton {
+                text: tag + " ×";
+                tip: "Remove " + tag;
+                enabled: root.form.tags-field;
+                accessible-label: "Remove " + tag;
+                clicked => { TaskEditor.tag-removed(i); }
+            }
+        }
+        for tag[i] in root.form.suggestions: ToolButton {
+            text: "+ " + tag;
+            clicked => { TaskEditor.tag-added(i); entry.focus(); }
+        }
+    }
+    entry := LineEdit {
+        text <=> TaskEditor.tag-text;
+        placeholder-text: root.form.tag-hint;
+        accessible-label: "Tags";
+        enabled: root.form.tags-field;
+        changed has-focus => { if (self.has-focus) { TaskEditor.typing = "Tags"; } else if (TaskEditor.typing == "Tags") { TaskEditor.typing = ""; } }
+        edited(text) => { TaskEditor.tags-typed(text); }
+        accepted => { TaskEditor.tags-accepted(); }
+        if !root.form.tags-field && root.form.writable: Tooltip { text: @markdown("Unavailable for this list"); }
+    }
+}
+
+component NotesField inherits TextEdit {
+    text <=> TaskEditor.notes;
+    read-only: !TaskEditor.form.writable;
+    wrap: word-wrap;
+    min-height: 64px;
+    preferred-height: 84px;
+    vertical-stretch: 0;
+    accessible-label: "Notes";
+    changed has-focus => { if (self.has-focus) { TaskEditor.typing = "Notes"; } else if (TaskEditor.typing == "Notes") { TaskEditor.typing = ""; } }
+    edited(text) => { TaskEditor.typed("Notes", text); }
+}
+
+component TitleField inherits LineEdit {
+    text <=> TaskEditor.title;
+    placeholder-text: "What needs doing?";
+    accessible-label: "Title";
+    read-only: !TaskEditor.form.writable;
+    init => { if (TaskEditor.form.new) { self.focus(); self.select-all(); } }
+    changed has-focus => { if (self.has-focus) { TaskEditor.typing = "Title"; } else if (TaskEditor.typing == "Title") { TaskEditor.typing = ""; } }
+    edited(text) => { TaskEditor.typed("Title", text); }
+    accepted => { TaskEditor.title-accepted(); }
+}
+
+component Advanced inherits VerticalLayout {
+    property <TaskForm> form: TaskEditor.form;
+    spacing: 8px;
+    Labelled {
+        caption: "Parent";
+        Choice {
+            model: root.form.parents;
+            index: root.form.parent;
+            enabled: root.form.parent-enabled;
+            label: "Parent";
+            picked(i) => { TaskEditor.choose("Parent", i); }
+        }
+    }
+    if form.new: Labelled { caption: "Start"; DateButton { field: "Start"; value: root.form.start; } }
+    if form.new: Labelled { caption: "Priority"; PriorityBox { } }
+    if form.new: Labelled { caption: "Reminder"; DateButton { field: "Reminder"; value: root.form.reminder; } }
+    if form.graph: Labelled {
+        caption: "Repeat series";
+        Choice {
+            model: root.form.repeats;
+            index: root.form.repeat-series;
+            enabled: root.form.writable;
+            label: "Repeat series";
+            picked(i) => { TaskEditor.choose("Repeat series", i); }
+        }
+    }
+    Note { text: "Project settings, Inbox and reviews stay on this device."; }
+    Labelled {
+        caption: "Type";
+        Choice {
+            model: ["Task", "Parallel project", "Sequential project"];
+            index: root.form.mode;
+            enabled: root.form.writable;
+            label: "Type";
+            picked(i) => { TaskEditor.choose("Type", i); }
+        }
+    }
+    Check {
+        text: "Paused";
+        value: root.form.paused;
+        enabled: root.form.writable;
+        flipped(on) => { TaskEditor.check("Paused", on); }
+    }
+    Check {
+        text: "In Inbox · awaiting organization";
+        value: root.form.inbox;
+        enabled: root.form.writable;
+        flipped(on) => { TaskEditor.check("Inbox", on); }
+    }
+    if form.mode != 0: Labelled {
+        caption: "Review";
+        Interval {
+            position: root.form.review-position;
+            days: root.form.review-days;
+            enabled: root.form.writable;
+            label: "Review";
+            picked(i, n) => { TaskEditor.days("Review every (days)", i, n); }
+        }
+    }
+    if form.mode != 0 && form.new: Labelled { caption: "Next review"; DateButton { field: "Next review"; value: root.form.next-review; } }
+    if form.mode != 0 && !form.new: DateRow { field: "Next review"; value: root.form.next-review; }
+    if form.local: Labelled {
+        caption: "Repeat";
+        Interval {
+            position: root.form.repeat-position;
+            days: root.form.repeat-days;
+            enabled: root.form.writable;
+            label: "Repeat";
+            picked(i, n) => { TaskEditor.days("Repeat every (days)", i, n); }
+        }
+    }
+    if form.local && form.repeat-days > 0: Choice {
+        model: ["Keep scheduled dates", "From completion", "Skip missed dates"];
+        index: root.form.from-done;
+        enabled: root.form.writable;
+        label: "Repeat dates";
+        picked(i) => { TaskEditor.choose("Repeat dates", i); }
+    }
+    if form.local && form.repeat-days > 0: Label { text: root.form.preview; wrap: word-wrap; overflow: clip; }
+}
+
+component Form inherits VerticalLayout {
+    property <TaskForm> form: TaskEditor.form;
+    padding: 12px;
+    spacing: 8px;
+    alignment: start;
+
+    if form.new: Labelled { caption: "Title"; TitleField { } }
+    if !form.new && form.heading != "": Title { text: root.form.heading; }
+    if form.context != "": DimLabel { text: root.form.context; }
+    if form.new: Labelled {
+        caption: "Save in";
+        Choice {
+            model: root.form.lists;
+            index: root.form.list;
+            label: "Save in";
+            picked(i) => { TaskEditor.choose("List", i); }
+        }
+    }
+    for line in form.lines: VerticalLayout {
+        if line.action < 0: Note { text: line.text; }
+        if line.action >= 0: HorizontalLayout {
+            alignment: start;
+            TipButton { text: line.text; tip: line.tip; clicked => { TaskEditor.line(line.action); } }
+        }
+    }
+    if form.activity.length > 0: Fold { caption: "Recent activity"; open <=> TaskEditor.history-open; }
+    if form.activity.length > 0 && TaskEditor.history-open: Inset { for entry in root.form.activity: Note { text: entry; } }
+    if form.series: Note { text: "Use Microsoft To Do to complete an occurrence. This changes the entire series."; }
+    if form.series: Labelled {
+        caption: "New series rule";
+        Choice {
+            model: root.form.repeats;
+            index: root.form.series-rule;
+            label: "New series rule";
+            picked(i) => { TaskEditor.choose("New series rule", i); }
+        }
+    }
+    if form.series: TipButton {
+        text: "Change Entire Series…";
+        tip: "Change or end this recurring series";
+        enabled: root.form.series-rule >= 0;
+        clicked => { TaskEditor.change-series(); }
+    }
+    if form.quote: Check {
+        text: "Include selected email text in shared notes";
+        tip: root.form.quote-tip;
+        value: root.form.quote-on;
+        flipped(on) => { TaskEditor.check("Quote", on); }
+    }
+
+    if !form.new && !form.multi && form.open: Labelled { caption: "Title"; TitleField { } }
+    if !form.new && !form.multi && form.open: Labelled { caption: "Notes"; NotesField { } }
+    if form.new: HorizontalLayout {
+        spacing: Theme.gap;
+        Labelled { horizontal-stretch: 1; caption: "Planned"; DateButton { field: "Planned"; value: root.form.planned; } }
+        Labelled { horizontal-stretch: 1; caption: "Deadline"; DateButton { field: "Deadline"; value: root.form.deadline; } }
+    }
+    if form.new: Fold { caption: "Add note"; open <=> TaskEditor.note-open; }
+    if form.new && TaskEditor.note-open: NotesField { }
+    if form.open: Labelled {
+        caption: "Project";
+        PickButton {
+            text: root.form.project;
+            tip: root.form.project-tip;
+            enabled: root.form.project-enabled;
+            pick(x, y) => { TaskEditor.pick-project(x, y); }
+        }
+    }
+    if form.repair != "": Note { text: root.form.repair; }
+    if form.open && !form.new: DateRow { field: "Start"; value: root.form.start; }
+    if form.open && !form.new: DateRow { field: "Planned"; value: root.form.planned; }
+    if form.open && !form.new: DateRow { field: "Deadline"; value: root.form.deadline; }
+    if form.open: Labelled { caption: "Tags"; TagField { } }
+    if form.open: PickButton {
+        text: root.form.tag-button;
+        tip: "Browse, create or remove tags";
+        enabled: root.form.tags-enabled;
+        pick(x, y) => { TaskEditor.pick-tags(x, y); }
+    }
+    if form.open && !form.new: Beside { caption: "Priority"; PriorityBox { } }
+    if form.open && !form.new: DateRow { field: "Reminder"; value: root.form.reminder; }
+    if form.alarm-note != "": Note { text: root.form.alarm-note; }
+    if form.repeat-note != "": Note { text: root.form.repeat-note; }
+    if form.repeat-note != "": TipButton {
+        text: "Skip This Occurrence";
+        tip: "Advance once without completing";
+        clicked => { TaskEditor.skip(); }
+    }
+    if form.repeat-note != "": TipButton {
+        text: "Stop Repeating";
+        tip: "Keep this task and its children";
+        clicked => { TaskEditor.stop(); }
+    }
+    if form.open && !form.multi: Fold { caption: "Organization and repeat"; open <=> TaskEditor.more; }
+    if form.open && !form.multi && TaskEditor.more: Inset { Advanced { } }
+    if form.limits != "": Note { text: root.form.limits; }
+}
+
+/// Task details with Save and Cancel. Used in the window and in quick capture.
+export component Inspector inherits VerticalLayout {
+    ScrollView {
+        vertical-stretch: 1;
+        enabled: !TaskEditor.busy;
+        mouse-drag-pan-enabled: false;
+        VerticalLayout {
+            width: parent.visible-width;
+            Form { }
+        }
+        if TaskEditor.busy: FocusScope { TouchArea { } }
+    }
+    ButtonRow {
+        padding: 6px;
+        TipButton { text: "Cancel"; tip: "Discard changes"; clicked => { TaskEditor.cancel(); } }
+        TipButton {
+            text: TaskEditor.form.new ? "Create" : "Save";
+            tip: "Save changes (Ctrl+S)";
+            primary: true;
+            enabled: TaskEditor.form.can-save && !TaskEditor.busy;
+            clicked => { TaskEditor.save(); }
+        }
+    }
+}

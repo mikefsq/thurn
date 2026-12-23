@@ -1,0 +1,174 @@
+import { Theme, Tone } from "../../common/widgets.slint";
+import { SharedFile } from "../../common/shared-links.slint";
+
+export struct Tag { name: string, color: color }
+export struct Notice { tone: Tone, text: string }
+export struct SenderCheck { tone: Tone, summary: string, detail: string }
+export struct Scan { tone: Tone, text: string, tip: string, button: string, enabled: bool }
+/// `title` leads with the parsed host, never with a part of the raw address.
+export struct Link { title: string, warnings: [string], label: string, target: string, unwrapped: string, can-open: bool }
+export struct Unsubscribe { email: bool, text: string, target: string }
+export struct Choice { label: string, tip: string }
+/// Head is bold, plain, bold, plain and so on, for the parts of an invitation line.
+export struct Invitation {
+    head: styled-text,
+    note: string,
+    calendars: [string],
+    calendar: int,
+    primary: string,
+    primary-tip: string,
+    secondary: string,
+    secondary-tip: string,
+    suggested: bool,
+    enabled: bool,
+    ask-comment: bool,
+    choices: [Choice],
+}
+export struct File { name: string, details: string, can-open: bool }
+export struct Related { title: string, unread: bool, open: bool, text: styled-text }
+/// Painted part of an HTML page.
+export struct Tile { x: length, y: length, width: length, height: length, image: image }
+
+/// One per window: the message in its reader pane.
+export global Reader {
+    /// Text in place of a message, with Retry after a failure.
+    in property <string> status: "No message selected";
+    in property <bool> retry;
+    in property <bool> shown;
+    /// The old message stays visible while the next one loads, without input.
+    in property <bool> held;
+    callback retry-clicked();
+
+    in property <string> sender;
+    in property <string> address;
+    in property <bool> vip;
+    in property <bool> can-vip;
+    in property <image> logo;
+    in property <string> logo-tip;
+    in property <string> account;
+    in property <color> account-color;
+    in property <string> to;
+    in property <string> date;
+    in property <string> subject;
+    in property <[Tag]> tags;
+    callback toggle-vip();
+
+    in property <[Notice]> notices;
+    in property <SenderCheck> sender-check;
+    in property <string> spam;
+    in property <Scan> scan;
+    callback not-spam();
+    callback scan-clicked();
+
+    in property <bool> invited;
+    in property <Invitation> invite;
+    in-out property <string> comment;
+    callback calendar-picked(index: int);
+    callback invite-primary();
+    callback invite-secondary();
+    callback invite-choice(index: int);
+
+    in property <int> related-count;
+    in-out property <bool> related-open;
+    in property <[Related]> related;
+    in property <bool> related-empty;
+    callback related-opened();
+    callback related-toggled(index: int);
+    callback related-show(index: int);
+
+    /// text, clean or original.
+    in property <string> view: "clean";
+    in property <bool> has-clean: true;
+    in property <bool> has-original: true;
+    in property <string> clean-label: "Clean";
+    in property <bool> has-colors;
+    in property <bool> sender-colors;
+    callback view-picked(view: string);
+    callback colors-clicked();
+
+    in property <[Link]> links;
+    in property <string> links-label: "No links in this view";
+    in property <bool> links-warn;
+    /// Raise to open the list of links.
+    in property <int> links-rev;
+    /// Clicked link in the page, opened by raising `link-rev`.
+    in property <Link> link;
+    in property <length> link-x;
+    in property <length> link-y;
+    in property <int> link-rev;
+    callback copy-text(text: string);
+    callback open-link(link: Link);
+
+    in property <bool> has-browser;
+    in property <bool> can-browse;
+    in property <string> list-id;
+    in property <[Unsubscribe]> unsubscribe;
+    callback draft-unsubscribe(index: int);
+
+    in property <string> files-label;
+    in-out property <bool> files-open;
+    in property <[File]> files;
+    in property <string> files-status;
+    in property <bool> files-on;
+    in property <bool> save-all;
+    /// "" hides the button.
+    in property <string> rescan;
+    in property <bool> can-rescan;
+    callback rescan-clicked();
+    callback open-file(index: int);
+    callback save-file(index: int);
+    callback drag-file(index: int);
+
+    in property <[SharedFile]> shared;
+    callback shared-run(index: int, op: string);
+
+    in-out property <bool> find-open;
+    in-out property <string> find-text;
+    in property <string> find-note;
+    in property <int> find-rev;
+    callback find-edited(text: string);
+    callback find-next(forward: bool);
+
+    /// The worker paints the page. Otherwise `text` is shown.
+    in property <bool> page;
+    in property <[Tile]> tiles;
+    in property <length> page-width;
+    in property <length> page-height;
+    in-out property <length> scroll-x;
+    in-out property <length> scroll-y;
+    in property <bool> over-link;
+    in property <bool> has-selection;
+    /// Lines per wheel step. 0 keeps the system step.
+    in property <float> wheel-lines;
+    in property <bool> smooth: true;
+    in-out property <bool> focused;
+    /// Size of the body and device pixels per logical pixel.
+    callback resized(width: length, height: length, scale: float);
+    callback scrolled();
+    out property <color> paper: Theme.background;
+    out property <color> ink: Theme.ink;
+    out property <color> link-ink: Theme.dark ? #7aa9f0 : #3a7bd5;
+    out property <length> base-size: Theme.platform-size;
+    callback theme-changed();
+    callback pressed(x: length, y: length);
+    callback dragged(x: length, y: length);
+    callback released(x: length, y: length, touch: bool);
+    callback canceled();
+    callback hovered(x: length, y: length);
+    callback left();
+    callback copy();
+    callback select-all();
+
+    in property <string> text;
+    in property <string> text-note;
+    in property <[image]> images;
+    in property <string> mono;
+    in property <length> text-size: 13px;
+    /// Characters per line. 0 uses the whole width.
+    in property <int> columns;
+    /// Selection asked for by Find. Raise `mark-rev` to apply it.
+    in property <int> mark-start;
+    in property <int> mark-end;
+    in property <int> mark-rev;
+    callback text-selected(anchor: int, focus: int);
+}

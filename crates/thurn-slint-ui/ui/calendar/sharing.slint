@@ -1,0 +1,157 @@
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { AppWindow, ButtonRow, FieldButton, Frame, Line, Theme, Title } from "../common/widgets.slint";
+import { Choice, DimNote, LinkButton, Note } from "editor-fields.slint";
+
+/// Name with details below.
+export component Details inherits VerticalLayout {
+    in property <string> name;
+    in property <string> note;
+    spacing: 2px;
+    horizontal-stretch: 1;
+    Title { text: root.name; wrap: word-wrap; overflow: clip; }
+    DimNote { text: root.note; }
+}
+
+/// Scrolling body with a Done button.
+export component Panel inherits AppWindow {
+    preferred-width: 560px;
+    preferred-height: 440px;
+    min-width: 420px;
+    min-height: 260px;
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 14px;
+        scroll := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: body.preferred-height;
+            body := VerticalLayout {
+                width: scroll.visible-width;
+                padding-right: 12px;
+                spacing: 12px;
+                alignment: start;
+                @children
+            }
+        }
+        ButtonRow { Button { text: "Done"; clicked => { Frame.close(); } } }
+    }
+}
+
+/// Link to the provider's page, or advice when there is none.
+component Provider inherits VerticalLayout {
+    in property <string> text;
+    in property <string> link;
+    callback open;
+    if root.link != "": LinkButton { text: root.text; tip: root.link; clicked => { root.open(); } }
+    if root.link == "": Note { text: root.text; }
+}
+
+export struct Person {
+    name: string,
+    note: string,
+    can-change: bool,
+    can-remove: bool,
+    /// 0 view, 1 edit, 2 other.
+    access: int,
+}
+
+component PersonRow inherits HorizontalLayout {
+    in property <Person> person;
+    /// 0 view, 1 edit, 2 remove.
+    callback change(access: int);
+    spacing: 8px;
+    Details { name: root.person.name; note: root.person.note; }
+    if root.person.can-change || root.person.can-remove: VerticalLayout {
+        alignment: center;
+        menu := ContextMenuArea {
+            Menu {
+                if root.person.can-change: MenuItem { title: "View Only"; enabled: root.person.access != 0; activated => { root.change(0); } }
+                if root.person.can-change: MenuItem { title: "View & Edit"; enabled: root.person.access != 1; activated => { root.change(1); } }
+                if root.person.can-remove: MenuItem { title: "Remove Access"; activated => { root.change(2); } }
+            }
+            button := FieldButton { text: "Access"; clicked => { menu.show({ x: 0px, y: self.height }); } }
+        }
+    }
+}
+
+export component SharingWindow inherits Panel {
+    in property <string> heading;
+    /// Progress or error instead of the list.
+    in property <string> message: "Loading…";
+    in property <string> name;
+    in property <string> note;
+    in property <bool> both-kinds;
+    in property <string> provider;
+    in property <string> provider-link;
+    in property <bool> listed;
+    in property <[Person]> people;
+    in property <bool> may-share;
+    in property <bool> has-directory;
+    in-out property <string> email;
+    in-out property <int> role;
+    callback open-provider;
+    callback change(index: int, access: int);
+    callback add;
+    title: root.heading;
+    if root.message != "": Note { text: root.message; }
+    if root.message == "": VerticalLayout {
+        spacing: 12px;
+        Details { name: root.name; note: root.note; }
+        if root.both-kinds: Note { text: "Sharing this collection grants access to both events and tasks."; }
+        Provider { text: root.provider; link: root.provider-link; open => { root.open-provider(); } }
+        if !root.listed: Note { text: "The sharing list is unavailable. Check sharing in your provider’s settings."; }
+        if root.listed: VerticalLayout {
+            spacing: 12px;
+            Line { }
+            Note { text: root.people.length == 0 ? "The server reported no other grants." : "Shared with"; }
+            for person[i] in root.people: PersonRow { person: person; change(access) => { root.change(i, access); } }
+            if root.may-share && root.has-directory: HorizontalLayout {
+                spacing: 6px;
+                LineEdit { text <=> root.email; font-size: Theme.font; placeholder-text: "Email address"; accessible-label: "Email address"; horizontal-stretch: 1; }
+                Choice { label: "Access"; horizontal-stretch: 0; model: ["View Only", "View & Edit"]; current-index <=> root.role; }
+                Button { text: "Add"; clicked => { root.add(); } }
+            }
+            if root.may-share && !root.has-directory: Note {
+                text: "Name lookup is unavailable. Use the calendar provider’s settings to confirm identities or add people by email.";
+            }
+        }
+    }
+}
+
+export struct FoundCalendar { name: string, note: string, action: string, enabled: bool, can-leave: bool }
+
+export component BrowseWindow inherits Panel {
+    in property <string> heading;
+    in property <string> message: "Loading…";
+    in property <string> provider;
+    in property <string> provider-link;
+    /// Empty hides the lookup row.
+    in property <string> find-hint;
+    in property <string> find-label;
+    in-out property <string> find-text;
+    in property <string> empty;
+    in property <[FoundCalendar]> found;
+    callback open-provider;
+    callback find;
+    callback act(index: int);
+    callback leave(index: int);
+    title: root.heading;
+    if root.message != "": Note { text: root.message; }
+    if root.message == "": VerticalLayout {
+        spacing: 12px;
+        Provider { text: root.provider; link: root.provider-link; open => { root.open-provider(); } }
+        if root.find-hint != "": HorizontalLayout {
+            spacing: 6px;
+            LineEdit { text <=> root.find-text; font-size: Theme.font; placeholder-text: root.find-hint; accessible-label: root.find-hint; horizontal-stretch: 1; }
+            Button { text: root.find-label; clicked => { root.find(); } }
+        }
+        if root.found.length == 0: Note { text: root.empty; }
+        for found[i] in root.found: HorizontalLayout {
+            spacing: 10px;
+            Details { name: found.name; note: found.note; }
+            if found.can-leave: VerticalLayout { alignment: center; Button { text: "Unsubscribe…"; clicked => { root.leave(i); } } }
+            VerticalLayout { alignment: center; Button { text: found.action; enabled: found.enabled; clicked => { root.act(i); } } }
+        }
+    }
+}

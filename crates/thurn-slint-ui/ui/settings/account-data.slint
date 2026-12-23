@@ -1,0 +1,83 @@
+export enum AccountPageKind { mail, dav, storage, local }
+export enum AccountType { imap, google, icloud, microsoft, jmap }
+export enum SignInKind { google, oauth, token, password }
+export enum OAuthProvider { microsoft, google, fastmail }
+export enum ServiceKind { dav, google, jmap, microsoft }
+
+export struct IdentityHead { address: string, name: string, signature: string }
+export struct OtherSetting { key: string, label: string, check: bool }
+export struct StorageUser { account: string, label: string, detail: string }
+
+/// What the account pages show beside the form values.
+export global Account {
+    in property <AccountPageKind> page;
+    in property <string> id;
+    in property <AccountType> type;
+    in property <string> type-label;
+    in property <bool> archived;
+    in property <bool> mail-enabled;
+
+    in property <bool> has-oauth;
+    in property <bool> show-sign-in;
+    in property <bool> signed-in;
+    in property <SignInKind> sign-in-kind;
+    in property <OAuthProvider> provider;
+    in property <bool> can-change-auth;
+    in property <string> google-state;
+    in property <string> google-action;
+    in property <bool> google-ready;
+    in property <bool> has-command;
+
+    in property <bool> receives-graph;
+    in property <bool> has-imap;
+    in property <bool> has-jmap;
+    in property <ServiceKind> contacts;
+    in property <ServiceKind> calendars;
+    in property <bool> google-contacts;
+    in property <bool> google-calendars;
+    in property <bool> google-tasks;
+    in property <bool> invitations;
+    in property <string> tasks-note;
+    in property <bool> tasks-password;
+
+    in property <[IdentityHead]> identities;
+    /// Expanded identity, or -1.
+    in-out property <int> open-identity: -1;
+
+    in property <string> sync-summary;
+    in property <[OtherSetting]> others;
+
+    in property <string> path;
+    in property <string> pending-path;
+    in property <string> parent-hint;
+    in property <string> move-note;
+    in property <bool> path-ready;
+    in property <bool> renaming;
+    in property <bool> can-rename;
+    in property <bool> verified;
+    in property <string> verified-text;
+
+    in property <string> sharing-error;
+    in property <bool> has-storage;
+    in property <string> storage-access;
+    in property <[StorageUser]> storage-users;
+    in property <string> storage-unused;
+
+    in property <bool> dav-contacts;
+
+    callback sign-in();
+    callback sign-out();
+    callback sign-in-again();
+    callback change-auth();
+    callback add-storage();
+    callback edit-storage();
+    callback stored-files();
+    callback open-account(account: string);
+    callback add-identity();
+    callback remove-identity();
+    callback rename();
+    callback verify();
+    callback convert();
+    callback copy(text: string);
+    callback open-link(url: string);
+}

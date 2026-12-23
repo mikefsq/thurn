@@ -1,0 +1,83 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Icons, Label, Theme, ToolButton } from "widgets.slint";
+
+/// One linked file of a message. Rust fills it with shared_files::rows.
+export struct SharedFile {
+    label: string,
+    tip: string,
+    downloadable: bool,
+    /// Sent by the user, so it has a status and a menu.
+    sent: bool,
+    status: string,
+    failed: bool,
+    /// Its storage account is known.
+    managed: bool,
+    writable: bool,
+    busy: bool,
+}
+
+/// Actions of one stored file. `run` gets an operation name of shared_files::op.
+export component FileMenu inherits ToolButton {
+    in property <bool> mail;
+    in property <bool> managed: true;
+    in property <bool> writable;
+    in property <bool> active: true;
+    in property <bool> revocable: true;
+    callback run(op: string);
+    property <bool> change: managed && writable;
+    icon: Icons.view-more;
+    tip: "Shared file actions";
+    clicked => { menu.show({ x: 0px, y: root.height }); }
+    menu := ContextMenuArea {
+        enabled: false;
+        Menu {
+            if !root.mail: MenuItem { title: "Save & Verify…"; activated => { root.run("download"); } }
+            MenuItem { title: "Copy Current Link"; enabled: root.change && root.active; activated => { root.run("copy"); } }
+            MenuItem { title: "Create New Link…"; enabled: root.change; activated => { root.run("renew"); } }
+            MenuItem { title: "Copy SHA-256"; activated => { root.run("hash"); } }
+            if root.mail: MenuItem { title: "Check Availability"; enabled: root.managed; activated => { root.run("check"); } }
+            MenuItem { title: "Revoke Access…"; enabled: root.change && root.revocable; activated => { root.run("revoke"); } }
+            MenuItem { title: "Delete Stored File…"; enabled: root.change; activated => { root.run("delete"); } }
+        }
+    }
+}
+
+/// Files a message shares as links. Hidden without any.
+export component SharedLinks inherits Rectangle {
+    in property <[SharedFile]> files;
+    /// "save", or an operation of FileMenu.
+    callback run(index: int, op: string);
+    visible: files.length > 0;
+    height: files.length > 0 ? min(150px, list.preferred-height) : 0px;
+    ScrollView {
+        content-height: list.preferred-height;
+        list := VerticalLayout {
+            alignment: start;
+            spacing: 3px;
+            padding-left: 12px;
+            padding-right: 12px;
+            for file[i] in root.files: HorizontalLayout {
+                spacing: 8px;
+                name := Label {
+                    text: file.label;
+                    horizontal-stretch: 1;
+                    Tooltip { text: @markdown("\{file.tip}"); }
+                }
+                Button { text: "Save & Verify…"; enabled: file.downloadable && !file.busy; clicked => { root.run(i, "save"); } }
+                if file.sent: Label {
+                    text: file.status;
+                    max-width: Theme.font * 16;
+                    color: file.failed ? Theme.error : Theme.foreground;
+                    Tooltip { text: @markdown("\{file.status}"); }
+                }
+                if file.sent: FileMenu {
+                    mail: true;
+                    enabled: !file.busy;
+                    managed: file.managed;
+                    writable: file.writable;
+                    run(op) => { root.run(i, op); }
+                }
+            }
+        }
+    }
+}

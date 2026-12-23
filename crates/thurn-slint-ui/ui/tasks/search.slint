@@ -1,0 +1,98 @@
+import { Button, CheckBox, ComboBox, LineEdit, VerticalBox } from "std-widgets.slint";
+import { Theme, Label, DimLabel, Title, ToolButton } from "../common/widgets.slint";
+import { Icons } from "../common/icons.slint";
+
+export global TaskSearch {
+    in-out property <string> text;
+    in-out property <int> sort;
+    in property <bool> enabled: true;
+    in property <bool> can-sort: true;
+    in property <bool> show-sort: true;
+    callback edited();
+    callback sorted();
+    callback save-view();
+    /// `field` is an index of the filter list.
+    callback add-filter(field: int, value: string, exclude: bool);
+}
+
+component FilterPanel inherits VerticalBox {
+    callback done();
+    property <[string]> presets: field.current-index == 0
+        ? ["open", "done", "cancelled", "available", "first", "blocked", "overdue", "flagged", "project", "paused"]
+        : field.current-index == 1 ? ["mail", "notes", "tag"]
+        : field.current-index == 5 ? ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"] : [];
+    Title { text: "Narrow this view"; }
+    field := ComboBox {
+        accessible-label: "Filter by";
+        model: ["Status", "Has", "Tag", "List or account", "Project", "Priority", "Deadline", "Planned"];
+        selected => { value.text = ""; preset.current-index = 0; }
+    }
+    // Hidden controls keep their place in the tree, so `Add filter` can reach both.
+    preset := ComboBox {
+        visible: root.presets.length > 0;
+        height: self.visible ? max(self.min-height, self.preferred-height) : 0px;
+        accessible-label: "Filter value";
+        model: root.presets;
+    }
+    value := LineEdit {
+        visible: root.presets.length == 0;
+        height: self.visible ? max(self.min-height, self.preferred-height) : 0px;
+        accessible-label: "Filter text";
+        placeholder-text: field.current-index == 2 ? "Tag name" : field.current-index == 3 ? "List or account name"
+            : field.current-index == 4 ? "Project name" : "today, week, YYYY-MM-DD…";
+        accepted => { root.add(); }
+    }
+    HorizontalLayout {
+        spacing: Theme.gap;
+        exclude := CheckBox { text: "Exclude matches"; }
+        Button { text: "Add filter"; primary: true; horizontal-stretch: 1; clicked => { root.add(); } }
+    }
+    DimLabel {
+        text: "Combine filters with search text.\nDates accept today, tomorrow, week, past,\nfuture, none or a date like <=2027-01-31.";
+        font-size: Theme.small;
+    }
+    function add() {
+        if (root.presets.length > 0) {
+            TaskSearch.add-filter(field.current-index, root.presets[preset.current-index], exclude.checked);
+            root.done();
+        } else if (value.text == "") {
+            value.focus();
+        } else {
+            TaskSearch.add-filter(field.current-index, value.text, exclude.checked);
+            root.done();
+        }
+    }
+}
+
+export component FilterButton inherits Rectangle {
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        ToolButton {
+            text: "Filters";
+            menu: true;
+            tip: "Filter tasks by status, tags, projects, dates and more";
+            enabled: TaskSearch.enabled;
+            clicked => { popup.show(); }
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 2px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.background;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: Theme.radius;
+            FocusScope {
+                focus-on-click: false;
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) { popup.close(); return accept; }
+                    reject
+                }
+                FilterPanel { done => { popup.close(); } }
+            }
+        }
+    }
+}

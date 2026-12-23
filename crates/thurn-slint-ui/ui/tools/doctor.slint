@@ -1,0 +1,87 @@
+import { Button, ListView } from "std-widgets.slint";
+import { AppWindow, DimLabel, Label, Theme } from "../common/widgets.slint";
+import { SelectText } from "../settings/widgets.slint";
+import { CopyButton } from "parts.slint";
+
+export enum CheckState { pending, running, skipped, passed, failed }
+
+export struct DoctorRow {
+    state: CheckState,
+    account: string,
+    what: string,
+    detail: string,
+    /// Account name for the tooltip. "" hides Sign In.
+    sign-in: string,
+}
+
+export component DoctorWindow inherits AppWindow {
+    in property <[DoctorRow]> rows;
+    in property <string> status;
+    in property <string> start-label: "Start";
+    in property <bool> can-start;
+    callback begin;
+    callback copy;
+    callback edit(index: int);
+    callback sign-in(index: int);
+    title: "Connection Doctor — thurn";
+    preferred-width: 820px;
+    preferred-height: 480px;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        ListView {
+            vertical-stretch: 1;
+            for row[i] in root.rows: HorizontalLayout {
+                padding: 4px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: start;
+                    Label {
+                        width: Theme.font * 1.4;
+                        text: row.state == CheckState.pending ? "·" : row.state == CheckState.running ? "…"
+                            : row.state == CheckState.skipped ? "–" : row.state == CheckState.passed ? "✓" : "✗";
+                        color: row.state == CheckState.passed ? Theme.success : row.state == CheckState.failed ? Theme.error : Theme.dim;
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    Label {
+                        width: Theme.font * 10;
+                        text: row.account;
+                        Tooltip { text: @markdown("\{row.account}"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Label { text: row.what; wrap: word-wrap; overflow: clip; }
+                    SelectText {
+                        text: row.detail;
+                        accessible-label: row.detail;
+                        font-size: Theme.small;
+                        color: row.state == CheckState.failed ? Theme.foreground : Theme.dim;
+                    }
+                }
+                if row.sign-in != "": VerticalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Sign In…";
+                        clicked => { root.sign-in(i); }
+                        Tooltip { text: @markdown("Sign in as \{row.sign-in}"); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: start;
+                    Button { text: "Edit Settings"; clicked => { root.edit(i); } }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            DimLabel { text: root.status; horizontal-stretch: 1; }
+            CopyButton { copy => { root.copy(); } }
+            Button { text: root.start-label; primary: true; enabled: root.can-start; clicked => { root.begin(); } }
+        }
+    }
+}

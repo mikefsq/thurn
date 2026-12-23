@@ -16,13 +16,8 @@ try {
     $bin = Join-Path $work 'Thurn\bin'
     $cli = Join-Path $bin 'thurn-cli.exe'
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-    foreach ($name in 'GSETTINGS_SCHEMA_DIR','GDK_PIXBUF_MODULE_FILE','GDK_PIXBUF_MODULEDIR',
-                      'GTK_PATH','GIO_EXTRA_MODULES','XDG_DATA_DIRS','THURN_SHOT_ACTIONS') {
-        Remove-Item "Env:$name" -ErrorAction SilentlyContinue
-    }
     $env:THURN_HOME = Join-Path $work 'Private profile'
     $env:THURN_KEYRING = '0'
-    $env:GSK_RENDERER = 'cairo'
 
     function Invoke-ThurnCli {
         $result = & $cli @args
@@ -53,12 +48,6 @@ try {
     }
 } finally {
     Pop-Location
-    # GLib can leave its session bus running after the reader window exits.
-    # Only stop a helper launched from this disposable extraction.
-    $helper = Join-Path $work 'Thurn\bin\gdbus.exe'
-    Get-Process -Name gdbus -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $helper } |
-        ForEach-Object { $_.Kill(); $_.WaitForExit() }
     for ($attempt = 1; $attempt -le 10; $attempt++) {
         try {
             Remove-Item -LiteralPath $work -Force -Recurse

@@ -20,5 +20,5 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 if [ "${1:-}" = --cli-only ]; then exit 0; fi
 # Docker can block nested user namespaces. Render plain mail here and
 # exercise sandboxed HTML on the native Linux runner.
-export GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 XDG_RUNTIME_DIR="$work"
+export XDG_RUNTIME_DIR="$work"
 dbus-run-session -- xvfb-run -a timeout 60s thurn --check-render

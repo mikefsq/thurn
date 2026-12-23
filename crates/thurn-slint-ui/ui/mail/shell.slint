@@ -1,0 +1,259 @@
+import { Button, ScrollView, Spinner, VerticalBox } from "std-widgets.slint";
+import { Theme, Cmd, Banner, Tone, Label, DimLabel, Title, Icon, Icons, Line, ToolButton, CmdButton } from "../common/widgets.slint";
+import { Side, SideButton } from "sidebar.slint";
+
+export struct PendingSend { id: string, text: string, countdown: string }
+export struct AccountItem { key: string, label: string }
+export struct SignIn { account: string, text: string, sign-in: bool }
+
+/// State of the window around the panes: status bar, layout, banners.
+export global Shell {
+    in property <string> status;
+    in property <bool> status-error;
+    /// Button that widens the selection to whole conversations. "" hides it.
+    in property <string> scope;
+    in property <string> count;
+    in property <bool> loading;
+    in property <string> undo;
+    in property <bool> offline;
+    in property <[PendingSend]> sends;
+    in property <[SignIn]> sign-ins;
+    /// No mailbox yet: buttons instead of panes.
+    in property <bool> welcome;
+    in property <string> check-tip: "Check all accounts now (F5)";
+
+    // Menu parts that follow the configuration.
+    in property <[AccountItem]> accounts;
+    in property <[string]> tags;
+    in property <[string]> windows;
+    /// False in a build without the HTML view.
+    in property <bool> html: true;
+
+    /// bottom, right or hidden.
+    in property <string> pane: "bottom";
+    in property <bool> folders-hidden;
+    in-out property <length> folder-width: 250px;
+    in-out property <length> list-width: 370px;
+    in-out property <length> list-height: 330px;
+
+    callback send-now(id: string);
+    callback undo-send(id: string);
+    callback repair(account: string, sign-in: bool);
+    /// The pointer is over Get Messages, so its tooltip needs the last check times.
+    callback refresh-tip();
+    /// Key no control took. Rust maps it to a command.
+    callback key(text: string, mods: KeyboardModifiers) -> bool;
+    /// Which modifiers the user holds now.
+    in-out property <bool> control-held;
+    in-out property <bool> shift-held;
+    /// Rust sends an editing key to the focused control. Menu shortcuts must not take it again.
+    in property <bool> editing;
+    /// Menu bar inside the window next to the one of macOS.
+    in property <bool> menu-strip;
+}
+
+component Small inherits Label { font-size: Theme.small; }
+
+export component StatusBar inherits Rectangle {
+    vertical-stretch: 0;
+    Line { y: 0; height: 1px; }
+    HorizontalLayout {
+        padding: 2px;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        min-height: Theme.font * 2 + 4px;
+        if Shell.scope != "": CmdButton { text: Shell.scope; cmd: "select-thread"; }
+        Small {
+            text: Shell.status;
+            color: Shell.status-error ? Theme.error : Theme.foreground;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            accessible-role: AccessibleRole.text;
+        }
+        if Shell.undo != "": Button {
+            text: Shell.undo;
+            clicked => { Cmd.run("undo", ""); }
+            Tooltip { text: @markdown("Restore messages to their original folders (Ctrl+Z)"); }
+        }
+        if Shell.offline: Rectangle {
+            horizontal-stretch: 0;
+            Small { text: "Offline"; }
+            Tooltip { text: @markdown("Sync will resume when the network reconnects"); }
+        }
+        // Fixed width, so the status text does not move when the count changes.
+        DimLabel { text: Shell.count; font-size: Theme.small; width: Theme.small * 23; horizontal-alignment: right; }
+        VerticalLayout {
+            width: 16px;
+            alignment: center;
+            if Shell.loading: Spinner { width: 16px; height: 16px; indeterminate: true; }
+        }
+    }
+}
+
+component VerticalLine inherits VerticalLayout {
+    padding-top: 3px;
+    padding-bottom: 3px;
+    horizontal-stretch: 0;
+    Line { vertical: true; }
+}
+
+component Group inherits Rectangle {
+    in property <bool> shown;
+    in property <length> full;
+    visible: shown;
+    clip: true;
+    horizontal-stretch: 0;
+    width: shown ? full : 0px;
+}
+
+/// Main toolbar. Less important buttons move into More when the window is narrow.
+export component Toolbar inherits Rectangle {
+    property <length> gaps: 8 * 2px + 12px;
+    property <bool> wide: root.width >= start.preferred-width + answer.preferred-width + file.preferred-width + end.preferred-width + root.gaps + 12px;
+    vertical-stretch: 0;
+    min-width: start.preferred-width + more-size.preferred-width + end.preferred-width + root.gaps;
+    // Same size as the visible button, which exists only in a narrow window.
+    more-size := ToolButton { visible: false; text: "More"; }
+    min-height: start.preferred-height + 7px;
+    Line { y: parent.height - 1px; height: 1px; }
+    HorizontalLayout {
+        // Out of the parent's size, which would depend on wide again.
+        x: 0; y: 0;
+        width: root.width; height: root.height - 1px;
+        padding: 3px;
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 2px;
+        start := HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 2px;
+            CmdButton { icon: Icons.sidebar-show; tip: self.checked ? "Hide Folders" : "Show Folders"; checkable: true; cmd: "folder-pane"; }
+            CmdButton {
+                icon: Icons.mail-send-receive; text: "Get Messages"; tip: Shell.check-tip; cmd: "sync";
+                changed has-hover => { if (self.has-hover) { Shell.refresh-tip(); } }
+            }
+            CmdButton { icon: Icons.mail-message-new; text: "Write"; tip: "New message (Ctrl+N)"; primary: true; cmd: "compose"; }
+            VerticalLine { }
+            CmdButton { icon: Icons.mail-reply-sender; text: "Reply"; tip: "Ctrl+R"; cmd: "reply"; }
+        }
+        Group {
+            shown: root.wide;
+            full: answer.preferred-width;
+            answer := HorizontalLayout {
+                spacing: 2px;
+                CmdButton { icon: Icons.mail-reply-all; text: "Reply All"; tip: "Ctrl+Shift+R"; cmd: "reply-all"; }
+                CmdButton { icon: Icons.mail-forward; text: "Forward"; tip: "Ctrl+L"; cmd: "forward"; }
+            }
+        }
+        VerticalLine { }
+        Group {
+            shown: root.wide;
+            full: file.preferred-width;
+            file := HorizontalLayout {
+                spacing: 2px;
+                CmdButton { icon: Icons.folder-documents; text: "Archive"; tip: "Ctrl+E"; cmd: "archive"; }
+                CmdButton { icon: Icons.mail-mark-junk; text: "Spam"; tip: "Move to the Spam folder"; cmd: "junk"; }
+                CmdButton { icon: Icons.user-trash; text: "Delete"; tip: "Delete"; cmd: "delete"; }
+            }
+        }
+        if !root.wide: more := ToolButton {
+            text: "More";
+            accessible-label: "More toolbar actions";
+            clicked => { menu.show({ x: 0, y: self.height }); }
+            menu := ContextMenuArea {
+                enabled: false;
+                Menu {
+                    for c in [
+                        { title: "Reply All", cmd: "reply-all" },
+                        { title: "Forward", cmd: "forward" },
+                        { title: "Archive", cmd: "archive" },
+                        { title: "Spam", cmd: "junk" },
+                        { title: "Delete", cmd: "delete" },
+                    ]: MenuItem {
+                        title: c.title;
+                        enabled: Cmd.enabled(Cmd.rev, c.cmd);
+                        activated => { Cmd.run(c.cmd, ""); }
+                    }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; min-width: 0px; }
+        end := HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 2px;
+            SideButton { icon: Icons.x-office-calendar; tip: "Calendar"; kind: "calendar"; clicked => { Side.toggle("calendar"); } }
+            SideButton { icon: Icons.x-office-address-book; tip: "Contacts"; kind: "contacts"; clicked => { Side.toggle("contacts"); } }
+            SideButton { icon: Icons.checkbox-checked; tip: "Tasks"; kind: "tasks"; clicked => { Side.toggle("tasks"); } }
+        }
+    }
+}
+
+/// One line for each account that cannot sign in.
+export component SignInBanners inherits VerticalLayout {
+    vertical-stretch: 0;
+    for row in Shell.sign-ins: Banner {
+        tone: Tone.warn;
+        HorizontalLayout {
+            horizontal-stretch: 100000;
+            spacing: 8px;
+            VerticalLayout { alignment: center; Icon { source: Icons.dialog-warning; } }
+            Label { text: row.text; horizontal-stretch: 1; accessible-role: AccessibleRole.text; Tooltip { text: @markdown("\{row.text}"); } }
+            Button {
+                text: row.sign-in ? "Sign In Again…" : "Account Settings…";
+                clicked => { Shell.repair(row.account, row.sign-in); }
+            }
+        }
+    }
+}
+
+/// Messages waiting for Undo Send.
+export component PendingSends inherits VerticalLayout {
+    vertical-stretch: 0;
+    if Shell.sends.length > 0: ScrollView {
+        height: min(160px, rows.preferred-height);
+        vertical-stretch: 0;
+        rows := VerticalLayout {
+            spacing: 2px;
+            for row in Shell.sends: HorizontalLayout {
+                padding: 2px;
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+                Small { text: row.text; horizontal-stretch: 1; accessible-role: AccessibleRole.text; Tooltip { text: @markdown("\{row.text}"); } }
+                Small { text: row.countdown; accessible-role: AccessibleRole.text; }
+                Button { text: "Send Now"; accessible-label: "Send " + row.text + " now"; clicked => { Shell.send-now(row.id); } }
+                Button { text: "Undo Send"; accessible-label: "Undo Send for " + row.text; clicked => { Shell.undo-send(row.id); } }
+            }
+        }
+    }
+}
+
+/// Shown instead of the panes until a mailbox exists.
+export component Welcome inherits ScrollView {
+    VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout { alignment: center; Icon { source: Icons.mail-unread; width: 48px; height: 48px; } }
+                Title { text: "Welcome to Thurn"; font-size: Theme.font * 1.8; horizontal-alignment: center; accessible-role: AccessibleRole.text; }
+                Rectangle { height: 10px; }
+                for choice[i] in [
+                    { title: "Connect an account", cmd: "welcome-account" },
+                    { title: "Open or create a local Maildir", cmd: "welcome-maildir" },
+                    { title: "Add calendars only", cmd: "welcome-calendars" },
+                    { title: "Add contacts only", cmd: "welcome-contacts" },
+                    { title: "Import accounts", cmd: "accounts-import" },
+                ]: Button {
+                    text: choice.title;
+                    primary: i == 0;
+                    enabled: Cmd.enabled(Cmd.rev, choice.cmd);
+                    clicked => { Cmd.run(choice.cmd, ""); }
+                }
+            }
+        }
+    }
+}

@@ -96,10 +96,8 @@ pub(super) fn watch_outbox(paths: &Paths, tx: tokio::sync::watch::Sender<()>) ->
 
 /// Windows GIO misses timestamp-only changes to an existing signal file.
 /// Use the same native file notifications as the outbox scheduler.
-#[cfg(windows)]
-pub type CalendarWatch = notify::RecommendedWatcher;
+pub type CalendarWatch = SignalWatcher;
 
-#[cfg(windows)]
 pub fn watch_calendar(paths: &Paths) -> Result<(CalendarWatch, tokio::sync::watch::Receiver<()>)> {
     let (tx, changes) = tokio::sync::watch::channel(());
     Ok((watch_signal(paths, Store::CALENDAR_SIGNAL, tx)?, changes))

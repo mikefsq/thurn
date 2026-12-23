@@ -24,19 +24,7 @@ pub(super) fn upload_button(panel: &Panel, account: &thurn_mail::sharing::Settin
             w.set_deletable(false);
             p.say("Checking for duplicates and uploading private files…", false);
             let r = work(move || {
-                block_on(async move {
-                    let accounts = Accounts::load(&paths)?;
-                    let account = accounts.find(&id)?;
-                    anyhow::ensure!(account.target() == target, "Storage location changed. Reopen Stored Files.");
-                    let mut storage = account.open(&paths)?;
-                    let (mut added, mut existing, mut active) = (0, 0, 0);
-                    for path in files {
-                        let (o, new) = storage.upload_private(&paths, &path).await?;
-                        if new { added += 1 } else { existing += 1 }
-                        if o.state() == State::Active { active += 1 }
-                    }
-                    Ok(format!("Uploaded {added} privately. {existing} already stored, including {active} with active links."))
-                })
+                thurn_app::stored_files::upload(&paths, &id, &target, &files)
             }).await;
             w.set_sensitive(true);
             w.set_deletable(true);

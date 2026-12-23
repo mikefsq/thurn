@@ -821,42 +821,12 @@ impl Preview {
 
     /// Keep sender history and authentication separate from attachment threats.
     pub fn show_sender_info(&self, missing: bool, report: Option<&thurn_mail::checks::Report>) {
-        use thurn_mail::checks::SenderNotice;
+        let Some(found) = thurn_app::reader::sender_info(missing, report) else { return };
         let info = &self.sender_info;
-        let mut summary = Vec::new();
-        let mut detail = Vec::new();
-        let mut severity = 0;
-        if missing {
-            summary.push("ⓘ  Sender verification is incomplete".to_owned());
-            detail.push("Thurn found no trusted DMARC result. This can happen with forwarded mail. It doesn’t mean the sender failed a check.".to_owned());
-        }
-        for finding in report.into_iter().flat_map(|r| &r.findings) {
-            if finding.level == 0 {
-                detail.push(finding.text.clone());
-                continue;
-            }
-            match finding.sender_notice() {
-                Some(SenderNotice::FirstContact(from)) => {
-                    summary.push(format!("✉  First email from {from}"));
-                    detail.push("Thurn hasn’t seen earlier correspondence with this sender in your local mail history.".into());
-                }
-                Some(SenderNotice::Unconfirmed(domain)) => {
-                    summary.push(format!("ⓘ  Your server couldn’t verify {domain}"));
-                    detail.push("Your mail server returned no conclusive result for this sender domain. Check the address before replying or opening links.".into());
-                }
-                Some(SenderNotice::Failed) => {
-                    summary.push("✘  Your mail server reported a failed sender check".into());
-                    detail.push(finding.text.clone());
-                }
-                None => continue,
-            }
-            severity = severity.max(finding.level);
-        }
-        if summary.is_empty() { return; }
-        let class = match severity { 3.. => "bad", 2 => "warn", _ => "notice" };
+        let class = match found.severity { 3.. => "bad", 2 => "warn", _ => "notice" };
         info.root.set_css_classes(&["banner", class]);
-        info.summary.set_text(&thurn_base::visible_text(&summary.join("\n")));
-        info.detail.set_text(&thurn_base::visible_text(&detail.join("\n\n")));
+        info.summary.set_text(&found.summary);
+        info.detail.set_text(&found.detail);
         info.root.set_visible(true);
         self.banners.set_visible(true);
     }
@@ -1048,29 +1018,6 @@ pub fn attachment_tile(
     tile.upcast()
 }
 
-/// Collapse quoted text in conversations because adjacent messages already contain the original.
-pub fn fold_quotes(r: &Rendered) -> Rendered {
-    let mut out = Rendered { links: r.links.clone(), lines: vec![] };
-    let mut quoted = 0;
-    let flush = |out: &mut Rendered, n: &mut usize| {
-        if *n > 0 {
-            out.lines.push(vec![(format!("… {} quoted line{}", n, if *n == 1 { "" } else { "s" }), Kind::Image)]);
-            *n = 0;
-        }
-    };
-    for line in &r.lines {
-        let text: String = line.iter().map(|(t, _)| t.as_str()).collect();
-        if text.trim_start().starts_with('>') {
-            quoted += 1;
-        } else {
-            flush(&mut out, &mut quoted);
-            out.lines.push(line.clone());
-        }
-    }
-    flush(&mut out, &mut quoted);
-    out
-}
-
 /// One folded message of the conversation: (id, "Sender · date · subject").
 pub type Jump = std::rc::Rc<dyn Fn(i64)>;
 
@@ -1138,7 +1085,7 @@ impl Preview {
                     if cancel.load(std::sync::atomic::Ordering::Acquire) { return; }
                     let Some(tv) = weak.upgrade() else { return };
                     match result {
-                        Ok(Ok(Some(r))) => Preview::text_only(&tv)(&fold_quotes(&r)),
+                        Ok(Ok(Some(r))) => Preview::text_only(&tv)(&thurn_app::reader::fold_quotes(&r)),
                         Ok(Ok(None)) => tv.buffer().set_text("(not downloaded yet)"),
                         _ => tv.buffer().set_text("Couldn’t read this message"),
                     }

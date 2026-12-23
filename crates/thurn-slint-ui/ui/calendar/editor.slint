@@ -1,0 +1,444 @@
+import { Button, CheckBox, LineEdit, TextEdit, ScrollView } from "std-widgets.slint";
+import { AppWindow, DimLabel, Frame, Line, Theme, ToolButton, Icons } from "../common/widgets.slint";
+import { AddressField, AddressList } from "../common/address-field.slint";
+import { Caption, Choice, Date, DateField, DimNote, Expander, LinkButton, Note, SelectableNote, TopCaption, TimeField, ZoneField } from "editor-fields.slint";
+
+export struct EventLink { label: string, url: string }
+
+/// Exchange attachment. `save-only` types never open directly.
+export struct EventFile { name: string, tip: string, file: bool, save-only: bool, busy: bool }
+
+/// Imported duplicate of a Microsoft 365 meeting.
+export struct EventCopy { title: string, removable: bool }
+
+/// Answer to the organizer of an invitation.
+export struct Reply {
+    context: string,
+    /// Why no answer is possible. Hides the rest.
+    refusal: string,
+    enabled: bool,
+    graph: bool,
+    can-propose: bool,
+}
+
+component ReplySection inherits VerticalLayout {
+    in property <Reply> reply;
+    in-out property <string> comment;
+    in-out property <bool> notify;
+    callback answer(index: int);
+    callback propose;
+    callback pass-on;
+    spacing: 6px;
+    Note { text: root.reply.context; }
+    if root.reply.refusal != "": Note { text: root.reply.refusal; }
+    if root.reply.refusal == "": VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: Theme.gap;
+            alignment: start;
+            for label[i] in ["Accept", "Maybe", "Decline"]: Button {
+                text: label;
+                enabled: root.reply.enabled;
+                clicked => { root.answer(i); }
+            }
+        }
+        CheckBox { text: "Send a response email to the organizer"; enabled: root.reply.enabled; checked <=> root.notify; }
+        DimNote {
+            font-size: Theme.small;
+            text: !root.reply.enabled ? "Configure a matching mail identity in Settings to reply."
+                : !root.notify ? "Your answer is recorded without emailing the organizer."
+                : root.reply.graph ? "Microsoft 365 sends your answer and comment to the organizer."
+                : "Thurn sends your answer and comment to the organizer.";
+        }
+        if root.notify && root.reply.enabled: LineEdit {
+            font-size: Theme.font;
+            placeholder-text: "Comment to the organizer (optional)";
+            accessible-label: "Comment to the organizer (optional)";
+            text <=> root.comment;
+        }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            alignment: start;
+            Button { text: "Propose New Time…"; enabled: root.reply.can-propose; clicked => { root.propose(); } }
+            Button {
+                text: root.reply.graph ? "Forward Invitation…" : "Delegate…";
+                enabled: root.reply.can-propose;
+                clicked => { root.pass-on(); }
+                Tooltip { text: @markdown("Delegate the invitation and notify the organizer"); }
+            }
+        }
+    }
+}
+
+component NotesEdit inherits TextEdit {
+    font-size: Theme.font;
+    wrap: word-wrap;
+    min-height: 90px;
+    vertical-stretch: 0;
+    accessible-label: "Notes";
+}
+
+export component EventEditor inherits AppWindow {
+    in property <bool> is-new;
+    in property <bool> read-only;
+    /// A save is running.
+    in property <bool> busy;
+    in-out property <string> status;
+
+    in-out property <string> summary;
+    in-out property <string> location;
+    in property <[EventCopy]> copies;
+    in property <string> join-link;
+    in property <string> call-details;
+    in property <[EventLink]> links;
+
+    in-out property <bool> all-day;
+    in-out property <Date> start-date;
+    in-out property <string> start-time;
+    in-out property <Date> end-date;
+    in-out property <string> end-time;
+    in property <[string]> calendars;
+    in-out property <int> calendar;
+    in-out property <string> zone;
+    in-out property <int> repeat;
+    in property <string> repeat-note;
+
+    in property <[string]> alerts;
+    in-out property <int> alert;
+    in-out property <int> show-as;
+    in-out property <bool> private;
+    in-out property <string> url;
+    in property <string> files;
+    in property <string> files-tip;
+    /// Exchange keeps its own attachments. Empty text means a normal event.
+    in property <string> exchange-files;
+    in property <[EventFile]> exchange-rows;
+    in property <bool> exchange-loaded;
+    in property <bool> exchange-loading;
+    in property <bool> exchange-loadable;
+    in property <bool> has-outlook;
+    in-out property <string> description;
+    in property <bool> notes-first;
+    in property <bool> can-overwrite;
+    in-out property <bool> overwrite;
+    in-out property <bool> more;
+
+    in property <bool> invited;
+    in property <Reply> reply;
+    in-out property <string> reply-comment;
+    in-out property <bool> reply-notify: true;
+    in-out property <bool> show-guests;
+    in-out property <string> guests;
+    in property <string> guest-status;
+    in property <[string]> identities;
+    in-out property <int> identity;
+    in property <string> note;
+    in property <bool> can-delete;
+
+    callback save;
+    callback delete;
+    callback open-link(url: string, label: string);
+    callback open-outlook;
+    /// Dates, zone or repeat pattern changed.
+    callback pattern-changed;
+    callback repeat-picked(index: int);
+    callback edit-repeat;
+    callback attach;
+    callback clear-files;
+    callback load-files;
+    callback access-file(index: int, save: bool);
+    callback remove-copy(index: int);
+    callback answer(index: int);
+    callback propose;
+    callback pass-on;
+
+    property <bool> editable: !read-only && !busy;
+    property <bool> has-calls: call-details != "" || links.length > 0;
+
+    title: is-new ? "New Event" : summary == "" ? "Event" : summary;
+    preferred-width: 600px;
+    preferred-height: 660px;
+    min-width: 440px;
+    min-height: 480px;
+
+    public function focus-title() { summary-edit.focus(); }
+    /// Raise it to focus the guest field.
+    in property <int> guest-focus;
+    property <bool> want-guests;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        scroll := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: form.preferred-height;
+            form := VerticalLayout {
+                width: scroll.visible-width;
+                padding: 4px;
+                padding-right: 12px;
+                spacing: 8px;
+                alignment: start;
+                summary-edit := LineEdit {
+                    text <=> root.summary;
+                    font-size: Theme.large;
+                    placeholder-text: "New Event";
+                    accessible-label: "Title";
+                    enabled: root.editable;
+                    accepted => { if (root.editable) { root.save(); } }
+                }
+                LineEdit {
+                    text <=> root.location;
+                    font-size: Theme.font;
+                    placeholder-text: "Add Location";
+                    accessible-label: "Location";
+                    enabled: root.editable;
+                }
+                Line { }
+                for copy[i] in root.copies: VerticalLayout {
+                    spacing: 6px;
+                    Note { text: "Showing the Microsoft 365 meeting. Hidden imported copy: " + copy.title; }
+                    if copy.removable: HorizontalLayout {
+                        alignment: start;
+                        Button { text: "Remove Imported Copy…"; enabled: !root.busy; clicked => { root.remove-copy(i); } }
+                    }
+                }
+                if root.join-link != "": LinkButton { text: "Join meeting"; clicked => { root.open-link(root.join-link, "Join meeting"); } }
+                if root.has-calls: calls := VerticalLayout {
+                    property <bool> open;
+                    Expander { text: "Call details and links"; open <=> calls.open; }
+                    if calls.open: VerticalLayout {
+                        padding-left: 22px;
+                        if root.call-details != "": SelectableNote { text: root.call-details; }
+                        for link in root.links: LinkButton { text: link.label; clicked => { root.open-link(link.url, link.label); } }
+                    }
+                }
+                if root.exchange-files != "": VerticalLayout {
+                    spacing: 4px;
+                    Note { text: "Event attachments · Download on demand"; }
+                    if !root.exchange-loaded: SelectableNote { text: root.exchange-files; }
+                    if root.exchange-loadable && !root.exchange-loaded: HorizontalLayout {
+                        alignment: start;
+                        Button { text: "Load attachments"; enabled: !root.exchange-loading; clicked => { root.load-files(); } }
+                    }
+                    if root.exchange-loaded && root.exchange-rows.length == 0: Note { text: "No attachments"; }
+                    if root.exchange-loaded: VerticalLayout {
+                        spacing: 4px;
+                        for file[i] in root.exchange-rows: HorizontalLayout {
+                            spacing: Theme.gap;
+                            Note {
+                                text: file.name;
+                                horizontal-stretch: 1;
+                                if file.tip != "": Tooltip { text: @markdown("\{file.tip}"); }
+                            }
+                            if file.file && file.save-only: DimLabel {
+                                text: "Save only";
+                                Tooltip { text: @markdown("This file type cannot be opened directly from Thurn."); }
+                            }
+                            if file.file && !file.save-only: Button { text: "Open"; enabled: !file.busy; clicked => { root.access-file(i, false); } }
+                            if file.file: Button { text: "Save As…"; enabled: !file.busy; clicked => { root.access-file(i, true); } }
+                        }
+                    }
+                    if root.has-outlook: LinkButton { text: "View attachments in Outlook"; clicked => { root.open-outlook(); } }
+                }
+                GridLayout {
+                    spacing-horizontal: 12px;
+                    spacing-vertical: 8px;
+                    Row {
+                        Caption { text: "all-day"; }
+                        HorizontalLayout {
+                            alignment: start;
+                            CheckBox {
+                                accessible-label: "all-day";
+                                enabled: root.editable;
+                                checked <=> root.all-day;
+                                toggled => { root.pattern-changed(); }
+                            }
+                        }
+                    }
+                    Row {
+                        Caption { text: "starts"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            DateField { label: "Start date"; enabled: root.editable; date <=> root.start-date; edited => { root.pattern-changed(); } }
+                            TimeField { label: "Start time"; enabled: root.editable && !root.all-day; text <=> root.start-time; edited => { root.pattern-changed(); } }
+                        }
+                    }
+                    Row {
+                        Caption { text: "ends"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            DateField { label: "End date"; enabled: root.editable; date <=> root.end-date; }
+                            TimeField { label: "End time"; enabled: root.editable && !root.all-day; text <=> root.end-time; }
+                        }
+                    }
+                    Row {
+                        Caption { text: "calendar"; }
+                        Choice {
+                            label: "calendar";
+                            tip: "Move the event to another calendar, including all occurrences";
+                            enabled: root.editable;
+                            model: root.calendars;
+                            current-index <=> root.calendar;
+                        }
+                    }
+                    Row {
+                        Caption { text: "time zone"; }
+                        ZoneField {
+                            label: "time zone";
+                            tip: "Time zone for this event";
+                            enabled: root.editable && !root.all-day;
+                            zone <=> root.zone;
+                            edited => { root.pattern-changed(); }
+                        }
+                    }
+                    Row {
+                        Caption { text: "repeat"; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Choice {
+                                label: "repeat";
+                                enabled: root.editable;
+                                model: ["None", "Every Day", "Every Week", "Every Month", "Every Year", "Custom…"];
+                                current-index <=> root.repeat;
+                                selected => { root.repeat-picked(self.current-index); }
+                            }
+                            if root.repeat == 5: Button {
+                                text: "Edit…";
+                                enabled: root.editable;
+                                clicked => { root.edit-repeat(); }
+                                Tooltip { text: @markdown("Edit custom repeat"); }
+                            }
+                        }
+                    }
+                }
+                if root.repeat-note != "": DimNote {
+                    text: root.repeat-note;
+                    font-size: Theme.small;
+                    if root.repeat-note != "Uses the existing series dates.": Tooltip {
+                        text: @markdown("Regular dates only. Individual changes and skipped dates appear in the calendar.");
+                    }
+                }
+                if !root.invited && !root.show-guests && !root.read-only: HorizontalLayout {
+                    alignment: start;
+                    Button {
+                        text: "Add Guests";
+                        enabled: root.editable;
+                        clicked => { root.want-guests = true; root.show-guests = true; }
+                    }
+                }
+                if root.invited: ReplySection {
+                    reply: root.reply;
+                    comment <=> root.reply-comment;
+                    notify <=> root.reply-notify;
+                    answer(i) => { root.answer(i); }
+                    propose => { root.propose(); }
+                    pass-on => { root.pass-on(); }
+                }
+                if !root.invited && root.show-guests: VerticalLayout {
+                    spacing: 6px;
+                    AddressField {
+                        text <=> root.guests;
+                        label: "Guests";
+                        placeholder: "Add Invitees (addresses, comma separated)";
+                        enabled: root.editable && root.identities.length > 0;
+                        property <int> asked: root.guest-focus;
+                        changed asked => { self.grab(); }
+                        init => { if (root.want-guests) { root.want-guests = false; self.grab(); } }
+                    }
+                    if root.guest-status != "": DimNote { text: root.guest-status; font-size: Theme.small; }
+                    if root.identities.length == 0: Note { text: "Add a sending identity in Settings to invite guests."; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Caption { text: "from"; }
+                        Choice {
+                            label: "from";
+                            tip: "Invitations and updates are sent from this address";
+                            enabled: root.editable && root.identities.length > 0;
+                            model: root.identities;
+                            current-index <=> root.identity;
+                        }
+                    }
+                }
+                Expander { text: "More Options"; open <=> root.more; }
+                if root.more: VerticalLayout {
+                    spacing: 8px;
+                    GridLayout {
+                        spacing-horizontal: 12px;
+                        spacing-vertical: 8px;
+                        Row {
+                            Caption { text: "alert"; }
+                            Choice { label: "alert"; enabled: root.editable; model: root.alerts; current-index <=> root.alert; }
+                        }
+                        Row {
+                            Caption { text: "show as"; }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Choice { label: "show as"; enabled: root.editable; model: ["Busy", "Free"]; current-index <=> root.show-as; }
+                                CheckBox { text: "Private"; enabled: root.editable; checked <=> root.private; }
+                            }
+                        }
+                        Row {
+                            Caption { text: "URL"; }
+                            LineEdit {
+                                font-size: Theme.font;
+                                placeholder-text: "Add URL";
+                                accessible-label: "URL";
+                                enabled: root.editable;
+                                text <=> root.url;
+                                Tooltip { text: @markdown("Event URL"); }
+                            }
+                        }
+                        if root.exchange-files == "": Row {
+                            Caption { text: "files"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                DimLabel {
+                                    text: root.files;
+                                    horizontal-stretch: 1;
+                                    min-width: 40px;
+                                    accessible-role: AccessibleRole.text;
+                                    Tooltip { text: @markdown("\{root.files-tip}"); }
+                                }
+                                Button { text: "Attach…"; enabled: root.editable; clicked => { root.attach(); } }
+                                ToolButton { icon: Icons.edit-clear; tip: "Remove all attachments"; enabled: root.editable; clicked => { root.clear-files(); } }
+                            }
+                        }
+                        if !root.notes-first: Row {
+                            TopCaption { text: "notes"; }
+                            NotesEdit { text <=> root.description; read-only: !root.editable; }
+                        }
+                    }
+                    if root.can-overwrite: CheckBox {
+                        text: "Overwrite the server version even if it has changed";
+                        enabled: root.editable;
+                        checked <=> root.overwrite;
+                    }
+                }
+                if root.notes-first: NotesEdit { text <=> root.description; read-only: !root.editable; }
+                if root.note != "": DimNote { text: root.note; font-size: Theme.small; }
+            }
+        }
+        if root.status != "": Note { text: root.status; }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            if root.can-delete: Button {
+                text: root.invited ? "Remove from Calendar…" : "Delete";
+                enabled: !root.busy;
+                clicked => { root.delete(); }
+            }
+            Button {
+                text: root.read-only ? "Close" : "Cancel";
+                enabled: !root.busy;
+                clicked => { Frame.close(); }
+                Tooltip { text: @markdown("Close without saving (Escape)"); }
+            }
+            Rectangle { }
+            if !root.read-only: Button { text: root.is-new ? "Add" : "Save"; primary: true; enabled: !root.busy; clicked => { root.save(); } }
+        }
+    }
+    AddressList { }
+}

@@ -1,16 +1,14 @@
 """Test a Linux desktop build with a private D-Bus and a loopback Graph server.
 
-Run with python3 -I scripts/e2e_background.py [--release] [--gtk-tests | --gtk-smoke] [--profile SECONDS].
+Run with xvfb-run -a python3 -I scripts/e2e_background.py [--release] [--profile SECONDS].
 Builds both programs.
 Only the disposable Thurn process sees the simulated desktop and power events.
 """
 import argparse
-import json
+import ctypes
 import mmap
-import os
 from pathlib import Path
 import signal
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -29,7 +27,6 @@ from e2e_lib import profile_env, scaled, serve
 from e2e_graph_mail import Mailbox, message
 from profile_thurn import sample, TICKS
 import fixture
-from fixture import ROOT
 
 # No activation of desktop portals, real keyrings or system daemons.
 BUS = """<busconfig>
@@ -87,13 +84,78 @@ class Notifications(dbus.service.Object):
         return ["actions", "body"]
 
 
+class Windows:
+    """Close windows like a title bar. Needs X11, no window manager."""
+    def __init__(self):
+        self.x = ctypes.CDLL("libX11.so.6")
+        ulong, pointer = ctypes.c_ulong, ctypes.c_void_p
+        for name, result, args in (
+                ("XOpenDisplay", pointer, [ctypes.c_char_p]), ("XDefaultRootWindow", ulong, [pointer]),
+                ("XInternAtom", ulong, [pointer, ctypes.c_char_p, ctypes.c_int]),
+                ("XQueryTree", ctypes.c_int, [pointer, ulong] + [pointer] * 4),
+                ("XGetWMProtocols", ctypes.c_int, [pointer, ulong, pointer, pointer]),
+                ("XGetWindowAttributes", ctypes.c_int, [pointer, ulong, pointer]),
+                ("XSendEvent", ctypes.c_int, [pointer, ulong, ctypes.c_int, ctypes.c_long, pointer]),
+                ("XFree", ctypes.c_int, [pointer]), ("XSync", ctypes.c_int, [pointer, ctypes.c_int])):
+            f = getattr(self.x, name)
+            f.restype, f.argtypes = result, args
+        # A window can close between two requests. The default handler would end this script.
+        self.ignore = ctypes.CFUNCTYPE(ctypes.c_int, pointer, pointer)(lambda *_: 0)
+        self.x.XSetErrorHandler(self.ignore)
+        self.display = self.x.XOpenDisplay(None)
+        assert self.display, "run with xvfb-run"
+        self.protocols, self.delete = (self.x.XInternAtom(self.display, n, 0) for n in (b"WM_PROTOCOLS", b"WM_DELETE_WINDOW"))
+
+    def shown(self):
+        root, parent = ctypes.c_ulong(), ctypes.c_ulong()
+        items, count = ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+        ref = ctypes.byref
+        self.x.XQueryTree(self.display, self.x.XDefaultRootWindow(self.display), ref(root), ref(parent), ref(items), ref(count))
+        windows = items[:count.value]
+        if items:
+            self.x.XFree(items)
+        for window in windows:
+            atoms, n = ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_int()
+            if self.x.XGetWMProtocols(self.display, window, ref(atoms), ref(n)):
+                closes = self.delete in atoms[:n.value]
+                self.x.XFree(atoms)
+                attributes = Attributes()
+                if closes and self.x.XGetWindowAttributes(self.display, window, ref(attributes)) and attributes.map_state == 2:
+                    yield window
+
+    def close(self):
+        window = next(self.shown())
+        event = ClientMessage(33, 0, 1, self.display, window, self.protocols, 32, (ctypes.c_long * 5)(self.delete, 0))
+        buffer = ctypes.create_string_buffer(bytes(event), 24 * ctypes.sizeof(ctypes.c_long))
+        self.x.XSendEvent(self.display, window, 0, 0, buffer)
+        self.x.XSync(self.display, 0)
+
+
+class Attributes(ctypes.Structure):
+    _fields_ = ([(n, ctypes.c_int) for n in ("x", "y", "width", "height", "border", "depth")]
+                + [("visual", ctypes.c_void_p), ("root", ctypes.c_ulong)]
+                + [(n, ctypes.c_int) for n in ("kind", "bit_gravity", "win_gravity", "backing_store")]
+                + [("planes", ctypes.c_ulong), ("pixel", ctypes.c_ulong), ("save_under", ctypes.c_int),
+                   ("colormap", ctypes.c_ulong), ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+                   ("rest", ctypes.c_long * 8)])
+
+
+class ClientMessage(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("data", ctypes.c_long * 5)]
+
+
 class Watcher(dbus.service.Object):
     owner = None
 
     @dbus.service.method(WATCHER, in_signature="s", out_signature="", sender_keyword="sender")
     def RegisterStatusNotifierItem(self, path, sender=None):
-        assert path == "/StatusNotifierItem"
         self.owner = sender
+
+    @dbus.service.method(PROPS, in_signature="ss", out_signature="v")
+    def Get(self, interface, name):
+        return {"IsStatusNotifierHostRegistered": True, "ProtocolVersion": 0}[name]
 
 
 class Inbox(Mailbox):
@@ -152,17 +214,16 @@ def run(args, home, server, address, cli):
     power = Power(bus, "/org/freedesktop/login1")
     watcher = Watcher(bus, "/StatusNotifierWatcher")
     notifications = Notifications(bus)
-    gui = cli.with_name("thurn")
-    env = fixture.environment(home, server.server_port, GTK_A11Y="none",
+    gui = cli.with_name("thurn-slint")
+    screen = Windows()
+    env = fixture.environment(home, server.server_port,
                XDG_CONFIG_HOME=str(home/"config"), XDG_DATA_HOME=str(home/"share"),
-               DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
-               GIO_USE_NETWORK_MONITOR="networkmanager", GIO_USE_NOTIFICATION_BACKEND="fdo")
+               DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address)
+    env.pop("WAYLAND_DISPLAY", None)
 
-    # A normal build must refuse the development driver before GTK starts.
+    # Only test builds may write screenshots.
     with gui.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as image:
         assert image.find(b"THURN_SHOT") == -1
-    refused = subprocess.run([gui, "--screenshot", os.devnull], env=env, capture_output=True, timeout=scaled(30))
-    assert refused.returncode != 0 and b"built without the dev-shots feature" in refused.stderr
 
     def command(*argv):
         subprocess.run(argv, env=env, check=True, timeout=10, stdin=subprocess.DEVNULL)
@@ -244,9 +305,9 @@ END:VCALENDAR
     try:
         wait(lambda: watcher.owner and network.queried and any(
             p.endswith("/messages/delta") or p.startswith("cursor/") for p in server.reads), "startup")
-        menu = dbus.Interface(bus.get_object(watcher.owner, "/Menu"), "com.canonical.dbusmenu")
         icon = bus.get_object(watcher.owner, "/StatusNotifierItem")
-        actions = dbus.Interface(bus.get_object("dev.thurn.Mail", "/dev/thurn/Mail"), "org.gtk.Actions")
+        path = dbus.Interface(icon, PROPS).Get("org.kde.StatusNotifierItem", "Menu")
+        menu = dbus.Interface(bus.get_object(watcher.owner, path), "com.canonical.dbusmenu")
 
         def layout():
             return {str(props["label"]): (i, [str(child[1]["label"]) for child in children])
@@ -260,11 +321,10 @@ END:VCALENDAR
 
         def close():
             before = windows()
-            actions.Activate("close-window", [], {})
+            screen.close()
             wait(lambda: len(windows()) == len(before) - 1, f"close window from {before}")
 
         assert not windows()
-        assert dbus.Interface(icon, PROPS).Get("org.kde.StatusNotifierItem", "Menu") == "/Menu"
         # Plasma can replace the watcher while the mail process stays alive.
         watcher.owner = None
         names.pop()
@@ -374,11 +434,10 @@ END:VCALENDAR
         bus.close()
 
 
-def gtk_env(home, address):
-    env = profile_env(home, GTK_A11Y="none", DBUS_SESSION_BUS_ADDRESS=address,
-                      DBUS_SYSTEM_BUS_ADDRESS=address, XDG_CONFIG_HOME=f"{home}/cfg",
-                      XDG_DATA_HOME=f"{home}/share", XDG_CACHE_HOME=f"{home}/cache")
-    return env
+def render_env(home, address):
+    return profile_env(home, DBUS_SESSION_BUS_ADDRESS=address,
+                       DBUS_SYSTEM_BUS_ADDRESS=address, XDG_CONFIG_HOME=f"{home}/cfg",
+                       XDG_DATA_HOME=f"{home}/share", XDG_CACHE_HOME=f"{home}/cache")
 
 
 def check_render(root, address, cli):
@@ -387,14 +446,14 @@ def check_render(root, address, cli):
         body = "<p>HTML body</p>" if kind == "html" else "Text body"
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             home = Path(tmp)
-            env = gtk_env(tmp, address)
+            env = render_env(tmp, address)
 
             if case == "failed-html":
                 # Exceed the sanitizer's depth limit in the actual worker.
                 body = "<div>" * 200 + body
 
             def check(error=None):
-                r = subprocess.run([cli.with_name("thurn"), "--check-render"], env=env,
+                r = subprocess.run([cli.with_name("thurn-slint"), "--check-render"], env=env,
                                    timeout=40, capture_output=True, text=True)
                 assert r.returncode == int(error is not None), (case, r.returncode, r.stderr)
                 if error:
@@ -426,200 +485,9 @@ def check_render(root, address, cli):
     print("Render checks passed for text, HTML, failed load, blocked startup, empty and reused profiles")
 
 
-def gtk_tests(home, address, profile, cli, *, smoke):
-    """Run each display test in its own process, including reader teardown."""
-    build = subprocess.run(["cargo", "test", "--locked", "--workspace", "--features", "thurn-app/test-support", "--bin", "thurn", "--no-run", "--profile", profile,
-                            "--message-format=json-render-diagnostics"], cwd=ROOT,
-                           check=True, stdout=subprocess.PIPE, text=True)
-    binary, = (msg["executable"] for msg in map(json.loads, build.stdout.splitlines())
-               if msg.get("executable") and msg["target"]["name"] == "thurn"
-               and msg["profile"]["test"])
-    tests = [
-        "reader::tests::rapid_preview_changes_keep_latest_body_and_scan_gate",
-        "reader::tests::signed_attachment_drag_after_scan",
-        "message_ops::print_exports_portrait_pages",
-        "message_ops::cancel_print_dialog_during_async_work",
-        "background::tests::background_windows_and_settings",
-        "live::tests::saving_search_during_apply_starts_engine_once",
-        "live::tests::saved_search_round_trip",
-        "live::tests::reload_config_retries_after_replacement",
-        "live::tests::junk_after_selection_change_keeps_undo",
-        "live::tests::training_failure_is_reported",
-        "live::tests::not_spam_result_ignores_next_message",
-        "settings::maildir::live_account_settings",
-        "settings::storage::storage_sidebar_and_sending_rule",
-        "menus::doctor::storage_diagnosis_and_retry",
-        "menus::accounts::restore_with_running_sync",
-        "compose::storage::damaged_storage_settings_allow_explicit_normal_attachment",
-        "compose::storage::switching_senders_does_not_redirect_shared_files",
-        "compose::share_blocks::inline_file_sharing",
-        "compose::share_large_attachments_and_undo_without_storage_access",
-        "settings::rules_with_and_without_message_selection",
-        "settings::rules::manual_rule_scope",
-        "settings::registration::oauth_registration_override",
-        "settings::google::google_sign_in_form",
-        "list::tests::read_updates_preserve_scroll_selection_and_thread_scope",
-        "live::tests::closing_eml_windows_releases_buffers",
-        "live::tests::reader_shows_the_stored_account",
-        "preview::layout_tests::switching_senders_keeps_the_preview_within_the_mail_pane",
-        "preview::layout_tests::sender_notices_distinguish_missing_results_and_failures",
-        "preview::layout_tests::links_popup_is_lazy_and_scoped_to_the_current_message",
-        "preview::layout_tests::preview_reuses_labels_and_invalidates_previous_actions",
-        "live::tests::source_is_bounded_and_follows_selection",
-        "live::tests::large_drag_does_not_export_until_requested",
-        "calact::refresh_after_interruption",
-        "settings::sign_in_cancel_discards_result",
-        "settings::loopback_sign_in_error_and_no_answer",
-        "context_menus_enable_expected_actions",
-        "registered_actions_match_the_menu_contract",
-        "settings::notification_privacy_settings",
-        "vip::vip_mailbox_and_sender_menu",
-        "tools::diagnostics::activity_and_diagnostics",
-        "adaptive::responsive_window_matrix",
-        "ui::keyboard_mail_navigation",
-        "tools::tests::review_signing_identity_before_saving",
-        "layout::mail_layouts_keep_selection_and_search",
-        "layout::account_colors_follow_messages",
-        "layout::reset_columns_keeps_mail_context",
-        "rows::search_feedback_tracks_the_active_mailbox",
-        "searches::hints::search_helpers_keep_scope_and_query",
-        "searches::tree::searches_tree_round_trip",
-        "unified::unified_folders_share_account_choices",
-        "sidebar::sidebar_keeps_mail_layout_and_selection",
-        "menus::every_menu_action_is_registered",
-        "calendar::new_subscription_updates_cfg",
-        "calendar::subscription_edit_keeps_preview",
-        "addressbook::search_refresh_keeps_selection_state",
-        "addressbook::contact_details_destinations_and_lists",
-        "addressbook::contact_import_review_and_collected",
-        "addressbook::save_keeps_filtered_contact_and_scroll",
-        "live::tests::quit_confirms_each_unsaved_draft",
-        "settings::leave::unsaved_settings",
-        "settings::sync::tests::sync_controls_preserve_defaults_and_custom_values",
-        "settings::first_account_clamav_probe",
-        "settings::setup::responsive_windows",
-        "settings::setup::welcome_account_setup",
-        "calendar::timeline::short_event_labels",
-        "calendar::unsaved_event",
-        "calendar::calendar_workflow",
-        "tasks::tests::task_window_workflow",
-        "tasks::tests::refresh_preserves_anchor_focus_and_multiselection",
-        "tasks::tests::hierarchy_repairs_and_drop_targets",
-        "tasks::tests::task_organizing_and_quick_entry",
-        "tasks::tests::planning_and_review",
-        "tasks::tests::three_workspaces_and_filing",
-        "tasks::tests::project_commands_and_scoped_tags",
-        "tasks::tests::file_ten_tasks_without_leaving_inbox",
-        "tasks::tests::review_and_today_keep_the_current_position",
-        "tasks::tests::today_offline_completion_and_rejection",
-        "tasks::dragging::branch_drop_feedback_and_undo",
-        "tasks::tests::capture_mail_then_enter_and_paste_in_place",
-        "tasks::tests::quick_fields_and_blocker_navigation",
-        "tasks::views::personal_order_rules_and_repeats",
-        "calendar::calendar_import_review",
-        "compose::undo_staggered_sends",
-        "compose::recovery::interrupted_editor",
-        "compose::recovery::abandoned_checkpoint",
-        "dialogs::dialog_keyboard",
-        "vault::tests::prompt_retries_and_unlocks",
-        "menus::transfer::folder_and_transfer_scope",
-        "menus::lazy::menus_materialize_on_open_and_release_on_close",
-        "spell::tests::closing_editors_releases_views_buffers_and_dictionary",
-        "list::input::tests::shared_pointer_targets_follow_recycling_and_release_cells",
-        "list::cells::glyph::tests::native_buttons_keep_accessibility_and_thread_actions",
-        "list::tests::conversation_selection_scope",
-        "list::tests::paged_conversation_scope",
-        "calendar::stale_edit_stays_open_until_saved",
-        "calendar::editor_and_closed_jobs_release_widgets",
-        "local_pim_test::local_collection_dialogs_without_mail",
-        "compose::unlock_queues_one_validated_draft",
-        "compose::compose_controls_preserve_edits",
-        "compose::trim_follows_editor_release_not_close_attempt",
-        "preview::layout_tests::removing_attachment_tiles_releases_menu_callbacks",
-        "compose::quote::quoted_formats",
-        "compose::quote::quoted_inline_images",
-        "compose::quote::quoted_thread",
-        "addressbook::contact_edits_survive_navigation_refresh_and_failed_save",
-        "live::tests::delivery_preserves_mailbox_and_notification_opens_destination",
-    ]
-    if sys.platform == "linux":
-        tests.append("preview::layout_tests::attachment_tiles_only_offer_safe_actions")
-    shared = (ROOT / "scripts/gtk-smoke.txt").read_text().splitlines()
-    assert shared and all(shared), "missing GTK smoke tests"
-    tests = shared if smoke else shared + tests
-    assert len(tests) == len(set(tests)), "duplicate GTK test in the selected suite"
-    # A renamed test would otherwise silently succeed with zero matches.
-    available = subprocess.check_output([binary, "--list", "--ignored"], env=gtk_env(home, address), text=True).splitlines()
-    for case in tests:
-        assert f"{case}: test" in available, case
-        with tempfile.TemporaryDirectory(dir=home) as profile:
-            env = gtk_env(profile, address)
-            if case == "list::cells::glyph::tests::native_buttons_keep_accessibility_and_thread_actions":
-                # Keep accessible properties and states without a desktop AT-SPI bus.
-                env["GTK_A11Y"] = "test"
-            if env.get("GDK_BACKEND") == "wayland":
-                # These tests synthesize clicks and replace entries before a
-                # Wayland input method can finish its asynchronous focus cycle.
-                # Use GTK's local input context only for the synthetic tests.
-                env.setdefault("GTK_IM_MODULE", "gtk-im-context-simple")
-            if case.endswith("welcome_account_setup") and sys.platform == "linux":
-                opener = Path(home) / "xdg-open"
-                opener.write_text("""#!/usr/bin/python3 -I
-from http.client import HTTPConnection
-import sys
-from urllib.parse import parse_qs, urlencode, urlsplit
-params = parse_qs(urlsplit(sys.argv[1]).query)
-assert params["client_id"] == ["fixture"]
-target = urlsplit(params["redirect_uri"][0])
-assert target.hostname == "localhost" and target.port
-conn = HTTPConnection("127.0.0.1", target.port, timeout=3)
-query = urlencode(dict(error="access_denied", state=params["state"][0]))
-conn.request("GET", "/?" + query, headers={"Host": target.netloc})
-conn.getresponse().read()
-""")
-                opener.chmod(0o700)
-                env.update(PATH=str(opener.parent) + os.pathsep + env["PATH"], THURN_TEST_DENY_OAUTH="1")
-            if case == "adaptive::responsive_window_matrix":
-                keys = Path(home) / "layout-gnupg"
-                keys.mkdir(mode=0o700)
-                env["GNUPGHOME"] = str(keys)
-            if case.startswith(("live::tests::junk_", "live::tests::training_", "live::tests::not_spam_")):
-                env["PATH"] = profile + os.pathsep + env["PATH"]
-            if case.endswith("editor_and_closed_jobs_release_widgets"):
-                env["THURN_CLAMD_CONFIG"] = str(Path(profile) / "data" / "silent-clamd.conf")
-            # These two cases inspect the GTK text buffer when the helper is unavailable.
-            if case.endswith(("rapid_preview_changes_keep_latest_body_and_scan_gate", "subscription_edit_keeps_preview")):
-                env.pop("THURN_TEST_BLITZ_BIN", None)
-            else:
-                env["THURN_TEST_BLITZ_BIN"] = str(cli.with_name("thurn"))
-            command = [binary, "--ignored", "--exact", case]
-            if case.endswith("prompt_retries_and_unlocks"):
-                # Create the vault first, then restart in the same profile to unlock it.
-                subprocess.run(command, env=env, check=True, timeout=90)
-                subprocess.run(command, env=env, check=True, timeout=90)
-                continue
-            if case.endswith("signed_attachment_drag_after_scan"):
-                # A probe would stall for the handshake timeout. Catch even a fast or asynchronous probe.
-                with socket.create_server(("127.0.0.1", 0)) as clamd:
-                    config = Path(home) / "silent-clamd.conf"
-                    config.write_text(f"TCPAddr 127.0.0.1\nTCPSocket {clamd.getsockname()[1]}\n")
-                    env["THURN_CLAMD_CONFIG"] = str(config)
-                    subprocess.run(command, env=env, check=True, timeout=45)
-                    clamd.setblocking(False)
-                    try:
-                        clamd.accept()[0].close()
-                    except BlockingIOError:
-                        continue
-                    raise AssertionError("drag probed clamd")
-            subprocess.run(command, env=env, check=True, timeout=45)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release", action="store_true", help="use release binaries for the desktop scenario")
-    suite = parser.add_mutually_exclusive_group()
-    suite.add_argument("--gtk-smoke", action="store_true", help="also run the cross-platform GTK smoke tests")
-    suite.add_argument("--gtk-tests", action="store_true", help="also build and run isolated GTK regression tests")
     parser.add_argument("--profile", type=int, default=0, metavar="SECONDS", help="sample CPU and memory per phase")
     args = parser.parse_args()
     if args.profile < 0 or not __debug__:
@@ -637,10 +505,7 @@ def main():
                 address = daemon.stdout.readline().strip()
                 assert address.startswith("unix:")
                 run(args, home, server, address, cli)
-                if args.gtk_tests:
-                    check_render(home, address, cli)
-                if args.gtk_tests or args.gtk_smoke:
-                    gtk_tests(home, address, profile, cli, smoke=args.gtk_smoke)
+                check_render(home, address, cli)
             finally:
                 daemon.terminate()
 

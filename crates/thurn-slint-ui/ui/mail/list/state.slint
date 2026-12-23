@@ -1,0 +1,107 @@
+import { Theme } from "../../common/widgets.slint";
+
+export enum SentMark { none, reply, forward }
+export enum SenderTone { plain, new, warn, bad }
+
+export struct MessageRow {
+    /// False while its page is read.
+    loaded: bool,
+    selected: bool,
+    /// Keyboard row.
+    current: bool,
+    depth: int,
+    count: int,
+    open: bool,
+    unread: bool,
+    flagged: bool,
+    flag-color: color,
+    flag-tip: string,
+    sent: SentMark,
+    sent-tip: string,
+    subject: string,
+    tag-colors: [color],
+    tags: string,
+    sender: string,
+    tone: SenderTone,
+    vip: bool,
+    recipients: string,
+    date: string,
+    full-date: string,
+    size: string,
+    account: string,
+    account-color: color,
+    mailbox: string,
+    attachment: bool,
+    /// 1 high, -1 low.
+    priority: int,
+    excerpt: string,
+}
+
+/// Where a column is. Width 0 hides it.
+export struct Place { x: length, width: length }
+export struct Places {
+    account-color: Place, flag: Place, status: Place, subject: Place, from: Place, to: Place, date: Place,
+    size: Place, tags: Place, account: Place, mailbox: Place, attach: Place, priority: Place,
+}
+
+/// `sorted` is 1 for ascending, -1 for descending. `label` names it in menus and tooltips.
+export struct Column { key: string, title: string, label: string, narrow: bool, sorted: int, place: Place }
+
+/// "" in `title` means there are rows.
+export struct Feedback { title: string, detail: string, clear: bool, retry: bool }
+
+export enum ScanMenu { none, scan, cancel }
+/// `known` is false while the page of the row is read.
+export struct RowMenu { known: bool, read: string, unread: string, vip: string, scan: ScanMenu, tags: [string] }
+export struct SentCopy { text: string, tip: string }
+
+export global Messages {
+    in property <[MessageRow]> rows;
+    in property <[Column]> columns;
+    in property <Places> at;
+    in property <length> columns-width;
+    in property <bool> multiline;
+    in property <int> preview-lines;
+    in property <Feedback> feedback;
+    in property <RowMenu> menu;
+    in property <[SentCopy]> copies;
+    in property <string> copies-note;
+    /// Raised by Rust to focus the list.
+    in property <int> grab;
+    in-out property <bool> focused;
+
+    out property <length> line: ceil(Theme.font * 1.3 / 1px) * 1px;
+    out property <length> row-height: multiline ? line * (2 + preview-lines) + 13px : line + 5px;
+    // The list widget owns these. Rust moves the scroll position.
+    in-out property <length> scroll-y;
+    in-out property <length> scroll-x;
+    in-out property <length> width;
+    in-out property <length> height;
+    /// Widest automatic date in the interface font.
+    in-out property <length> date-width: 130px;
+
+    callback resized;
+    callback scrolled;
+    callback press(row: int, extend: bool, toggle: bool);
+    /// Click without a drag.
+    callback release(row: int);
+    callback activate(row: int);
+    /// Selects the row at `row`, or keeps the selection for -1. False without a selection.
+    callback open-menu(row: int) -> bool;
+    callback key(event: KeyEvent) -> bool;
+    callback wheel(delta: length) -> bool;
+    callback flag(row: int);
+    callback toggle-thread(row: int);
+    callback find-copies(row: int) -> bool;
+    callback open-copy(index: int);
+    /// Without ids until `held`, as the drag area wants some data before the press.
+    pure callback drag-data(row: int, held: bool) -> data-transfer;
+    /// vip, task or rule, for the row under the menu.
+    callback menu-action(name: string);
+
+    callback sort-by(key: string);
+    callback move-column(key: string, x: length);
+    callback resize-column(key: string, width: length);
+    callback clear-filters;
+    callback retry;
+}

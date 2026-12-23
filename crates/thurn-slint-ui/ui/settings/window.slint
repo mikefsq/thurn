@@ -1,0 +1,141 @@
+import { Button, ListView } from "std-widgets.slint";
+import { ListKeys, PickRow, TipButton } from "widgets.slint";
+import { DimLabel, Icon, Icons, Label, Theme, Title } from "../common/widgets.slint";
+
+export enum RowIcon { none, dot, contacts, calendar }
+
+export struct AccountRow {
+    key: string,
+    title: string,
+    detail: string,
+    /// Heading above the first row of a group.
+    group: string,
+    icon: RowIcon,
+    color: color,
+}
+
+component AccountLine inherits VerticalLayout {
+    in property <AccountRow> data;
+    in property <bool> selected;
+    callback clicked;
+    property <brush> ink: selected ? Theme.on-selected : Theme.foreground;
+    if data.group != "": VerticalLayout {
+        padding: 6px;
+        padding-top: 14px;
+        Title { text: root.data.group; accessible-role: AccessibleRole.text; }
+    }
+    PickRow {
+        selected: root.selected;
+        name: root.data.title + " — " + root.data.detail;
+        tip: self.name;
+        clicked => { root.clicked(); }
+        HorizontalLayout {
+            padding: 6px;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 8px;
+            if root.data.icon != RowIcon.none: VerticalLayout {
+                alignment: center;
+                if root.data.icon == RowIcon.dot: Rectangle {
+                    width: Theme.font * 0.7;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: root.data.color;
+                }
+                if root.data.icon != RowIcon.dot: Icon {
+                    source: root.data.icon == RowIcon.contacts ? Icons.x-office-address-book : Icons.x-office-calendar;
+                    tint: root.ink;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Label { text: root.data.title; color: root.ink; font-weight: 600; min-width: 0px; }
+                DimLabel { text: root.data.detail; color: root.selected ? Theme.on-selected : Theme.dim; font-size: Theme.small; min-width: 0px; }
+            }
+        }
+    }
+}
+
+export component Sidebar inherits VerticalLayout {
+    in property <[AccountRow]> accounts;
+    in property <string> account;
+    /// Index of the selected row.
+    in property <int> at;
+    callback select(key: string);
+    callback add;
+    callback remove;
+    padding: 8px;
+    padding-right: 4px;
+    spacing: 6px;
+    scope := ListKeys {
+        vertical-stretch: 1;
+        at: root.at;
+        count: root.accounts.length;
+        select(i) => { root.select(root.accounts[i].key); }
+        ListView {
+            for row[i] in root.accounts: AccountLine {
+                data: row;
+                selected: row.key == root.account;
+                clicked => { scope.focus(); root.select(row.key); }
+            }
+        }
+    }
+    Button { text: "Add Account…"; clicked => { root.add(); } }
+    if root.account != "": Button { text: "Remove…"; clicked => { root.remove(); } }
+}
+
+export component SettingsHeading inherits Title {
+    font-size: Theme.font * 1.15;
+    vertical-stretch: 0;
+    height: Theme.font * 2.6;
+    accessible-role: AccessibleRole.text;
+    Tooltip { text: @markdown("\{root.text}"); }
+}
+
+export component SettingsFooter inherits HorizontalLayout {
+    in property <string> status;
+    in property <bool> status-error;
+    in property <bool> retry-visible;
+    in property <bool> removal-pending;
+    in property <bool> test-visible;
+    in property <bool> save-visible;
+    callback save;
+    callback revert;
+    callback test;
+    callback retry;
+    padding: 8px;
+    spacing: 6px;
+    vertical-stretch: 0;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Label {
+            text: root.status;
+            color: root.status-error ? Theme.error : Theme.foreground;
+            wrap: word-wrap;
+            overflow: clip;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+    if root.retry-visible: VerticalLayout {
+        alignment: center;
+        TipButton {
+            text: root.removal-pending ? "Finish Removal" : "Retry Sync";
+            tip: root.removal-pending ? "Finish removing the account before resuming sync"
+                : "Try starting mail sync with the saved settings again";
+            clicked => { root.retry(); }
+        }
+    }
+    if root.test-visible: VerticalLayout {
+        alignment: center;
+        Button { text: "Test Connection"; enabled: !root.removal-pending; clicked => { root.test(); } }
+    }
+    VerticalLayout {
+        alignment: center;
+        Button { text: "Revert"; enabled: !root.removal-pending; clicked => { root.revert(); } }
+    }
+    if root.save-visible: VerticalLayout {
+        alignment: center;
+        Button { text: "Save"; primary: true; enabled: !root.removal-pending; clicked => { root.save(); } }
+    }
+}

@@ -1,0 +1,96 @@
+import { Button, CheckBox, ComboBox, SpinBox } from "std-widgets.slint";
+import { DimLabel, Label, Theme } from "../common/widgets.slint";
+
+export component TipButton inherits Button {
+    in property <string> tip;
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// CheckBox that always shows `value`. Rust owns it.
+export component Check inherits CheckBox {
+    in property <bool> value;
+    in property <string> tip;
+    callback flipped(on: bool);
+    init => { self.checked = root.value; }
+    changed value => { self.checked = root.value; }
+    changed checked => { if (self.checked != root.value) { self.checked = root.value; } }
+    toggled => { root.flipped(self.checked); }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+/// ComboBox that always shows `index`. -1 shows no choice.
+export component Choice inherits VerticalLayout {
+    in property <[string]> model;
+    in property <int> index;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <string> tip;
+    callback picked(index: int);
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    property <int> shown: model.length == 0 ? 0 : index;
+    function sync() { if (box.current-index != root.shown) { box.current-index = root.shown; } }
+    init => { root.sync(); }
+    changed shown => { root.sync(); }
+    box := ComboBox {
+        model: root.model.length == 0 ? ["(None)"] : root.model;
+        enabled: root.enabled;
+        min-width: 60px;
+        accessible-label: root.label;
+        // The widget moves -1 to 0 after each model change.
+        changed current-index => { root.sync(); }
+        selected => { if (root.model.length > 0) { root.picked(self.current-index); } }
+        if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+    }
+}
+
+/// Caption above a control.
+export component Labelled inherits VerticalLayout {
+    in property <string> caption;
+    spacing: 3px;
+    alignment: start;
+    Label { text: root.caption; font-size: Theme.small; }
+    @children
+}
+
+/// Caption left of a control.
+export component Beside inherits HorizontalLayout {
+    in property <string> caption;
+    spacing: Theme.gap;
+    vertical-stretch: 0;
+    Label { text: root.caption; width: Theme.font * 7; }
+    @children
+}
+
+export component Note inherits DimLabel {
+    wrap: word-wrap;
+    overflow: clip;
+    accessible-role: text;
+}
+
+/// Off, common intervals or a number of days.
+export component Interval inherits HorizontalLayout {
+    in property <int> position;
+    in property <int> days;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <string> tip;
+    callback picked(position: int, days: int);
+    spacing: Theme.gap;
+    Choice {
+        model: ["Off", "Daily", "Weekly", "Every two weeks", "Custom days"];
+        index: root.position;
+        enabled: root.enabled;
+        label: root.label;
+        tip: root.tip;
+        picked(i) => { root.picked(i, max(1, root.days)); }
+    }
+    if root.position == 4: SpinBox {
+        minimum: 1;
+        maximum: 65535;
+        value: max(1, root.days);
+        enabled: root.enabled;
+        accessible-label: root.label + " days";
+        edited(n) => { root.picked(4, n); }
+    }
+}

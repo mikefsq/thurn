@@ -1,0 +1,397 @@
+import { Button, LineEdit } from "std-widgets.slint";
+import { DimLabel, Label, Theme } from "../common/widgets.slint";
+import { ColorButton, Colors, TipButton } from "widgets.slint";
+import { Check, CheckRow, Choice, ChoiceRow, DirRow, Form, HelpRow, InfoRow, Page, PickRow, Row, SecretRow, Section, Tabs, TextField, TextRow } from "form.slint";
+import { Account, AccountPageKind, AccountType, OAuthProvider, ServiceKind, SignInKind } from "account-data.slint";
+import { GooglePrivacy, Link, Registration } from "registration.slint";
+import { SharingSection, StoragePage } from "storage.slint";
+import { IdentitiesPage } from "identity.slint";
+export { Account, StoragePage }
+
+component Security inherits ChoiceRow {
+    label: "Security";
+    options: ["TLS", "STARTTLS", "Unencrypted (loopback only)"];
+    tip: "Remote servers require TLS or STARTTLS.";
+}
+
+component AccountIdRow inherits Row {
+    property <bool> open;
+    inset: 0px;
+    HorizontalLayout {
+        alignment: start;
+        Link { text: (root.open ? "▾ " : "▸ ") + "Account ID"; clicked => { root.open = !root.open; } }
+    }
+    if root.open: InfoRow { label: ""; text: Account.id; inset: 0px; }
+}
+
+component ActivePath inherits VerticalLayout {
+    spacing: 8px;
+    InfoRow { label: "Active path"; text: Account.path; }
+    Row {
+        HorizontalLayout { alignment: start; Button { text: "Copy Path"; clicked => { Account.copy(Account.path); } } }
+    }
+}
+
+component ColorRow inherits Row {
+    label: "Color";
+    property <color> value: Colors.parse(Form.text(Form.rev, "color"), #4d80e6);
+    changed value => { button.value = value; }
+    HorizontalLayout {
+        spacing: 10px;
+        button := ColorButton {
+            name: "Account Color";
+            init => { self.value = root.value; }
+            edited => {
+                Form.set-text("color", Colors.hex(self.value));
+                Form.set-on("color", false);
+                Form.rev += 1;
+            }
+        }
+        Check { key: "color"; text: "Automatic"; tip: "Assign an account color automatically"; }
+    }
+}
+
+component GeneralPage inherits Page {
+    Section {
+        TextRow { key: "display_name"; label: "Display name"; }
+        InfoRow { label: "Type"; text: Account.type-label; }
+        ColorRow { }
+        if Account.archived: InfoRow { label: "Mail"; text: "Archived locally. Add a new account to sync mail again."; }
+        if !Account.archived: CheckRow { key: "mail_enabled"; label: "Mail"; text: "Send and receive mail"; }
+        if Account.type == AccountType.google: HelpRow { text: "Choose how mail, calendars, contacts and tasks sign in on the Servers tab."; }
+        if Account.show-sign-in: Row {
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Label { text: Account.signed-in ? "Signed in" : "Signed out"; }
+                Button {
+                    text: Account.signed-in ? "Sign Out…" : "Sign In…";
+                    clicked => { if (Account.signed-in) { Account.sign-out(); } else { Account.sign-in(); } }
+                }
+            }
+        }
+    }
+    if !Account.archived: SharingSection { }
+}
+
+component GraphServer inherits Row {
+    label: "Server";
+    TextField {
+        key: "graph.server";
+        name: "Server";
+        read-only: true;
+        tip: "Microsoft Graph: Microsoft 365's web service (no IMAP or SMTP server is needed for this)";
+    }
+}
+
+component GoogleSignIn inherits VerticalLayout {
+    spacing: 8px;
+    SecretRow { key: "auth.password"; label: "App password"; hint: Account.has-command ? "(from a command)" : "Save securely on this device"; }
+    Row {
+        inset: 1px;
+        HorizontalLayout {
+            spacing: 8px;
+            Check { key: "google.use_password"; text: "Use app password for mail"; tip: Form.enabled(Form.rev, self.key) ? "" : "Mail is off on the Account tab."; }
+            Link { text: "Create an app password"; clicked => { Account.open-link("google-passwords"); } }
+        }
+    }
+    TextRow { key: "auth.client_id"; label: "OAuth client ID"; }
+    SecretRow { key: "auth.client_secret"; label: "OAuth client secret"; }
+    Row {
+        label: "Use OAuth for";
+        inset: 1px;
+        HorizontalLayout {
+            spacing: 12px;
+            Check { key: "google.mail"; text: "Mail"; tip: Form.enabled(Form.rev, self.key) ? "" : "Mail is off on the Account tab."; }
+            Check { key: "google.calendar"; text: "Calendar"; }
+            Check { key: "google.contacts"; text: "Contacts"; }
+            Check { key: "google.tasks"; text: "Tasks"; }
+        }
+    }
+    Row {
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: Account.google-state; wrap: word-wrap; horizontal-stretch: 1; }
+            Button { text: Account.google-action; enabled: Account.google-ready; clicked => { Account.sign-in(); } }
+        }
+    }
+    Row { GooglePrivacy { open-link(url) => { Account.open-link(url); } } }
+}
+
+component ServersPage inherits Page {
+    property <bool> microsoft: Account.type == AccountType.microsoft;
+    if root.microsoft: Section {
+        title: "Mail protocols";
+        InfoRow { label: "Receive via"; text: Account.receives-graph ? "Graph" : "IMAP"; }
+        ChoiceRow { key: "graph.send"; label: "Send via"; options: ["Graph", "SMTP"]; }
+    }
+    if Account.has-jmap: Section {
+        title: "Server (JMAP)";
+        TextRow { key: "jmap.url"; label: "URL"; hint: "https://api.fastmail.com"; }
+        TextRow { key: "jmap.user"; label: "User"; }
+    }
+    if !Account.has-jmap && Account.has-imap: Section {
+        title: "Incoming mail (IMAP)";
+        TextRow { key: "imap.host"; label: "Server"; hint: "imap.example.com"; }
+        TextRow { key: "imap.port"; label: "Port"; hint: "993 (TLS) or 143"; }
+        Security { key: "imap.security"; }
+        TextRow { key: "imap.user"; label: "User"; }
+    }
+    Section {
+        title: Account.has-jmap ? "Outgoing mail (JMAP submission or SMTP)" : root.microsoft ? "SMTP server" : "Outgoing mail (SMTP)";
+        TextRow {
+            key: "smtp.host";
+            label: "Server";
+            hint: Account.has-jmap ? "empty: JMAP submission" : root.microsoft ? "smtp.office365.com" : "smtp.example.com (empty: receive only)";
+        }
+        TextRow { key: "smtp.port"; label: "Port"; hint: "465 (TLS) or 587 (STARTTLS)"; }
+        Security { key: "smtp.security"; }
+        TextRow { key: "smtp.user"; label: "User"; hint: "the incoming mail user"; }
+        ChoiceRow { key: "smtp.save_sent"; label: "Sent copy"; options: ["auto", "client", "server"]; tip: "Choose where sent messages are filed"; }
+    }
+    if root.microsoft: Section {
+        title: "Microsoft Graph";
+        GraphServer { }
+        HelpRow { text: "After switching to Graph, sign in again to grant permission to send mail. A configured SMTP server can send messages that exceed the Graph size limit."; }
+    }
+    Section {
+        title: "Sign-in";
+        if Account.sign-in-kind == SignInKind.google: GoogleSignIn { }
+        if Account.sign-in-kind == SignInKind.oauth: Row {
+            HorizontalLayout {
+                spacing: 8px;
+                Label { text: "Signs in with the provider's page (OAuth)."; wrap: word-wrap; }
+                Button { text: Account.signed-in ? "Sign In Again…" : "Sign In…"; clicked => { Account.sign-in-again(); } }
+            }
+        }
+        if Account.sign-in-kind == SignInKind.oauth: Registration { provider: Account.provider; }
+        if Account.sign-in-kind == SignInKind.token: SecretRow { key: "auth.token"; label: "Token"; hint: "Save securely on this device"; }
+        if Account.sign-in-kind == SignInKind.token: TextRow { key: "auth.token_cmd"; label: "Or a command"; hint: "e.g. pass show mail/fastmail-token  (preferred)"; }
+        if Account.sign-in-kind == SignInKind.password: SecretRow {
+            key: "auth.password";
+            label: Account.type == AccountType.icloud ? "App-specific password" : "Password";
+            hint: "Save securely on this device";
+        }
+        if Account.sign-in-kind == SignInKind.password: TextRow { key: "auth.password_cmd"; label: "Or a command"; hint: "e.g. pass show mail/work  (preferred)"; }
+        if Account.sign-in-kind == SignInKind.password && Account.type == AccountType.icloud: Row {
+            HorizontalLayout { alignment: start; Link { text: "Manage app-specific passwords"; clicked => { Account.open-link("apple"); } } }
+        }
+        if Account.can-change-auth: Row {
+            HorizontalLayout { alignment: start; Button { text: "Change authentication…"; clicked => { Account.change-auth(); } } }
+        }
+    }
+}
+
+component FoldersPage inherits Page {
+    DimLabel { text: "Remote Folders"; }
+    Section {
+        for role in [
+            { label: "Inbox", key: "folders.inbox" }, { label: "Drafts", key: "folders.drafts" }, { label: "Sent", key: "folders.sent" },
+            { label: "Spam", key: "folders.junk" }, { label: "Trash", key: "folders.trash" }, { label: "Archive", key: "folders.archive" },
+        ]: ChoiceRow { key: role.key; label: role.label; }
+    }
+}
+
+component GoogleService inherits InfoRow {
+    in property <bool> on;
+    label: "Use";
+    text: on ? "On. Uses OAuth. Change this under Sign-in on the Servers tab." : "Off. To turn this on, tick it under Use OAuth for on the Servers tab.";
+}
+
+/// Contacts or calendars of a mail account. `key` is "dav" or "cal".
+component DavService inherits Section {
+    in property <string> key;
+    in property <ServiceKind> kind;
+    in property <bool> google-on;
+    in property <string> what;
+    if root.kind == ServiceKind.google || (root.kind == ServiceKind.dav && Account.type == AccountType.google): GoogleService { on: root.google-on; }
+    if root.kind != ServiceKind.google && Account.type != AccountType.google: CheckRow { key: root.key + ".enabled"; label: "Use"; text: root.what; }
+    if root.kind == ServiceKind.microsoft: GraphServer { }
+    if root.kind == ServiceKind.microsoft: HelpRow { text: "Then sign in again (Servers tab)."; }
+    if root.kind == ServiceKind.dav: TextRow {
+        key: root.key + ".url";
+        label: "Server";
+        hint: Account.type == AccountType.google ? "automatic (Google)" : "base URL, e.g. https://cloud.example.org/ (off when empty)";
+    }
+    if root.kind == ServiceKind.dav && Account.type != AccountType.google: TextRow { key: root.key + ".user"; label: "User"; hint: "mail user"; }
+    if root.kind == ServiceKind.dav && Account.type != AccountType.google: SecretRow { key: root.key + ".password"; label: "App password"; hint: "mail password"; }
+    if root.kind == ServiceKind.dav && Account.type != AccountType.google: TextRow { key: root.key + ".password_cmd"; label: "Or a command"; hint: "pass show dav"; }
+    if root.kind == ServiceKind.dav: TextRow { key: root.key + ".allowed_origins"; label: "Allowed origins"; hint: "Additional trusted origins, comma separated"; }
+    if root.key == "cal" && Account.invitations: PickRow { key: "cal.mail_accounts"; label: "Invitations from"; }
+}
+
+component ServicesPage inherits Page {
+    DavService {
+        key: "dav";
+        kind: Account.contacts;
+        google-on: Account.google-contacts;
+        what: Account.contacts == ServiceKind.microsoft ? "contacts" : "address books";
+        title: Account.contacts == ServiceKind.google ? "Google contacts" : Account.contacts == ServiceKind.jmap ? "JMAP contacts"
+            : Account.contacts == ServiceKind.microsoft ? "Microsoft 365 contacts" : "Contacts on the server (CardDAV)";
+    }
+    DavService {
+        key: "cal";
+        kind: Account.calendars;
+        google-on: Account.google-calendars;
+        what: "calendars";
+        title: Account.calendars == ServiceKind.jmap ? "JMAP calendars (experimental)" : Account.calendars == ServiceKind.microsoft
+            ? "Microsoft 365 calendars" : "Calendars on the server (CalDAV)";
+    }
+    if Account.type == AccountType.google: Section { title: "Google Tasks"; GoogleService { on: Account.google-tasks; } }
+    if Account.type != AccountType.google: Section {
+        title: "Tasks";
+        CheckRow { key: "tasks_enabled"; label: "Use"; text: "tasks"; }
+        InfoRow { label: "Service"; text: Account.tasks-note; }
+        if Account.tasks-password: SecretRow { key: "cal.password"; label: "App password"; hint: "Optional CalDAV password"; }
+    }
+}
+
+/// Amount with a unit, behind an optional choice whose third entry asks for it.
+component QuantityRow inherits Row {
+    in property <[string]> modes;
+    in property <string> tip;
+    property <bool> amount: modes.length == 0 || Form.index(Form.rev, self.key) == 2;
+    HorizontalLayout {
+        alignment: start;
+        spacing: 6px;
+        if root.modes.length > 0: Choice { key: root.key; name: root.label; options: root.modes; }
+        if root.amount: TextField { width: 90px; key: root.key + ".n"; name: root.label; tip: root.tip; }
+        if root.amount: Choice { key: root.key + ".unit"; name: root.label + " unit"; tip: root.tip; }
+    }
+}
+
+component SyncPage inherits Page {
+    property <int> deletion: Form.index(Form.rev, "sync.local_delete");
+    Label { text: Account.sync-summary; wrap: word-wrap; overflow: clip; }
+    Section {
+        title: "Offline mail";
+        QuantityRow { key: "sync.headers"; label: "Show in message list"; modes: ["All messages", "None", "From the past"]; }
+        QuantityRow { key: "sync.bodies"; label: "Download message bodies"; modes: ["All messages", "When opened", "From the past"]; }
+        QuantityRow { key: "sync.attachments"; label: "Download attachments"; modes: ["All attachments", "On demand", "Up to"]; }
+        QuantityRow {
+            key: "sync.max_body_size";
+            label: "Maximum message size for offline download";
+            tip: "Includes the message text and all attachments. Larger messages download when you open them.";
+        }
+    }
+    Section {
+        title: "Folders and updates";
+        if Account.receives-graph: QuantityRow { key: "sync.graph_inbox_interval"; label: "Check Inbox every"; }
+        QuantityRow {
+            key: "sync.poll_interval";
+            label: Account.receives-graph ? "Check other folders every" : "Check for new mail every";
+            tip: Account.receives-graph ? "Thurn checks for new, moved and renamed folders every 30 minutes and on manual refresh." : "";
+        }
+        if Account.has-imap && !Account.receives-graph: PickRow { key: "sync.watch"; label: "Watch for instant updates"; can-add: true; }
+        PickRow { key: "sync.exclude"; label: "Skip these folders"; can-add: true; }
+        ChoiceRow {
+            key: "sync.local_delete";
+            label: "When a local mail file is deleted";
+            options: ["Move to server Trash", "Delete permanently on server", "Keep on server"];
+            tip: "Applies when another program deletes a file from your Maildir.";
+        }
+        HelpRow {
+            text: root.deletion == 0 ? "Deleting a file outside Thurn moves the message to Trash on the server and your other devices."
+                : root.deletion == 1 ? "Deleting a file outside Thurn permanently deletes the server copy without moving it to Trash."
+                : "Deleting a file outside Thurn leaves the server copy unchanged.";
+        }
+    }
+}
+
+component AdvancedPage inherits Page {
+    Section {
+        title: "Sender authentication";
+        TextRow { key: "trusted_auth"; label: "Trusted server"; hint: "Automatic for Fastmail, Microsoft 365 and Gmail"; }
+        HelpRow { text: "Only trust a server that removes incoming authentication results for its own name."; }
+    }
+    Section {
+        title: "Local storage";
+        if !Account.archived: ActivePath { }
+        if !Account.archived: Row {
+            label: "Maildir name";
+            HorizontalLayout {
+                spacing: 8px;
+                TextField {
+                    key: "maildir";
+                    name: "Maildir name";
+                    enabled: Account.path-ready && !Account.renaming;
+                    tip: Account.path-ready ? "" : "Wait for the storage change to finish before renaming.";
+                    accepted => { if (Account.can-rename) { Account.rename(); } }
+                }
+                Button { text: "Rename Now"; enabled: Account.can-rename && !Account.renaming; clicked => { Account.rename(); } }
+            }
+        }
+        if !Account.archived && Account.pending-path != "": InfoRow { label: "Pending location"; text: Account.pending-path; }
+        if !Account.archived: DirRow { key: "mail_dir"; label: "Parent folder"; hint: Account.parent-hint; }
+        if !Account.archived: HelpRow { text: Account.move-note; }
+        if !Account.archived && Account.mail-enabled: Row {
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                TipButton {
+                    text: "Verify Mail for Archiving…";
+                    tip: Account.path-ready ? "Check every message and attachment in the local Maildir." : "Wait for the storage change to finish before verifying.";
+                    enabled: Account.path-ready;
+                    clicked => { Account.verify(); }
+                }
+                TipButton {
+                    text: "Convert to Local Archive…";
+                    tip: "Verify mail first, then convert this Maildir to a local archive.";
+                    enabled: Account.verified;
+                    clicked => { Account.convert(); }
+                }
+            }
+            if Account.verified: DimLabel { text: Account.verified-text; font-size: Theme.small; wrap: word-wrap; }
+        }
+        AccountIdRow { }
+    }
+    if Account.others.length > 0: Section {
+        title: "Other settings in config.toml";
+        for other in Account.others: VerticalLayout {
+            if other.check: CheckRow { key: other.key; label: other.label; }
+            if !other.check: TextRow { key: other.key; label: other.label; }
+        }
+    }
+}
+
+component DavPage inherits Page {
+    Section {
+        title: Account.type-label;
+        TextRow { key: "display_name"; label: "Display name"; }
+        AccountIdRow { }
+        CheckRow { key: "enabled"; label: "Use"; text: Account.dav-contacts ? "its address books" : "its calendars"; }
+        TextRow { key: "url"; label: "Server"; hint: "https://dav.example.org/"; }
+        TextRow { key: "user"; label: "User"; }
+        SecretRow { key: "password"; label: "App password"; hint: "Save securely on this device"; }
+        TextRow { key: "password_cmd"; label: "Or a command"; hint: "e.g. pass show dav/home"; }
+        if Account.has-oauth: ChoiceRow { key: "oauth_account"; label: "Google sign-in account"; tip: "Account providing Google OAuth"; }
+        TextRow { key: "allowed_origins"; label: "Allowed origins"; hint: "Additional trusted origins, comma separated"; }
+        if !Account.dav-contacts: PickRow { key: "mail_accounts"; label: "Invitations from"; }
+    }
+}
+
+component LocalPage inherits Page {
+    Section {
+        title: "Local Maildir";
+        TextRow { key: "display_name"; label: "Display name"; }
+        ActivePath { }
+        AccountIdRow { }
+        HelpRow { text: "This archive uses the files in this folder. Changes to messages affect those files."; }
+    }
+}
+
+/// Everything right of the account list, for any account.
+export component AccountPage inherits VerticalLayout {
+    property <bool> mail: Account.page == AccountPageKind.mail;
+    Tabs { }
+    if Account.page == AccountPageKind.storage: StoragePage { }
+    if Account.page == AccountPageKind.local: LocalPage { }
+    if Account.page == AccountPageKind.dav: DavPage { }
+    if root.mail && Form.tab == "Account": GeneralPage { }
+    if root.mail && Form.tab == "Servers": ServersPage { }
+    if root.mail && Form.tab == "Identities": IdentitiesPage { }
+    if root.mail && Form.tab == "Folders": FoldersPage { }
+    if root.mail && Form.tab == "Services": ServicesPage { }
+    if root.mail && Form.tab == "Sync": SyncPage { }
+    if root.mail && Form.tab == "Advanced": AdvancedPage { }
+}

@@ -1,0 +1,247 @@
+import { Button, CheckBox, ComboBox, LineEdit, TextEdit } from "std-widgets.slint";
+import { DimLabel, FieldButton, Icons, Theme, ToolButton } from "../common/widgets.slint";
+import { Contacts, Form, ValueRow } from "state.slint";
+
+component Field inherits LineEdit {
+    in property <string> name;
+    in property <string> tip: self.placeholder-text;
+    property <int> rev: Form.focus-rev;
+    min-width: 50px;
+    preferred-width: 100px;
+    font-size: Theme.font;
+    accessible-label: self.placeholder-text;
+    init => { if (Form.focus == name && name != "") { self.focus(); } }
+    changed rev => { if (Form.focus == name && name != "") { self.focus(); } }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+component Heading inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> add;
+    callback clicked;
+    alignment: start;
+    spacing: 4px;
+    DimLabel { text: root.text; }
+    if root.add != "": ToolButton { icon: Icons.list-add; tip: root.add; clicked => { root.clicked(); } }
+}
+
+component Value inherits HorizontalLayout {
+    in property <string> kind;
+    in property <string> title;
+    in property <string> hint;
+    in property <bool> newest;
+    in-out property <ValueRow> entry;
+    callback remove;
+    spacing: 6px;
+    VerticalLayout {
+        alignment: start;
+        width: Theme.font * 10;
+        if !root.entry.custom: ComboBox {
+            model: root.entry.labels;
+            current-index <=> root.entry.label;
+            min-width: 60px;
+            accessible-label: root.title + " label";
+            selected => { if (self.current-index == root.entry.labels.length - 1) { root.entry.custom = true; } }
+        }
+        if root.entry.custom: LineEdit {
+            text <=> root.entry.own;
+            placeholder-text: "label";
+            accessible-label: root.title + " label";
+            min-width: 60px;
+            font-size: Theme.font;
+            init => { self.focus(); }
+        }
+    }
+    VerticalLayout {
+        spacing: 4px;
+        alignment: start;
+        Field {
+            name: root.newest ? root.kind : "";
+            placeholder-text: root.hint;
+            accessible-label: root.title;
+            tip: root.kind == "ADR" ? "Street (\" / \" between lines)" : "";
+            text <=> root.entry.value;
+        }
+        if root.kind == "ADR": HorizontalLayout {
+            spacing: 4px;
+            Field { placeholder-text: "City"; tip: ""; text <=> root.entry.city; }
+            Field { placeholder-text: "State"; tip: ""; text <=> root.entry.region; }
+        }
+        if root.kind == "ADR": HorizontalLayout {
+            spacing: 4px;
+            Field { placeholder-text: "ZIP"; tip: ""; text <=> root.entry.code; }
+            Field { placeholder-text: "Country"; tip: ""; text <=> root.entry.country; }
+        }
+    }
+    VerticalLayout {
+        alignment: start;
+        ToolButton { icon: Icons.list-remove; tip: "Remove"; clicked => { root.remove(); } }
+    }
+}
+
+component NameFields inherits VerticalLayout {
+    spacing: 6px;
+    alignment: start;
+    HorizontalLayout {
+        spacing: 12px;
+        Field { name: "first"; placeholder-text: "First"; text <=> Form.card.first; }
+        Field { name: "last"; placeholder-text: "Last"; text <=> Form.card.last; }
+    }
+    if Form.shown.prefix || Form.shown.middle || Form.shown.suffix: HorizontalLayout {
+        spacing: 12px;
+        if Form.shown.prefix: Field { name: "prefix"; placeholder-text: "Prefix"; text <=> Form.card.prefix; }
+        if Form.shown.middle: Field { name: "middle"; placeholder-text: "Middle"; text <=> Form.card.middle; horizontal-stretch: 2; }
+        if Form.shown.suffix: Field { name: "suffix"; placeholder-text: "Suffix"; text <=> Form.card.suffix; }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Field { name: "company"; placeholder-text: "Company"; text <=> Form.card.company; }
+        VerticalLayout {
+            alignment: center;
+            CheckBox {
+                text: "Company card";
+                checked <=> Form.card.company-card;
+                Tooltip { text: @markdown("Display and sort by company name"); }
+            }
+        }
+    }
+    if Form.shown.job || Form.shown.department: HorizontalLayout {
+        spacing: 12px;
+        if Form.shown.job: Field { name: "job"; placeholder-text: "Job title"; text <=> Form.card.job; }
+        if Form.shown.department: Field { name: "department"; placeholder-text: "Department"; text <=> Form.card.department; }
+    }
+}
+
+component Photo inherits VerticalLayout {
+    spacing: 2px;
+    alignment: start;
+    Rectangle {
+        width: 84px;
+        height: 84px;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: Theme.radius;
+        clip: true;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: Form.photo;
+            image-fit: cover;
+            accessible-role: image;
+            accessible-label: "Photo";
+        }
+    }
+    HorizontalLayout {
+        alignment: center;
+        ToolButton { icon: Icons.document-open; tip: "Choose a photo"; clicked => { Form.choose-photo(); } }
+        ToolButton { icon: Icons.edit-delete; tip: "Remove the photo"; enabled: Form.photo.width > 0; clicked => { Form.remove-photo(); } }
+    }
+}
+
+export component PersonForm inherits VerticalLayout {
+    alignment: start;
+    HorizontalLayout {
+        spacing: 12px;
+        if Form.shown.photo: Photo { horizontal-stretch: 0; }
+        NameFields { }
+    }
+    if Form.shown.names: VerticalLayout {
+        padding-top: 10px;
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: start;
+            ToolButton {
+                icon: Form.names-open ? Icons.pan-down : Icons.pan-end;
+                text: "Nickname, maiden and phonetic names";
+                accessible-expandable: true;
+                accessible-expanded: Form.names-open;
+                clicked => { Form.names-open = !Form.names-open; }
+            }
+        }
+        if Form.names-open: HorizontalLayout {
+            spacing: 12px;
+            Field { name: "nickname"; placeholder-text: "Nickname"; text <=> Form.card.nickname; }
+            Field { placeholder-text: "Maiden name"; text <=> Form.card.maiden; }
+        }
+        if Form.names-open: HorizontalLayout {
+            spacing: 12px;
+            Field { placeholder-text: "Phonetic first name"; text <=> Form.card.phonetic-first; }
+            Field { placeholder-text: "Phonetic last name"; text <=> Form.card.phonetic-last; }
+        }
+    }
+    for section[s] in Form.sections: VerticalLayout {
+        if section.rows.length > 0: VerticalLayout {
+            padding-top: 10px;
+            spacing: 4px;
+            Heading {
+                text: section.title;
+                add: "Add " + section.title.to-lowercase();
+                clicked => { Form.add(section.kind); }
+            }
+            for row[i] in section.rows: Value {
+                kind: section.kind;
+                title: section.title;
+                hint: section.hint;
+                newest: i == section.rows.length - 1;
+                entry <=> row;
+                remove => {
+                    Contacts.release += 1;
+                    Form.remove(s, i);
+                }
+            }
+        }
+    }
+    if Form.shown.birthday: HorizontalLayout {
+        padding-top: 10px;
+        spacing: 8px;
+        DimLabel { text: "Birthday"; }
+        Field {
+            name: "birthday";
+            placeholder-text: "1980-03-15, or 03-15 without a year";
+            accessible-label: "Birthday";
+            tip: "";
+            max-width: Theme.font * 22;
+            text <=> Form.card.birthday;
+        }
+        Rectangle { }
+    }
+    if Form.shown.note: VerticalLayout {
+        padding-top: 10px;
+        spacing: 4px;
+        Heading { text: "Note"; }
+        note := TextEdit {
+            property <int> rev: Form.focus-rev;
+            text <=> Form.card.note;
+            accessible-label: "Note";
+            font-size: Theme.font;
+            height: Theme.font * 7;
+            init => { if (Form.focus == "note") { self.focus(); } }
+            changed rev => { if (Form.focus == "note") { self.focus(); } }
+        }
+    }
+    HorizontalLayout {
+        padding-top: 10px;
+        alignment: start;
+        Rectangle {
+            width: add.preferred-width;
+            height: add.min-height;
+            add := FieldButton {
+                text: "Add Field";
+                enabled: Form.offers.length > 0;
+                clicked => { menu.show({ x: 0px, y: add.height }); }
+            }
+            menu := ContextMenuArea {
+                x: 0;
+                y: 0;
+                width: 0px;
+                height: 0px;
+                Menu {
+                    for offer in Form.offers: MenuItem {
+                        title: offer.title;
+                        activated => { Form.add(offer.name); }
+                    }
+                }
+            }
+        }
+    }
+}

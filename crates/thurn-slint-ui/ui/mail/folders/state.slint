@@ -1,0 +1,99 @@
+export enum FolderIcon { inbox, account, drafts, templates, sent, archive, junk, trash, folder, vip, flag, searches, query }
+
+export struct FolderRow {
+    label: string,
+    unread: int,
+    depth: int,
+    icon: FolderIcon,
+    /// Account stripe or flag glyph.
+    tint: color,
+    expandable: bool,
+    expanded: bool,
+    account: bool,
+    /// Space above the row, before a new group.
+    gap: bool,
+    draggable: bool,
+}
+
+export enum FolderMenuKind { none, folder, unified, vip, query, search-folder, searches }
+
+/// What the context menu of the clicked row offers.
+export struct FolderMenu {
+    kind: FolderMenuKind,
+    create: bool,
+    edit: bool,
+    real: bool,
+    /// "Empty Trash…", "Empty Spam…" or "".
+    empty: string,
+    subscriptions: bool,
+    settings: bool,
+    scan: bool,
+    scanning: bool,
+    vip: bool,
+}
+
+export struct IncludedAccount { name: string, on: bool, locked: bool }
+export struct SavedEntry { label: string, query: string }
+export struct SearchHint { label: string, term: string }
+export enum DropMark { none, before, after, into }
+
+export global Folders {
+    // Tree
+    in property <[FolderRow]> rows;
+    in property <int> selected: -1;
+    /// Grows with every change of `rows`, so drag payloads are read again.
+    in property <int> rev;
+    /// Each change scrolls the selected row into view.
+    in property <int> reveal;
+    /// Each change moves keyboard focus to the tree.
+    in property <int> grab-tree;
+    in property <int> inbox-unread;
+    callback select(index: int);
+    callback toggle(index: int);
+    /// Setting read when the wheel turns.
+    callback smooth-scrolling() -> bool;
+    callback hover(index: int);
+    callback move-account(down: bool) -> bool;
+    pure callback parent-of(index: int) -> int;
+
+    // Context menus act on the clicked row, not on the selection.
+    in property <FolderMenu> menu;
+    in property <[IncludedAccount]> included;
+    callback open-menu(index: int) -> FolderMenuKind;
+    callback act(action: string);
+    callback include(index: int, on: bool);
+
+    // Drags
+    in property <int> drop-row: -1;
+    in property <DropMark> drop-mark;
+    pure callback drag-data(index: int, rev: int) -> data-transfer;
+    /// `y` counts from the top of the first row.
+    callback drag-over(data: data-transfer, y: length, row: length, gap: length) -> bool;
+    callback drag-end;
+    callback dropped(data: data-transfer, copy: bool, y: length, row: length, gap: length) -> bool;
+
+    // Search row
+    in-out property <string> text;
+    /// Unread, Flagged, attachments, suspicious.
+    in property <[bool]> filters: [false, false, false, false];
+    in property <int> filter-count;
+    in property <[SavedEntry]> saved;
+    in property <int> grab-search;
+    callback edited;
+    callback toggle-filter(index: int);
+    callback open-saved(index: int);
+    callback forget-saved(index: int);
+
+    // Completion. Caret positions are byte offsets.
+    in property <[SearchHint]> hints;
+    callback suggest(caret: int);
+    callback close-hints;
+    /// New caret, or -1 when the term needs a date first.
+    callback accept-hint(index: int) -> int;
+    callback apply-term(term: string) -> int;
+    /// on:, after: or before: of the accepted date hint, and the day typed so far.
+    in property <int> date-mode;
+    in property <int> year;
+    in property <int> month;
+    in property <int> day;
+}

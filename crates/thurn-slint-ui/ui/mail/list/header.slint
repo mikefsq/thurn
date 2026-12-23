@@ -1,0 +1,121 @@
+import { Theme, Cmd, Label } from "../../common/widgets.slint";
+import { Messages, Column } from "state.slint";
+
+component HeaderCell inherits Rectangle {
+    in property <Column> column;
+    in property <bool> last;
+    in property <length> view-width;
+    in-out property <length> shift;
+    out property <bool> dragging;
+    // The grip stays in view when the last column is cut off.
+    property <length> edge: last ? min(self.width, view-width - self.x) : self.width;
+    x: column.place.x + shift;
+    width: column.place.width;
+    z: dragging ? 1 : 0;
+    clip: true;
+    background: dragging ? Theme.raised : touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: column.label;
+    accessible-description: column.sorted > 0 ? "Sorted ascending" : column.sorted < 0 ? "Sorted descending" : "";
+    accessible-action-default => { Messages.sort-by(column.key); }
+    touch := TouchArea {
+        moved => {
+            if (abs(self.mouse-x - self.pressed-x) > 8px || root.dragging) {
+                root.dragging = true;
+                root.shift += self.mouse-x - self.pressed-x;
+            }
+        }
+        clicked => { if (!root.dragging) { Messages.sort-by(root.column.key); } }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.up && root.dragging) {
+                Messages.move-column(root.column.key, root.x + self.mouse-x);
+                root.shift = 0px;
+                root.dragging = false;
+            }
+            if (event.kind == PointerEventKind.cancel) { root.shift = 0px; root.dragging = false; }
+        }
+    }
+    HorizontalLayout {
+        padding-left: root.column.narrow ? 0px : 6px;
+        padding-right: root.column.narrow ? 0px : 6px;
+        spacing: 2px;
+        alignment: root.column.narrow ? center : stretch;
+        if root.column.key == "status": VerticalLayout {
+            alignment: center;
+            Rectangle { width: 8px; height: 8px; border-radius: 4px; border-width: 1px; border-color: Theme.foreground; }
+        }
+        if root.column.key == "flag" || root.column.key == "attach": VerticalLayout {
+            alignment: center;
+            Image {
+                width: Theme.icon;
+                height: Theme.icon;
+                source: root.column.key == "flag" ? @image-url("flag.svg") : @image-url("../../icons/mail-attachment.svg");
+                colorize: Theme.dim;
+                accessible-role: none;
+            }
+        }
+        if root.column.title != "": Label { text: root.column.title; accessible-role: none; horizontal-stretch: root.column.narrow ? 0 : 1; min-width: 0px; }
+        if root.column.sorted != 0: Label { text: root.column.sorted > 0 ? "▴" : "▾"; accessible-role: none; horizontal-stretch: 0; }
+    }
+    Rectangle { x: root.width - 1px; width: 1px; background: Theme.line; }
+    if root.column.narrow: Tooltip { text: @markdown("\{root.column.label}"); }
+    if root.column.key != "account-color": TouchArea {
+        x: root.edge - 9px;
+        width: 9px;
+        mouse-cursor: ew-resize;
+        moved => { Messages.resize-column(root.column.key, root.edge + self.mouse-x - self.pressed-x); }
+        accessible-role: none;
+    }
+}
+
+export component ListHeader inherits Rectangle {
+    in property <length> view-width;
+    height: Messages.line + 7px;
+    background: Theme.ink.with-alpha(0.07);
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Columns";
+    property <int> picks;
+    function pick(name: string) { Cmd.run(name, ""); root.picks += 1; }
+    ContextMenuArea {
+        Menu {
+            for item in [
+                { title: "Account", cmd: "col-account", on: Cmd.checked(Cmd.rev + root.picks, "col-account", "") },
+                { title: "Account Color", cmd: "col-account-color", on: Cmd.checked(Cmd.rev + root.picks, "col-account-color", "") },
+                { title: "Attachments", cmd: "col-attach", on: Cmd.checked(Cmd.rev + root.picks, "col-attach", "") },
+                { title: "Correspondents", cmd: "col-from", on: Cmd.checked(Cmd.rev + root.picks, "col-from", "") },
+                { title: "Date", cmd: "col-date", on: Cmd.checked(Cmd.rev + root.picks, "col-date", "") },
+                { title: "Flags", cmd: "col-flag", on: Cmd.checked(Cmd.rev + root.picks, "col-flag", "") },
+                { title: "Mailbox", cmd: "col-mailbox", on: Cmd.checked(Cmd.rev + root.picks, "col-mailbox", "") },
+                { title: "Priority", cmd: "col-priority", on: Cmd.checked(Cmd.rev + root.picks, "col-priority", "") },
+                { title: "Recipients", cmd: "col-to", on: Cmd.checked(Cmd.rev + root.picks, "col-to", "") },
+                { title: "Size", cmd: "col-size", on: Cmd.checked(Cmd.rev + root.picks, "col-size", "") },
+                { title: "Status", cmd: "col-status", on: Cmd.checked(Cmd.rev + root.picks, "col-status", "") },
+                { title: "Tags", cmd: "col-tags", on: Cmd.checked(Cmd.rev + root.picks, "col-tags", "") },
+            ]: MenuItem { title: item.title; checkable: true; checked: item.on; activated => { root.pick(item.cmd); } }
+            MenuSeparator { }
+            MenuItem { title: "Reset Columns"; activated => { root.pick("reset-columns"); } }
+            MenuSeparator { }
+            Menu {
+                title: "Sort By";
+                for item in [
+                    { title: "Account", key: "account" }, { title: "Attachments", key: "attach" }, { title: "Correspondents", key: "from" },
+                    { title: "Date", key: "date" }, { title: "Flags", key: "flag" }, { title: "Mailbox", key: "mailbox" },
+                    { title: "Priority", key: "priority" }, { title: "Recipients", key: "to" }, { title: "Size", key: "size" },
+                    { title: "Status", key: "status" }, { title: "Tags", key: "tags" }, { title: "Subject", key: "subject" },
+                ]: MenuItem { title: item.title; activated => { Cmd.run("sort", item.key); } }
+            }
+        }
+        Rectangle {
+            x: Messages.scroll-x;
+            width: max(root.width, Messages.columns-width);
+            for column[i] in Messages.columns: HeaderCell {
+                height: 100%;
+                column: column;
+                last: i == Messages.columns.length - 1;
+                view-width: root.view-width - Messages.scroll-x;
+            }
+        }
+    }
+    Rectangle { y: root.height - 1px; height: 1px; background: Theme.ink.with-alpha(0.3); }
+}

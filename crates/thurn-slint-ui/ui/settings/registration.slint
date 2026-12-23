@@ -1,0 +1,74 @@
+import { Button } from "std-widgets.slint";
+import { DimLabel, Label, Theme } from "../common/widgets.slint";
+import { Check, Form, Row, SecretRow, TextRow } from "form.slint";
+import { OAuthProvider } from "account-data.slint";
+
+/// Own OAuth client for one provider. `key` is the prefix of its fields.
+export component Registration inherits VerticalLayout {
+    in property <string> key: "auth";
+    in property <OAuthProvider> provider;
+    spacing: 8px;
+    vertical-stretch: 0;
+    Row {
+        inset: 1px;
+        Check {
+            key: root.key + ".override";
+            text: "Override OAuth registration";
+            tip: Form.enabled(Form.rev, self.key) ? "" : "This build has no built-in OAuth registration for this provider.";
+        }
+    }
+    if Form.on(Form.rev, root.key + ".override"): TextRow {
+        key: root.key + ".client_id";
+        label: root.provider == OAuthProvider.microsoft ? "Application ID" : root.provider == OAuthProvider.google ? "Client ID" : "Client ID or metadata URL";
+        hint: self.label;
+    }
+    if Form.on(Form.rev, root.key + ".override") && root.provider == OAuthProvider.microsoft: TextRow {
+        key: root.key + ".tenant";
+        label: "Tenant";
+        hint: "common (default), organizations, or a tenant ID";
+    }
+    if Form.on(Form.rev, root.key + ".override") && root.provider == OAuthProvider.google: SecretRow {
+        key: root.key + ".client_secret";
+        label: "Client secret";
+        hint: "client secret";
+        peek: false;
+    }
+}
+
+/// Text button that opens a web page.
+export component Link inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => { clicked(); }
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout { Label { text: root.text; color: Theme.accent; } }
+    Rectangle {
+        y: root.height - 1px;
+        height: 1px;
+        background: focus.has-focus || touch.has-hover ? Theme.accent : transparent;
+    }
+}
+
+export component GooglePrivacy inherits VerticalLayout {
+    callback open-link(url: string);
+    spacing: 4px;
+    vertical-stretch: 0;
+    StyledText {
+        default-color: Theme.foreground;
+        default-font-size: Theme.font;
+        link-color: Theme.accent;
+        text: @markdown("Thurn syncs directly with Google. It saves a copy of the mail, calendars, tasks and contacts you choose to sync on this device.\n\nThurn follows Google’s [Limited Use requirements](https://developers.google.com/terms/api-services-user-data-policy#limited-use). [Privacy Statement](privacy)");
+        link-clicked(url) => { root.open-link(url); }
+    }
+}

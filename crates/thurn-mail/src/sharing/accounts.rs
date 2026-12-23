@@ -43,6 +43,18 @@ pub struct Accounts {
     pub storage: Vec<Settings>,
     rules: BTreeMap<String, Rule>,
 }
+
+pub struct SharingLock(pub(super) fs::File);
+
+impl Drop for SharingLock {
+    fn drop(&mut self) {
+        // Child process start can copy the open file. Unlock frees all copies, close does not.
+        if let Err(e) = self.0.unlock() {
+            log::warn!("Could not release sharing lock: {e}");
+        }
+    }
+}
+
 impl Accounts {
     /// Capture the old global policy once, before new senders can be added.
     pub fn migrate(paths: &Paths) -> Result<()> {
@@ -170,13 +182,13 @@ impl Accounts {
         s.validate()?;
         Ok(Some(s))
     }
-    pub fn lock(paths: &Paths) -> Result<fs::File> {
+    pub fn lock(paths: &Paths) -> Result<SharingLock> {
         let lock = permissions::private_file()
             .create(true)
             .open(paths.data_dir.join("sharing.lock"))?;
         lock.try_lock()
             .context("File sharing settings are being updated. Try again.")?;
-        Ok(lock)
+        Ok(SharingLock(lock))
     }
 
     // Serialize the rule and config edits. Roll the rule back under the same

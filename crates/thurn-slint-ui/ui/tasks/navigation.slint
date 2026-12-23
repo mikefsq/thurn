@@ -1,0 +1,187 @@
+import { ListView, CheckBox } from "std-widgets.slint";
+import { Theme, Icons, Label, Icon } from "../common/widgets.slint";
+import { DropTarget, TaskDrag, AutoScroll } from "outline-drag.slint";
+import { MiniButton } from "rows.slint";
+
+export struct NavRow {
+    text: string,
+    icon: image,
+    heading: bool,
+    /// Group title over an account or section.
+    gap: bool,
+    indent: int,
+    /// 0 none, 1 open, 2 closed, 3 empty space.
+    fold: int,
+    /// 0 none, 1 off, 2 on.
+    check: int,
+    check-tip: string,
+    stripe: color,
+    lock: bool,
+    dim: bool,
+    total: int,
+    late: int,
+    selected: bool,
+    /// Empty takes no drop.
+    target: string,
+}
+
+export global TaskNav {
+    in property <[NavRow]> rows;
+    in property <int> cursor: -1;
+    in property <[string]> menu;
+    callback open(row: int);
+    callback fold(row: int);
+    callback check(row: int, on: bool);
+    callback open-menu(row: int) -> bool;
+    callback menu-run(item: int);
+    callback step(by: int) -> int;
+}
+
+component NavLine inherits Rectangle {
+    in property <NavRow> nav;
+    in property <int> index;
+    in property <bool> list-focus;
+    callback menu(x: length, y: length);
+    callback grab();
+    property <brush> ink: nav.selected ? Theme.on-selected : Theme.foreground;
+    height: Theme.font * 1.95 + (nav.gap ? 8px : 0px);
+    accessible-role: list-item;
+    accessible-label: nav.text;
+    accessible-item-index: index;
+    accessible-item-selectable: !nav.heading;
+    accessible-item-selected: nav.selected;
+    accessible-expandable: nav.fold == 1 || nav.fold == 2;
+    accessible-expanded: nav.fold == 1;
+    Rectangle {
+        y: root.nav.gap ? 8px : 0px;
+        height: parent.height - self.y;
+        border-radius: Theme.radius;
+        background: root.nav.selected ? Theme.selected : touch.has-hover && !root.nav.heading ? Theme.hover : transparent;
+        DropTarget {
+            target: root.nav.target;
+            touch := TouchArea {
+                enabled: !root.nav.heading;
+                clicked => { root.grab(); TaskNav.open(root.index); }
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down && TaskNav.open-menu(root.index)) {
+                        root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    }
+                }
+                Tooltip { text: @markdown("\{root.nav.text}"); }
+            }
+            HorizontalLayout {
+                padding-left: 4px + root.nav.indent * 1px;
+                padding-right: 6px;
+                spacing: 5px;
+                if root.nav.fold > 0: VerticalLayout {
+                    alignment: center;
+                    MiniButton {
+                        opacity: root.nav.fold == 3 ? 0 : 1;
+                        enabled: root.nav.fold != 3;
+                        icon: root.nav.fold == 1 ? Icons.pan-down : Icons.pan-end;
+                        tip: root.nav.fold == 1 ? "Collapse" : "Expand";
+                        tint: root.ink;
+                        clicked => { TaskNav.fold(root.index); }
+                    }
+                }
+                if root.nav.check > 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: check.preferred-width;
+                        height: check.preferred-height;
+                        // The box must stand out from the selection.
+                        if root.nav.selected && root.nav.check == 1: Rectangle { width: 18px; height: 18px; border-radius: 3px; background: Theme.background; }
+                        check := CheckBox {
+                            checked: root.nav.check == 2;
+                            accessible-label: "\{root.nav.check-tip}: \{root.nav.text}";
+                            toggled => { TaskNav.check(root.index, self.checked); }
+                            Tooltip { text: @markdown("\{root.nav.check-tip}"); }
+                        }
+                    }
+                }
+                if root.nav.stripe.alpha > 0: Rectangle { width: 4px; background: root.nav.stripe; }
+                if root.nav.lock: VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        source: Icons.changes-prevent;
+                        tint: root.ink;
+                        Tooltip { text: @markdown("Read only"); }
+                    }
+                }
+                if root.nav.icon.width > 0: VerticalLayout {
+                    alignment: center;
+                    Icon { source: root.nav.icon; tint: root.ink; opacity: root.nav.dim ? 0.75 : 1; }
+                }
+                Label {
+                    text: root.nav.text;
+                    color: root.ink;
+                    opacity: root.nav.dim ? 0.75 : 1;
+                    font-weight: root.nav.heading ? 700 : 400;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+                if root.nav.late > 0: Label {
+                    text: "\{root.nav.late} late";
+                    color: root.nav.selected ? root.ink : Theme.error;
+                    Tooltip { text: @markdown("\{root.nav.late} overdue"); }
+                }
+                if root.nav.late > 0 && root.nav.total > 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 1px; height: Theme.font; background: Theme.line; }
+                }
+                if root.nav.total > 0: Label {
+                    text: root.nav.total;
+                    color: root.nav.selected ? root.ink : Theme.dim;
+                    Tooltip { text: @markdown("\{root.nav.total} tasks"); }
+                }
+            }
+        }
+        if root.list-focus && TaskNav.cursor == root.index: Rectangle { border-radius: Theme.radius; border-width: 1px; border-color: root.nav.selected ? Theme.on-selected : Theme.accent; }
+        if TaskDrag.active && root.nav.target != "" && TaskDrag.mark == root.nav.target: Rectangle {
+            border-radius: Theme.radius;
+            border-width: 2px;
+            border-color: Theme.drop;
+            background: Theme.drop.with-alpha(0.14);
+        }
+    }
+}
+
+export component NavigationList inherits Rectangle {
+    accessible-role: AccessibleRole.list;
+    accessible-label: "Task views and lists";
+    accessible-item-count: TaskNav.rows.length;
+    out property <bool> has-focus: scope.has-focus;
+    function step(by: int) {
+        list.ensure-row-visible(TaskNav.step(by), ScrollBehavior.instant);
+    }
+    menu := ContextMenuArea {
+        enabled: false;
+        Menu {
+            for title[i] in TaskNav.menu: MenuItem { title: title; activated => { TaskNav.menu-run(i); } }
+        }
+    }
+    scope := FocusScope {
+        key-pressed(event) => {
+            if (event.modifiers.alt || event.modifiers.control) { return reject; }
+            if (event.text == Key.UpArrow) { root.step(-1); return accept; }
+            if (event.text == Key.DownArrow) { root.step(1); return accept; }
+            if (event.text == Key.Home) { root.step(-100000); return accept; }
+            if (event.text == Key.End) { root.step(100000); return accept; }
+            if (event.text == Key.Return || event.text == " ") { TaskNav.open(TaskNav.cursor); return accept; }
+            reject
+        }
+        list := ListView {
+            for nav[i] in TaskNav.rows: NavLine {
+                width: list.visible-width;
+                nav: nav;
+                index: i;
+                list-focus: scope.has-focus;
+                grab => { scope.focus(); }
+                menu(x, y) => { menu.show({ x: x - root.absolute-position.x, y: y - root.absolute-position.y }); }
+            }
+        }
+    }
+    AutoScroll {
+        scroll(by) => { list.content-y = clamp(list.content-y - by, min(0px, list.visible-height - list.content-height), 0px); }
+    }
+}

@@ -1,0 +1,97 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+import { Label, Theme } from "../common/widgets.slint";
+import { TipButton } from "controls.slint";
+
+/// Project and tag chooser.
+export global TaskPicker {
+    in property <bool> open;
+    in property <bool> project;
+    in property <string> heading;
+    in property <[string]> rows;
+    in-out property <int> selected;
+    in-out property <string> text;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    callback typed(text: string);
+    callback chosen(index: int);
+    callback apply;
+    callback close;
+}
+
+/// Place it last in a window.
+export component PickerPopup inherits Rectangle {
+    if TaskPicker.open: TouchArea {
+        clicked => { TaskPicker.close(); }
+        scroll-event(event) => { accept }
+        panel := Rectangle {
+            x: min(max(4px, TaskPicker.anchor-x), max(4px, parent.width - self.width - 4px));
+            y: min(max(4px, TaskPicker.anchor-y), max(4px, parent.height - self.height - 4px));
+            width: min(344px, parent.width - 8px);
+            height: min(body.preferred-height, parent.height - 8px);
+            background: Theme.background;
+            border-width: 1px;
+            border-color: Theme.line;
+            border-radius: 6px;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: #00000050;
+            TouchArea { }
+            keys := FocusScope {
+                capture-key-pressed(event) => {
+                    if (event.text == Key.Escape) { TaskPicker.close(); return accept; }
+                    if (event.text == Key.Return && event.modifiers.control && !TaskPicker.project) { TaskPicker.apply(); return accept; }
+                    if (event.text == Key.DownArrow) { list.step(1); return accept; }
+                    if (event.text == Key.UpArrow) { list.step(-1); return accept; }
+                    reject
+                }
+                key-pressed(event) => { accept }
+                body := VerticalLayout {
+                    padding: 8px;
+                    spacing: Theme.gap;
+                    if TaskPicker.heading != "": Label { text: TaskPicker.heading; }
+                    entry := LineEdit {
+                        text <=> TaskPicker.text;
+                        placeholder-text: TaskPicker.project ? "Find or create a project" : "Find or create a tag";
+                        accessible-label: self.placeholder-text;
+                        init => { self.focus(); }
+                        edited(text) => { list.content-y = 0; TaskPicker.typed(text); }
+                        accepted => { TaskPicker.chosen(TaskPicker.selected); }
+                    }
+                    list := ListView {
+                        property <length> row-size: Theme.font * 2.1;
+                        min-height: 100px;
+                        preferred-height: 210px;
+                        function step(by: int) {
+                            TaskPicker.selected = clamp(TaskPicker.selected + by, 0, max(0, TaskPicker.rows.length - 1));
+                            self.content-y = min(-TaskPicker.selected * self.row-size + self.visible-height - self.row-size,
+                                max(self.content-y, -TaskPicker.selected * self.row-size));
+                            if (self.content-y > 0) { self.content-y = 0; }
+                        }
+                        for text[i] in TaskPicker.rows: Rectangle {
+                            height: list.row-size;
+                            border-radius: Theme.radius;
+                            background: i == TaskPicker.selected ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: text;
+                            accessible-item-index: i;
+                            accessible-item-count: TaskPicker.rows.length;
+                            accessible-item-selected: i == TaskPicker.selected;
+                            accessible-action-default => { TaskPicker.chosen(i); }
+                            touch := TouchArea { clicked => { entry.focus(); TaskPicker.chosen(i); } }
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Label { text: text; color: i == TaskPicker.selected ? Theme.on-selected : Theme.foreground; }
+                            }
+                            Tooltip { text: @markdown("\{text}"); }
+                        }
+                    }
+                    if !TaskPicker.project: TipButton {
+                        text: "Apply Tags";
+                        tip: "Keep other tags unchanged (Ctrl+Return)";
+                        clicked => { TaskPicker.apply(); }
+                    }
+                }
+            }
+        }
+    }
+}

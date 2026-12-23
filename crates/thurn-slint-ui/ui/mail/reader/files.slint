@@ -1,0 +1,101 @@
+import { Theme, Icons, Icon, Label, DimLabel, ToolButton, Cmd } from "../../common/widgets.slint";
+import { Button } from "std-widgets.slint";
+import { Reader } from "state.slint";
+import { Fold } from "parts.slint";
+
+component FileCard inherits Rectangle {
+    in property <int> index;
+    in property <string> name;
+    in property <string> details;
+    in property <bool> can-open;
+    background: Theme.notice-fill;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.line;
+    opacity: Reader.files-on ? 1 : 0.45;
+    // Shares the width with its neighbours, like words on a line.
+    height: Theme.font * 3.4;
+    ContextMenuArea {
+        enabled: Reader.files-on;
+        Menu {
+            if root.can-open: MenuItem { title: "Open"; activated => { Reader.open-file(root.index); } }
+            MenuItem { title: "Save As…"; activated => { Reader.save-file(root.index); } }
+        }
+        HorizontalLayout {
+            padding: 4px;
+            padding-left: 8px;
+            spacing: 6px;
+            Rectangle {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout { alignment: center; Icon { source: Icons.mail-attachment; } }
+                    VerticalLayout {
+                        alignment: center;
+                        Label { text: root.name; }
+                        DimLabel { text: root.details; font-size: Theme.small; }
+                    }
+                }
+                touch := TouchArea {
+                    property <bool> sent;
+                    enabled: Reader.files-on && root.can-open;
+                    double-clicked => { Reader.open-file(root.index); }
+                    pointer-event(event) => { if (event.kind == PointerEventKind.down) { self.sent = false; } }
+                    moved => {
+                        if (self.pressed && !self.sent && (abs(self.mouse-x - self.pressed-x) > 6px || abs(self.mouse-y - self.pressed-y) > 6px)) {
+                            self.sent = true;
+                            Reader.drag-file(root.index);
+                        }
+                    }
+                }
+                Tooltip { text: @markdown("\{root.name}\n\{Reader.files-status}"); }
+            }
+            if root.can-open: ToolButton {
+                icon: Icons.document-open;
+                tip: "Open attachment";
+                enabled: Reader.files-on;
+                clicked => { Reader.open-file(root.index); }
+            }
+            ToolButton {
+                icon: Icons.document-save-as;
+                tip: "Save attachment as…";
+                enabled: Reader.files-on;
+                clicked => { Reader.save-file(root.index); }
+            }
+        }
+    }
+}
+
+export component Files inherits VerticalLayout {
+    in property <bool> standalone;
+    padding-left: 8px;
+    padding-right: 12px;
+    padding-bottom: 4px;
+    spacing: 4px;
+    Fold { text: Reader.files-label; open: Reader.files-open; clicked => { Reader.files-open = !Reader.files-open; } }
+    if Reader.files-open: tray := Rectangle {
+        property <length> card: Theme.font * 26;
+        property <int> across: max(1, floor(self.width / (self.card + 4px)));
+        property <int> down: ceil(Reader.files.length / self.across);
+        height: self.down * (Theme.font * 3.4 + 4px);
+        for file[i] in Reader.files: FileCard {
+            x: mod(i, tray.across) * (self.width + 4px);
+            y: floor(i / tray.across) * (Theme.font * 3.4 + 4px);
+            width: min(tray.card, tray.width);
+            index: i;
+            name: file.name;
+            details: file.details + (Reader.files-status == "" ? "" : " · " + Reader.files-status);
+            can-open: file.can-open;
+        }
+    }
+    if Reader.files-open: HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        if Reader.save-all: Button { text: "Save All…"; enabled: Reader.files-on; clicked => { Cmd.run("save-attachments", ""); } }
+        if Reader.rescan != "": Rectangle {
+            HorizontalLayout { Button { text: Reader.rescan; enabled: Reader.can-rescan; clicked => { Reader.rescan-clicked(); } } }
+            Tooltip { text: @markdown("Check all attachments in this message with the current ClamAV signatures"); }
+        }
+        if !root.standalone: Button { text: "Show Conversation Attachments"; clicked => { Cmd.run("conversation-files", ""); } }
+    }
+}

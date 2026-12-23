@@ -1,0 +1,126 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Theme, Cmd, Frame, AppWindow, Icons, Label, DimLabel, SearchField } from "../common/widgets.slint";
+import { ReaderPane, Reader } from "reader.slint";
+import { MenuWindow } from "menu.slint";
+import { Shell } from "shell.slint";
+
+export struct Hit { start: int, end: int }
+
+/// One message, or a conversation, apart from the main list.
+export component MessageWindow inherits MenuWindow {
+    in property <string> heading;
+    title: root.heading;
+    icon: Icons.thurn;
+    default-font-size: Theme.font;
+    background: Theme.background;
+    // macOS has one menu bar for all windows.
+    show-menu: Platform.os == OperatingSystemType.macos;
+    init => { Frame.title = self.title; }
+    changed title => { Frame.title = self.title; Frame.titled(); }
+    forward-focus: keys;
+    preferred-width: 900px;
+    preferred-height: 800px;
+    min-width: 420px;
+    min-height: 240px;
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Control) { Shell.control-held = true; }
+            if (event.text == Key.Shift) { Shell.shift-held = true; }
+            Frame.blocked ? accept : reject
+        }
+        capture-key-released(event) => {
+            if (event.text == Key.Control) { Shell.control-held = false; }
+            if (event.text == Key.Shift) { Shell.shift-held = false; }
+            reject
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { Frame.close(); return accept; }
+            Shell.key(event.text, event.modifiers) ? accept : reject
+        }
+        ReaderPane { standalone: true; }
+    }
+    if Frame.blocked: TouchArea { clicked => { Frame.raise(); } scroll-event(event) => { accept } }
+}
+
+/// Raw headers or source.
+export component SourceWindow inherits AppWindow {
+    in property <string> heading;
+    title: root.heading;
+    in property <string> text;
+    in property <string> save-label: "Save Full EML…";
+    in property <bool> cut;
+    in property <string> mono;
+    callback save();
+    callback copy-all();
+    /// Rust finds the next hit after `from`, in bytes. Empty answer has start -1.
+    pure callback find(text: string, from: int) -> Hit;
+    preferred-width: 900px;
+    preferred-height: 700px;
+    min-width: 420px;
+    min-height: 240px;
+    function search(term: string, from: int) {
+        if (term == "") { return; }
+        if (root.find(term, from).start >= 0) { edit.set-selection-offsets(root.find(term, from).start, root.find(term, from).end); }
+    }
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.modifiers.control && event.text == "f") { field.grab(); return accept; }
+            reject
+        }
+        VerticalLayout {
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 6px;
+                field := SearchField {
+                    placeholder: "Find";
+                    horizontal-stretch: 1;
+                    edited(text) => { root.search(text, 0); }
+                    accepted(text) => { root.search(text, max(edit.anchor-position-byte-offset, edit.cursor-position-byte-offset)); }
+                }
+                Button { text: "Copy Displayed Text"; clicked => { root.copy-all(); } }
+                Button { text: root.save-label; clicked => { root.save(); } }
+                if root.cut: Label { text: "Showing the first 2 MiB."; }
+            }
+            VerticalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-bottom: 6px;
+                DimLabel {
+                    text: "Check for private addresses, routing details and tokens before sharing. Saving includes the full message and attachments.";
+                    wrap: word-wrap;
+                }
+            }
+            scroll := ScrollView {
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, edit.preferred-height + 8px);
+                edit := TextInput {
+                    x: 6px;
+                    y: 4px;
+                    width: parent.visible-width - 12px;
+                    height: max(self.preferred-height, parent.visible-height - 8px);
+                    text: root.text;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    text-cursor-width: 0px;
+                    color: Theme.foreground;
+                    font-family: root.mono;
+                    selection-background-color: Theme.selected;
+                    selection-foreground-color: Theme.on-selected;
+                    accessible-label: "Message source";
+                    init => { self.focus(); }
+                    cursor-position-changed(point) => {
+                        if (point.y < -scroll.content-y || point.y + 20px > scroll.visible-height - scroll.content-y) {
+                            scroll.content-y = clamp(scroll.visible-height / 10 - point.y, min(0px, scroll.visible-height - scroll.content-height), 0px);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

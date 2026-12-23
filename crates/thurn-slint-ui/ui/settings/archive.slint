@@ -1,0 +1,52 @@
+import { Button, CheckBox, LineEdit, ProgressIndicator } from "std-widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Label, Line, Theme, Title } from "../common/widgets.slint";
+
+export component VerifyWindow inherits AppWindow {
+    in property <string> status: "Checking the last sync and local Maildir…";
+    in property <float> progress;
+    title: "Verify Mail for Archiving";
+    width: 440px;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        Label { text: root.status; wrap: word-wrap; horizontal-alignment: center; accessible-role: AccessibleRole.text; }
+        ProgressIndicator { progress: root.progress; }
+        ButtonRow { Button { text: "Cancel"; clicked => { Frame.close(); } } }
+    }
+}
+
+export component ArchiveWindow inherits AppWindow {
+    in property <string> name;
+    in-out property <string> folder;
+    in property <string> location;
+    in property <string> calendars-label;
+    in property <string> books-label;
+    in property <bool> has-calendars;
+    in property <bool> has-books;
+    in-out property <bool> calendars;
+    in-out property <bool> books;
+    in property <string> error;
+    callback accepted;
+    callback focus-folder;
+    focus-folder => { edit.focus(); }
+    title: "Convert to Local Archive";
+    width: 465px;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 10px;
+        Title { text: root.name; wrap: word-wrap; }
+        Label { text: "Maildir folder name"; }
+        edit := LineEdit { text <=> root.folder; accessible-label: "Maildir folder name"; init => { self.focus(); } }
+        DimLabel { text: "In \{root.location}"; wrap: word-wrap; }
+        Line { }
+        CheckBox { text: root.calendars-label; enabled: root.has-calendars; checked <=> root.calendars; }
+        CheckBox { text: root.books-label; enabled: root.has-books; checked <=> root.books; }
+        Label { text: "Thurn will sync the selected calendars and address books once more before making local copies. If a sync fails, Thurn will keep the online account. Server-only attachments stay on the server."; wrap: word-wrap; }
+        Label { text: "Thurn will restart. Unsaved settings will be lost."; wrap: word-wrap; }
+        if root.error != "": Label { text: root.error; color: Theme.error; wrap: word-wrap; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: "OK"; primary: true; clicked => { root.accepted(); } }
+        }
+    }
+}

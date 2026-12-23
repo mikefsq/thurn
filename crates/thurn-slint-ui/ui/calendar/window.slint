@@ -1,0 +1,230 @@
+import { ScrollView } from "std-widgets.slint";
+import { AppWindow, Theme, Icons, Label, DimLabel, Line, Title, ToolButton, SearchField, Splitter, Cmd, Frame } from "../common/widgets.slint";
+import { Cal, View, Found } from "views.slint";
+import { Timeline } from "timeline.slint";
+import { Month } from "month.slint";
+import { Year } from "year.slint";
+import { SideBar, TasksPanel } from "sidebar.slint";
+import { ZoneField } from "editor-fields.slint";
+
+component ResultRow inherits Rectangle {
+    in property <Found> found;
+    callback opened;
+    height: Theme.font * 2.1;
+    background: touch.has-hover ? Theme.hover : transparent;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-role: button;
+    accessible-label: "\{found.title}, \{found.date}, \{found.time}";
+    accessible-description: found.source;
+    accessible-action-default => { root.opened(); }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") { root.opened(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { root.opened(); } }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 14px;
+        spacing: 12px;
+        DimLabel { text: root.found.date; width: Theme.font * 9; }
+        DimLabel { text: root.found.time; width: Theme.font * 4.5; }
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: Theme.font * 0.7; height: self.width; border-radius: self.width / 2; background: root.found.colour; }
+        }
+        Label { text: root.found.title; min-width: 0px; horizontal-stretch: root.found.place == "" ? 1 : 0; }
+        if root.found.place != "": DimLabel { text: root.found.place; min-width: 0px; horizontal-stretch: 1; }
+        DimLabel {
+            text: root.found.source;
+            max-width: Theme.font * 14;
+            Tooltip { text: @markdown("\{root.found.source}"); }
+        }
+    }
+}
+
+export component CalendarWindow inherits AppWindow {
+    in property <string> heading-strong;
+    in property <string> heading;
+    in property <string> back-label;
+    in property <string> status;
+    in property <bool> zones-visible;
+    in-out property <string> zone;
+    in-out property <string> search <=> find.text;
+    in-out property <bool> tasks-visible;
+    callback pick-view(view: View);
+    callback step(by: int);
+    callback today;
+    /// The + button uses the next hour, the n key 9:00.
+    callback add(key: bool);
+    callback pick-zone(zone: string);
+    callback searched;
+    callback activity;
+    title: "Calendar — thurn";
+    preferred-width: 1180px;
+    preferred-height: 800px;
+
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.modifiers.control) {
+                if (event.text == "f") { find.grab(); return accept; }
+                return reject;
+            }
+            if (event.modifiers.alt || event.modifiers.meta) { return reject; }
+            if (find.has-focus || (root.tasks-visible && tasks.typing)) {
+                // Escape in an empty field must not close the window.
+                return event.text == Key.Escape ? accept : reject;
+            }
+            if (Cal.searching) {
+                if (event.text == Key.Escape) { find.clear(); return accept; }
+                return reject;
+            }
+            if (event.text == "t") { root.today(); return accept; }
+            if (event.text == Key.LeftArrow || event.text == Key.PageUp) { root.step(-1); return accept; }
+            if (event.text == Key.RightArrow || event.text == Key.PageDown) { root.step(1); return accept; }
+            if (event.text == "d") { root.pick-view(View.day); return accept; }
+            if (event.text == "w") { root.pick-view(View.week); return accept; }
+            if (event.text == "m") { root.pick-view(View.month); return accept; }
+            if (event.text == "y") { root.pick-view(View.year); return accept; }
+            if (event.text == "n") { root.add(true); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: 8px;
+            padding-top: 6px;
+            padding-bottom: 4px;
+            spacing: 6px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                // Equal shares on both sides keep the view buttons in the middle.
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    preferred-width: right.min-width;
+                    alignment: start;
+                    spacing: 6px;
+                    side-toggle := ToolButton {
+                        text: "Calendars";
+                        tip: "Show or hide the calendar list";
+                        checkable: true;
+                        checked: true;
+                        clicked => { self.checked = !self.checked; }
+                    }
+                    ToolButton { icon: Icons.list-add; tip: "New event (n)"; clicked => { root.add(false); } }
+                    more := ContextMenuArea {
+                        Menu {
+                            MenuItem { title: "Import…"; activated => { Cmd.run("cal-import", ""); } }
+                            MenuItem { title: "Export…"; activated => { Cmd.run("cal-export", ""); } }
+                            MenuItem { title: "Print…"; activated => { Cmd.run("cal-print", ""); } }
+                        }
+                        ToolButton {
+                            icon: Icons.view-more;
+                            tip: "Import, export, print";
+                            clicked => { more.show({ x: 0px, y: self.height }); }
+                        }
+                    }
+                }
+                if !Cal.searching: HorizontalLayout {
+                    horizontal-stretch: 0;
+                    for item in [
+                        { view: View.day, name: "Day" }, { view: View.week, name: "Week" },
+                        { view: View.month, name: "Month" }, { view: View.year, name: "Year" },
+                    ]: ToolButton {
+                        text: item.name;
+                        checkable: true;
+                        checked: Cal.view == item.view;
+                        clicked => { root.pick-view(item.view); }
+                    }
+                }
+                right := HorizontalLayout {
+                    horizontal-stretch: 1;
+                    alignment: end;
+                    spacing: 6px;
+                    ToolButton { text: "Activity"; tip: "Review pending invitations, responses, and calendar activity"; clicked => { root.activity(); } }
+                    ToolButton {
+                        text: "Tasks";
+                        tip: "Show or hide your tasks";
+                        checkable: true;
+                        checked: root.tasks-visible;
+                        clicked => { root.tasks-visible = !root.tasks-visible; }
+                    }
+                    find := SearchField { width: Theme.font * 14; placeholder: "Search"; edited => { root.searched(); } }
+                }
+            }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                if side-toggle.checked: SideBar { width: split.position; mini-enabled: !Cal.searching; }
+                split := Splitter {
+                    position: 220px;
+                    low: 210px;
+                    high: root.width / 2;
+                    visible: side-toggle.checked;
+                }
+                VerticalLayout {
+                    padding-left: 4px;
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: 6px;
+                        padding-left: 4px;
+                        Title { text: root.heading-strong; font-size: Theme.large; overflow: clip; }
+                        Label { text: root.heading; font-size: Theme.large; horizontal-stretch: 1; min-width: 0px; }
+                        if root.zones-visible: ZoneField {
+                            width: Theme.font * 16;
+                            label: "Time zone";
+                            tip: "Show the calendar in this time zone";
+                            zone <=> root.zone;
+                            edited(zone) => { root.pick-zone(zone); }
+                        }
+                        if !Cal.searching: HorizontalLayout {
+                            ToolButton { icon: Icons.go-previous; tip: "Previous"; clicked => { root.step(-1); } }
+                            ToolButton { text: "Today"; clicked => { root.today(); } }
+                            ToolButton { icon: Icons.go-next; tip: "Next"; clicked => { root.step(1); } }
+                        }
+                        if Cal.searching: ToolButton { text: root.back-label; tip: "Leave search (Escape)"; clicked => { find.clear(); } }
+                    }
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        // Views take their size from this one, never the other way.
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            min-width: 300px;
+                            min-height: 200px;
+                            if !Cal.searching && (Cal.view == View.day || Cal.view == View.week): Timeline { x: 0; y: 0; width: 100%; height: 100%; }
+                            if !Cal.searching && Cal.view == View.month: Month { x: 0; y: 0; width: 100%; height: 100%; }
+                            if !Cal.searching && Cal.view == View.year: Year { x: 0; y: 0; width: 100%; height: 100%; }
+                            if Cal.searching && Cal.found.length == 0: VerticalLayout {
+                                x: 0;
+                                y: 0;
+                                width: 100%;
+                                padding-top: 20px;
+                                alignment: start;
+                                DimLabel { text: "Nothing found."; horizontal-alignment: center; }
+                            }
+                            if Cal.searching && Cal.found.length > 0: results := ScrollView {
+                                x: 0;
+                                y: 0;
+                                width: 100%;
+                                height: 100%;
+                                content-width: self.visible-width;
+                                content-height: rows.preferred-height;
+                                rows := VerticalLayout {
+                                    width: results.visible-width;
+                                    for found[i] in Cal.found: ResultRow { found: found; opened => { Cal.open-found(i); } }
+                                }
+                            }
+                        }
+                        tasks := TasksPanel { visible: root.tasks-visible; width: root.tasks-visible ? 258px : 0px; }
+                    }
+                }
+            }
+            DimLabel { text: root.status; font-size: Theme.small; vertical-stretch: 0; min-height: Theme.small * 1.4; min-width: 0px; accessible-role: AccessibleRole.text; }
+        }
+    }
+}

@@ -1,0 +1,212 @@
+import { Button, ComboBox, Date, DatePickerPopup, ListView, ScrollView, SpinBox, CheckBox } from "std-widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, FieldButton, Frame, Label, Line, SearchField, Theme, Title } from "../common/widgets.slint";
+
+export component SendLaterDialog inherits AppWindow {
+    in property <[string]> presets;
+    in-out property <Date> day;
+    in property <string> day-text;
+    in-out property <int> hour;
+    in-out property <int> minute;
+    in property <string> send-text;
+    in property <bool> can-send;
+    /// "" when the message is not scheduled.
+    in property <string> cancel-text;
+    callback preset(index: int);
+    callback changed-time;
+    callback accepted;
+    callback unschedule;
+    title: "Send Later";
+    width: Theme.font * 38;
+    property <string> chosen: "\{day.year}-\{day.month}-\{day.day} \{hour}:\{minute}";
+    changed chosen => { root.changed-time(); }
+    VerticalLayout {
+        padding: Theme.margin;
+        spacing: 10px;
+        Label {
+            text: "Thurn or its sync process must be running to send on time. Otherwise delivery starts at the next sync.";
+            wrap: word-wrap;
+        }
+        for text[i] in root.presets: Button { text: text; clicked => { root.preset(i); } }
+        Line { }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            date-button := FieldButton {
+                text: root.day-text;
+                label: "Delivery date";
+                horizontal-stretch: 1;
+                clicked => { picker.show(); }
+            }
+            Label { text: "at"; overflow: clip; horizontal-stretch: 0; }
+            SpinBox { accessible-label: "Delivery hour"; minimum: 0; maximum: 23; value <=> root.hour; }
+            Label { text: ":"; overflow: clip; horizontal-stretch: 0; }
+            SpinBox { accessible-label: "Delivery minute"; minimum: 0; maximum: 55; step-size: 5; value <=> root.minute; }
+        }
+        if root.cancel-text != "": Button { text: root.cancel-text; clicked => { root.unschedule(); } }
+        HorizontalLayout {
+            spacing: Theme.gap;
+            Button { text: "Cancel"; horizontal-stretch: 0; clicked => { Frame.close(); } }
+            Button { text: root.send-text; primary: true; enabled: root.can-send; horizontal-stretch: 1; clicked => { root.accepted(); } }
+        }
+    }
+    picker := DatePickerPopup {
+        title: "Delivery date";
+        date: root.day;
+        accepted(date) => { root.day = date; }
+    }
+}
+
+export struct TemplateRow { subject: string, account: string }
+
+export component TemplateDialog inherits AppWindow {
+    in property <[TemplateRow]> templates;
+    in-out property <int> chosen;
+    callback accepted(index: int);
+    title: "New Message from Template";
+    preferred-width: 460px;
+    preferred-height: 360px;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 6px;
+        scope := FocusScope {
+            init => { self.focus(); }
+            vertical-stretch: 1;
+            accessible-role: AccessibleRole.list;
+            accessible-label: "Templates";
+            key-pressed(event) => {
+                if (event.text == Key.DownArrow) { root.choose(root.chosen + 1); return accept; }
+                if (event.text == Key.UpArrow) { root.choose(root.chosen - 1); return accept; }
+                if (event.text == Key.Home) { root.choose(0); return accept; }
+                if (event.text == Key.End) { root.choose(root.templates.length - 1); return accept; }
+                if (event.text == Key.Return) { root.accepted(root.chosen); return accept; }
+                reject
+            }
+            list := ListView {
+                for row[i] in root.templates: Rectangle {
+                    height: Theme.font * 2.2;
+                    background: i == root.chosen ? Theme.selected : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: row.subject;
+                    accessible-description: row.account;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: i == root.chosen;
+                    accessible-item-index: i;
+                    accessible-action-default => { root.chosen = i; }
+                    touch := TouchArea {
+                        clicked => { root.chosen = i; scope.focus(); }
+                        double-clicked => { root.accepted(i); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 8px;
+                        Label { text: row.subject; horizontal-stretch: 1; color: i == root.chosen ? Theme.on-selected : Theme.foreground; }
+                        DimLabel { text: row.account; color: i == root.chosen ? Theme.on-selected : Theme.dim; }
+                    }
+                }
+            }
+        }
+        ButtonRow { Button { text: "Write"; primary: true; clicked => { root.accepted(root.chosen); } } }
+    }
+    function choose(index: int) {
+        chosen = clamp(index, 0, templates.length - 1);
+        list.content-y = min(0px, clamp(list.content-y, -chosen * Theme.font * 2.2, list.visible-height - (chosen + 1) * Theme.font * 2.2));
+    }
+}
+
+export struct StoredRow {
+    name: string,
+    tip: string,
+    size: string,
+    uploaded: string,
+    status: string,
+    expires: string,
+    checked: bool,
+}
+
+component Cell inherits Label { horizontal-stretch: 0; }
+
+/// Files already in storage, to include in the message.
+export component StoredPicker inherits AppWindow {
+    in property <string> heading;
+    in property <string> location;
+    in property <[StoredRow]> rows;
+    in property <string> count;
+    in property <string> status;
+    in property <bool> status-error;
+    in property <bool> loading;
+    /// Files arrived, so filters and the button work.
+    in property <bool> ready;
+    in-out property <string> query;
+    in-out property <int> filter;
+    callback refresh;
+    callback filtered;
+    callback check(index: int, on: bool);
+    callback include;
+    title: heading;
+    preferred-width: 960px;
+    preferred-height: 510px;
+    min-width: Theme.font * 52;
+    property <length> size-width: Theme.font * 6;
+    property <length> date-width: Theme.font * 9;
+    property <length> state-width: Theme.font * 6;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Label { text: root.location; horizontal-stretch: 1; Tooltip { text: @markdown("\{root.location}"); } }
+            Button { text: "Refresh"; enabled: !root.loading; clicked => { root.refresh(); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SearchField { placeholder: "Search file names"; text <=> root.query; horizontal-stretch: 1; edited => { root.filtered(); } }
+            ComboBox {
+                accessible-label: "Status";
+                model: ["All files", "Active", "Expired", "Revoked", "Unshared"];
+                current-index <=> root.filter;
+                enabled: root.ready;
+                horizontal-stretch: 0;
+                selected => { root.filtered(); }
+            }
+            Label { text: root.count; accessible-role: AccessibleRole.text; }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            padding-right: 12px;
+            Rectangle { width: Theme.font * 2.2; }
+            Title { text: "File name"; horizontal-stretch: 1; }
+            Title { text: "Size"; width: root.size-width; horizontal-alignment: right; }
+            Title { text: "Uploaded"; width: root.date-width; }
+            Title { text: "Status"; width: root.state-width; }
+            Title { text: "Expires"; width: root.date-width; }
+        }
+        ListView {
+            vertical-stretch: 1;
+            enabled: root.ready;
+            for row[i] in root.rows: Rectangle {
+                height: Theme.font * 2.6;
+                HorizontalLayout {
+                    spacing: 10px;
+                    padding-right: 12px;
+                    CheckBox {
+                        width: Theme.font * 2.2;
+                        accessible-label: row.name;
+                        checked: row.checked;
+                        enabled: root.ready;
+                        toggled => { root.check(i, self.checked); }
+                    }
+                    Label { text: row.name; horizontal-stretch: 1; Tooltip { text: @markdown("\{row.tip}"); } }
+                    Cell { text: row.size; width: root.size-width; horizontal-alignment: right; }
+                    Cell { text: row.uploaded; width: root.date-width; }
+                    Cell { text: row.status; width: root.state-width; }
+                    Cell { text: row.expires; width: root.date-width; }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button { text: "Include Selected Files"; primary: true; enabled: root.ready; clicked => { root.include(); } }
+        }
+        if root.status != "": Label { text: root.status; wrap: word-wrap; color: root.status-error ? Theme.error : Theme.foreground; accessible-role: AccessibleRole.text; }
+    }
+}

@@ -12,13 +12,13 @@ rustc -vV
 cargo -V
 pacman -Q
 gcc -dumpmachine
-pkg-config --print-errors --exists 'gpgme >= 1.13' 'gpg-error >= 1.12' 'gtk4 >= 4.12' libical
-pkg-config --modversion gpgme gpg-error gtk4 libical
+pkg-config --print-errors --exists 'gpgme >= 1.13' 'gpg-error >= 1.12' libical
+pkg-config --modversion gpgme gpg-error libical
 gpg --version
 gpgsm --version
 
 export CARGO_TARGET_DIR=target/windows
-release_build=(cargo build --locked --release --bin thurn-cli --bin thurn)
+release_build=(cargo build --locked --release --bin thurn-cli --bin thurn-slint)
 if [[ ${1:-} == --compile-only ]]; then
     # Same test graph as make test, so the cache covers it.
     cargo test --locked --workspace --features thurn-app/test-support --no-run
@@ -42,6 +42,6 @@ printf 'From: test@example.org\r\nSubject: Portabilitycheck\r\nMessage-ID: <test
 "$exe" db check
 objdump -p "$exe" | grep 'DLL Name'
 
-desktop=target/windows/release/thurn.exe
+desktop=target/windows/release/thurn-slint.exe
 objdump -p "$desktop" | grep 'DLL Name'
-GSK_RENDERER=cairo timeout 60s "$desktop" --check-render
+timeout 60s "$desktop" --check-render

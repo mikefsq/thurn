@@ -1,0 +1,180 @@
+import { Button, ComboBox, ListView, TabWidget } from "std-widgets.slint";
+import { AppWindow, ButtonRow, DimLabel, Frame, Icons, Label, Theme, Title, ToolButton } from "../common/widgets.slint";
+import { SelectText } from "../settings/widgets.slint";
+import { StatusLabel } from "parts.slint";
+
+export struct KeyRow {
+    name: string,
+    state: string,
+    /// Revoked, expired or disabled.
+    bad: bool,
+    more: [string],
+    info: string,
+    assigned: string,
+    can-assign: bool,
+    can-delete: bool,
+}
+
+export enum KeyAction { import, look-up, export, delete, assign, refresh }
+
+component KeyPage inherits VerticalLayout {
+    in property <bool> smime;
+    in property <[KeyRow]> keys;
+    in property <bool> loaded;
+    in-out property <int> current: -1;
+    callback act(action: KeyAction);
+    property <bool> chosen: current >= 0 && current < keys.length;
+    padding: 8px;
+    spacing: 6px;
+    Label {
+        wrap: word-wrap;
+        overflow: clip;
+        text: root.smime ? "Import a certificate to verify or encrypt mail. Signing also requires the matching private key."
+            : "Import a public key to verify or encrypt mail. To sign, assign a private key to a sending identity.";
+    }
+    scope := FocusScope {
+        vertical-stretch: 1;
+        accessible-role: list;
+        accessible-label: root.smime ? "Certificates" : "Keys";
+        key-pressed(event) => {
+            if (event.text == Key.DownArrow && root.current < root.keys.length - 1) { root.current += 1; return accept; }
+            if (event.text == Key.UpArrow && root.current > 0) { root.current -= 1; return accept; }
+            reject
+        }
+        Rectangle {
+            border-width: 1px;
+            border-color: scope.has-focus ? Theme.accent : Theme.line;
+            border-radius: Theme.radius;
+            background: Theme.raised;
+            if root.keys.length > 0: ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                for key[i] in root.keys: Rectangle {
+                    background: i == root.current ? Theme.accent.with-alpha(0.25) : touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: key.name;
+                    accessible-item-selected: i == root.current;
+                    accessible-action-default => { root.current = i; }
+                    touch := TouchArea { clicked => { root.current = i; scope.focus(); } }
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Title { text: key.name; horizontal-stretch: 1; }
+                            DimLabel { text: key.state; color: key.bad ? Theme.warning : Theme.dim; }
+                        }
+                        for name in key.more: DimLabel { text: name; }
+                        SelectText {
+                            text: key.info;
+                            accessible-label: key.info;
+                            font-family: Theme.mono;
+                            font-size: Theme.small;
+                            color: Theme.dim;
+                            changed has-focus => { if (self.has-focus) { root.current = i; } }
+                        }
+                        if key.assigned != "": Label { text: key.assigned; wrap: word-wrap; overflow: clip; }
+                    }
+                }
+            }
+            if root.loaded && root.keys.length == 0: DimLabel {
+                width: parent.width - 24px;
+                y: 12px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                text: root.smime ? "No certificates yet. Choose Import to add one." : "No keys yet. Choose Import or look up an address.";
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Button { text: "Import…"; primary: true; clicked => { root.act(KeyAction.import); } }
+        if !root.smime: Button {
+            text: "Look Up by Address…";
+            clicked => { root.act(KeyAction.look-up); }
+            Tooltip { text: @markdown("Look up the key via WKD, then the keyserver"); }
+        }
+        Button {
+            text: root.smime ? "Export Certificate…" : "Export Public Key…";
+            enabled: root.chosen;
+            clicked => { root.act(KeyAction.export); }
+            Tooltip { text: @markdown("Exports only the public part. Your private key stays in GnuPG."); }
+        }
+        Button {
+            text: "Delete…";
+            enabled: root.chosen && root.keys[root.current].can-delete;
+            clicked => { root.act(KeyAction.delete); }
+            Tooltip { text: @markdown("Delete a correspondent's key. Use gpg to delete your own keys."); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ToolButton { icon: Icons.view-refresh; tip: "Refresh the key list"; clicked => { root.act(KeyAction.refresh); } }
+    }
+    HorizontalLayout {
+        alignment: start;
+        Button {
+            text: "Assign to Identity…";
+            enabled: root.chosen && root.keys[root.current].can-assign;
+            clicked => { root.act(KeyAction.assign); }
+            Tooltip { text: @markdown("Choose a usable signing key with a private part, then review it in Settings"); }
+        }
+    }
+}
+
+export component KeysWindow inherits AppWindow {
+    in property <[KeyRow]> pgp;
+    in property <[KeyRow]> smime;
+    in property <bool> pgp-loaded;
+    in property <bool> smime-loaded;
+    /// Selected row of each list, -1 for none.
+    in-out property <int> pgp-current: -1;
+    in-out property <int> smime-current: -1;
+    in property <string> status;
+    in property <bool> status-error;
+    callback act(smime: bool, action: KeyAction);
+    title: "Keys — thurn";
+    preferred-width: 820px;
+    preferred-height: 560px;
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        TabWidget {
+            vertical-stretch: 1;
+            Tab {
+                title: "OpenPGP";
+                KeyPage { keys: root.pgp; loaded: root.pgp-loaded; current <=> root.pgp-current; act(action) => { root.act(false, action); } }
+            }
+            Tab {
+                title: "S/MIME";
+                KeyPage { smime: true; keys: root.smime; loaded: root.smime-loaded; current <=> root.smime-current; act(action) => { root.act(true, action); } }
+            }
+        }
+        StatusLabel { text: root.status; error: root.status-error; }
+    }
+}
+
+export component AssignKeyWindow inherits AppWindow {
+    in property <string> key;
+    in property <[string]> identities;
+    callback review(index: int);
+    property <int> chosen: -1;
+    title: "Assign a Signing Key";
+    width: 470px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        SelectText { text: "Check that this key belongs to your sending address.\n" + root.key; accessible-label: self.text; }
+        // The first entry stands for no choice yet.
+        ComboBox {
+            model: root.identities;
+            accessible-label: "Identity";
+            selected => { root.chosen = self.current-index - 1; }
+        }
+        Label { text: "Save in Settings to replace the fingerprint for that identity. Signing preferences stay unchanged."; wrap: word-wrap; overflow: clip; }
+        ButtonRow {
+            Button { text: "Cancel"; clicked => { Frame.close(); } }
+            Button { text: "Review in Settings…"; enabled: root.chosen >= 0; clicked => { root.review(root.chosen); } }
+        }
+    }
+}

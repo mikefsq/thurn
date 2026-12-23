@@ -1,0 +1,221 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Label, DimLabel, Line } from "../common/widgets.slint";
+import { Cal, Timed, EventArea, SlotArea, DayDrop, ChipView, DayButton } from "views.slint";
+
+component TimedView inherits EventArea {
+    in property <Timed> item;
+    in property <bool> selected;
+    out property <length> pointer-x: touch.mouse-x;
+    out property <length> pointer-y: touch.mouse-y;
+    property <bool> dragging;
+    property <bool> bottom: touch.mouse-y > self.height - 6px;
+    property <length> line: Theme.small * 1.35;
+    callback pressed(resize: bool);
+    callback dragged;
+    event: item.id;
+    can-add: item.can-add;
+    border-radius: 4px;
+    clip: true;
+    opacity: Cal.shadow.active && Cal.shadow.id == item.id ? 0.35 : 1;
+    background: item.colour.with-alpha(0.25);
+    border-width: selected ? 2px : 0px;
+    border-color: Theme.foreground;
+    accessible-role: button;
+    accessible-label: item.title;
+    accessible-description: item.tip;
+    accessible-action-default => { Cal.open(item.id); }
+    Rectangle { x: 0; width: 3px; background: root.item.colour; }
+    touch := TouchArea {
+        mouse-cursor: root.item.can-move && root.bottom ? MouseCursor.ns-resize : MouseCursor.default;
+        clicked => { if (!root.dragging) { Cal.open(root.item.id); } }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                root.dragging = false;
+                root.pressed(root.bottom);
+            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                if (root.dragging) { root.dragging = false; Cal.release(); }
+            } else if (event.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+                Cal.cancel();
+            }
+        }
+        moved => {
+            if (self.pressed && (abs(self.mouse-x - self.pressed-x) >= 4px || abs(self.mouse-y - self.pressed-y) >= 4px)) { root.dragging = true; }
+            if (self.pressed && root.dragging) { root.dragged(); }
+        }
+    }
+    VerticalLayout {
+        x: 7px;
+        y: clamp((root.height - self.height) / 2, 0px, 2px);
+        width: root.width - 9px;
+        height: self.preferred-height;
+        // The shortest slots are lower than one line of large text.
+        Label { text: root.item.title; font-weight: 700; font-size: min(Theme.small, root.height / 1.25); height: min(root.line, root.height); min-width: 0px; }
+        if root.height >= root.line * 2 + 2px: Label { text: root.item.time; font-size: Theme.small; height: root.line; min-width: 0px; }
+        if root.item.place != "" && root.height >= root.line * 3 + 2px: Label { text: root.item.place; font-size: Theme.small; height: root.line; min-width: 0px; }
+    }
+    Tooltip { text: @markdown("\{root.item.tip}"); }
+}
+
+export component Timeline inherits VerticalLayout {
+    property <length> gutter: Theme.small * 5;
+    property <int> count: max(1, Cal.days.length);
+    property <length> column: (scroll.visible-width - gutter) / count;
+    property <int> selected: 0;
+    property <length> at <=> Cal.scroll;
+    changed at => { root.keep-inside(); }
+
+    function keep-inside() {
+        if (scroll.visible-height > 0px) {
+            root.at = clamp(root.at, min(0px, scroll.visible-height - 24 * Cal.hour), 0px);
+        }
+    }
+    pure function minute(y: length) -> int { floor(y / Cal.hour * 60) }
+    pure function day(x: length) -> int { clamp(floor((x - gutter) / column), 0, count - 1) }
+    function pick(index: int) {
+        root.selected = clamp(index, 0, max(0, Cal.timed.length - 1));
+        root.reveal();
+        Cal.choose-day(Cal.timed[root.selected].day);
+    }
+    function reveal() {
+        if (Cal.timed.length == 0) { return; }
+        root.at = max(-Cal.timed[root.selected].start * Cal.hour / 60, min(root.at, scroll.visible-height - Cal.timed[root.selected].end * Cal.hour / 60));
+    }
+
+    HorizontalLayout {
+        padding-left: root.gutter;
+        vertical-stretch: 0;
+        for info[i] in Cal.days: DayButton {
+            width: root.column;
+            text: info.label;
+            tip: "Open this day";
+            today: info.today;
+            chosen: i == Cal.chosen;
+            clicked => { Cal.open-day(i); }
+        }
+    }
+    HorizontalLayout {
+        vertical-stretch: 0;
+        min-height: 22px;
+        DimLabel { width: root.gutter; text: "all-day"; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: top; }
+        for info[i] in Cal.days: Rectangle {
+            width: root.column;
+            DayDrop { day: i; }
+            VerticalLayout {
+                padding-left: 4px;
+                spacing: 1px;
+                alignment: start;
+                for chip in info.chips: ChipView { chip: chip; }
+            }
+        }
+    }
+    Line { }
+    // Outside the scroll view, which would jump to midnight when its content takes focus.
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: Cal.timed.length > 0;
+        accessible-role: groupbox;
+        accessible-label: "Events. Use Up and Down to select, Home and End for first and last, and Enter to open.";
+        accessible-description: Cal.timed.length > 0 && self.has-focus ? Cal.timed[root.selected].tip : "";
+        changed has-focus => { if (self.has-focus) { root.selected = clamp(root.selected, 0, max(0, Cal.timed.length - 1)); root.reveal(); } }
+        key-pressed(event) => {
+            if (Cal.timed.length == 0) { return reject; }
+            if (event.text == Key.Home) { root.pick(0); return accept; }
+            if (event.text == Key.End) { root.pick(Cal.timed.length - 1); return accept; }
+            if (event.text == Key.UpArrow) { root.pick(root.selected - 1); return accept; }
+            if (event.text == Key.DownArrow) { root.pick(root.selected + 1); return accept; }
+            if (event.text == Key.Return) { Cal.open(Cal.timed[root.selected].id); return accept; }
+            reject
+        }
+
+        scroll := ScrollView {
+            content-width: self.visible-width;
+            content-height: 24 * Cal.hour;
+            content-y <=> root.at;
+            horizontal-scrollbar-policy: always-off;
+            changed visible-height => { root.keep-inside(); }
+            for info[i] in Cal.days: Rectangle {
+                x: root.gutter + i * root.column;
+                width: root.column;
+                background: root.count == 1 ? transparent : i == Cal.chosen ? Theme.drop.with-alpha(0.075) : info.weekend ? Theme.ink.with-alpha(0.035) : transparent;
+            }
+            Rectangle { x: root.gutter; y: 0; width: parent.width - self.x; height: Cal.work-start * Cal.hour; background: Theme.ink.with-alpha(0.05); }
+            Rectangle { x: root.gutter; y: Cal.work-end * Cal.hour; width: parent.width - self.x; height: (24 - Cal.work-end) * Cal.hour; background: Theme.ink.with-alpha(0.05); }
+            for label[h] in Cal.hours: Rectangle {
+                y: h * Cal.hour;
+                height: Cal.hour;
+                Rectangle { x: root.gutter; y: 0; width: parent.width - self.x; height: 1px; background: Theme.ink.with-alpha(0.13); }
+                Rectangle { x: root.gutter; y: Cal.hour / 2; width: parent.width - self.x; height: 1px; background: Theme.ink.with-alpha(0.05); }
+                if h > 0 && !(Cal.now-day >= 0 && abs(Cal.now-minute - h * 60) < 15): DimLabel { x: 6px; y: -self.height / 2; text: label; font-size: Theme.small; }
+            }
+            for i in root.count + 1: Rectangle { x: root.gutter + i * root.column; width: 1px; background: Theme.ink.with-alpha(0.13); }
+
+            slot := SlotArea {
+                x: root.gutter;
+                width: parent.width - self.x;
+                empty := TouchArea {
+                    property <bool> dragging;
+                    mouse-cursor: crosshair;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            self.dragging = false;
+                            Cal.choose-day(root.day(self.mouse-x + root.gutter));
+                            Cal.grab(-1, false, root.day(self.mouse-x + root.gutter), root.minute(self.mouse-y));
+                        } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                            if (self.dragging) { self.dragging = false; Cal.release(); }
+                        } else if (event.kind == PointerEventKind.cancel) {
+                            self.dragging = false;
+                            Cal.cancel();
+                        } else if (event.kind == PointerEventKind.move && !self.pressed) {
+                            // The menu keeps the place it was opened at.
+                            slot.day = root.day(self.mouse-x + root.gutter);
+                            slot.minute = floor(root.minute(self.mouse-y) / 30) * 30;
+                        }
+                    }
+                    moved => {
+                        if (self.pressed && (abs(self.mouse-x - self.pressed-x) >= 4px || abs(self.mouse-y - self.pressed-y) >= 4px)) { self.dragging = true; }
+                        if (self.pressed && self.dragging) { Cal.drag-to(root.day(self.mouse-x + root.gutter), root.minute(self.mouse-y)); }
+                    }
+                    double-clicked => {
+                        Cal.new-at(root.day(self.mouse-x + root.gutter), floor(root.minute(self.mouse-y) / 30) * 30);
+                    }
+                }
+            }
+
+            for item[i] in Cal.timed: view := TimedView {
+                property <length> lane-width: root.column / item.lanes;
+                x: root.gutter + item.day * root.column + item.lane * self.lane-width + 1.5px;
+                y: item.start * Cal.hour / 60 + 1px;
+                width: max(1px, self.lane-width - 3px);
+                height: (item.end - item.start) * Cal.hour / 60 - 2px;
+                item: item;
+                selected: keys.has-focus && i == root.selected;
+                pressed(resize) => {
+                    Cal.choose-day(item.day);
+                    Cal.grab(item.id, resize, item.day, root.minute(self.y + self.pointer-y));
+                }
+                dragged => { Cal.drag-to(root.day(self.x + self.pointer-x), root.minute(self.y + self.pointer-y)); }
+            }
+
+            if Cal.shadow.active: Rectangle {
+                x: root.gutter + Cal.shadow.day * root.column + 1.5px;
+                y: Cal.shadow.start * Cal.hour / 60 + 1px;
+                width: root.column - 3px;
+                height: max(10px, (Cal.shadow.end - Cal.shadow.start) * Cal.hour / 60 - 2px);
+                border-radius: 4px;
+                border-width: 1.5px;
+                border-color: Cal.shadow.colour;
+                background: Cal.shadow.colour.with-alpha(0.45);
+                Label { x: 7px; y: 2px; text: Cal.shadow.label; font-size: Theme.small; font-weight: 700; }
+            }
+            if Cal.now-day >= 0: Rectangle {
+                y: Cal.now-minute * Cal.hour / 60;
+                height: 0px;
+                Rectangle { x: root.gutter; width: parent.width - self.x; height: 1.5px; background: #e6474d; }
+                Rectangle { x: root.gutter + Cal.now-day * root.column - 4px; width: 8px; height: 8px; border-radius: 4px; background: #e6474d; }
+                Label { x: 6px; text: Cal.now-label; color: #e6474d; font-size: Theme.small; font-weight: 700; }
+            }
+        }
+    }
+    Timer { interval: 30s; triggered => { Cal.clock(); } }
+}

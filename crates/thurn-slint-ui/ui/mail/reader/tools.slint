@@ -1,0 +1,163 @@
+import { Theme, Icons, Label, DimLabel, Line, ToolButton, Cmd } from "../../common/widgets.slint";
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Reader } from "state.slint";
+import { Row, Card, LinkCard, SelectLine } from "parts.slint";
+
+component ViewButton inherits ToolButton {
+    in property <string> view;
+    checkable: true;
+    checked: Reader.view == view;
+    border-radius: 0px;
+    clicked => { Reader.view-picked(root.view); }
+}
+
+export component Tools inherits HorizontalLayout {
+    padding: 4px;
+    padding-left: 12px;
+    padding-right: 12px;
+    spacing: 6px;
+    alignment: start;
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: Theme.radius;
+        clip: true;
+        HorizontalLayout {
+            ViewButton { text: "Text"; view: "text"; tip: "Read the plain text used for replies, converted from HTML when needed"; }
+            if Reader.has-clean: Line { vertical: true; }
+            if Reader.has-clean: ViewButton { text: Reader.clean-label; view: "clean"; tip: "Keep links and basic formatting using Thurn’s reading style"; }
+            if Reader.has-original: Line { vertical: true; }
+            if Reader.has-original: ViewButton { text: "Original"; view: "original"; tip: "Keep the sender’s layout and styling with remote content blocked"; }
+        }
+    }
+    if Reader.has-colors: ToolButton {
+        icon: Reader.sender-colors ? Icons.weather-clear-night : Icons.weather-clear;
+        tip: Reader.sender-colors ? "Use Thurn’s colors" : "Show sender’s colors";
+        clicked => { Reader.colors-clicked(); }
+    }
+    links := ToolButton {
+        property <int> rev: Reader.links-rev;
+        property <bool> shown: Reader.shown && !Reader.held;
+        text: Reader.links-label;
+        menu: true;
+        tip: "Inspect the links in this view";
+        enabled: Reader.links.length > 0;
+        tint: Reader.links-warn ? Theme.warning : Theme.foreground;
+        changed rev => { if (self.enabled) { link-list.show(); } }
+        changed shown => { if (!self.shown) { link-list.close(); more-menu.close(); why-not.close(); } }
+        clicked => { link-list.show(); }
+        link-list := PopupWindow {
+            y: links.height + 2px;
+            width: 560px;
+            height: min(500px, list.preferred-height + 14px);
+            close-policy: close-on-click-outside;
+            Card {
+                ScrollView {
+                    content-width: self.visible-width;
+                    content-height: list.preferred-height;
+                    list := VerticalLayout {
+                        width: 546px;
+                        padding: 8px;
+                        spacing: 6px;
+                        DimLabel { text: "Links in this view"; }
+                        for link in Reader.links: VerticalLayout {
+                            spacing: 6px;
+                            Line { }
+                            LinkCard { link: link; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    more := ToolButton {
+        text: "More";
+        menu: true;
+        tip: "More message actions";
+        clicked => { more-menu.show(); }
+        // A row is gone after close(), so it closes its popup last. A second popup here closes the first.
+        more-menu := PopupWindow {
+            y: more.height + 2px;
+            width: Theme.font * 19;
+            close-policy: close-on-click-outside;
+            Card {
+                if Reader.has-browser: Row {
+                    text: "Open Message in Browser";
+                    tip: "Open the entire message with remote content and links disabled";
+                    enabled: Reader.can-browse;
+                    clicked => { Cmd.run("browser", ""); more-menu.close(); }
+                }
+                if Reader.unsubscribe.length > 0: Row {
+                    text: "Unsubscribe…";
+                    tip: "Review the destination and unsubscribe method";
+                    submenu: true;
+                    clicked => { why-not.show(); }
+                }
+                Row { text: "Show All Headers"; clicked => { Cmd.run("headers", ""); more-menu.close(); } }
+                Row { text: "View Message Source"; clicked => { Cmd.run("source", ""); more-menu.close(); } }
+                Line { }
+                Row {
+                    text: "Save Message as EML…";
+                    tip: "Original message with all headers and attachments";
+                    clicked => { Cmd.run("save-messages", ""); more-menu.close(); }
+                }
+                Row { text: "Export as PDF…"; clicked => { Cmd.run("export-pdf", ""); more-menu.close(); } }
+                Row { text: "Print Message…"; clicked => { Cmd.run("print", ""); more-menu.close(); } }
+            }
+        }
+        why-not := PopupWindow {
+            y: more.height + 2px;
+            width: Theme.font * 36;
+            close-policy: close-on-click-outside;
+            Card {
+                inset: 12px;
+                VerticalLayout {
+                    spacing: 8px;
+                    if Reader.list-id != "": DimLabel { text: "List: " + Reader.list-id; wrap: word-wrap; }
+                    for way[i] in Reader.unsubscribe: HorizontalLayout {
+                        spacing: 8px;
+                        SelectLine { text: way.text; wrap: true; name: "Unsubscribe"; horizontal-stretch: 1; }
+                        VerticalLayout {
+                            alignment: start;
+                            horizontal-stretch: 0;
+                            if way.email: Rectangle {
+                                HorizontalLayout { Button { text: "Draft Email…"; clicked => { Reader.draft-unsubscribe(i); why-not.close(); } } }
+                                Tooltip { text: @markdown("Draft an unsubscribe request for review"); }
+                            }
+                            if !way.email: Button { text: "Copy Address"; clicked => { Reader.copy-text(way.target); why-not.close(); } }
+                        }
+                    }
+                    DimLabel { text: "Check the address first. Nothing is sent automatically."; wrap: word-wrap; }
+                }
+            }
+        }
+    }
+}
+
+component FindField inherits LineEdit {
+    text <=> Reader.find-text;
+    placeholder-text: "Find in this message";
+    accessible-label: "Find in this message";
+    font-size: Theme.font;
+    edited(text) => { Reader.find-edited(text); }
+    key-pressed(event) => {
+        if (event.text == Key.Escape) { Reader.find-open = false; return accept; }
+        if (event.text == Key.Return) { Reader.find-next(!event.modifiers.shift); return accept; }
+        reject
+    }
+}
+
+export component FindBar inherits HorizontalLayout {
+    property <int> rev: Reader.find-rev;
+    padding: 4px;
+    padding-left: 12px;
+    padding-right: 12px;
+    spacing: 4px;
+    changed rev => { edit.focus(); edit.select-all(); }
+    init => { edit.focus(); edit.select-all(); }
+    edit := FindField { horizontal-stretch: 1; }
+    ToolButton { icon: Icons.go-up; tip: "Previous (Shift+Enter)"; accessible-label: "Previous match"; clicked => { Reader.find-next(false); } }
+    ToolButton { icon: Icons.go-down; tip: "Next (Enter)"; accessible-label: "Next match"; clicked => { Reader.find-next(true); } }
+    if Reader.find-note != "": DimLabel { text: Reader.find-note; }
+    ToolButton { icon: Icons.window-close; tip: "Close (Escape)"; accessible-label: "Close Find"; clicked => { Reader.find-open = false; } }
+}

@@ -777,3 +777,16 @@ async fn matching_needs_both_hash_and_size() -> Result<()> {
     assert_eq!(storage.matching(&p).await?, None);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn inherited_descriptor_does_not_extend_sharing_lock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let paths = Paths { config_file: dir.path().join("config.toml"), data_dir: dir.path().into() };
+    let lock = Accounts::lock(&paths)?;
+    let _inherited = lock.0.try_clone()?;
+    assert!(Accounts::lock(&paths).is_err());
+    drop(lock);
+    Accounts::lock(&paths)?;
+    Ok(())
+}

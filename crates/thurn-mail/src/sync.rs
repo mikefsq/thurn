@@ -5,7 +5,6 @@
 
 mod watch;
 use watch::*;
-#[cfg(windows)]
 pub use watch::{CalendarWatch, watch_calendar};
 mod push;
 pub(crate) use push::*;

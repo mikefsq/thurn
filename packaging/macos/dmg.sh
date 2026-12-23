@@ -58,10 +58,6 @@ fi
 if [[ $mode == source || $mode == local ]]; then
     input="$work/stage"
     brew_prefix=$(brew --prefix)
-    if [[ ! -d "$brew_prefix/opt/gsettings-desktop-schemas" ]]; then
-        echo "Missing desktop schemas. Run brew install gsettings-desktop-schemas" >&2
-        exit 1
-    fi
     export THURN_INSTALL_NAME_TOOL="${THURN_INSTALL_NAME_TOOL:-$brew_prefix/opt/llvm/bin/llvm-install-name-tool}"
     if ! command -v "$THURN_INSTALL_NAME_TOOL" >/dev/null; then
         echo "Missing $THURN_INSTALL_NAME_TOOL. Run brew install llvm" >&2
@@ -86,7 +82,7 @@ fi
 
 # Sign from the inside out. Do not let codesign guess which nested items
 # need signing, and never edit the bundle after signing its outer wrapper.
-for binary in "$app"/Contents/{Frameworks,PlugIns}/*; do
+for binary in "$app"/Contents/Frameworks/*; do
     [[ -f "$binary" ]] || continue
     codesign --force --sign "$identity" "${options[@]}" "$binary"
 done

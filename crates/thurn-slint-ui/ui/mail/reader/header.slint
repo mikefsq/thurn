@@ -1,0 +1,296 @@
+import { Theme, Icons, Label, DimLabel, ToolButton, CmdButton, Line, Banner, Tone } from "../../common/widgets.slint";
+import { Button, LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { Reader } from "state.slint";
+import { SelectLine, Fold, Card } from "parts.slint";
+
+export component Header inherits VerticalLayout {
+    /// Own window: message commands beside the sender.
+    in property <bool> standalone;
+    /// A narrow window keeps the sender and shows icons only.
+    in property <bool> wide: true;
+    property <string> vip: !Reader.can-vip ? "" : Reader.vip ? "Remove Sender from VIP" : "Add Sender to VIP";
+    padding: 8px;
+    padding-left: 12px;
+    padding-right: 12px;
+    spacing: 2px;
+    HorizontalLayout {
+        spacing: 10px;
+        if Reader.logo.width > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                clip: true;
+                Image { width: 100%; height: 100%; source: Reader.logo; accessible-label: Reader.logo-tip; }
+                Tooltip { text: @markdown("\{Reader.logo-tip}"); }
+            }
+        }
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                SelectLine {
+                    text: (Reader.vip ? "☆ " : "") + Reader.sender;
+                    tip: Reader.sender;
+                    name: "Sender";
+                    ink: Reader.vip ? #d89a16 : Theme.foreground;
+                    font-weight: 700;
+                    font-size: Theme.font * 1.1;
+                    horizontal-stretch: 1;
+                    extra: root.vip;
+                    extra-clicked => { Reader.toggle-vip(); }
+                }
+                if root.standalone: HorizontalLayout {
+                    spacing: 4px;
+                    CmdButton { icon: Icons.mail-reply-sender; text: root.wide ? "Reply" : ""; tip: root.wide ? "" : "Reply"; cmd: "reply"; }
+                    CmdButton { icon: Icons.mail-reply-all; text: root.wide ? "Reply All" : ""; tip: root.wide ? "" : "Reply All"; cmd: "reply-all"; }
+                    CmdButton { icon: Icons.mail-forward; text: root.wide ? "Forward" : ""; tip: root.wide ? "" : "Forward"; cmd: "forward"; }
+                    CmdButton { icon: Icons.folder-documents; text: root.wide ? "Archive" : ""; tip: root.wide ? "" : "Archive"; cmd: "archive"; }
+                    CmdButton { icon: Icons.mail-mark-junk; text: root.wide ? "Spam" : ""; tip: root.wide ? "" : "Spam"; cmd: "junk"; }
+                    CmdButton { icon: Icons.user-trash; text: root.wide ? "Delete" : ""; tip: root.wide ? "" : "Delete"; cmd: "delete"; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                SelectLine {
+                    text: Reader.address;
+                    name: "Address";
+                    ink: Theme.dim;
+                    horizontal-stretch: 1;
+                    extra: root.vip;
+                    extra-clicked => { Reader.toggle-vip(); }
+                }
+                if Reader.account != "": Rectangle {
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Account: " + Reader.account;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Rectangle { width: 4px; background: Reader.account-color; }
+                        Label { text: Reader.account; max-width: Theme.font * 18; accessible-role: none; }
+                    }
+                    Tooltip { text: @markdown("Account: \{Reader.account}"); }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        DimLabel { text: "To"; }
+        SelectLine { text: Reader.to; name: "To"; horizontal-stretch: 1; }
+        DimLabel { text: Reader.date; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        SelectLine {
+            text: Reader.subject;
+            name: "Subject";
+            wrap: true;
+            font-weight: 700;
+            font-size: Theme.large;
+            horizontal-stretch: 1;
+        }
+        if Reader.related-count > 1: VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 0;
+            Fold {
+                text: Reader.related-count + " messages";
+                tip: Reader.related-open ? "Hide conversation" : "Show conversation";
+                open: Reader.related-open;
+                clicked => {
+                    Reader.related-open = !Reader.related-open;
+                    if (Reader.related-open) { Reader.related-opened(); }
+                }
+            }
+        }
+    }
+    if Reader.tags.length > 0: HorizontalLayout {
+        alignment: start;
+        spacing: 4px;
+        for tag in Reader.tags: Rectangle {
+            background: tag.color;
+            border-radius: 3px;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 1px;
+                padding-bottom: 1px;
+                Label { text: tag.name; color: white; font-size: Theme.small; }
+            }
+        }
+    }
+}
+
+/// Icons, since many fonts lack ✔ and ✘.
+global Marks {
+    public pure function of(tone: Tone) -> image {
+        tone == Tone.good ? Icons.object-select : tone == Tone.bad ? Icons.window-close : Icons.dialog-warning
+    }
+}
+
+export component Banners inherits VerticalLayout {
+    for notice in Reader.notices: Banner { text: notice.text; tone: notice.tone; icon: Marks.of(notice.tone); }
+    if Reader.sender-check.summary != "": Banner {
+        text: Reader.sender-check.summary;
+        tone: Reader.sender-check.tone;
+        icon: Reader.sender-check.tone == Tone.bad ? Icons.window-close : Icons.avatar-default;
+        beside: true;
+        why := Rectangle {
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                ToolButton { text: "Why?"; menu: true; tip: "Explain the sender checks for this message"; clicked => { detail.show(); } }
+            }
+            detail := PopupWindow {
+                y: why.height + 2px;
+                width: Theme.font * 30;
+                close-policy: close-on-click-outside;
+                Card { inset: 12px; SelectLine { text: Reader.sender-check.detail; wrap: true; name: "Sender checks"; } }
+            }
+        }
+    }
+    if Reader.spam != "": Banner {
+        text: Reader.spam;
+        tone: Tone.warn;
+        icon: Marks.of(Tone.warn);
+        Button { text: "Not Spam"; clicked => { Reader.not-spam(); } }
+    }
+    if Reader.scan.text != "": Rectangle {
+        VerticalLayout {
+            Banner {
+                text: Reader.scan.text;
+                tone: Reader.scan.tone;
+                icon: Marks.of(Reader.scan.tone);
+                if Reader.scan.button != "": Button {
+                    text: Reader.scan.button;
+                    enabled: Reader.scan.enabled;
+                    clicked => { Reader.scan-clicked(); }
+                }
+            }
+        }
+        if Reader.scan.tip != "": Tooltip { text: @markdown("\{Reader.scan.tip}"); }
+    }
+}
+
+component InviteButton inherits Rectangle {
+    in property <string> text;
+    in property <string> tip;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    horizontal-stretch: 0;
+    HorizontalLayout { Button { text: root.text; primary: root.primary; enabled: root.enabled; clicked => { root.clicked(); } } }
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+export component InviteBar inherits Rectangle {
+    background: Theme.invite-fill;
+    border-width: 1px;
+    border-color: Theme.invite-line;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding: 6px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 4px;
+        StyledText {
+            text: Reader.invite.head;
+            default-color: Theme.foreground;
+            default-font-size: Theme.font;
+            selectable: true;
+            selection-background-color: Theme.selected;
+            selection-foreground-color: Theme.on-selected;
+        }
+        if Reader.invite.primary != "": HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            if Reader.invite.calendars.length > 0: Rectangle {
+                HorizontalLayout {
+                    ComboBox {
+                        model: Reader.invite.calendars;
+                        current-index: Reader.invite.calendar;
+                        accessible-label: "Calendar for this invitation";
+                        min-width: Theme.font * 16;
+                        selected => { Reader.calendar-picked(self.current-index); }
+                    }
+                }
+                Tooltip { text: @markdown("Calendar for this invitation"); }
+            }
+            InviteButton {
+                text: Reader.invite.primary;
+                tip: Reader.invite.primary-tip;
+                primary: Reader.invite.suggested;
+                enabled: Reader.invite.enabled;
+                clicked => { Reader.invite-primary(); }
+            }
+            if Reader.invite.secondary != "": InviteButton {
+                text: Reader.invite.secondary;
+                tip: Reader.invite.secondary-tip;
+                enabled: Reader.invite.enabled;
+                clicked => { Reader.invite-secondary(); }
+            }
+            if Reader.invite.ask-comment: LineEdit {
+                text <=> Reader.comment;
+                placeholder-text: "Comment (optional)";
+                accessible-label: "Comment (optional)";
+                min-width: Theme.font * 14;
+            }
+        }
+        if Reader.invite.note != "": DimLabel { text: Reader.invite.note; wrap: word-wrap; font-size: Theme.small; }
+        if Reader.invite.choices.length > 0: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            for choice[i] in Reader.invite.choices: InviteButton {
+                text: choice.label;
+                tip: choice.tip;
+                clicked => { Reader.invite-choice(i); }
+            }
+        }
+    }
+}
+
+/// Other messages of the conversation, text on demand.
+export component RelatedList inherits Rectangle {
+    height: min(240px, rows.preferred-height);
+    vertical-stretch: 0;
+    ScrollView {
+        content-width: self.visible-width;
+        content-height: rows.preferred-height;
+        rows := VerticalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 2px;
+            if Reader.related-empty: Label { text: "No other messages in this conversation."; }
+            for item[i] in Reader.related: VerticalLayout {
+                HorizontalLayout {
+                    spacing: 8px;
+                    Fold {
+                        text: item.title;
+                        bold: item.unread;
+                        open: item.open;
+                        horizontal-stretch: 1;
+                        clicked => { Reader.related-toggled(i); }
+                    }
+                    ToolButton { text: "Open"; tip: "Show this message in the list"; clicked => { Reader.related-show(i); } }
+                }
+                if item.open: HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    padding-top: 4px;
+                    padding-bottom: 8px;
+                    StyledText {
+                        text: item.text;
+                        default-color: Theme.foreground;
+                        default-font-family: Reader.mono;
+                        default-font-size: Reader.text-size;
+                        link-color: Theme.dark ? #7aa9f0 : #3a7bd5;
+                        selectable: true;
+                        selection-background-color: Theme.selected;
+                        selection-foreground-color: Theme.on-selected;
+                    }
+                }
+            }
+        }
+    }
+}
